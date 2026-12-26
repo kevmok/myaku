@@ -77,7 +77,7 @@ audit_ir_dir() {
         echo "[audit] FAIL: fast-math attribute enabled in $label LLVM IR" >&2
         exit 1
     fi
-    if grep -rnE '(^|[^[:alnum:]_])(fadd|fmul|fsub|fdiv|frem|fneg|fcmp|call|select)[[:space:]]+(fast|nnan|ninf|nsz|arcp|contract|afn|reassoc)([^[:alnum:]_]|$)' "$ir_dir"; then
+    if grep -rnE '(^|[^[:alnum:]_])(fadd|fmul|fsub|fdiv|frem|fneg|fcmp|call|select|phi)[[:space:]]+(fast|nnan|ninf|nsz|arcp|contract|afn|reassoc)([^[:alnum:]_]|$)' "$ir_dir"; then
         echo "[audit] FAIL: fast-math instruction flag found in $label LLVM IR" >&2
         exit 1
     fi
@@ -146,7 +146,7 @@ fi
 
 # Verify no Map/Set imports, explicit fma calls, or wall-clock calls slipped into sim packages.
 echo "[audit] scanning pkg/phys2, pkg/phys3, pkg/char for wall-clock/Map/Set/explicit fma"
-if grep -rnE 'std\.f32\.fma|std\.f64\.fma|Instant\.|now_ns|HashMap|BTreeMap|\bMap<|\bSet<' "$root/pkg/phys2" "$root/pkg/phys3" "$root/pkg/char" \
+if grep -rnE 'std\.f32\.fma|std\.f64\.fma|Instant\.|now_ns|HashMap|HashSet|BTreeMap|BTreeSet|Map\.new|Set\.new|\bMap<|\bSet<' "$root/pkg/phys2" "$root/pkg/phys3" "$root/pkg/char" \
     --exclude='*_tests.blood' 2>/dev/null; then
     echo "[audit] FAIL: forbidden nondeterministic primitive found in physics/char package" >&2
     exit 1

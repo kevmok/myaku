@@ -180,8 +180,9 @@ priv fn reserve_substep(mut w: World3D) {
     let joints = w.joints.len()
     w.scratch.slot_pairs.clear()
     w.scratch.slot_pairs.reserve(pairs)
+    let ccd_extra = if bodies * 4 < 512 { bodies * 4 } else { 512 }
     w.scratch.contacts.clear()
-    w.scratch.contacts.reserve(pairs)
+    w.scratch.contacts.reserve(pairs + ccd_extra)
     w.scratch.links.clear()
     w.scratch.links.reserve(pairs)
     w.scratch.contact_rows.clear()
@@ -198,14 +199,16 @@ priv fn reserve_substep(mut w: World3D) {
     w.scratch.islands.reserve(bodies)
     w.scratch.ccd_frac.clear()
     w.scratch.ccd_frac.reserve(bodies)
+    w.scratch.ccd_hits.clear()
+    w.scratch.ccd_hits.reserve(bodies)
     w.joint_free.reserve(w.joints.len())
     // At most one end per old contact, plus one begin, impact, and scrape per new contact,
-    // plus bounded event-driven CCD events (at most 16 impacts * 2 events).
-    w.events.reserve(w.contacts.len() + pairs * 3 + 32)
+    // plus bounded per-body CCD events.
+    w.events.reserve(w.contacts.len() + pairs * 3 + bodies * 8)
     if w.record_causal {
         // Gravity, force, gyroscopic, damping, and sleep per body; two sides per point and per
-        // joint row, plus grab spin damping, plus bounded CCD and joint break ledger entries.
-        ledger_reserve(mut w.ledger, bodies * 5 + pairs * MAX_POINTS * 2 + joints * 26 + 64)
+        // joint row, plus grab spin damping, plus bounded per-body CCD and joint break entries.
+        ledger_reserve(mut w.ledger, bodies * 5 + pairs * MAX_POINTS * 2 + joints * 26 + bodies * 16)
     }
 }
 
@@ -283,13 +286,18 @@ priv fn run_substep(mut w: World3D, h: f32, is_last: bool) {
         )
     }
 
-    clear_ccd_frac(w.bodies.len(), mut w.scratch.ccd_frac)
+    let ccd_extra_cap = if w.bodies.len() * 4 < 512 { w.bodies.len() * 4 } else { 512 }
+    clear_ccd_scratch(w.bodies.len(), mut w.scratch.ccd_frac, mut w.scratch.ccd_hits)
     apply_ccd_3d(
         mut w.bodies
         w.colliders
         mut w.scratch.motions
         mut w.scratch.pushes
         mut w.scratch.ccd_frac
+        mut w.scratch.ccd_hits
+        w.contacts
+        mut w.scratch.contacts
+        w.scratch.pairs.len() + ccd_extra_cap
         config
         mut w.ledger
         record
@@ -1285,14 +1293,71 @@ priv fn emit_scrapes(
     }
 }
 
-priv fn clear_ccd_frac(n: u64, mut ccd_frac: Vec<f32>) {
+priv fn clear_ccd_scratch(n: u64, mut ccd_frac: Vec<f32>, mut ccd_hits: Vec<u32>) {
     ccd_frac.clear()
+    ccd_hits.clear()
     for _ in 0..n {
         ccd_frac.push(0.0)
+        ccd_hits.push(0)
     }
 }
 
-priv const MAX_CCD_EVENTS_3D: u64 = 16
+priv const MAX_CCD_EVENTS_PER_BODY_3D: u32 = 8
+
+priv fn has_contact_pair_3d(contacts: Vec<ContactManifold3D>, a: core.EntityId, b: core.EntityId) -> bool {
+    for m in contacts {
+        if m.body_a == a && m.body_b == b {
+            return true
+        }
+    }
+    false
+}
+
+priv fn insert_persistent_ccd_contact_3d(
+    mut contacts: Vec<ContactManifold3D>
+    max_contacts: u64
+    a: core.EntityId
+    b: core.EntityId
+    pt: math.Vec3
+    nrm: math.Vec3
+) {
+    if contacts.len() >= max_contacts {
+        return
+    }
+    let at: u64 = 0
+    while at < contacts.len()
+        && (contacts[at].body_a.slot < a.slot
+            || (contacts[at].body_a.slot == a.slot && contacts[at].body_b.slot < b.slot))
+    {
+        at += 1
+    }
+    if at < contacts.len() && contacts[at].body_a == a && contacts[at].body_b == b {
+        return
+    }
+    let p = ContactPoint3D {
+        world_x: pt.x, world_y: pt.y, world_z: pt.z
+        normal_x: nrm.x, normal_y: nrm.y, normal_z: nrm.z
+        penetration: 0.0
+        feature_id: 0xFFFF0000
+        normal_impulse: 0.0
+        tangent1_impulse: 0.0
+        tangent2_impulse: 0.0
+    }
+    let zero_pt = ContactPoint3D {
+        world_x: 0.0, world_y: 0.0, world_z: 0.0
+        normal_x: 0.0, normal_y: 0.0, normal_z: 0.0
+        penetration: 0.0, feature_id: 0
+        normal_impulse: 0.0, tangent1_impulse: 0.0, tangent2_impulse: 0.0
+    }
+    let m = ContactManifold3D { body_a: a, body_b: b, sensor: false, count: 1, points: [p, zero_pt, zero_pt, zero_pt] }
+    let tail = contacts.len()
+    contacts.push(m.clone())
+    while tail > at {
+        contacts[tail] = contacts[tail - 1]
+        tail -= 1
+    }
+    contacts[at] = m
+}
 
 /// Conservative swept AABB covering both endpoint poses and intermediate rotational arc.
 priv fn swept_bounds_3d(shape: Shape3D, sweep: Sweep3D) -> Aabb3D {
@@ -1342,6 +1407,10 @@ priv fn apply_ccd_3d(
     mut motions: Vec<Motion>
     mut pushes: Vec<Motion>
     mut ccd_frac: Vec<f32>
+    mut ccd_hits: Vec<u32>
+    prev_contacts: Vec<ContactManifold3D>
+    mut curr_contacts: Vec<ContactManifold3D>
+    max_contacts: u64
     config: WorldConfig3D
     mut ledger: CausalLedger
     record: bool
@@ -1368,8 +1437,10 @@ priv fn apply_ccd_3d(
         return
     }
     let slop = std.f32.max(config.penetration_slop, 1e-4)
+    // Per-body event budget keeps arbitrary independent bullet counts from tunneling (C1b).
+    let max_iters = n * MAX_CCD_EVENTS_PER_BODY_3D.to_u64() + 1
 
-    for _ in 0..MAX_CCD_EVENTS_3D {
+    for _ in 0..max_iters {
         let best_t: f32 = 2.0
         let best_i: u64 = 0
         let best_j: u64 = 0
@@ -1380,11 +1451,11 @@ priv fn apply_ccd_3d(
         let best_vn: f32 = 0.0
 
         for i in 0..n {
-            if c.sensor[i] {
+            if c.sensor[i] || (c.kind[i] == .Dynamic && ccd_hits[i] >= MAX_CCD_EVENTS_PER_BODY_3D) {
                 continue
             }
             for j in (i + 1)..n {
-                if c.sensor[j] {
+                if c.sensor[j] || (c.kind[j] == .Dynamic && ccd_hits[j] >= MAX_CCD_EVENTS_PER_BODY_3D) {
                     continue
                 }
                 if c.kind[i] != .Dynamic && c.kind[j] != .Dynamic {
@@ -1531,6 +1602,7 @@ priv fn apply_ccd_3d(
         let j_imp = -(1.0 + e) * best_vn / inv_eff
         let imp_vec = best_n.scale(j_imp)
         if c.kind[i] == .Dynamic {
+            ccd_hits[i] += 1
             let dv_i = imp_vec.scale(-inv_mi)
             let dw_i = ii_i.mul_vec3(ran.scale(-j_imp))
             motions[i] = Motion { v: motions[i].v.add(dv_i), w: motions[i].w.add(dw_i) }
@@ -1542,6 +1614,7 @@ priv fn apply_ccd_3d(
             }
         }
         if c.kind[j] == .Dynamic {
+            ccd_hits[j] += 1
             let dv_j = imp_vec.scale(inv_mj)
             let dw_j = ii_j.mul_vec3(rbn.scale(j_imp))
             motions[j] = Motion { v: motions[j].v.add(dv_j), w: motions[j].w.add(dw_j) }
@@ -1552,14 +1625,21 @@ priv fn apply_ccd_3d(
                 ledger_note(mut ledger, tick, c.entity[j], .Contact { other: c.entity[i] }, dv_j, dw_j)
             }
         }
-        // Emit deterministic gameplay events for CCD contacts & impacts (M2).
+        // Emit deterministic gameplay events and persist CCD contact pair so resting tick 1
+        // does not emit a duplicate ContactBegan (M2).
         let (ev_a, ev_b) = if c.entity[i].slot < c.entity[j].slot {
             (c.entity[i], c.entity[j])
         } else {
             (c.entity[j], c.entity[i])
         }
-        let occ_b = next_occurrence(tick, mut event_seq)
-        events.push(.ContactBegan { occurrence: occ_b, body_a: ev_a, body_b: ev_b, sensor: false })
+        let already_active = has_contact_pair_3d(curr_contacts, ev_a, ev_b)
+        if !already_active && !has_contact_pair_3d(prev_contacts, ev_a, ev_b) {
+            let occ_b = next_occurrence(tick, mut event_seq)
+            events.push(.ContactBegan { occurrence: occ_b, body_a: ev_a, body_b: ev_b, sensor: false })
+        }
+        if !already_active {
+            insert_persistent_ccd_contact_3d(mut curr_contacts, max_contacts, ev_a, ev_b, best_pt, best_n)
+        }
         if -best_vn >= config.impact_speed_threshold && j_imp > 0.0 {
             let occ_i = next_occurrence(tick, mut event_seq)
             events.push(.Impact {

@@ -363,10 +363,11 @@ priv fn reserve_tick(mut w: World2D) {
     w.scratch.narrowphase_checks = 0
     w.scratch.slot_pairs.clear()
     w.scratch.slot_pairs.reserve(cap_pairs)
+    let toi_extra = if bodies * 4 < 512 { bodies * 4 } else { 512 }
     w.scratch.contacts.clear()
-    w.scratch.contacts.reserve(cap_pairs)
+    w.scratch.contacts.reserve(cap_pairs + toi_extra)
     w.scratch.links.clear()
-    w.scratch.links.reserve(cap_pairs)
+    w.scratch.links.reserve(cap_pairs + toi_extra)
     w.scratch.contact_rows.clear()
     w.scratch.contact_rows.reserve(cap_pairs * 2)
     w.scratch.joint_rows.clear()
@@ -379,14 +380,18 @@ priv fn reserve_tick(mut w: World2D) {
     w.scratch.pending_events.reserve(w.contacts.len() + cap_pairs)
     w.scratch.islands.clear()
     w.scratch.islands.reserve(bodies)
+    w.scratch.toi_frac.clear()
+    w.scratch.toi_frac.reserve(bodies)
+    w.scratch.toi_hits.clear()
+    w.scratch.toi_hits.reserve(bodies)
     // At most one end per old contact, plus one begin and one impact per new contact,
-    // plus bounded bullet TOI events.
-    w.events.reserve(w.contacts.len() + cap_pairs * 2 + 32)
+    // plus bounded per-body bullet TOI events.
+    w.events.reserve(w.contacts.len() + cap_pairs * 2 + bodies * 8)
     if w.record_causal {
         // Gravity, force, damping, and sleep per body; two sides per point and per joint,
         // plus grab spin damping, across all substeps, plus restitution and bullet TOI entries.
         let per_substep = bodies * 3 + ledger_pairs * 4 + joints * 3
-        ledger_reserve(mut w.ledger, per_substep * substeps + ledger_pairs * 4 + bodies + 64)
+        ledger_reserve(mut w.ledger, per_substep * substeps + ledger_pairs * 4 + bodies + bodies * 16)
     }
 }
 
@@ -550,11 +555,19 @@ priv fn run_tick(mut w: World2D, dt: f32, h: f32) {
         for di in 0..w.scratch.deltas.len() {
             w.scratch.prev_deltas[di] = w.scratch.deltas[di]
         }
+        clear_toi_scratch_2d(w.bodies.len(), mut w.scratch.toi_frac, mut w.scratch.toi_hits)
+        let toi_cap = cap_pairs_for_toi(w.bodies.len(), w.scratch.pairs.len())
         apply_bullet_toi_2d(
             mut w.bodies
             w.colliders
             w.scratch.places
-            w.scratch.deltas
+            mut w.scratch.deltas
+            mut w.scratch.toi_frac
+            mut w.scratch.toi_hits
+            mut w.scratch.contacts
+            mut w.scratch.links
+            mut w.scratch.contact_rows
+            toi_cap
             config
             mut w.ledger
             record
@@ -563,7 +576,7 @@ priv fn run_tick(mut w: World2D, dt: f32, h: f32) {
             mut w.event_seq
             h
         )
-        integrate_deltas(mut w.bodies, mut w.scratch.deltas, h)
+        integrate_deltas_with_toi(mut w.bodies, mut w.scratch.deltas, w.scratch.toi_frac, h)
         clamp_swept_centers(
             w.scratch.contacts
             w.scratch.links
@@ -732,33 +745,31 @@ priv fn order_pairs(pairs: Vec<BodyPair>, colliders: ColliderRow.SoA, mut out: V
 /// Minkowski-difference `cross_core`. Sensors NEVER produce speculative contacts.
 /// Approaching solid pairs generate contacts ONLY when their full-tick sweep genuinely
 /// intersects, eliminating both fast-body tunneling and phantom edge-clearing hits.
-/// Returns true when a dynamic body strikes the vertical internal seam between two
-/// coplanar, abutting axis-aligned static box floor tiles (suppressing phantom snags).
-priv fn is_coplanar_tile_seam_2d(
+/// Filters contacts against abutting coplanar axis-aligned static box floor tiles:
+/// - Returns `true` to discard horizontal side-face snags at an internal seam.
+/// - Projects any top/corner seam contact normal with residual horizontal `nx` strictly onto
+///   the shared coplanar surface normal `(0, tile_up_y)` so frictionless rolling has zero drag (M7).
+priv fn filter_coplanar_tile_manifold_2d(
     ia: u64
     ib: u64
-    m: RawManifold
+    mut m: RawManifold
     places: Vec<Placement>
     c: ColliderRow.SoA.View
     margin: f32
     contact_x: f32
     dyn_y: f32
 ) -> bool {
-    // Normal points A -> B. Must be predominantly horizontal (side face snag).
-    if m.ny.abs() >= 0.35 || m.nx.abs() <= 0.7 {
-        return false
-    }
     let dyn_idx: u64 = 0
     let tile_idx: u64 = 0
-    let tile_side_x: f32 = 0.0
+    let tile_up_y: f32 = 0.0
     if c.kind[ia] == .Static && c.kind[ib] == .Dynamic {
         tile_idx = ia
         dyn_idx = ib
-        tile_side_x = if m.nx > 0.0 { 1.0 } else { -1.0 }
+        tile_up_y = 1.0
     } else if c.kind[ib] == .Static && c.kind[ia] == .Dynamic {
         tile_idx = ib
         dyn_idx = ia
-        tile_side_x = if m.nx < 0.0 { 1.0 } else { -1.0 }
+        tile_up_y = -1.0
     } else {
         return false
     }
@@ -773,9 +784,7 @@ priv fn is_coplanar_tile_seam_2d(
         return false
     }
     let top_y = tp.y + thh
-    let seam_x = tp.x + tile_side_x * thw
-    // Dynamic body must actually be riding along the top surface (within shallow slop),
-    // and the contact point must lie right at the abutting tile seam.
+    // Dynamic body must be riding along the top surface (within shallow slop).
     let d_half_h = match c.shape[dyn_idx] {
         .Box { half_h, .. } => half_h
         .Circle { radius } => radius
@@ -785,11 +794,18 @@ priv fn is_coplanar_tile_seam_2d(
         return false
     }
     let seam_eps = 2.0 * margin + 1e-3
-    if (contact_x - seam_x).abs() > seam_eps + 0.02 {
+    let left_edge = tp.x - thw
+    let right_edge = tp.x + thw
+    let side_x: f32 = if (contact_x - right_edge).abs() <= seam_eps + 0.02 {
+        1.0
+    } else if (contact_x - left_edge).abs() <= seam_eps + 0.02 {
+        -1.0
+    } else {
         return false
     }
+    let seam_x = tp.x + side_x * thw
     let n = places.len()
-    for k in 0..n {
+    let has_neighbor = for k in 0..n {
         if k == tile_idx || c.kind[k] != .Static || c.sensor[k] {
             continue
         }
@@ -804,10 +820,24 @@ priv fn is_coplanar_tile_seam_2d(
         if (o_top - top_y).abs() > seam_eps {
             continue
         }
-        let o_edge = op.x - tile_side_x * ohw
+        let o_edge = op.x - side_x * ohw
         if (o_edge - seam_x).abs() <= seam_eps {
-            return true
+            break true
         }
+    } else {
+        false
+    }
+    if !has_neighbor {
+        return false
+    }
+    // Horizontal side snag between coplanar tiles: discard completely.
+    if m.ny.abs() < 0.35 && m.nx.abs() > 0.7 {
+        return true
+    }
+    // Top/corner hit at the shared seam with residual horizontal `nx`: project onto shared (0, ±1) normal.
+    if m.ny * tile_up_y > 0.0 && m.nx.abs() > 1e-6 {
+        m.nx = 0.0
+        m.ny = tile_up_y
     }
     false
 }
@@ -844,7 +874,7 @@ priv fn build_contacts_swept(
         let discrete = collide_shapes(sa, pa, sb, pb, margin)
         if discrete.count > 0 {
             let dyn_y = if c.kind[ia] == .Dynamic { pa.y } else { pb.y }
-            if is_coplanar_tile_seam_2d(ia, ib, discrete, places, c, margin, pa.x + discrete.points[0].x, dyn_y) {
+            if filter_coplanar_tile_manifold_2d(ia, ib, mut discrete, places, c, margin, pa.x + discrete.points[0].x, dyn_y) {
                 continue
             }
             contacts.push(ContactManifold2D {
@@ -862,7 +892,9 @@ priv fn build_contacts_swept(
         }
         // Separated at tick start: sensors are NEVER pre-marked touched; they are evaluated
         // against actual post-solid substep trajectories in `evaluate_substep_sensors`.
-        if sensor {
+        // Separated `is_bullet` pairs are owned exclusively by `apply_bullet_toi_2d` so they
+        // never get speculatively throttled or double-emit ContactBegan/Impact events (M1/M2).
+        if sensor || c.is_bullet[ia] || c.is_bullet[ib] {
             continue
         }
         // Sweep A relative to B over full-tick semi-implicit Euler displacement
@@ -915,7 +947,7 @@ priv fn build_contacts_swept(
             continue
         }
         let dyn_y_hit = if c.kind[ia] == .Dynamic { pa_hit.y } else { pb_hit.y }
-        if is_coplanar_tile_seam_2d(ia, ib, raw_hit, places, c, margin, pa_hit.x + raw_hit.points[0].x, dyn_y_hit) {
+        if filter_coplanar_tile_manifold_2d(ia, ib, mut raw_hit, places, c, margin, pa_hit.x + raw_hit.points[0].x, dyn_y_hit) {
             continue
         }
         let p0 = raw_hit.points[0]
@@ -1527,7 +1559,7 @@ priv fn activate_substep_pairs(
         let discrete = collide_shapes(sa, pa, sb, pb, margin)
         if discrete.count > 0 {
             let dyn_y = if c.kind[ia] == .Dynamic { pa.y } else { pb.y }
-            if is_coplanar_tile_seam_2d(ia, ib, discrete, places, c, margin, pa.x + discrete.points[0].x, dyn_y) {
+            if filter_coplanar_tile_manifold_2d(ia, ib, mut discrete, places, c, margin, pa.x + discrete.points[0].x, dyn_y) {
                 continue
             }
             let bw = bodies.view_of_mut()
@@ -1552,6 +1584,10 @@ priv fn activate_substep_pairs(
             activated = true
             continue
         }
+        // Separated `is_bullet` pairs are owned exclusively by `apply_bullet_toi_2d` (M1/M2).
+        if c.is_bullet[ia] || c.is_bullet[ib] {
+            continue
+        }
         let rdx = (vax - vbx).to_f64() * h.to_f64()
         let rdy = (vay - vby).to_f64() * h.to_f64()
         let linear_hit = false
@@ -1567,7 +1603,7 @@ priv fn activate_substep_pairs(
                     let pb_hit = Placement { x: pb.x + vbx * h * t_hit, y: pb.y + vby * h * t_hit, c: pb.c, s: pb.s }
                     let raw_hit = collide_shapes_speculative(sa, pa_hit, sb, pb_hit, margin, std.f32.max(margin, 1e-3))
                     if raw_hit.count > 0 {
-                        if is_coplanar_tile_seam_2d(ia, ib, raw_hit, places, c, margin, pa_hit.x + raw_hit.points[0].x, if c.kind[ia] == .Dynamic { pa_hit.y } else { pb_hit.y }) {
+                        if filter_coplanar_tile_manifold_2d(ia, ib, mut raw_hit, places, c, margin, pa_hit.x + raw_hit.points[0].x, if c.kind[ia] == .Dynamic { pa_hit.y } else { pb_hit.y }) {
                             continue
                         }
                         let bw = bodies.view_of_mut()
@@ -1870,14 +1906,120 @@ priv fn evaluate_substep_sensors(
     }
 }
 
-/// Wires Catto bilateral advancement TOI directly into live `World2D` substeps for
-/// `is_bullet` bodies (handling high-speed head-on bullets and thin spinning plates).
-/// Returns immediately when no awake `is_bullet` body exists, keeping normal scenes untouched.
+priv const MAX_TOI_EVENTS_PER_BODY_2D: u32 = 8
+
+priv fn cap_pairs_for_toi(bodies: u64, pairs: u64) -> u64 {
+    let all_pairs = if bodies > 1 && bodies <= 512 { bodies * (bodies - 1) / 2 } else { bodies * 32 }
+    let base = if pairs * 2 > all_pairs { pairs * 2 } else { all_pairs }
+    let extra = if bodies * 4 < 512 { bodies * 4 } else { 512 }
+    base + extra
+}
+
+priv fn clear_toi_scratch_2d(n: u64, mut toi_frac: Vec<f32>, mut toi_hits: Vec<u32>) {
+    toi_frac.clear()
+    toi_hits.clear()
+    for _ in 0..n {
+        toi_frac.push(0.0)
+        toi_hits.push(0)
+    }
+}
+
+priv fn has_contact_pair_2d(contacts: Vec<ContactManifold2D>, a: core.EntityId, b: core.EntityId) -> bool {
+    for m in contacts {
+        if m.body_a == a && m.body_b == b {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_impact_event_2d(events: Vec<PhysicsEvent2D>, a: core.EntityId, b: core.EntityId) -> bool {
+    for ev in events {
+        if ev is .Impact { body_a, body_b, .. } {
+            if body_a == a && body_b == b {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn insert_toi_contact_2d(
+    mut contacts: Vec<ContactManifold2D>
+    mut links: Vec<ContactLink>
+    mut rows: Vec<ContactRow>
+    max_contacts: u64
+    ia: u64
+    ib: u64
+    a: core.EntityId
+    b: core.EntityId
+    px: f32
+    py: f32
+    nx: f32
+    ny: f32
+) {
+    if contacts.len() >= max_contacts {
+        return
+    }
+    let at: u64 = 0
+    while at < contacts.len()
+        && (contacts[at].body_a.slot < a.slot
+            || (contacts[at].body_a.slot == a.slot && contacts[at].body_b.slot < b.slot))
+    {
+        at += 1
+    }
+    if at < contacts.len() && contacts[at].body_a == a && contacts[at].body_b == b {
+        links[at].touched = true
+        return
+    }
+    for r in mut rows {
+        if r.contact >= at {
+            r.contact += 1
+        }
+    }
+    let pt = ContactPoint2D {
+        world_x: px, world_y: py, normal_x: nx, normal_y: ny
+        penetration: 0.0, feature_id: 0xFFFF0000
+        normal_impulse: 0.0, tangent_impulse: 0.0
+    }
+    let zero_pt = ContactPoint2D {
+        world_x: 0.0, world_y: 0.0, normal_x: 0.0, normal_y: 0.0
+        penetration: 0.0, feature_id: 0
+        normal_impulse: 0.0, tangent_impulse: 0.0
+    }
+    let m = ContactManifold2D { body_a: a, body_b: b, sensor: false, count: 1, points: [pt, zero_pt] }
+    let l = ContactLink { ia, ib, began: false, swept: false, touched: true }
+    let tail = contacts.len()
+    contacts.push(m.clone())
+    while tail > at {
+        contacts[tail] = contacts[tail - 1]
+        tail -= 1
+    }
+    contacts[at] = m
+    let ltail = links.len()
+    links.push(l)
+    while ltail > at {
+        links[ltail] = links[ltail - 1]
+        ltail -= 1
+    }
+    links[at] = l
+}
+
+/// Chronological Catto bilateral advancement TOI solver for `is_bullet` 2D bodies (M1/M2):
+/// advances participating bodies to exact `toi`, resolves the angular-aware impulse at `toi`,
+/// leaves only `(1 - toi) * h` for `integrate_deltas`, persists the contact pair so
+/// `reconcile_contact_events` emits exactly one `ContactBegan`, and deduplicates `Impact`.
 priv fn apply_bullet_toi_2d(
     mut bodies: BodyRow.SoA
     colliders: ColliderRow.SoA
     places: Vec<Placement>
-    deltas: Vec<PoseDelta>
+    mut deltas: Vec<PoseDelta>
+    mut toi_frac: Vec<f32>
+    mut toi_hits: Vec<u32>
+    mut contacts: Vec<ContactManifold2D>
+    mut links: Vec<ContactLink>
+    mut rows: Vec<ContactRow>
+    max_contacts: u64
     config: WorldConfig2D
     mut ledger: CausalLedger
     record: bool
@@ -1900,131 +2042,213 @@ priv fn apply_bullet_toi_2d(
         return
     }
     let slop = std.f32.max(config.penetration_slop, 1e-4)
-    for i in 0..n {
-        if c.sensor[i] {
+    let max_iters = n * MAX_TOI_EVENTS_PER_BODY_2D.to_u64() + 1
+
+    for _ in 0..max_iters {
+        let best_t: f32 = 2.0
+        let best_i: u64 = 0
+        let best_j: u64 = 0
+        let best_sa: u32 = 0xFFFFFFFF
+        let best_sb: u32 = 0xFFFFFFFF
+        let best_nx: f32 = 0.0
+        let best_ny: f32 = 1.0
+        let best_px: f32 = 0.0
+        let best_py: f32 = 0.0
+        let best_vn: f32 = 0.0
+
+        for i in 0..n {
+            if c.sensor[i] || (c.kind[i] == .Dynamic && toi_hits[i] >= MAX_TOI_EVENTS_PER_BODY_2D) {
+                continue
+            }
+            for j in (i + 1)..n {
+                if c.sensor[j] || (c.kind[j] == .Dynamic && toi_hits[j] >= MAX_TOI_EVENTS_PER_BODY_2D) {
+                    continue
+                }
+                if !c.is_bullet[i] && !c.is_bullet[j] {
+                    continue
+                }
+                if c.kind[i] != .Dynamic && c.kind[j] != .Dynamic {
+                    continue
+                }
+                if (c.layer[i] & c.mask[j]) == 0 || (c.layer[j] & c.mask[i]) == 0 {
+                    continue
+                }
+                let (ev_a, ev_b) = if c.entity[i].slot < c.entity[j].slot {
+                    (c.entity[i], c.entity[j])
+                } else {
+                    (c.entity[j], c.entity[i])
+                }
+                if has_contact_pair_2d(contacts, ev_a, ev_b) {
+                    continue
+                }
+                let t_base = std.f32.max(toi_frac[i], toi_frac[j])
+                let rem_h = (1.0 - t_base) * h
+                if rem_h <= 1e-6 {
+                    continue
+                }
+                let skip_i = (t_base - toi_frac[i]) * h
+                let skip_j = (t_base - toi_frac[j]) * h
+                let xi0 = places[i].x + deltas[i].x + (if c.kind[i] != .Static { b.vel_x[i] * skip_i } else { 0.0 })
+                let yi0 = places[i].y + deltas[i].y + (if c.kind[i] != .Static { b.vel_y[i] * skip_i } else { 0.0 })
+                let ai0 = b.angle[i] + deltas[i].angle + (if c.kind[i] != .Static { b.ang_vel[i] * skip_i } else { 0.0 })
+                let xj0 = places[j].x + deltas[j].x + (if c.kind[j] != .Static { b.vel_x[j] * skip_j } else { 0.0 })
+                let yj0 = places[j].y + deltas[j].y + (if c.kind[j] != .Static { b.vel_y[j] * skip_j } else { 0.0 })
+                let aj0 = b.angle[j] + deltas[j].angle + (if c.kind[j] != .Static { b.ang_vel[j] * skip_j } else { 0.0 })
+                let sw_i = Sweep2D {
+                    c0x: xi0, c0y: yi0
+                    c1x: xi0 + (if c.kind[i] != .Static { b.vel_x[i] * rem_h } else { 0.0 })
+                    c1y: yi0 + (if c.kind[i] != .Static { b.vel_y[i] * rem_h } else { 0.0 })
+                    a0: ai0, a1: ai0 + (if c.kind[i] != .Static { b.ang_vel[i] * rem_h } else { 0.0 })
+                }
+                let sw_j = Sweep2D {
+                    c0x: xj0, c0y: yj0
+                    c1x: xj0 + (if c.kind[j] != .Static { b.vel_x[j] * rem_h } else { 0.0 })
+                    c1y: yj0 + (if c.kind[j] != .Static { b.vel_y[j] * rem_h } else { 0.0 })
+                    a0: aj0, a1: aj0 + (if c.kind[j] != .Static { b.ang_vel[j] * rem_h } else { 0.0 })
+                }
+                let hit = compute_toi2d_with_core_fallback(ToiInput2D {
+                    shape_a: c.shape[i]
+                    shape_b: c.shape[j]
+                    sweep_a: sw_i
+                    sweep_b: sw_j
+                    max_fraction: 1.0
+                    slop
+                })
+                if hit.state != .Touching && hit.state != .Overlapped {
+                    continue
+                }
+                let t_loc = clamp_f32(hit.fraction, 0.0, 1.0)
+                let t_glob = t_base + (1.0 - t_base) * t_loc
+                if t_glob > best_t {
+                    continue
+                }
+                let pxi = sw_i.c0x + (sw_i.c1x - sw_i.c0x) * t_loc
+                let pyi = sw_i.c0y + (sw_i.c1y - sw_i.c0y) * t_loc
+                let pxj = sw_j.c0x + (sw_j.c1x - sw_j.c0x) * t_loc
+                let pyj = sw_j.c0y + (sw_j.c1y - sw_j.c0y) * t_loc
+                let rax = hit.point_x - pxi
+                let ray = hit.point_y - pyi
+                let rbx = hit.point_x - pxj
+                let rby = hit.point_y - pyj
+                let vax = b.vel_x[i] - b.ang_vel[i] * ray
+                let vay = b.vel_y[i] + b.ang_vel[i] * rax
+                let vbx = b.vel_x[j] - b.ang_vel[j] * rby
+                let vby = b.vel_y[j] + b.ang_vel[j] * rbx
+                let vn = (vbx - vax) * hit.normal_x + (vby - vay) * hit.normal_y
+                if vn >= 0.0 {
+                    continue
+                }
+                let sa = ev_a.slot
+                let sb = ev_b.slot
+                let earlier = t_glob < best_t
+                    || (t_glob == best_t && (sa < best_sa || (sa == best_sa && sb < best_sb)))
+                if earlier {
+                    best_t = t_glob
+                    best_i = i
+                    best_j = j
+                    best_sa = sa
+                    best_sb = sb
+                    best_nx = hit.normal_x
+                    best_ny = hit.normal_y
+                    best_px = hit.point_x
+                    best_py = hit.point_y
+                    best_vn = vn
+                }
+            }
+        }
+        if best_t > 1.0 {
+            break
+        }
+        let i = best_i
+        let j = best_j
+        let dt_i = (best_t - toi_frac[i]) * h
+        let dt_j = (best_t - toi_frac[j]) * h
+        if c.kind[i] != .Static && dt_i > 0.0 {
+            deltas[i] = PoseDelta {
+                x: deltas[i].x + b.vel_x[i] * dt_i
+                y: deltas[i].y + b.vel_y[i] * dt_i
+                angle: deltas[i].angle + b.ang_vel[i] * dt_i
+            }
+            toi_frac[i] = best_t
+        }
+        if c.kind[j] != .Static && dt_j > 0.0 {
+            deltas[j] = PoseDelta {
+                x: deltas[j].x + b.vel_x[j] * dt_j
+                y: deltas[j].y + b.vel_y[j] * dt_j
+                angle: deltas[j].angle + b.ang_vel[j] * dt_j
+            }
+            toi_frac[j] = best_t
+        }
+        let pxi = places[i].x + deltas[i].x
+        let pyi = places[i].y + deltas[i].y
+        let pxj = places[j].x + deltas[j].x
+        let pyj = places[j].y + deltas[j].y
+        let rax = best_px - pxi
+        let ray = best_py - pyi
+        let rbx = best_px - pxj
+        let rby = best_py - pyj
+        let rna = rax * best_ny - ray * best_nx
+        let rnb = rbx * best_ny - rby * best_nx
+        let im_i = if c.kind[i] == .Dynamic { b.inv_mass[i] } else { 0.0 }
+        let im_j = if c.kind[j] == .Dynamic { b.inv_mass[j] } else { 0.0 }
+        let ii_i = if c.kind[i] == .Dynamic { b.inv_inertia[i] } else { 0.0 }
+        let ii_j = if c.kind[j] == .Dynamic { b.inv_inertia[j] } else { 0.0 }
+        let inv_eff = im_i + im_j + ii_i * rna * rna + ii_j * rnb * rnb
+        if inv_eff <= 0.0 {
             continue
         }
-        for j in (i + 1)..n {
-            if c.sensor[j] {
-                continue
+        let e = if -best_vn > config.restitution_threshold {
+            std.f32.max(b.restitution[i], b.restitution[j])
+        } else {
+            0.0
+        }
+        let j_imp = -(1.0 + e) * best_vn / inv_eff
+        if c.kind[i] == .Dynamic {
+            toi_hits[i] += 1
+            let dvx = -j_imp * best_nx * im_i
+            let dvy = -j_imp * best_ny * im_i
+            let dw = -j_imp * rna * ii_i
+            b.vel_x[i] += dvx
+            b.vel_y[i] += dvy
+            b.ang_vel[i] += dw
+            b.sleeping_flag[i] = false
+            b.sleep_timer[i] = 0.0
+            if record {
+                ledger_note(mut ledger, tick, c.entity[i], .Contact { other: c.entity[j] }, dvx, dvy, dw)
             }
-            if !c.is_bullet[i] && !c.is_bullet[j] {
-                continue
+        }
+        if c.kind[j] == .Dynamic {
+            toi_hits[j] += 1
+            let dvx = j_imp * best_nx * im_j
+            let dvy = j_imp * best_ny * im_j
+            let dw = j_imp * rnb * ii_j
+            b.vel_x[j] += dvx
+            b.vel_y[j] += dvy
+            b.ang_vel[j] += dw
+            b.sleeping_flag[j] = false
+            b.sleep_timer[j] = 0.0
+            if record {
+                ledger_note(mut ledger, tick, c.entity[j], .Contact { other: c.entity[i] }, dvx, dvy, dw)
             }
-            if c.kind[i] != .Dynamic && c.kind[j] != .Dynamic {
-                continue
-            }
-            if (c.layer[i] & c.mask[j]) == 0 || (c.layer[j] & c.mask[i]) == 0 {
-                continue
-            }
-            let xi0 = places[i].x + deltas[i].x
-            let yi0 = places[i].y + deltas[i].y
-            let ai0 = b.angle[i] + deltas[i].angle
-            let xj0 = places[j].x + deltas[j].x
-            let yj0 = places[j].y + deltas[j].y
-            let aj0 = b.angle[j] + deltas[j].angle
-            let sw_i = Sweep2D {
-                c0x: xi0, c0y: yi0
-                c1x: xi0 + b.vel_x[i] * h, c1y: yi0 + b.vel_y[i] * h
-                a0: ai0, a1: ai0 + b.ang_vel[i] * h
-            }
-            let sw_j = Sweep2D {
-                c0x: xj0, c0y: yj0
-                c1x: xj0 + b.vel_x[j] * h, c1y: yj0 + b.vel_y[j] * h
-                a0: aj0, a1: aj0 + b.ang_vel[j] * h
-            }
-            let hit = compute_toi2d_with_core_fallback(ToiInput2D {
-                shape_a: c.shape[i]
-                shape_b: c.shape[j]
-                sweep_a: sw_i
-                sweep_b: sw_j
-                max_fraction: 1.0
-                slop
+        }
+        let (ia_ord, ib_ord, ev_a, ev_b, sa_surf, sb_surf, nx_ord, ny_ord) = if c.entity[i].slot < c.entity[j].slot {
+            (i, j, c.entity[i], c.entity[j], c.surface[i], c.surface[j], best_nx, best_ny)
+        } else {
+            (j, i, c.entity[j], c.entity[i], c.surface[j], c.surface[i], -best_nx, -best_ny)
+        }
+        insert_toi_contact_2d(mut contacts, mut links, mut rows, max_contacts, ia_ord, ib_ord, ev_a, ev_b, best_px, best_py, nx_ord, ny_ord)
+        if !has_impact_event_2d(events, ev_a, ev_b) && -best_vn >= config.impact_speed_threshold && j_imp > 0.0 {
+            let occ_i = next_occurrence(tick, mut event_seq)
+            events.push(.Impact {
+                occurrence: occ_i
+                body_a: ev_a
+                body_b: ev_b
+                surface_a: sa_surf
+                surface_b: sb_surf
+                normal_impulse: j_imp
+                world_x: best_px
+                world_y: best_py
             })
-            if hit.state != .Touching && hit.state != .Overlapped {
-                continue
-            }
-            let t = clamp_f32(hit.fraction, 0.0, 1.0)
-            let pxi = sw_i.c0x + (sw_i.c1x - sw_i.c0x) * t
-            let pyi = sw_i.c0y + (sw_i.c1y - sw_i.c0y) * t
-            let pxj = sw_j.c0x + (sw_j.c1x - sw_j.c0x) * t
-            let pyj = sw_j.c0y + (sw_j.c1y - sw_j.c0y) * t
-            let rax = hit.point_x - pxi
-            let ray = hit.point_y - pyi
-            let rbx = hit.point_x - pxj
-            let rby = hit.point_y - pyj
-            let vax = b.vel_x[i] - b.ang_vel[i] * ray
-            let vay = b.vel_y[i] + b.ang_vel[i] * rax
-            let vbx = b.vel_x[j] - b.ang_vel[j] * rby
-            let vby = b.vel_y[j] + b.ang_vel[j] * rbx
-            let nx = hit.normal_x
-            let ny = hit.normal_y
-            let vn = (vbx - vax) * nx + (vby - vay) * ny
-            if vn >= 0.0 {
-                continue
-            }
-            let rna = rax * ny - ray * nx
-            let rnb = rbx * ny - rby * nx
-            let im_i = if c.kind[i] == .Dynamic { b.inv_mass[i] } else { 0.0 }
-            let im_j = if c.kind[j] == .Dynamic { b.inv_mass[j] } else { 0.0 }
-            let ii_i = if c.kind[i] == .Dynamic { b.inv_inertia[i] } else { 0.0 }
-            let ii_j = if c.kind[j] == .Dynamic { b.inv_inertia[j] } else { 0.0 }
-            let inv_eff = im_i + im_j + ii_i * rna * rna + ii_j * rnb * rnb
-            if inv_eff <= 0.0 {
-                continue
-            }
-            let e = if -vn > config.restitution_threshold {
-                std.f32.max(b.restitution[i], b.restitution[j])
-            } else {
-                0.0
-            }
-            let j_imp = -(1.0 + e) * vn / inv_eff
-            if c.kind[i] == .Dynamic {
-                let dvx = -j_imp * nx * im_i
-                let dvy = -j_imp * ny * im_i
-                let dw = -j_imp * rna * ii_i
-                b.vel_x[i] += dvx
-                b.vel_y[i] += dvy
-                b.ang_vel[i] += dw
-                b.sleeping_flag[i] = false
-                b.sleep_timer[i] = 0.0
-                if record {
-                    ledger_note(mut ledger, tick, c.entity[i], .Contact { other: c.entity[j] }, dvx, dvy, dw)
-                }
-            }
-            if c.kind[j] == .Dynamic {
-                let dvx = j_imp * nx * im_j
-                let dvy = j_imp * ny * im_j
-                let dw = j_imp * rnb * ii_j
-                b.vel_x[j] += dvx
-                b.vel_y[j] += dvy
-                b.ang_vel[j] += dw
-                b.sleeping_flag[j] = false
-                b.sleep_timer[j] = 0.0
-                if record {
-                    ledger_note(mut ledger, tick, c.entity[j], .Contact { other: c.entity[i] }, dvx, dvy, dw)
-                }
-            }
-            let (ev_a, ev_b, sa_surf, sb_surf) = if c.entity[i].slot < c.entity[j].slot {
-                (c.entity[i], c.entity[j], c.surface[i], c.surface[j])
-            } else {
-                (c.entity[j], c.entity[i], c.surface[j], c.surface[i])
-            }
-            let occ_b = next_occurrence(tick, mut event_seq)
-            events.push(.ContactBegan { occurrence: occ_b, body_a: ev_a, body_b: ev_b, sensor: false })
-            if -vn >= config.impact_speed_threshold && j_imp > 0.0 {
-                let occ_i = next_occurrence(tick, mut event_seq)
-                events.push(.Impact {
-                    occurrence: occ_i
-                    body_a: ev_a
-                    body_b: ev_b
-                    surface_a: sa_surf
-                    surface_b: sb_surf
-                    normal_impulse: j_imp
-                    world_x: hit.point_x
-                    world_y: hit.point_y
-                })
-            }
         }
     }
 }
@@ -3356,6 +3580,26 @@ priv fn integrate_deltas(mut bodies: BodyRow.SoA, mut deltas: Vec<PoseDelta>, h:
         deltas[i] = PoseDelta {
             x: deltas[i].x + b.vel_x[i] * h
             y: deltas[i].y + b.vel_y[i] * h
+            angle: deltas[i].angle + d_angle
+        }
+    }
+}
+
+priv fn integrate_deltas_with_toi(mut bodies: BodyRow.SoA, mut deltas: Vec<PoseDelta>, toi_frac: Vec<f32>, h: f32) {
+    let n = bodies.len()
+    let b = bodies.view_of()
+    for i in 0..n {
+        if b.sleeping_flag[i] {
+            continue
+        }
+        let rem_h = (1.0 - toi_frac[i]) * h
+        if rem_h <= 0.0 {
+            continue
+        }
+        let d_angle = clamp_f32(b.ang_vel[i] * rem_h, -MAX_ROTATION_PER_SUBSTEP, MAX_ROTATION_PER_SUBSTEP)
+        deltas[i] = PoseDelta {
+            x: deltas[i].x + b.vel_x[i] * rem_h
+            y: deltas[i].y + b.vel_y[i] * rem_h
             angle: deltas[i].angle + d_angle
         }
     }
