@@ -1,0 +1,786 @@
+// Forward HDR renderer. The depth, color and diagnostic paths consume the same prepared draws.
+namespace draw
+
+@derive(Copy)
+pub struct LocalLight3D {
+    pub kind_spot: bool = false
+    pub pos: math.Vec3
+    pub dir: math.Vec3 = math.Vec3 { x: 0.0, y: -1.0, z: 0.0 }
+    pub color: [f32; 3] = [1.0, 1.0, 1.0]
+    pub intensity: f32 = 1.0
+    pub range: f32 = 5.0
+    pub inner_cone_deg: f32 = 20.0
+    pub outer_cone_deg: f32 = 35.0
+    pub casts_shadow: bool = false
+}
+
+pub struct PbrItem3D {
+    pub mesh_index: u64
+    pub material_index: u64
+    pub model: math.Mat4
+    pub object_id: u32 = 0
+    pub cast_shadow: bool = true
+}
+
+pub struct PbrSkinnedItem3D {
+    pub skinned_mesh_index: u64
+    pub material_index: u64
+    pub model: math.Mat4
+    /// Matrix index, relative to the start of the frame's joint_matrices.
+    pub palette_offset: u32
+    pub object_id: u32 = 0
+    pub cast_shadow: bool = true
+}
+
+pub struct PbrSceneDesc {
+    pub camera: Camera3D
+    pub sky: SkyParams = SkyParams.default_courtyard()
+    pub sun_intensity: f32 = 2.2
+    pub sun_color: [f32; 3] = [1.0, 0.88, 0.68]
+    pub fog_color: [f32; 3] = [0.78, 0.72, 0.64]
+    pub local_lights: Vec<LocalLight3D> = []
+    pub settings: core.RenderSettings = core.RenderSettings.full()
+    pub ibl_strength: f32 = 1.0
+}
+
+pub struct PbrCaptureResult {
+    pub width: u32
+    pub height: u32
+    pub rgba8: Vec<u8>
+    pub hdr_rgba16f: Vec<u8>
+}
+
+pub struct VisibilityBuffer {
+    pub width: u32
+    pub height: u32
+    pub object_ids: Vec<u32>
+    pub depths: Vec<f32>
+}
+
+@derive(Copy)
+priv struct PbrVariants {
+    rigid: SidedPipelines
+    skinned: SidedPipelines
+}
+
+priv fn PbrVariants.release(p: PbrVariants, dev: DeviceHandle) needs { Gpu } {
+    release_sides(p.rigid, dev)
+    release_sides(p.skinned, dev)
+}
+
+priv struct PbrPrograms {
+    depth: PbrVariants
+    cutout: PbrVariants
+    opaque: PbrVariants
+    alpha: PbrVariants
+    ids: Option<PbrVariants>
+    masked_ids: Option<PbrVariants>
+    sky: PipelineHandle
+    ssao: PipelineHandle
+    blur: PipelineHandle
+}
+
+priv fn PbrPrograms.release(p: PbrPrograms, dev: DeviceHandle) needs { Gpu } {
+    for v in [p.depth, p.cutout, p.opaque, p.alpha] { v.release(dev) }
+    if p.ids is .Some(v) { v.release(dev) }
+    if p.masked_ids is .Some(v) { v.release(dev) }
+    for pipe in [p.sky, p.ssao, p.blur] { Gpu.release_pipeline(dev, pipe) }
+}
+
+@derive(Copy)
+priv struct PbrTargets {
+    main_depth: TextureHandle
+    ssao_raw: TextureHandle
+    ssao_tmp: TextureHandle
+    ssao_blurred: TextureHandle
+}
+
+priv fn PbrTargets.release(t: PbrTargets, dev: DeviceHandle) needs { Gpu } {
+    release_textures(dev, [t.main_depth, t.ssao_raw, t.ssao_tmp, t.ssao_blurred])
+}
+
+priv struct PreparedPbrDraw {
+    mesh: UploadedMesh
+    item: PbrItem3D
+    mvp: [f32; 16]
+    palette: Option<u32>
+    distance: f32
+}
+
+pub struct PbrRenderer3D {
+    priv dev: DeviceHandle
+    priv format: TextureFormat
+    priv overlay: Renderer2D
+    priv programs: PbrPrograms
+    priv targets: PbrTargets
+    priv post: PostPipeline
+    priv particles_additive: ParticleRenderer
+    priv particles_alpha: ParticleRenderer
+    priv shadow_sun: TextureHandle
+    priv shadow_spot: TextureHandle
+    priv ibl: SkyIbl
+    priv textures: Vec<GpuTextureSlot>
+    priv materials: Vec<PbrMaterialGpu> = []
+    priv meshes: Vec<UploadedMesh> = []
+    priv skinned_meshes: Vec<SkinnedMesh> = []
+    priv palette: PaletteBuffer
+    priv palette_bytes: Vec<u8> = []
+    priv solid: Vec<PreparedPbrDraw> = []
+    priv translucent: Vec<PreparedPbrDraw> = []
+    pub width: u32
+    pub height: u32
+    pub presented_frames: u64 = 0
+    pub pso_tracker: PsoCacheTracker
+    pub last_frame: FrameTelemetry = FrameTelemetry {}
+}
+
+priv const PBR_VS: u64 = 25
+priv const PBR_FS: u64 = 26
+priv const SKINNED_PBR_VS: u64 = 27
+priv const CUTOUT_VS: u64 = 28
+priv const CUTOUT_FS: u64 = 29
+priv const SKINNED_CUTOUT_VS: u64 = 30
+priv const SKY_FS: u64 = 32
+priv const SSAO_FS: u64 = 37
+priv const BLUR_FS: u64 = 38
+priv const MASK_ID_VS: u64 = 41
+priv const MASK_ID_FS: u64 = 42
+priv const SKINNED_MASK_ID_VS: u64 = 43
+
+priv fn pbr_sides(dev: DeviceHandle, mut tracker: PsoCacheTracker, set: CookedShaderSet,
+    entry: u64, fs: ShaderHandle, fragment: u64, blend: BlendMode) -> SidedPipelines needs { Gpu } fails { GpuError } {
+    let vs = stage_from(dev, set, entry)?
+    defer Gpu.release_shader(dev, vs)
+    let lit = fragment == PBR_FS
+    let ids = fragment == ID_VS + 1 || fragment == MASK_ID_FS
+    let skinned = storage_count(entry) > 0
+    let attrs: Vec<VertexAttr> = [attr(0, .Float3, 0)]
+    if lit {
+        attrs.push(attr(1, .Float3, 12))
+        attrs.push(attr(2, .Float2, 24))
+        attrs.push(attr(3, .Float4, 32))
+    } else if fragment == CUTOUT_FS || fragment == MASK_ID_FS {
+        attrs.push(attr(1, .Float2, 24))
+    }
+    if skinned {
+        let next = attrs.len().to_u32()
+        attrs.push(attr(next, .Uint4, 48))
+        attrs.push(attr(next + 1, .Float4, 64))
+    }
+    // The same unbiased depth PSO serves all three depth maps. Shadow comparisons
+    // apply their bias in PCF, so camera depth and the lit pass agree exactly.
+    let desc = GraphicsPipelineDesc {
+        vertex_shader: vs, fragment_shader: fs
+        vertex_buffers: [VertexBufferLayout { slot: 0, pitch: if skinned { 80 } else { 48 } }]
+        vertex_attrs: move attrs, primitive: .TriangleList, cull_mode: .Back, front_face: .CounterClockwise
+        has_color: lit || ids, color_format: if ids { .R32Uint } else { .Rgba16Float }, blend_mode: blend
+        has_depth: true, depth_format: .D32Float, depth_test: true, depth_write: !lit
+        depth_compare: if lit { .LessOrEqual } else { .Less }
+    }
+    let single = create_tracked_pipeline(dev, mut tracker, desc, entry)?
+    errdefer Gpu.release_pipeline(dev, single)
+    desc.cull_mode = .None
+    let double = create_tracked_pipeline(dev, mut tracker, desc, entry)?
+    SidedPipelines { single, double }
+}
+
+priv fn pbr_variants(dev: DeviceHandle, mut tracker: PsoCacheTracker, set: CookedShaderSet,
+    entry: u64, skin_entry: u64, fragment: u64, blend: BlendMode) -> PbrVariants needs { Gpu } fails { GpuError } {
+    let fs = stage_from(dev, set, fragment)?
+    defer Gpu.release_shader(dev, fs)
+    let rigid = pbr_sides(dev, mut tracker, set, entry, fs, fragment, blend)?
+    errdefer release_sides(rigid, dev)
+    let skinned = pbr_sides(dev, mut tracker, set, skin_entry, fs, fragment, blend)?
+    PbrVariants { rigid, skinned }
+}
+
+priv fn pbr_programs(dev: DeviceHandle, mut tracker: PsoCacheTracker, base: CookedShaderSet,
+    graphics: CookedShaderSet, diagnostic: CookedShaderSet, lab: bool) -> PbrPrograms needs { Gpu } fails { GpuError } {
+    let depth = pbr_variants(dev, mut tracker, base, SHADOW_VS, SKINNED_SHADOW_VS, SHADOW_VS + 1, .None)?
+    errdefer depth.release(dev)
+    let cutout = pbr_variants(dev, mut tracker, graphics, CUTOUT_VS, SKINNED_CUTOUT_VS, CUTOUT_FS, .None)?
+    errdefer cutout.release(dev)
+    let opaque = pbr_variants(dev, mut tracker, graphics, PBR_VS, SKINNED_PBR_VS, PBR_FS, .None)?
+    errdefer opaque.release(dev)
+    let alpha = pbr_variants(dev, mut tracker, graphics, PBR_VS, SKINNED_PBR_VS, PBR_FS, .AlphaStraight)?
+    errdefer alpha.release(dev)
+    let ids: Option<PbrVariants> = if lab {
+        .Some(pbr_variants(dev, mut tracker, base, ID_VS, SKINNED_ID_VS, ID_VS + 1, .None)?)
+    } else { .None }
+    errdefer { if ids is .Some(v) { v.release(dev) } }
+    let masked_ids: Option<PbrVariants> = if lab {
+        .Some(pbr_variants(dev, mut tracker, diagnostic, MASK_ID_VS, SKINNED_MASK_ID_VS, MASK_ID_FS, .None)?)
+    } else { .None }
+    errdefer { if masked_ids is .Some(v) { v.release(dev) } }
+    let vs = stage_from(dev, graphics, FULLSCREEN_VS)?
+    defer Gpu.release_shader(dev, vs)
+    let ssao = post_program(dev, mut tracker, graphics, vs, SSAO_FS, .R8Unorm, .None)?
+    errdefer Gpu.release_pipeline(dev, ssao)
+    let blur = post_program(dev, mut tracker, graphics, vs, BLUR_FS, .R8Unorm, .None)?
+    errdefer Gpu.release_pipeline(dev, blur)
+    let fs = stage_from(dev, graphics, SKY_FS)?
+    defer Gpu.release_shader(dev, fs)
+    let sky = create_tracked_pipeline(dev, mut tracker, GraphicsPipelineDesc {
+        vertex_shader: vs, fragment_shader: fs, vertex_buffers: [], vertex_attrs: []
+        primitive: .TriangleList, cull_mode: .None, front_face: .CounterClockwise
+        color_format: .Rgba16Float, blend_mode: .None
+        has_depth: true, depth_format: .D32Float, depth_test: true, depth_write: false, depth_compare: .LessOrEqual
+    }, SKY_FS)?
+    PbrPrograms { depth, cutout, opaque, alpha, ids, masked_ids, sky, ssao, blur }
+}
+
+priv fn sampled_depth(dev: DeviceHandle, width: u32, height: u32) -> TextureHandle needs { Gpu } fails { GpuError } {
+    Gpu.create_texture(dev, TextureDesc {
+        format: .D32Float, width, height, usage_sampler: true, usage_color_target: false, usage_depth_target: true
+    })?
+}
+
+priv fn pbr_targets(dev: DeviceHandle, width: u32, height: u32) -> PbrTargets needs { Gpu } fails { GpuError } {
+    if !valid_viewport(width, height) { fail .TextureCreationFailed }
+    let main_depth = sampled_depth(dev, width, height)?
+    errdefer Gpu.release_texture(dev, main_depth)
+    let (w, h) = bloom_level_size(width, height, 0)
+    let ao = TextureDesc {
+        format: .R8Unorm, width: w, height: h, usage_sampler: true, usage_color_target: true, usage_depth_target: false
+    }
+    let ssao_raw = Gpu.create_texture(dev, ao)?
+    errdefer Gpu.release_texture(dev, ssao_raw)
+    let ssao_tmp = Gpu.create_texture(dev, ao)?
+    errdefer Gpu.release_texture(dev, ssao_tmp)
+    let ssao_blurred = Gpu.create_texture(dev, ao)?
+    PbrTargets { main_depth, ssao_raw, ssao_tmp, ssao_blurred }
+}
+
+/// Pass embedded_shipping_msl_shaders_skinned_3d() and embedded_shipping_msl_shaders_graphics().
+pub fn PbrRenderer3D.init(dev: DeviceHandle, swapchain_format: TextureFormat, width: u32, height: u32,
+    shaders_3d_shipping: CookedShaderSet, graphics_shaders: CookedShaderSet, glyph_atlas: GlyphAtlasUpload)
+    -> PbrRenderer3D needs { Gpu } fails { GpuError } {
+    init_pbr(dev, swapchain_format, width, height, shaders_3d_shipping, graphics_shaders, CookedShaderSet { blobs: [] }, glyph_atlas, false)?
+}
+
+pub fn PbrRenderer3D.init_with_diagnostics(dev: DeviceHandle, swapchain_format: TextureFormat, width: u32, height: u32,
+    shaders_3d_lab: CookedShaderSet, graphics_shaders: CookedShaderSet, graphics_ids_shaders: CookedShaderSet,
+    glyph_atlas: GlyphAtlasUpload) -> PbrRenderer3D needs { Gpu } fails { GpuError } {
+    init_pbr(dev, swapchain_format, width, height, shaders_3d_lab, graphics_shaders, graphics_ids_shaders, glyph_atlas, true)?
+}
+
+priv fn init_pbr(dev: DeviceHandle, format: TextureFormat, width: u32, height: u32, base: CookedShaderSet,
+    graphics: CookedShaderSet, diagnostic: CookedShaderSet, atlas: GlyphAtlasUpload, lab: bool)
+    -> PbrRenderer3D needs { Gpu } fails { GpuError } {
+    if !supports_3d(base, lab, true) { fail .ShaderCreationFailed }
+    let caps = Gpu.capabilities(dev)
+    if !caps.supports_rgba16f_target || !caps.supports_r8_unorm || !caps.supports_d32_float_sampled || !caps.supports_d32_float || (lab && !caps.supports_r32_uint) {
+        fail .TextureCreationFailed
+    }
+    // Extract only the four display stages so the overlay has no depth attachment or ID shaders.
+    let blobs: Vec<Vec<u8>> = []
+    for entry in [4u64, 5u64, 10u64, 11u64] { blobs.push(base.blobs[stage_index(base, entry)?].clone()) }
+    let overlay = init_2d(dev, format, width, height, CookedShaderSet.from_loaded_2d(move blobs), atlas, false, false)?
+    errdefer overlay.destroy()
+    let tracker = std.mem.replace(mut overlay.pso_tracker, PsoCacheTracker {})
+    let programs = pbr_programs(dev, mut tracker, base, graphics, diagnostic, lab)?
+    errdefer programs.release(dev)
+    let targets = pbr_targets(dev, width, height)?
+    errdefer targets.release(dev)
+    let shadow_sun = sampled_depth(dev, SHADOW_SIZE, SHADOW_SIZE)?
+    errdefer Gpu.release_texture(dev, shadow_sun)
+    let shadow_spot = sampled_depth(dev, SHADOW_SIZE, SHADOW_SIZE)?
+    errdefer Gpu.release_texture(dev, shadow_spot)
+    let palette = new_palette_buffer(dev, INITIAL_PALETTE_MATRICES)?
+    errdefer release_palette_buffer(palette, dev)
+    let post = PostPipeline.init(dev, format, width, height, graphics, mut tracker)?
+    errdefer post.destroy()
+    let particles_additive = ParticleRenderer.init(dev, .Rgba16Float, true, graphics, mut tracker)?
+    errdefer particles_additive.destroy()
+    let particles_alpha = ParticleRenderer.init(dev, .Rgba16Float, true, graphics, mut tracker)?
+    errdefer particles_alpha.destroy()
+    let textures = fallback_slots(dev)?
+    errdefer release_slots(dev, textures)
+    let ibl = sky_ibl(dev, SkyParams.default_courtyard())?
+    tracker.enter_gameplay()
+    PbrRenderer3D {
+        dev, format, width, height, overlay: move overlay, programs: move programs, targets, shadow_sun, shadow_spot, palette
+        post: move post, particles_additive, particles_alpha, textures: move textures, ibl: move ibl, pso_tracker: move tracker
+    }
+}
+
+pub fn PbrRenderer3D.destroy(r: PbrRenderer3D) needs { Gpu } {
+    for mesh in r.meshes { release_mesh(mesh.buffers, r.dev) }
+    for mesh in r.skinned_meshes { release_mesh(mesh.mesh.buffers, r.dev) }
+    release_slots(r.dev, r.textures)
+    release_slots(r.dev, [r.ibl.env])
+    r.programs.release(r.dev)
+    r.targets.release(r.dev)
+    release_textures(r.dev, [r.shadow_sun, r.shadow_spot])
+    release_palette_buffer(r.palette, r.dev)
+    r.particles_additive.destroy()
+    r.particles_alpha.destroy()
+    r.post.destroy()
+    r.overlay.destroy()
+}
+
+pub fn PbrRenderer3D.resize(mut r: PbrRenderer3D, width: u32, height: u32) needs { Gpu } fails { GpuError } {
+    if width == 0 || height == 0 || (width == r.width && height == r.height) { return }
+    let targets = pbr_targets(r.dev, width, height)?
+    errdefer targets.release(r.dev)
+    r.post.resize(width, height)?
+    r.targets.release(r.dev)
+    r.targets = targets
+    r.width = width
+    r.height = height
+    r.overlay.width = width
+    r.overlay.height = height
+}
+
+pub fn PbrRenderer3D.pso_stats(r: PbrRenderer3D) -> PsoCacheStats { r.pso_tracker.stats() }
+pub fn PbrRenderer3D.telemetry(r: PbrRenderer3D) -> FrameTelemetry { r.last_frame.clone() }
+
+priv fn release_sides(pair: SidedPipelines, dev: DeviceHandle) needs { Gpu } {
+    Gpu.release_pipeline(dev, pair.single)
+    Gpu.release_pipeline(dev, pair.double)
+}
+
+priv fn enqueue_pbr(mut r: PbrRenderer3D, item: PbrItem3D, mesh: UploadedMesh, palette: Option<u32>,
+    vp: math.Mat4, eye: math.Vec3, center: math.Vec3) fails { GpuError } {
+    if item.material_index >= r.materials.len() { fail .BufferCreationFailed }
+    let mat = r.materials[item.material_index]
+    for i in [mat.albedo, mat.normal, mat.orm, mat.emissive] {
+        if i >= r.textures.len() { fail .TextureCreationFailed }
+    }
+    let delta = item.model.transform_point3(center).sub(eye)
+    let draw = PreparedPbrDraw { mesh, item: item.clone(), mvp: columns(vp.mul(item.model)), palette, distance: delta.dot(delta) }
+    if mat.uniform.alpha_mode == 2 || mat.uniform.shading_mode == 2 {
+        r.translucent.push(move draw)
+    } else {
+        r.solid.push(move draw)
+    }
+}
+
+priv fn prepare_pbr(mut r: PbrRenderer3D, cmd: CmdHandle, cam: Camera3D, items: [PbrItem3D],
+    skinned: [PbrSkinnedItem3D], joints: [math.Mat4]) needs { Gpu } fails { GpuError } {
+    let vp = cam.view_proj_matrix()
+    let eye = cam.eye_position()
+    r.solid.clear()
+    r.translucent.clear()
+    for item in items {
+        if item.mesh_index >= r.meshes.len() { fail .BufferCreationFailed }
+        let mesh = r.meshes[item.mesh_index]
+        enqueue_pbr(mut r, item, mesh, .None, vp, eye, mesh.center)?
+    }
+    for s in skinned {
+        if s.skinned_mesh_index >= r.skinned_meshes.len() { fail .BufferCreationFailed }
+        let mesh = r.skinned_meshes[s.skinned_mesh_index]
+        let base = s.palette_offset.to_u64()
+        if base + mesh.joint_count > joints.len() { fail .BufferCreationFailed }
+        let center = math.Vec3.ZERO
+        for f in mesh.influences { center = center.add(joints[base + f.joint].transform_point3(f.pivot).scale(f.share)) }
+        let item = PbrItem3D {
+            mesh_index: s.skinned_mesh_index, material_index: s.material_index, model: s.model
+            object_id: s.object_id, cast_shadow: s.cast_shadow
+        }
+        let uploaded = mesh.mesh
+        enqueue_pbr(mut r, item, uploaded, .Some(s.palette_offset), vp, eye, center)?
+    }
+    r.translucent.sort_by { a, b =>
+        if a.distance > b.distance { .Less } else if a.distance < b.distance { .Greater } else { .Equal }
+    }
+    if skinned.is_empty() { return }
+    let limit = std.u32.MAX.to_u64() / JOINT_MATRIX_BYTES
+    if joints.len() > limit { fail .BufferCreationFailed }
+    if joints.len() > r.palette.capacity {
+        let capacity = std.num.min(limit, std.num.max(joints.len(), r.palette.capacity * 2))
+        let larger = new_palette_buffer(r.dev, capacity)?
+        release_palette_buffer(r.palette, r.dev)
+        r.palette = larger
+    }
+    r.palette_bytes.clear()
+    append_palette(mut r.palette_bytes, joints)
+    Gpu.write_transfer_bytes(r.dev, r.palette.staging, 0, r.palette_bytes, true)?
+    let copy = Gpu.begin_copy_pass(cmd)?
+    Gpu.upload_to_buffer(copy, r.palette.staging, 0, r.palette.gpu, 0, r.palette_bytes.len().to_u32(), true)
+    Gpu.end_copy_pass(copy)
+}
+
+priv fn bind_pbr(mut tracker: PsoCacheTracker, pass: RenderPassHandle, pipe: PipelineHandle) needs { Gpu } {
+    Gpu.bind_pipeline(pass, pipe)
+    let _ = tracker.record_bind(pipe)
+}
+
+priv fn bind_variant(mut tracker: PsoCacheTracker, pass: RenderPassHandle, variants: PbrVariants,
+    double_sided: bool, skinned: bool, palette: PaletteBuffer) needs { Gpu } {
+    let pair = if skinned { variants.skinned } else { variants.rigid }
+    bind_pbr(mut tracker, pass, select_sided(pair, double_sided))
+    if skinned { Gpu.bind_vertex_storage_buffer(pass, 0, palette.gpu) }
+}
+
+priv fn texture_cutoff(m: PbrMaterialUniform) -> f32 {
+    if m.alpha_cutoff <= 0.0 { return 0.0 }
+    if m.base_color_factor[3] <= 0.0 { return 2.0 }
+    m.alpha_cutoff / m.base_color_factor[3]
+}
+
+// The prepass, both shadow maps and ID pass differ only in projection, caster selection
+// and fragment output. Keep UV transforms and texture-space alpha tests identical.
+priv fn position_draws(mut r: PbrRenderer3D, cmd: CmdHandle, pass: RenderPassHandle,
+    light: Option<math.Mat4>, ids: bool, plain: PbrVariants, masked: PbrVariants)
+    -> PassCount needs { Gpu } {
+    let count = PassCount {}
+    for d in r.solid {
+        if light.is_some() && !d.item.cast_shadow { continue }
+        let mat = r.materials[d.item.material_index]
+        let m = mat.uniform
+        let cutout = m.alpha_mode == 1
+        bind_variant(mut r.pso_tracker, pass, if cutout { masked } else { plain }, mat.double_sided, d.palette.is_some(), r.palette)
+        let mvp = if light is .Some(vp) { columns(vp.mul(d.item.model)) } else { d.mvp }
+        if d.palette is .Some(base) {
+            Gpu.push_vertex_uniform(cmd, 0, SkinnedPositionVertUniform { mvp, palette_base: palette_lane(base) }.to_bytes())
+        } else {
+            Gpu.push_vertex_uniform(cmd, 0, ObjectIdVertUniform { mvp }.to_bytes())
+        }
+        if cutout {
+            bind_slot(r.textures[mat.albedo], pass, 0)
+            let alpha_cutoff = texture_cutoff(m)
+            if ids {
+                let u = IdCutoutFragUniform {
+                    uv_transform: m.uv_transform, uv_rot: m.uv_rot, alpha_cutoff, object_id: d.item.object_id
+                }
+                Gpu.push_fragment_uniform(cmd, 0, u.to_bytes())
+            } else {
+                let u = DepthCutoutFragUniform { uv_transform: m.uv_transform, uv_rot: m.uv_rot, alpha_cutoff }
+                Gpu.push_fragment_uniform(cmd, 0, u.to_bytes())
+            }
+        } else if ids {
+            Gpu.push_fragment_uniform(cmd, 0, ObjectIdFragUniform { object_id: [d.item.object_id, 0, 0, 0] }.to_bytes())
+        }
+        draw_uploaded(pass, d.mesh)
+        count_draw(mut count, d.mesh.count)
+    }
+    count
+}
+
+priv fn kept_depth(texture: TextureHandle, load_op: LoadOp) -> DepthTarget {
+    DepthTarget { texture, clear_depth: 1.0, load_op, store_op: .Store }
+}
+
+priv fn pbr_depth_pass(mut r: PbrRenderer3D, cmd: CmdHandle, target: TextureHandle, kind: PassKind,
+    light: Option<math.Mat4>, enabled: bool) needs { Gpu } fails { GpuError } {
+    let pass = Gpu.begin_depth_pass(cmd, kept_depth(target, .Clear))?
+    if enabled {
+        let c = position_draws(mut r, cmd, pass, light, false, r.programs.depth, r.programs.cutout)
+        r.last_frame.record_pass(kind, c.draws, c.vertices, 0)
+    }
+    Gpu.end_render_pass(pass)
+}
+
+priv fn use_ao(s: core.RenderSettings) -> bool { s.ao && s.ao_strength > 0.0 }
+
+priv fn pbr_flags(s: core.RenderSettings) -> u32 {
+    let flags: u32 = 0
+    if s.sky { flags += 1 }
+    if s.sun_shadows { flags += 2 }
+    if use_ao(s) { flags += 4 }
+    if s.lamps { flags += 8 }
+    if s.ibl { flags += 16 }
+    flags
+}
+
+priv fn write_lamp(mut lanes: [f32; 24], i: u64, lane: [f32; 4]) {
+    for j in 0..4 { lanes[4 * i + j] = lane[j] }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn scene_lighting(r: PbrRenderer3D, desc: PbrSceneDesc) -> (PbrSceneUniform, math.Mat4) {
+    let spot = math.Mat4.IDENTITY
+    let sun = desc.sky.sun_dir.try_normalize() ?? math.Vec3.Y
+    let texel = 1.0 / SHADOW_SIZE.to_f32()
+    let n = std.num.min(6, desc.local_lights.len())
+    let u = PbrSceneUniform {
+        camera_pos: rgb_lane(xyz(desc.camera.eye_position()), 1.0)
+        sun_dir_and_intensity: rgb_lane(xyz(sun), desc.sun_intensity), sun_color: rgb_lane(desc.sun_color, 1.0)
+        hemi_sky: rgb_lane(desc.sky.zenith_color, 0.0), hemi_ground: rgb_lane(desc.sky.ground_color, 0.0)
+        fog_color_density: rgb_lane(desc.fog_color, desc.settings.fog_density)
+        shadow_texel_bias: [texel, 0.0006, texel, 0.0005]
+        inv_screen: [1.0 / r.width.to_f32(), 1.0 / r.height.to_f32()]
+        ao_strength: desc.settings.ao_strength, max_lod: (r.ibl.env.num_levels - 1).to_f32()
+        flags: pbr_flags(desc.settings), lamp_count: n.to_u32(), shadow_lamp: std.u32.MAX, ibl_strength: desc.ibl_strength
+        spot_light_vp: columns(math.Mat4.IDENTITY), sh: r.ibl.sh
+        lamp_pos_radius: [0.0; 24], lamp_color_intensity: [0.0; 24], lamp_dir_outer: [0.0; 24], lamp_inner_spot: [0.0; 24]
+    }
+    for i in 0..n {
+        let l = desc.local_lights[i]
+        let dir = l.dir.try_normalize() ?? math.Vec3.new(0.0, -1.0, 0.0)
+        let outer = std.num.clamp(l.outer_cone_deg, 0.1, 89.9) * std.f32.PI / 180.0
+        let inner = l.inner_cone_deg * std.f32.PI / 180.0
+        write_lamp(mut u.lamp_pos_radius, i, rgb_lane(xyz(l.pos), l.range))
+        write_lamp(mut u.lamp_color_intensity, i, rgb_lane(l.color, l.intensity))
+        write_lamp(mut u.lamp_dir_outer, i, rgb_lane(xyz(dir), std.f32.cos(outer)))
+        write_lamp(mut u.lamp_inner_spot, i, [std.f32.cos(inner), if l.kind_spot { 1.0 } else { 0.0 }, 0.0, 0.0])
+        if desc.settings.lamps && l.kind_spot && l.casts_shadow && u.shadow_lamp == std.u32.MAX && l.range > 0.15 {
+            let up = if std.f32.abs(dir.y) > 0.99 { math.Vec3.Z } else { math.Vec3.Y }
+            let proj = math.Mat4.perspective_rh_zo(outer * 2.0, 1.0, 0.15, l.range)
+            spot = proj.mul(math.Mat4.look_to_rh(l.pos, dir, up))
+            u.spot_light_vp = columns(spot)
+            u.shadow_lamp = i.to_u32()
+        }
+    }
+    (move u, spot)
+}
+
+priv fn pbr_target(texture: TextureHandle, load_op: LoadOp) -> ColorTarget {
+    ColorTarget { texture, clear_r: 0.03, clear_g: 0.035, clear_b: 0.045, clear_a: 1.0, load_op, store_op: .Store }
+}
+
+priv fn ao_pass(mut r: PbrRenderer3D, cmd: CmdHandle, target: TextureHandle, source: Option<TextureHandle>,
+    uniform: [u8]) needs { Gpu } fails { GpuError } {
+    let pass = Gpu.begin_render_pass(cmd, pbr_target(target, .DontCare), .None)?
+    if source is .Some(tex) {
+        bind_pbr(mut r.pso_tracker, pass, r.programs.blur)
+        Gpu.bind_fragment_sampler(pass, 0, tex, r.overlay.linear)
+        Gpu.bind_fragment_sampler(pass, 1, r.targets.main_depth, r.overlay.nearest)
+    } else {
+        bind_pbr(mut r.pso_tracker, pass, r.programs.ssao)
+        Gpu.bind_fragment_sampler(pass, 0, r.targets.main_depth, r.overlay.nearest)
+    }
+    Gpu.push_fragment_uniform(cmd, 0, uniform)
+    Gpu.draw_primitives(pass, 3, 1, 0, 0)
+    Gpu.end_render_pass(pass)
+}
+
+priv fn record_ao(mut r: PbrRenderer3D, cmd: CmdHandle, desc: PbrSceneDesc) needs { Gpu } fails { GpuError } {
+    let proj = desc.camera.proj_matrix()
+    let .Some(inv) = proj.try_inverse() else { fail .BufferCreationFailed }
+    let w = r.width.to_f32()
+    let h = r.height.to_f32()
+    let (half_w, half_h) = bloom_level_size(r.width, r.height, 0)
+    // ssao.frag halves the full screen dimensions for the noise seed. The blur walks AO texels.
+    let u = SsaoUniform {
+        proj: columns(proj), inv_proj: columns(inv), screen_size_inv: [w, h, 1.0 / w, 1.0 / h]
+        radius: 0.45, bias: 0.025, strength: desc.settings.ao_strength, sample_count: 12
+    }
+    let horizontal = SsaoBlurUniform { texel_dir_x: 1.0 / half_w.to_f32(), texel_dir_y: 0.0, depth_sigma: 0.001 }
+    let vertical = SsaoBlurUniform { texel_dir_x: 0.0, texel_dir_y: 1.0 / half_h.to_f32(), depth_sigma: 0.001 }
+    let t = r.targets
+    ao_pass(mut r, cmd, t.ssao_raw, .None, u.to_bytes())?
+    ao_pass(mut r, cmd, t.ssao_tmp, .Some(t.ssao_raw), horizontal.to_bytes())?
+    ao_pass(mut r, cmd, t.ssao_blurred, .Some(t.ssao_tmp), vertical.to_bytes())?
+    r.last_frame.record_pass(.Ssao, 3, 9, 0)
+}
+
+priv fn lit_draws(mut r: PbrRenderer3D, cmd: CmdHandle, pass: RenderPassHandle, sun: math.Mat4,
+    scene: PbrSceneUniform, alpha: bool) needs { Gpu } {
+    let variants = if alpha { r.programs.alpha } else { r.programs.opaque }
+    let count = PassCount {}
+    let n = if alpha { r.translucent.len() } else { r.solid.len() }
+    let sun_light_vp = columns(sun)
+    Gpu.push_fragment_uniform(cmd, 1, scene.to_bytes())
+    for i in 0..n {
+        let d = if alpha { r.translucent[i] } else { r.solid[i] }
+        let m = r.materials[d.item.material_index]
+        bind_variant(mut r.pso_tracker, pass, variants, m.double_sided, d.palette.is_some(), r.palette)
+        let model = columns(d.item.model)
+        if d.palette is .Some(base) {
+            let v = SkinnedPbrDrawVertUniform { mvp: d.mvp, model, sun_light_vp, palette_base: palette_lane(base) }
+            Gpu.push_vertex_uniform(cmd, 0, v.to_bytes())
+        } else {
+            let v = PbrDrawVertUniform { mvp: d.mvp, model, sun_light_vp }
+            Gpu.push_vertex_uniform(cmd, 0, v.to_bytes())
+        }
+        Gpu.push_fragment_uniform(cmd, 0, m.uniform.to_bytes())
+        bind_slot(r.textures[m.albedo], pass, 0)
+        bind_slot(r.textures[m.normal], pass, 1)
+        bind_slot(r.textures[m.orm], pass, 2)
+        bind_slot(r.textures[m.emissive], pass, 3)
+        Gpu.bind_fragment_sampler(pass, 4, r.shadow_sun, r.overlay.nearest)
+        Gpu.bind_fragment_sampler(pass, 5, r.shadow_spot, r.overlay.nearest)
+        bind_slot(r.ibl.env, pass, 6)
+        if (scene.flags & 4) != 0 {
+            Gpu.bind_fragment_sampler(pass, 7, r.targets.ssao_blurred, r.overlay.linear)
+        } else {
+            bind_slot(r.textures[WHITE_R8], pass, 7)
+        }
+        draw_uploaded(pass, d.mesh)
+        count_draw(mut count, d.mesh.count)
+    }
+    r.last_frame.record_pass(if alpha { .SceneTranslucent } else { .SceneOpaque }, count.draws, count.vertices, 0)
+}
+
+priv fn record_sky(mut r: PbrRenderer3D, cmd: CmdHandle, desc: PbrSceneDesc) needs { Gpu } fails { GpuError } {
+    let .Some(inv) = desc.camera.view_proj_matrix().try_inverse() else { fail .BufferCreationFailed }
+    let sky = desc.sky
+    let u = SkyFragUniform {
+        inv_view_proj: columns(inv), camera_pos: rgb_lane(xyz(desc.camera.eye_position()), 1.0)
+        sun_dir_and_intensity: rgb_lane(xyz(sky.sun_dir.try_normalize() ?? math.Vec3.Y), sky.sun_intensity)
+        sun_color_and_disc: rgb_lane(sky.sun_color, 0.028)
+        zenith_color: rgb_lane(sky.zenith_color, 0.0), horizon_color: rgb_lane(sky.horizon_color, 0.0)
+        ground_color: rgb_lane(sky.ground_color, 0.0), flags: [pbr_flags(desc.settings), 0, 0, 0]
+    }
+    let pass = Gpu.begin_render_pass(cmd, pbr_target(r.post.hdr_texture(), .Load), .Some(kept_depth(r.targets.main_depth, .Load)))?
+    bind_pbr(mut r.pso_tracker, pass, r.programs.sky)
+    Gpu.push_fragment_uniform(cmd, 0, u.to_bytes())
+    Gpu.draw_primitives(pass, 3, 1, 0, 0)
+    Gpu.end_render_pass(pass)
+    r.last_frame.record_pass(.Sky, 1, 3, 0)
+}
+
+priv fn pbr_particles(mut r: PbrRenderer3D, cmd: CmdHandle, pass: RenderPassHandle, cam: Camera3D,
+    sparks: u32, motes: u32) needs { Gpu } {
+    let u = ParticlePassUniform {
+        view_proj: columns(cam.view_proj_matrix()), cam_right: rgb_lane(xyz(cam.right()), 0.0)
+        cam_up: rgb_lane(xyz(cam.up()), 0.0), mode_and_pad: [0.0; 4]
+    }
+    let count = PassCount {}
+    if sparks > 0 {
+        r.particles_additive.draw_in_pass(cmd, pass, u, sparks, true)
+        let _ = r.pso_tracker.record_bind(r.particles_additive.pipeline(true))
+        count_draw(mut count, sparks * 6)
+    }
+    if motes > 0 {
+        r.particles_alpha.draw_in_pass(cmd, pass, u, motes, false)
+        let _ = r.pso_tracker.record_bind(r.particles_alpha.pipeline(false))
+        count_draw(mut count, motes * 6)
+    }
+    r.last_frame.record_pass(.Particles, count.draws, count.vertices, 0)
+}
+
+priv fn record_pbr(mut r: PbrRenderer3D, cmd: CmdHandle, dst: TextureHandle, desc: PbrSceneDesc,
+    items: [PbrItem3D], skinned: [PbrSkinnedItem3D], joints: [math.Mat4], additive: [ParticleGpu], alpha: [ParticleGpu],
+    hud: Batch2D, quads: [TextQuad]) needs { Gpu } fails { GpuError } {
+    let cam = desc.camera
+    let s = desc.settings
+    r.last_frame.begin_frame(r.presented_frames, r.pso_tracker.stats())
+    prepare_pbr(mut r, cmd, cam, items, skinned, joints)?
+    let text_count = prepare_overlay(mut r.overlay, cmd, hud, quads, false)?
+    let sparks = upload_hdr_particles(r.particles_additive, cmd, additive)?
+    let motes = upload_hdr_particles(r.particles_alpha, cmd, alpha)?
+    r.last_frame.record_pass(.Upload, 0, overlay_upload_vertices(r.overlay, quads, false), 0)
+
+    let (scene, spot) = scene_lighting(r, desc)
+    let sun = sunlight(LightRig3D { sun_dir: desc.sky.sun_dir, shadow_half_extent: 9.0 }, cam)
+    let depth = r.targets.main_depth
+    let sun_map = r.shadow_sun
+    let spot_map = r.shadow_spot
+    pbr_depth_pass(mut r, cmd, sun_map, .Shadow, .Some(sun), s.sun_shadows)?
+    pbr_depth_pass(mut r, cmd, spot_map, .SpotShadow, .Some(spot), scene.shadow_lamp != std.u32.MAX)?
+    pbr_depth_pass(mut r, cmd, depth, .DepthPrepass, .None, true)?
+    if use_ao(s) { record_ao(mut r, cmd, desc)? }
+
+    let hdr = r.post.hdr_texture()
+    let opaque = Gpu.begin_render_pass(cmd, pbr_target(hdr, .Clear), .Some(kept_depth(depth, .Load)))?
+    lit_draws(mut r, cmd, opaque, sun, scene, false)
+    Gpu.end_render_pass(opaque)
+    if s.sky { record_sky(mut r, cmd, desc)? }
+    let transparent = Gpu.begin_render_pass(cmd, pbr_target(hdr, .Load), .Some(kept_depth(depth, .Load)))?
+    lit_draws(mut r, cmd, transparent, sun, scene, true)
+    pbr_particles(mut r, cmd, transparent, cam, sparks, motes)
+    Gpu.end_render_pass(transparent)
+
+    r.post.finish(cmd, dst, s, encode_srgb_flag(r.format), mut r.last_frame)?
+    r.post.record_binds(mut r.pso_tracker, s)
+    let pass = Gpu.begin_render_pass(cmd, pbr_target(dst, .Load), .None)?
+    let ui = draw_overlay(r.overlay, cmd, pass, r.overlay.batch_pipe, r.width, r.height, text_count, false)
+    Gpu.end_render_pass(pass)
+    let text = text_pass(text_count)
+    r.last_frame.record_pass(.Overlay2D, ui.draws, ui.vertices, 0)
+    r.last_frame.record_pass(.Text, text.draws, text.vertices, 0)
+    record_overlay_binds(mut r.pso_tracker, !r.overlay.compiled.runs.is_empty(), r.overlay.batch_pipe, r.overlay.text_pipe, text_count)
+    r.last_frame.pso_stats = r.pso_tracker.stats()
+}
+
+pub fn PbrRenderer3D.render_frame(mut r: PbrRenderer3D, win: WindowHandle, desc: PbrSceneDesc,
+    items: [PbrItem3D], skinned_items: [PbrSkinnedItem3D], joint_matrices: [math.Mat4],
+    additive_particles: [ParticleGpu], alpha_particles: [ParticleGpu], hud_batch: Batch2D, quads: [TextQuad])
+    needs { Gpu } fails { GpuError } {
+    let cmd = Gpu.acquire_command_buffer(r.dev)?
+    let swap = Gpu.wait_and_acquire_swapchain(cmd, win) catch {
+        e => {
+            Gpu.submit(cmd)?
+            fail e
+        }
+    }
+    if !swap.valid || swap.width == 0 || swap.height == 0 {
+        Gpu.submit(cmd)?
+        return
+    }
+    let recorded = try {
+        r.resize(swap.width, swap.height)?
+        record_pbr(mut r, cmd, swap.texture, desc, items, skinned_items, joint_matrices,
+            additive_particles, alpha_particles, hud_batch, quads)?
+    }
+    Gpu.submit(cmd)?
+    recorded?
+    r.presented_frames += 1
+}
+
+pub fn PbrRenderer3D.capture_frame(mut r: PbrRenderer3D, desc: PbrSceneDesc,
+    items: [PbrItem3D], skinned_items: [PbrSkinnedItem3D], joint_matrices: [math.Mat4],
+    additive_particles: [ParticleGpu], alpha_particles: [ParticleGpu], hud_batch: Batch2D, quads: [TextQuad])
+    -> PbrCaptureResult needs { Gpu } fails { GpuError } {
+    let (dev, width, height) = (r.dev, r.width, r.height)
+    if !valid_viewport(width, height) || width.to_u64() * height.to_u64() > std.u32.MAX.to_u64() / 8 {
+        fail .TextureCreationFailed
+    }
+    let size = width * height * 4
+    let target = Gpu.create_texture(dev, TextureDesc {
+        format: r.format, width, height, usage_sampler: false, usage_color_target: true, usage_depth_target: false
+    })?
+    defer Gpu.release_texture(dev, target)
+    let dst = Gpu.create_transfer_buffer(dev, .Download, size)?
+    defer Gpu.release_transfer_buffer(dev, dst)
+    let cmd = Gpu.acquire_command_buffer(dev)?
+    let copy = try {
+        record_pbr(mut r, cmd, target, desc, items, skinned_items, joint_matrices,
+            additive_particles, alpha_particles, hud_batch, quads)?
+        Gpu.begin_copy_pass(cmd)?
+    } catch {
+        e => {
+            Gpu.cancel_command_buffer(cmd)?
+            fail e
+        }
+    }
+    Gpu.download_from_texture(copy, target, 0, 0, width, height, dst, 0)
+    Gpu.end_copy_pass(copy)
+    let rgba8 = submit_and_read(dev, cmd, dst, size)?
+    if is_bgra(r.format)? { swap_red_blue(mut rgba8) }
+    let hdr_rgba16f = r.post.download_hdr_rgba16f(dev)?
+    PbrCaptureResult { width, height, rgba8, hdr_rgba16f }
+}
+
+/// Lab-only nearest opaque/masked surface. Zero is the background ID and one is far depth.
+pub fn PbrRenderer3D.capture_visibility_128x72(mut r: PbrRenderer3D, camera: Camera3D,
+    items: [PbrItem3D], skinned_items: [PbrSkinnedItem3D], joint_matrices: [math.Mat4])
+    -> VisibilityBuffer needs { Gpu } fails { GpuError } {
+    let .Some(ids) = r.programs.ids else { fail .PipelineCreationFailed }
+    let .Some(masked) = r.programs.masked_ids else { fail .PipelineCreationFailed }
+    let dev = r.dev
+    let (width, height) = (VIS_READBACK_W, VIS_READBACK_H)
+    let plane = width * height * 4
+    let target = texture(dev, .R32Uint, width, height)?
+    defer Gpu.release_texture(dev, target)
+    let depth = texture(dev, .D32Float, width, height)?
+    defer Gpu.release_texture(dev, depth)
+    let dst = Gpu.create_transfer_buffer(dev, .Download, plane * 2)?
+    defer Gpu.release_transfer_buffer(dev, dst)
+    let cmd = Gpu.acquire_command_buffer(dev)?
+    let copy = try {
+        prepare_pbr(mut r, cmd, camera, items, skinned_items, joint_matrices)?
+        let bg = clear_color(target, color.Rgb { r: 0.0, g: 0.0, b: 0.0 }, 0.0)
+        let pass = Gpu.begin_render_pass(cmd, bg, .Some(kept_depth(depth, .Clear)))?
+        let _ = position_draws(mut r, cmd, pass, .None, true, ids, masked)
+        Gpu.end_render_pass(pass)
+        Gpu.begin_copy_pass(cmd)?
+    } catch {
+        e => {
+            Gpu.cancel_command_buffer(cmd)?
+            fail e
+        }
+    }
+    Gpu.download_from_texture(copy, target, 0, 0, width, height, dst, 0)
+    Gpu.download_from_texture(copy, depth, 0, 0, width, height, dst, plane)
+    Gpu.end_copy_pass(copy)
+    let bytes = submit_and_read(dev, cmd, dst, plane * 2)?
+    let n = plane.to_u64() / 4
+    VisibilityBuffer {
+        width, height, object_ids: [std.bytes.load_u32_le(bytes, i * 4) for i in 0..n]
+        depths: [std.f32.from_bits(std.bytes.load_u32_le(bytes, (n + i) * 4)) for i in 0..n]
+    }
+}

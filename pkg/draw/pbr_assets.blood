@@ -1,0 +1,324 @@
+// GPU objects live in the renderer. Model instances only carry stable table indices.
+namespace draw
+
+@derive(Copy)
+pub struct GpuTextureSlot {
+    pub texture: TextureHandle
+    pub sampler: SamplerHandle
+    pub num_levels: u32
+}
+
+priv fn GpuTextureSlot.release(s: GpuTextureSlot, dev: DeviceHandle) needs { Gpu } {
+    Gpu.release_sampler(dev, s.sampler)
+    Gpu.release_texture(dev, s.texture)
+}
+
+priv fn bind_slot(s: GpuTextureSlot, pass: RenderPassHandle, index: u32) needs { Gpu } {
+    Gpu.bind_fragment_sampler(pass, index, s.texture, s.sampler)
+}
+
+priv fn upload_level(dev: DeviceHandle, pass: CopyPassHandle, desc: TextureDesc, tex: TextureHandle,
+    level: u32, w: u32, h: u32, pixels: [u8]) needs { Gpu } fails { GpuError } {
+    if w != std.num.max(1, desc.width >> level) || h != std.num.max(1, desc.height >> level)
+        || pixels.len() > std.u32.MAX.to_u64() || w.to_u64() * h.to_u64() > std.u32.MAX.to_u64()
+        || pixels.len() != w.to_u64() * h.to_u64() * bytes_per_pixel(desc.format) {
+        fail .TextureCreationFailed
+    }
+    // The GPU service requires at least four staging bytes even for a single R8 texel.
+    let staging = if pixels.len() == 1 { stage(dev, [pixels[0], 0, 0, 0])? } else { stage(dev, pixels)? }
+    defer Gpu.release_transfer_buffer(dev, staging)
+    Gpu.upload_to_texture_mip(pass, staging, 0, tex, level, 0, 0, w, h, false)?
+}
+
+// Exactly one chain is populated. Each mip has its own tightly packed staging buffer.
+priv fn upload_chain(dev: DeviceHandle, format: TextureFormat, levels: [CpuMipLevel], env: [PrefilteredEnvMip],
+    address_u: AddressMode, address_v: AddressMode) -> GpuTextureSlot needs { Gpu } fails { GpuError } {
+    let n = levels.len() + env.len()
+    if n == 0 || n > 32 { fail .TextureCreationFailed }
+    let (width, height) = if levels.is_empty() { (env[0].width, env[0].height) } else { (levels[0].width, levels[0].height) }
+    let num_levels = n.to_u32()
+    let desc = TextureDesc { format, width, height, num_levels, usage_sampler: true, usage_color_target: false, usage_depth_target: false }
+    let texture = Gpu.create_texture(dev, desc)?
+    errdefer Gpu.release_texture(dev, texture)
+    let sampler = Gpu.create_sampler(dev, SamplerDesc {
+        min_filter: .Linear, mag_filter: .Linear, mipmap: .Linear, max_lod: (num_levels - 1).to_f32(), address_u, address_v
+    })?
+    errdefer Gpu.release_sampler(dev, sampler)
+    let cmd = Gpu.acquire_command_buffer(dev)?
+    try {
+        let pass = Gpu.begin_copy_pass(cmd)?
+        defer Gpu.end_copy_pass(pass)
+        for i in 0..levels.len() {
+            let m = levels[i]
+            upload_level(dev, pass, desc, texture, i.to_u32(), m.width, m.height, m.rgba)?
+        }
+        for i in 0..env.len() {
+            let m = env[i]
+            upload_level(dev, pass, desc, texture, i.to_u32(), m.width, m.height, m.rgba16f_bytes)?
+        }
+    } catch {
+        e => {
+            Gpu.cancel_command_buffer(cmd)?
+            fail e
+        }
+    }
+    Gpu.submit(cmd)?
+    GpuTextureSlot { texture, sampler, num_levels }
+}
+
+priv const WHITE_SRGB: u64 = 0
+priv const FLAT_NORMAL: u64 = 1
+priv const DEFAULT_ORM: u64 = 2
+priv const BLACK_SRGB: u64 = 3
+priv const WHITE_R8: u64 = 4
+
+priv fn solid_slot(dev: DeviceHandle, format: TextureFormat, move rgba: Vec<u8>)
+    -> GpuTextureSlot needs { Gpu } fails { GpuError } {
+    let levels = [CpuMipLevel { width: 1, height: 1, rgba: move rgba }]
+    upload_chain(dev, format, levels, [], .ClampToEdge, .ClampToEdge)?
+}
+
+priv fn release_slots(dev: DeviceHandle, slots: [GpuTextureSlot]) needs { Gpu } {
+    for slot in slots { slot.release(dev) }
+}
+
+priv fn fallback_slots(dev: DeviceHandle) -> Vec<GpuTextureSlot> needs { Gpu } fails { GpuError } {
+    let slots: Vec<GpuTextureSlot> = []
+    errdefer release_slots(dev, slots)
+    slots.push(solid_slot(dev, .Rgba8UnormSrgb, [255, 255, 255, 255])?)
+    slots.push(solid_slot(dev, .Rgba8Unorm, [128, 128, 255, 255])?)
+    slots.push(solid_slot(dev, .Rgba8Unorm, [255, 255, 0, 255])?)
+    slots.push(solid_slot(dev, .Rgba8UnormSrgb, [0, 0, 0, 255])?)
+    slots.push(solid_slot(dev, .R8Unorm, [255])?)
+    slots
+}
+
+pub fn PbrRenderer3D.upload_texture(mut r: PbrRenderer3D, tex: CpuTexture) -> u64 needs { Gpu } fails { GpuError } {
+    let format: TextureFormat = if tex.color_space == .Srgb { .Rgba8UnormSrgb } else { .Rgba8Unorm }
+    let index = r.textures.len()
+    r.textures.push(upload_chain(r.dev, format, tex.levels, [], tex.wrap_u, tex.wrap_v)?)
+    index
+}
+
+priv struct SkyIbl {
+    env: GpuTextureSlot
+    sh: [f32; 36]
+}
+
+priv fn sky_ibl(dev: DeviceHandle, sky: SkyParams) -> SkyIbl needs { Gpu } fails { GpuError } {
+    let coeffs = compute_sky_sh9(sky)
+    let sh: [f32; 36] = [0.0; 36]
+    for i in 0..9 { for j in 0..4 { sh[i * 4 + j] = coeffs[i][j] } }
+    let map = build_prefiltered_env(sky, 128, 64, 5)
+    let env = upload_chain(dev, .Rgba16Float, [], map.mips, .Repeat, .ClampToEdge)?
+    SkyIbl { env, sh }
+}
+
+/// Rebuild both diffuse and specular lighting together when changing the authored sky.
+pub fn PbrRenderer3D.update_sky_ibl(mut r: PbrRenderer3D, sky: SkyParams) needs { Gpu } fails { GpuError } {
+    let next = sky_ibl(r.dev, sky)?
+    r.ibl.env.release(r.dev)
+    r.ibl = move next
+}
+
+pub struct PbrMaterialGpu {
+    pub uniform: PbrMaterialUniform
+    pub double_sided: bool = false
+    pub albedo: u64 = WHITE_SRGB
+    pub normal: u64 = FLAT_NORMAL
+    pub orm: u64 = DEFAULT_ORM
+    pub emissive: u64 = BLACK_SRGB
+}
+
+// The shader multiplies texture samples by the factors. White preserves authored scalar-only
+// metal and emission, whereas the canonical nonmetal and nonemitting defaults have zero channels.
+priv fn scalar_emission(rgb: [f32; 3]) -> u64 {
+    if rgb == [0.0, 0.0, 0.0] { BLACK_SRGB } else { WHITE_SRGB }
+}
+
+priv fn scalar_orm(metallic: f32) -> u64 { if metallic > 0.0 { WHITE_SRGB } else { DEFAULT_ORM } }
+
+pub fn PbrMaterialGpu.from_surface(m: surface.VisualMaterial) -> PbrMaterialGpu {
+    let glass = m.slug == "surface.glass" || m.opacity < 0.99
+    let emission = [m.emissive_r, m.emissive_g, m.emissive_b]
+    PbrMaterialGpu {
+        uniform: PbrMaterialUniform {
+            base_color_factor: [m.base_r, m.base_g, m.base_b, m.opacity]
+            emissive_factor_strength: rgb_lane(emission, 1.0)
+            uv_transform: [0.0, 0.0, 1.0, 1.0], uv_rot: [1.0, 0.0, 0.0, 0.0]
+            metallic_factor: m.metallic, roughness_factor: m.roughness, normal_scale: 1.0, occlusion_strength: 1.0
+            alpha_cutoff: m.alpha_cutoff, alpha_mode: if m.opacity < 0.99 { 2 } else if m.alpha_cutoff > 0.0 { 1 } else { 0 }
+            shading_mode: if glass { 2 } else if m.shading == .Unlit { 0 } else { 1 }
+        }
+        double_sided: m.double_sided, orm: scalar_orm(m.metallic), emissive: scalar_emission(emission)
+    }
+}
+
+priv fn mapped_slot(slot: Option<PbrTextureSlot>, base: u64, fallback: u64) -> u64 {
+    if slot is .Some(t) { base + t.texture_index.to_u64() } else { fallback }
+}
+
+pub fn PbrMaterialGpu.from_gltf(m: ImportedPbrMaterial, tex_base_index: u64) -> PbrMaterialGpu {
+    // All four maps share one UV transform in the shader. Give the alpha-tested base map priority.
+    let uv: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+    let angle: f32 = 0.0
+    for slot in [m.base_color, m.normal, m.metallic_roughness, m.occlusion, m.emissive] {
+        if slot is .Some(t) {
+            uv = [t.uv_offset[0], t.uv_offset[1], t.uv_scale[0], t.uv_scale[1]]
+            angle = t.uv_rotation
+            break
+        }
+    }
+    PbrMaterialGpu {
+        uniform: PbrMaterialUniform {
+            base_color_factor: m.base_color_factor
+            emissive_factor_strength: rgb_lane(m.emissive_factor, m.emissive_strength)
+            uv_transform: uv, uv_rot: [std.f32.cos(angle), std.f32.sin(angle), 0.0, 0.0]
+            metallic_factor: m.metallic_factor, roughness_factor: m.roughness_factor
+            normal_scale: m.normal_scale, occlusion_strength: m.occlusion_strength
+            alpha_cutoff: m.alpha_cutoff, alpha_mode: match m.alpha_mode { .Opaque => 0, .Mask => 1, .Blend => 2 }
+            shading_mode: if m.unlit { 0 } else { 1 }
+        }
+        double_sided: m.double_sided
+        albedo: mapped_slot(m.base_color, tex_base_index, WHITE_SRGB)
+        normal: mapped_slot(m.normal, tex_base_index, FLAT_NORMAL)
+        orm: mapped_slot(m.metallic_roughness, tex_base_index, mapped_slot(m.occlusion, tex_base_index, scalar_orm(m.metallic_factor)))
+        emissive: mapped_slot(m.emissive, tex_base_index, scalar_emission(m.emissive_factor))
+    }
+}
+
+pub fn PbrRenderer3D.upload_material(mut r: PbrRenderer3D, material: PbrMaterialGpu) -> u64 {
+    let index = r.materials.len()
+    r.materials.push(material.clone())
+    index
+}
+
+pub fn PbrRenderer3D.upload_mesh(mut r: PbrRenderer3D, mesh: MeshData3D) -> u64 needs { Gpu } fails { GpuError } {
+    let center = checked_center(mesh.aabb_min, mesh.aabb_max)?
+    check_mesh_size(mesh.vertices.len(), 48, mesh.indices)?
+    let buffers = upload_geometry(r.dev, mesh.pack_vertex_bytes(), mesh.pack_index_bytes())?
+    let index = r.meshes.len()
+    r.meshes.push(UploadedMesh { buffers, count: mesh.indices.len().to_u32(), center })
+    index
+}
+
+pub fn PbrRenderer3D.upload_skinned_mesh(mut r: PbrRenderer3D, mesh: SkinnedMeshData3D)
+    -> u64 needs { Gpu } fails { GpuError } {
+    let center = checked_center(mesh.aabb_min, mesh.aabb_max)?
+    check_mesh_size(mesh.vertices.len(), SKINNED_VERTEX_BYTES, mesh.indices)?
+    let joint_count: u64 = 1
+    let sums = InfluenceSums {}
+    let bytes = Vec.with_capacity<u8>(mesh.vertices.len() * SKINNED_VERTEX_BYTES)
+    for v in mesh.vertices {
+        for j in v.joints {
+            if j.to_u64() >= MAX_SKIN_JOINTS { fail .BufferCreationFailed }
+            joint_count = std.num.max(joint_count, j.to_u64() + 1)
+        }
+        let weights = normalized_weights(v.weights) catch { _ => fail .BufferCreationFailed }
+        if !v.pos.is_finite() { fail .BufferCreationFailed }
+        add_influence(mut sums, v, weights)
+        append_skinned_vertex(mut bytes, v, weights)
+    }
+    let influences = joint_influences(sums, center)
+    let buffers = upload_geometry(r.dev, bytes, mesh.pack_index_bytes())?
+    let index = r.skinned_meshes.len()
+    let uploaded = UploadedMesh { buffers, count: mesh.indices.len().to_u32(), center }
+    r.skinned_meshes.push(SkinnedMesh { mesh: uploaded, joint_count, influences: move influences })
+    index
+}
+
+/// Each entry represents one primitive of one node, even when multiple nodes share geometry.
+pub struct PbrModelGpu {
+    pub mesh_base: u64
+    pub texture_base: u64
+    pub material_base: u64
+    pub instances: Vec<PbrItem3D>
+}
+
+pub fn PbrModelGpu.append_items(model: PbrModelGpu, mut out: Vec<PbrItem3D>, root: math.Mat4, object_id: u32) {
+    for item in model.instances {
+        out.push(PbrItem3D { model: root.mul(item.model), object_id, ..item.clone() })
+    }
+}
+
+priv fn rollback_model(mut r: PbrRenderer3D, model: PbrModelGpu) needs { Gpu } {
+    while r.meshes.len() > model.mesh_base {
+        let mesh = r.meshes.pop() catch { NotFound {} => break }
+        release_mesh(mesh.buffers, r.dev)
+    }
+    while r.textures.len() > model.texture_base {
+        let slot = r.textures.pop() catch { NotFound {} => break }
+        slot.release(r.dev)
+    }
+    while r.materials.len() > model.material_base { let _ = r.materials.pop() catch { NotFound {} => break } }
+}
+
+// glTF can supply occlusion and metallic/roughness independently. The fragment stage
+// has a single ORM binding. Reuse the common packed case, otherwise merge the channels
+// at load time. Missing channels multiply their authored factors by one.
+priv fn scene_material(mut r: PbrRenderer3D, scene: ImportedGltfScene, m: ImportedPbrMaterial, base: u64)
+    -> PbrMaterialGpu needs { Gpu } fails { GpuError } {
+    for slot in [m.base_color, m.normal, m.metallic_roughness, m.occlusion, m.emissive] {
+        if slot is .Some(s) && s.texture_index.to_u64() >= scene.textures.len() { fail .TextureCreationFailed }
+    }
+    let mat = PbrMaterialGpu.from_gltf(m, base)
+    let .Some(ao) = m.occlusion else {
+        // The red channel of a standalone metallic/roughness texture is unspecified.
+        if m.metallic_roughness.is_some() { mat.uniform.occlusion_strength = 0.0 }
+        return mat
+    }
+    let ao_index = ao.texture_index.to_u64()
+    let source = scene.textures[ao_index]
+    let mr = m.metallic_roughness
+    if mr is .Some(slot) && slot.texture_index == ao.texture_index { return mat }
+    let index = if mr is .Some(slot) { slot.texture_index.to_u64() } else { ao_index }
+    let packed = scene.textures[index].clone()
+    for level in 0..packed.levels.len() {
+        let dst = packed.levels[level]
+        let src = source.levels[std.num.min(level, source.levels.len() - 1)]
+        let w = dst.width.to_u64()
+        let h = dst.height.to_u64()
+        for y in 0..h {
+            let sy = (2 * y + 1) * src.height.to_u64() / (2 * h)
+            for x in 0..w {
+                let sx = (2 * x + 1) * src.width.to_u64() / (2 * w)
+                let at = (y * w + x) * 4
+                packed.levels[level].rgba[at] = src.rgba[(sy * src.width.to_u64() + sx) * 4]
+                if mr.is_none() {
+                    packed.levels[level].rgba[at + 1] = 255
+                    packed.levels[level].rgba[at + 2] = 255
+                }
+            }
+        }
+    }
+    mat.orm = r.upload_texture(packed)?
+    mat
+}
+
+pub fn PbrRenderer3D.upload_model(mut r: PbrRenderer3D, scene: ImportedGltfScene)
+    -> PbrModelGpu needs { Gpu } fails { GpuError } {
+    let model = PbrModelGpu {
+        mesh_base: r.meshes.len(), texture_base: r.textures.len(), material_base: r.materials.len(), instances: []
+    }
+    if scene.meshes.len() != scene.primitive_materials.len() { fail .BufferCreationFailed }
+    for node in scene.instances {
+        let start = node.primitive_start.to_u64()
+        let end = start + node.primitive_count.to_u64()
+        if end > scene.meshes.len() { fail .BufferCreationFailed }
+        for i in start..end {
+            let mat = scene.primitive_materials[i].to_u64()
+            if mat >= scene.materials.len() { fail .BufferCreationFailed }
+            model.instances.push(PbrItem3D {
+                mesh_index: model.mesh_base + i, material_index: model.material_base + mat, model: node.world_transform
+            })
+        }
+    }
+    errdefer rollback_model(mut r, model)
+    for tex in scene.textures { let _ = r.upload_texture(tex)? }
+    for m in scene.materials {
+        let material = scene_material(mut r, scene, m, model.texture_base)?
+        r.materials.push(move material)
+    }
+    for mesh in scene.meshes { let _ = r.upload_mesh(mesh)? }
+    model
+}
