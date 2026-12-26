@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 export LC_ALL=C
 
 # --spirv-cross uses glslang, spirv-val and spirv-cross instead of SDL_shadercross.
-# --graphics-only preserves every pre-Slice 6 blob and cooks stages 25..43.
+# --graphics-only preserves every pre-Slice 6 blob and cooks stages 25 onward.
 # --reindex regenerates the fallback and manifest from an existing MSL cook.
 case "${1:-}" in
     --graphics-only) cook=graphics ;;
@@ -81,6 +81,8 @@ pub fn embedded_msl_shaders() -> CookedShaderSet {
     sprite_lit2d_msl(mut set.blobs)
     graphics_msl(mut set.blobs)
     graphics_ids_msl(mut set.blobs)
+    sota_msl(mut set.blobs)
+    layer_probe_msl(mut set.blobs)
     set
 }
 
@@ -151,6 +153,21 @@ priv fn graphics_msl(mut blobs: Vec<Vec<u8>>) {
     particle_msl(mut blobs)
 }
 
+priv fn sota_msl(mut blobs: Vec<Vec<u8>>) {
+    sky_view_msl(mut blobs)
+    pbr3d_instanced_msl(mut blobs)
+    morphology_msl(mut blobs)
+    outline_msl(mut blobs)
+    depth_instanced_msl(mut blobs)
+}
+
+/// Six shipping stages in SHADER_INDICES_SOTA_3D order. No layer probe or ID shaders.
+pub fn embedded_shipping_msl_shaders_sota3d() -> CookedShaderSet {
+    let blobs: Vec<Vec<u8>> = []
+    sota_msl(mut blobs)
+    CookedShaderSet { blobs: move blobs, compact_sota: true }
+}
+
 priv fn graphics_ids_msl(mut blobs: Vec<Vec<u8>>) {
     id_cutout_msl(mut blobs)
     skinned_id_cutout_msl(mut blobs)
@@ -179,7 +196,8 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
     skinned3d:vert skinned3d_shadow:vert skinned3d_id:vert sprite_lit2d \
     pbr3d skinned_pbr3d:vert depth_cutout skinned_depth_cutout:vert fullscreen:vert sky:frag \
     post_bright:frag post_downsample:frag post_upsample:frag post_tonemap:frag ssao:frag \
-    ssao_blur:frag particle id_cutout skinned_id_cutout:vert; do
+    ssao_blur:frag particle id_cutout skinned_id_cutout:vert \
+    sky_view:frag pbr3d_instanced:vert morphology:frag outline depth_instanced:vert layer_probe:frag; do
     name=${program%%:*}
     exts="vert frag"
     if [[ $program == *:* ]]; then exts=${program#*:}; fi
@@ -198,7 +216,12 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
         fi
         stem="$name.$ext"
         case "$stem" in
-            pbr3d.frag) uniforms=2 samplers=8 ;;
+            pbr3d.frag) uniforms=3 samplers=9 ;;
+            sky.frag) samplers=1 ;;
+            morphology.frag) samplers=2 ;;
+            layer_probe.frag) uniforms=0 samplers=2 ;;
+            outline.vert|pbr3d_instanced.vert|depth_instanced.vert) storage=1 ;;
+            outline.frag) uniforms=0 ;;
             depth_cutout.frag|id_cutout.frag|post_bright.frag|post_downsample.frag|post_upsample.frag|ssao.frag) samplers=1 ;;
             post_tonemap.frag|ssao_blur.frag) samplers=2 ;;
             skinned_pbr3d.vert|skinned_depth_cutout.vert|skinned_id_cutout.vert|particle.vert) storage=1 ;;
@@ -225,8 +248,12 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
             glslang -D -V ${shift_args[@]+"${shift_args[@]}"} -e "$entry" -Ishaders/src -o "$tmp/$stem.spv" "$src"
             spirv-val "$tmp/$stem.spv"
             case "$stem" in
-                pbr3d.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 0 16 32 48 64 68 72 76 80 84 88 92 736 96" ;;
+                pbr3d.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 0 256 272 288 304 320 336 0 16 32 48 64 68 72 76 80 84 88 92 736 352 96" ;;
                 depth_cutout.frag|id_cutout.frag) layout="0 16 32 36 40 48" ;;
+                morphology.frag) layout="0 16 32 96" ;;
+                outline.vert) layout="0 0 0 64 0 80" ;;
+                outline.frag|layer_probe.frag) layout="" ;;
+                pbr3d_instanced.vert|depth_instanced.vert) layout="0 64 128 192 0 0 64 0 80" ;;
                 sky.frag) layout="0 64 80 96 112 128 144 160 176" ;;
                 post_bright.frag|post_downsample.frag|post_upsample.frag|ssao_blur.frag) layout="0 8 12 16" ;;
                 post_tonemap.frag) layout="0 4 8 12 16" ;;
