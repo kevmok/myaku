@@ -23,6 +23,9 @@ struct MockAudioState {
     fail_queued: bool
     fail_push: bool
     fail_resume: bool
+    fail_pause: bool
+    fail_clear: bool
+    freeze_queue: bool
 }
 
 priv fn MockAudioState.new() -> MockAudioState {
@@ -45,6 +48,9 @@ priv fn MockAudioState.new() -> MockAudioState {
         fail_queued: false
         fail_push: false
         fail_resume: false
+        fail_pause: false
+        fail_clear: false
+        freeze_queue: false
     }
 }
 
@@ -78,7 +84,9 @@ layer MockAudioSink(state: std.sync.Shared<std.sync.Mutex<MockAudioState>>): Aud
             st.pushes += 1
             st.last_push_samples = samples.len()
             st.total_samples_pushed += samples.len()
-            st.queued_bytes += (samples.len() * BYTES_PER_SAMPLE.to_u64()).to_u32()
+            if !st.freeze_queue {
+                st.queued_bytes += (samples.len() * BYTES_PER_SAMPLE.to_u64()).to_u32()
+            }
             for i in 0..samples.len() {
                 let s = samples[i]
                 if !std.f32.is_finite(s) {
@@ -113,12 +121,18 @@ layer MockAudioSink(state: std.sync.Shared<std.sync.Mutex<MockAudioState>>): Aud
 
     fn pause(_stream: StreamHandle) fails { AudioError } {
         std.sync.Shared.with_mutex(state) { mut st =>
+            if st.fail_pause {
+                fail .DeviceControlFailed
+            }
             st.paused += 1
         }
     }
 
     fn clear(_stream: StreamHandle) fails { AudioError } {
         std.sync.Shared.with_mutex(state) { mut st =>
+            if st.fail_clear {
+                fail .DeviceControlFailed
+            }
             st.cleared += 1
             st.queued_bytes = 0
         }
@@ -340,8 +354,9 @@ test "AudioEngine propagates AudioSink errors and closes stream on mid-start fai
         let open_res = try { eng.start()? }
         assert open_res is .Err(.OpenFailed)
         assert eng.stream is .None
+        assert eng.active_voice_count() == 0
 
-        // 2. Mid-start push failure propagates and closes the opened stream handle.
+        // 2. Mid-start push failure propagates, closes stream, and resets startup voice.
         std.sync.Shared.with_mutex(state) { mut st =>
             st.fail_open = false
             st.fail_push = true
@@ -349,8 +364,9 @@ test "AudioEngine propagates AudioSink errors and closes stream on mid-start fai
         let push_res = try { eng.start()? }
         assert push_res is .Err(.WriteFailed)
         assert eng.stream is .None
+        assert eng.active_voice_count() == 0
 
-        // 3. queued_bytes failure propagates cleanly.
+        // 3. queued_bytes failure propagates, closes stream, and resets startup voice.
         std.sync.Shared.with_mutex(state) { mut st =>
             st.fail_push = false
             st.fail_queued = true
@@ -358,8 +374,9 @@ test "AudioEngine propagates AudioSink errors and closes stream on mid-start fai
         let q_res = try { eng.start()? }
         assert q_res is .Err(.DeviceControlFailed)
         assert eng.stream is .None
+        assert eng.active_voice_count() == 0
 
-        // 4. resume failure propagates cleanly and closes stream.
+        // 4. resume failure propagates, closes stream, and resets startup voice.
         std.sync.Shared.with_mutex(state) { mut st =>
             st.fail_queued = false
             st.fail_resume = true
@@ -367,14 +384,132 @@ test "AudioEngine propagates AudioSink errors and closes stream on mid-start fai
         let res_res = try { eng.start()? }
         assert res_res is .Err(.DeviceControlFailed)
         assert eng.stream is .None
+        assert eng.active_voice_count() == 0
+
+        // 5. Subsequent successful retry starts cleanly with exactly 1 startup voice (no stacking).
+        std.sync.Shared.with_mutex(state) { mut st =>
+            st.fail_resume = false
+        }
+        let retry_res = try { eng.start()? }
+        assert retry_res is .Ok(())
+        assert eng.stream is .Some(_)
+        assert eng.active_voice_count() == 1
+
+        // 6. Calling start() while already started cleanly stops old stream and opens fresh one.
+        let restart_res = try { eng.start()? }
+        assert restart_res is .Ok(())
+        assert eng.stream is .Some(_)
+        assert eng.active_voice_count() == 1
+
+        // 7. stop() records last_stop_error when pause/clear fail while still closing stream.
+        std.sync.Shared.with_mutex(state) { mut st =>
+            st.fail_pause = true
+        }
+        eng.stop()
+        assert eng.stream is .None
+        assert eng.active_voice_count() == 0
+        assert eng.last_stop_error is .Some(.DeviceControlFailed)
+
+        std.sync.Shared.with_mutex(state) { mut st =>
+            st.fail_pause = false
+        }
+        let retry2 = try { eng.start()? }
+        assert retry2 is .Ok(())
+        std.sync.Shared.with_mutex(state) { mut st =>
+            st.fail_clear = true
+        }
+        eng.stop()
+        assert eng.stream is .None
+        assert eng.last_stop_error is .Some(.DeviceControlFailed)
     }
 
     let final_st = std.sync.Shared.try_unwrap_mutex(move state)
     match final_st {
         .Ok(st) => {
-            // Failures #2, #3, and #4 opened a stream and each errdefer closed it.
-            assert st.opened == 3
-            assert st.closed == 3
+            // Failures #2-#4 (3) + retry #5 (1) + restart #6 (1) + retry2 #7 (1) = 6 opened/closed.
+            assert st.opened == 6
+            assert st.closed == 6
+        }
+        .Err(s) => {
+            std.sync.Shared.release_mutex(move s)
+            assert false
+        }
+    }
+}
+
+test "zero event ID fires once and deduplicates on repeat" {
+    let eng = AudioEngine.new(48_000)
+    assert eng.clip_count() == 1 + ACTION_BANK_SIZE
+    let zero_ev = core.SimEvent.new(0, 0, .ChimeTriggered { pitch_hz: 440.0, seed: 1 })
+    eng.handle_events([zero_ev])
+    assert eng.voices_triggered == 1
+    assert eng.active_voice_count() == 1
+
+    eng.handle_events([zero_ev])
+    assert eng.voices_triggered == 1
+}
+
+test "voice stealing evicts smallest started_seq even with smaller cursor_frame" {
+    let eng = AudioEngine.new(48_000)
+    for i in 0..MAX_VOICES {
+        eng.handle_events([core.SimEvent.new(200 + i, 0, .ChimeTriggered { pitch_hz: 440.0, seed: i })])
+    }
+    assert eng.voices[0].started_seq == 1
+    // Artificially advance slot 1 cursor far ahead; slot 0 is still the oldest started voice.
+    eng.voices[1].cursor_frame = 5_000
+    eng.handle_events([core.SimEvent.new(300, 0, .ChimeTriggered { pitch_hz: 659.25, seed: 99 })])
+    assert eng.voices[0].started_seq == 9
+    assert eng.voices[0].cursor_frame == 0
+    assert eng.voices[1].started_seq == 2
+    assert eng.voices[1].cursor_frame == 5_000
+}
+
+test "mix_block zeros trailing sample on odd-length slices, clamps pitch deterministically, and clamps queue bounds" {
+    let eng = AudioEngine.new(48_000)
+    let odd: Vec<f32> = Vec.filled(BLOCK_SAMPLES + 1, 0.75)
+    eng.render_block_into(mut odd.items.slice_mut(0, odd.len()))
+    assert odd[odd.len() - 1] == 0.0
+
+    // Pitches below min map deterministically to lowest palette clip (1), above max to highest (ACTION_BANK_SIZE).
+    eng.handle_events([
+        core.SimEvent.new(1, 0, .ChimeTriggered { pitch_hz: 100.0, seed: 999 }),
+        core.SimEvent.new(2, 0, .ChimeTriggered { pitch_hz: 2500.0, seed: 1 }),
+    ])
+    assert eng.voices[0].clip_index == 1
+    assert eng.voices[1].clip_index == ACTION_BANK_SIZE
+
+    // target_queued_blocks clamps safely into [MIN_TARGET_QUEUED_BLOCKS, MAX_TARGET_QUEUED_BLOCKS].
+    eng.target_queued_blocks = 0
+    assert eng.target_queued_bytes() == MIN_TARGET_QUEUED_BLOCKS * BLOCK_BYTES
+    eng.target_queued_blocks = std.u32.MAX
+    assert eng.target_queued_bytes() == MAX_TARGET_QUEUED_BLOCKS * BLOCK_BYTES
+}
+
+test "pump enforces MAX_PUMP_BLOCKS_PER_CALL cap when queue does not advance" {
+    let state = std.sync.Shared.new_mutex(MockAudioState.new())
+    let eng = AudioEngine.new(48_000)
+    eng.target_queued_blocks = 16
+
+    let run_res = provide { MockAudioSink(state) } {
+        try {
+            std.sync.Shared.with_mutex(state) { mut st =>
+                st.freeze_queue = true
+            }
+            eng.start()?
+            // start() calls pump() once, which must cap at MAX_PUMP_BLOCKS_PER_CALL (4).
+            let pushed_again = eng.pump()?
+            assert pushed_again == MAX_PUMP_BLOCKS_PER_CALL
+            assert eng.total_frames_pushed == (2 * MAX_PUMP_BLOCKS_PER_CALL * BLOCK_FRAMES).to_u64()
+            eng.stop()
+        }
+    }
+
+    let final_st = std.sync.Shared.try_unwrap_mutex(move state)
+    match final_st {
+        .Ok(st) => {
+            assert run_res is .Ok(())
+            assert st.pushes == (2 * MAX_PUMP_BLOCKS_PER_CALL).to_u64()
+            assert st.closed == 1
         }
         .Err(s) => {
             std.sync.Shared.release_mutex(move s)
