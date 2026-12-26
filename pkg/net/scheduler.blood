@@ -1,0 +1,496 @@
+// Peer 0 is the authority. Peers 1 and 2 own seats 0 and 1 respectively.
+// A delivered input can sit in the server's work queue across a reconnect.
+namespace myaku_net
+
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    Server
+    ClientA
+    ClientB
+}
+
+@derive(Copy, Eq)
+pub enum SchedulerOp {
+    SubmitInput { seat: core.SeatId, move_x_milli: i16, move_y_milli: i16, buttons: u16 }
+    AdvanceNode { node: NodeKind, ticks: u32 }
+    DeliverPacket { packet_id: PacketId }
+    DropPacket { packet_id: PacketId }
+    DuplicatePacket { packet_id: PacketId }
+    ReorderPacket { packet_id: PacketId, before_id: PacketId }
+    Disconnect { peer: PeerId }
+    Reconnect { peer: PeerId }
+    ApplyRevision { base_revision: u64, revision: u64, effective_tick: u64 }
+    CheckInvariants
+}
+
+@derive(Copy, Eq)
+pub struct WeightedChoice {
+    pub weight: u32
+    pub op: SchedulerOp
+}
+
+@derive(Copy, Eq)
+pub enum FaultBugMode {
+    None
+    AllowDuplicateInput
+    AcceptStaleEpoch
+}
+
+@derive(Eq, Show)
+pub struct InvariantViolation {
+    pub name: str
+    pub evidence: str
+    pub tick: u64
+}
+
+priv const SERVER: PeerId = PeerId { raw: 0 }
+priv const HISTORY_LIMIT: u64 = 256
+
+priv struct Replica {
+    session: PeerSession
+    handshake: HandshakeInfo
+    connected: bool = true
+    tick: u64 = 0
+    sequence: u32 = 0
+    history: InputHistory
+    predicted: NetEntityState
+    reconciler: PredictionReconciler = PredictionReconciler { epsilon: 0 }
+    snapshot: NetSnapshot
+    newest_delivered: u64 = 0
+    needs_refresh: bool = false
+}
+
+pub struct NetScheduler {
+    pub transcript: Vec<SchedulerOp> = []
+    priv bug_mode: FaultBugMode = .None
+    priv net: MemoryNet
+    priv handshake: HandshakeInfo
+    priv clients: Vec<Replica>
+    priv server: NetSnapshot
+    priv gate: AuthorityGate
+    priv edits: Vec<ScheduledRevision> = []
+    priv published: Vec<u64>
+    priv work: Vec<Datagram> = []
+    priv applications: Map<u64, u32> = Map.new()
+    priv stale_drops: u64 = 0
+    priv violation: Option<InvariantViolation> = .None
+}
+
+priv fn cluster_handshake(seed: u64) -> HandshakeInfo {
+    HandshakeInfo {
+        build_tag: "myaku.net.v1", tick_rate_hz: 60, scene_hash: seed
+        asset_manifest_hash: 1, physics_config_hash: 1, revision: 1
+    }
+}
+
+pub fn NetScheduler.open(seed: u64, bug_mode: FaultBugMode) -> NetScheduler {
+    let net = MemoryNet {
+        seed, mode: .Explicit, defaults: LinkFaultProfile {}
+        peers: [Endpoint {}, Endpoint {}, Endpoint {}]
+    }
+    let server = NetSnapshot { server_tick: 0, revision: 1, ack_seq: [0, 0] }
+    for i in 0..2 {
+        server.entities.push(NetEntityState {
+            net_id: core.NetId { raw: i + 1 }, owner_seat: core.SeatId { raw: i.to_u8() }
+        })
+    }
+    let clients: Vec<Replica> = []
+    for entity in server.entities {
+        let peer = PeerId { raw: entity.net_id.raw.to_u32() }
+        let seat = entity.owner_seat
+        let epoch = ConnEpoch { raw: 1 }
+        clients.push(Replica {
+            session: PeerSession { peer, seat, epoch }, handshake: cluster_handshake(seed)
+            history: InputHistory.new(seat, epoch, HISTORY_LIMIT)
+            predicted: entity, snapshot: server.clone()
+        })
+    }
+    let published: Vec<u64> = [server.snapshot_hash()]
+    let s = NetScheduler {
+        bug_mode, net, server, clients, published, gate: AuthorityGate.new(1)
+        handshake: cluster_handshake(seed)
+    }
+    s.violation = s.check_invariants()
+    s
+}
+
+priv fn Replica.node(c: Replica) -> NodeKind {
+    if c.session.seat.raw == 0 { .ClientA } else { .ClientB }
+}
+
+priv fn NetScheduler.room(s: NetScheduler, src: PeerId, dst: PeerId) -> bool {
+    (s.net.queue_depth(src, dst) ?? HISTORY_LIMIT) < HISTORY_LIMIT
+}
+
+// Offer a linear number of reorder choices, moving each later packet to
+// the front. Repeated moves can realize every permutation.
+pub fn NetScheduler.choices(s: NetScheduler) -> Vec<WeightedChoice> {
+    let out: Vec<WeightedChoice> = [WeightedChoice { weight: 1, op: .CheckInvariants }]
+    let can_publish = true
+    for c in s.clients {
+        if c.connected && !s.room(SERVER, c.session.peer) { can_publish = false }
+    }
+    if can_publish {
+        out.push(WeightedChoice { weight: 12, op: .AdvanceNode { node: .Server, ticks: 1 } })
+    }
+    for c in s.clients {
+        if c.connected {
+            out.push(WeightedChoice { weight: 4, op: .AdvanceNode { node: c.node(), ticks: 1 } })
+        }
+    }
+    for c in s.clients {
+        if !c.connected || c.sequence == std.u32.MAX || !s.room(c.session.peer, SERVER)
+            || c.history.unacknowledged().len() >= HISTORY_LIMIT { continue }
+        let seat = c.session.seat
+        out.push(WeightedChoice { weight: 8, op: .SubmitInput {
+            seat, move_x_milli: 100, move_y_milli: 0, buttons: 0
+        } })
+        out.push(WeightedChoice { weight: 4, op: .SubmitInput {
+            seat, move_x_milli: -100, move_y_milli: 50, buttons: 1
+        } })
+    }
+    let pending = s.net.pending_packets()
+    let indices: Vec<u64> = []
+    for i in 0..pending.len() { indices.push(i) }
+    indices.sort_by_key { i => pending[i].id.raw }
+    for index in indices {
+        out.push(WeightedChoice { weight: 12, op: .DeliverPacket { packet_id: pending[index].id } })
+    }
+    for index in indices {
+        out.push(WeightedChoice { weight: 2, op: .DropPacket { packet_id: pending[index].id } })
+    }
+    for index in indices {
+        let p = pending[index]
+        if s.room(p.src, p.dst) {
+            out.push(WeightedChoice { weight: 4, op: .DuplicatePacket { packet_id: p.id } })
+        }
+    }
+    for index in indices {
+        let packet_id = pending[index].id
+        let before_id = pending[0].id
+        if packet_id != before_id {
+            out.push(WeightedChoice { weight: 1, op: .ReorderPacket { packet_id, before_id } })
+        }
+    }
+    for c in s.clients {
+        if c.connected { out.push(WeightedChoice { weight: 3, op: .Disconnect { peer: c.session.peer } }) }
+    }
+    for c in s.clients {
+        if !c.connected { out.push(WeightedChoice { weight: 8, op: .Reconnect { peer: c.session.peer } }) }
+    }
+    if s.gate.pending.is_none() && s.gate.revision < std.u64.MAX {
+        out.push(WeightedChoice { weight: 4, op: .ApplyRevision {
+            base_revision: s.gate.revision, revision: s.gate.revision + 1
+            effective_tick: s.server.server_tick + 1
+        } })
+    }
+    out
+}
+
+priv fn NetScheduler.problem(s: NetScheduler, name: str, evidence: str) -> Option<InvariantViolation> {
+    .Some(InvariantViolation { name: name.clone(), evidence: evidence.clone(), tick: s.server.server_tick })
+}
+
+// The same quantized movement kernel drives prediction and authority.
+priv fn integrate_input(mut e: NetEntityState, input: SeatInputWire) {
+    e.pos_x = std.num.clamp(e.pos_x.to_i64() + input.move_x.to_i64(), -2147483648, 2147483647).to_i32()
+    e.pos_y = std.num.clamp(e.pos_y.to_i64() + input.move_y.to_i64(), -2147483648, 2147483647).to_i32()
+    e.flags = input.buttons
+}
+
+priv fn NetScheduler.send_input(mut s: NetScheduler, input: SeatInputWire) fails { Error } {
+    let peer = s.clients[input.seat.raw.to_u64()].session.peer
+    let bytes = WireWriter.encode(.InputBatch { inputs: [input] })?
+    let _ = s.net.send(peer, SERVER, bytes)?
+}
+
+priv fn NetScheduler.submit(mut s: NetScheduler, seat: core.SeatId, x: i16, y: i16, buttons: u16) fails { Error } {
+    let i = seat.raw.to_u64()
+    if i >= 2 { fail .InvalidSeat }
+    if s.clients[i].sequence == std.u32.MAX { fail .Exhausted }
+    if s.clients[i].history.unacknowledged().len() >= HISTORY_LIMIT { fail .QueueOverflow }
+    let input = SeatInputWire {
+        seat, tick: s.clients[i].tick, seq: s.clients[i].sequence + 1
+        epoch: s.clients[i].session.epoch, move_x: x, move_y: y, buttons
+    }
+    s.send_input(input)?
+    s.clients[i].history.push(input)?
+    s.clients[i].sequence = input.seq
+    integrate_input(mut s.clients[i].predicted, input)
+}
+
+priv fn NetScheduler.consume(mut s: NetScheduler, p: Datagram) fails { Error } {
+    let .InputBatch { inputs } = WireReader.decode(p.payload)? else { fail .InvalidPacket }
+    let i = p.src.raw.to_u64() - 1
+    // MemoryNet flushes its own queues on disconnect. Work already handed
+    // to the simulation must still be checked at the point of application.
+    let stale = (try s.net.validate_packet(p)).is_err()
+    if stale && (!s.clients[i].connected || s.bug_mode != .AcceptStaleEpoch) {
+        s.stale_drops += 1
+        return
+    }
+    for original in inputs {
+        let input = original
+        if s.bug_mode == .AcceptStaleEpoch { input.epoch = s.clients[i].session.epoch }
+        let key = (i << 32) | input.seq.to_u64()
+        let accepted = s.clients[i].session.accept_input(input)?
+        if !accepted && (s.bug_mode != .AllowDuplicateInput || !s.applications.contains(key)) { continue }
+        integrate_input(mut s.server.entities[i], input)
+        s.server.ack_seq[i] = s.clients[i].session.last_processed_seq
+        let count = (s.applications.lookup(key) ?? 0) + 1
+        s.applications.insert(key, count)
+        if original.epoch != s.clients[i].session.epoch {
+            s.violation = s.problem("net.stale-epoch",
+                "peer ${p.src.raw} applied seq ${input.seq} from epoch ${original.epoch.raw} in epoch ${s.clients[i].session.epoch.raw}")
+            return
+        }
+        if count > 1 {
+            s.violation = s.problem("net.duplicate-input", "seat $i seq ${input.seq} applied $count times")
+            return
+        }
+    }
+}
+
+priv fn NetScheduler.advance_server(mut s: NetScheduler, ticks: u32) fails { Error } {
+    s.server.server_tick += 1
+    let work = std.mem.take(mut s.work)
+    for p in work {
+        s.consume(p)?
+        if s.violation.is_some() { return }
+    }
+    for step in 0..ticks.to_u64() {
+        if step > 0 { s.server.server_tick += 1 }
+        let _ = s.gate.advance(s.server.server_tick)?
+        s.server.revision = s.gate.revision
+        s.published.push(s.server.snapshot_hash())
+        let bytes = WireWriter.encode(.Snapshot { snapshot: s.server.clone() })?
+        for c in s.clients {
+            if c.connected { let _ = s.net.send(SERVER, c.session.peer, bytes)? }
+        }
+    }
+}
+
+priv fn NetScheduler.advance_client(mut s: NetScheduler, i: u64, ticks: u32) fails { Error } {
+    if !s.clients[i].connected { fail .Disconnected }
+    s.clients[i].tick += ticks.to_u64()
+    // Resend the latest unacknowledged input after loss. ACKs are cumulative.
+    let n = s.clients[i].history.unacknowledged().len()
+    if n > 0 && s.net.queue_depth(s.clients[i].session.peer, SERVER)? == 0 {
+        let input = s.clients[i].history.unacknowledged()[n - 1]
+        s.send_input(input)?
+    }
+}
+
+priv fn Replica.receive(mut c: Replica, move snapshot: NetSnapshot, authority_tick: u64) fails { Error } {
+    if snapshot.server_tick <= c.snapshot.server_tick { return }
+    snapshot.validate()?
+    let i = c.session.seat.raw.to_u64()
+    if snapshot.entities.len() != 2 || snapshot.ack_seq.len() != 2 { fail .InvalidPacket }
+    if snapshot.revision < c.snapshot.revision { fail .InvalidRevision }
+    if snapshot.ack_seq[i] < c.snapshot.ack_seq[i] { fail .InvalidSequence }
+    let ack = snapshot.ack_seq[i]
+    if ack > 0 && ack > c.snapshot.ack_seq[i] { c.history.acknowledge(ack)? }
+    let corrected = snapshot.entities[i]
+    for input in c.history.unacknowledged() { integrate_input(mut corrected, input) }
+    let _ = c.reconciler.reconcile(c.predicted, corrected)?
+    c.predicted = corrected
+    c.snapshot = move snapshot
+    c.needs_refresh = c.needs_refresh && c.snapshot.server_tick < authority_tick
+}
+
+priv fn NetScheduler.destination(s: NetScheduler, id: PacketId) -> PeerId fails { Error } {
+    for p in s.net.pending_packets() {
+        if p.id == id { return p.dst }
+    }
+    fail .InvalidPacket
+}
+
+priv fn NetScheduler.deliver(mut s: NetScheduler, id: PacketId) fails { Error } {
+    let dst = s.destination(id)?
+    s.net.deliver_packet(id)?
+    let .Some(p) = s.net.recv(dst)? else { fail .InvalidPacket }
+    if dst == SERVER {
+        s.work.push(move p)
+    } else {
+        let .Snapshot { snapshot } = WireReader.decode(p.payload)? else { fail .InvalidPacket }
+        let i = dst.raw.to_u64() - 1
+        s.clients[i].newest_delivered = std.num.max(s.clients[i].newest_delivered, snapshot.server_tick)
+        s.clients[i].receive(move snapshot, s.server.server_tick)?
+    }
+}
+
+priv fn NetScheduler.transition(mut s: NetScheduler, peer: PeerId, online: bool) fails { Error } {
+    if peer.raw == 0 || peer.raw > 2 { fail .InvalidPeer }
+    let i = peer.raw.to_u64() - 1
+    if s.clients[i].connected == online { fail .InvalidPeer }
+    if online {
+        let epoch = s.net.reconnect(peer)?
+        s.clients[i].session.reconnect(epoch)?
+        let seat = s.clients[i].session.seat
+        s.clients[i].history = InputHistory.new(seat, epoch, HISTORY_LIMIT)
+        s.clients[i].history.high_water = s.clients[i].sequence
+        s.clients[i].predicted = s.clients[i].snapshot.entities[i]
+        s.clients[i].needs_refresh = true
+    } else {
+        let _ = s.net.disconnect(peer)?
+    }
+    s.clients[i].connected = online
+}
+
+priv fn NetScheduler.execute(mut s: NetScheduler, op: SchedulerOp) fails { Error } {
+    match op {
+        .SubmitInput { seat, move_x_milli, move_y_milli, buttons } =>
+            s.submit(seat, move_x_milli, move_y_milli, buttons)?
+        .AdvanceNode { node, ticks } => {
+            if ticks == 0 { fail .TickRegression }
+            match node {
+                .Server => s.advance_server(ticks)?
+                .ClientA => s.advance_client(0, ticks)?
+                .ClientB => s.advance_client(1, ticks)?
+            }
+        }
+        .DeliverPacket { packet_id } => s.deliver(packet_id)?
+        .DropPacket { packet_id } => {
+            let dst = s.destination(packet_id)?
+            if dst != SERVER {
+                let i = dst.raw.to_u64() - 1
+                s.clients[i].needs_refresh = s.clients[i].snapshot.server_tick < s.server.server_tick
+            }
+            s.net.drop_packet(packet_id)?
+        }
+        .DuplicatePacket { packet_id } => { let _ = s.net.duplicate_packet(packet_id)? }
+        .ReorderPacket { packet_id, before_id } => s.net.reorder_packet_before(packet_id, before_id)?
+        .Disconnect { peer } => s.transition(peer, false)?
+        .Reconnect { peer } => s.transition(peer, true)?
+        .ApplyRevision { base_revision, revision, effective_tick } => {
+            let edit = ScheduledRevision { base_revision, revision, effective_tick }
+            s.gate.schedule(edit, s.server.server_tick)?
+            s.edits.push(edit)
+        }
+        .CheckInvariants => {}
+    }
+}
+
+pub fn NetScheduler.act(mut s: NetScheduler, op: SchedulerOp) -> Option<InvariantViolation> {
+    if s.violation.is_some() { return s.violation.clone() }
+    s.transcript.push(op)
+    try {
+        s.execute(op)?
+    } catch {
+        e => {
+            let name = if e == .InvalidRevision { "net.revision-sync" } else { "net.snapshot-order" }
+            s.violation = s.problem(name, "scheduler step ${s.transcript.len()} failed: $e")
+        }
+    }
+    s.violation = s.check_invariants()
+    s.violation.clone()
+}
+
+priv fn NetScheduler.revision_at(s: NetScheduler, tick: u64) -> u64 {
+    let revision: u64 = 1
+    for edit in s.edits {
+        if edit.effective_tick > tick { break }
+        revision = edit.revision
+    }
+    revision
+}
+
+priv fn NetScheduler.convergence(s: NetScheduler, i: u64) -> Option<InvariantViolation> {
+    let expected = s.server.snapshot_hash()
+    let actual = s.clients[i].snapshot.snapshot_hash()
+    if actual != expected || s.clients[i].predicted != s.server.entities[i] {
+        return s.problem("net.convergence", "seat $i snapshot $actual expected $expected or prediction differs")
+    }
+    .None
+}
+
+pub fn NetScheduler.check_invariants(s: NetScheduler) -> Option<InvariantViolation> {
+    if s.violation.is_some() { return s.violation.clone() }
+    let tick = s.server.server_tick
+    if s.server.revision != s.revision_at(tick) || s.server.revision != s.gate.revision {
+        return s.problem("net.revision-sync", "server tick $tick revision ${s.server.revision} gate ${s.gate.revision}")
+    }
+    if tick >= s.published.len() || s.published[tick] != s.server.snapshot_hash() {
+        return s.problem("net.snapshot-order", "authority changed after publishing tick $tick")
+    }
+    for i in 0..s.clients.len() {
+        let c = s.clients[i]
+        if !c.connected { continue }
+        if validate_handshake(s.handshake, c.handshake).is_some()
+            || (try s.net.epoch(c.session.peer)).ok() != .Some(c.session.epoch) {
+            return s.problem("net.handshake-parity", "seat $i session does not match authority")
+        }
+        let at = c.snapshot.server_tick
+        if c.snapshot.revision != s.revision_at(at) {
+            return s.problem("net.revision-sync", "seat $i tick $at revision ${c.snapshot.revision}")
+        }
+        if at != c.newest_delivered || at > tick || (try c.snapshot.validate()).is_err()
+            || c.snapshot.snapshot_hash() != s.published[at] {
+            return s.problem("net.snapshot-order", "seat $i accepted invalid snapshot at $at")
+        }
+        if s.net.pending_packets().is_empty() && s.work.is_empty() && !c.needs_refresh
+            && c.history.unacknowledged().is_empty() {
+            if s.convergence(i) is .Some(v) { return .Some(v) }
+        }
+    }
+    .None
+}
+
+pub fn NetScheduler.state_digest(s: NetScheduler) -> str {
+    let h = hash_word(s.net.state_hash(), s.server.snapshot_hash())
+    h = hash_word(h, s.stale_drops)
+    for p in s.work { h = hash_packet(h, p) }
+    for c in s.clients {
+        h = hash_word(hash_word(h, c.tick), c.snapshot.snapshot_hash())
+        h = hash_byte(h, if c.needs_refresh { 1 } else { 0 })
+        h = hash_word(h, c.session.last_processed_seq.to_u64())
+        h = hash_word(h, c.sequence.to_u64())
+        for i in 0..FIELD_COUNT { h = hash_word(h, field_value(c.predicted, i).to_u64()) }
+        for input in c.history.unacknowledged() {
+            h = hash_word(h, input.seq.to_u64())
+            h = hash_word(hash_word(h, input.move_x.to_u64()), input.move_y.to_u64())
+            h = hash_word(h, input.buttons.to_u64())
+        }
+    }
+    if s.gate.pending is .Some(edit) {
+        h = hash_word(hash_word(h, edit.revision), edit.effective_tick)
+    }
+    "$h"
+}
+
+priv fn NetScheduler.drain_step(mut s: NetScheduler, op: SchedulerOp, mut left: u32) -> Option<InvariantViolation> {
+    if left == 0 { return s.problem("net.convergence", "drain step budget exhausted") }
+    left -= 1
+    s.act(op)
+}
+
+priv fn NetScheduler.flush(mut s: NetScheduler, mut left: u32) -> Option<InvariantViolation> {
+    while !s.net.pending_packets().is_empty() {
+        let packet_id = s.net.pending_packets()[0].id
+        if s.drain_step(.DeliverPacket { packet_id }, mut left) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+// Recover through ordinary scheduler operations so a failure during the
+// final fault-free round can be replayed and shrunk like any other step.
+pub fn NetScheduler.drain_and_verify_convergence(mut s: NetScheduler, max_steps: u32) -> Option<InvariantViolation> {
+    let left = max_steps
+    if s.flush(mut left) is .Some(v) { return .Some(v) }
+    for i in 0..s.clients.len() {
+        if !s.clients[i].connected { continue }
+        let node = s.clients[i].node()
+        if s.drain_step(.AdvanceNode { node, ticks: 1 }, mut left) is .Some(v) { return .Some(v) }
+    }
+    if s.flush(mut left) is .Some(v) { return .Some(v) }
+    loop {
+        if s.drain_step(.AdvanceNode { node: .Server, ticks: 1 }, mut left) is .Some(v) { return .Some(v) }
+        if s.flush(mut left) is .Some(v) { return .Some(v) }
+        if s.gate.pending.is_none() { break }
+    }
+    for i in 0..s.clients.len() {
+        if !s.clients[i].connected { continue }
+        if s.convergence(i) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
