@@ -1,0 +1,298 @@
+// Reconciliation-safe occurrence ledger for predicted and authoritative audio cues.
+// Keys carry session and producer so independently minted `(tick, seq)` IDs never collide,
+// and a fixed 512-entry table outlives long rollback windows without heap allocation.
+namespace myaku_audio
+
+pub const RECONCILE_LEDGER_CAP: u64 = 512
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ProducerKind {
+    CoreSim
+    Physics2D
+    Physics3D
+    Gameplay
+    NetCue
+}
+
+@derive(Copy, Eq, Hash)
+pub struct OccurrenceKey {
+    pub session_id: u32
+    pub producer: ProducerKind
+    pub id: core.EventOccurrenceId
+}
+
+@derive(Copy, Eq, Show)
+pub enum OccurrenceStatus {
+    Empty
+    Predicted
+    Confirmed
+    Cancelled
+}
+
+/// What `record_confirmed` decided about an authoritative occurrence.
+@derive(Copy, Eq, Show)
+pub enum ConfirmOutcome {
+    /// Already confirmed earlier (a replayed tick). Do not sound it again.
+    AlreadyConfirmed
+    /// A local prediction already sounded it. Do not sound it again.
+    UpgradedFromPredicted
+    /// Never sounded on this timeline. Trigger the authoritative sound.
+    PlayNew
+}
+
+@derive(Copy, Eq)
+pub struct LedgerEntry {
+    pub key: OccurrenceKey
+    pub status: OccurrenceStatus
+    pub voice_seq: u64
+    pub recorded_order: u64
+}
+
+pub fn LedgerEntry.empty() -> LedgerEntry {
+    LedgerEntry {
+        key: OccurrenceKey {
+            session_id: 0
+            producer: .CoreSim
+            id: core.EventOccurrenceId { tick: 0, seq: 0 }
+        }
+        status: .Empty
+        voice_seq: 0
+        recorded_order: 0
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ReconcileStats {
+    pub predicted_count: u64
+    pub confirmed_count: u64
+    pub suppressed_duplicates: u64
+    pub cancelled_predictions: u64
+    pub ledger_evictions: u64
+}
+
+pub fn ReconcileStats.zero() -> ReconcileStats {
+    ReconcileStats {
+        predicted_count: 0
+        confirmed_count: 0
+        suppressed_duplicates: 0
+        cancelled_predictions: 0
+        ledger_evictions: 0
+    }
+}
+
+/// Fixed-capacity table of occurrence states. `new` allocates once; every other operation
+/// works in place.
+pub struct OccurrenceLedger {
+    priv entries: Vec<LedgerEntry>
+    priv occupied: u64
+    priv next_order: u64
+    priv stats: ReconcileStats
+}
+
+pub fn OccurrenceLedger.new() -> OccurrenceLedger {
+    OccurrenceLedger {
+        entries: Vec.filled(RECONCILE_LEDGER_CAP, LedgerEntry.empty())
+        occupied: 0
+        next_order: 0
+        stats: ReconcileStats.zero()
+    }
+}
+
+pub fn OccurrenceLedger.len(l: OccurrenceLedger) -> u64 {
+    l.occupied
+}
+
+pub fn OccurrenceLedger.stats(l: OccurrenceLedger) -> ReconcileStats {
+    l.stats
+}
+
+/// The recorded status of `key`, or `.Empty` if it was never recorded, was pruned, or was evicted.
+pub fn OccurrenceLedger.status_of(l: OccurrenceLedger, key: OccurrenceKey) -> OccurrenceStatus {
+    let idx = find_entry(l, key)
+    if idx < l.entries.len() { l.entries[idx].status } else { .Empty }
+}
+
+priv fn find_entry(l: OccurrenceLedger, key: OccurrenceKey) -> u64 {
+    let n = l.entries.len()
+    for i in 0..n {
+        if l.entries[i].status != .Empty && l.entries[i].key == key {
+            return i
+        }
+    }
+    n
+}
+
+priv fn eviction_class(status: OccurrenceStatus) -> u64 {
+    match status {
+        .Empty => 0
+        .Cancelled => 1
+        .Confirmed => 2
+        .Predicted => 3
+    }
+}
+
+// Picks the slot for a new entry: a free slot while any remain, otherwise the cheapest
+// victim. Cancelled entries go first, then the oldest-tick confirmed entries, and live
+// predictions only as a last resort, so the occurrences most likely to be replayed stay.
+priv fn claim_slot(mut l: OccurrenceLedger) -> u64 {
+    let n = l.entries.len()
+    if l.occupied < n {
+        for i in 0..n {
+            if l.entries[i].status == .Empty {
+                l.occupied += 1
+                return i
+            }
+        }
+    }
+    let victim: u64 = 0
+    for i in 1..n {
+        let cand = l.entries[i]
+        let best = l.entries[victim]
+        let cc = eviction_class(cand.status)
+        let bc = eviction_class(best.status)
+        let better = if cc != bc {
+            cc < bc
+        } else if cand.key.id.tick != best.key.id.tick {
+            cand.key.id.tick < best.key.id.tick
+        } else {
+            cand.recorded_order < best.recorded_order
+        }
+        if better {
+            victim = i
+        }
+    }
+    l.stats.ledger_evictions += 1
+    victim
+}
+
+priv fn write_entry(mut l: OccurrenceLedger, slot: u64, key: OccurrenceKey, status: OccurrenceStatus, voice_seq: u64) {
+    l.entries[slot] = LedgerEntry {
+        key
+        status
+        voice_seq
+        recorded_order: l.next_order
+    }
+    l.next_order += 1
+}
+
+/// Records a locally predicted occurrence about to sound on voice `voice_seq`.
+/// Returns `false` (counting a suppressed duplicate) when `key` is already `Predicted` or
+/// `Confirmed`, and also when it is `Cancelled`: a re-simulation that predicts a cancelled
+/// occurrence again would restart a sound that is fading out, so it stays silent until the
+/// server confirms it with `record_confirmed`.
+pub fn OccurrenceLedger.record_predicted(mut l: OccurrenceLedger, key: OccurrenceKey, voice_seq: u64) -> bool {
+    if find_entry(l, key) < l.entries.len() {
+        l.stats.suppressed_duplicates += 1
+        return false
+    }
+    let slot = claim_slot(mut l)
+    write_entry(mut l, slot, key, .Predicted, voice_seq)
+    l.stats.predicted_count += 1
+    true
+}
+
+/// Records an authoritative occurrence. Only `.PlayNew` should trigger audio. A `Cancelled`
+/// key confirmed later is played as new, because its prediction was faded out.
+pub fn OccurrenceLedger.record_confirmed(mut l: OccurrenceLedger, key: OccurrenceKey) -> ConfirmOutcome {
+    let idx = find_entry(l, key)
+    if idx < l.entries.len() {
+        match l.entries[idx].status {
+            .Confirmed => {
+                l.stats.suppressed_duplicates += 1
+                return .AlreadyConfirmed
+            }
+            .Predicted => {
+                l.entries[idx].status = .Confirmed
+                l.stats.confirmed_count += 1
+                return .UpgradedFromPredicted
+            }
+            _ => {
+                l.entries[idx].status = .Confirmed
+                l.entries[idx].voice_seq = 0
+                l.stats.confirmed_count += 1
+                return .PlayNew
+            }
+        }
+    }
+    let slot = claim_slot(mut l)
+    write_entry(mut l, slot, key, .Confirmed, 0)
+    l.stats.confirmed_count += 1
+    .PlayNew
+}
+
+/// Upgrades `key` to `Confirmed` only if it is currently `Predicted`. Returns whether it did.
+pub fn OccurrenceLedger.confirm_if_predicted(mut l: OccurrenceLedger, key: OccurrenceKey) -> bool {
+    let idx = find_entry(l, key)
+    if idx >= l.entries.len() || l.entries[idx].status != .Predicted {
+        return false
+    }
+    l.entries[idx].status = .Confirmed
+    l.stats.confirmed_count += 1
+    true
+}
+
+/// Rebinds the voice that sounds `key`, for callers whose voice trigger picked another sequence.
+pub fn OccurrenceLedger.set_voice_seq(mut l: OccurrenceLedger, key: OccurrenceKey, voice_seq: u64) {
+    let idx = find_entry(l, key)
+    if idx < l.entries.len() {
+        l.entries[idx].voice_seq = voice_seq
+    }
+}
+
+priv fn key_listed(keys: [OccurrenceKey], key: OccurrenceKey) -> bool {
+    for i in 0..keys.len() {
+        if keys[i] == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Cancels every `Predicted` entry of `session_id` at `tick >= from_tick` that is not listed in
+/// `confirmed_keys`, appending each cancelled voice sequence to `cancelled_voice_seqs`.
+/// `Confirmed` entries are never touched. Returns the number cancelled. Appending does not
+/// allocate when the caller reserved `RECONCILE_LEDGER_CAP` spare slots.
+pub fn OccurrenceLedger.cancel_predicted_from_tick(
+    mut l: OccurrenceLedger,
+    session_id: u32,
+    from_tick: u64,
+    confirmed_keys: [OccurrenceKey],
+    mut cancelled_voice_seqs: Vec<u64>,
+) -> u64 {
+    let cancelled: u64 = 0
+    for entry in mut l.entries {
+        if entry.status != .Predicted || entry.key.session_id != session_id || entry.key.id.tick < from_tick {
+            continue
+        }
+        if key_listed(confirmed_keys, entry.key) {
+            continue
+        }
+        entry.status = .Cancelled
+        cancelled_voice_seqs.push(entry.voice_seq)
+        cancelled += 1
+    }
+    l.stats.cancelled_predictions += cancelled
+    cancelled
+}
+
+/// Drops every entry of `session_id` older than `keep_from_tick`, once those ticks are final
+/// and can no longer be replayed.
+pub fn OccurrenceLedger.prune_before_tick(mut l: OccurrenceLedger, session_id: u32, keep_from_tick: u64) {
+    let freed: u64 = 0
+    for entry in mut l.entries {
+        if entry.status != .Empty && entry.key.session_id == session_id && entry.key.id.tick < keep_from_tick {
+            entry = LedgerEntry.empty()
+            freed += 1
+        }
+    }
+    l.occupied -= freed
+}
+
+/// Clears every entry for a genuinely new timeline. Statistics stay cumulative.
+pub fn OccurrenceLedger.reset(mut l: OccurrenceLedger) {
+    for entry in mut l.entries {
+        entry = LedgerEntry.empty()
+    }
+    l.occupied = 0
+    l.next_order = 0
+}
