@@ -74,6 +74,20 @@ priv fn track_dev(mut analyzer: observe.TemporalAnalyzer, id: str, tick: u64, dt
     let _ = analyzer.observe(observe.TrackedSample.new(id, tick, dt, p.x, p.y, p.z, 1.0, true))
 }
 
+priv fn spawn_dev_2d(source: ReplaySource) -> Sandbox2D fails { DevOpError } {
+    let scene = author.Scene2D.parse(source.scene) catch { e => fail .InvalidProject { detail: "$e" } }
+    Sandbox2D.from_scene(move scene, source.seed, false) catch { e => fail .InvalidProject { detail: "$e" } }
+}
+
+priv fn spawn_dev_3d(source: ReplaySource) -> Sandbox3D fails { DevOpError } {
+    let surfaces = surface.Registry.default_catalog()
+    let prefabs = author.PrefabLibrary.parse(source.prefabs, surfaces) catch { e => fail .InvalidProject { detail: "$e" } }
+    let scene = author.Scene3D.parse(source.scene, prefabs, surfaces) catch { e => fail .InvalidProject { detail: "$e" } }
+    Sandbox3D.from_scene(move scene, move prefabs, move surfaces, source.seed, false) catch {
+        e => fail .InvalidProject { detail: "$e" }
+    }
+}
+
 priv fn replay_dev(source: ReplaySource, target: u64, prior: Option<author.ReloadCheckpoint>)
     -> ReplayResult fails { DevOpError } {
     if target == std.u64.MAX { fail .InvalidStep }
@@ -84,9 +98,8 @@ priv fn replay_dev(source: ReplaySource, target: u64, prior: Option<author.Reloa
     let rate: u32 = 0
     match source.template {
         .Game2D => {
-            let scene = author.Scene2D.parse(source.scene) catch { e => fail .InvalidProject { detail: "$e" } }
-            rate = scene.tick_rate
-            let sb = Sandbox2D.from_scene(move scene, source.seed, false) catch { e => fail .InvalidProject { detail: "$e" } }
+            let sb = spawn_dev_2d(source)?
+            rate = sb.session.authored.tick_rate
             for tick in 0..(target + 1) {
                 if prior is .Some(cp) && tick == cp.tick && sb.state_hash() != cp.state_hash { fail .InvalidCheckpoint }
                 for e in sb.session.authored.entities {
@@ -104,13 +117,8 @@ priv fn replay_dev(source: ReplaySource, target: u64, prior: Option<author.Reloa
             smoke_hash = sb.state_hash()
         }
         .Game3D => {
-            let surfaces = surface.Registry.default_catalog()
-            let prefabs = author.PrefabLibrary.parse(source.prefabs, surfaces) catch { e => fail .InvalidProject { detail: "$e" } }
-            let scene = author.Scene3D.parse(source.scene, prefabs, surfaces) catch { e => fail .InvalidProject { detail: "$e" } }
-            rate = scene.tick_rate
-            let sb = Sandbox3D.from_scene(move scene, move prefabs, move surfaces, source.seed, false) catch {
-                e => fail .InvalidProject { detail: "$e" }
-            }
+            let sb = spawn_dev_3d(source)?
+            rate = sb.session.authored.tick_rate
             for tick in 0..(target + 1) {
                 if prior is .Some(cp) && tick == cp.tick && sb.state_hash() != cp.state_hash { fail .InvalidCheckpoint }
                 for e in sb.session.authored.entities {
@@ -238,6 +246,40 @@ pub fn dev_expect_session(session_dir: str, rule: author.ExpectRule) -> core.Evi
     move result.check
 }
 
+pub enum DevSandbox {
+    Game2D(Sandbox2D)
+    Game3D(Sandbox3D)
+}
+
+/// The session's live world, rebuilt from its pinned inputs and refused unless it reaches the
+/// checkpoint's own state hash at the session's own tick rate.
+pub fn dev_restore_sandbox(session_dir: str) -> (author.DevSessionState, DevSandbox)
+    needs { std.sys.Fs } fails { DevOpError } {
+    let state = load_dev(session_dir)?
+    let source = decode_source(state.checkpoint)?
+    if state.seed != source.seed || state.template != source.template { fail .InvalidCheckpoint }
+    let (world, hash, rate): (DevSandbox, u64, u32) = match source.template {
+        .Game2D => {
+            let sb = spawn_dev_2d(source)?
+            for tick in 0..state.checkpoint.tick {
+                let _ = sb.step_tick(core.InputFrame.empty(tick, core.SeatId.local()), 0.0, 0.0, false)
+            }
+            let (hash, rate) = (sb.state_hash(), sb.session.authored.tick_rate)
+            (.Game2D(move sb), hash, rate)
+        }
+        .Game3D => {
+            let sb = spawn_dev_3d(source)?
+            for tick in 0..state.checkpoint.tick {
+                sb.step_tick(core.InputFrame.empty(tick, core.SeatId.local()), false)
+            }
+            let (hash, rate) = (sb.state_hash(), sb.session.authored.tick_rate)
+            (.Game3D(move sb), hash, rate)
+        }
+    }
+    if hash != state.checkpoint.state_hash || rate != state.tick_rate_hz { fail .InvalidCheckpoint }
+    (state, move world)
+}
+
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct RestoredCandidateReport {
@@ -299,6 +341,9 @@ priv fn launch_candidate(mut tx: author.ReloadTransaction, candidate: std.sys.Co
     cmd.stdout = .Capture
     cmd.stderr = .Capture
     if cmd.timeout_ns == 0 { cmd.timeout_ns = 30_000_000_000 }
+    // The build has just written this file, so it is looked up only now, and never on PATH: a bare
+    // name there could start some other program and commit it.
+    if !cmd.program.contains("/") { cmd.program = "./${cmd.program}" }
     std.sys.arg(mut cmd, "--verify-reload-checkpoint")
     std.sys.arg(mut cmd, path)
     let output = std.sys.Process.run_status(cmd) catch {
@@ -335,8 +380,21 @@ priv fn validate_replacement(mut tx: author.ReloadTransaction, build: std.sys.Co
     if tx.phase() == .BootingCandidate { launch_candidate(mut tx, candidate, path, cp)? }
 }
 
-/// Commands use argv directly. Supply an absolute session directory when
-/// the candidate changes cwd. The caller serializes writers for this session.
+priv fn restore_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { DevOpError } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch { _ => fail .Storage { path: path.clone() } }
+}
+
+/// Builds `candidate`, runs it once against the session's checkpoint, and records a new generation
+/// when it restores the same state and agrees on the next tick. The candidate exits after that
+/// check. A commit does not replace any running program, this one included: the caller launches the
+/// new binary.
+///
+/// Commands use argv directly, and `candidate.program` is always a file, looked up after the build.
+/// Supply an absolute session directory when the candidate changes cwd. The caller serializes
+/// writers for this session.
 pub fn run_transactional_reload(session_dir: str, build: std.sys.Command, candidate: std.sys.Command)
     -> author.ReloadTransaction needs { std.sys.Fs, std.sys.Process } fails { DevOpError } {
     let session_path = std.path.join(session_dir, author.DEV_SESSION_PATH)
@@ -347,7 +405,8 @@ pub fn run_transactional_reload(session_dir: str, build: std.sys.Command, candid
     // Both commands can touch the live file. A typed error needs the same
     // recovery as a reported rollback, including when transfer cleanup fails.
     if !(attempt is .Ok(tx) && tx.phase() == .Committed) {
-        std.sys.Fs.write_atomic(session_path, original) catch { _ => fail .Storage { path: session_path.clone() } }
+        // A broken candidate may have removed .myaku/ altogether.
+        restore_file(session_path, original)?
     }
     match move attempt {
         .Ok(tx) => move tx
@@ -381,7 +440,7 @@ priv fn attempt_reload(session_dir: str, move state: author.DevSessionState, bui
     // publishing a new generation or returning a rollback to the caller.
     try {
         match previous {
-            .Some(bytes) => std.sys.Fs.write_atomic(path, bytes)?
+            .Some(bytes) => restore_file(path, bytes)?
             .None => {
                 if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
             }
