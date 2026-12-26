@@ -1,7 +1,9 @@
 // Quantized animation clips in the style of ACL: uniform resampling, constant-track elision,
 // 16-bit range-reduced translations and scales, and 48-bit "smallest three" rotations.
-// `compress_clip` measures the decoded clip against the source and fails when it cannot meet the
-// requested bounds, so a compressed clip always carries its measured error.
+// `compress_clip` measures the decoded clip against the source over its whole length, between
+// samples and between keys, and fails when it cannot meet the requested bounds. A compressed clip
+// therefore always carries its worst error. Clips with `Step` jumps larger than the bounds fail,
+// because decoding blends across the jump.
 namespace myaku_motion
 
 @derive(Copy, Eq, Show)
@@ -9,6 +11,8 @@ pub enum CodecError {
     InvalidOptions
     /// The clip has no channels to encode.
     EmptyClip
+    /// Tracks store joints as `u16`.
+    JointOutOfRange { joint_index: u64 }
     /// A track's values span more than `f32` can hold.
     RangeOverflow
     /// The error stayed above the bounds at the highest allowed sample rate.
@@ -21,19 +25,22 @@ pub enum CodecError {
 pub struct CodecOptions {
     /// First sample rate tried. It doubles until the bounds hold.
     pub sample_rate_hz: f32 = 30.0
-    pub max_sample_rate_hz: f32 = 240.0
+    pub max_sample_rate_hz: f32 = 960.0
     /// Largest allowed error in local translation and scale units.
     pub max_position_error: f32 = 0.0005
     pub max_angle_error_rad: f32 = 0.002
-    /// A track that stays this close to its first value is stored as one value.
+    /// A track that stays this close to its first value, between keys included, is stored as one
+    /// value.
     pub constant_position_eps: f32 = 0.00001
     pub constant_angle_eps_rad: f32 = 0.0001
 }
 
-/// Measured at every sample, every source key, and the midpoints between samples.
 @derive(Copy, Eq, Show)
 pub struct CodecReport {
+    /// Upper bound over the whole clip, from the exact extremes of every curve segment.
     pub max_position_error: f32
+    /// Largest found at every key, every sample, eight points between each pair of those, and the
+    /// extremes of each cubic component.
     pub max_angle_error_rad: f32
     pub sample_rate_hz: f32
     pub constant_tracks: u64
@@ -153,6 +160,11 @@ pub fn compress_clip(clip: AnimClip, options: CodecOptions) -> CompressedClip fa
     if clip.channels.is_empty() {
         fail .EmptyClip
     }
+    for ch in clip.channels {
+        if ch.joint_index > std.u16.MAX.to_u64() {
+            fail .JointOutOfRange { joint_index: ch.joint_index }
+        }
+    }
     let rate = o.sample_rate_hz
     loop {
         let out = encode_at_rate(clip, o, rate)?
@@ -210,7 +222,7 @@ priv fn encode_at_rate(clip: AnimClip, o: CodecOptions, rate: f32) -> Compressed
             hi = hi.max(as_vec3(v))
         }
         let extent = hi.sub(lo)
-        if !extent.is_finite() {
+        if !extent.is_finite() || !lo.add(extent).is_finite() {
             fail .RangeOverflow
         }
         for v in samples {
@@ -257,7 +269,7 @@ priv fn packed_bytes(tracks: [PackedTrack], words: [u16]) -> u64 {
     total
 }
 
-/// Constant when every sample and source key stays within the threshold of the first sample.
+/// Constant when the source never leaves the threshold around its first sample.
 priv fn is_constant_track(ch: ClipChannel, samples: [[f32; 4]], o: CodecOptions) -> bool {
     let first = samples[0]
     for v in samples {
@@ -265,9 +277,19 @@ priv fn is_constant_track(ch: ClipChannel, samples: [[f32; 4]], o: CodecOptions)
             return false
         }
     }
-    for t in ch.times {
-        if !within_constant(ch.target, first, sample_channel_value(ch, t), o) {
+    if ch.target != .Rotation {
+        return channel_deviation(ch, as_vec3(first)) <= o.constant_position_eps
+    }
+    for k in 0..ch.times.len() {
+        if !within_constant(.Rotation, first, sample_channel_value(ch, ch.times[k]), o) {
             return false
+        }
+        if ch.interpolation == .CubicSpline && k + 1 < ch.times.len() {
+            for u in probe_points(ch, k, 0.0, 1.0) {
+                if !within_constant(.Rotation, first, segment_value(ch, k, u), o) {
+                    return false
+                }
+            }
         }
     }
     true
@@ -332,27 +354,175 @@ priv fn decode_track(clip: CompressedClip, track: PackedTrack, t: f32) -> [f32; 
     }
 }
 
+/// Walks each source channel segment by segment. Each segment is split at the decoded samples, so
+/// inside a piece both curves are smooth. A segment's ends use its own values, which also measures
+/// both sides of a `Step` jump.
 priv fn measure_error(source: AnimClip, mut out: CompressedClip) {
-    let halves = (out.sample_count.to_u64() - 1) * 2
     for ci in 0..source.channels.len() {
         let ch = source.channels[ci]
-        for i in 0..=halves {
-            record_error(ch, ci, sample_time(source.duration_s, i, std.num.max(halves, 1)), mut out)
+        let last = ch.times.len() - 1
+        // The first and last values hold outside the channel's own keys.
+        measure_hold(ch, ci, 0, 0.0, ch.times[0], mut out)
+        for k in 0..last {
+            measure_segment(ch, ci, k, mut out)
         }
-        for t in ch.times {
-            record_error(ch, ci, t, mut out)
+        measure_hold(ch, ci, last, ch.times[last], source.duration_s, mut out)
+    }
+}
+
+priv fn measure_hold(ch: ClipChannel, track: u64, key: u64, from: f32, to: f32, mut out: CompressedClip) {
+    let want = if ch.interpolation == .CubicSpline { ch.values[key * 3 + 1] } else { ch.values[key] }
+    let t = from
+    loop {
+        record_error(ch.target, want, decode_track(out, out.tracks[track], t), mut out)
+        if t >= to {
+            return
+        }
+        t = next_sample_after(out, t, to)
+    }
+}
+
+/// First decoded sample time after `t`, or `limit` when that comes sooner.
+priv fn next_sample_after(clip: CompressedClip, t: f32, limit: f32) -> f32 {
+    if clip.sample_count < 2 {
+        return limit
+    }
+    let last = (clip.sample_count - 1).to_u64()
+    let i = std.f32.floor(clamp01(t / clip.duration_s) * last.to_f32()).to_u64()
+    while i < last && sample_time(clip.duration_s, i, last) <= t {
+        i += 1
+    }
+    let next = sample_time(clip.duration_s, i, last)
+    if next > t && next < limit { next } else { limit }
+}
+
+priv fn measure_segment(ch: ClipChannel, track: u64, k: u64, mut out: CompressedClip) {
+    let t0 = ch.times[k]
+    let t1 = ch.times[k + 1]
+    if !(t1 > t0) {
+        return
+    }
+    let from = t0
+    while from < t1 {
+        let to = next_sample_after(out, from, t1)
+        measure_piece(ch, track, k, from, to, mut out)
+        from = to
+    }
+}
+
+/// Source value at `u` in `[0, 1]` across key interval `k`.
+priv fn segment_value(ch: ClipChannel, k: u64, u: f32) -> [f32; 4] {
+    match ch.interpolation {
+        .Step => ch.values[k]
+        .Linear => {
+            let a = ch.values[k]
+            let b = ch.values[k + 1]
+            if ch.target == .Rotation {
+                let q = math.Quat.slerp(as_quat(a), as_quat(b), u)
+                [q.x, q.y, q.z, q.w]
+            } else {
+                [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u, 0.0]
+            }
+        }
+        .CubicSpline => {
+            let h = hermite4(ch.values[k * 3 + 1], ch.values[k * 3 + 2], ch.values[k * 3 + 4], ch.values[k * 3 + 3], u, ch.times[k + 1] - ch.times[k])
+            if ch.target != .Rotation {
+                return h
+            }
+            let q = as_quat(h).normalize_or_identity()
+            [q.x, q.y, q.z, q.w]
         }
     }
 }
 
-priv fn record_error(ch: ClipChannel, track: u64, t: f32, mut out: CompressedClip) {
-    let want = sample_channel_value(ch, t)
-    let got = decode_track(out, out.tracks[track], t)
+/// Points in `[lo, hi]` of key interval `k` that a rotation check visits.
+priv fn probe_points(ch: ClipChannel, k: u64, lo: f32, hi: f32) -> [f32; 16] {
+    let out: [f32; 16] = [lo; 16]
+    for i in 0..8 {
+        out[i] = lo + (hi - lo) * (i + 1).to_f32() / 9.0
+    }
+    if ch.interpolation == .CubicSpline {
+        let s = cubic_segment(ch, k)
+        for i in 0..4 {
+            let turns = cubic_turning_points(s, i, 0.0, lo.to_f64(), hi.to_f64())
+            out[8 + i * 2] = turns[0].to_f32()
+            out[9 + i * 2] = turns[1].to_f32()
+        }
+    }
+    out
+}
+
+priv fn measure_piece(ch: ClipChannel, track: u64, k: u64, from: f32, to: f32, mut out: CompressedClip) {
+    let t0 = ch.times[k]
+    let span = ch.times[k + 1] - t0
+    let lo = clamp01((from - t0) / span)
+    let hi = clamp01((to - t0) / span)
+    let start = decode_track(out, out.tracks[track], from)
+    let end = decode_track(out, out.tracks[track], to)
+    record_error(ch.target, segment_value(ch, k, lo), start, mut out)
+    record_error(ch.target, segment_value(ch, k, hi), end, mut out)
     if ch.target == .Rotation {
+        for u in probe_points(ch, k, lo, hi) {
+            let t = std.f32.clamp(t0 + u * span, from, to)
+            record_error(.Rotation, segment_value(ch, k, u), decode_track(out, out.tracks[track], t), mut out)
+        }
+        return
+    }
+    // The error of a straight or held segment is largest at its ends.
+    if ch.interpolation != .CubicSpline || !(hi > lo) {
+        return
+    }
+    let s = cubic_segment(ch, k)
+    let u0 = lo.to_f64()
+    let u1 = hi.to_f64()
+    let sum: f64 = 0.0
+    for i in 0..3 {
+        let a = start[i].to_f64()
+        let slope = (end[i].to_f64() - a) / (u1 - u0)
+        let worst = max_f64((cubic_at(s, i, u0) - a).abs(), (cubic_at(s, i, u1) - end[i].to_f64()).abs())
+        for u in cubic_turning_points(s, i, slope, u0, u1) {
+            worst = max_f64(worst, (cubic_at(s, i, u) - (a + slope * (u - u0))).abs())
+        }
+        sum += worst * worst
+    }
+    out.report.max_position_error = std.f32.max(out.report.max_position_error, std.f64.sqrt(sum).to_f32())
+}
+
+priv fn record_error(target: TrackTarget, want: [f32; 4], got: [f32; 4], mut out: CompressedClip) {
+    if target == .Rotation {
         out.report.max_angle_error_rad = std.f32.max(out.report.max_angle_error_rad, small_angle_between(as_quat(want), as_quat(got)))
     } else {
         out.report.max_position_error = std.f32.max(out.report.max_position_error, as_vec3(want).distance(as_vec3(got)))
     }
+}
+
+/// Largest model-space distance between the source and the compressed clip on `skel`, for points
+/// `shell_m` from each joint along its axes. Local errors add up down a chain and grow with the
+/// distance skin sits from its joint, which the per-track bounds do not show. Checked at
+/// `rate_hz` over the clip.
+pub fn measure_shell_error(skel: Skeleton, source: AnimClip, packed: CompressedClip, shell_m: f32, rate_hz: f32) -> f32 {
+    let steps = std.num.max(std.f32.ceil(std.f32.min(source.duration_s * rate_hz, 1.0e6)).to_u64(), 1)
+    let want = LocalPose.from_skeleton(skel)
+    let got = LocalPose.from_skeleton(skel)
+    let want_world = JointPalette.from_skeleton(skel)
+    let got_world = JointPalette.from_skeleton(skel)
+    let worst: f32 = 0.0
+    for i in 0..=steps {
+        let t = sample_time(source.duration_s, i, steps)
+        source.sample_from_rest(skel, t, false, mut want)
+        LocalPose.reset_to_rest(mut got, skel)
+        packed.sample(t, false, mut got)
+        compute_palette(skel, want, math.Mat4.IDENTITY, mut want_world)
+        compute_palette(skel, got, math.Mat4.IDENTITY, mut got_world)
+        for j in 0..skel.joint_count() {
+            for axis in [math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y, math.Vec3.Z] {
+                // World scale is divided out, so the shell is `shell_m` whatever the rig's units.
+                let p = axis.scale(shell_m / std.f32.max(column3(want_world.world_matrices[j].x_axis).length(), 1.0e-6))
+                worst = std.f32.max(worst, want_world.world_matrices[j].transform_point3(p).distance(got_world.world_matrices[j].transform_point3(p)))
+            }
+        }
+    }
+    worst
 }
 
 /// Decodes the clip at `time_s`, overwriting only the joints it animates, like `AnimClip.sample`.
@@ -561,7 +731,11 @@ pub fn CompressedClip.from_bytes(move bytes: Vec<u8>) -> CompressedClip fails { 
         } else {
             fail .Malformed
         }
-        let constant = r.u8()? == 1
+        let flags = r.u8()?
+        if flags > 1 {
+            fail .Malformed
+        }
+        let constant = flags == 1
         let base: [f32; 4] = [0.0; 4]
         let extent: [f32; 3] = [0.0; 3]
         if constant {
@@ -573,6 +747,10 @@ pub fn CompressedClip.from_bytes(move bytes: Vec<u8>) -> CompressedClip fails { 
             for i in 0..3 {
                 base[i] = r.finite_f32()?
                 extent[i] = r.finite_f32()?
+                // Every decoded value lies between `base` and `base + extent`.
+                if extent[i] < 0.0 || !(base[i] + extent[i]).is_finite() {
+                    fail .Malformed
+                }
             }
         }
         let offset = if constant { 0 } else { word_count }
@@ -590,6 +768,17 @@ pub fn CompressedClip.from_bytes(move bytes: Vec<u8>) -> CompressedClip fails { 
     let words: Vec<u16> = Vec.with_capacity<u16>(word_count)
     for _ in 0..word_count {
         words.push(r.u16()?)
+    }
+    for t in tracks {
+        if t.constant || t.target != .Rotation {
+            continue
+        }
+        // The third word of a packed rotation has no tag, so its top bit is always clear.
+        for i in 0..sample_count.to_u64() {
+            if words[t.offset.to_u64() + i * 3 + 2] & 0x8000 != 0 {
+                fail .Malformed
+            }
+        }
     }
     let report = CodecReport {
         max_position_error, max_angle_error_rad, sample_rate_hz, constant_tracks
