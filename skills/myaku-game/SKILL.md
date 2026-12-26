@@ -14,7 +14,9 @@ entity ID and a short tick range in context.
 
 Create a sibling of the engine checkout. Names start with a lowercase ASCII
 letter, then use lowercase letters, digits, underscores or hyphens, up to
-64 characters total. Use `--template 3d` for a 3D game.
+64 characters total. A name must not end in `-` or `_`, and must not be a
+Windows device name: `con`, `prn`, `aux`, `nul`, `com1` to `com9` or `lpt1`
+to `lpt9`. Use `--template 3d` for a 3D game.
 
 ```sh
 myaku new river-run --template 2d
@@ -85,19 +87,33 @@ same starting state and report the changed fields and tick.
 
 ## Replace Blood code safely
 
-The host checkpoints at a tick boundary, builds a separate candidate,
-boots it in isolation and verifies the restored schema, scene revision,
-generation, tick, state hash and one smoke tick. Only a validated candidate
-can take over. Keep the previous process available until handoff succeeds.
-On rollback, read the audit reason, verify the live generation stayed
-unchanged, fix that failure and start a fresh attempt. Never force a swap
-or overwrite a failed restore with an empty world.
+```sh
+myaku dev . --reload-build 'BUILD COMMAND' --reload-candidate ./BIN
+```
 
-`myaku dev . --reload-build 'BUILD COMMAND' --reload-candidate BIN` does this
-to the live session and exits 1 on a rollback. BIN must answer
-`--verify-reload-checkpoint PATH` with the JSON that
-`myaku verify-reload-checkpoint PATH` prints. Plain `myaku dev .` starts the
-session over at tick zero.
+A reload checks a new binary against the live session. It does not swap
+one running program for another. In order, it:
+
+1. Checkpoints the session, which must already exist. `--scene` and `--seed`
+   are refused here, because they would start the session over.
+2. Runs the build command, then looks for the candidate file. A candidate is
+   always a path and is never searched for on `PATH`.
+3. Runs the candidate once with `--verify-reload-checkpoint PATH`. It must
+   print the JSON that `myaku verify-reload-checkpoint PATH` prints, then exit.
+4. Compares schema, scene revision, generation, tick, state hash and the
+   hash after one more tick.
+
+When they all match, the session moves to a new generation and the command
+exits 0. Every `myaku` you run afterwards is still the program you ran
+before. To use the candidate you launch it yourself, as in `./BIN step 60`
+when BIN is a `myaku` build. Keep the old binary until the new one has proven
+itself.
+
+Otherwise the command exits 1 and the session file keeps its exact bytes.
+Read the audit reason, verify the generation stayed unchanged, fix that
+failure and start a fresh attempt. Never force a reload or overwrite a
+failed restore with an empty world. Plain `myaku dev .` starts the session
+over at tick zero.
 
 Blood 0.0.23 requires local path dependencies to share a workspace.
 For a direct headless build of the default starter, stage real copies in a
