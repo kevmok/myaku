@@ -1,7 +1,7 @@
 // Hillaire-style sky-view table. Kilometres, observer near sea level.
 // Fold azimuth around the sun. Quadratic elevation concentrates rows near the horizon.
 cbuffer Atmosphere : register(b0, space3) {
-    float4 sun; // sin(elevation), intensity, viewer altitude (km), spare
+    float4 sun; // sin(elevation), intensity, probe altitude (km), exposure
 };
 static const float R = 6360;
 float path(float3 p, float3 d) {
@@ -9,7 +9,10 @@ float path(float3 p, float3 d) {
     return sqrt(max(0,b*b + (R+100)*(R+100) - dot(p,p))) - b;
 }
 float3 extinction(float h) {
-    return float3(0.005802,0.013558,0.0331)*exp(-h/8) + 0.00444*exp(-h/1.2);
+    // Absorption only, per kilometre. Both sun and view rays cross this layer.
+    float ozone = saturate(1-abs(h-25)/15);
+    return float3(0.005802,0.013558,0.0331)*exp(-h/8) + 0.00444*exp(-h/1.2)
+         + float3(0.000650,0.001881,0.000085)*ozone;
 }
 float3 transmission(float3 p, float3 l) {
     float b = dot(p,l);
@@ -43,10 +46,10 @@ float4 fs_main(float2 uv : TEXCOORD0) : SV_Target0 {
         float3 tr = exp(-sigma*(2*t*end/20));
         float3 source = transmission(p,l)*(ray*ray_phase + mie*mie_phase);
         // Isotropic successive orders with a bounded escape probability.
-        float3 returned = 0.5*(1-exp(-sigma*8));
+        float3 returned = 0.5*(1-exp(-(ray+mie)*8));
         source += (ray+mie)*returned/(1-returned)*0.07957747*saturate(2*sun.x+0.1);
         radiance += trans * source * (1-tr)/max(1e-7,sigma);
         trans *= tr;
     }
-    return float4(radiance*sun.y*3,1);
+    return float4(radiance*sun.y*sun.w,1);
 }

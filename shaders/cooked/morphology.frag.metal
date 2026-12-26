@@ -23,92 +23,108 @@ struct fs_main_in
 fragment fs_main_out fs_main(fs_main_in in [[stage_in]], constant MorphUniform& _86 [[buffer(0)]], texture2d<float> image [[texture(0)]], texture2d<float> depths [[texture(1)]], sampler image_sampler [[sampler(0)]], sampler nearest_sampler [[sampler(1)]])
 {
     fs_main_out out = {};
-    float3 _582 = image.sample(image_sampler, in.uv, level(0.0)).xyz;
-    float3 _884;
+    float3 _634 = image.sample(image_sampler, in.uv, level(0.0)).xyz;
+    float3 _1015;
     if (_86.axis.z > 0.0)
     {
-        float _588 = dot(image.sample(image_sampler, in.uv, level(0.0)).xyz, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875));
-        float2 _875;
-        if (abs(dot(image.sample(image_sampler, (in.uv - _86.axis.xy), level(0.0)).xyz, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875)) - _588) > abs(dot(image.sample(image_sampler, (in.uv + _86.axis.xy), level(0.0)).xyz, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875)) - _588))
+        float _640 = dot(image.sample(image_sampler, in.uv, level(0.0)).xyz, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875));
+        float2 _1005;
+        if (abs(dot(image.sample(image_sampler, (in.uv - _86.axis.xy), level(0.0)).xyz, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875)) - _640) > abs(dot(image.sample(image_sampler, (in.uv + _86.axis.xy), level(0.0)).xyz, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875)) - _640))
         {
-            _875 = -_86.axis.xy;
+            _1005 = -_86.axis.xy;
         }
         else
         {
-            _875 = _86.axis.xy;
+            _1005 = _86.axis.xy;
         }
-        float _473 = dot(image.sample(image_sampler, (in.uv + _875), level(0.0)).xyz, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875)) - _588;
-        float3 _885;
-        if (abs(_473) > 0.0500000007450580596923828125)
+        float _525 = dot(image.sample(image_sampler, (in.uv + _1005), level(0.0)).xyz, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875)) - _640;
+        float3 _1016;
+        if (abs(_525) > 0.0500000007450580596923828125)
         {
-            float2 _488 = select(float2(0.0, _86.pixel.y), float2(_86.pixel.x, 0.0), bool2(_86.axis.x == 0.0));
-            float2 _427 = float2(0.0);
-            for (int _876 = 0; _876 < 2; _876++)
+            float2 _540 = select(float2(0.0, _86.pixel.y), float2(_86.pixel.x, 0.0), bool2(_86.axis.x == 0.0));
+            float2 _479 = float2(0.0);
+            for (int _1006 = 0; _1006 < 2; _1006++)
             {
-                for (int _891 = 1; _891 <= 6; _891++)
+                for (int _1026 = 1; _1026 <= 6; _1026++)
                 {
-                    float2 _509 = in.uv + ((_488 * float((_876 * 2) - 1)) * float(_891));
-                    if (((dot(image.sample(image_sampler, (_509 + _875), level(0.0)).xyz, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875)) - dot(image.sample(image_sampler, _509, level(0.0)).xyz, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875))) / _473) < 0.5)
+                    float2 _561 = in.uv + ((_540 * float((_1006 * 2) - 1)) * float(_1026));
+                    if (((dot(image.sample(image_sampler, (_561 + _1005), level(0.0)).xyz, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875)) - dot(image.sample(image_sampler, _561, level(0.0)).xyz, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875))) / _525) < 0.5)
                     {
                         break;
                     }
-                    _427[_876] += 1.0;
+                    _479[_1006] += 1.0;
                 }
             }
-            _885 = mix(_582, image.sample(image_sampler, (in.uv + _875), level(0.0)).xyz, float3((0.4199999868869781494140625 * (1.0 - (fast::min(_427.x, _427.y) * 0.16666667163372039794921875))) / (1.0 + fast::min(_427.x, _427.y))));
+            _1016 = mix(_634, image.sample(image_sampler, (in.uv + _1005), level(0.0)).xyz, float3((0.4199999868869781494140625 * (1.0 - (fast::min(_479.x, _479.y) * 0.16666667163372039794921875))) / (1.0 + fast::min(_479.x, _479.y))));
         }
         else
         {
-            _885 = _582;
+            _1016 = _634;
         }
-        _884 = _885;
+        _1015 = _1016;
     }
     else
     {
-        _884 = _582;
+        _1015 = _634;
     }
-    float3 _886;
+    float3 _1017;
     if (_86.axis.w > 0.0)
     {
-        float4 _881;
-        float4 _882;
-        _882 = float4(0.0);
-        _881 = float4(0.0);
-        float4 _889;
-        float4 _890;
-        for (int _880 = -1; _880 <= 1; _882 = _890, _881 = _889, _880++)
+        float4 _1011;
+        float4 _1012;
+        float _1013;
+        _1013 = 1.0;
+        _1012 = float4(0.0);
+        _1011 = float4(0.0);
+        float4 _1023;
+        float4 _1025;
+        float _1033;
+        for (int _1010 = -1; _1010 <= 1; _1013 = _1033, _1012 = _1025, _1011 = _1023, _1010++)
         {
-            _890 = _882;
-            _889 = _881;
-            float4 _716;
-            float4 _727;
-            for (int _887 = -1; _887 <= 1; _890 = _727, _889 = _716, _887++)
+            _1025 = _1012;
+            _1023 = _1011;
+            _1033 = _1013;
+            float4 _784;
+            float4 _795;
+            float _1034;
+            for (int _1018 = -1; _1018 <= 1; _1025 = _795, _1023 = _784, _1018++, _1033 = _1034)
             {
-                float2 _704 = in.uv + (float2(float(_887), float(_880)) * _86.pixel.xy);
-                float4 _813 = _86.inverse_projection * float4((_704 * float2(2.0, -2.0)) + float2(-1.0, 1.0), depths.sample(nearest_sampler, _704, level(0.0)).x, 1.0);
-                float4 _795 = _813;
-                float3 _820 = _813.xyz / float3(fast::max(_795.w, 1.0000000116860974230803549289703e-07));
-                float3 _752 = _820;
-                float2 _765 = _704 + float2(_86.pixel.x, 0.0);
-                float4 _840 = _86.inverse_projection * float4((_765 * float2(2.0, -2.0)) + float2(-1.0, 1.0), depths.sample(nearest_sampler, _765, level(0.0)).x, 1.0);
-                float4 _822 = _840;
-                float2 _773 = _704 + float2(0.0, _86.pixel.y);
-                float4 _867 = _86.inverse_projection * float4((_773 * float2(2.0, -2.0)) + float2(-1.0, 1.0), depths.sample(nearest_sampler, _773, level(0.0)).x, 1.0);
-                float4 _849 = _867;
-                float3 _777 = cross((_840.xyz / float3(fast::max(_822.w, 1.0000000116860974230803549289703e-07))) - _820, (_867.xyz / float3(fast::max(_849.w, 1.0000000116860974230803549289703e-07))) - _820);
-                float4 _793 = float4(_777 * rsqrt(fast::max(dot(_777, _777), 1.0000000458137049657431332655433e-18)), log2(fast::max(-_752.z, 9.9999997473787516355514526367188e-06)));
-                _716 = _889 + ((_793 * float(_887)) * float(2 - abs(_880)));
-                _727 = _890 + ((_793 * float(_880)) * float(2 - abs(_887)));
+                float2 _842 = fast::clamp(in.uv + (float2(float(_1018), float(_1010)) * _86.pixel.xy), _86.pixel.xy * 0.5, float2(1.0) - (_86.pixel.xy * 0.5));
+                float2 _823 = _86.pixel.xy * sign((float2(1.0) - _86.pixel.xy) - _842);
+                float4 _916 = _86.inverse_projection * float4((_842 * float2(2.0, -2.0)) + float2(-1.0, 1.0), depths.sample(nearest_sampler, _842, level(0.0)).x, 1.0);
+                float4 _898 = _916;
+                float3 _923 = _916.xyz / float3(fast::max(_898.w, 1.0000000116860974230803549289703e-07));
+                float3 _824 = _923;
+                float2 _861 = _842 + float2(_823.x, 0.0);
+                float4 _943 = _86.inverse_projection * float4((_861 * float2(2.0, -2.0)) + float2(-1.0, 1.0), depths.sample(nearest_sampler, _861, level(0.0)).x, 1.0);
+                float4 _925 = _943;
+                float2 _869 = _842 + float2(0.0, _823.y);
+                float4 _970 = _86.inverse_projection * float4((_869 * float2(2.0, -2.0)) + float2(-1.0, 1.0), depths.sample(nearest_sampler, _869, level(0.0)).x, 1.0);
+                float4 _952 = _970;
+                float3 _880 = cross((_943.xyz / float3(fast::max(_925.w, 1.0000000116860974230803549289703e-07))) - _923, (_970.xyz / float3(fast::max(_952.w, 1.0000000116860974230803549289703e-07))) - _923) * sign(_823.x * _823.y);
+                float4 _896 = float4(_880 * rsqrt(fast::max(dot(_880, _880), 1.0000000458137049657431332655433e-18)), log2(fast::max(-_824.z, 9.9999997473787516355514526367188e-06)));
+                if ((_1018 == 0) && (_1010 == 0))
+                {
+                    float4 _997 = _86.inverse_projection * float4((in.uv * float2(2.0, -2.0)) + float2(-1.0, 1.0), depths.sample(nearest_sampler, in.uv, level(0.0)).x, 1.0);
+                    float4 _979 = _997;
+                    _1034 = abs(dot(_896.xyz, fast::normalize(_997.xyz / float3(fast::max(_979.w, 1.0000000116860974230803549289703e-07)))));
+                }
+                else
+                {
+                    _1034 = _1033;
+                }
+                _784 = _1023 + ((_896 * float(_1018)) * float(2 - abs(_1010)));
+                _795 = _1025 + ((_896 * float(_1010)) * float(2 - abs(_1018)));
             }
         }
-        float4 _743 = sqrt((_881 * _881) + (_882 * _882));
-        float4 _681 = _743;
-        _886 = _884 * (1.0 - (0.85000002384185791015625 * fast::max(smoothstep(0.3499999940395355224609375, 1.10000002384185791015625, _681.w), smoothstep(2.0, 4.0, length(_743.xyz)))));
+        float4 _811 = sqrt((_1011 * _1011) + (_1012 * _1012));
+        float4 _735 = _811;
+        _1017 = _1015 * (1.0 - (0.85000002384185791015625 * fast::max(smoothstep(0.3499999940395355224609375, 1.10000002384185791015625, _735.w * fast::max(0.039999999105930328369140625, _1013)), smoothstep(2.0, 4.0, length(_811.xyz)))));
     }
     else
     {
-        _886 = _884;
+        _1017 = _1015;
     }
-    out._entryPointOutput = float4(_886, 1.0);
+    out._entryPointOutput = float4(_1017, 1.0);
     return out;
 }

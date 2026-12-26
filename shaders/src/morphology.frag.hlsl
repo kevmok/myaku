@@ -19,20 +19,27 @@ float3 position(float2 uv) {
     return p.xyz/max(p.w,1e-7);
 }
 float4 geometry(float2 uv) {
+    // Unproject at the same pixel centre as the clamped depth sample.
+    // Reverse the last row/column differences to retain a valid normal.
+    uv = clamp(uv, 0.5*pixel.xy, 1-0.5*pixel.xy);
+    float2 stepUV = pixel.xy * sign(1-pixel.xy-uv);
     float3 p = position(uv);
-    float3 n = cross(position(uv+float2(pixel.x,0))-p,position(uv+float2(0,pixel.y))-p);
+    float3 n = cross(position(uv+float2(stepUV.x,0))-p,position(uv+float2(0,stepUV.y))-p)
+             * sign(stepUV.x*stepUV.y);
     return float4(n*rsqrt(max(dot(n,n),1e-18)), log2(max(-p.z,1e-5)));
 }
 float sobel(float2 uv) {
     float4 gx = 0, gy = 0;
+    float facing = 1;
     for (int y=-1; y<=1; ++y)
         for (int x=-1; x<=1; ++x) {
             float4 g = geometry(uv+float2(x,y)*pixel.xy);
+            if (x == 0 && y == 0) facing = abs(dot(g.xyz, normalize(position(uv))));
             gx += g*x*(2-abs(y));
             gy += g*y*(2-abs(x));
         }
     float4 e = sqrt(gx*gx+gy*gy);
-    return max(smoothstep(0.35,1.1,e.w),smoothstep(2,4,length(e.xyz)));
+    return max(smoothstep(0.35,1.1,e.w*max(0.04,facing)),smoothstep(2,4,length(e.xyz)));
 }
 // Separable morphological AA. Find the two ends of a contrast edge and
 // blend across it near a turn, leaving long straight runs sharp.

@@ -55,7 +55,7 @@ float shadow_filter(int layer, float4x4 vp, float3 pos, float3 normal, float3 l,
         }
         if (count > 0) {
             float mean = sum / count;
-            float gap = layer < 0 ? (clip.w - mean) / max(mean, 0.15) : (ndc.z - mean) * (48 + scale / texel);
+            float gap = layer < 0 ? (clip.w - mean) / max(mean, 0.15) : (ndc.z - mean) / length(vp[2].xyz);
             radius = clamp(0.8 + gap * 5, 0.8, 8);
         }
     }
