@@ -987,6 +987,13 @@ priv struct RingMockState {
     submits: u32 = 0
     cancels: u32 = 0
     fail_submit: bool = false
+    /// Fail the n-th `create_texture` / `create_transfer_buffer` (1-based; 0 never fails).
+    textures_created: u32 = 0
+    fail_texture_at: u32 = 0
+    transfers_created: u32 = 0
+    fail_transfer_at: u32 = 0
+    fail_read: bool = false
+    fail_cancel: bool = false
 }
 
 priv fn ring_alloc(state: view std.sync.Mutex<RingMockState>, kind: str) -> u64 {
@@ -1041,8 +1048,13 @@ priv layer RingMockGpu(state: view std.sync.Mutex<RingMockState>): Gpu {
     fn release_pipeline(_dev: DeviceHandle, _pipe: PipelineHandle) {}
     fn create_buffer(_dev: DeviceHandle, _usage: BufferUsage, _size: u32) -> BufferHandle fails { GpuError } { fail .BufferCreationFailed }
     fn release_buffer(_dev: DeviceHandle, _buf: BufferHandle) {}
-    fn create_transfer_buffer(_dev: DeviceHandle, usage: TransferUsage, size: u32) -> TransferBufferHandle {
+    fn create_transfer_buffer(_dev: DeviceHandle, usage: TransferUsage, size: u32) -> TransferBufferHandle fails { GpuError } {
         assert usage == .Download
+        let broken = state.with { mut s =>
+            s.transfers_created += 1
+            s.transfers_created == s.fail_transfer_at
+        }
+        if broken { fail .BufferCreationFailed }
         let raw = ring_alloc(state, "transfer")
         state.with { mut s => s.transfer_sizes.insert(raw, size) }
         TransferBufferHandle { raw }
@@ -1054,18 +1066,24 @@ priv layer RingMockGpu(state: view std.sync.Mutex<RingMockState>): Gpu {
         fail .TransferFailed
     }
     fn read_transfer_bytes(_dev: DeviceHandle, tb: TransferBufferHandle, offset: u32, len: u32) -> Vec<u8> fails { GpuError } {
-        let got = state.with { mut s =>
+        let (got, broken) = state.with { mut s =>
             s.reads += 1
-            s.transfers.lookup(tb.raw)
+            (s.transfers.lookup(tb.raw), s.fail_read)
         }
+        if broken { fail .TransferFailed }
         // Nothing has landed: the caller read before the fence signaled.
         let .Some(bytes) = got else { fail .TransferFailed }
         assert offset.to_u64() + len.to_u64() <= bytes.len()
         bytes.slice(offset.to_u64(), offset.to_u64() + len.to_u64())
     }
-    fn create_texture(_dev: DeviceHandle, desc: TextureDesc) -> TextureHandle {
+    fn create_texture(_dev: DeviceHandle, desc: TextureDesc) -> TextureHandle fails { GpuError } {
         assert desc.width == 128 && desc.height == 72
         assert (desc.format == .R32Uint && desc.usage_color_target) || (desc.format == .D32Float && desc.usage_depth_target)
+        let broken = state.with { mut s =>
+            s.textures_created += 1
+            s.textures_created == s.fail_texture_at
+        }
+        if broken { fail .TextureCreationFailed }
         TextureHandle { raw: ring_alloc(state, "texture") }
     }
     fn release_texture(_dev: DeviceHandle, tex: TextureHandle) {
@@ -1076,12 +1094,14 @@ priv layer RingMockGpu(state: view std.sync.Mutex<RingMockState>): Gpu {
     fn acquire_command_buffer(_dev: DeviceHandle) -> CmdHandle {
         CmdHandle { raw: ring_alloc(state, "cmd") }
     }
-    fn cancel_command_buffer(cmd: CmdHandle) {
+    fn cancel_command_buffer(cmd: CmdHandle) fails { GpuError } {
         ring_release(state, cmd.raw, "cmd")
-        state.with { mut s =>
+        let broken = state.with { mut s =>
             s.cancels += 1
             s.pending.clear()
+            s.fail_cancel
         }
+        if broken { fail .CommandBufferFailed }
     }
     fn wait_and_acquire_swapchain(_cmd: CmdHandle, _win: WindowHandle) -> SwapchainTexture fails { GpuError } {
         fail .SwapchainFailed
@@ -1314,6 +1334,13 @@ test "async visibility ring without depth, a refused slot, and a failed submit r
         let cmd = Gpu.acquire_command_buffer(ring.dev)?
         let refused = try ring.finish_submit(2, cmd, 1, 1)
         assert refused is .Err(.SubmitFailed)
+        // Even when the cancel itself fails, the misuse is what gets reported.
+        state.with { mut s => s.fail_cancel = true }
+        let cmd_b = Gpu.acquire_command_buffer(ring.dev)?
+        let refused_b = try ring.finish_submit(7, cmd_b, 1, 1)
+        assert refused_b is .Err(.SubmitFailed)
+        state.with { mut s => s.fail_cancel = false }
+        assert ring.telemetry().invalid_submits == 2 && ring.telemetry().cancel_failures == 1
         // A failed submit frees its slot.
         let .Some(slot) = ring.try_begin_slot() else { assert false; return }
         state.with { mut s => s.fail_submit = true }
@@ -1339,5 +1366,82 @@ test "async visibility ring without depth, a refused slot, and a failed submit r
         ring.destroy()
     }
     let s = std.sync.Mutex.into_inner(move state)
-    assert s.cancels == 1 && s.waits == 0 && s.live.is_empty()
+    assert s.cancels == 2 && s.waits == 0 && s.live.is_empty()
+}
+
+test "async visibility ring creation failing partway releases everything it created" {
+    // Depth ring: each slot creates an ID texture, a depth texture, and a transfer buffer.
+    for (texture_at, transfer_at) in [(1u32, 0u32), (2u32, 0u32), (4u32, 0u32), (6u32, 0u32), (0u32, 1u32), (0u32, 3u32)] {
+        let state = std.sync.Mutex.new(RingMockState { fail_texture_at: texture_at, fail_transfer_at: transfer_at })
+        errdefer { let _ = std.sync.Mutex.into_inner(move state) }
+        provide { RingMockGpu(state) } {
+            let r = try AsyncVisibilityRing.create(DeviceHandle { raw: 1 }, 128, 72, true)
+            assert r is .Err(.TextureCreationFailed) || r is .Err(.BufferCreationFailed)
+        }
+        let s = std.sync.Mutex.into_inner(move state)
+        assert s.live.is_empty()
+    }
+    let state = std.sync.Mutex.new(RingMockState {})
+    errdefer { let _ = std.sync.Mutex.into_inner(move state) }
+    provide { RingMockGpu(state) } {
+        // 2^30 pixels would need an 8 GiB transfer buffer; refused before any multiply overflows.
+        let huge = try AsyncVisibilityRing.create(DeviceHandle { raw: 1 }, 32768, 32768, true)
+        assert huge is .Err(.TextureCreationFailed)
+        let max = try AsyncVisibilityRing.create(DeviceHandle { raw: 1 }, std.u32.MAX, std.u32.MAX, false)
+        assert max is .Err(.TextureCreationFailed)
+    }
+    let s = std.sync.Mutex.into_inner(move state)
+    assert s.live.is_empty() && s.textures_created == 0
+}
+
+test "async visibility ring frees a slot whose readback fails and counts it" {
+    let state = std.sync.Mutex.new(RingMockState {})
+    errdefer { let _ = std.sync.Mutex.into_inner(move state) }
+    provide { RingMockGpu(state) } {
+        let ring = AsyncVisibilityRing.create(DeviceHandle { raw: 1 }, 128, 72, true)?
+        let .Some(slot) = ring.try_begin_slot() else { assert false; return }
+        ring_frame(mut ring, state, slot, 0)?
+        let fence = state.with { mut s => s.fences_in_order[0] }
+        state.with { mut s =>
+            ring_signal(mut s, fence)
+            s.fail_read = true
+        }
+        assert ring.poll_ready().is_empty()
+        let t = ring.telemetry()
+        assert t.read_failures == 1 && t.completed == 0 && t.in_flight == 0
+        assert ring.slot_state(slot) == .Some(.Free)
+        // The fence was released even though the read failed.
+        assert (state.with { mut s => s.live.lookup(fence) }) == .None
+        state.with { mut s => s.fail_read = false }
+        ring.destroy()
+    }
+    let s = std.sync.Mutex.into_inner(move state)
+    assert s.waits == 0 && s.live.is_empty()
+}
+
+test "async visibility ring bounds undrained frames and drops the oldest first" {
+    let state = std.sync.Mutex.new(RingMockState {})
+    errdefer { let _ = std.sync.Mutex.into_inner(move state) }
+    provide { RingMockGpu(state) } {
+        let ring = AsyncVisibilityRing.create(DeviceHandle { raw: 1 }, 128, 72, true)?
+        // Ten frames, each signaled at once, but the caller never calls poll_ready: every begin
+        // harvests the previous frame into the bounded queue.
+        for frame in 0..10u64 {
+            let .Some(slot) = ring.try_begin_slot() else { assert false; return }
+            ring_frame(mut ring, state, slot, frame % 72)?
+            let f = state.with { mut s => s.fences_in_order[s.fences_in_order.len() - 1] }
+            state.with { mut s => ring_signal(mut s, f) }
+        }
+        let got = ring.poll_ready()
+        assert got.len() == READBACK_RING_HARVEST_CAP
+        // Frames 0..=3 were dropped unread; 4..=9 come back oldest first.
+        for i in 0..got.len() {
+            assert got[i].frame_id == 1004 + i
+        }
+        let t = ring.telemetry()
+        assert t.completed == 10 && t.dropped_unread == 4 && t.dropped_busy == 0
+        ring.destroy()
+    }
+    let s = std.sync.Mutex.into_inner(move state)
+    assert s.waits == 0 && s.live.is_empty()
 }

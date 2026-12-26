@@ -10,6 +10,9 @@
 namespace draw
 
 pub const READBACK_RING_SLOTS: u64 = 3
+/// Most harvested frames kept for a caller that begins slots without calling `poll_ready`; the
+/// oldest is dropped (and counted in `dropped_unread`) beyond this.
+pub const READBACK_RING_HARVEST_CAP: u64 = 6
 
 @derive(Copy, Eq)
 pub enum ReadbackSlotState {
@@ -47,7 +50,7 @@ pub fn CompletedVisibilityFrame.to_readback(f: CompletedVisibilityFrame) -> Visi
     VisibilityReadback3D { width: f.width, height: f.height, object_ids: f.object_ids.clone(), depths: f.depths.clone() }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct ReadbackRingTelemetry {
     pub submitted: u64
     pub completed: u64
@@ -57,6 +60,12 @@ pub struct ReadbackRingTelemetry {
     pub read_failures: u64
     /// In-flight fences `destroy` could not wait on before releasing them.
     pub shutdown_wait_failures: u64
+    /// Completed frames discarded because nobody drained them with `poll_ready`.
+    pub dropped_unread: u64
+    /// `finish_submit` calls for a slot that was not recording.
+    pub invalid_submits: u64
+    /// Command buffers those invalid submits could not cancel.
+    pub cancel_failures: u64
     pub max_in_flight: u64
     pub in_flight: u64
 }
@@ -71,6 +80,9 @@ pub struct AsyncVisibilityRing {
     pub dropped_busy: u64
     pub read_failures: u64
     pub shutdown_wait_failures: u64
+    pub dropped_unread: u64
+    pub invalid_submits: u64
+    pub cancel_failures: u64
     pub max_in_flight: u64
     priv slots: Vec<ReadbackSlot>
     priv cursor: u64
@@ -110,12 +122,15 @@ priv fn create_ring_slot(dev: DeviceHandle, width: u32, height: u32, with_depth:
 /// resources created before a failure are released.
 pub fn AsyncVisibilityRing.create(dev: DeviceHandle, width: u32, height: u32, with_depth: bool)
     -> AsyncVisibilityRing needs { Gpu } fails { GpuError } {
-    if width == 0 || height == 0 || ring_plane_bytes(width, height) * 2 > std.u32.MAX.to_u64() {
+    // Two planes of four bytes per pixel must fit a `u32` transfer size. Checked on the pixel
+    // count so no product can overflow.
+    if width == 0 || height == 0 || width.to_u64() * height.to_u64() > std.u32.MAX.to_u64() / 8 {
         fail .TextureCreationFailed
     }
     let ring = AsyncVisibilityRing {
         dev, width, height, with_depth
-        submitted: 0, completed: 0, dropped_busy: 0, read_failures: 0, shutdown_wait_failures: 0, max_in_flight: 0
+        submitted: 0, completed: 0, dropped_busy: 0, read_failures: 0, shutdown_wait_failures: 0
+        dropped_unread: 0, invalid_submits: 0, cancel_failures: 0, max_in_flight: 0
         slots: Vec.with_capacity<ReadbackSlot>(READBACK_RING_SLOTS)
         cursor: 0, next_seq: 0, harvested: []
     }
@@ -180,6 +195,9 @@ pub fn AsyncVisibilityRing.telemetry(ring: AsyncVisibilityRing) -> ReadbackRingT
         dropped_busy: ring.dropped_busy
         read_failures: ring.read_failures
         shutdown_wait_failures: ring.shutdown_wait_failures
+        dropped_unread: ring.dropped_unread
+        invalid_submits: ring.invalid_submits
+        cancel_failures: ring.cancel_failures
         max_in_flight: ring.max_in_flight
         in_flight: ring.in_flight()
     }
@@ -208,6 +226,9 @@ priv fn AsyncVisibilityRing.harvest(mut ring: AsyncVisibilityRing, i: u64) needs
         return
     }
     let n = plane / 4
+    if ring.harvested.len() >= READBACK_RING_HARVEST_CAP {
+        ring.drop_oldest_harvested()
+    }
     ring.harvested.push(CompletedVisibilityFrame {
         frame_id, tick, slot: i, width: ring.width, height: ring.height
         object_ids: [std.bytes.load_u32_le(bytes, k * 4) for k in 0..n]
@@ -215,6 +236,19 @@ priv fn AsyncVisibilityRing.harvest(mut ring: AsyncVisibilityRing, i: u64) needs
         seq
     })
     ring.completed += 1
+}
+
+/// Discards the oldest undrained frame (lowest submission sequence).
+priv fn AsyncVisibilityRing.drop_oldest_harvested(mut ring: AsyncVisibilityRing) {
+    let oldest: u64 = 0
+    for k in 1..ring.harvested.len() {
+        if ring.harvested[k].seq < ring.harvested[oldest].seq {
+            oldest = k
+        }
+    }
+    if ring.harvested.try_remove(oldest) is .Some(_) {
+        ring.dropped_unread += 1
+    }
 }
 
 /// Harvests every in-flight slot whose fence has signaled, by non-blocking `Gpu.query_fence` only.
@@ -280,12 +314,18 @@ pub fn AsyncVisibilityRing.record_slot_download(mut ring: AsyncVisibilityRing, s
 }
 
 /// Submits `cmd` with a fence and marks `slot` in flight for `frame_id` at `tick`. Never waits.
-/// A slot that is not recording cancels `cmd` and fails with `SubmitFailed`; a failed submit
+/// A slot that is not recording is a caller bug: `cmd` is cancelled, the call is counted in
+/// `invalid_submits` (and `cancel_failures` if the cancel itself failed), and it always fails with
+/// `SubmitFailed`, so the misuse is never reported as some unrelated cancel error. A failed submit
 /// frees the slot.
 pub fn AsyncVisibilityRing.finish_submit(mut ring: AsyncVisibilityRing, slot: u64, cmd: CmdHandle, frame_id: u64,
     tick: u64) needs { Gpu } fails { GpuError } {
     if slot >= ring.slots.len() || ring.slots[slot].state != .Recording {
-        Gpu.cancel_command_buffer(cmd)?
+        ring.invalid_submits += 1
+        let cancelled = try Gpu.cancel_command_buffer(cmd)
+        if cancelled.is_err() {
+            ring.cancel_failures += 1
+        }
         fail .SubmitFailed
     }
     let fence = Gpu.submit_and_acquire_fence(cmd) catch {
