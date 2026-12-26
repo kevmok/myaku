@@ -64,6 +64,8 @@ priv struct Live {
     clock: core.TickClock
     world: core.SimWorld
     metrics: platform.WindowMetrics
+    /// Frames presented by renderers replaced after a display-scale change.
+    retired_presented: u64
 }
 
 pub fn run_gpu(
@@ -116,7 +118,7 @@ pub fn run_gpu(
     let overlay = draw.TextOverlay.new(move f, if smoke { SMOKE_HUD_PX } else { WINDOW_HUD_PX }, metrics.ui_scale()) catch {
         e => fail atlas_fail(e)
     }
-    let renderer = draw.Slice0Renderer.init(dev, format, metrics.pixel_width, metrics.pixel_height, shaders, overlay.upload()) catch {
+    let renderer = draw.Slice0Renderer.init_with_diagnostics(dev, format, metrics.pixel_width, metrics.pixel_height, shaders, overlay.upload()) catch {
         e => fail gpu_fail("renderer init", e)
     }
     let live = Live {
@@ -126,6 +128,7 @@ pub fn run_gpu(
         renderer, overlay, clock, metrics
         audio: myaku_audio.AudioEngine.new(manifest.audio_sample_rate)
         world: core.SimWorld.new(SIM_SEED, manifest.tick_rate)
+        retired_presented: 0
     }
     defer live.renderer.destroy()
     defer wait_idle(dev)
@@ -141,8 +144,12 @@ priv fn advance(mut live: Live, poll: platform.PollResult, mut latched: core.Inp
     needs { platform.Native } {
     latched.latch_actions(poll.frame)
     let now = platform.ticks_ns()
-    let dt = if now > last_ns { now - last_ns } else { 0 }
-    last_ns = now
+    // Keep last_ns monotonic so elapsed-time math never underflows.
+    let dt: u64 = 0
+    if now > last_ns {
+        dt = now - last_ns
+        last_ns = now
+    }
     let steps = live.clock.advance(dt)
     for s in 0..steps {
         let events = core.step(mut live.world, core.InputFrame.for_tick(poll.frame, latched, live.world.tick, s == 0))
@@ -161,9 +168,14 @@ priv fn smoke_body(mut live: Live, mut input: platform.InputState, frames: u64, 
     let latched = core.InputFrame.empty(0, core.SeatId.local())
     let quads: Vec<draw.TextQuad> = []
     let last_ns = platform.ticks_ns()
-    let rendered: u64 = 0
+    let attempts: u64 = 0
+    let interrupted = false
     for i in 0..frames {
         let poll = platform.poll_input(mut input, live.world.tick, core.SeatId.local(), i.to_u32())
+        if poll.close_requested || poll.frame.quit_requested {
+            interrupted = true
+            break
+        }
         advance(mut live, poll, mut latched, mut last_ns)
         if (try live.audio.pump()) is .Err(e) && pump_error is .None {
             pump_error = .Some(e)
@@ -172,18 +184,21 @@ priv fn smoke_body(mut live: Live, mut input: platform.InputState, frames: u64, 
         live.overlay.push_line(mut quads, 0, "myaku-lab GPU smoke", (244, 239, 226))
         live.overlay.push_line(mut quads, 1, "frame ${i + 1}/$frames tick ${live.world.tick}", (255, 204, 102))
         let pose = live.world.presentation(live.clock.alpha())
+        attempts += 1
         if (try live.renderer.render_frame(live.win, pose, quads)) is .Err(e) {
             render_error = .Some(e)
             break
         }
-        rendered += 1
     }
     let presented = live.renderer.presented_frames
-    // A hidden window has no drawable, so only a visible run must present.
-    let frames_ok = render_error is .None && rendered == frames && (hidden || presented > 0)
+    let clean = render_error is .None && !interrupted && attempts == frames
+    // A visible window must present every frame; a hidden one may legitimately have no drawable.
+    let frames_ok = clean && (hidden || presented == frames)
+    let requirement = if hidden { "hidden=true (presentation exempt)" } else { "hidden=false" }
+    let interrupt_note = if interrupted { " interrupted=quit or close requested" } else { "" }
     let render_note = if render_error is .Some(e) { " error=$e" } else { "" }
     checks.push(observed(frames_ok, "Swapchain frames",
-        "rendered=$rendered/$frames presented=$presented hidden=$hidden text_quads=${quads.len()}$render_note"))
+        "$requirement attempts=$attempts/$frames presented=$presented/$frames text_quads=${quads.len()}$interrupt_note$render_note"))
 
     let pattern = try live.renderer.run_uniform_pattern_test()
     checks.push(match pattern {
@@ -227,6 +242,25 @@ priv fn readback(live: Live) -> Option<draw.ObjectIdReadbackResult> needs { plat
     .Some(res)
 }
 
+/// Applies new drawable metrics. A display-scale change rebuilds the glyph atlas, and since
+/// the atlas texture is fixed at init, the renderer with it.
+priv fn apply_resize(mut live: Live) needs { platform.Native, draw.Gpu, std.sys.Stdio } fails { LabError } {
+    let m = live.metrics
+    let rebuilt = live.overlay.rescale(m.ui_scale()) catch { e => fail atlas_fail(e) }
+    if !rebuilt {
+        live.renderer.resize(m.pixel_width, m.pixel_height) catch { e => fail gpu_fail("resize", e) }
+        return
+    }
+    let upload = live.overlay.upload()
+    let next = draw.Slice0Renderer.init_with_diagnostics(live.dev, live.format, m.pixel_width, m.pixel_height, live.shaders, upload) catch {
+        e => fail gpu_fail("renderer rebuild", e)
+    }
+    wait_idle(live.dev)
+    live.retired_presented += live.renderer.presented_frames
+    live.renderer.destroy()
+    live.renderer = next
+}
+
 priv fn window_body(mut live: Live, mut input: platform.InputState, max_frames: Option<u64>)
     needs { platform.Native, draw.Gpu, myaku_audio.AudioSink, std.sys.Stdio } fails { LabError } {
     if (try live.audio.start()) is .Err(e) {
@@ -239,6 +273,7 @@ priv fn window_body(mut live: Live, mut input: platform.InputState, max_frames: 
     let frame_ns: u64 = 0
     let frames: u64 = 0
     let audio_warned = false
+    let resize_pending = false
     loop {
         if max_frames is .Some(limit) && frames >= limit {
             break
@@ -248,20 +283,14 @@ priv fn window_body(mut live: Live, mut input: platform.InputState, max_frames: 
             break
         }
         if poll.resized is .Some(_) {
+            resize_pending = true
+        }
+        if resize_pending {
             live.metrics = platform.window_metrics(live.window)
-            let rebuilt = live.overlay.rescale(live.metrics.ui_scale()) catch { e => fail atlas_fail(e) }
-            if rebuilt {
-                // The glyph atlas texture is fixed at init, so a new scale needs a new renderer.
-                let upload = live.overlay.upload()
-                let next = draw.Slice0Renderer.init(live.dev, live.format, live.metrics.pixel_width,
-                    live.metrics.pixel_height, live.shaders, upload) catch { e => fail gpu_fail("renderer rebuild", e) }
-                wait_idle(live.dev)
-                live.renderer.destroy()
-                live.renderer = next
-            } else {
-                live.renderer.resize(live.metrics.pixel_width, live.metrics.pixel_height) catch {
-                    e => fail gpu_fail("resize", e)
-                }
+            // A minimized window has no drawable: keep the current atlas and targets until it returns.
+            if live.metrics.has_drawable() {
+                resize_pending = false
+                apply_resize(mut live)?
             }
         }
         let before = last_ns
@@ -283,7 +312,7 @@ priv fn window_body(mut live: Live, mut input: platform.InputState, max_frames: 
             "GPU: ${live.driver} | swapchain ${live.format} | ${m.pixel_width}x${m.pixel_height} px @ ${std.text.fmt_f32_fixed(m.ui_scale(), 2)}x",
             (170, 196, 184))
         live.overlay.push_line(mut quads, 2,
-            "Tick: ${w.tick} | ${w.tick_rate_hz}Hz | Speed: ${std.text.fmt_f32_fixed(w.cube_speed, 2)} | Chimes: ${w.chime_count} | frame ${std.text.fmt_f64_fixed(frame_ns.to_f64() / 1000000.0, 2)} ms | presented ${live.renderer.presented_frames}",
+            "Tick: ${w.tick} | ${w.tick_rate_hz}Hz | Speed: ${std.text.fmt_f32_fixed(w.cube_speed, 2)} | Chimes: ${w.chime_count} | frame ${std.text.fmt_f64_fixed(frame_ns.to_f64() / 1000000.0, 2)} ms | presented ${live.retired_presented + live.renderer.presented_frames}",
             (255, 204, 102))
         live.overlay.push_line(mut quads, 3, readback_line(last_readback), (255, 204, 102))
         live.overlay.push_line(mut quads, 4,
