@@ -60,6 +60,7 @@ check. Keep the expected and observed values when a rule fails.
 4. Only escalate to pixels for a visual question. Use
    `myaku shot .myaku/pose.png` for the session, `capture-2d` or `capture-3d`
    for a specific replay tick, and `record` for timing or camera motion.
+   `record SCENARIO --still TICK --out OUT.png` renders one tick of a clip.
    Review the shortest useful interval.
 
 Keep evidence labels intact. Structural describes authored relationships.
@@ -91,6 +92,12 @@ can take over. Keep the previous process available until handoff succeeds.
 On rollback, read the audit reason, verify the live generation stayed
 unchanged, fix that failure and start a fresh attempt. Never force a swap
 or overwrite a failed restore with an empty world.
+
+`myaku dev . --reload-build 'BUILD COMMAND' --reload-candidate BIN` does this
+to the live session and exits 1 on a rollback. BIN must answer
+`--verify-reload-checkpoint PATH` with the JSON that
+`myaku verify-reload-checkpoint PATH` prints. Plain `myaku dev .` starts the
+session over at tick zero.
 
 Blood 0.0.23 requires local path dependencies to share a workspace.
 For a direct headless build of the default starter, stage real copies in a
