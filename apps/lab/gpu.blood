@@ -1,0 +1,296 @@
+// Live SDL3 diagnostics: one setup path for the GPU smoke run and the interactive lab window.
+// Everything here goes through platform's typed services; SDL3 itself stays inside platform.
+namespace lab_app
+
+priv const SMOKE_WIDTH: u32 = 480
+priv const SMOKE_HEIGHT: u32 = 360
+priv const SMOKE_HUD_PX: f32 = 13.0
+priv const WINDOW_HUD_PX: f32 = 15.0
+priv const READBACK_INTERVAL: u64 = 120
+priv const SIM_SEED: u64 = 42
+
+@derive(Copy, Eq)
+pub enum GpuMode {
+    Smoke
+    Window
+}
+
+/// A setup stage that failed, with the platform's reason. Stages after setup report through
+/// evidence checks instead.
+@derive(Show)
+pub struct LabError {
+    pub detail: str
+}
+
+priv fn platform_fail(stage: str, e: platform.Error) -> LabError needs { platform.Native } {
+    LabError { detail: "$stage failed: $e (${platform.last_error()})" }
+}
+
+priv fn gpu_fail(stage: str, e: draw.GpuError) -> LabError needs { platform.Native } {
+    LabError { detail: "$stage failed: $e (${platform.last_error()})" }
+}
+
+priv fn atlas_fail(e: font.AtlasError) -> LabError {
+    LabError { detail: "glyph atlas build failed: $e" }
+}
+
+priv fn observed(ok: bool, subject: str, detail: str) -> core.EvidenceCheck {
+    core.EvidenceCheck.new(.Observed, if ok { .Pass } else { .Fail }, subject, detail)
+}
+
+priv fn wait_idle(dev: draw.DeviceHandle) needs { draw.Gpu, std.sys.Stdio } {
+    draw.Gpu.wait_for_idle(dev) catch {
+        e => std.sys.Stdio.eprintln("myaku-lab: wait for GPU idle failed: $e")
+    }
+}
+
+priv fn stop_audio(mut engine: myaku_audio.AudioEngine) needs { myaku_audio.AudioSink } {
+    if engine.stream is .Some(_) {
+        engine.stop()
+    }
+}
+
+/// Everything the per-mode bodies drive once the window, device, and renderer exist.
+priv struct Live {
+    window: platform.Window
+    win: draw.WindowHandle
+    dev: draw.DeviceHandle
+    format: draw.TextureFormat
+    driver: str
+    shaders: draw.CookedShaderSet
+    renderer: draw.Slice0Renderer
+    overlay: draw.TextOverlay
+    audio: myaku_audio.AudioEngine
+    clock: core.TickClock
+    world: core.SimWorld
+    metrics: platform.WindowMetrics
+}
+
+pub fn run_gpu(
+    mode: GpuMode
+    manifest: core.GameManifest
+    move shaders: draw.CookedShaderSet
+    move f: font.Font
+    hidden: bool
+    max_frames: Option<u64>
+    mut checks: Vec<core.EvidenceCheck>
+) needs { platform.Native, draw.Gpu, myaku_audio.AudioSink, std.sys.Stdio } fails { LabError } {
+    let smoke = mode == .Smoke
+    let clock = core.TickClock.new(manifest.tick_rate) catch {
+        e => fail LabError { detail: "tick clock: $e" }
+    }
+    let session = platform.Session.open() catch { e => fail platform_fail("SDL init", e) }
+    defer platform.Session.close(move session)
+    let window = platform.create_window(platform.WindowDesc {
+        title: if smoke { "myaku-lab GPU smoke" } else { "myaku-lab - Slice 0 diagnostics" }
+        width: if smoke { SMOKE_WIDTH } else { manifest.window_width }
+        height: if smoke { SMOKE_HEIGHT } else { manifest.window_height }
+        resizable: !smoke
+        high_dpi: true
+        hidden
+    }) catch { e => fail platform_fail("create window", e) }
+    defer platform.destroy_window(window)
+    let input = platform.InputState.new()
+    defer input.close()
+    let win = platform.window_gpu_handle(window)
+
+    // Metal API validation is on for the smoke run so misuse fails loudly.
+    let dev = draw.Gpu.create_device(smoke) catch { e => fail gpu_fail("create GPU device", e) }
+    defer draw.Gpu.destroy_device(dev)
+    let caps = draw.Gpu.capabilities(dev)
+    let caps_ok = caps.supports_msl && caps.supports_d32_float && caps.supports_r8_unorm && caps.supports_r32_uint
+    checks.push(observed(caps_ok, "GPU device",
+        "driver=${caps.driver_name} debug_mode=$smoke msl=${caps.supports_msl} d32=${caps.supports_d32_float} r8=${caps.supports_r8_unorm} r32uint=${caps.supports_r32_uint}"))
+
+    draw.Gpu.claim_window(dev, win) catch { e => fail gpu_fail("claim window", e) }
+    defer draw.Gpu.release_window(dev, win)
+    let requested: draw.SwapchainMode = if smoke || manifest.swapchain_mode == "sdr_linear" { .SdrLinear } else { .Sdr }
+    let format = draw.Gpu.configure_swapchain(dev, win, requested, .Vsync) catch {
+        e => fail gpu_fail("configure swapchain", e)
+    }
+    let format_ok = format == .Bgra8UnormSrgb || format == .Bgra8Unorm
+    let encoding = if format == .Bgra8UnormSrgb { "hardware sRGB encode" } else { "shader sRGB encode" }
+    checks.push(observed(format_ok, "Swapchain", "requested=$requested format=$format ($encoding) present=Vsync"))
+
+    let metrics = platform.window_metrics(window)
+    let overlay = draw.TextOverlay.new(move f, if smoke { SMOKE_HUD_PX } else { WINDOW_HUD_PX }, metrics.ui_scale()) catch {
+        e => fail atlas_fail(e)
+    }
+    let renderer = draw.Slice0Renderer.init(dev, format, metrics.pixel_width, metrics.pixel_height, shaders, overlay.upload()) catch {
+        e => fail gpu_fail("renderer init", e)
+    }
+    let live = Live {
+        window, win, dev, format
+        driver: caps.driver_name.clone()
+        shaders: move shaders
+        renderer, overlay, clock, metrics
+        audio: myaku_audio.AudioEngine.new(manifest.audio_sample_rate)
+        world: core.SimWorld.new(SIM_SEED, manifest.tick_rate)
+    }
+    defer live.renderer.destroy()
+    defer wait_idle(dev)
+    defer stop_audio(mut live.audio)
+    match mode {
+        .Smoke => smoke_body(mut live, mut input, max_frames ?? 5, hidden, mut checks)
+        .Window => window_body(mut live, mut input, max_frames)?
+    }
+}
+
+/// Advances the simulation by real elapsed time and feeds its events to the mixer.
+priv fn advance(mut live: Live, poll: platform.PollResult, mut latched: core.InputFrame, mut last_ns: u64)
+    needs { platform.Native } {
+    latched.latch_actions(poll.frame)
+    let now = platform.ticks_ns()
+    let dt = if now > last_ns { now - last_ns } else { 0 }
+    last_ns = now
+    let steps = live.clock.advance(dt)
+    for s in 0..steps {
+        let events = core.step(mut live.world, core.InputFrame.for_tick(poll.frame, latched, live.world.tick, s == 0))
+        live.audio.handle_events(events)
+    }
+    if steps > 0 {
+        latched = core.InputFrame.empty(live.world.tick, core.SeatId.local())
+    }
+}
+
+priv fn smoke_body(mut live: Live, mut input: platform.InputState, frames: u64, hidden: bool, mut checks: Vec<core.EvidenceCheck>)
+    needs { platform.Native, draw.Gpu, myaku_audio.AudioSink } {
+    let audio_start = try live.audio.start()
+    let pump_error: Option<myaku_audio.AudioError> = .None
+    let render_error: Option<draw.GpuError> = .None
+    let latched = core.InputFrame.empty(0, core.SeatId.local())
+    let quads: Vec<draw.TextQuad> = []
+    let last_ns = platform.ticks_ns()
+    let rendered: u64 = 0
+    for i in 0..frames {
+        let poll = platform.poll_input(mut input, live.world.tick, core.SeatId.local(), i.to_u32())
+        advance(mut live, poll, mut latched, mut last_ns)
+        if (try live.audio.pump()) is .Err(e) && pump_error is .None {
+            pump_error = .Some(e)
+        }
+        quads.clear()
+        live.overlay.push_line(mut quads, 0, "myaku-lab GPU smoke", (244, 239, 226))
+        live.overlay.push_line(mut quads, 1, "frame ${i + 1}/$frames tick ${live.world.tick}", (255, 204, 102))
+        let pose = live.world.presentation(live.clock.alpha())
+        if (try live.renderer.render_frame(live.win, pose, quads)) is .Err(e) {
+            render_error = .Some(e)
+            break
+        }
+        rendered += 1
+    }
+    let presented = live.renderer.presented_frames
+    // A hidden window has no drawable, so only a visible run must present.
+    let frames_ok = render_error is .None && rendered == frames && (hidden || presented > 0)
+    let render_note = if render_error is .Some(e) { " error=$e" } else { "" }
+    checks.push(observed(frames_ok, "Swapchain frames",
+        "rendered=$rendered/$frames presented=$presented hidden=$hidden text_quads=${quads.len()}$render_note"))
+
+    let pattern = try live.renderer.run_uniform_pattern_test()
+    checks.push(match pattern {
+        .Ok(res) => lab.check_uniform_pattern(res)
+        .Err(e) => observed(false, "std140 uniform pattern", "GPU error $e (${platform.last_error()})")
+    })
+    let pose = live.world.presentation(live.clock.alpha())
+    let ids = try live.renderer.run_object_id_readback(pose)
+    checks.push(match ids {
+        .Ok(res) => lab.check_object_id_readback(res, core.CUBE_OBJECT_ID, core.QUAD_OBJECT_ID)
+        .Err(e) => observed(false, "Object-ID readback R32_UINT", "GPU error $e (${platform.last_error()})")
+    })
+
+    let pushed = live.audio.total_frames_pushed
+    let voices = live.audio.voices_triggered
+    live.audio.stop()
+    let start_note = if audio_start is .Err(e) { " start_error=$e" } else { "" }
+    let pump_note = if pump_error is .Some(e) { " pump_error=$e" } else { "" }
+    let stop_note = if live.audio.last_stop_error is .Some(e) { " stop_error=$e" } else { " stop=clean" }
+    let audio_ok = audio_start.is_ok() && pump_error is .None && pushed > 0 && live.audio.last_stop_error is .None
+    checks.push(observed(audio_ok, "SDL3 audio stream",
+        "rate=${live.audio.spec.sample_rate}Hz channels=${live.audio.spec.channels} frames_pushed=$pushed voices=$voices$start_note$pump_note$stop_note"))
+}
+
+priv fn readback_line(res: Option<draw.ObjectIdReadbackResult>) -> str {
+    let .Some(r) = res else {
+        return "Object-ID readback: unavailable"
+    }
+    let check = lab.check_object_id_readback(r, core.CUBE_OBJECT_ID, core.QUAD_OBJECT_ID)
+    "Object-ID 128x72: cube_px=${r.cube_pixels} quad_px=${r.quad_pixels} ids=${r.cube_center_id}/${r.quad_center_id} unknown=${r.unknown_pixels} [${check.status.label()}]"
+}
+
+priv fn readback(live: Live) -> Option<draw.ObjectIdReadbackResult> needs { platform.Native, draw.Gpu, std.sys.Stdio } {
+    let pose = live.world.presentation(live.clock.alpha())
+    let res = live.renderer.run_object_id_readback(pose) catch {
+        e => {
+            std.sys.Stdio.eprintln("myaku-lab: object-ID readback failed: $e (${platform.last_error()})")
+            return .None
+        }
+    }
+    .Some(res)
+}
+
+priv fn window_body(mut live: Live, mut input: platform.InputState, max_frames: Option<u64>)
+    needs { platform.Native, draw.Gpu, myaku_audio.AudioSink, std.sys.Stdio } fails { LabError } {
+    if (try live.audio.start()) is .Err(e) {
+        std.sys.Stdio.eprintln("myaku-lab: audio unavailable ($e); running silent")
+    }
+    let last_readback = readback(live)
+    let latched = core.InputFrame.empty(0, core.SeatId.local())
+    let quads: Vec<draw.TextQuad> = []
+    let last_ns = platform.ticks_ns()
+    let frame_ns: u64 = 0
+    let frames: u64 = 0
+    let audio_warned = false
+    loop {
+        if max_frames is .Some(limit) && frames >= limit {
+            break
+        }
+        let poll = platform.poll_input(mut input, live.world.tick, core.SeatId.local(), frames.to_u32())
+        if poll.close_requested || poll.frame.quit_requested {
+            break
+        }
+        if poll.resized is .Some(_) {
+            live.metrics = platform.window_metrics(live.window)
+            let rebuilt = live.overlay.rescale(live.metrics.ui_scale()) catch { e => fail atlas_fail(e) }
+            if rebuilt {
+                // The glyph atlas texture is fixed at init, so a new scale needs a new renderer.
+                let upload = live.overlay.upload()
+                let next = draw.Slice0Renderer.init(live.dev, live.format, live.metrics.pixel_width,
+                    live.metrics.pixel_height, live.shaders, upload) catch { e => fail gpu_fail("renderer rebuild", e) }
+                wait_idle(live.dev)
+                live.renderer.destroy()
+                live.renderer = next
+            } else {
+                live.renderer.resize(live.metrics.pixel_width, live.metrics.pixel_height) catch {
+                    e => fail gpu_fail("resize", e)
+                }
+            }
+        }
+        let before = last_ns
+        advance(mut live, poll, mut latched, mut last_ns)
+        frame_ns = last_ns - before
+        if (try live.audio.pump()) is .Err(e) && !audio_warned {
+            std.sys.Stdio.eprintln("myaku-lab: audio pump failed: $e")
+            audio_warned = true
+        }
+        if frames > 0 && frames % READBACK_INTERVAL == 0 {
+            last_readback = readback(live)
+        }
+
+        let m = live.metrics
+        let w = live.world
+        quads.clear()
+        live.overlay.push_line(mut quads, 0, "myaku-lab (Slice 0) - live diagnostics", (244, 239, 226))
+        live.overlay.push_line(mut quads, 1,
+            "GPU: ${live.driver} | swapchain ${live.format} | ${m.pixel_width}x${m.pixel_height} px @ ${std.text.fmt_f32_fixed(m.ui_scale(), 2)}x",
+            (170, 196, 184))
+        live.overlay.push_line(mut quads, 2,
+            "Tick: ${w.tick} | ${w.tick_rate_hz}Hz | Speed: ${std.text.fmt_f32_fixed(w.cube_speed, 2)} | Chimes: ${w.chime_count} | frame ${std.text.fmt_f64_fixed(frame_ns.to_f64() / 1000000.0, 2)} ms | presented ${live.renderer.presented_frames}",
+            (255, 204, 102))
+        live.overlay.push_line(mut quads, 3, readback_line(last_readback), (255, 204, 102))
+        live.overlay.push_line(mut quads, 4,
+            "WASD/Arrows: move  |  Space/M: chime  |  E/Q: speed  |  P: pause  |  R: reset  |  Esc: quit",
+            (170, 196, 184))
+        let pose = w.presentation(live.clock.alpha())
+        live.renderer.render_frame(live.win, pose, quads) catch { e => fail gpu_fail("render frame", e) }
+        frames += 1
+    }
+}
