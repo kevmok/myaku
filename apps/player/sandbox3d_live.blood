@@ -1,0 +1,340 @@
+// The live window around the shipping 3D sandbox: SDL3 input through the HUD, a free camera, fixed
+// ticks, positioned impact and scrape audio, and the shipping 3D pipelines.
+namespace player
+
+/// A stalled frame moves the camera at most this far in time.
+priv const MAX_CAMERA_DT: f32 = 0.1
+
+/// The game behind the window. Nothing here touches the GPU, so tests can drive it.
+priv struct Play3D {
+    overlay: draw.TextOverlay
+    metrics: platform.WindowMetrics
+    audio: myaku_audio.AudioEngine
+    clock: core.TickClock
+    sb: Sandbox3D
+    /// Its viewport follows `metrics` through `play_camera_3d`.
+    camera: draw.Camera3D
+    ui: gameui.UiState
+    nav: gameui.NavLatch
+    latched: core.InputFrame
+    /// The right button went down on the world, so the pointer turns the camera until it lifts.
+    looking: bool = false
+    /// Window coordinates of the last poll.
+    pointer_x: f32 = 0.0
+    pointer_y: f32 = 0.0
+    fps: f32 = 0.0
+    quit: bool = false
+}
+
+priv struct Live3D {
+    window: platform.Window
+    win: draw.WindowHandle
+    dev: draw.DeviceHandle
+    format: draw.TextureFormat
+    renderer: draw.Renderer3D
+    meshes: Meshes3D
+    play: Play3D
+    resize_pending: bool = false
+    /// Frames presented by renderers replaced after a display-scale change.
+    retired_presented: u64 = 0
+    last_ns: u64
+    fps_frames: u64 = 0
+    fps_since: u64
+}
+
+priv fn new_play_3d(move sb: Sandbox3D, move overlay: draw.TextOverlay, metrics: platform.WindowMetrics, audio_rate: u32) -> Play3D fails { LiveError } {
+    let clock = core.TickClock.new(sb.scene.tick_rate) catch { e => fail LiveError { detail: "tick clock: $e" } }
+    Play3D {
+        overlay, metrics, clock
+        audio: myaku_audio.AudioEngine.new(audio_rate)
+        camera: scene_camera(sb.scene)
+        sb: move sb
+        ui: gameui.UiState.new(1)
+        nav: gameui.NavLatch.new()
+        latched: core.InputFrame.empty(0, core.SeatId.local())
+    }
+}
+
+priv fn hud_tree_3d(play: Play3D) -> gameui.UiTree {
+    let (char_w, line_h) = play.overlay.ui_metrics()
+    let t = gameui.UiTree.new(gameui.UiTheme { char_w, line_h })
+    let (move_hint, mode_hint) = if play.camera.mode == .Fly { ("WASD: fly", "Space: orbit") } else { ("WASD: orbit", "Space: fly") }
+    gameui.build_hud(mut t, gameui.HudModel {
+        title: "Myaku: ${play.sb.scene.name}"
+        fps: play.fps
+        paused: play.sb.paused
+        hints: ["Drag: grab and throw", "Right-drag: look", "Wheel: zoom", move_hint, mode_hint, "R: reset", "Esc: menu"]
+    })
+    t.layout(gameui.Rect {
+        x: 0.0
+        y: 0.0
+        w: play.metrics.pixel_width.to_f32() / play.overlay.scale
+        h: play.metrics.pixel_height.to_f32() / play.overlay.scale
+    })
+    t
+}
+
+/// The camera that drawing, the pointer's ray and the audio listener share.
+priv fn play_camera_3d(play: Play3D) -> draw.Camera3D {
+    draw.Camera3D { viewport_w: play.metrics.pixel_width.to_f32(), viewport_h: play.metrics.pixel_height.to_f32(), ..play.camera }
+}
+
+priv fn listener_3d(cam: draw.Camera3D) -> myaku_audio.AudioListener3D {
+    let eye = cam.eye_position()
+    let right = cam.right()
+    let forward = cam.forward()
+    myaku_audio.AudioListener3D {
+        pos_x: eye.x
+        pos_y: eye.y
+        pos_z: eye.z
+        right_x: right.x
+        right_y: right.y
+        right_z: right.z
+        forward_x: forward.x
+        forward_y: forward.y
+        forward_z: forward.z
+    }
+}
+
+/// Moves the camera with the input the HUD left over. It follows displayed frames, not ticks, so
+/// it stays smooth at any refresh rate.
+priv fn steer_camera(mut play: Play3D, polled: core.InputFrame, frame: core.InputFrame, ui_owns_pointer: bool, dt: u64) {
+    let (dx, dy) = (polled.pointer_x - play.pointer_x, polled.pointer_y - play.pointer_y)
+    play.pointer_x = polled.pointer_x
+    play.pointer_y = polled.pointer_y
+    let held = (polled.pointer_held & core.MOUSE_RIGHT) != 0
+    if (polled.pointer_pressed & core.MOUSE_RIGHT) != 0 && !ui_owns_pointer {
+        play.looking = true
+    }
+    if !held || play.sb.paused {
+        play.looking = false
+    }
+    if play.sb.paused {
+        return
+    }
+    if frame.action_chime {
+        toggle_camera_mode(mut play.camera)
+    }
+    if play.looking {
+        turn_camera(mut play.camera, -dx * LOOK_RAD_PER_PX, dy * LOOK_RAD_PER_PX)
+    }
+    if !ui_owns_pointer {
+        zoom_camera(mut play.camera, frame.wheel_y)
+    }
+    let seconds = std.num.min((dt.to_f64() / 1000000000.0).to_f32(), MAX_CAMERA_DT)
+    move_camera(mut play.camera, frame.move_x, frame.move_y, seconds)
+}
+
+/// Routes one poll through the HUD first. Returns gameplay's input, with the pointer in drawable
+/// pixels, and whether the UI owns the pointer.
+priv fn route_input_3d(mut play: Play3D, polled: core.InputFrame) -> (core.InputFrame, bool) {
+    let frame = polled
+    let (px, py) = play.metrics.to_pixels(frame.pointer_x, frame.pointer_y)
+    let input = gameui.UiInput {
+        pointer_x: px / play.overlay.scale
+        pointer_y: py / play.overlay.scale
+        ..gameui.UiInput.from_frame(frame)
+    }
+    play.nav.apply(frame, play.sb.paused, mut input)
+    let out = play.ui.update(hud_tree_3d(play), input)
+    // Escape opens and closes the menu. The window's close button is handled before routing.
+    frame.action_pause = frame.action_pause || frame.quit_requested
+    for action in out.actions {
+        match gameui.HudCommand.from_action(action) {
+            .Some(.Resume) => frame.action_pause = true
+            .Some(.Reset) => frame.action_reset = true
+            .Some(.Quit) => play.quit = true
+            .None => {}
+        }
+    }
+    if out.route.ui_consumed_nav {
+        frame.move_x = 0.0
+        frame.move_y = 0.0
+        frame.action_chime = false
+    }
+    // A body already in hand, or a look already begun, carries on across the HUD strip.
+    let dragging = (play.sb.grab.is_some() || play.looking) && out.route.layer != .Modal
+    let ui_owns_pointer = out.route.ui_consumed_pointer && !dragging
+    if ui_owns_pointer {
+        // Releases still pass, so a press latched before the UI took over can never stick.
+        frame.pointer_pressed = 0
+        play.latched.pointer_pressed = 0
+    }
+    frame.pointer_x = px
+    frame.pointer_y = py
+    (frame, ui_owns_pointer)
+}
+
+priv fn advance_3d(mut play: Play3D, frame: core.InputFrame, ui_owns_pointer: bool, dt: u64) fails { LiveError } {
+    play.latched.latch_actions(frame)
+    let steps = play.clock.advance(dt)
+    for s in 0..steps {
+        let cam = play_camera_3d(play)
+        let (origin, dir) = cam.screen_ray(frame.pointer_x, frame.pointer_y)
+        let input = core.InputFrame.for_tick(frame, play.latched, play.sb.physics.tick(), s == 0)
+        let out = step_sandbox_3d(mut play.sb, input, Aim3D { origin, dir, forward: cam.forward() }, ui_owns_pointer)?
+        if out.restarted {
+            play.audio.forget_events()
+            play.camera = scene_camera(play.sb.scene)
+        }
+        let listener = listener_3d(cam)
+        for cue in out.impacts {
+            let _ = play.audio.handle_impact_3d(listener, cue)
+        }
+        play.audio.update_scrapes_3d(listener, out.scrapes)
+    }
+    if steps > 0 {
+        play.latched = core.InputFrame.empty(play.sb.physics.tick(), core.SeatId.local())
+    }
+}
+
+/// One displayed frame of the game: the HUD, then the camera, then fixed ticks.
+priv fn play_poll_3d(mut play: Play3D, polled: core.InputFrame, dt: u64) fails { LiveError } {
+    let (frame, ui_owns_pointer) = route_input_3d(mut play, polled)
+    if play.quit {
+        return
+    }
+    steer_camera(mut play, polled, frame, ui_owns_pointer, dt)
+    advance_3d(mut play, frame, ui_owns_pointer, dt)?
+}
+
+priv fn update_time_3d(mut live: Live3D) -> u64 needs { platform.Native } {
+    let now = platform.ticks_ns()
+    let dt = if now > live.last_ns { now - live.last_ns } else { 0 }
+    live.last_ns += dt
+    live.fps_frames += 1
+    let window = live.last_ns - live.fps_since
+    if window >= FPS_WINDOW_NS {
+        live.play.fps = (live.fps_frames.to_f64() * 1000000000.0 / window.to_f64()).to_f32()
+        live.fps_frames = 0
+        live.fps_since = live.last_ns
+    }
+    dt
+}
+
+/// Uploads `meshes` in order, so an index there is the renderer's.
+priv fn new_renderer_3d(dev: draw.DeviceHandle, format: draw.TextureFormat, m: platform.WindowMetrics, overlay: draw.TextOverlay, meshes: Meshes3D)
+    -> draw.Renderer3D needs { draw.Gpu, platform.Native } fails { LiveError } {
+    let renderer = draw.Renderer3D.init(dev, format, m.pixel_width, m.pixel_height, shaders_3d(), overlay.upload()) catch {
+        e => fail gpu_fail("renderer init", e)
+    }
+    for mesh in meshes.meshes {
+        let _ = renderer.upload_mesh(mesh) catch {
+            e => {
+                renderer.destroy()
+                fail gpu_fail("upload mesh '${mesh.name}'", e)
+            }
+        }
+    }
+    renderer
+}
+
+/// Adopts new drawable metrics. The atlas texture is fixed at init, so a new display scale needs
+/// a new renderer. A minimized window has no drawable: keep the last metrics until it returns.
+priv fn refresh_drawable_3d(mut live: Live3D) needs { platform.Native, draw.Gpu, std.sys.Stdio } fails { LiveError } {
+    let m = platform.window_metrics(live.window)
+    if !m.has_drawable() {
+        return
+    }
+    live.resize_pending = false
+    live.play.metrics = m
+    let rebuilt = live.play.overlay.rescale(m.ui_scale()) catch { e => fail atlas_fail(e) }
+    if rebuilt {
+        let next = new_renderer_3d(live.dev, live.format, m, live.play.overlay, live.meshes)?
+        wait_idle(live.dev)
+        live.retired_presented += live.renderer.presented_frames
+        live.renderer.destroy()
+        live.renderer = next
+    }
+}
+
+/// One displayed frame: input, fixed ticks, then drawing. Returns false to quit.
+priv fn frame_3d(mut live: Live3D, mut input: platform.InputState, sequence: u32)
+    -> bool needs { platform.Native, draw.Gpu, std.sys.Stdio } fails { LiveError } {
+    let poll = platform.poll_input(mut input, live.play.sb.physics.tick(), core.SeatId.local(), sequence)
+    if poll.close_requested {
+        return false
+    }
+    if poll.resized is .Some(_) {
+        live.resize_pending = true
+    }
+    if live.resize_pending {
+        refresh_drawable_3d(mut live)?
+    }
+    let dt = update_time_3d(mut live)
+    play_poll_3d(mut live.play, poll.frame, dt)?
+    if live.play.quit {
+        return false
+    }
+
+    // A paused world shows its latest tick instead of drifting between the last two.
+    let alpha: f32 = if live.play.sb.paused { 1.0 } else { live.play.clock.alpha() }
+    let items = draw_items_3d(live.play.sb, live.meshes, alpha)
+    let ui = draw.Batch2D.new()
+    let quads = push_ui(mut ui, live.play.ui.draw(hud_tree_3d(live.play)), live.play.overlay)
+    let sky = draw.Color2D.srgba(122, 138, 158, 255)
+    live.renderer.render_frame(live.win, play_camera_3d(live.play), scene_lights(live.play.sb.scene), items, [], ui, quads, (sky.r, sky.g, sky.b, 1.0)) catch {
+        e => fail gpu_fail("render frame", e)
+    }
+    true
+}
+
+priv fn run_sandbox_3d(
+    move sb: Sandbox3D
+    move meshes: Meshes3D
+    manifest: core.GameManifest
+    move f: font.Font
+    max_frames: Option<u64>
+) -> FrameStats needs { platform.Native, draw.Gpu, myaku_audio.AudioSink, std.sys.Stdio } fails { LiveError } {
+    let session = platform.Session.open() catch { e => fail platform_fail("SDL init", e) }
+    defer platform.Session.close(move session)
+    let window = platform.create_window(platform.WindowDesc {
+        title: "Myaku - ${sb.scene.name}"
+        width: manifest.window_width
+        height: manifest.window_height
+        resizable: true
+        high_dpi: true
+        hidden: false
+    }) catch { e => fail platform_fail("create window", e) }
+    defer platform.destroy_window(window)
+    let input = platform.InputState.new()
+    defer input.close()
+    let win = platform.window_gpu_handle(window)
+
+    let dev = draw.Gpu.create_device(false) catch { e => fail gpu_fail("create GPU device", e) }
+    defer draw.Gpu.destroy_device(dev)
+    draw.Gpu.claim_window(dev, win) catch { e => fail gpu_fail("claim window", e) }
+    defer draw.Gpu.release_window(dev, win)
+    let format = draw.Gpu.configure_swapchain(dev, win, swapchain_mode(manifest), .Vsync) catch {
+        e => fail gpu_fail("configure swapchain", e)
+    }
+
+    // A window minimized or unmapped at launch has no drawable yet.
+    let measured = platform.window_metrics(window)
+    let metrics = measured.or_requested(manifest.window_width, manifest.window_height)
+    let overlay = draw.TextOverlay.new(move f, UI_FONT_PX, metrics.ui_scale()) catch { e => fail atlas_fail(e) }
+    let play = new_play_3d(move sb, move overlay, metrics, manifest.audio_sample_rate)?
+    let renderer = new_renderer_3d(dev, format, metrics, play.overlay, meshes)?
+    let now = platform.ticks_ns()
+    let live = Live3D { window, win, dev, format, renderer, meshes: move meshes, play, resize_pending: !measured.has_drawable(), last_ns: now, fps_since: now }
+    defer live.renderer.destroy()
+    defer wait_idle(dev)
+    defer stop_audio(mut live.play.audio)
+    if (try live.play.audio.start()) is .Err(e) {
+        std.sys.Stdio.eprintln("myaku-player: audio unavailable ($e); running silent")
+    }
+
+    let audio_warned = false
+    let frames: u64 = 0
+    while max_frames is .None || frames < (max_frames ?? 0) {
+        if !frame_3d(mut live, mut input, (frames & 0xFFFF_FFFF).to_u32())? {
+            break
+        }
+        if (try live.play.audio.pump()) is .Err(e) && !audio_warned {
+            std.sys.Stdio.eprintln("myaku-player: audio pump failed: $e")
+            audio_warned = true
+        }
+        frames += 1
+    }
+    FrameStats { frames, presented: live.retired_presented + live.renderer.presented_frames }
+}
