@@ -198,9 +198,9 @@ priv fn reserve_substep(mut w: World3D) {
     // At most one end per old contact, plus one begin, impact, and scrape per new contact.
     w.events.reserve(w.contacts.len() + pairs * 3)
     if w.record_causal {
-        // Gravity, force, damping, and sleep per body; two sides per point and per joint,
-        // plus grab spin damping.
-        ledger_reserve(mut w.ledger, bodies * 4 + pairs * MAX_POINTS * 2 + joints * 3)
+        // Gravity, force, gyroscopic, damping, and sleep per body; two sides per point and per
+        // joint, plus grab spin damping.
+        ledger_reserve(mut w.ledger, bodies * 5 + pairs * MAX_POINTS * 2 + joints * 3)
     }
 }
 
@@ -278,7 +278,16 @@ priv fn run_substep(mut w: World3D, h: f32, is_last: bool) {
         )
     }
 
-    integrate_poses(mut w.bodies, w.scratch.motions, w.scratch.pushes, h)
+    integrate_poses(
+        mut w.bodies
+        w.colliders
+        w.scratch.motions
+        w.scratch.pushes
+        mut w.ledger
+        record
+        tick
+        h
+    )
     correct_sockets(
         mut w.bodies
         w.scratch.frames
@@ -576,6 +585,233 @@ priv fn wake_islands(mut bodies: BodyRow3D.SoA, colliders: ColliderRow3D.SoA, mu
             b.sleep_timer[i] = 0.0
         }
     }
+}
+
+/// Solves a 3x3 linear system `A x = b` given the rows of `A` in `f64` for conditioning.
+/// Expects scale-normalized inertia (`max == 1.0`), so `1e-18` is dimensionless.
+/// Returns `.None` when the matrix is singular or produces a non-finite result.
+priv fn solve_3x3(r0: [f64; 3], r1: [f64; 3], r2: [f64; 3], rhs: [f64; 3]) -> Option<[f64; 3]> {
+    let c00 = r1[1] * r2[2] - r1[2] * r2[1]
+    let c01 = r1[2] * r2[0] - r1[0] * r2[2]
+    let c02 = r1[0] * r2[1] - r1[1] * r2[0]
+    let det = r0[0] * c00 + r0[1] * c01 + r0[2] * c02
+    if !det.is_finite() || det.abs() <= 1e-18 {
+        return .None
+    }
+    let inv_det = 1.0 / det
+    let c10 = r0[2] * r2[1] - r0[1] * r2[2]
+    let c11 = r0[0] * r2[2] - r0[2] * r2[0]
+    let c12 = r0[1] * r2[0] - r0[0] * r2[1]
+    let c20 = r0[1] * r1[2] - r0[2] * r1[1]
+    let c21 = r0[2] * r1[0] - r0[0] * r1[2]
+    let c22 = r0[0] * r1[1] - r0[1] * r1[0]
+    let x0 = (c00 * rhs[0] + c10 * rhs[1] + c20 * rhs[2]) * inv_det
+    let x1 = (c01 * rhs[0] + c11 * rhs[1] + c21 * rhs[2]) * inv_det
+    let x2 = (c02 * rhs[0] + c12 * rhs[1] + c22 * rhs[2]) * inv_det
+    if !x0.is_finite() || !x1.is_finite() || !x2.is_finite() {
+        return .None
+    }
+    .Some([x0, x1, x2])
+}
+
+/// Fixed Newton-Raphson iterations per gyroscopic substep.
+priv const GYRO_NEWTON_STEPS: u64 = 4
+/// Maximum rotation angle (radians) per deterministic gyroscopic substep.
+priv const GYRO_MAX_TURN: f64 = 0.125
+/// Hard deterministic cap on gyroscopic subdivisions per solver substep.
+priv const GYRO_MAX_SUBSTEPS: u64 = 128
+
+priv fn quat_mul_f64(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1]
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0]
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3]
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]
+    ]
+}
+
+priv fn quat_norm_f64(q: [f64; 4]) -> [f64; 4] {
+    let l2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]
+    if !l2.is_finite() || l2 <= 0.0 {
+        return [0.0, 0.0, 0.0, 1.0]
+    }
+    let inv = 1.0 / l2.sqrt()
+    [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+}
+
+priv fn quat_rotate_f64(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let tx = 2.0 * (q[1] * v[2] - q[2] * v[1])
+    let ty = 2.0 * (q[2] * v[0] - q[0] * v[2])
+    let tz = 2.0 * (q[0] * v[1] - q[1] * v[0])
+    [
+        v[0] + q[3] * tx + (q[1] * tz - q[2] * ty)
+        v[1] + q[3] * ty + (q[2] * tx - q[0] * tz)
+        v[2] + q[3] * tz + (q[0] * ty - q[1] * tx)
+    ]
+}
+
+priv fn cayley_quat_f64(wx: f64, wy: f64, wz: f64, dt: f64) -> [f64; 4] {
+    let half = 0.5 * dt
+    quat_norm_f64([wx * half, wy * half, wz * half, 1.0])
+}
+
+/// Co-integrates orientation `q` and body-frame angular velocity `w_b` together using
+/// scale-normalized implicit midpoint (`I_b (w_b - w_b0) + dt (m x I_b m) = 0`) paired with
+/// the matching normalized Cayley quaternion map `q_{k+1} = normalize(q_k * (1 + 0.5*dt*m))`.
+///
+/// Co-integration preserves BOTH rotational kinetic energy and the full world-space angular
+/// momentum vector `L_w = R(q) * I_b * w_b` even at extreme aspect ratios and high spins.
+/// Includes deterministic turn-based subdivision and an unconditionally stable implicit
+/// Euler fallback.
+priv fn integrate_gyroscopic_pose(
+    q_in: math.Quat
+    world_w: math.Vec3
+    inv_i: math.Vec3
+    h: f32
+) -> (math.Quat, math.Vec3, bool) {
+    if inv_i.x <= 0.0 || inv_i.y <= 0.0 || inv_i.z <= 0.0 {
+        return (q_in, world_w, false)
+    }
+    if inv_i.x == inv_i.y && inv_i.y == inv_i.z {
+        return (q_in, world_w, false)
+    }
+    if world_w == math.Vec3.ZERO || h <= 0.0 {
+        return (q_in, world_w, false)
+    }
+    let min_inv = std.f64.min(inv_i.x.to_f64(), std.f64.min(inv_i.y.to_f64(), inv_i.z.to_f64()))
+    let ix = min_inv / inv_i.x.to_f64()
+    let iy = min_inv / inv_i.y.to_f64()
+    let iz = min_inv / inv_i.z.to_f64()
+    if !ix.is_finite() || !iy.is_finite() || !iz.is_finite() {
+        return (q_in, world_w, false)
+    }
+    let q = quat_norm_f64([q_in.x.to_f64(), q_in.y.to_f64(), q_in.z.to_f64(), q_in.w.to_f64()])
+    let qc = [-q[0], -q[1], -q[2], q[3]]
+    let wb0 = quat_rotate_f64(qc, [world_w.x.to_f64(), world_w.y.to_f64(), world_w.z.to_f64()])
+    let wx = wb0[0]
+    let wy = wb0[1]
+    let wz = wb0[2]
+    let speed = (wx * wx + wy * wy + wz * wz).sqrt()
+    if !speed.is_finite() || speed == 0.0 {
+        return (q_in, world_w, false)
+    }
+    let total_dt = h.to_f64()
+    let raw_steps = std.f64.ceil((total_dt * speed) / GYRO_MAX_TURN)
+    let n_steps: u64 = if !raw_steps.is_finite() || raw_steps <= 1.0 {
+        1
+    } else if raw_steps >= GYRO_MAX_SUBSTEPS.to_f64() {
+        GYRO_MAX_SUBSTEPS
+    } else {
+        raw_steps.to_u64()
+    }
+    let dt = total_dt / n_steps.to_f64()
+    let half_dt = 0.5 * dt
+    for _ in 0..n_steps {
+        let w0x = wx
+        let w0y = wy
+        let w0z = wz
+        let e0 = ix * w0x * w0x + iy * w0y * w0y + iz * w0z * w0z
+        let l0 = (ix * w0x) * (ix * w0x) + (iy * w0y) * (iy * w0y) + (iz * w0z) * (iz * w0z)
+        let tol = 1e-10 * std.f64.max(1.0, l0.sqrt())
+        let tx = w0x
+        let ty = w0y
+        let tz = w0z
+        let converged = false
+        for iter in 0..=GYRO_NEWTON_STEPS {
+            let mx = 0.5 * (tx + w0x)
+            let my = 0.5 * (ty + w0y)
+            let mz = 0.5 * (tz + w0z)
+            let fx = ix * (tx - w0x) + dt * (iz - iy) * my * mz
+            let fy = iy * (ty - w0y) + dt * (ix - iz) * mz * mx
+            let fz = iz * (tz - w0z) + dt * (iy - ix) * mx * my
+            let res = (fx * fx + fy * fy + fz * fz).sqrt()
+            if res.is_finite() && res <= tol {
+                converged = true
+                break
+            }
+            if iter == GYRO_NEWTON_STEPS {
+                break
+            }
+            let r0 = [ix, half_dt * (iz - iy) * mz, half_dt * (iz - iy) * my]
+            let r1 = [half_dt * (ix - iz) * mz, iy, half_dt * (ix - iz) * mx]
+            let r2 = [half_dt * (iy - ix) * my, half_dt * (iy - ix) * mx, iz]
+            let .Some(step) = solve_3x3(r0, r1, r2, [fx, fy, fz]) else {
+                break
+            }
+            tx -= step[0]
+            ty -= step[1]
+            tz -= step[2]
+        }
+        let et = ix * tx * tx + iy * ty * ty + iz * tz * tz
+        let lt = (ix * tx) * (ix * tx) + (iy * ty) * (iy * ty) + (iz * tz) * (iz * tz)
+        let midpoint_ok = converged
+            && tx.is_finite() && ty.is_finite() && tz.is_finite()
+            && et.is_finite() && et <= e0 * (1.0 + 1e-6)
+            && lt.is_finite() && lt <= l0 * (1.0 + 1e-6)
+        if midpoint_ok {
+            let mx = 0.5 * (tx + w0x)
+            let my = 0.5 * (ty + w0y)
+            let mz = 0.5 * (tz + w0z)
+            q = quat_norm_f64(quat_mul_f64(q, cayley_quat_f64(mx, my, mz, dt)))
+            if q[3] < 0.0 {
+                q = [-q[0], -q[1], -q[2], -q[3]]
+            }
+            wx = tx
+            wy = ty
+            wz = tz
+        } else {
+            // Unconditionally stable implicit Euler fallback with strict energy cap.
+            let ex = w0x
+            let ey = w0y
+            let ez = w0z
+            for _ in 0..2 {
+                let fx = ix * (ex - w0x) + dt * (iz - iy) * ey * ez
+                let fy = iy * (ey - w0y) + dt * (ix - iz) * ez * ex
+                let fz = iz * (ez - w0z) + dt * (iy - ix) * ex * ey
+                let r0 = [ix, dt * (iz - iy) * ez, dt * (iz - iy) * ey]
+                let r1 = [dt * (ix - iz) * ez, iy, dt * (ix - iz) * ex]
+                let r2 = [dt * (iy - ix) * ey, dt * (iy - ix) * ex, iz]
+                let .Some(step) = solve_3x3(r0, r1, r2, [fx, fy, fz]) else {
+                    ex = w0x
+                    ey = w0y
+                    ez = w0z
+                    break
+                }
+                ex -= step[0]
+                ey -= step[1]
+                ez -= step[2]
+            }
+            let ee = ix * ex * ex + iy * ey * ey + iz * ez * ez
+            if !ex.is_finite() || !ey.is_finite() || !ez.is_finite() || !ee.is_finite() {
+                ex = w0x
+                ey = w0y
+                ez = w0z
+            } else if ee > e0 && ee > 0.0 {
+                let scale = (e0 / ee).sqrt()
+                ex *= scale
+                ey *= scale
+                ez *= scale
+            }
+            q = quat_norm_f64(quat_mul_f64(q, cayley_quat_f64(ex, ey, ez, dt)))
+            if q[3] < 0.0 {
+                q = [-q[0], -q[1], -q[2], -q[3]]
+            }
+            wx = ex
+            wy = ey
+            wz = ez
+        }
+    }
+    let next_world_64 = quat_rotate_f64(q, [wx, wy, wz])
+    let next_q = math.Quat { x: q[0].to_f32(), y: q[1].to_f32(), z: q[2].to_f32(), w: q[3].to_f32() }
+    let next_w = math.Vec3 {
+        x: next_world_64[0].to_f32()
+        y: next_world_64[1].to_f32()
+        z: next_world_64[2].to_f32()
+    }
+    if !next_q.is_finite() || !next_w.is_finite() {
+        return (q_in, world_w, false)
+    }
+    (next_q.normalize_or_identity(), next_w, true)
 }
 
 priv fn integrate_forces(
@@ -937,20 +1173,41 @@ priv fn emit_scrapes(
     }
 }
 
-/// Stores the solved velocities and moves poses by them plus the push velocities.
-priv fn integrate_poses(mut bodies: BodyRow3D.SoA, motions: Vec<Motion>, pushes: Vec<Motion>, h: f32) {
+/// Stores the solved velocities and co-integrates poses and body-frame angular velocity.
+priv fn integrate_poses(
+    mut bodies: BodyRow3D.SoA
+    colliders: ColliderRow3D.SoA
+    motions: Vec<Motion>
+    pushes: Vec<Motion>
+    mut ledger: CausalLedger
+    record: bool
+    tick: u64
+    h: f32
+) {
     let n = bodies.len()
     let b = bodies.view_of_mut()
+    let c = colliders.view_of()
     for i in 0..n {
         if b.sleeping_flag[i] {
             continue
         }
         let m = motions[i]
-        store_velocity(mut b, i, m.v, m.w)
         store_position(mut b, i, add_scaled(position_of(b, i), m.v.add(pushes[i].v), h))
-        let spin = m.w.add(pushes[i].w)
-        if spin != math.Vec3.ZERO {
-            store_rotation(mut b, i, rotation_of(b, i).integrate(spin, h))
+        let q0 = rotation_of(b, i)
+        let (q_next, w_next, did_gyro) = integrate_gyroscopic_pose(q0, m.w, local_inverse_inertia(b, i), h)
+        if did_gyro {
+            store_velocity(mut b, i, m.v, w_next)
+            let q_final = if pushes[i].w != math.Vec3.ZERO { q_next.integrate(pushes[i].w, h) } else { q_next }
+            store_rotation(mut b, i, q_final)
+            if record {
+                ledger_note(mut ledger, tick, c.entity[i], .Gyroscopic, math.Vec3.ZERO, w_next.sub(m.w))
+            }
+        } else {
+            store_velocity(mut b, i, m.v, m.w)
+            let spin = m.w.add(pushes[i].w)
+            if spin != math.Vec3.ZERO {
+                store_rotation(mut b, i, q0.integrate(spin, h))
+            }
         }
     }
 }
