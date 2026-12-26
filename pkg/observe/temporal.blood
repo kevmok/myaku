@@ -10,7 +10,8 @@
 // Changes from upstream: the checks read Myaku `TrackedSample`s (world-space x/y/z, alpha,
 // visibility, fixed tick) instead of `ui.Rect` element tracks, carry `core.EvidenceLevel` on
 // every finding, honour explicit `CutWindow`s for intentional camera cuts and teleports, and add
-// the Myaku planted-foot slip rule over `myaku_motion.MotionLedger`.
+// the Myaku planted-foot slip rule over `myaku_motion.MotionLedger` (support-relative, per tick
+// and cumulative over each whole plant) plus angular-domain joint pop checks.
 namespace observe
 
 /// One observation of a tracked entity. `dt_s` is the fixed tick duration in seconds; the time
@@ -51,8 +52,14 @@ pub struct TemporalThresholds {
     /// faster is real motion.
     pub osc_min_speed: f32 = 0.02
     pub osc_max_speed: f32 = 5.0
-    /// World-space drift (metres) a planted foot may make between two ledger records.
+    /// Support-relative drift (metres) a planted foot may make between two ledger records.
     pub foot_slip_threshold_m: f32 = 0.02
+    /// Support-relative contact-plane drift (metres) a planted foot may accumulate away from its
+    /// plant anchor over one whole planted interval.
+    pub foot_slip_cumulative_threshold_m: f32 = 0.04
+    /// Largest shortest-arc rotation (radians per tick) a joint may make before it pops.
+    /// `0.85` rad is about 49 degrees.
+    pub angular_pop_rad: f32 = 0.85
 }
 
 /// Inclusive tick range of an intentional discontinuity (camera cut, scripted teleport, respawn).
@@ -81,6 +88,7 @@ pub enum TemporalFindingKind {
     VelocitySnap
     Oscillation
     FootSlip
+    AngularPop
 }
 
 pub fn TemporalFindingKind.label(k: TemporalFindingKind) -> str {
@@ -95,6 +103,7 @@ pub fn TemporalFindingKind.label(k: TemporalFindingKind) -> str {
         .VelocitySnap => "velocity-snap"
         .Oscillation => "oscillation"
         .FootSlip => "foot-slip"
+        .AngularPop => "angular-pop"
     }
 }
 
@@ -153,6 +162,32 @@ priv struct Track {
     priv vel_new: Option<Vel>
 }
 
+/// One observed joint orientation. `rot` may be local or world space, but one joint must keep
+/// the same space across samples.
+pub struct JointOrientationSample {
+    pub entity: str
+    pub joint: u16
+    pub tick: u64
+    pub rot: math.Quat
+}
+
+pub fn JointOrientationSample.new(entity: str, joint: u16, tick: u64, rot: math.Quat) -> JointOrientationSample {
+    JointOrientationSample { entity: entity.clone(), joint, tick, rot }
+}
+
+@derive(Copy, Eq)
+priv struct OrientationTrack {
+    priv tick: u64
+    priv rot: math.Quat
+}
+
+/// Shortest-arc angle in radians between two orientations: `2 * acos(min(1, |dot(a, b)|))`.
+/// Both are normalized first, so `q` and `-q` (the same rotation) measure `0`.
+pub fn quat_angle_between(a: math.Quat, b: math.Quat) -> f32 {
+    let d = std.f32.abs(a.normalize_or_identity().dot(b.normalize_or_identity()))
+    2.0 * std.f32.acos(std.f32.min(1.0, d))
+}
+
 /// Streams tracked samples per entity and accumulates temporal findings.
 pub struct TemporalAnalyzer {
     pub thresholds: TemporalThresholds
@@ -160,10 +195,20 @@ pub struct TemporalAnalyzer {
     priv cuts: Vec<CutWindow>
     priv index: Map<str, u64>
     priv tracks: Vec<Track>
+    priv orientation_index: Map<str, u64>
+    priv orientations: Vec<OrientationTrack>
 }
 
 pub fn TemporalAnalyzer.new(thresholds: TemporalThresholds) -> TemporalAnalyzer {
-    TemporalAnalyzer { thresholds, findings: [], cuts: [], index: Map.new(), tracks: [] }
+    TemporalAnalyzer {
+        thresholds, findings: [], cuts: [], index: Map.new(), tracks: []
+        orientation_index: Map.new(), orientations: []
+    }
+}
+
+/// The cut windows added so far.
+pub fn TemporalAnalyzer.cut_windows(a: TemporalAnalyzer) -> Vec<CutWindow> {
+    a.cuts.clone()
 }
 
 pub fn TemporalAnalyzer.add_cut(mut a: TemporalAnalyzer, cut: CutWindow) {
@@ -282,11 +327,63 @@ priv fn speed_in_band(v: Vel, th: TemporalThresholds) -> bool {
     sp >= th.osc_min_speed && sp <= th.osc_max_speed
 }
 
-/// Appends planted-foot slip findings from `ledger` using `thresholds.foot_slip_threshold_m`.
+/// Feeds one joint orientation and returns how many findings it produced. A joint that turns
+/// more than `angular_pop_rad` per elapsed tick is an `.AngularPop`, even when its position never
+/// moves. Transitions touching a cut window restart the joint's history.
+pub fn TemporalAnalyzer.observe_orientation(mut a: TemporalAnalyzer, s: JointOrientationSample) -> u64 {
+    let before = a.findings.len()
+    if !s.rot.is_finite() || s.rot.length_sq() == 0.0 {
+        a.findings.push(finding(.NonFinite, s.entity, s.tick, std.f32.NAN, "joint ${s.joint} orientation is non-finite or zero; sample ignored"))
+        return a.findings.len() - before
+    }
+    let key = "${s.entity}#${s.joint}"
+    let cur = OrientationTrack { tick: s.tick, rot: s.rot }
+    let .Some(ti) = a.orientation_index.lookup(key) else {
+        a.orientation_index.insert(key.clone(), a.orientations.len())
+        a.orientations.push(cur)
+        return 0
+    }
+    let prev = a.orientations[ti]
+    if cur.tick <= prev.tick {
+        a.findings.push(finding(.DuplicateSample, s.entity, s.tick, (prev.tick - cur.tick).to_f32(), "joint ${s.joint} tick ${cur.tick} does not advance past ${prev.tick}; sample ignored"))
+        return a.findings.len() - before
+    }
+    a.orientations[ti] = cur
+    if a.in_cut(prev.tick, cur.tick) {
+        return 0
+    }
+    if angular_pop(s.entity, s.joint, prev.tick, prev.rot, cur.tick, cur.rot, a.thresholds.angular_pop_rad) is .Some(f) {
+        a.findings.push(f)
+    }
+    a.findings.len() - before
+}
+
+priv fn angular_pop(entity: str, joint: u16, prev_tick: u64, prev: math.Quat, cur_tick: u64, cur: math.Quat, limit_rad: f32) -> Option<TemporalFinding> {
+    let ticks = cur_tick - prev_tick
+    let angle = quat_angle_between(prev, cur)
+    let per_tick = angle / ticks.to_f32()
+    if !(per_tick > limit_rad) {
+        return .None
+    }
+    let degrees = angle * 180.0 / std.f32.PI
+    .Some(finding(.AngularPop, entity, cur_tick, angle, "joint $joint rotated ${format_fixed3(angle)} rad (${std.text.fmt_f32_fixed(degrees, 1)} deg) over ticks ${prev_tick}->${cur_tick} (limit ${format_fixed3(limit_rad)} rad/tick)"))
+}
+
+/// Appends planted-foot slip findings (per tick with `foot_slip_threshold_m`, cumulative per
+/// plant with `foot_slip_cumulative_threshold_m`) and joint angular pops from `ledger`, honouring
+/// this analyzer's cut windows.
 pub fn TemporalAnalyzer.analyze_ledger(mut a: TemporalAnalyzer, ledger: myaku_motion.MotionLedger) -> u64 {
-    let found = analyze_motion_ledger_slip(ledger, a.thresholds.foot_slip_threshold_m)
-    let n = found.len()
+    let th = a.thresholds
+    let found = analyze_motion_ledger_slip_with(ledger, LedgerSlipOptions {
+        per_tick_m: th.foot_slip_threshold_m
+        cumulative_m: th.foot_slip_cumulative_threshold_m
+    }, a.cuts)
+    let pops = analyze_motion_ledger_angular(ledger, th.angular_pop_rad, a.cuts)
+    let n = found.len() + pops.len()
     for f in found {
+        a.findings.push(f.clone_finding())
+    }
+    for f in pops {
         a.findings.push(f.clone_finding())
     }
     n
@@ -331,52 +428,304 @@ pub fn entity_label(id: core.EntityId) -> str {
     "entity:${id.slot}.${id.gen}"
 }
 
-/// Planted-foot slip: for every ledger record, pairs it with the nearest older record of the
-/// same entity and measures each foot both records mark planted. Drift above `threshold_m` is a
-/// `.Causal` finding: the ledger's recorded Intent (foot planted by the clip's markers) is tied
-/// directly to the measured world-space Execution that violated it.
-pub fn analyze_motion_ledger_slip(ledger: myaku_motion.MotionLedger, threshold_m: f32) -> Vec<TemporalFinding> {
-    let out: Vec<TemporalFinding> = []
-    let n = ledger.len()
-    if n < 2 {
-        return out
-    }
-    // Ages run newest (0) to oldest (n - 1); walk oldest to newest.
-    for k in 1..n {
-        let cur_age = n - 1 - k
-        let .Some(cur) = ledger.get_recent(cur_age) else {
+/// Thresholds for the planted-foot slip rule.
+@derive(Copy, Eq, Show)
+pub struct LedgerSlipOptions {
+    /// Support-relative drift a planted foot may make between two consecutive records.
+    pub per_tick_m: f32 = 0.02
+    /// Support-relative contact-plane drift a planted foot may accumulate away from its plant
+    /// anchor over one planted interval.
+    pub cumulative_m: f32 = 0.04
+}
+
+/// One planted interval of one foot, from its first planted record to its last.
+@derive(Eq)
+pub struct PlantInterval {
+    pub entity: core.EntityId
+    pub foot_id: u8
+    pub joint_index: u16
+    pub support_entity: Option<core.EntityId>
+    pub start_tick: u64
+    pub end_tick: u64
+    /// Records the foot stayed planted in, the first included.
+    pub records: u64
+    /// The foot in its support frame on the interval's first tick.
+    pub anchor_local: math.Vec3
+    /// Largest support-relative step between two consecutive records.
+    pub peak_step_m: f32
+    pub peak_step_tick: u64
+    pub peak_speed_mps: f32
+    /// Largest contact-plane distance from the anchor reached during the interval.
+    pub max_drift_m: f32
+    pub max_drift_tick: u64
+    /// Contact-plane distance from the anchor on the last tick.
+    pub final_drift_m: f32
+    /// Steps above the per-tick threshold.
+    pub per_tick_violations: u64
+}
+
+/// An interval still being followed, with the foot's support-frame position on its last tick.
+@derive(Eq)
+priv struct OpenPlant {
+    priv iv: PlantInterval
+    priv last_local: math.Vec3
+}
+
+/// Every planted interval in `ledger`, ordered by start tick (then entity and foot), with
+/// support-relative drift. Each foot position is moved into its support surface's frame
+/// (`q_sup⁻¹ * (p_foot - p_sup)`) before anything is measured, so a foot standing on a moving or
+/// rotating platform drifts `0`. An interval ends when its foot lifts, its support entity changes,
+/// the entity's next record omits the foot, or a cut window spans the transition (a new interval
+/// then starts after the cut).
+pub fn measure_plant_intervals(ledger: myaku_motion.MotionLedger, per_tick_m: f32, cuts: [CutWindow]) -> Vec<PlantInterval> {
+    let records = ledger.records_oldest_first()
+    let open: Vec<OpenPlant> = []
+    let last_ticks: Map<core.EntityId, u64> = Map.new()
+    let done: Vec<PlantInterval> = []
+    for rec in records {
+        let prev_tick = last_ticks.lookup(rec.entity)
+        if prev_tick is .Some(pt) && rec.tick <= pt {
             continue
         }
-        for prev_age in (cur_age + 1)..n {
-            let .Some(prev) = ledger.get_recent(prev_age) else {
-                break
-            }
-            if prev.entity != cur.entity {
+        last_ticks.insert(rec.entity, rec.tick)
+        let cut = if prev_tick is .Some(pt) { spans_any(cuts, pt, rec.tick) } else { false }
+        let i: u64 = 0
+        while i < open.len() {
+            if open[i].iv.entity != rec.entity {
+                i += 1
                 continue
             }
-            for s in myaku_motion.measure_planted_foot_slip(prev, cur) {
-                let who = entity_label(cur.entity)
-                if !std.f32.is_finite(s.drift_m) {
-                    out.push(TemporalFinding {
-                        kind: .NonFinite
-                        entity: who
-                        tick: s.tick_to
-                        magnitude: s.drift_m
-                        evidence: .Observed
-                        detail: "foot ${s.foot_id} world position is non-finite"
-                    })
-                } else if s.drift_m > threshold_m {
-                    out.push(TemporalFinding {
-                        kind: .FootSlip
-                        entity: who
-                        tick: s.tick_to
-                        magnitude: s.drift_m
-                        evidence: .Causal
-                        detail: "foot ${s.foot_id} (joint ${s.joint_index}) planted by clip ${cur.clip_index} at phase ${format_fixed3(cur.phase)} drifted ${format_fixed3(s.drift_m)} m (horizontal ${format_fixed3(s.horizontal_drift_m)} m) over ticks ${s.tick_from}->${s.tick_to} (limit ${format_fixed3(threshold_m)} m)"
-                    })
-                }
+            let next = planted_foot(rec.feet, open[i].iv.foot_id)
+            let continues = !cut && next is .Some(f) && f.support_entity == open[i].iv.support_entity
+            if continues && next is .Some(f) {
+                advance_plant(mut open[i], f, rec.tick, rec.dt_s, per_tick_m)
+                i += 1
+            } else if open.try_remove(i) is .Some(closed) {
+                done.push(close_plant(move closed))
             }
-            break
+        }
+        for f in rec.feet {
+            if !f.planted || has_open(open, rec.entity, f.foot_id) {
+                continue
+            }
+            let local = f.support_local()
+            open.push(OpenPlant {
+                iv: PlantInterval {
+                    entity: rec.entity
+                    foot_id: f.foot_id
+                    joint_index: f.joint_index
+                    support_entity: f.support_entity
+                    start_tick: rec.tick
+                    end_tick: rec.tick
+                    records: 1
+                    anchor_local: local
+                    peak_step_m: 0.0
+                    peak_step_tick: rec.tick
+                    peak_speed_mps: 0.0
+                    max_drift_m: 0.0
+                    max_drift_tick: rec.tick
+                    final_drift_m: 0.0
+                    per_tick_violations: 0
+                }
+                last_local: local
+            })
+        }
+    }
+    for op in move open {
+        done.push(close_plant(move op))
+    }
+    done.sort_by { a, b => compare_intervals(a, b) }
+    done
+}
+
+priv fn close_plant(move op: OpenPlant) -> PlantInterval {
+    move op.iv
+}
+
+priv fn advance_plant(mut op: OpenPlant, f: myaku_motion.FootState, tick: u64, dt_s: f32, per_tick_m: f32) {
+    let local = f.support_local()
+    let step = local.sub(op.last_local).length()
+    let tick_dt = if std.f32.is_finite(dt_s) && dt_s > 0.0 { dt_s } else { 0.0 }
+    let elapsed = (tick - op.iv.end_tick).to_f32() * tick_dt
+    let speed = if elapsed > 0.0 { step / elapsed } else { 0.0 }
+    if step > op.iv.peak_step_m || !std.f32.is_finite(step) {
+        op.iv.peak_step_m = step
+        op.iv.peak_step_tick = tick
+    }
+    if speed > op.iv.peak_speed_mps {
+        op.iv.peak_speed_mps = speed
+    }
+    if step > per_tick_m {
+        op.iv.per_tick_violations += 1
+    }
+    let drift = myaku_motion.tangential_length(local.sub(op.iv.anchor_local))
+    if drift > op.iv.max_drift_m || !std.f32.is_finite(drift) {
+        op.iv.max_drift_m = drift
+        op.iv.max_drift_tick = tick
+    }
+    op.iv.final_drift_m = drift
+    op.iv.end_tick = tick
+    op.iv.records += 1
+    op.last_local = local
+}
+
+priv fn planted_foot(feet: [myaku_motion.FootState], foot_id: u8) -> Option<myaku_motion.FootState> {
+    for f in feet {
+        if f.foot_id == foot_id {
+            return if f.planted { .Some(f) } else { .None }
+        }
+    }
+    .None
+}
+
+priv fn has_open(open: [OpenPlant], entity: core.EntityId, foot_id: u8) -> bool {
+    for op in open {
+        if op.iv.entity == entity && op.iv.foot_id == foot_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn spans_any(cuts: [CutWindow], prev_tick: u64, cur_tick: u64) -> bool {
+    for w in cuts {
+        if w.spans(prev_tick, cur_tick) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn compare_intervals(a: PlantInterval, b: PlantInterval) -> Ordering {
+    if a.start_tick != b.start_tick {
+        return if a.start_tick < b.start_tick { .Less } else { .Greater }
+    }
+    if a.entity.slot != b.entity.slot {
+        return if a.entity.slot < b.entity.slot { .Less } else { .Greater }
+    }
+    if a.entity.gen != b.entity.gen {
+        return if a.entity.gen < b.entity.gen { .Less } else { .Greater }
+    }
+    if a.foot_id != b.foot_id {
+        return if a.foot_id < b.foot_id { .Less } else { .Greater }
+    }
+    .Equal
+}
+
+/// Planted-foot slip with `threshold_m` as both the per-tick and the cumulative limit. See
+/// `analyze_motion_ledger_slip_with`.
+pub fn analyze_motion_ledger_slip(ledger: myaku_motion.MotionLedger, threshold_m: f32) -> Vec<TemporalFinding> {
+    analyze_motion_ledger_slip_with(ledger, LedgerSlipOptions { per_tick_m: threshold_m, cumulative_m: threshold_m }, [])
+}
+
+/// Planted-foot slip over whole planted intervals, in each foot's support frame. Two gates, both
+/// `.Causal` because the ledger's recorded Intent (foot planted by the clip's markers) is tied
+/// directly to the measured Execution that violated it:
+///
+/// 1. Per tick: every support-relative step above `per_tick_m` is a `.FootSlip` finding.
+/// 2. Cumulative: an interval whose contact-plane drift from its plant anchor exceeds
+///    `cumulative_m` while no single step crossed `per_tick_m` is one `.FootSlip` finding at the
+///    tick the drift peaked. This is the slow skate (19 mm/tick for 60 ticks = 1.14 m) a per-tick
+///    rule alone never sees. An interval already reported step by step is not reported twice.
+///
+/// Heel lift along the support's up axis is not slip and is left out of the cumulative drift.
+pub fn analyze_motion_ledger_slip_with(ledger: myaku_motion.MotionLedger, options: LedgerSlipOptions, cuts: [CutWindow]) -> Vec<TemporalFinding> {
+    let out: Vec<TemporalFinding> = []
+    if ledger.len() < 2 {
+        return out
+    }
+    let records = ledger.records_oldest_first()
+    // Per-tick steps: pair each record with the previous record of the same entity.
+    let last: Map<core.EntityId, u64> = Map.new()
+    for ri in 0..records.len() {
+        let prev_index = last.lookup(records[ri].entity)
+        if prev_index is .Some(pi) && records[ri].tick <= records[pi].tick {
+            continue
+        }
+        last.insert(records[ri].entity, ri)
+        let .Some(pi) = prev_index else {
+            continue
+        }
+        let prev = records[pi]
+        let cur = records[ri]
+        if spans_any(cuts, prev.tick, cur.tick) {
+            continue
+        }
+        for s in myaku_motion.measure_planted_foot_slip(prev, cur) {
+            let who = entity_label(cur.entity)
+            if !std.f32.is_finite(s.drift_m) {
+                out.push(TemporalFinding {
+                    kind: .NonFinite
+                    entity: who
+                    tick: s.tick_to
+                    magnitude: s.drift_m
+                    evidence: .Observed
+                    detail: "foot ${s.foot_id} position is non-finite"
+                })
+            } else if s.drift_m > options.per_tick_m {
+                out.push(TemporalFinding {
+                    kind: .FootSlip
+                    entity: who
+                    tick: s.tick_to
+                    magnitude: s.drift_m
+                    evidence: .Causal
+                    detail: "foot ${s.foot_id} (joint ${s.joint_index}) planted by clip ${cur.clip_index} at phase ${format_fixed3(cur.phase)} drifted ${format_fixed3(s.drift_m)} m (horizontal ${format_fixed3(s.horizontal_drift_m)} m)${support_note(s.support_entity)} over ticks ${s.tick_from}->${s.tick_to} (limit ${format_fixed3(options.per_tick_m)} m)"
+                })
+            }
+        }
+    }
+    // Cumulative drift over each whole plant.
+    for iv in measure_plant_intervals(ledger, options.per_tick_m, cuts) {
+        if iv.per_tick_violations > 0 || !std.f32.is_finite(iv.max_drift_m) || !(iv.max_drift_m > options.cumulative_m) {
+            continue
+        }
+        out.push(TemporalFinding {
+            kind: .FootSlip
+            entity: entity_label(iv.entity)
+            tick: iv.max_drift_tick
+            magnitude: iv.max_drift_m
+            evidence: .Causal
+            detail: "foot ${iv.foot_id} (joint ${iv.joint_index}) planted over ticks ${iv.start_tick}->${iv.end_tick} accumulated ${format_fixed3(iv.max_drift_m)} m cumulative drift from its plant anchor${support_note(iv.support_entity)} by tick ${iv.max_drift_tick}, peak step ${format_fixed3(iv.peak_step_m)} m (cumulative limit ${format_fixed3(options.cumulative_m)} m, per-tick limit ${format_fixed3(options.per_tick_m)} m)"
+        })
+    }
+    out
+}
+
+priv fn support_note(support: Option<core.EntityId>) -> str {
+    if support is .Some(id) { " relative to support ${entity_label(id)}" } else { "" }
+}
+
+/// Angular pops over the ledger's recorded joint orientations: a joint whose shortest-arc
+/// rotation between two consecutive records of its entity exceeds `limit_rad` per elapsed tick is
+/// an `.Observed` `.AngularPop`. Transitions touching a cut window are skipped.
+pub fn analyze_motion_ledger_angular(ledger: myaku_motion.MotionLedger, limit_rad: f32, cuts: [CutWindow]) -> Vec<TemporalFinding> {
+    let out: Vec<TemporalFinding> = []
+    let records = ledger.records_oldest_first()
+    let last: Map<core.EntityId, u64> = Map.new()
+    for ri in 0..records.len() {
+        let prev_index = last.lookup(records[ri].entity)
+        if prev_index is .Some(pi) && records[ri].tick <= records[pi].tick {
+            continue
+        }
+        last.insert(records[ri].entity, ri)
+        let .Some(pi) = prev_index else {
+            continue
+        }
+        let prev = records[pi]
+        let cur = records[ri]
+        if spans_any(cuts, prev.tick, cur.tick) {
+            continue
+        }
+        for jr in cur.joint_rotations {
+            for pr in prev.joint_rotations {
+                if pr.joint_index != jr.joint_index {
+                    continue
+                }
+                if angular_pop(entity_label(cur.entity), jr.joint_index, prev.tick, pr.rot, cur.tick, jr.rot, limit_rad) is .Some(f) {
+                    out.push(f)
+                }
+                break
+            }
         }
     }
     out
