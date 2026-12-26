@@ -1,0 +1,448 @@
+// Process replacement protocol. The host owns process handles, timeouts and
+// the filesystem service. Nothing here starts a process or polls a clock.
+namespace author
+
+pub const DEV_SESSION_PATH: str = ".myaku/dev-session.json"
+pub const DEV_SESSION_VERSION: u32 = 1
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct ReloadCheckpoint {
+    pub schema_version: u32
+    pub generation: u64
+    pub tick: u64
+    pub scene_revision: u64
+    pub state_hash: u64
+    pub scene_path: str
+    pub payload_json: str
+}
+
+priv fn check_checkpoint(cp: ReloadCheckpoint) fails { Error } {
+    if cp.schema_version == 0 {
+        fail .ParseFailed { detail: "checkpoint schema_version must be positive" }
+    }
+    if cp.scene_path.trim().is_empty() || cp.scene_path.contains("\\") || cp.scene_path.contains(":") {
+        fail .ParseFailed { detail: "expected a project-relative scene path" }
+    }
+    for part in cp.scene_path.split("/") {
+        if part.is_empty() || part == "." || part == ".." {
+            fail .ParseFailed { detail: "invalid scene path component" }
+        }
+    }
+    for i in 0..cp.scene_path.len() {
+        if cp.scene_path.byte(i) < 32 {
+            fail .ParseFailed { detail: "control character in scene path" }
+        }
+    }
+    let payload = std.json.Cursor.new(cp.payload_json)
+    payload.skip_value() catch { _ => fail .ParseFailed { detail: "invalid checkpoint payload JSON" } }
+    if !payload.at_end() {
+        fail .ParseFailed { detail: "extra data after checkpoint payload" }
+    }
+}
+
+pub fn parse_reload_checkpoint(text: str) -> ReloadCheckpoint fails { Error } {
+    let cp = std.json.decode<ReloadCheckpoint>(text) catch { e => fail .ParseFailed { detail: "checkpoint: $e" } }
+    check_checkpoint(cp)?
+    cp
+}
+
+pub fn format_reload_checkpoint(cp: ReloadCheckpoint) -> str {
+    std.json.encode(cp)
+}
+
+@derive(Eq, Show)
+pub enum ReloadRollbackReason {
+    CheckpointFailed
+    BuildFailed { exit_code: i32, diagnostic: str }
+    CandidateBootFailed
+    SchemaVersionMismatch { expected: u32, actual: u32 }
+    StateHashMismatch { expected: u64, actual: u64 }
+    SmokeTickDiverged { expected: u64, actual: u64 }
+    CandidateTimedOut
+}
+
+@derive(Eq, Show)
+pub enum ReloadPhase {
+    Idle
+    Checkpointing
+    BuildingCandidate
+    BootingCandidate
+    ValidatingCandidate
+    Swapping
+    Committed
+    RolledBack { reason: ReloadRollbackReason }
+}
+
+@derive(Eq, Show)
+pub enum ReloadOutcome {
+    Pending
+    Committed { generation: u64 }
+    RolledBack { reason: ReloadRollbackReason }
+}
+
+@derive(Eq, Show)
+pub struct ReloadAuditEntry {
+    pub level: core.EvidenceLevel
+    pub phase: ReloadPhase
+    pub detail: str
+}
+
+/// One transaction per attempt. Keep the baseline and phase private so a
+/// caller cannot overwrite the expected hash or grant itself swap permission.
+pub struct ReloadTransaction {
+    priv generation: u64
+    priv current: ReloadPhase
+    priv baseline: Option<ReloadCheckpoint>
+    priv smoke_hash: u64
+    priv entries: Vec<ReloadAuditEntry>
+}
+
+pub fn ReloadTransaction.new(live_generation: u64) -> ReloadTransaction {
+    ReloadTransaction {
+        generation: live_generation, current: .Idle, baseline: .None, smoke_hash: 0
+        entries: [ReloadAuditEntry { level: .Structural, phase: .Idle, detail: "live generation $live_generation" }]
+    }
+}
+
+pub fn ReloadTransaction.live_generation(tx: ReloadTransaction) -> u64 {
+    tx.generation
+}
+
+pub fn ReloadTransaction.phase(tx: ReloadTransaction) -> ReloadPhase {
+    tx.current.clone()
+}
+
+pub fn ReloadTransaction.audit(tx: ReloadTransaction) -> Vec<ReloadAuditEntry> {
+    tx.entries.clone()
+}
+
+pub fn ReloadTransaction.outcome(tx: ReloadTransaction) -> ReloadOutcome {
+    match tx.current {
+        .Committed => .Committed { generation: tx.generation }
+        .RolledBack { reason } => .RolledBack { reason: reason.clone() }
+        _ => .Pending
+    }
+}
+
+priv fn require_phase(tx: ReloadTransaction, expected: ReloadPhase) fails { Error } {
+    if tx.current != expected {
+        fail .InvalidPatch { detail: "reload requires $expected, found ${tx.current}" }
+    }
+}
+
+priv fn transition(mut tx: ReloadTransaction, phase: ReloadPhase, level: core.EvidenceLevel, detail: str) {
+    tx.current = phase.clone()
+    tx.entries.push(ReloadAuditEntry { level, phase: phase.clone(), detail: detail.clone() })
+}
+
+pub fn begin_reload(mut tx: ReloadTransaction) fails { Error } {
+    require_phase(tx, .Idle)?
+    if tx.generation == std.u64.MAX {
+        fail .InvalidPatch { detail: "live generation exhausted" }
+    }
+    transition(mut tx, .Checkpointing, .Structural, "request checkpoint at a tick boundary")
+}
+
+priv fn abort_reload(mut tx: ReloadTransaction, reason: ReloadRollbackReason, detail: str) {
+    let retained = tx.generation
+    transition(mut tx, .RolledBack { reason: reason.clone() }, .Causal, "$detail, kept generation $retained")
+}
+
+/// The host can abort before handoff, including a timeout after validation.
+pub fn rollback(mut tx: ReloadTransaction, reason: ReloadRollbackReason) fails { Error } {
+    match tx.current {
+        .Idle | .Committed | .RolledBack { .. } => fail .InvalidPatch { detail: "no active reload" }
+        _ => abort_reload(mut tx, reason, "host aborted replacement")
+    }
+}
+
+/// Pin the live process's next-tick hash before launching the candidate.
+/// Compute it on a clone with the same smoke input, leaving live state intact.
+pub fn record_checkpoint(mut tx: ReloadTransaction, cp: ReloadCheckpoint, expected_smoke_hash: u64) fails { Error } {
+    require_phase(tx, .Checkpointing)?
+    if (try check_checkpoint(cp)) is .Err(e) {
+        abort_reload(mut tx, .CheckpointFailed, "$e")
+        return
+    }
+    if cp.generation != tx.generation {
+        let expected = tx.generation
+        abort_reload(mut tx, .CheckpointFailed, "expected generation $expected, got ${cp.generation}")
+        return
+    }
+    tx.baseline = .Some(cp.clone())
+    tx.smoke_hash = expected_smoke_hash
+    transition(mut tx, .BuildingCandidate, .Observed, "saved ${cp.scene_path} revision ${cp.scene_revision} tick ${cp.tick} schema ${cp.schema_version} hash ${cp.state_hash}")
+}
+
+pub fn record_build_result(mut tx: ReloadTransaction, exit_code: i32, diagnostic: str) fails { Error } {
+    require_phase(tx, .BuildingCandidate)?
+    if exit_code != 0 {
+        abort_reload(mut tx, .BuildFailed { exit_code, diagnostic: diagnostic.clone() }, "candidate build failed")
+        return
+    }
+    transition(mut tx, .BootingCandidate, .Observed, "build exited 0")
+}
+
+pub fn record_candidate_boot(mut tx: ReloadTransaction, booted: bool) fails { Error } {
+    require_phase(tx, .BootingCandidate)?
+    if !booted {
+        abort_reload(mut tx, .CandidateBootFailed, "candidate did not boot")
+        return
+    }
+    transition(mut tx, .ValidatingCandidate, .Observed, "candidate booted in isolation")
+}
+
+/// The candidate reports its independently recomputed restore hash, still
+/// tagged with the source generation, and the hash after one isolated tick.
+pub fn validate_candidate(mut tx: ReloadTransaction, restored: ReloadCheckpoint, smoke_hash: u64) fails { Error } {
+    require_phase(tx, .ValidatingCandidate)?
+    let .Some(cp) = tx.baseline else { fail .InvalidPatch { detail: "no checkpoint" } }
+    if restored.schema_version != cp.schema_version {
+        abort_reload(mut tx, .SchemaVersionMismatch { expected: cp.schema_version, actual: restored.schema_version }, "incompatible restore schema")
+    } else if (try check_checkpoint(restored)) is .Err(e) {
+        abort_reload(mut tx, .CandidateBootFailed, "invalid restore: $e")
+    } else if restored.generation != cp.generation || restored.tick != cp.tick
+        || restored.scene_path != cp.scene_path || restored.scene_revision != cp.scene_revision
+    {
+        let detail = "expected ${cp.scene_path}@${cp.scene_revision} generation ${cp.generation} tick ${cp.tick}, got ${restored.scene_path}@${restored.scene_revision} generation ${restored.generation} tick ${restored.tick}"
+        abort_reload(mut tx, .CandidateBootFailed, detail)
+    } else if restored.state_hash != cp.state_hash {
+        abort_reload(mut tx, .StateHashMismatch { expected: cp.state_hash, actual: restored.state_hash }, "restored state differs")
+    } else if smoke_hash != tx.smoke_hash {
+        let expected = tx.smoke_hash
+        abort_reload(mut tx, .SmokeTickDiverged { expected, actual: smoke_hash }, "smoke tick differs")
+    } else {
+        transition(mut tx, .Swapping, .Observed, "restore matched schema ${cp.schema_version}, state ${cp.state_hash} and smoke hash $smoke_hash")
+    }
+}
+
+/// Only acknowledge the swap once the host has completed the handoff.
+pub fn commit_swap(mut tx: ReloadTransaction) fails { Error } {
+    require_phase(tx, .Swapping)?
+    tx.generation += 1
+    let generation = tx.generation
+    transition(mut tx, .Committed, .Causal, "validated candidate took over as generation $generation")
+}
+
+pub fn format_reload_report(tx: ReloadTransaction) -> str {
+    let report = ""
+    for entry in tx.entries {
+        report.push("[${entry.level.label()}] ${entry.phase}: ${entry.detail}\n")
+    }
+    report
+}
+
+// Persist this value as one atomic replacement under DEV_SESSION_PATH. The
+// checkpoint is the single source of tick, scene revision and generation.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct DevSessionState {
+    pub schema_version: u32
+    pub template: ScaffoldTemplate
+    pub tick_rate_hz: u32
+    pub seed: u64
+    pub checkpoint: ReloadCheckpoint
+}
+
+pub fn parse_dev_session(text: str) -> DevSessionState fails { Error } {
+    let state = std.json.decode<DevSessionState>(text) catch { e => fail .ParseFailed { detail: "dev session: $e" } }
+    state.validate()?
+    state
+}
+
+pub fn DevSessionState.validate(state: DevSessionState) fails { Error } {
+    if state.schema_version != DEV_SESSION_VERSION {
+        fail .ParseFailed { detail: "unsupported dev session version ${state.schema_version}" }
+    }
+    if state.tick_rate_hz < core.MIN_TICK_RATE_HZ || state.tick_rate_hz > core.MAX_TICK_RATE_HZ {
+        fail .ParseFailed { detail: "invalid dev session tick rate" }
+    }
+    check_checkpoint(state.checkpoint)?
+}
+
+pub fn format_dev_session(state: DevSessionState) -> str {
+    std.json.encode(state)
+}
+
+/// Filesystem boundary for standalone CLI calls. The host serializes writers
+/// across the whole load/step/save cycle when serving concurrent requests.
+pub fn save_dev_session(root: str, state: DevSessionState) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    state.validate()?
+    std.sys.Fs.make_dir_all(std.path.join(root, ".myaku"))?
+    std.sys.Fs.write_atomic(std.path.join(root, DEV_SESSION_PATH), format_dev_session(state))?
+}
+
+pub fn load_dev_session(root: str) -> DevSessionState needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    parse_dev_session(std.sys.Fs.read_text(std.path.join(root, DEV_SESSION_PATH))?)?
+}
+
+/// A step response must describe exactly N ticks in this session. Failure
+/// leaves the old checkpoint available for retry, expect and shot.
+pub fn DevSessionState.record_step(mut state: DevSessionState, ticks: u64, next: ReloadCheckpoint) fails { Error } {
+    check_checkpoint(next)?
+    let old = state.checkpoint
+    if ticks == 0 || ticks > std.u64.MAX - old.tick || next.tick != old.tick + ticks
+        || next.generation != old.generation || next.scene_revision != old.scene_revision
+        || next.scene_path != old.scene_path || next.schema_version != old.schema_version
+    {
+        fail .InvalidPatch { detail: "step response does not match session or requested tick" }
+    }
+    state.checkpoint = next.clone()
+}
+
+/// Persist a handoff only for the exact checkpoint that began this reload.
+/// A late result from another session or an already applied swap is stale.
+pub fn DevSessionState.record_reload(mut state: DevSessionState, tx: ReloadTransaction) fails { Error } {
+    require_phase(tx, .Committed)?
+    let .Some(cp) = tx.baseline else { fail .InvalidPatch { detail: "no checkpoint" } }
+    if state.checkpoint != cp {
+        fail .InvalidPatch { detail: "reload checkpoint no longer matches the dev session" }
+    }
+    state.checkpoint.generation = tx.generation
+}
+
+/// Before evaluating expectations or capturing a shot, verify the state
+/// reconstructed by the host. Neither read-only command advances the clock.
+pub fn DevSessionState.verify_snapshot(state: DevSessionState, tick: u64, state_hash: u64) fails { Error } {
+    if tick != state.checkpoint.tick || state_hash != state.checkpoint.state_hash {
+        fail .InvalidPatch { detail: "expected tick ${state.checkpoint.tick} hash ${state.checkpoint.state_hash}, got tick $tick hash $state_hash" }
+    }
+}
+
+@derive(Eq, Show)
+pub enum ExpectRule {
+    TickEquals { tick: u64 }
+    EntityExists { entity: str }
+    EntityPosWithin { entity: str, x: f32, y: f32, z: f32, radius: f32 }
+    EntitySpeedBelow { entity: str, max_speed: f32 }
+    StateHashEquals { expected_hash: u64 }
+    NoTemporalDefects
+    MinEntityCount { count: u64 }
+}
+
+/// Snapshot adapters supply metres and metres per second. Set z to zero for
+/// 2D. A missing temporal measurement must never count as a passing check.
+pub struct ExpectEntity {
+    pub id: str
+    pub x: f32
+    pub y: f32
+    pub z: f32 = 0.0
+    pub speed: f32
+}
+
+pub struct ExpectSnapshot {
+    pub tick: u64
+    pub state_hash: u64
+    pub entities: Vec<ExpectEntity>
+    pub temporal_defects: Option<u64> = .None
+}
+
+pub struct ExpectResult {
+    pub check: core.EvidenceCheck
+    pub expected: str
+    pub actual: str
+}
+
+pub struct ExpectReport {
+    pub tick: u64
+    pub results: Vec<ExpectResult>
+    pub passed: bool
+}
+
+priv fn expect_count(token: str) -> u64 fails { Error } {
+    std.text.parse_u64(token) catch { _ => fail .ParseFailed { detail: "expected unsigned integer, got '$token'" } }
+}
+
+priv fn expect_number(token: str) -> f32 fails { Error } {
+    let value = std.json.decode<f32>(token) catch { _ => fail .ParseFailed { detail: "expected number, got '$token'" } }
+    if !finite(value) { fail .ParseFailed { detail: "expected finite number" } }
+    value
+}
+
+priv fn expect_limit(token: str) -> f32 fails { Error } {
+    let value = expect_number(token)?
+    if value < 0.0 { fail .ParseFailed { detail: "negative limit '$token'" } }
+    value
+}
+
+/// A spec is one quoted argument or the space-joined command tail. IDs are
+/// single tokens. Coordinates use JSON decimal syntax, hashes are decimal u64.
+pub fn parse_expect_rule(spec: str) -> ExpectRule fails { Error } {
+    let parts = std.text.split_whitespace(spec)
+    if parts.len() == 1 && parts[0] == "no-temporal-defects" {
+        return .NoTemporalDefects
+    }
+    if parts.len() == 2 {
+        match parts[0] {
+            "tick" => return .TickEquals { tick: expect_count(parts[1])? }
+            "exists" => return .EntityExists { entity: parts[1].clone() }
+            "hash" => return .StateHashEquals { expected_hash: expect_count(parts[1])? }
+            "min-count" => return .MinEntityCount { count: expect_count(parts[1])? }
+            _ => {}
+        }
+    }
+    if parts.len() == 3 && parts[0] == "speed-below" {
+        return .EntitySpeedBelow { entity: parts[1].clone(), max_speed: expect_limit(parts[2])? }
+    }
+    if parts.len() == 6 && parts[0] == "pos-within" {
+        return .EntityPosWithin {
+            entity: parts[1].clone(), x: expect_number(parts[2])?, y: expect_number(parts[3])?
+            z: expect_number(parts[4])?, radius: expect_limit(parts[5])?
+        }
+    }
+    fail .ParseFailed { detail: "expected tick N | exists ID | pos-within ID X Y Z R | speed-below ID MAX | hash N | no-temporal-defects | min-count N" }
+}
+
+priv fn observation(subject: str, expected: str, actual: str, passed: bool) -> ExpectResult {
+    let status: core.CheckStatus = if passed { .Pass } else { .Fail }
+    let check = core.EvidenceCheck.new(.Observed, status, subject, "expected $expected, observed $actual")
+    ExpectResult { check, expected: expected.clone(), actual: actual.clone() }
+}
+
+priv fn check_entity(rule: ExpectRule, entity: str, snapshot: ExpectSnapshot) -> ExpectResult {
+    for e in snapshot.entities {
+        if e.id != entity { continue }
+        match rule {
+            .EntityPosWithin { x, y, z, radius, .. } => {
+                // Widen before subtracting so opposite finite f32 extremes
+                // cannot produce an infinity <= infinity false positive.
+                let dx = e.x.to_f64() - x.to_f64()
+                let dy = e.y.to_f64() - y.to_f64()
+                let dz = e.z.to_f64() - z.to_f64()
+                let r = radius.to_f64()
+                let inside = finite(radius) && r >= 0.0 && dx * dx + dy * dy + dz * dz <= r * r
+                return observation("$entity.position", "within $radius of ($x, $y, $z)", "(${e.x}, ${e.y}, ${e.z})", inside)
+            }
+            .EntitySpeedBelow { max_speed, .. } => {
+                let below = finite(max_speed) && e.speed >= 0.0 && e.speed < max_speed
+                return observation("$entity.speed", "< $max_speed", "${e.speed}", below)
+            }
+            _ => return observation(entity, "present", "present", true)
+        }
+    }
+    observation(entity, "present", "absent", false)
+}
+
+pub fn evaluate_expect(rule: ExpectRule, snapshot: ExpectSnapshot) -> ExpectResult {
+    match rule {
+        .TickEquals { tick } => observation("tick", "$tick", "${snapshot.tick}", snapshot.tick == tick)
+        .StateHashEquals { expected_hash } => observation("state_hash", "$expected_hash", "${snapshot.state_hash}", snapshot.state_hash == expected_hash)
+        .MinEntityCount { count } => observation("entity_count", ">= $count", "${snapshot.entities.len()}", snapshot.entities.len() >= count)
+        .NoTemporalDefects => match snapshot.temporal_defects {
+            .Some(n) => observation("temporal_defects", "0", "$n", n == 0)
+            .None => observation("temporal_defects", "0", "unmeasured", false)
+        }
+        .EntityExists { entity } | .EntityPosWithin { entity, .. } | .EntitySpeedBelow { entity, .. } => check_entity(rule, entity, snapshot)
+    }
+}
+
+pub fn evaluate_expectations(rules: [ExpectRule], snapshot: ExpectSnapshot) -> ExpectReport {
+    let report = ExpectReport { tick: snapshot.tick, results: [], passed: true }
+    for rule in rules {
+        let result = evaluate_expect(rule, snapshot)
+        if result.check.status != .Pass { report.passed = false }
+        report.results.push(move result)
+    }
+    report
+}
