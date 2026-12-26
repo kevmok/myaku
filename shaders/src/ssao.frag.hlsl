@@ -15,33 +15,57 @@ float3 view_pos(float2 uv, float depth) {
     return p.xyz / max(p.w, 1e-7);
 }
 
-float fs_main(float2 uv : TEXCOORD0) : SV_Target0 {
+float horizon(float2 uv, float3 p, float3 view, float low, float range) {
+    if (any(uv < 0) || any(uv > 1)) return low;
+    float3 q = view_pos(uv, depth_tex.SampleLevel(depth_samp,uv,0));
+    float3 d = q-p;
+    float len = max(1e-6,length(d));
+    float fade = saturate((range-len)/(range*0.615));
+    return lerp(low,dot(view,d)/len,fade);
+}
+
+// XeGTAO horizon search and analytic integral, including the first moment
+// of the visible arc. No temporal sequence or frame-dependent rotation.
+float4 fs_main(float2 uv : TEXCOORD0) : SV_Target0 {
     float depth = depth_tex.SampleLevel(depth_samp, uv, 0);
-    float3 p = view_pos(uv, depth);
-    float3 n = cross(ddx(p), ddy(p));
-    if (depth >= 1.0 || dot(n, n) < 1e-20 || radius <= 0.0 || sample_count == 0) return 1.0;
+    float3 p = view_pos(uv,depth);
+    float3 n = cross(ddx(p),ddy(p));
+    if (depth >= 1 || dot(n,n) < 1e-20 || radius <= 0) return float4(0.5,0.5,1,1);
+    bool ortho = proj[3][3] > 0;
+    float3 v = ortho ? float3(0,0,1) : normalize(-p);
     n = normalize(n);
-    if (dot(n, p) > 0.0) n = -n;
-    float3 axis = abs(n.z) < 0.99 ? float3(0, 0, 1) : float3(0, 1, 0);
-    float3 t = normalize(cross(axis, n));
-    float3 b = cross(n, t);
+    if (dot(n,v) < 0) n = -n;
+    p.z *= 0.99999;
     float2 pixel = floor(uv * screen_size_inv.xy * 0.5);
-    float noise = frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715))));
-    float blocked = 0.0;
-    uint count = min(sample_count, 12u);
-    for (uint i = 0; i < count; ++i) {
-        // Golden angle spiral in a cosine-weighted hemisphere, rotated once per pixel.
-        float u = (i + 0.5) / count;
-        float angle = noise * 6.2831853 + i * 2.3999632;
-        float3 dir = n * sqrt(1.0 - u) + (t * cos(angle) + b * sin(angle)) * sqrt(u);
-        float3 q = p + radius * lerp(0.1, 1.0, u * u) * dir;
-        float4 clip = mul(proj, float4(q, 1.0));
-        if (clip.w <= 0.0) continue;
-        float2 tap = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
-        if (any(tap < 0.0) || any(tap > 1.0)) continue;
-        float z = view_pos(tap, depth_tex.SampleLevel(depth_samp, tap, 0)).z;
-        float range = smoothstep(0.0, 1.0, radius / max(abs(p.z - z), 1e-4));
-        blocked += range * step(abs(z) + bias, abs(q.z));
+    float noise = frac(52.9829189 * frac(dot(pixel,float2(0.06711056,0.00583715))));
+    float range = radius * 1.457;
+    float pixels = range * 0.5 * screen_size_inv.y * proj[1][1] / (ortho ? 1 : max(0.001,-p.z));
+    float visibility = 0;
+    float3 bent = 0;
+    for (int k=0; k<3; ++k) {
+        float phi = (k+noise)*1.04719755;
+        float3 dir = float3(cos(phi),sin(phi),0);
+        float3 tangent = normalize(dir-dot(dir,v)*v);
+        float3 axis = cross(tangent,v);
+        float3 pn = n-axis*dot(axis,n);
+        float weight = length(pn);
+        float cn = saturate(dot(pn,v)/max(weight,1e-5));
+        float angle = sign(dot(tangent,pn))*acos(cn);
+        float2 low = cos(angle + float2(-1.57079633,1.57079633));
+        float2 hc = low;
+        for (int j=0; j<4; ++j) {
+            float t = (j+0.5)/4;
+            float2 d = round(dir.xy*float2(1,-1)*max(1.5,pixels*t*t))*screen_size_inv.zw;
+            hc.x = max(hc.x,horizon(uv-d,p,v,low.x,range));
+            hc.y = max(hc.y,horizon(uv+d,p,v,low.y,range));
+        }
+        float2 h = float2(-1,1)*acos(clamp(hc,-1,1));
+        float2 arc = (cn + 2*h*sin(angle) - cos(2*h-angle))*0.25;
+        visibility += weight*(arc.x+arc.y);
+        float2 t0 = 6*sin(h-angle)-sin(3*h-angle)-3*sin(h+angle);
+        float2 t1 = -cos(3*h-angle)-3*cos(h+angle);
+        bent += weight*(tangent*(t0.x+t0.y+16*sin(angle)) + v*(t1.x+t1.y+8*cn))/12;
     }
-    return saturate(1.0 - strength * blocked / count);
+    float a = max(0.03,pow(saturate(visibility/3),2.2));
+    return float4(0.5+0.5*(dot(bent,bent)<1e-8 ? n : normalize(bent)), a);
 }

@@ -18,7 +18,7 @@ struct Varyings {
     float3 world_normal : TEXCOORD1;
     float4 world_tangent : TEXCOORD2;
     float2 uv : TEXCOORD3;
-    float4 sun_clip : TEXCOORD4;
+    float4 tint : TEXCOORD4;
 };
 #ifdef SKINNED
 cbuffer SkinnedPbrDrawVertUniform : register(b0, space1) {
@@ -47,7 +47,7 @@ Varyings vs_main(Input v) {
     o.pos = mul(mvp, local);
     float4 world = mul(model, local);
     o.world_pos = world.xyz;
-    o.sun_clip = mul(sun_light_vp, world);
+    o.tint = 1;
     o.uv = v.uv;
     // Cross transformed axes for the inverse-transpose normal under nonuniform scale.
     float3 t = mul(posed, float4(v.tangent.xyz, 0.0)).xyz;

@@ -13,6 +13,20 @@ float4 karis(float2 uv) {
 }
 
 float4 fs_main(float2 uv : TEXCOORD0) : SV_Target0 {
+    // Thresholdless path. The normalized 13-tap kernel has unit DC gain.
+    if (threshold < 0) {
+        float4 total = 0;
+        for (int y=-2; y<=2; y+=2) {
+            for (int x=-2; x<=2; x+=2) {
+                float weight = (x == 0 ? 2 : 1) * (y == 0 ? 2 : 1) / 32.0;
+                total += weight * karis(uv + inv_tex_size*float2(x,y));
+            }
+        }
+        for (int j=-1; j<=1; j+=2)
+            for (int i=-1; i<=1; i+=2)
+                total += 0.125 * karis(uv + inv_tex_size*float2(i,j));
+        return float4(total.rgb / max(total.a,1e-8),1);
+    }
     float2 d = inv_tex_size * 0.5;
     float4 sum = karis(uv + d) + karis(uv - d)
         + karis(uv + float2(d.x, -d.y)) + karis(uv + float2(-d.x, d.y));

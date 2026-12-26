@@ -4,17 +4,19 @@ struct Varyings {
     float3 world_normal : TEXCOORD1;
     float4 world_tangent : TEXCOORD2;
     float2 uv : TEXCOORD3;
-    float4 sun_clip : TEXCOORD4;
+    float4 tint : TEXCOORD4;
 };
 
 Texture2D<float4> albedo_tex : register(t0, space2);
 Texture2D<float4> normal_tex : register(t1, space2);
 Texture2D<float4> orm_tex : register(t2, space2);
 Texture2D<float4> emissive_tex : register(t3, space2);
-Texture2D<float> sun_depth : register(t4, space2);
+Texture2DArray<float> sun_depth : register(t4, space2);
 Texture2D<float> spot_depth : register(t5, space2);
-Texture2D<float4> env_tex : register(t6, space2);
-Texture2D<float> ao_tex : register(t7, space2);
+TextureCube<float4> env_tex : register(t6, space2);
+Texture2D<float2> dfg_tex : register(t8, space2);
+SamplerState dfg_samp : register(s8, space2);
+Texture2D<float4> ao_tex : register(t7, space2);
 SamplerState albedo_samp : register(s0, space2);
 SamplerState normal_samp : register(s1, space2);
 SamplerState orm_samp : register(s2, space2);
@@ -63,17 +65,20 @@ cbuffer PbrSceneUniform : register(b1, space3) {
 
 static const float PI = 3.14159265;
 
+#include "eon.hlsli"
+#include "shadow_filter.hlsli"
+
 float3 fresnel(float3 f0, float cosine) {
     return f0 + (1.0 - f0) * pow(1.0 - saturate(cosine), 5.0);
 }
 
-float3 direct_light(float3 n, float3 v, float3 l, float3 f0, float3 diffuse, float roughness) {
+float3 direct_light(float3 n, float3 v, float3 l, float3 f0, float3 diffuse, float roughness, float3 energy, float3 compensation) {
     float nl = saturate(dot(n, l));
     float nv = max(dot(n, v), 1e-4);
     float3 h = (v + l) * rsqrt(max(dot(v + l, v + l), 1e-8));
     float nh = saturate(dot(n, h));
-    float a = roughness * roughness;
-    float a2 = a * a;
+    float alpha = roughness * roughness;
+    float a2 = alpha * alpha;
     float d = (1.0 - nh * nh) + nh * nh * a2;
     float ndf = a2 / (PI * d * d);
     // Height-correlated Smith visibility already includes 1 / (4 N.L N.V).
@@ -81,22 +86,7 @@ float3 direct_light(float3 n, float3 v, float3 l, float3 f0, float3 diffuse, flo
     float gl = nv * sqrt(nl * nl * (1.0 - a2) + a2);
     float visibility = 0.5 / max(gv + gl, 1e-6);
     float3 f = fresnel(f0, dot(v, h));
-    return nl * ((1.0 - f) * diffuse / PI + ndf * visibility * f);
-}
-
-float pcf(Texture2D<float> depths, SamplerState samp, float4 clip, float texel, float bias) {
-    if (clip.w <= 0.0) return 1.0;
-    float3 ndc = clip.xyz / clip.w;
-    float2 uv = ndc.xy * float2(0.5, -0.5) + 0.5;
-    if (any(uv < 0.0) || any(uv > 1.0) || ndc.z < 0.0 || ndc.z > 1.0) return 1.0;
-    float lit = 0.0;
-    for (int y = -1; y <= 1; ++y) {
-        for (int x = -1; x <= 1; ++x) {
-            float depth = depths.SampleLevel(samp, uv + float2(x, y) * texel, 0);
-            lit += step(ndc.z - bias, depth);
-        }
-    }
-    return lit / 9.0;
+    return nl * ((1 - energy) * eon(diffuse,roughness,nv,nl,dot(v,l),false) + ndf * visibility * f * compensation);
 }
 
 // Real SH, bands 0..2 in increasing m order. Coefficients include cosine convolution.
@@ -108,14 +98,6 @@ float3 irradiance(float3 n) {
         + 0.546274 * sh[8].rgb * (n.x * n.x - n.y * n.y));
 }
 
-// Karis's analytic split-sum fit.
-float3 EnvBRDFApprox(float3 f0, float roughness, float nv) {
-    float4 r = roughness * float4(-1, -0.0275, -0.572, 0.022) + float4(1, 0.0425, 1.04, -0.04);
-    float a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
-    float2 ab = float2(-1.04, 1.04) * a004 + r.zw;
-    return f0 * ab.x + ab.y;
-}
-
 float3 hemisphere(float3 n) {
     return lerp(hemi_ground.rgb, hemi_sky.rgb, n.y * 0.5 + 0.5);
 }
@@ -123,30 +105,47 @@ float3 hemisphere(float3 n) {
 float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
     float2 p = v.uv * uv_transform.zw;
     float2 uv = uv_transform.xy + p * uv_rot.x + float2(p.y, -p.x) * uv_rot.y;
-    float4 base = albedo_tex.Sample(albedo_samp, uv) * base_color_factor;
-    if (alpha_mode == 1 && base.a < alpha_cutoff) discard;
+    float4 base = albedo_tex.Sample(albedo_samp, uv) * base_color_factor * v.tint;
+    float3 dx = ddx(v.world_pos), dy = ddy(v.world_pos);
+    float3 geom = normalize(v.world_normal);
+    float3 nx = ddx(geom), ny = ddy(geom);
+    float variance = 0.15 * (dot(nx,nx) + dot(ny,ny));
     float3 orm = orm_tex.Sample(orm_samp, uv).rgb;
     float3 tn = normal_tex.Sample(normal_samp, uv).xyz * 2.0 - 1.0;
     float3 emission = emissive_tex.Sample(emissive_samp, uv).rgb
         * emissive_factor_strength.rgb * emissive_factor_strength.w;
-    float3 n = normalize(v.world_normal);
+    if (alpha_mode == 1 && base.a < alpha_cutoff) discard;
+    float3 n = geom;
     float3 t = normalize(v.world_tangent.xyz - n * dot(n, v.world_tangent.xyz));
     float3 b = cross(n, t) * v.world_tangent.w;
     n = normalize((t * tn.x + b * tn.y) * normal_scale + n * tn.z);
-    if (!is_front_face) n = -n;
+    if (!is_front_face) {
+        n = -n;
+        geom = -geom;
+    }
     float3 eye = camera_pos.xyz - v.world_pos;
     float3 view = normalize(eye);
     float nv = saturate(dot(n, view));
     bool glass = shading_mode == 2;
     float metallic = glass ? 0.0 : saturate(orm.b * metallic_factor);
-    float roughness = clamp(orm.g * roughness_factor, 0.06, glass ? 0.18 : 1.0);
+    float perceptual = clamp(orm.g * roughness_factor, 0.045, glass ? 0.18 : 1.0);
+    float alpha_ggx = perceptual * perceptual;
+    // Tokuyoshi-Kaplanyan: widen in slope variance space before the DFG lookup.
+    float roughness = sqrt(sqrt(saturate(alpha_ggx * alpha_ggx + min(2 * variance, 0.18))));
     float3 f0 = lerp(float3(0.04, 0.04, 0.04), base.rgb, metallic);
     float3 diffuse = glass ? 0.0 : base.rgb * (1.0 - metallic);
 
+    float2 ab = dfg_tex.SampleLevel(dfg_samp, float2(roughness,nv), 0);
+    float ess = clamp(ab.x + ab.y, 1e-4, 1);
+    float3 compensation = 1 + f0 * (rcp(ess) - 1);
+    float3 single = f0 * ab.x + ab.y;
+    float3 favg = f0 + (1 - f0) / 21;
+    float3 energy = saturate(single / max(1 - (1 - ess)*favg, 1e-4));
+    float rotation = 2*PI*frac(52.9829189*frac(dot(floor(v.sv_pos.xy),float2(0.06711056,0.00583715))));
     float sun_vis = 1.0;
     if ((flags & 2u) != 0u)
-        sun_vis = pcf(sun_depth, sun_samp, v.sun_clip, shadow_texel_bias.x, shadow_texel_bias.y);
-    float3 direct = direct_light(n, view, sun_dir_and_intensity.xyz, f0, diffuse, roughness)
+        sun_vis = sunlight_visibility(v.world_pos, geom, dx, dy, rotation);
+    float3 direct = direct_light(n, view, sun_dir_and_intensity.xyz, f0, diffuse, roughness, energy, compensation)
         * sun_color.rgb * sun_dir_and_intensity.w * sun_vis;
     if ((flags & 8u) != 0u) {
         for (uint i = 0; i < min(6u, lamp_count); ++i) {
@@ -162,37 +161,43 @@ float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
                 float inner = max(outer + 1e-5, lamp_inner_spot[i].x);
                 falloff *= smoothstep(outer, inner, dot(-l, lamp_dir_outer[i].xyz));
                 if (i == shadow_lamp)
-                    falloff *= pcf(spot_depth, spot_samp, mul(spot_light_vp, float4(v.world_pos, 1)),
-                                   shadow_texel_bias.z, shadow_texel_bias.w);
+                    falloff *= shadow_filter(-1, spot_light_vp, v.world_pos, geom, l, dx, dy, rotation);
             }
-            direct += direct_light(n, view, l, f0, diffuse, roughness)
+            direct += direct_light(n, view, l, f0, diffuse, roughness, energy, compensation)
                 * lamp_color_intensity[i].rgb * lamp_color_intensity[i].w * falloff;
         }
     }
 
     // The depth pass contains only opaque and masked geometry.
     float ao = 1.0;
+    float3 bent = n;
     if (!glass && alpha_mode != 2) {
         ao = lerp(1.0, orm.r, saturate(occlusion_strength));
-        if ((flags & 4u) != 0u)
-            ao *= lerp(1.0, ao_tex.SampleLevel(ao_samp, v.sv_pos.xy * inv_screen, 0), saturate(ao_strength));
+        if ((flags & 4u) != 0u) {
+            float4 sample_ao = ao_tex.SampleLevel(ao_samp, v.sv_pos.xy * inv_screen, 0);
+            ao *= lerp(1.0, sample_ao.w, saturate(ao_strength));
+            float3 bview = sample_ao.xyz * 2 - 1;
+            float3 bw = right_base.xyz*bview.x + up_pcss.xyz*bview.y - forward_falloff.xyz*bview.z;
+            bent = normalize(lerp(n, bw, features.y*min(0.85,1-ao)));
+        }
     }
+    float3 bounce = features.x > 0 ? ao / max(1 - saturate(diffuse)*(1-ao), 1e-5) : ao.xxx;
+    float spec_ao = saturate(pow(max(nv + ao,1e-5),exp2(-16*roughness-1))-1+ao);
     float3 reflected = reflect(-view, n);
     float3 f = fresnel(f0, nv);
     float3 env, diffuse_light, ambient;
     if ((flags & 16u) != 0u) {
-        float2 env_uv = float2(atan2(reflected.z, reflected.x) / (2.0 * PI) + 0.5,
-                               acos(clamp(reflected.y, -1.0, 1.0)) / PI);
-        env = env_tex.SampleLevel(env_samp, env_uv, roughness * max_lod).rgb * ibl_strength;
-        diffuse_light = irradiance(n) * ibl_strength / PI;
-        ambient = diffuse_light * diffuse * (1.0 - f) + env * EnvBRDFApprox(f0, roughness, nv);
+        env = env_tex.SampleLevel(env_samp, reflected, roughness * max_lod).rgb * ibl_strength;
+        diffuse_light = irradiance(bent) * ibl_strength / PI;
+        ambient = diffuse_light * eon(diffuse,roughness,nv,0,0,true) * (1-energy) * bounce
+                + (env * single + diffuse_light * max(0,energy-single)) * spec_ao;
     } else {
         env = hemisphere(reflected);
-        diffuse_light = hemisphere(n);
-        ambient = diffuse_light * diffuse + 0.25 * metallic * env * f;
+        diffuse_light = hemisphere(bent);
+        ambient = diffuse_light * diffuse * bounce + 0.25 * metallic * env * f * spec_ao;
     }
     float alpha = alpha_mode == 2 ? saturate(base.a) : 1.0;
-    float3 rgb = direct + ao * ambient;
+    float3 rgb = direct + ambient;
     if (glass) {
         // Straight-alpha output. Preserve reflection energy even at low absorption.
         float absorption = saturate(base.a);
@@ -201,7 +206,14 @@ float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
         rgb = (direct + env * f + tint) / alpha;
     }
     rgb += emission;
-    if ((flags & 1u) != 0u && fog_color_density.w > 0.0)
-        rgb = lerp(fog_color_density.rgb, rgb, exp(-fog_color_density.w * length(eye)));
+    if ((flags & 1u) != 0u && fog_color_density.w > 0.0) {
+        float k = max(forward_falloff.w, 0);
+        float x = clamp(-eye.y*k, -40, 40);
+        float integral = abs(x) < 0.001 ? 1-x*0.5 : (1-exp(-x))/x;
+        float density = fog_color_density.w * exp(clamp((right_base.w-camera_pos.y)*k,-40,40));
+        float3 scatter = fog_color_density.rgb + sun_color.rgb * sun_dir_and_intensity.w
+            * 0.12 * pow(saturate(dot(-view,sun_dir_and_intensity.xyz)),8);
+        rgb = lerp(scatter, rgb, exp(-density * length(eye) * integral));
+    }
     return float4(rgb, alpha);
 }
