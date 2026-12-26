@@ -1,0 +1,1023 @@
+// The fixed-step pipeline: broadphase, narrowphase, contact matching, islands and waking,
+// force integration, warm-started sequential impulses, pose integration, and sleep.
+//
+// Overlap is removed through separate push velocities that move poses but are then thrown
+// away, so position correction never adds energy or pollutes the causal ledger.
+namespace phys3
+
+/// One body's pose and mass properties at the start of a substep.
+priv struct BodyFrame {
+    p: math.Vec3
+    rot: math.Mat3
+    inv_mass: f32
+    /// World-space inverse inertia, `R * diag(inv_ix, inv_iy, inv_iz) * R^T`.
+    inv_inertia: math.Mat3
+}
+
+/// Linear and angular velocity, gathered from the body columns for the solver.
+@derive(Copy)
+priv struct Motion {
+    v: math.Vec3 = math.Vec3 {}
+    w: math.Vec3 = math.Vec3 {}
+}
+
+priv fn velocity_at(m: Motion, arm: math.Vec3) -> math.Vec3 {
+    m.v.add(m.w.cross(arm))
+}
+
+/// Broadphase pair keyed by entity slots, so solver order and contact features survive the
+/// dense reordering that body removal causes.
+@derive(Copy, Eq, Ord)
+priv struct SlotPair {
+    slot_a: u32
+    slot_b: u32
+    a: u32
+    b: u32
+}
+
+/// Dense body indices for the manifold at the same position.
+@derive(Copy)
+priv struct ContactLink {
+    ia: u64
+    ib: u64
+    /// The pair was not touching in the previous substep.
+    began: bool = false
+}
+
+/// One direction a contact pushes along, with the spin it gives each body per unit impulse.
+@derive(Copy)
+priv struct Push {
+    dir: math.Vec3
+    spin_a: math.Vec3
+    spin_b: math.Vec3
+}
+
+/// One contact point prepared for the velocity iterations.
+priv struct ContactRow {
+    contact: u64
+    point: u64
+    /// Points in this manifold, whose rows are contiguous.
+    count: u64
+    ia: u64
+    ib: u64
+    ra: math.Vec3
+    rb: math.Vec3
+    im_a: f32
+    im_b: f32
+    n: Push
+    t1: Push
+    t2: Push
+    /// Normal speed gained at each point of the manifold per unit normal impulse here.
+    coupling: [f32; 4]
+    /// Inverse of the stiffest response in the tangent plane. One scalar for both tangents
+    /// keeps friction pointed exactly against the slip.
+    mass_t: f32
+    friction: f32
+    /// Normal velocity the solver aims for: bounce speed, or how fast a gap may close.
+    target_speed: f32
+    /// Same for the push velocities: correction speed, or how fast a gap may close.
+    push_speed: f32
+    approach_speed: f32
+    normal: f32
+    tangent1: f32
+    tangent2: f32
+    push: f32
+}
+
+/// Union-find node. The flags are only meaningful on an island's root.
+@derive(Copy)
+priv struct Island {
+    parent: u64
+    awake: bool
+    /// Has a member that is moving, grabbed, driven by a moving kinematic body, or barred
+    /// from sleeping, so the island may not fall asleep whatever the sleep delay.
+    held: bool
+    rest_time: f32
+}
+
+/// Advances one fixed tick and publishes its events through `World3D.events`. Once buffers
+/// have grown to fit the scene this performs no heap allocations.
+pub fn World3D.step(mut w: World3D) {
+    begin_tick(mut w)
+    let h = w.dt() / w.config.substeps.to_f32()
+    for i in 1..=w.config.substeps {
+        find_pairs(mut w)
+        reserve_substep(mut w)
+        run_substep(mut w, h, i == w.config.substeps)
+    }
+    finish_tick(mut w)
+}
+
+priv fn begin_tick(mut w: World3D) {
+    w.events.clear()
+    w.event_seq = 0
+    let n = w.bodies.len()
+    let b = w.bodies.view_of_mut()
+    for i in 0..n {
+        hold_pose(mut b, i)
+    }
+}
+
+priv fn finish_tick(mut w: World3D) {
+    let n = w.bodies.len()
+    let b = w.bodies.view_of_mut()
+    for i in 0..n {
+        b.force_x[i] = 0.0
+        b.force_y[i] = 0.0
+        b.force_z[i] = 0.0
+        b.torque_x[i] = 0.0
+        b.torque_y[i] = 0.0
+        b.torque_z[i] = 0.0
+    }
+    if w.record_causal {
+        ledger_commit(mut w.ledger)
+    } else {
+        // Impulses queued before recording was switched off belong to no recorded tick.
+        w.ledger.pending.clear()
+    }
+    w.tick += 1
+}
+
+priv fn build_proxies(
+    bodies: BodyRow3D.SoA
+    colliders: ColliderRow3D.SoA
+    mut frames: Vec<BodyFrame>
+    mut proxies: Vec<Proxy3D>
+) {
+    frames.clear()
+    proxies.clear()
+    let n = bodies.len()
+    let b = bodies.view_of()
+    let c = colliders.view_of()
+    for i in 0..n {
+        let p = position_of(b, i)
+        let rot = rotation_of(b, i).to_mat3()
+        proxies.push(Proxy3D {
+            bounds: placed_bounds(c.shape[i], p, rot)
+            layer: c.layer[i]
+            mask: c.mask[i]
+            is_static: c.kind[i] == .Static
+        })
+        frames.push(BodyFrame {
+            p
+            rot
+            inv_mass: b.inv_mass[i]
+            inv_inertia: world_inverse_inertia(rot, local_inverse_inertia(b, i))
+        })
+    }
+}
+
+priv fn find_pairs(mut w: World3D) {
+    build_proxies(w.bodies, w.colliders, mut w.scratch.frames, mut w.scratch.proxies)
+    broadphase_sap(w.scratch.proxies, mut w.scratch.sweep_order, mut w.scratch.pairs)
+}
+
+/// Grows every buffer the budgeted kernel may push to.
+priv fn reserve_substep(mut w: World3D) {
+    let bodies = w.bodies.len()
+    let pairs = w.scratch.pairs.len()
+    let joints = w.joints.len()
+    w.scratch.slot_pairs.clear()
+    w.scratch.slot_pairs.reserve(pairs)
+    w.scratch.contacts.clear()
+    w.scratch.contacts.reserve(pairs)
+    w.scratch.links.clear()
+    w.scratch.links.reserve(pairs)
+    w.scratch.contact_rows.clear()
+    w.scratch.contact_rows.reserve(pairs * MAX_POINTS)
+    w.scratch.joint_rows.clear()
+    w.scratch.joint_rows.reserve(joints)
+    w.scratch.starts.clear()
+    w.scratch.starts.reserve(bodies)
+    w.scratch.motions.clear()
+    w.scratch.motions.reserve(bodies)
+    w.scratch.pushes.clear()
+    w.scratch.pushes.reserve(bodies)
+    w.scratch.islands.clear()
+    w.scratch.islands.reserve(bodies)
+    // At most one end per old contact, plus one begin, impact, and scrape per new contact.
+    w.events.reserve(w.contacts.len() + pairs * 3)
+    if w.record_causal {
+        // Gravity, force, damping, and sleep per body; two sides per point and per joint,
+        // plus grab spin damping.
+        ledger_reserve(mut w.ledger, bodies * 4 + pairs * MAX_POINTS * 2 + joints * 3)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_substep(mut w: World3D, h: f32, is_last: bool) {
+    let config = w.config
+    let record = w.record_causal
+    let tick = w.tick
+    order_pairs(w.scratch.pairs, w.colliders, mut w.scratch.slot_pairs)
+    build_contacts(
+        w.scratch.slot_pairs
+        w.scratch.frames
+        w.colliders
+        config.penetration_slop
+        mut w.scratch.contacts
+        mut w.scratch.links
+    )
+    match_contacts(w.contacts, mut w.scratch.contacts, mut w.scratch.links, mut w.events, tick, mut w.event_seq)
+
+    build_islands(w.scratch.contacts, w.scratch.links, w.joints, w.index, w.bodies, w.colliders, mut w.scratch.islands)
+    wake_islands(mut w.bodies, w.colliders, mut w.scratch.islands)
+
+    gather_motions(w.bodies, mut w.scratch.starts)
+    integrate_forces(mut w.bodies, w.scratch.frames, w.colliders, config, mut w.ledger, record, tick, h)
+    gather_motions(w.bodies, mut w.scratch.motions)
+    clear_pushes(w.bodies.len(), mut w.scratch.pushes)
+    prepare_contacts(
+        w.scratch.contacts
+        w.scratch.links
+        w.scratch.frames
+        w.bodies
+        w.scratch.motions
+        config
+        h
+        mut w.scratch.contact_rows
+    )
+    prepare_joints(
+        mut w.joints
+        w.index
+        w.scratch.frames
+        w.bodies
+        mut w.scratch.motions
+        mut w.scratch.joint_rows
+        mut w.ledger
+        record
+        tick
+        h
+    )
+    warm_start_joints(mut w.scratch.motions, w.scratch.frames, w.scratch.joint_rows)
+    warm_start_contacts(mut w.scratch.motions, w.scratch.contact_rows)
+    for i in 0..config.velocity_iterations {
+        solve_joints(mut w.scratch.motions, w.scratch.frames, mut w.scratch.joint_rows)
+        solve_contacts(mut w.scratch.motions, mut w.scratch.pushes, mut w.scratch.contact_rows, i % 2 == 1)
+    }
+    store_joints(mut w.joints, w.scratch.frames, w.scratch.joint_rows, mut w.ledger, record, tick)
+    store_contacts(mut w.scratch.contacts, w.scratch.contact_rows, mut w.ledger, record, tick)
+    emit_impacts(
+        w.scratch.contacts
+        w.scratch.contact_rows
+        config.impact_speed_threshold
+        mut w.events
+        tick
+        mut w.event_seq
+    )
+    if is_last {
+        emit_scrapes(
+            w.scratch.contacts
+            w.scratch.contact_rows
+            w.scratch.motions
+            config.scrape_speed_threshold
+            h
+            mut w.events
+            tick
+            mut w.event_seq
+        )
+    }
+
+    integrate_poses(mut w.bodies, w.scratch.motions, w.scratch.pushes, h)
+    correct_sockets(
+        mut w.bodies
+        w.scratch.frames
+        mut w.scratch.joint_rows
+        config.max_correction_speed * h
+        mut w.scratch.islands
+    )
+    update_sleep(
+        mut w.bodies
+        w.colliders
+        w.scratch.starts
+        w.scratch.pushes
+        mut w.scratch.islands
+        config
+        mut w.ledger
+        record
+        tick
+        h
+    )
+    std.mem.swap(mut w.contacts, mut w.scratch.contacts)
+}
+
+priv fn order_pairs(pairs: Vec<BodyPair3D>, colliders: ColliderRow3D.SoA, mut out: Vec<SlotPair>) {
+    let c = colliders.view_of()
+    for p in pairs {
+        let slot_a = c.entity[p.a.to_u64()].slot
+        let slot_b = c.entity[p.b.to_u64()].slot
+        out.push(if slot_a < slot_b {
+            SlotPair { slot_a, slot_b, a: p.a, b: p.b }
+        } else {
+            SlotPair { slot_a: slot_b, slot_b: slot_a, a: p.b, b: p.a }
+        })
+    }
+    out.sort_unstable()
+}
+
+priv fn build_contacts(
+    pairs: Vec<SlotPair>
+    frames: Vec<BodyFrame>
+    colliders: ColliderRow3D.SoA
+    margin: f32
+    mut contacts: Vec<ContactManifold3D>
+    mut links: Vec<ContactLink>
+) {
+    let c = colliders.view_of()
+    for pair in pairs {
+        let ia = pair.a.to_u64()
+        let ib = pair.b.to_u64()
+        let sensor = c.sensor[ia] || c.sensor[ib]
+        if !sensor && c.kind[ia] != .Dynamic && c.kind[ib] != .Dynamic {
+            continue
+        }
+        let origin = frames[ia].p
+        let seat_a = Seat { p: math.Vec3.ZERO, rot: frames[ia].rot }
+        let seat_b = Seat { p: frames[ib].p.sub(origin), rot: frames[ib].rot }
+        let raw = collide_shapes(c.shape[ia], seat_a, c.shape[ib], seat_b, margin)
+        if raw.count == 0 {
+            continue
+        }
+        contacts.push(ContactManifold3D {
+            body_a: c.entity[ia]
+            body_b: c.entity[ib]
+            sensor
+            count: raw.count.to_u32()
+            points: [
+                world_point(raw, 0, origin)
+                world_point(raw, 1, origin)
+                world_point(raw, 2, origin)
+                world_point(raw, 3, origin)
+            ]
+        })
+        links.push(ContactLink { ia, ib })
+    }
+}
+
+priv fn world_point(raw: RawManifold, i: u64, origin: math.Vec3) -> ContactPoint3D {
+    let p = origin.add(raw.points[i].p)
+    ContactPoint3D {
+        world_x: p.x
+        world_y: p.y
+        world_z: p.z
+        normal_x: raw.normal.x
+        normal_y: raw.normal.y
+        normal_z: raw.normal.z
+        penetration: raw.points[i].penetration
+        feature_id: raw.points[i].feature
+        normal_impulse: 0.0
+        tangent1_impulse: 0.0
+        tangent2_impulse: 0.0
+    }
+}
+
+priv fn point_of(p: ContactPoint3D) -> math.Vec3 {
+    math.Vec3 { x: p.world_x, y: p.world_y, z: p.world_z }
+}
+
+priv fn normal_of(p: ContactPoint3D) -> math.Vec3 {
+    math.Vec3 { x: p.normal_x, y: p.normal_y, z: p.normal_z }
+}
+
+priv fn next_occurrence(tick: u64, mut seq: u32) -> core.EventOccurrenceId {
+    let id = core.EventOccurrenceId { tick, seq }
+    seq += 1
+    id
+}
+
+priv fn end_contact(c: ContactManifold3D, mut events: Vec<PhysicsEvent3D>, tick: u64, mut seq: u32) {
+    let occurrence = next_occurrence(tick, mut seq)
+    events.push(.ContactEnded { occurrence, body_a: c.body_a, body_b: c.body_b, sensor: c.sensor })
+}
+
+/// Merges the old and new contact lists, both sorted by slots: carries warm-start impulses
+/// across by feature, and marks and reports pairs that appeared or disappeared.
+priv fn match_contacts(
+    old: Vec<ContactManifold3D>
+    mut new: Vec<ContactManifold3D>
+    mut links: Vec<ContactLink>
+    mut events: Vec<PhysicsEvent3D>
+    tick: u64
+    mut seq: u32
+) {
+    let at: u64 = 0
+    for k in 0..new.len() {
+        while at < old.len() && slots_before(old[at], new[k]) {
+            end_contact(old[at], mut events, tick, mut seq)
+            at += 1
+        }
+        if at < old.len() && !slots_before(new[k], old[at]) {
+            let was = old[at]
+            at += 1
+            if was.body_a == new[k].body_a && was.body_b == new[k].body_b {
+                carry_impulses(was, mut new[k])
+                continue
+            }
+            // The slots were reused by a different body.
+            end_contact(was, mut events, tick, mut seq)
+        }
+        links[k].began = true
+        let occurrence = next_occurrence(tick, mut seq)
+        events.push(.ContactBegan { occurrence, body_a: new[k].body_a, body_b: new[k].body_b, sensor: new[k].sensor })
+    }
+    while at < old.len() {
+        end_contact(old[at], mut events, tick, mut seq)
+        at += 1
+    }
+}
+
+priv fn slots_before(a: ContactManifold3D, b: ContactManifold3D) -> bool {
+    a.body_a.slot < b.body_a.slot || (a.body_a.slot == b.body_a.slot && a.body_b.slot < b.body_b.slot)
+}
+
+/// Copies impulses between points with the same feature. Friction is re-expressed in the
+/// new tangents, which can turn when the normal does.
+priv fn carry_impulses(old: ContactManifold3D, mut new: ContactManifold3D) {
+    let (new1, new2) = contact_tangents(normal_of(new.points[0]))
+    let (old1, old2) = contact_tangents(normal_of(old.points[0]))
+    for i in 0..new.count.to_u64() {
+        for j in 0..old.count.to_u64() {
+            if new.points[i].feature_id == old.points[j].feature_id {
+                let was = old.points[j]
+                let friction = add_scaled(old1.scale(was.tangent1_impulse), old2, was.tangent2_impulse)
+                new.points[i].normal_impulse = was.normal_impulse
+                new.points[i].tangent1_impulse = friction.dot(new1)
+                new.points[i].tangent2_impulse = friction.dot(new2)
+            }
+        }
+    }
+}
+
+priv fn island_root(mut islands: Vec<Island>, i: u64) -> u64 {
+    let at = i
+    while islands[at].parent != at {
+        islands[at].parent = islands[islands[at].parent].parent
+        at = islands[at].parent
+    }
+    at
+}
+
+priv fn join_islands(mut islands: Vec<Island>, a: u64, b: u64) {
+    let ra = island_root(mut islands, a)
+    let rb = island_root(mut islands, b)
+    if ra < rb {
+        islands[rb].parent = ra
+    } else if rb < ra {
+        islands[ra].parent = rb
+    }
+}
+
+/// Dense indices of a live joint's two bodies, or `.None` for grabs and world anchors.
+priv fn joint_link(slot: JointSlot, index: world.SparseIndex) -> Option<ContactLink> {
+    if !slot.alive {
+        return .None
+    }
+    let (a, b) = joint_ends(slot.joint)
+    if b is .Some(other) && index.lookup(a) is .Some(ia) && index.lookup(other) is .Some(ib) {
+        return .Some(ContactLink { ia, ib })
+    }
+    .None
+}
+
+/// Groups dynamic bodies linked by contacts or joints, then marks islands that contain an
+/// awake body, a grab, a contact or joint to a moving kinematic body, or a contact that just
+/// began. The last covers geometry spawned or teleported into a sleeping body; contacts a
+/// body fell asleep with never begin again, so rest is left alone.
+priv fn build_islands(
+    contacts: Vec<ContactManifold3D>
+    links: Vec<ContactLink>
+    joints: Vec<JointSlot>
+    index: world.SparseIndex
+    bodies: BodyRow3D.SoA
+    colliders: ColliderRow3D.SoA
+    mut islands: Vec<Island>
+) {
+    let n = bodies.len()
+    let b = bodies.view_of()
+    let c = colliders.view_of()
+    for i in 0..n {
+        islands.push(Island { parent: i, awake: false, held: false, rest_time: std.f32.MAX })
+    }
+    for k in 0..links.len() {
+        if !contacts[k].sensor {
+            join_if_dynamic(mut islands, c, links[k])
+        }
+    }
+    for slot in joints {
+        if joint_link(slot, index) is .Some(l) {
+            join_if_dynamic(mut islands, c, l)
+        }
+    }
+    for i in 0..n {
+        if c.kind[i] == .Dynamic && !b.sleeping_flag[i] {
+            wake_island(mut islands, i)
+        }
+    }
+    for k in 0..links.len() {
+        if contacts[k].sensor {
+            continue
+        }
+        hold_if_driven(mut islands, b, c, links[k])
+        if links[k].began {
+            wake_island(mut islands, links[k].ia)
+            wake_island(mut islands, links[k].ib)
+        }
+    }
+    for slot in joints {
+        if joint_link(slot, index) is .Some(l) {
+            hold_if_driven(mut islands, b, c, l)
+        } else if slot.alive && slot.joint is .Grab(g) && index.lookup(g.body) is .Some(i) {
+            hold_island(mut islands, i)
+        }
+    }
+}
+
+priv fn join_if_dynamic(mut islands: Vec<Island>, c: ColliderRow3D.SoA.View, l: ContactLink) {
+    if c.kind[l.ia] == .Dynamic && c.kind[l.ib] == .Dynamic {
+        join_islands(mut islands, l.ia, l.ib)
+    }
+}
+
+/// Holds the dynamic end of a linked pair whose other end is a moving kinematic body.
+priv fn hold_if_driven(mut islands: Vec<Island>, b: BodyRow3D.SoA.View, c: ColliderRow3D.SoA.View, l: ContactLink) {
+    if drives(b, c, l.ia) && c.kind[l.ib] == .Dynamic {
+        hold_island(mut islands, l.ib)
+    } else if drives(b, c, l.ib) && c.kind[l.ia] == .Dynamic {
+        hold_island(mut islands, l.ia)
+    }
+}
+
+priv fn wake_island(mut islands: Vec<Island>, i: u64) {
+    let root = island_root(mut islands, i)
+    islands[root].awake = true
+}
+
+priv fn hold_island(mut islands: Vec<Island>, i: u64) {
+    let root = island_root(mut islands, i)
+    islands[root].awake = true
+    islands[root].held = true
+}
+
+priv fn drives(b: BodyRow3D.SoA.View, c: ColliderRow3D.SoA.View, i: u64) -> bool {
+    c.kind[i] == .Kinematic && (velocity_of(b, i) != math.Vec3.ZERO || spin_of(b, i) != math.Vec3.ZERO)
+}
+
+priv fn wake_islands(mut bodies: BodyRow3D.SoA, colliders: ColliderRow3D.SoA, mut islands: Vec<Island>) {
+    let n = bodies.len()
+    let b = bodies.view_of_mut()
+    let c = colliders.view_of()
+    for i in 0..n {
+        if c.kind[i] != .Dynamic || !b.sleeping_flag[i] {
+            continue
+        }
+        let root = island_root(mut islands, i)
+        if islands[root].awake {
+            b.sleeping_flag[i] = false
+            b.sleep_timer[i] = 0.0
+        }
+    }
+}
+
+priv fn integrate_forces(
+    mut bodies: BodyRow3D.SoA
+    frames: Vec<BodyFrame>
+    colliders: ColliderRow3D.SoA
+    config: WorldConfig3D
+    mut ledger: CausalLedger
+    record: bool
+    tick: u64
+    h: f32
+) {
+    let n = bodies.len()
+    let b = bodies.view_of_mut()
+    let c = colliders.view_of()
+    let fall = math.Vec3 { x: config.gravity_x, y: config.gravity_y, z: config.gravity_z }.scale(h)
+    for i in 0..n {
+        if b.inv_mass[i] == 0.0 || b.sleeping_flag[i] {
+            continue
+        }
+        let force = math.Vec3 { x: b.force_x[i], y: b.force_y[i], z: b.force_z[i] }
+        let torque = math.Vec3 { x: b.torque_x[i], y: b.torque_y[i], z: b.torque_z[i] }
+        let push = force.scale(b.inv_mass[i] * h)
+        let twist = frames[i].inv_inertia.mul_vec3(torque).scale(h)
+        let v = velocity_of(b, i).add(fall).add(push)
+        let spin = spin_of(b, i).add(twist)
+        let slowed = v.scale(1.0 / (1.0 + h * b.linear_damping[i]))
+        let slowed_spin = spin.scale(1.0 / (1.0 + h * b.angular_damping[i]))
+        store_velocity(mut b, i, slowed, slowed_spin)
+        if record {
+            let id = c.entity[i]
+            ledger_note(mut ledger, tick, id, .Gravity, fall, math.Vec3.ZERO)
+            ledger_note(mut ledger, tick, id, .UserImpulse, push, twist)
+            ledger_note(mut ledger, tick, id, .Damping, slowed.sub(v), slowed_spin.sub(spin))
+        }
+    }
+}
+
+priv fn gather_motions(bodies: BodyRow3D.SoA, mut motions: Vec<Motion>) {
+    let b = bodies.view_of()
+    for i in 0..bodies.len() {
+        motions.push(Motion { v: velocity_of(b, i), w: spin_of(b, i) })
+    }
+}
+
+priv fn clear_pushes(n: u64, mut pushes: Vec<Motion>) {
+    for _ in 0..n {
+        pushes.push(Motion {})
+    }
+}
+
+priv fn push_along(dir: math.Vec3, ra: math.Vec3, rb: math.Vec3, fa: BodyFrame, fb: BodyFrame) -> Push {
+    Push {
+        dir
+        spin_a: fa.inv_inertia.mul_vec3(ra.cross(dir))
+        spin_b: fb.inv_inertia.mul_vec3(rb.cross(dir))
+    }
+}
+
+/// Relative speed along `other` per unit impulse along `p`.
+priv fn contact_response(p: Push, other: math.Vec3, ra: math.Vec3, rb: math.Vec3, inv_mass: f32) -> f32 {
+    inv_mass * p.dir.dot(other) + p.spin_a.cross(ra).dot(other) + p.spin_b.cross(rb).dot(other)
+}
+
+priv fn prepare_contacts(
+    contacts: Vec<ContactManifold3D>
+    links: Vec<ContactLink>
+    frames: Vec<BodyFrame>
+    bodies: BodyRow3D.SoA
+    motions: Vec<Motion>
+    config: WorldConfig3D
+    h: f32
+    mut rows: Vec<ContactRow>
+) {
+    let b = bodies.view_of()
+    for k in 0..contacts.len() {
+        let ia = links[k].ia
+        let ib = links[k].ib
+        let live_a = b.inv_mass[ia] > 0.0 && !b.sleeping_flag[ia]
+        let live_b = b.inv_mass[ib] > 0.0 && !b.sleeping_flag[ib]
+        if contacts[k].sensor || (!live_a && !live_b) {
+            continue
+        }
+        let inv_mass = b.inv_mass[ia] + b.inv_mass[ib]
+        let friction = (b.friction[ia] * b.friction[ib]).sqrt()
+        let restitution = std.f32.max(b.restitution[ia], b.restitution[ib])
+        let normal = normal_of(contacts[k].points[0])
+        let (dir1, dir2) = contact_tangents(normal)
+        let count = contacts[k].count.to_u64()
+        for point in 0..count {
+            let p = contacts[k].points[point]
+            let ra = point_of(p).sub(frames[ia].p)
+            let rb = point_of(p).sub(frames[ib].p)
+            let n = push_along(normal, ra, rb, frames[ia], frames[ib])
+            let t1 = push_along(dir1, ra, rb, frames[ia], frames[ib])
+            let t2 = push_along(dir2, ra, rb, frames[ia], frames[ib])
+            let k11 = contact_response(t1, dir1, ra, rb, inv_mass)
+            let k12 = contact_response(t1, dir2, ra, rb, inv_mass)
+            let k22 = contact_response(t2, dir2, ra, rb, inv_mass)
+            let half_gap = 0.5 * (k11 - k22)
+            let stiffest = 0.5 * (k11 + k22) + (half_gap * half_gap + k12 * k12).sqrt()
+            let speed = velocity_at(motions[ib], rb).sub(velocity_at(motions[ia], ra)).dot(normal)
+            let excess = std.f32.max(p.penetration - config.penetration_slop, 0.0)
+            let coupling: [f32; 4] = [0.0; 4]
+            for other in 0..count {
+                let q = point_of(contacts[k].points[other])
+                coupling[other] = contact_response(n, normal, q.sub(frames[ia].p), q.sub(frames[ib].p), inv_mass)
+            }
+            rows.push(ContactRow {
+                contact: k
+                point
+                count
+                ia
+                ib
+                ra
+                rb
+                im_a: b.inv_mass[ia]
+                im_b: b.inv_mass[ib]
+                n
+                t1
+                t2
+                coupling
+                mass_t: 1.0 / stiffest
+                friction
+                target_speed: if p.penetration < 0.0 {
+                    p.penetration / h
+                } else if speed < -config.restitution_threshold {
+                    -restitution * speed
+                } else {
+                    0.0
+                }
+                push_speed: if p.penetration < 0.0 {
+                    p.penetration / h
+                } else {
+                    std.f32.min(excess * config.correction_rate / h, config.max_correction_speed)
+                }
+                approach_speed: -speed
+                normal: p.normal_impulse
+                tangent1: p.tangent1_impulse
+                tangent2: p.tangent2_impulse
+                push: 0.0
+            })
+        }
+    }
+}
+
+/// Velocity of B relative to A at the contact point.
+priv fn slip_velocity(motions: Vec<Motion>, r: ContactRow) -> math.Vec3 {
+    velocity_at(motions[r.ib], r.rb).sub(velocity_at(motions[r.ia], r.ra))
+}
+
+/// Applies impulse `j` along `p` to B and its opposite to A.
+priv fn apply_push(mut motions: Vec<Motion>, r: ContactRow, p: Push, j: f32) {
+    let a = motions[r.ia]
+    let b = motions[r.ib]
+    motions[r.ia] = Motion { v: add_scaled(a.v, p.dir, -r.im_a * j), w: add_scaled(a.w, p.spin_a, -j) }
+    motions[r.ib] = Motion { v: add_scaled(b.v, p.dir, r.im_b * j), w: add_scaled(b.w, p.spin_b, j) }
+}
+
+priv fn warm_start_contacts(mut motions: Vec<Motion>, rows: Vec<ContactRow>) {
+    for r in rows {
+        apply_push(mut motions, r, r.n, r.normal)
+        apply_push(mut motions, r, r.t1, r.tangent1)
+        apply_push(mut motions, r, r.t2, r.tangent2)
+    }
+}
+
+/// One sweep over every manifold. Alternating the direction between sweeps carries load up
+/// and down a stack equally well.
+priv fn solve_contacts(mut motions: Vec<Motion>, mut pushes: Vec<Motion>, mut rows: Vec<ContactRow>, backward: bool) {
+    let done: u64 = 0
+    while done < rows.len() {
+        let first = if backward {
+            rows.len() - done - rows[rows.len() - done - 1].count
+        } else {
+            done
+        }
+        done += rows[first].count
+        solve_normals(mut motions, mut rows, first, false)
+        // Friction last, so it is always bounded by the normal impulse that is kept.
+        solve_friction(mut motions, mut rows, first)
+        solve_normals(mut pushes, mut rows, first, true)
+    }
+}
+
+priv const NORMAL_SWEEPS: u64 = 8
+
+/// Solves all normals of one manifold together, or its push impulses when `pushing`. Working
+/// the points against each other before touching the bodies keeps symmetric loads such as
+/// resting boxes symmetric, so the solving order cannot rock them.
+priv fn solve_normals(mut motions: Vec<Motion>, mut rows: Vec<ContactRow>, first: u64, pushing: bool) {
+    let n = rows[first].count
+    let error: [f32; 4] = [0.0; 4]
+    let total: [f32; 4] = [0.0; 4]
+    for i in 0..n {
+        let r = rows[first + i]
+        error[i] = slip_velocity(motions, r).dot(r.n.dir) - (if pushing { r.push_speed } else { r.target_speed })
+        total[i] = if pushing { r.push } else { r.normal }
+    }
+    for sweep in 0..NORMAL_SWEEPS {
+        for step in 0..n {
+            let i = if sweep % 2 == 0 { step } else { n - 1 - step }
+            let next = std.f32.max(total[i] - error[i] / rows[first + i].coupling[i], 0.0)
+            let change = next - total[i]
+            total[i] = next
+            for j in 0..n {
+                error[j] += rows[first + i].coupling[j] * change
+            }
+        }
+    }
+    for i in 0..n {
+        let r = rows[first + i]
+        apply_push(mut motions, r, r.n, total[i] - (if pushing { r.push } else { r.normal }))
+        if pushing {
+            rows[first + i].push = total[i]
+        } else {
+            rows[first + i].normal = total[i]
+        }
+    }
+}
+
+/// Steps the tangents of one manifold against the slip, then clamps each point to its Coulomb
+/// disk, so friction is the same in every direction. All points answer the same slip and take
+/// an equal share, which keeps symmetric loads symmetric as in `solve_normals`.
+priv fn solve_friction(mut motions: Vec<Motion>, mut rows: Vec<ContactRow>, first: u64) {
+    let n = rows[first].count
+    let next1: [f32; 4] = [0.0; 4]
+    let next2: [f32; 4] = [0.0; 4]
+    for i in 0..n {
+        let r = rows[first + i]
+        let slip = slip_velocity(motions, r)
+        let gain = r.mass_t / n.to_f32()
+        next1[i] = r.tangent1 - gain * slip.dot(r.t1.dir)
+        next2[i] = r.tangent2 - gain * slip.dot(r.t2.dir)
+        let limit = r.friction * r.normal
+        let size2 = next1[i] * next1[i] + next2[i] * next2[i]
+        if size2 > limit * limit {
+            let shrink = limit / size2.sqrt()
+            next1[i] *= shrink
+            next2[i] *= shrink
+        }
+    }
+    for i in 0..n {
+        let r = rows[first + i]
+        apply_push(mut motions, r, r.t1, next1[i] - r.tangent1)
+        apply_push(mut motions, r, r.t2, next2[i] - r.tangent2)
+        rows[first + i].tangent1 = next1[i]
+        rows[first + i].tangent2 = next2[i]
+    }
+}
+
+/// Saves warm-start impulses and attributes each contact's total to the ledger.
+priv fn store_contacts(
+    mut contacts: Vec<ContactManifold3D>
+    rows: Vec<ContactRow>
+    mut ledger: CausalLedger
+    record: bool
+    tick: u64
+) {
+    for r in rows {
+        contacts[r.contact].points[r.point].normal_impulse = r.normal
+        contacts[r.contact].points[r.point].tangent1_impulse = r.tangent1
+        contacts[r.contact].points[r.point].tangent2_impulse = r.tangent2
+        if !record {
+            continue
+        }
+        let a = contacts[r.contact].body_a
+        let b = contacts[r.contact].body_b
+        let impulse = weigh(r, r.n.dir, r.t1.dir, r.t2.dir)
+        let spin_a = weigh(r, r.n.spin_a, r.t1.spin_a, r.t2.spin_a)
+        let spin_b = weigh(r, r.n.spin_b, r.t1.spin_b, r.t2.spin_b)
+        ledger_note(mut ledger, tick, a, .Contact(b), impulse.scale(-r.im_a), spin_a.neg())
+        ledger_note(mut ledger, tick, b, .Contact(a), impulse.scale(r.im_b), spin_b)
+    }
+}
+
+/// Sum of three directions weighted by the row's accumulated impulses.
+priv fn weigh(r: ContactRow, n: math.Vec3, t1: math.Vec3, t2: math.Vec3) -> math.Vec3 {
+    add_scaled(add_scaled(n.scale(r.normal), t1, r.tangent1), t2, r.tangent2)
+}
+
+/// One `Impact` per contact that closed faster than the threshold, located at the
+/// impulse-weighted center of its points.
+priv fn emit_impacts(
+    contacts: Vec<ContactManifold3D>
+    rows: Vec<ContactRow>
+    threshold: f32
+    mut events: Vec<PhysicsEvent3D>
+    tick: u64
+    mut seq: u32
+) {
+    let at: u64 = 0
+    while at < rows.len() {
+        let k = rows[at].contact
+        let total: f32 = 0.0
+        let center = math.Vec3.ZERO
+        let fastest: f32 = 0.0
+        while at < rows.len() && rows[at].contact == k {
+            total += rows[at].normal
+            center = add_scaled(center, point_of(contacts[k].points[rows[at].point]), rows[at].normal)
+            fastest = std.f32.max(fastest, rows[at].approach_speed)
+            at += 1
+        }
+        if fastest < threshold || total <= 0.0 {
+            continue
+        }
+        let occurrence = next_occurrence(tick, mut seq)
+        events.push(.Impact {
+            occurrence
+            body_a: contacts[k].body_a
+            body_b: contacts[k].body_b
+            normal_impulse: total
+            world_x: center.x / total
+            world_y: center.y / total
+            world_z: center.z / total
+        })
+    }
+}
+
+/// One `Scrape` per loaded contact whose surfaces slip faster than the threshold.
+priv fn emit_scrapes(
+    contacts: Vec<ContactManifold3D>
+    rows: Vec<ContactRow>
+    motions: Vec<Motion>
+    threshold: f32
+    h: f32
+    mut events: Vec<PhysicsEvent3D>
+    tick: u64
+    mut seq: u32
+) {
+    let at: u64 = 0
+    while at < rows.len() {
+        let k = rows[at].contact
+        let total: f32 = 0.0
+        let center = math.Vec3.ZERO
+        let slip: f32 = 0.0
+        while at < rows.len() && rows[at].contact == k {
+            let v = slip_velocity(motions, rows[at])
+            let along = add_scaled(v, rows[at].n.dir, -v.dot(rows[at].n.dir))
+            total += rows[at].normal
+            center = add_scaled(center, point_of(contacts[k].points[rows[at].point]), rows[at].normal)
+            slip += along.length() * rows[at].normal
+            at += 1
+        }
+        if total <= 0.0 || slip <= threshold * total {
+            continue
+        }
+        let occurrence = next_occurrence(tick, mut seq)
+        events.push(.Scrape {
+            occurrence
+            body_a: contacts[k].body_a
+            body_b: contacts[k].body_b
+            tangent_speed: slip / total
+            normal_force: total / h
+            world_x: center.x / total
+            world_y: center.y / total
+            world_z: center.z / total
+        })
+    }
+}
+
+/// Stores the solved velocities and moves poses by them plus the push velocities.
+priv fn integrate_poses(mut bodies: BodyRow3D.SoA, motions: Vec<Motion>, pushes: Vec<Motion>, h: f32) {
+    let n = bodies.len()
+    let b = bodies.view_of_mut()
+    for i in 0..n {
+        if b.sleeping_flag[i] {
+            continue
+        }
+        let m = motions[i]
+        store_velocity(mut b, i, m.v, m.w)
+        store_position(mut b, i, add_scaled(position_of(b, i), m.v.add(pushes[i].v), h))
+        let spin = m.w.add(pushes[i].w)
+        if spin != math.Vec3.ZERO {
+            store_rotation(mut b, i, rotation_of(b, i).integrate(spin, h))
+        }
+    }
+}
+
+/// Net acceleration, linear and angular, that still counts as balanced.
+priv const REST_ACCELERATION: f32 = 0.5
+/// Same, relative to the pull of gravity and queued forces, so weak gravity counts too.
+priv const REST_UNBALANCED_PULL: f32 = 0.05
+
+/// True when the forces on body `i` cancelled out over the substep. A body in free fall or at
+/// the top of its arc can be slow without being at rest.
+priv fn is_balanced(b: BodyRow3D.SoA.View, i: u64, start: Motion, gravity: math.Vec3, h: f32) -> bool {
+    let force = math.Vec3 { x: b.force_x[i], y: b.force_y[i], z: b.force_z[i] }
+    let pull = add_scaled(gravity, force, b.inv_mass[i]).length()
+    let limit = REST_ACCELERATION
+    if pull > 0.0 {
+        limit = std.f32.min(limit, REST_UNBALANCED_PULL * pull)
+    }
+    velocity_of(b, i).distance(start.v) <= limit * h && spin_of(b, i).distance(start.w) <= REST_ACCELERATION * h
+}
+
+/// Advances rest timers and puts an island to sleep once every member has been slow and
+/// balanced for the configured time. Push velocities count as motion, so a body still being
+/// moved out of an overlap stays awake.
+priv fn update_sleep(
+    mut bodies: BodyRow3D.SoA
+    colliders: ColliderRow3D.SoA
+    starts: Vec<Motion>
+    pushes: Vec<Motion>
+    mut islands: Vec<Island>
+    config: WorldConfig3D
+    mut ledger: CausalLedger
+    record: bool
+    tick: u64
+    h: f32
+) {
+    let n = bodies.len()
+    let b = bodies.view_of_mut()
+    let c = colliders.view_of()
+    let gravity = math.Vec3 { x: config.gravity_x, y: config.gravity_y, z: config.gravity_z }
+    let max_speed2 = config.sleep_linear_speed * config.sleep_linear_speed
+    let max_spin2 = config.sleep_angular_speed * config.sleep_angular_speed
+    for i in 0..n {
+        if c.kind[i] != .Dynamic || b.sleeping_flag[i] {
+            continue
+        }
+        let resting = config.sleep_enabled && c.can_sleep[i]
+            && velocity_of(b, i).add(pushes[i].v).length_sq() <= max_speed2
+            && spin_of(b, i).add(pushes[i].w).length_sq() <= max_spin2
+            && is_balanced(b, i, starts[i], gravity, h)
+        b.sleep_timer[i] = if resting { b.sleep_timer[i] + h } else { 0.0 }
+        let root = island_root(mut islands, i)
+        islands[root].rest_time = std.f32.min(islands[root].rest_time, b.sleep_timer[i])
+        islands[root].held = islands[root].held || !resting
+    }
+    for i in 0..n {
+        if c.kind[i] != .Dynamic || b.sleeping_flag[i] {
+            continue
+        }
+        let root = island_root(mut islands, i)
+        if islands[root].held || islands[root].rest_time < config.sleep_time_threshold {
+            continue
+        }
+        if record {
+            ledger_note(mut ledger, tick, c.entity[i], .Damping, velocity_of(b, i).neg(), spin_of(b, i).neg())
+        }
+        b.sleeping_flag[i] = true
+        store_velocity(mut b, i, math.Vec3.ZERO, math.Vec3.ZERO)
+    }
+}
