@@ -1,0 +1,559 @@
+// Tick-keyed cinematic timelines. A `CameraTimeline` is a validated `CameraScript` plus its
+// compiled rails; evaluation is a pure function of the tick, the sub-tick alpha, and the entity
+// positions the caller looks up.
+namespace myaku_cam
+
+pub const SCRIPT_SCHEMA_VERSION: u32 = 1
+pub const MAX_TICK_RATE_HZ: u32 = 1000
+pub const MIN_ZOOM: f32 = 0.01
+priv const MAX_ZOOM: f32 = 10_000.0
+
+/// What a 3D shot looks at.
+@derive(std.Json, Eq, Show)
+@std.Json(tag: "type", rename_all: "snake_case", deny_unknown_fields)
+pub enum LookAt {
+    Point { point: Point3 }
+    Track { track: LookAtTrack }
+    /// A second rail, travelled at constant speed or eased over the shot.
+    Rail { rail: RailDef3D, ease: Ease = .Cubic }
+    /// A named entity from the caller's lookup plus `offset`. `fallback` is the whole look-at
+    /// point (no offset) when the lookup has no usable position.
+    Entity { name: str, offset: Point3 = Point3 {}, fallback: Point3 }
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(tag: "type", rename_all: "snake_case", deny_unknown_fields)
+pub enum ShotKind {
+    Static { eye: Point3, look_at: LookAt }
+    /// Travels the whole rail once over the shot.
+    SplineDolly { rail: RailDef3D, ease: Ease = .Cubic, look_at: LookAt }
+    OrbitTarget { around: LookAt, orbit: OrbitCurves }
+    /// Travels the camera centre along a 2D rail. `zoom` multiplies the scene's authored framing.
+    @std.Json(rename: "pan_2d")
+    Pan2D { rail: RailDef2D, ease: Ease = .Cubic, zoom: ScalarTrack }
+}
+
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(tag: "type", rename_all: "snake_case", deny_unknown_fields)
+pub enum Transition {
+    /// Starts on the shot's own framing.
+    Cut
+    /// Eases from the previous shot's final framing over the shot's first `duration_ticks`. The
+    /// outgoing camera keeps its last velocity while it fades, so a moving hand-off never hitches.
+    Blend { duration_ticks: u64, ease: Ease = .Cubic }
+}
+
+/// One shot over `[start_tick, end_tick)`. Track ticks count from `start_tick`.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct CameraShot {
+    pub name: str
+    pub start_tick: u64
+    pub end_tick: u64
+    pub transition: Transition = .Cut
+    pub kind: ShotKind
+    /// 3D shots only. Unset means a constant 60 degrees.
+    @std.Json(omit_empty)
+    pub lens: Option<Lens> = .None
+    @std.Json(omit_empty)
+    pub shake: Option<ShakeDef> = .None
+}
+
+pub fn CameraShot.duration(s: CameraShot) -> u64 {
+    s.end_tick - s.start_tick
+}
+
+pub fn CameraShot.is_2d(s: CameraShot) -> bool {
+    s.kind is .Pan2D { .. }
+}
+
+/// The authored form of a timeline, and the exact shape of a `.cam.json` file.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct CameraScript {
+    pub schema_version: u32
+    pub name: str
+    pub tick_rate_hz: u32
+    pub shots: Vec<CameraShot>
+}
+
+/// The camera at one instant.
+@derive(Copy, Eq)
+pub struct CameraSample {
+    pub eye: math.Vec3
+    pub target: math.Vec3
+    /// Unit and orthogonal to the view direction, roll included.
+    pub up: math.Vec3
+    /// Vertical field of view.
+    pub fov_deg: f32
+    pub roll_deg: f32
+    pub near: f32
+    pub far: f32
+    /// Multiplier on the 2D scene's authored zoom; 1 in 3D shots.
+    pub zoom_2d: f32
+    /// A 2D shot centres on `(eye.x, eye.y)` and looks along -Z.
+    pub is_2d: bool
+    pub shot_index: u32
+    /// True on the first tick after a hard cut: reset motion blur, smoothing, and history.
+    pub is_cut_tick: bool
+    /// False when a tracked entity fell back to its authored point.
+    pub target_resolved: bool
+}
+
+/// `draw.Camera3D` fields for a sample. That camera has no roll; `CameraSample.view_matrix` does.
+@derive(Copy, Eq)
+pub struct OrbitView {
+    pub target: math.Vec3
+    pub yaw_rad: f32
+    pub pitch_rad: f32
+    pub distance: f32
+    pub fov_y_rad: f32
+}
+
+pub fn CameraSample.orbit_view(s: CameraSample) -> OrbitView {
+    let f = view_direction(s.eye, s.target)
+    let flat = std.f32.hypot(f.x, f.z)
+    // Looking straight up or down leaves yaw to the up vector.
+    let yaw = if flat > 0.000001 {
+        std.f32.atan2(-f.x, -f.z)
+    } else if f.y < 0.0 {
+        std.f32.atan2(-s.up.x, -s.up.z)
+    } else {
+        std.f32.atan2(s.up.x, s.up.z)
+    }
+    OrbitView {
+        target: s.target
+        yaw_rad: yaw
+        pitch_rad: std.f32.atan2(-f.y, flat)
+        distance: s.eye.distance(s.target)
+        fov_y_rad: s.fov_deg * DEG_TO_RAD
+    }
+}
+
+pub fn CameraSample.view_matrix(s: CameraSample) -> math.Mat4 {
+    math.Mat4.look_to_rh(s.eye, view_direction(s.eye, s.target), s.up)
+}
+
+/// Smooths a sample through `state`, one call per tick. Snaps on cut ticks and on the first call.
+@budget(max_heap_allocs: 0)
+pub fn CameraRigState.follow(mut state: CameraRigState, s: CameraSample, damping: RigDamping, tick_rate_hz: u32) -> CameraSample {
+    if s.is_cut_tick {
+        state.snap(s.eye, s.target)
+    } else {
+        // A 2D view must keep looking along -Z, so its target rides with its centre.
+        let rates = if s.is_2d { RigDamping { look_smooth_s: damping.eye_smooth_s, ..damping } } else { damping }
+        state.step(s.eye, s.target, rates, tick_rate_hz)
+    }
+    let eye = state.eye.to_vec3()
+    let target = state.target.to_vec3()
+    CameraSample { eye, target, up: rolled_up(view_direction(eye, target), s.roll_deg), ..s }
+}
+
+/// Rails built once, in shot order.
+priv struct CompiledShot {
+    priv dolly: Option<SplineRail3D>
+    priv look: Option<SplineRail3D>
+    priv pan: Option<SplineRail2D>
+}
+
+pub struct CameraTimeline {
+    priv script: CameraScript
+    priv compiled: Vec<CompiledShot>
+}
+
+/// Validates the shots and builds their rails. Shots must be ordered and must not overlap; gaps
+/// are allowed and hold the previous framing.
+pub fn CameraTimeline.new(name: str, tick_rate_hz: u32, move shots: Vec<CameraShot>) -> CameraTimeline fails { Error } {
+    CameraTimeline.from_script(CameraScript { schema_version: SCRIPT_SCHEMA_VERSION, name: name.clone(), tick_rate_hz, shots: move shots })?
+}
+
+pub fn CameraTimeline.from_script(move script: CameraScript) -> CameraTimeline fails { Error } {
+    if script.schema_version != SCRIPT_SCHEMA_VERSION {
+        fail .InvalidTimeline { detail: "schema_version ${script.schema_version} is not supported (expected $SCRIPT_SCHEMA_VERSION)" }
+    }
+    if script.name.trim().is_empty() {
+        fail .InvalidTimeline { detail: "name must not be empty" }
+    }
+    if script.tick_rate_hz == 0 || script.tick_rate_hz > MAX_TICK_RATE_HZ {
+        fail .InvalidTimeline { detail: "tick_rate_hz must be in [1, $MAX_TICK_RATE_HZ]" }
+    }
+    if script.shots.is_empty() {
+        fail .InvalidTimeline { detail: "a timeline needs at least one shot" }
+    }
+    let compiled: Vec<CompiledShot> = []
+    for i in 0..script.shots.len() {
+        let shot = script.shots[i].clone()
+        let built = try {
+            check_placement(script.shots, i)?
+            compile_shot(shot)?
+        } catch {
+            Error.InvalidShot { detail, .. } => fail .InvalidShot { index: i, shot: shot.name.clone(), detail: detail.clone() }
+            e => fail .InvalidShot { index: i, shot: shot.name.clone(), detail: "$e" }
+        }
+        compiled.push(move built)
+    }
+    CameraTimeline { script: move script, compiled: move compiled }
+}
+
+/// Parses and validates a `.cam.json` script. Unknown fields are errors.
+pub fn CameraTimeline.parse(json_text: str) -> CameraTimeline fails { Error } {
+    let script = try {
+        std.json.decode<CameraScript>(json_text)?
+    } catch {
+        e => fail .ParseFailed { detail: "$e" }
+    }
+    CameraTimeline.from_script(move script)?
+}
+
+/// Canonical `.cam.json` text: field order, two-space indent, trailing newline. Every value
+/// survives a round trip bit for bit.
+pub fn CameraTimeline.to_json(t: CameraTimeline) -> str {
+    let compact = std.json.encode(t.script)
+    let out = std.json.format_pretty(compact) ?? compact
+    out.push("\n")
+    out
+}
+
+/// Hash of everything authored: equal hashes evaluate identically.
+pub fn CameraTimeline.state_hash(t: CameraTimeline) -> u64 {
+    hash_text(std.json.encode(t.script))
+}
+
+pub fn CameraTimeline.name(t: CameraTimeline) -> str {
+    t.script.name.clone()
+}
+
+pub fn CameraTimeline.tick_rate_hz(t: CameraTimeline) -> u32 {
+    t.script.tick_rate_hz
+}
+
+pub fn CameraTimeline.shots(t: CameraTimeline) -> [CameraShot] {
+    t.script.shots.view_of()
+}
+
+pub fn CameraTimeline.start_tick(t: CameraTimeline) -> u64 {
+    t.script.shots[0].start_tick
+}
+
+/// One past the last tick of the last shot.
+pub fn CameraTimeline.end_tick(t: CameraTimeline) -> u64 {
+    t.script.shots[t.script.shots.len() - 1].end_tick
+}
+
+/// Inclusive `(start_tick, end_tick)` of every hard cut, ready for `observe.CutWindow`. The
+/// first shot has nothing to cut from, and blends are continuous, so neither is listed.
+pub fn CameraTimeline.cut_windows(t: CameraTimeline) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..t.script.shots.len() {
+        if t.starts_with_cut(i) {
+            let at = t.script.shots[i].start_tick
+            out.push((at, at))
+        }
+    }
+    out
+}
+
+priv fn CameraTimeline.starts_with_cut(t: CameraTimeline, i: u64) -> bool {
+    i > 0 && t.script.shots[i].transition == .Cut
+}
+
+/// Index of the shot that owns `tick`. A gap belongs to the shot before it, and ticks before the
+/// timeline belong to the first shot.
+@budget(max_heap_allocs: 0)
+pub fn CameraTimeline.shot_index_at(t: CameraTimeline, tick: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = t.script.shots.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if t.script.shots[mid].start_tick <= tick { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The camera `sub_tick_alpha` of the way from `tick` to the next tick. `target_lookup` maps an
+/// entity name to its position at that same instant.
+///
+/// The tick alone picks the shot, so sub-tick motion never crosses a cut. Outside every shot the
+/// camera holds the nearest earlier framing (or the first), while tracked entities stay tracked.
+@budget(max_heap_allocs: 0)
+pub fn CameraTimeline.evaluate(t: CameraTimeline, tick: u64, sub_tick_alpha: f32, target_lookup: str -> Option<math.Vec3>) -> CameraSample {
+    let i = t.shot_index_at(tick)
+    let start = t.script.shots[i].start_tick
+    let duration = t.script.shots[i].duration().to_f64()
+    let alpha = unit_f64(sub_tick_alpha.to_f64())
+    let at = if tick < start { 0.0 } else { std.num.min((tick - start).to_f64() + alpha, duration) }
+    let pose = t.pose(i, at, target_lookup)
+    let shake = t.shake(i, tick, alpha, at)
+    if t.script.shots[i].transition is .Blend { duration_ticks, ease } && at < duration_ticks.to_f64() {
+        let w = ease.apply(at / duration_ticks.to_f64())
+        let from_end = t.script.shots[i - 1].duration().to_f64()
+        let from = t.outgoing_pose(i - 1, from_end, at, start > t.script.shots[i - 1].end_tick, target_lookup)
+        pose = mix_pose(from, pose, w)
+        shake = mix_shake(t.shake(i - 1, tick, alpha, from_end), (1.0 - w).to_f32(), shake, w.to_f32())
+    }
+    finish(pose, shake, t.script.shots[i].is_2d(), i, tick == start && t.starts_with_cut(i))
+}
+
+/// `evaluate` for timelines that track no entities; any that do use their fallback points.
+@budget(max_heap_allocs: 0)
+pub fn CameraTimeline.evaluate_untracked(t: CameraTimeline, tick: u64, sub_tick_alpha: f32) -> CameraSample {
+    t.evaluate(tick, sub_tick_alpha) { _ => .None }
+}
+
+/// A shot's framing before blending and shake.
+@derive(Copy)
+priv struct Pose {
+    priv eye: math.Vec3
+    priv target: math.Vec3
+    priv fov_deg: f32
+    priv roll_deg: f32
+    priv near: f32
+    priv far: f32
+    priv zoom: f32
+    priv resolved: bool
+}
+
+priv fn Pose.aim(mut p: Pose, look: (math.Vec3, bool)) {
+    p.target = look.0
+    p.resolved = look.1
+}
+
+priv fn mix_pose(a: Pose, b: Pose, w: f64) -> Pose {
+    Pose {
+        eye: mix_vec3(a.eye, b.eye, w)
+        target: mix_vec3(a.target, b.target, w)
+        fov_deg: mix(a.fov_deg, b.fov_deg, w)
+        roll_deg: mix(a.roll_deg, b.roll_deg, w)
+        near: mix(a.near, b.near, w)
+        far: mix(a.far, b.far, w)
+        zoom: mix(a.zoom, b.zoom, w)
+        resolved: a.resolved && b.resolved
+    }
+}
+
+/// Shot `i` at `at` ticks after its start.
+priv fn CameraTimeline.pose(t: CameraTimeline, i: u64, at: f64, lookup: str -> Option<math.Vec3>) -> Pose {
+    let shot = t.script.shots.view_of()[i]
+    let compiled = t.compiled.view_of()[i]
+    let progress = at / shot.duration().to_f64()
+    let pose = Pose {
+        eye: math.Vec3.ZERO
+        target: math.Vec3.ZERO
+        fov_deg: 60.0
+        roll_deg: 0.0
+        near: 0.05
+        far: 500.0
+        zoom: 1.0
+        resolved: true
+    }
+    if shot.lens is .Some(lens) {
+        pose.fov_deg = lens.fov_deg.sample(at)
+        pose.roll_deg = lens.roll_at(at)
+        pose.near = lens.near
+        pose.far = lens.far
+    }
+    match shot.kind {
+        .Static { eye, look_at } => {
+            pose.eye = eye.to_vec3()
+            pose.aim(look_point(look_at, compiled.look, at, progress, lookup))
+        }
+        .SplineDolly { ease, look_at, .. } => {
+            if compiled.dolly is .Some(rail) {
+                pose.eye = rail.sample_fraction(ease.apply(progress)).position
+            }
+            pose.aim(look_point(look_at, compiled.look, at, progress, lookup))
+        }
+        .OrbitTarget { around, orbit } => {
+            let (centre, resolved) = look_point(around, compiled.look, at, progress, lookup)
+            let framing = orbit.sample(at)
+            pose.eye = framing.eye(centre)
+            pose.target = framing.look_target(centre)
+            pose.resolved = resolved
+        }
+        .Pan2D { ease, zoom, .. } => {
+            if compiled.pan is .Some(rail) {
+                pose.target = rail.sample_fraction(ease.apply(progress)).position.extend(0.0)
+                pose.eye = pose.target.add(math.Vec3.Z)
+            }
+            pose.zoom = zoom.sample(at)
+        }
+    }
+    pose
+}
+
+/// Shot `i` seen `past` ticks after it handed over: its final framing, still moving at its final
+/// velocity unless a gap already parked it. Entity motion comes from the lookup, not from here.
+priv fn CameraTimeline.outgoing_pose(t: CameraTimeline, i: u64, end: f64, past: f64, parked: bool, lookup: str -> Option<math.Vec3>) -> Pose {
+    let last = t.pose(i, end, lookup)
+    if parked || past <= 0.0 {
+        return last
+    }
+    let step: f64 = 0.25
+    let out = mix_pose(t.pose(i, end - step, lookup), last, 1.0 + past / step)
+    Pose {
+        fov_deg: std.f32.clamp(out.fov_deg, MIN_FOV_DEG, MAX_FOV_DEG)
+        near: last.near
+        far: last.far
+        zoom: std.f32.clamp(out.zoom, MIN_ZOOM, MAX_ZOOM)
+        ..out
+    }
+}
+
+/// Trauma holds its end value past the shot, but the noise keeps running on the global tick.
+priv fn CameraTimeline.shake(t: CameraTimeline, i: u64, tick: u64, alpha: f64, at: f64) -> ShakeSample {
+    let shot = t.script.shots.view_of()[i]
+    let .Some(def) = shot.shake else { return ShakeSample {} }
+    def.sample(tick, alpha, def.trauma.sample(at))
+}
+
+priv fn look_point(look: LookAt, rail: Option<SplineRail3D>, at: f64, progress: f64, lookup: str -> Option<math.Vec3>) -> (math.Vec3, bool) {
+    match look {
+        .Point { point } => (point.to_vec3(), true)
+        .Track { track } => (track.sample(at), true)
+        .Rail { ease, .. } => {
+            let point = if rail is .Some(r) { r.sample_fraction(ease.apply(progress)).position } else { math.Vec3.ZERO }
+            (point, true)
+        }
+        .Entity { name, offset, fallback } => {
+            let found = lookup(name) ?? math.Vec3.splat(std.f32.NAN)
+            if vec3_in_limits(found) { (found.add(offset.to_vec3()), true) } else { (fallback.to_vec3(), false) }
+        }
+    }
+}
+
+/// Applies shake in camera space and derives the up vector.
+priv fn finish(p: Pose, shake: ShakeSample, is_2d: bool, shot_index: u64, is_cut_tick: bool) -> CameraSample {
+    let eye = p.eye
+    let target = p.target
+    let up = math.Vec3.Y
+    let roll = p.roll_deg
+    let still = ShakeSample {}
+    if is_2d {
+        let shift = math.Vec3.new(shake.right, shake.up, 0.0)
+        eye = eye.add(shift)
+        target = target.add(shift)
+    } else {
+        roll += shake.roll_deg
+        if shake != still {
+            let forward = view_direction(eye, target)
+            let level_up = rolled_up(forward, 0.0)
+            let right = forward.cross(level_up)
+            let distance = eye.distance(target)
+            let aimed = forward
+                .add(right.scale(std.f32.tan(shake.yaw_deg * DEG_TO_RAD)))
+                .add(level_up.scale(std.f32.tan(shake.pitch_deg * DEG_TO_RAD)))
+            eye = eye.add(right.scale(shake.right)).add(level_up.scale(shake.up))
+            target = eye.add(aimed.normalize_or_zero().scale(distance))
+        }
+        up = rolled_up(view_direction(eye, target), roll)
+    }
+    CameraSample {
+        eye
+        target
+        up
+        fov_deg: p.fov_deg
+        roll_deg: roll
+        near: p.near
+        far: p.far
+        zoom_2d: p.zoom
+        is_2d
+        shot_index: shot_index.to_u32()
+        is_cut_tick
+        target_resolved: p.resolved
+    }
+}
+
+/// Unit direction from `eye` to `target`, or -Z when they coincide.
+priv fn view_direction(eye: math.Vec3, target: math.Vec3) -> math.Vec3 {
+    target.sub(eye).try_normalize() ?? math.Vec3.NEG_Z
+}
+
+/// World up made orthogonal to `forward`, then rolled clockwise about it. Looking straight up or
+/// down uses -Z as the top of the frame.
+priv fn rolled_up(forward: math.Vec3, roll_deg: f32) -> math.Vec3 {
+    let reference = if forward.y.abs() > 0.99999 { math.Vec3.NEG_Z } else { math.Vec3.Y }
+    let right = forward.cross(reference).normalize_or_zero()
+    let up = right.cross(forward)
+    if roll_deg == 0.0 {
+        return up
+    }
+    let (sin_r, cos_r) = std.f32.sin_cos(roll_deg * DEG_TO_RAD)
+    up.scale(cos_r).add(right.scale(sin_r))
+}
+
+priv fn check_placement(shots: [CameraShot], i: u64) fails { Error } {
+    let shot = shots[i]
+    if shot.name.trim().is_empty() {
+        fail .InvalidTimeline { detail: "name must not be empty" }
+    }
+    if shot.end_tick <= shot.start_tick {
+        fail .InvalidTimeline { detail: "end_tick ${shot.end_tick} must be after start_tick ${shot.start_tick}" }
+    }
+    if i > 0 && shot.start_tick < shots[i - 1].end_tick {
+        fail .InvalidTimeline { detail: "starts at tick ${shot.start_tick}, before '${shots[i - 1].name}' ends at ${shots[i - 1].end_tick}" }
+    }
+    let .Blend { duration_ticks, .. } = shot.transition else { return }
+    if i == 0 {
+        fail .InvalidTimeline { detail: "the first shot has nothing to blend from; use a cut" }
+    }
+    if duration_ticks == 0 || duration_ticks > shot.duration() {
+        fail .InvalidTimeline { detail: "blend of $duration_ticks ticks must be in [1, ${shot.duration()}], the shot's length" }
+    }
+    if shot.is_2d() != shots[i - 1].is_2d() {
+        fail .InvalidTimeline { detail: "cannot blend between a 2D and a 3D shot; use a cut" }
+    }
+}
+
+priv fn compile_shot(shot: CameraShot) -> CompiledShot fails { Error } {
+    let duration = shot.duration()
+    if shot.lens is .Some(lens) {
+        if shot.is_2d() {
+            fail .InvalidTimeline { detail: "a pan_2d shot takes no lens; use zoom" }
+        }
+        lens.validate(duration)?
+    }
+    if shot.shake is .Some(shake) {
+        shake.validate(duration)?
+    }
+    match shot.kind {
+        .Static { eye, look_at } => {
+            check_point(eye, "eye")?
+            CompiledShot { dolly: .None, look: compile_look(look_at, duration)?, pan: .None }
+        }
+        .SplineDolly { rail, look_at, .. } => {
+            let dolly = SplineRail3D.from_def(rail)?
+            CompiledShot { dolly: .Some(move dolly), look: compile_look(look_at, duration)?, pan: .None }
+        }
+        .OrbitTarget { around, orbit } => {
+            orbit.validate(duration)?
+            CompiledShot { dolly: .None, look: compile_look(around, duration)?, pan: .None }
+        }
+        .Pan2D { rail, zoom, .. } => {
+            zoom.validate("zoom", MIN_ZOOM, MAX_ZOOM, duration)?
+            let pan = SplineRail2D.from_def(rail)?
+            CompiledShot { dolly: .None, look: .None, pan: .Some(move pan) }
+        }
+    }
+}
+
+priv fn compile_look(look: LookAt, duration: u64) -> Option<SplineRail3D> fails { Error } {
+    match look {
+        .Point { point } => check_point(point, "look_at point")?
+        .Track { track } => track.validate("look_at", duration)?
+        .Rail { rail, .. } => return .Some(SplineRail3D.from_def(rail)?)
+        .Entity { name, offset, fallback } => {
+            if name.trim().is_empty() {
+                fail .InvalidTimeline { detail: "look_at entity name must not be empty" }
+            }
+            check_point(offset, "look_at offset")?
+            check_point(fallback, "look_at fallback")?
+        }
+    }
+    .None
+}
+
+priv fn check_point(p: Point3, what: str) fails { Error } {
+    if !vec3_in_limits(p.to_vec3()) {
+        fail .InvalidTimeline { detail: "$what must be finite and within $VALUE_LIMIT" }
+    }
+}
