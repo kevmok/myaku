@@ -1,0 +1,522 @@
+// Deterministic 2D Radiance Cascades (DS-07 B2; Sannikov, "Radiance Cascades").
+//
+// Cascade `i` places probes every `s_i = s0 * 2^i` lpx and casts `n_i = n0 * 4^i` rays per
+// probe over the interval `[t_min_i, t_max_i)` with `t_max_i = L0 * 4^i` and
+// `t_min_i = t_max_{i-1}` (`t_min_0 = 0`). Direction `j` of cascade `i` points at angle
+// `(j + 0.5) * 2π / n_i`, so the four directions `4j .. 4j + 3` of cascade `i + 1` tile it exactly.
+//
+// Each ray stores average radiance and transmittance `(r, g, b, T)`. Cascades are solved top
+// down. A ray of cascade `i` merges cascade `i + 1` with the "bilinear fix": for each of the four
+// surrounding upper probes it traces its own interval start to that probe's interval start, so
+// every light path is a continuous traced polyline and nothing leaks through a sealed wall; the
+// four results are blended bilinearly. Rays sphere-trace the scene SDF (occluders plus emitters)
+// with a capped step count, so they never hop over a 1-lpx wall or glow.
+//
+// Bounces: pass `b` uses source radiance `emissive + opacity * albedo * E_{b-1} / π` at every hit,
+// where `E_{b-1}` is the previous pass's irradiance sampled on the free side of the hit. Pass 0
+// sees emission only, so `bounces = K` yields light paths with up to `K` diffuse bounces. Every
+// solve starts from scratch: no temporal history and no random numbers, so identical inputs give
+// bit-identical irradiance.
+//
+// Irradiance convention (fixed once, never mixed): `E = π * weighted mean of cascade-0 radiance`
+// over directions. A uniform radiance field `L` gives `E = πL` for every cascade count and ray
+// count, and a Lambertian surface re-emits `albedo * E / π`.
+//
+// Probe positions are integers in world lpx (`k * s + s/2` with even `s`). Rays march in
+// probe-relative coordinates, so with `world_snap_px` the result at a world texel does not change
+// bit-for-bit when the window scrolls by any whole number of lpx (as long as the scene stays
+// inside the window).
+namespace light2d
+
+/// Rays stop once their transmittance falls to this value.
+priv const MIN_TRANSMITTANCE: f32 = 0.01
+
+@derive(Copy, Eq, Show)
+pub struct CascadeConfig {
+    pub num_cascades: u32 = 6
+    /// Cascade-0 probe spacing in lpx; rounded up to an even value of at least 2 so probe centres
+    /// land on whole world lpx.
+    pub base_probe_spacing: u32 = 2
+    /// Cascade-0 rays per probe (at least 1); each cascade has 4× more.
+    pub base_ray_count: u32 = 4
+    /// Diffuse bounces `K` after the emission pass.
+    pub bounces: u32 = 2
+    /// Anchor probes to the world origin (true) or to the window's top-left texel (false).
+    pub world_snap_px: bool = true
+    /// Cascade-0 interval length `L0` in lpx.
+    pub base_interval: f32 = 4.0
+    /// Sphere-tracing step cap per traced segment.
+    pub max_trace_steps: u32 = 128
+    /// Radiance of whatever lies beyond the top cascade (open sky); black by default.
+    pub sky_r: f32 = 0.0
+    pub sky_g: f32 = 0.0
+    pub sky_b: f32 = 0.0
+}
+
+/// Shape of one cascade level for the last solve.
+@derive(Copy, Eq, Show)
+pub struct CascadeLevel {
+    pub spacing: i64
+    pub dirs: u32
+    pub t_min: f32
+    pub t_max: f32
+    /// World probe index of the first probe column / row.
+    pub k0x: i64
+    pub k0y: i64
+    pub grid_w: u32
+    pub grid_h: u32
+    /// Allocated grid size (the solve uses at most this many probes).
+    priv cap_w: u32
+    priv cap_h: u32
+    /// First `(r, g, b, T)` entry of this level in the radiance store.
+    priv offset: u64
+    /// First direction of this level in the direction tables.
+    priv dir_offset: u32
+}
+
+/// Radiance and transmittance of one traced interval.
+@derive(Copy, Eq, Show)
+pub struct RadianceInterval {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub t: f32
+}
+
+/// Fixed-size Radiance Cascades solver for a `width × height` window. Every buffer is allocated
+/// in `new`; `solve` allocates nothing.
+pub struct RadianceCascades2D {
+    pub config: CascadeConfig
+    pub width: u32
+    pub height: u32
+    priv levels: Vec<CascadeLevel>
+    priv dir_cos: Vec<f32>
+    priv dir_sin: Vec<f32>
+    priv radiance: Vec<f32>
+    priv irradiance: Vec<f32>
+    priv prev: Vec<f32>
+    priv scene: Sdf2D
+    priv origin_x: i64
+    priv origin_y: i64
+    priv anchor_x: i64
+    priv anchor_y: i64
+    priv solves: u64
+}
+
+priv fn even_spacing(s: u32) -> i64 {
+    let v = std.num.max(s, 2).to_i64()
+    if v % 2 == 0 { v } else { v + 1 }
+}
+
+priv fn pow_u64(base: u64, exp: u32) -> u64 {
+    let r: u64 = 1
+    for _ in 0..exp {
+        r = r * base
+    }
+    r
+}
+
+/// Upper bound on probes per axis for spacing `s` over `size` texels, including the one-probe
+/// margin on each side.
+priv fn probe_cap(size: u32, s: i64) -> u32 {
+    ((size.to_i64() - 1) / s + 4).to_u32()
+}
+
+pub fn RadianceCascades2D.new(width: u32, height: u32, config: CascadeConfig) -> RadianceCascades2D {
+    let w = std.num.max(width, 1)
+    let h = std.num.max(height, 1)
+    let cfg = config
+    cfg.num_cascades = std.num.clamp(config.num_cascades, 1, 8)
+    cfg.base_ray_count = std.num.max(config.base_ray_count, 1)
+    cfg.base_probe_spacing = even_spacing(config.base_probe_spacing).to_u32()
+    cfg.max_trace_steps = std.num.max(config.max_trace_steps, 1)
+    if !(cfg.base_interval > 0.0) {
+        cfg.base_interval = 1.0
+    }
+    let levels: Vec<CascadeLevel> = Vec.with_capacity(cfg.num_cascades.to_u64())
+    let dir_cos: Vec<f32> = []
+    let dir_sin: Vec<f32> = []
+    let offset: u64 = 0
+    let s0 = cfg.base_probe_spacing.to_i64()
+    for i in 0..cfg.num_cascades {
+        let spacing = s0 * pow_u64(2, i).to_i64()
+        let dirs = (cfg.base_ray_count.to_u64() * pow_u64(4, i)).to_u32()
+        let t_max = cfg.base_interval * pow_u64(4, i).to_f32()
+        let t_min = if i == 0 { 0.0 } else { cfg.base_interval * pow_u64(4, i - 1).to_f32() }
+        let cap_w = probe_cap(w, spacing)
+        let cap_h = probe_cap(h, spacing)
+        let dir_offset = dir_cos.len().to_u32()
+        for j in 0..dirs {
+            let angle = (j.to_f32() + 0.5) * std.f32.TAU / dirs.to_f32()
+            let (sn, cs) = std.f32.sin_cos(angle)
+            dir_cos.push(cs)
+            dir_sin.push(sn)
+        }
+        levels.push(CascadeLevel { spacing, dirs, t_min, t_max, k0x: 0, k0y: 0, grid_w: cap_w, grid_h: cap_h, cap_w, cap_h, offset, dir_offset })
+        offset += cap_w.to_u64() * cap_h.to_u64() * dirs.to_u64()
+    }
+    let texels = w.to_u64() * h.to_u64()
+    RadianceCascades2D {
+        config: cfg
+        width: w
+        height: h
+        levels
+        dir_cos
+        dir_sin
+        radiance: Vec.filled(offset * 4, 0.0)
+        irradiance: Vec.filled(texels * 3, 0.0)
+        prev: Vec.filled(texels * 3, 0.0)
+        scene: Sdf2D.new(w, h)
+        origin_x: 0
+        origin_y: 0
+        anchor_x: 0
+        anchor_y: 0
+        solves: 0
+    }
+}
+
+pub fn RadianceCascades2D.cascade_count(rc: RadianceCascades2D) -> u32 {
+    rc.levels.len().to_u32()
+}
+
+/// Shape of cascade `i` as of the last solve; `.None` past the top.
+pub fn RadianceCascades2D.level(rc: RadianceCascades2D, i: u32) -> Option<CascadeLevel> {
+    rc.levels.get_cloned(i.to_u64())
+}
+
+/// Probe-direction texels stored across all cascades (the GPU memory footprint in RGBA texels).
+pub fn RadianceCascades2D.texel_count(rc: RadianceCascades2D) -> u64 {
+    rc.radiance.len() / 4
+}
+
+/// Completed solves since construction.
+pub fn RadianceCascades2D.solve_count(rc: RadianceCascades2D) -> u64 {
+    rc.solves
+}
+
+/// The scene SDF (occluders plus emitters) built by the last solve.
+pub fn RadianceCascades2D.scene_sdf(rc: RadianceCascades2D) -> view Sdf2D from { rc } {
+    rc.scene
+}
+
+/// Final irradiance at window texel `(x, y)` from the last solve; black outside the window.
+pub fn RadianceCascades2D.irradiance_at(rc: RadianceCascades2D, x: u32, y: u32) -> (f32, f32, f32) {
+    if x >= rc.width || y >= rc.height {
+        return (0.0, 0.0, 0.0)
+    }
+    let i = (y.to_u64() * rc.width.to_u64() + x.to_u64()) * 3
+    (rc.irradiance[i], rc.irradiance[i + 1], rc.irradiance[i + 2])
+}
+
+/// Copies the irradiance field (`3 * width * height` floats, row-major RGB) into `out`.
+@budget(max_heap_allocs: 0)
+pub fn RadianceCascades2D.copy_irradiance(rc: RadianceCascades2D, mut out: [f32]) {
+    let n = std.num.min(out.len(), rc.irradiance.len())
+    for i in 0..n {
+        out[i] = rc.irradiance[i]
+    }
+}
+
+/// Stored radiance of cascade `level`, probe column/row `(px, py)` within the grid, direction `j`.
+pub fn RadianceCascades2D.probe_radiance(rc: RadianceCascades2D, level: u32, px: u32, py: u32, j: u32) -> Option<RadianceInterval> {
+    let .Some(l) = rc.levels.get_cloned(level.to_u64()) else {
+        return .None
+    }
+    if px >= l.grid_w || py >= l.grid_h || j >= l.dirs {
+        return .None
+    }
+    let e = entry_index(l, px.to_u64(), py.to_u64(), j.to_u64())
+    .Some(RadianceInterval { r: rc.radiance[e], g: rc.radiance[e + 1], b: rc.radiance[e + 2], t: rc.radiance[e + 3] })
+}
+
+/// Bit-exact hash of the final irradiance field.
+pub fn RadianceCascades2D.irradiance_hash(rc: RadianceCascades2D) -> u64 {
+    hash_f32s(rc.irradiance)
+}
+
+/// Bit-exact hash of the irradiance and every cascade's stored radiance.
+pub fn RadianceCascades2D.state_hash(rc: RadianceCascades2D) -> u64 {
+    let h = fnv_mix_u64(hash_f32s(rc.irradiance), hash_f32s(rc.radiance))
+    h = fnv_mix_i64(h, rc.origin_x)
+    fnv_mix_i64(h, rc.origin_y)
+}
+
+priv fn entry_index(l: CascadeLevel, px: u64, py: u64, j: u64) -> u64 {
+    (l.offset + (py * l.cap_w.to_u64() + px) * l.dirs.to_u64() + j) * 4
+}
+
+/// Lays out every level's probe grid over the window at `(ox, oy)`.
+priv fn place_levels(mut rc: RadianceCascades2D, ox: i64, oy: i64) {
+    rc.origin_x = ox
+    rc.origin_y = oy
+    rc.anchor_x = if rc.config.world_snap_px { 0 } else { ox }
+    rc.anchor_y = if rc.config.world_snap_px { 0 } else { oy }
+    let w = rc.width.to_i64()
+    let h = rc.height.to_i64()
+    let ax = rc.anchor_x
+    let ay = rc.anchor_y
+    for l in mut rc.levels {
+        let s = l.spacing
+        l.k0x = floor_div(ox - ax, s) - 1
+        l.k0y = floor_div(oy - ay, s) - 1
+        let k1x = floor_div(ox + w - 1 - ax, s) + 1
+        let k1y = floor_div(oy + h - 1 - ay, s) + 1
+        l.grid_w = std.num.min((k1x - l.k0x + 1).to_u32(), l.cap_w)
+        l.grid_h = std.num.min((k1y - l.k0y + 1).to_u32(), l.cap_h)
+    }
+}
+
+/// Clips the segment `a + u * t`, `t ∈ [0, len]`, to the box `[lo, hi)` on one axis.
+priv fn slab(a: f32, u: f32, lo: f32, hi: f32, t0: f32, t1: f32) -> (f32, f32) {
+    if u == 0.0 {
+        if a < lo || a >= hi { (1.0, 0.0) } else { (t0, t1) }
+    } else {
+        let ta = (lo - a) / u
+        let tb = (hi - a) / u
+        let near = std.num.min(ta, tb)
+        let far = std.num.max(ta, tb)
+        (std.num.max(t0, near), std.num.min(t1, far))
+    }
+}
+
+/// Sphere-traces from `P + a` to `P + b` (probe-relative offsets; `P` is the integer world point
+/// `(px, py)`) through the window at world `(ox, oy)`. Source texels add their radiance once per
+/// visit and attenuate by their opacity; empty texels advance by the SDF's safe distance.
+priv fn trace_segment(scene: Sdf2D, gv: GTexel.SoA.View, prev: [f32], bounce: bool, max_steps: u32, px: i64, py: i64, ox: i64, oy: i64, a: (f32, f32), b: (f32, f32)) -> RadianceInterval {
+    let open = RadianceInterval { r: 0.0, g: 0.0, b: 0.0, t: 1.0 }
+    let dx = b.0 - a.0
+    let dy = b.1 - a.1
+    let len = (dx * dx + dy * dy).sqrt()
+    if !(len > 0.0) {
+        return open
+    }
+    let ux = dx / len
+    let uy = dy / len
+    let w = scene.width.to_i64()
+    let h = scene.height.to_i64()
+    let lx = (ox - px).to_f32()
+    let ly = (oy - py).to_f32()
+    let (sx0, sx1) = slab(a.0, ux, lx, lx + w.to_f32(), 0.0, len)
+    let (t0, t1) = slab(a.1, uy, ly, ly + h.to_f32(), sx0, sx1)
+    if t0 >= t1 {
+        return open
+    }
+    let acc = open
+    let t = t0
+    let last_free: i64 = -1
+    for _ in 0..max_steps {
+        if t >= t1 {
+            break
+        }
+        let qx = a.0 + ux * t
+        let qy = a.1 + uy * t
+        let wx = px + qx.floor().to_i64() - ox
+        let wy = py + qy.floor().to_i64() - oy
+        if wx < 0 || wy < 0 || wx >= w || wy >= h {
+            break
+        }
+        let i = wy * w + wx
+        let iu = i.to_u64()
+        if scene.mask[iu] {
+            let opacity = gv.occluder[iu]
+            let sr = gv.emissive_r[iu]
+            let sg = gv.emissive_g[iu]
+            let sb = gv.emissive_b[iu]
+            if bounce && last_free >= 0 && opacity > 0.0 {
+                let e = last_free.to_u64() * 3
+                let k = opacity * INV_PI
+                sr += k * gv.albedo_r[iu] * prev[e]
+                sg += k * gv.albedo_g[iu] * prev[e + 1]
+                sb += k * gv.albedo_b[iu] * prev[e + 2]
+            }
+            acc.r += acc.t * sr
+            acc.g += acc.t * sg
+            acc.b += acc.t * sb
+            acc.t = acc.t * (1.0 - opacity)
+            if acc.t <= MIN_TRANSMITTANCE {
+                acc.t = 0.0
+                break
+            }
+            t += 1.0
+        } else {
+            last_free = i
+            t += std.num.max(scene.dist[iu] - 1.0, 0.5)
+        }
+    }
+    acc
+}
+
+/// Solves cascade `li` (all probes and directions) for one bounce pass, merging `li + 1`.
+@budget(max_heap_allocs: 0)
+priv fn solve_level(mut rc: RadianceCascades2D, g: GBuffer2D, li: u64, bounce: bool) {
+    let l = rc.levels[li]
+    let top = li + 1 == rc.levels.len()
+    let up = if top { l } else { rc.levels[li + 1] }
+    let gv = g.texels.view_of()
+    let s = l.spacing
+    let half = s / 2
+    let us = up.spacing
+    let uhalf = us / 2
+    let steps = rc.config.max_trace_steps
+    let ox = rc.origin_x
+    let oy = rc.origin_y
+    let sky_r = rc.config.sky_r
+    let sky_g = rc.config.sky_g
+    let sky_b = rc.config.sky_b
+    for gy in 0..l.grid_h.to_u64() {
+        let ky = l.k0y + gy.to_i64()
+        let py = rc.anchor_y + ky * s + half
+        // Upper-grid bilinear row pair: coordinate (2k - 1) / 4 in upper probe units.
+        let uy0 = floor_div(2 * ky - 1, 4)
+        let fy = (2 * ky - 1 - 4 * uy0).to_f32() * 0.25
+        for gx in 0..l.grid_w.to_u64() {
+            let kx = l.k0x + gx.to_i64()
+            let px = rc.anchor_x + kx * s + half
+            let ux0 = floor_div(2 * kx - 1, 4)
+            let fx = (2 * kx - 1 - 4 * ux0).to_f32() * 0.25
+            for j in 0..l.dirs.to_u64() {
+                let c = rc.dir_cos[l.dir_offset.to_u64() + j]
+                let sn = rc.dir_sin[l.dir_offset.to_u64() + j]
+                let start = (c * l.t_min, sn * l.t_min)
+                let out = RadianceInterval { r: 0.0, g: 0.0, b: 0.0, t: 0.0 }
+                if top {
+                    out = trace_segment(rc.scene, gv, rc.prev, bounce, steps, px, py, ox, oy, start, (c * l.t_max, sn * l.t_max))
+                    out.r += out.t * sky_r
+                    out.g += out.t * sky_g
+                    out.b += out.t * sky_b
+                } else {
+                    for corner in 0..4u64 {
+                        let cx = (corner % 2).to_i64()
+                        let cy = (corner / 2).to_i64()
+                        let wgt = (if cx == 0 { 1.0 - fx } else { fx }) * (if cy == 0 { 1.0 - fy } else { fy })
+                        let gux = std.num.clamp(ux0 + cx - up.k0x, 0, up.grid_w.to_i64() - 1)
+                        let guy = std.num.clamp(uy0 + cy - up.k0y, 0, up.grid_h.to_i64() - 1)
+                        let upx = rc.anchor_x + (up.k0x + gux) * us + uhalf
+                        let upy = rc.anchor_y + (up.k0y + guy) * us + uhalf
+                        let end = ((upx - px).to_f32() + c * l.t_max, (upy - py).to_f32() + sn * l.t_max)
+                        let seg = trace_segment(rc.scene, gv, rc.prev, bounce, steps, px, py, ox, oy, start, end)
+                        if seg.t > 0.0 {
+                            let base = entry_index(up, gux.to_u64(), guy.to_u64(), j * 4)
+                            let ur: f32 = 0.0
+                            let ug: f32 = 0.0
+                            let ub: f32 = 0.0
+                            let ut: f32 = 0.0
+                            for sub in 0..4u64 {
+                                let e = base + sub * 4
+                                ur += rc.radiance[e]
+                                ug += rc.radiance[e + 1]
+                                ub += rc.radiance[e + 2]
+                                ut += rc.radiance[e + 3]
+                            }
+                            seg.r += seg.t * ur * 0.25
+                            seg.g += seg.t * ug * 0.25
+                            seg.b += seg.t * ub * 0.25
+                            seg.t = seg.t * ut * 0.25
+                        }
+                        out.r += wgt * seg.r
+                        out.g += wgt * seg.g
+                        out.b += wgt * seg.b
+                        out.t += wgt * seg.t
+                    }
+                }
+                let e = entry_index(l, gx, gy, j)
+                rc.radiance[e] = out.r
+                rc.radiance[e + 1] = out.g
+                rc.radiance[e + 2] = out.b
+                rc.radiance[e + 3] = out.t
+            }
+        }
+    }
+}
+
+/// Normal-weighted mean radiance of one cascade-0 probe, times π.
+priv fn probe_irradiance(rc: RadianceCascades2D, l: CascadeLevel, gx: u64, gy: u64, nx: f32, ny: f32, nz: f32) -> (f32, f32, f32) {
+    let flat = nx == 0.0 && ny == 0.0
+    let sr: f32 = 0.0
+    let sg: f32 = 0.0
+    let sb: f32 = 0.0
+    let sw: f32 = 0.0
+    for j in 0..l.dirs.to_u64() {
+        let w = if flat { 1.0 } else { std.num.max(nz, 0.0) + std.num.max(nx * rc.dir_cos[l.dir_offset.to_u64() + j] + ny * rc.dir_sin[l.dir_offset.to_u64() + j], 0.0) }
+        let e = entry_index(l, gx, gy, j)
+        sr += w * rc.radiance[e]
+        sg += w * rc.radiance[e + 1]
+        sb += w * rc.radiance[e + 2]
+        sw += w
+    }
+    if !(sw > 0.0) {
+        return probe_irradiance(rc, l, gx, gy, 0.0, 0.0, 1.0)
+    }
+    (PI * sr / sw, PI * sg / sw, PI * sb / sw)
+}
+
+/// Integrates cascade 0 into per-texel irradiance (bilinear over the four nearest probes).
+@budget(max_heap_allocs: 0)
+priv fn resolve(mut rc: RadianceCascades2D, g: GBuffer2D) {
+    let l = rc.levels[0]
+    let s = l.spacing
+    let gv = g.texels.view_of()
+    let w = rc.width.to_u64()
+    for y in 0..rc.height.to_u64() {
+        let wy = rc.origin_y + y.to_i64() - rc.anchor_y
+        let ny0 = floor_div(2 * wy + 1 - s, 2 * s)
+        let fy = (2 * wy + 1 - s - 2 * s * ny0).to_f32() / (2 * s).to_f32()
+        for x in 0..w {
+            let wx = rc.origin_x + x.to_i64() - rc.anchor_x
+            let nx0 = floor_div(2 * wx + 1 - s, 2 * s)
+            let fx = (2 * wx + 1 - s - 2 * s * nx0).to_f32() / (2 * s).to_f32()
+            let i = y * w + x
+            let nx = gv.normal_x[i]
+            let ny = gv.normal_y[i]
+            let nz = gv.normal_z[i]
+            let er: f32 = 0.0
+            let eg: f32 = 0.0
+            let eb: f32 = 0.0
+            for corner in 0..4u64 {
+                let cx = (corner % 2).to_i64()
+                let cy = (corner / 2).to_i64()
+                let wgt = (if cx == 0 { 1.0 - fx } else { fx }) * (if cy == 0 { 1.0 - fy } else { fy })
+                let gx = std.num.clamp(nx0 + cx - l.k0x, 0, l.grid_w.to_i64() - 1).to_u64()
+                let gy = std.num.clamp(ny0 + cy - l.k0y, 0, l.grid_h.to_i64() - 1).to_u64()
+                let (pr, pg, pb) = probe_irradiance(rc, l, gx, gy, nx, ny, nz)
+                er += wgt * pr
+                eg += wgt * pg
+                eb += wgt * pb
+            }
+            rc.irradiance[i * 3] = er
+            rc.irradiance[i * 3 + 1] = eg
+            rc.irradiance[i * 3 + 2] = eb
+        }
+    }
+}
+
+/// Recomputes the irradiance field for `g` from scratch: rebuilds the scene SDF, then runs
+/// `bounces + 1` passes of top-down cascade solves and resolves. `g` must match the solver's
+/// size (a mismatched buffer leaves the field black). Allocation-free.
+@budget(max_heap_allocs: 0)
+pub fn RadianceCascades2D.solve(mut rc: RadianceCascades2D, g: GBuffer2D) {
+    let n = rc.irradiance.len()
+    for i in 0..n {
+        rc.irradiance[i] = 0.0
+        rc.prev[i] = 0.0
+    }
+    if g.width != rc.width || g.height != rc.height {
+        return
+    }
+    rc.scene.rebuild_sources(g)
+    place_levels(mut rc, g.origin_x, g.origin_y)
+    let passes = rc.config.bounces + 1
+    for pass in 0..passes {
+        let bounce = pass > 0
+        let li = rc.levels.len()
+        while li > 0 {
+            li -= 1
+            solve_level(mut rc, g, li, bounce)
+        }
+        resolve(mut rc, g)
+        for i in 0..n {
+            rc.prev[i] = rc.irradiance[i]
+        }
+    }
+    rc.solves += 1
+}

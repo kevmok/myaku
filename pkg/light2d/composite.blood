@@ -1,0 +1,525 @@
+// Pixel-art composition and display-resolution post (DS-07 B1, trap 19).
+//
+// 1. Logical composite: `albedo * (ambient * ao + direct + E / π) + emissive`, where `E` is the
+//    Radiance Cascades irradiance (so `E / π` is the Lambertian outgoing radiance per unit
+//    albedo), `direct` sums analytic `Light2D`s with SDF soft shadows, and `ao` is SDF ambient
+//    occlusion.
+// 2. Exact integer nearest-neighbour upscale to display resolution: every logical texel becomes
+//    an identical `scale × scale` block.
+// 3. Bloom at display resolution (normalized 13-tap downsample with a Karis average on the first
+//    mip, 3×3 tent upsample), mixed in energy-conserving as `hdr * (1 - k) + bloom * k`.
+// 4. Exposure and tone mapping (AgX or Khronos PBR Neutral), then optional sRGB encoding.
+//
+// Running bloom after the upscale keeps one-logical-pixel details as crisp single-display-pixel
+// steps while light halos fall off smoothly in display pixels; blooming the logical canvas would
+// smear every halo and edge over whole logical pixels.
+namespace light2d
+
+@derive(Copy, Eq, Show)
+pub enum Tonemap {
+    /// Troy Sobotka's AgX base (polynomial fit), the default.
+    AgX
+    /// Khronos PBR Neutral: hue-preserving, near-identity below the compression start.
+    PbrNeutral
+    /// Clamp to `[0, 1]` (debug).
+    Clamp
+}
+
+/// An analytic point light in window logical pixels. `height` lifts it above the plane for 2.5D
+/// normal-mapped shading; light falls off smoothly to zero at `radius`.
+@derive(Copy, Eq, Show)
+pub struct Light2D {
+    pub x: f32
+    pub y: f32
+    pub height: f32 = 8.0
+    pub radius: f32 = 48.0
+    pub r: f32 = 1.0
+    pub g: f32 = 1.0
+    pub b: f32 = 1.0
+    pub intensity: f32 = 1.0
+    /// SDF penumbra hardness `k` (larger is sharper); zero disables shadows.
+    pub shadow_k: f32 = 8.0
+    /// Radius of the light's own body, excluded from its shadow march.
+    pub source_radius: f32 = 1.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct CompositeConfig {
+    pub ambient_r: f32 = 0.03
+    pub ambient_g: f32 = 0.03
+    pub ambient_b: f32 = 0.035
+    /// SDF ambient occlusion strength on the ambient term (0 disables it).
+    pub ao_strength: f32 = 0.6
+    pub ao_step: f32 = 2.0
+    /// Integer display pixels per logical pixel (at least 1).
+    pub scale: u32 = 4
+    /// Bloom mix factor `k` in `hdr * (1 - k) + bloom * k`.
+    pub bloom_intensity: f32 = 0.06
+    /// Downsample levels below display resolution (0 disables bloom).
+    pub bloom_mips: u32 = 5
+    pub exposure: f32 = 1.0
+    pub tonemap: Tonemap = .AgX
+}
+
+/// Size and storage offset of one bloom mip (3 floats per pixel).
+@derive(Copy, Eq, Show)
+priv struct MipLevel {
+    w: u32
+    h: u32
+    offset: u64
+}
+
+/// Display-resolution bloom with preallocated mip chains; `apply` allocates nothing.
+pub struct Bloom2D {
+    pub width: u32
+    pub height: u32
+    priv levels: Vec<MipLevel>
+    priv down: Vec<f32>
+    priv up: Vec<f32>
+}
+
+pub fn Bloom2D.new(width: u32, height: u32, mips: u32) -> Bloom2D {
+    let w = std.num.max(width, 1)
+    let h = std.num.max(height, 1)
+    let levels: Vec<MipLevel> = []
+    let offset: u64 = 0
+    let lw = w
+    let lh = h
+    for _ in 0..mips {
+        if lw < 2 && lh < 2 {
+            break
+        }
+        lw = std.num.max(lw / 2, 1)
+        lh = std.num.max(lh / 2, 1)
+        levels.push(MipLevel { w: lw, h: lh, offset })
+        offset += lw.to_u64() * lh.to_u64() * 3
+    }
+    Bloom2D { width: w, height: h, levels, down: Vec.filled(offset, 0.0), up: Vec.filled(offset, 0.0) }
+}
+
+pub fn Bloom2D.mip_count(b: Bloom2D) -> u32 {
+    b.levels.len().to_u32()
+}
+
+/// Bilinear RGB sample at pixel-space `(u, v)` (centres at `+0.5`), clamped to the edge.
+priv fn sample_rgb(buf: [f32], off: u64, w: u32, h: u32, u: f32, v: f32) -> (f32, f32, f32) {
+    let x = u - 0.5
+    let y = v - 0.5
+    let fx = x.floor()
+    let fy = y.floor()
+    let tx = x - fx
+    let ty = y - fy
+    let x0 = std.num.clamp(fx.to_i64(), 0, w.to_i64() - 1).to_u64()
+    let x1 = std.num.clamp(fx.to_i64() + 1, 0, w.to_i64() - 1).to_u64()
+    let y0 = std.num.clamp(fy.to_i64(), 0, h.to_i64() - 1).to_u64()
+    let y1 = std.num.clamp(fy.to_i64() + 1, 0, h.to_i64() - 1).to_u64()
+    let stride = w.to_u64()
+    let i00 = off + (y0 * stride + x0) * 3
+    let i10 = off + (y0 * stride + x1) * 3
+    let i01 = off + (y1 * stride + x0) * 3
+    let i11 = off + (y1 * stride + x1) * 3
+    let w00 = (1.0 - tx) * (1.0 - ty)
+    let w10 = tx * (1.0 - ty)
+    let w01 = (1.0 - tx) * ty
+    let w11 = tx * ty
+    let r = buf[i00] * w00 + buf[i10] * w10 + buf[i01] * w01 + buf[i11] * w11
+    let g = buf[i00 + 1] * w00 + buf[i10 + 1] * w10 + buf[i01 + 1] * w01 + buf[i11 + 1] * w11
+    let b = buf[i00 + 2] * w00 + buf[i10 + 2] * w10 + buf[i01 + 2] * w01 + buf[i11 + 2] * w11
+    (r, g, b)
+}
+
+/// Tap offsets (source pixels) of the 13-tap downsample: a b c / d e f / g h i on a 2-pixel
+/// lattice, then j k l m on the 1-pixel diagonal.
+priv const TAP_X: [f32; 13] = [-2.0, 0.0, 2.0, -2.0, 0.0, 2.0, -2.0, 0.0, 2.0, -1.0, 1.0, -1.0, 1.0]
+priv const TAP_Y: [f32; 13] = [-2.0, -2.0, -2.0, 0.0, 0.0, 0.0, 2.0, 2.0, 2.0, -1.0, -1.0, 1.0, 1.0]
+/// The five 4-tap groups (centre j k l m weighted 0.5, four corner boxes 0.125 each).
+priv const GROUPS: [u64; 20] = [9, 10, 11, 12, 0, 1, 3, 4, 1, 2, 4, 5, 3, 4, 6, 7, 4, 5, 7, 8]
+priv const GROUP_W: [f32; 5] = [0.5, 0.125, 0.125, 0.125, 0.125]
+
+/// One normalized 13-tap downsample tap set centred at source pixel-space `(cx, cy)`. With
+/// `karis`, each group is weighted by `1 / (1 + luma)` and the result renormalized, which keeps
+/// single hot pixels from flickering into blobs.
+priv fn downsample_px(src: [f32], soff: u64, sw: u32, sh: u32, cx: f32, cy: f32, karis: bool) -> (f32, f32, f32) {
+    let tr: [f32; 13] = [0.0; 13]
+    let tg: [f32; 13] = [0.0; 13]
+    let tb: [f32; 13] = [0.0; 13]
+    for t in 0..13u64 {
+        let (r, g, b) = sample_rgb(src, soff, sw, sh, cx + TAP_X[t], cy + TAP_Y[t])
+        tr[t] = r
+        tg[t] = g
+        tb[t] = b
+    }
+    let or: f32 = 0.0
+    let og: f32 = 0.0
+    let ob: f32 = 0.0
+    let total: f32 = 0.0
+    for k in 0..5u64 {
+        let gr = (tr[GROUPS[k * 4]] + tr[GROUPS[k * 4 + 1]] + tr[GROUPS[k * 4 + 2]] + tr[GROUPS[k * 4 + 3]]) * 0.25
+        let gg = (tg[GROUPS[k * 4]] + tg[GROUPS[k * 4 + 1]] + tg[GROUPS[k * 4 + 2]] + tg[GROUPS[k * 4 + 3]]) * 0.25
+        let gb = (tb[GROUPS[k * 4]] + tb[GROUPS[k * 4 + 1]] + tb[GROUPS[k * 4 + 2]] + tb[GROUPS[k * 4 + 3]]) * 0.25
+        let w = if karis { GROUP_W[k] / (1.0 + luminance(gr, gg, gb)) } else { GROUP_W[k] }
+        or += w * gr
+        og += w * gg
+        ob += w * gb
+        total += w
+    }
+    (or / total, og / total, ob / total)
+}
+
+/// Downsamples the display image `src` into the first mip of `b.down` (Karis-weighted).
+@budget(max_heap_allocs: 0)
+priv fn downsample_first(src: [f32], sw: u32, sh: u32, mut dst: [f32], l: MipLevel) {
+    let rx = sw.to_f32() / l.w.to_f32()
+    let ry = sh.to_f32() / l.h.to_f32()
+    for y in 0..l.h.to_u64() {
+        for x in 0..l.w.to_u64() {
+            let (r, g, b) = downsample_px(src, 0, sw, sh, (x.to_f32() + 0.5) * rx, (y.to_f32() + 0.5) * ry, true)
+            let i = l.offset + (y * l.w.to_u64() + x) * 3
+            dst[i] = r
+            dst[i + 1] = g
+            dst[i + 2] = b
+        }
+    }
+}
+
+/// Downsamples mip `s` into mip `d` of the same chain.
+@budget(max_heap_allocs: 0)
+priv fn downsample_within(mut chain: [f32], s: MipLevel, d: MipLevel) {
+    let rx = s.w.to_f32() / d.w.to_f32()
+    let ry = s.h.to_f32() / d.h.to_f32()
+    for y in 0..d.h.to_u64() {
+        for x in 0..d.w.to_u64() {
+            let (r, g, b) = downsample_px(chain, s.offset, s.w, s.h, (x.to_f32() + 0.5) * rx, (y.to_f32() + 0.5) * ry, false)
+            let i = d.offset + (y * d.w.to_u64() + x) * 3
+            chain[i] = r
+            chain[i + 1] = g
+            chain[i + 2] = b
+        }
+    }
+}
+
+/// 3×3 tent sample of `src` at pixel-space `(u, v)` with a one-pixel radius.
+priv fn tent(src: [f32], off: u64, w: u32, h: u32, u: f32, v: f32) -> (f32, f32, f32) {
+    let r: f32 = 0.0
+    let g: f32 = 0.0
+    let b: f32 = 0.0
+    for k in 0..9u64 {
+        let dx = (k % 3).to_f32() - 1.0
+        let dy = (k / 3).to_f32() - 1.0
+        let wgt = (2.0 - dx.abs()) * (2.0 - dy.abs()) * 0.0625
+        let (sr, sg, sb) = sample_rgb(src, off, w, h, u + dx, v + dy)
+        r += wgt * sr
+        g += wgt * sg
+        b += wgt * sb
+    }
+    (r, g, b)
+}
+
+/// Blooms `img` (`width * height` RGB) in place: `img = img * (1 - k) + bloom * k`, where
+/// `bloom` is the mean of the tent-upsampled mip chain. A uniform image is left unchanged.
+@budget(max_heap_allocs: 0)
+pub fn Bloom2D.apply(mut b: Bloom2D, mut img: [f32], intensity: f32) {
+    let n = b.levels.len()
+    let pixels = b.width.to_u64() * b.height.to_u64()
+    if n == 0 || !(intensity > 0.0) || img.len() < pixels * 3 {
+        return
+    }
+    let first = b.levels[0]
+    downsample_first(img, b.width, b.height, mut b.down, first)
+    for k in 1..n {
+        downsample_within(mut b.down, b.levels[k - 1], b.levels[k])
+    }
+    let last = b.levels[n - 1]
+    for i in 0..last.w.to_u64() * last.h.to_u64() * 3 {
+        b.up[last.offset + i] = b.down[last.offset + i]
+    }
+    let k = n - 1
+    while k > 0 {
+        k -= 1
+        let l = b.levels[k]
+        let u = b.levels[k + 1]
+        let rx = u.w.to_f32() / l.w.to_f32()
+        let ry = u.h.to_f32() / l.h.to_f32()
+        for y in 0..l.h.to_u64() {
+            for x in 0..l.w.to_u64() {
+                let (tr, tg, tb) = tent(b.up, u.offset, u.w, u.h, (x.to_f32() + 0.5) * rx, (y.to_f32() + 0.5) * ry)
+                let i = l.offset + (y * l.w.to_u64() + x) * 3
+                b.up[i] = b.down[i] + tr
+                b.up[i + 1] = b.down[i + 1] + tg
+                b.up[i + 2] = b.down[i + 2] + tb
+            }
+        }
+    }
+    let norm = intensity / n.to_f32()
+    let keep = 1.0 - intensity
+    let rx = first.w.to_f32() / b.width.to_f32()
+    let ry = first.h.to_f32() / b.height.to_f32()
+    for y in 0..b.height.to_u64() {
+        for x in 0..b.width.to_u64() {
+            let (tr, tg, tb) = tent(b.up, first.offset, first.w, first.h, (x.to_f32() + 0.5) * rx, (y.to_f32() + 0.5) * ry)
+            let i = (y * b.width.to_u64() + x) * 3
+            img[i] = img[i] * keep + tr * norm
+            img[i + 1] = img[i + 1] * keep + tg * norm
+            img[i + 2] = img[i + 2] * keep + tb * norm
+        }
+    }
+}
+
+priv const AGX_MIN_EV: f32 = -12.47393
+priv const AGX_MAX_EV: f32 = 4.026069
+
+/// AgX base tone mapping of linear Rec. 709 RGB to display-linear `[0, 1]` RGB (inset matrix,
+/// log2 encoding over `[-12.47, 4.03]` EV, 6th-order sigmoid fit, outset matrix, 2.2 EOTF).
+pub fn agx(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let ir = 0.842479062253094 * r + 0.0784335999999992 * g + 0.0792237451477643 * b
+    let ig = 0.0423282422610123 * r + 0.878468636469772 * g + 0.0791661274605434 * b
+    let ib = 0.0423756549057051 * r + 0.0784336 * g + 0.879142973793104 * b
+    let cr = agx_curve(ir)
+    let cg = agx_curve(ig)
+    let cb = agx_curve(ib)
+    let or = 1.19687900512017 * cr - 0.0980208811401368 * cg - 0.0990297440797205 * cb
+    let og = -0.0528968517574562 * cr + 1.15190312990417 * cg - 0.0989611768448433 * cb
+    let ob = -0.0529716355144438 * cr - 0.0980434501171241 * cg + 1.15107367264116 * cb
+    (eotf_22(or), eotf_22(og), eotf_22(ob))
+}
+
+priv fn agx_curve(x: f32) -> f32 {
+    let lv = std.num.clamp(std.f32.log2(std.num.max(x, 0.0000000001)), AGX_MIN_EV, AGX_MAX_EV)
+    let t = (lv - AGX_MIN_EV) / (AGX_MAX_EV - AGX_MIN_EV)
+    let t2 = t * t
+    let t4 = t2 * t2
+    15.5 * t4 * t2 - 40.14 * t4 * t + 31.96 * t4 - 6.868 * t2 * t + 0.4298 * t2 + 0.1191 * t - 0.00232
+}
+
+priv fn eotf_22(v: f32) -> f32 {
+    std.f32.pow(std.num.clamp(v, 0.0, 1.0), 2.2)
+}
+
+/// Khronos PBR Neutral tone mapping of linear RGB to display-linear `[0, 1]` RGB.
+pub fn pbr_neutral(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let start: f32 = 0.76
+    let desat: f32 = 0.15
+    let x = std.num.min(r, std.num.min(g, b))
+    let offset = if x < 0.08 { x - 6.25 * x * x } else { 0.04 }
+    let cr = r - offset
+    let cg = g - offset
+    let cb = b - offset
+    let peak = std.num.max(cr, std.num.max(cg, cb))
+    if peak < start {
+        return (std.num.max(cr, 0.0), std.num.max(cg, 0.0), std.num.max(cb, 0.0))
+    }
+    let d = 1.0 - start
+    let new_peak = 1.0 - d * d / (peak + d - start)
+    let s = new_peak / peak
+    let mix = 1.0 - 1.0 / (desat * (peak - new_peak) + 1.0)
+    let or = std.num.clamp(cr * s * (1.0 - mix) + new_peak * mix, 0.0, 1.0)
+    let og = std.num.clamp(cg * s * (1.0 - mix) + new_peak * mix, 0.0, 1.0)
+    let ob = std.num.clamp(cb * s * (1.0 - mix) + new_peak * mix, 0.0, 1.0)
+    (or, og, ob)
+}
+
+pub fn apply_tonemap(op: Tonemap, r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    match op {
+        .AgX => agx(r, g, b)
+        .PbrNeutral => pbr_neutral(r, g, b)
+        .Clamp => (std.num.clamp(r, 0.0, 1.0), std.num.clamp(g, 0.0, 1.0), std.num.clamp(b, 0.0, 1.0))
+    }
+}
+
+/// Display-linear `[0, 1]` to an 8-bit sRGB code value.
+pub fn encode_srgb8(v: f32) -> u8 {
+    let c = std.num.clamp(v, 0.0, 1.0)
+    let s = if c <= 0.0031308 { 12.92 * c } else { 1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055 }
+    std.num.clamp((s * 255.0 + 0.5).floor(), 0.0, 255.0).to_u8()
+}
+
+/// Logical composite → integer upscale → display bloom → tone map, with every buffer allocated
+/// in `new`. `run` allocates nothing.
+pub struct Composite2D {
+    pub config: CompositeConfig
+    pub logical_w: u32
+    pub logical_h: u32
+    pub display_w: u32
+    pub display_h: u32
+    priv logical: Vec<f32>
+    priv upscaled: Vec<f32>
+    priv display: Vec<f32>
+    priv output: Vec<f32>
+    priv bloom: Bloom2D
+}
+
+pub fn Composite2D.new(logical_w: u32, logical_h: u32, config: CompositeConfig) -> Composite2D {
+    let lw = std.num.max(logical_w, 1)
+    let lh = std.num.max(logical_h, 1)
+    let cfg = config
+    cfg.scale = std.num.max(config.scale, 1)
+    let dw = lw * cfg.scale
+    let dh = lh * cfg.scale
+    let dn = dw.to_u64() * dh.to_u64() * 3
+    Composite2D {
+        config: cfg
+        logical_w: lw
+        logical_h: lh
+        display_w: dw
+        display_h: dh
+        logical: Vec.filled(lw.to_u64() * lh.to_u64() * 3, 0.0)
+        upscaled: Vec.filled(dn, 0.0)
+        display: Vec.filled(dn, 0.0)
+        output: Vec.filled(dn, 0.0)
+        bloom: Bloom2D.new(dw, dh, cfg.bloom_mips)
+    }
+}
+
+/// Direct light from `lights` at texel centre `(px, py)` with normal `n`.
+priv fn direct_light(sdf: Sdf2D, lights: [Light2D], px: f32, py: f32, nx: f32, ny: f32, nz: f32) -> (f32, f32, f32) {
+    let r: f32 = 0.0
+    let g: f32 = 0.0
+    let b: f32 = 0.0
+    for l in lights {
+        let dx = l.x - px
+        let dy = l.y - py
+        let dist = (dx * dx + dy * dy).sqrt()
+        if !(dist < l.radius) {
+            continue
+        }
+        let t = 1.0 - dist / l.radius
+        let atten = t * t * (3.0 - 2.0 * t)
+        let len3 = (dx * dx + dy * dy + l.height * l.height).sqrt()
+        let ndl = if len3 > 0.0 { std.num.max((nx * dx + ny * dy + nz * l.height) / len3, 0.0) } else { 1.0 }
+        if ndl == 0.0 {
+            continue
+        }
+        let shadow = if l.shadow_k > 0.0 && sdf.seed_count() > 0 { sample_soft_shadow(sdf, px, py, l.x, l.y, l.source_radius, l.shadow_k) } else { 1.0 }
+        let k = l.intensity * atten * ndl * shadow
+        r += k * l.r
+        g += k * l.g
+        b += k * l.b
+    }
+    (r, g, b)
+}
+
+/// Step 1: logical HDR composite. `irradiance` is `3 * w * h` RGB from Radiance Cascades, or
+/// empty for none; `sdf` is the occluder SDF for shadows and AO.
+@budget(max_heap_allocs: 0)
+pub fn Composite2D.compose_logical(mut c: Composite2D, g: GBuffer2D, irradiance: [f32], sdf: Sdf2D, lights: [Light2D]) {
+    if g.width != c.logical_w || g.height != c.logical_h {
+        return
+    }
+    let v = g.texels.view_of()
+    let has_e = irradiance.len() >= c.logical.len()
+    let use_ao = c.config.ao_strength > 0.0 && sdf.seed_count() > 0 && sdf.width == g.width && sdf.height == g.height
+    let w = c.logical_w.to_u64()
+    for i in 0..g.texels.len() {
+        let px = (i % w).to_f32() + 0.5
+        let py = (i / w).to_f32() + 0.5
+        let nx = v.normal_x[i]
+        let ny = v.normal_y[i]
+        let nz = v.normal_z[i]
+        let ao = if use_ao { sample_sdf_ao(sdf, px, py, nx, ny, c.config.ao_step, c.config.ao_strength) } else { 1.0 }
+        let (dr, dg, db) = direct_light(sdf, lights, px, py, nx, ny, nz)
+        let er = if has_e { irradiance[i * 3] * INV_PI } else { 0.0 }
+        let eg = if has_e { irradiance[i * 3 + 1] * INV_PI } else { 0.0 }
+        let eb = if has_e { irradiance[i * 3 + 2] * INV_PI } else { 0.0 }
+        c.logical[i * 3] = v.albedo_r[i] * (c.config.ambient_r * ao + dr + er) + v.emissive_r[i]
+        c.logical[i * 3 + 1] = v.albedo_g[i] * (c.config.ambient_g * ao + dg + eg) + v.emissive_g[i]
+        c.logical[i * 3 + 2] = v.albedo_b[i] * (c.config.ambient_b * ao + db + eb) + v.emissive_b[i]
+    }
+}
+
+/// Step 2: exact integer nearest-neighbour upscale of `src` (`sw × sh` RGB) by `scale` into `dst`.
+@budget(max_heap_allocs: 0)
+pub fn upscale_nearest(src: [f32], sw: u32, sh: u32, scale: u32, mut dst: [f32]) {
+    let s = std.num.max(scale, 1).to_u64()
+    let dw = sw.to_u64() * s
+    let dh = sh.to_u64() * s
+    if src.len() < sw.to_u64() * sh.to_u64() * 3 || dst.len() < dw * dh * 3 {
+        return
+    }
+    for y in 0..dh {
+        let row = (y / s) * sw.to_u64()
+        for x in 0..dw {
+            let si = (row + x / s) * 3
+            let di = (y * dw + x) * 3
+            dst[di] = src[si]
+            dst[di + 1] = src[si + 1]
+            dst[di + 2] = src[si + 2]
+        }
+    }
+}
+
+/// Steps 2–4 from the current logical buffer: upscale, bloom at display resolution, exposure and
+/// tone mapping.
+@budget(max_heap_allocs: 0)
+pub fn Composite2D.post(mut c: Composite2D) {
+    upscale_nearest(c.logical, c.logical_w, c.logical_h, c.config.scale, mut c.upscaled)
+    let n = c.display.len()
+    for i in 0..n {
+        c.display[i] = c.upscaled[i]
+    }
+    c.bloom.apply(mut c.display, c.config.bloom_intensity)
+    let e = c.config.exposure
+    let op = c.config.tonemap
+    let px = n / 3
+    for p in 0..px {
+        let (r, g, b) = apply_tonemap(op, c.display[p * 3] * e, c.display[p * 3 + 1] * e, c.display[p * 3 + 2] * e)
+        c.output[p * 3] = r
+        c.output[p * 3 + 1] = g
+        c.output[p * 3 + 2] = b
+    }
+}
+
+/// The whole frame: compose with the cascades' irradiance, then post.
+@budget(max_heap_allocs: 0)
+pub fn Composite2D.run(mut c: Composite2D, g: GBuffer2D, rc: RadianceCascades2D, sdf: Sdf2D, lights: [Light2D]) {
+    if rc.width == g.width && rc.height == g.height {
+        c.compose_logical(g, rc.irradiance, sdf, lights)
+    } else {
+        c.compose_logical(g, [], sdf, lights)
+    }
+    c.post()
+}
+
+priv fn rgb_at(buf: [f32], w: u32, h: u32, x: u32, y: u32) -> (f32, f32, f32) {
+    if x >= w || y >= h {
+        return (0.0, 0.0, 0.0)
+    }
+    let i = (y.to_u64() * w.to_u64() + x.to_u64()) * 3
+    (buf[i], buf[i + 1], buf[i + 2])
+}
+
+/// Logical HDR composite at texel `(x, y)`.
+pub fn Composite2D.logical_at(c: Composite2D, x: u32, y: u32) -> (f32, f32, f32) {
+    rgb_at(c.logical, c.logical_w, c.logical_h, x, y)
+}
+
+/// Upscaled HDR before bloom at display pixel `(x, y)`.
+pub fn Composite2D.upscaled_at(c: Composite2D, x: u32, y: u32) -> (f32, f32, f32) {
+    rgb_at(c.upscaled, c.display_w, c.display_h, x, y)
+}
+
+/// Bloomed HDR before tone mapping at display pixel `(x, y)`.
+pub fn Composite2D.display_at(c: Composite2D, x: u32, y: u32) -> (f32, f32, f32) {
+    rgb_at(c.display, c.display_w, c.display_h, x, y)
+}
+
+/// Tone-mapped display-linear output at display pixel `(x, y)`.
+pub fn Composite2D.output_at(c: Composite2D, x: u32, y: u32) -> (f32, f32, f32) {
+    rgb_at(c.output, c.display_w, c.display_h, x, y)
+}
+
+/// Writes the output as RGBA8 sRGB (`4 * display_w * display_h` bytes, alpha 255).
+@budget(max_heap_allocs: 0)
+pub fn Composite2D.write_srgb8(c: Composite2D, mut out: [u8]) {
+    let px = std.num.min(out.len() / 4, c.output.len() / 3)
+    for p in 0..px {
+        out[p * 4] = encode_srgb8(c.output[p * 3])
+        out[p * 4 + 1] = encode_srgb8(c.output[p * 3 + 1])
+        out[p * 4 + 2] = encode_srgb8(c.output[p * 3 + 2])
+        out[p * 4 + 3] = 255
+    }
+}
+
+/// Bit-exact hash of the tone-mapped output.
+pub fn Composite2D.output_hash(c: Composite2D) -> u64 {
+    hash_f32s(c.output)
+}

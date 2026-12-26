@@ -1,0 +1,437 @@
+// Deterministic Jump Flood Algorithm signed distance field (DS-07 B3, Rong & Tan 2006).
+//
+// Seeds are texel coordinates. Every candidate comparison uses the strict lexicographic order
+// `(dist_sq, seed_y, seed_x)` with integer distances, so the winner among any candidate set is
+// unique: results do not depend on neighbour scan order or thread order and are bit-exact on
+// every run and platform. The schedule is `1+JFA+1`: one step-1 pass, the halving steps
+// `N/2 .. 1` (`N` = next power of two ≥ max(width, height)), then one more step-1 pass, which
+// removes nearly all of plain JFA's few-percent error. Distances are lighting/debug data only;
+// never use them for gameplay collision.
+//
+// Sign convention: outside texels store `|centre - nearest seed centre| - 0.5`, inside texels
+// store `-(|centre - nearest free centre| - 0.5)`, so the zero crossing sits on texel edges.
+namespace light2d
+
+/// Marks a texel with no seed yet.
+pub const NO_SEED: i32 = -1
+/// Distance reported when the mask has no seeds at all.
+pub const SDF_FAR: f32 = 1000000.0
+/// Self-shadow grace distance: starting inside an occluder is ignored for this many lpx.
+priv const SHADOW_SELF_ESCAPE: f32 = 1.5
+priv const SHADOW_MAX_STEPS: u32 = 128
+
+/// Signed distance field over a logical-resolution mask, with the nearest-seed map that built it.
+/// All storage is allocated in `new`; rebuilding allocates nothing.
+pub struct Sdf2D {
+    pub width: u32
+    pub height: u32
+    priv mask: Vec<bool>
+    priv dist: Vec<f32>
+    /// Nearest mask texel for every texel (outside JFA result).
+    priv near_x: Vec<i32>
+    priv near_y: Vec<i32>
+    priv a_x: Vec<i32>
+    priv a_y: Vec<i32>
+    priv b_x: Vec<i32>
+    priv b_y: Vec<i32>
+    priv seeds: u64
+}
+
+pub fn Sdf2D.new(width: u32, height: u32) -> Sdf2D {
+    let w = std.num.max(width, 1)
+    let h = std.num.max(height, 1)
+    let n = w.to_u64() * h.to_u64()
+    Sdf2D {
+        width: w
+        height: h
+        mask: Vec.filled(n, false)
+        dist: Vec.filled(n, SDF_FAR)
+        near_x: Vec.filled(n, NO_SEED)
+        near_y: Vec.filled(n, NO_SEED)
+        a_x: Vec.filled(n, NO_SEED)
+        a_y: Vec.filled(n, NO_SEED)
+        b_x: Vec.filled(n, NO_SEED)
+        b_y: Vec.filled(n, NO_SEED)
+        seeds: 0
+    }
+}
+
+/// Occluder SDF of `g`: seeds are texels with `occluder >= 0.5`.
+pub fn Sdf2D.from_gbuffer(g: GBuffer2D) -> Sdf2D {
+    let s = Sdf2D.new(g.width, g.height)
+    s.rebuild_occluders(g, 0.5)
+    s
+}
+
+/// Number of seed texels in the last rebuild.
+pub fn Sdf2D.seed_count(s: Sdf2D) -> u64 {
+    s.seeds
+}
+
+/// The `1+JFA+1` step schedule for a `width × height` grid: `1, N/2, …, 2, 1, 1`.
+pub fn jfa_steps(width: u32, height: u32) -> Vec<u32> {
+    let out: Vec<u32> = [1]
+    let step = jfa_first_halving_step(width, height)
+    while step >= 1 {
+        out.push(step)
+        step = step / 2
+    }
+    out.push(1)
+    out
+}
+
+/// Passes in the `1+JFA+1` schedule: the halving steps plus the two step-1 passes.
+pub fn jfa_pass_count(width: u32, height: u32) -> u32 {
+    let count: u32 = 2
+    let step = jfa_first_halving_step(width, height)
+    while step >= 1 {
+        count += 1
+        step = step / 2
+    }
+    count
+}
+
+/// `N / 2` where `N` is the next power of two at or above `max(width, height)` (at least 1).
+priv fn jfa_first_halving_step(width: u32, height: u32) -> u32 {
+    let m = std.num.max(std.num.max(width, height), 1)
+    let n: u32 = 1
+    while n < m {
+        n = n * 2
+    }
+    std.num.max(n / 2, 1)
+}
+
+priv fn dist_sq(sx: i32, sy: i32, px: i64, py: i64) -> i64 {
+    let dx = sx.to_i64() - px
+    let dy = sy.to_i64() - py
+    dx * dx + dy * dy
+}
+
+/// The deterministic total order on candidate seeds for the texel at `(px, py)`: smaller squared
+/// distance wins, then smaller `seed_y`, then smaller `seed_x`. A missing seed always loses.
+pub fn seed_less(ax: i32, ay: i32, bx: i32, by: i32, px: i64, py: i64) -> bool {
+    if ax < 0 {
+        return false
+    }
+    if bx < 0 {
+        return true
+    }
+    let da = dist_sq(ax, ay, px, py)
+    let db = dist_sq(bx, by, px, py)
+    if da != db {
+        return da < db
+    }
+    if ay != by {
+        return ay < by
+    }
+    ax < bx
+}
+
+/// One jump pass: every texel keeps the best of its own seed and the seeds of the eight texels
+/// `step` away. `reverse` scans the neighbours in the opposite order; the total order makes the
+/// result identical either way.
+@budget(max_heap_allocs: 0)
+priv fn jump_pass(src_x: [i32], src_y: [i32], mut dst_x: [i32], mut dst_y: [i32], width: u32, height: u32, step: u32, reverse: bool) {
+    let w = width.to_i64()
+    let h = height.to_i64()
+    let st = step.to_i64()
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x).to_u64()
+            let bx = src_x[i]
+            let by = src_y[i]
+            for k in 0..9 {
+                let kk: i64 = if reverse { 8 - k.to_i64() } else { k.to_i64() }
+                let qx = x + (kk % 3 - 1) * st
+                let qy = y + (kk / 3 - 1) * st
+                if qx < 0 || qy < 0 || qx >= w || qy >= h {
+                    continue
+                }
+                let j = (qy * w + qx).to_u64()
+                let cx = src_x[j]
+                let cy = src_y[j]
+                if seed_less(cx, cy, bx, by, x, y) {
+                    bx = cx
+                    by = cy
+                }
+            }
+            dst_x[i] = bx
+            dst_y[i] = by
+        }
+    }
+}
+
+/// Seeds `a_*` from the mask (`want` selects mask or complement), runs the full schedule, and
+/// leaves the result in `a_*`.
+@budget(max_heap_allocs: 0)
+priv fn run_jfa(mut s: Sdf2D, want: bool, reverse: bool) -> u64 {
+    let w = s.width
+    let h = s.height
+    let n = s.mask.len()
+    let seeds: u64 = 0
+    for i in 0..n {
+        if s.mask[i] == want {
+            s.a_x[i] = (i % w.to_u64()).to_i32()
+            s.a_y[i] = (i / w.to_u64()).to_i32()
+            seeds += 1
+        } else {
+            s.a_x[i] = NO_SEED
+            s.a_y[i] = NO_SEED
+        }
+    }
+    if seeds == 0 {
+        return 0
+    }
+    // Ping-pong a -> b -> a over the schedule `1, N/2, ..., 1, 1`; an odd pass count ends with
+    // one copy back so the result always lands in `a_*`.
+    let in_a = true
+    let step: u32 = 1
+    let halving = jfa_first_halving_step(w, h)
+    let passes = 0
+    let total = jfa_pass_count(w, h)
+    while passes < total {
+        if in_a {
+            jump_pass(s.a_x, s.a_y, mut s.b_x, mut s.b_y, w, h, step, reverse)
+        } else {
+            jump_pass(s.b_x, s.b_y, mut s.a_x, mut s.a_y, w, h, step, reverse)
+        }
+        in_a = !in_a
+        passes += 1
+        if passes == 1 {
+            step = halving
+        } else if step > 1 {
+            step = step / 2
+        }
+    }
+    if !in_a {
+        for i in 0..n {
+            s.a_x[i] = s.b_x[i]
+            s.a_y[i] = s.b_y[i]
+        }
+    }
+    seeds
+}
+
+/// Rebuilds from the internal mask. Allocation-free.
+@budget(max_heap_allocs: 0)
+priv fn rebuild(mut s: Sdf2D, reverse: bool) {
+    let w = s.width.to_u64()
+    let n = s.mask.len()
+    let seeds = run_jfa(mut s, true, reverse)
+    s.seeds = seeds
+    for i in 0..n {
+        s.near_x[i] = s.a_x[i]
+        s.near_y[i] = s.a_y[i]
+    }
+    if seeds == 0 {
+        for i in 0..n {
+            s.dist[i] = SDF_FAR
+        }
+        return
+    }
+    let free = run_jfa(mut s, false, reverse)
+    for i in 0..n {
+        let px = (i % w).to_i64()
+        let py = (i / w).to_i64()
+        if s.mask[i] {
+            s.dist[i] = if free == 0 { -SDF_FAR } else { -(dist_sq(s.a_x[i], s.a_y[i], px, py).to_f32().sqrt() - 0.5) }
+        } else {
+            s.dist[i] = dist_sq(s.near_x[i], s.near_y[i], px, py).to_f32().sqrt() - 0.5
+        }
+    }
+}
+
+/// Rebuilds from an explicit mask of `width * height` flags (true = seed / solid).
+@budget(max_heap_allocs: 0)
+pub fn Sdf2D.rebuild_from_mask(mut s: Sdf2D, mask: [bool]) {
+    let n = s.mask.len()
+    for i in 0..n {
+        s.mask[i] = i < mask.len() && mask[i]
+    }
+    rebuild(mut s, false)
+}
+
+/// Rebuilds from `g`'s occluders: a texel is solid when `occluder >= threshold`.
+@budget(max_heap_allocs: 0)
+pub fn Sdf2D.rebuild_occluders(mut s: Sdf2D, g: GBuffer2D, threshold: f32) {
+    let n = std.num.min(s.mask.len(), g.texels.len())
+    let v = g.texels.view_of()
+    for i in 0..n {
+        s.mask[i] = v.occluder[i] >= threshold
+    }
+    rebuild(mut s, false)
+}
+
+/// Rebuilds from every texel a radiance ray must stop at or pass through: any occluder opacity
+/// or any emission. Radiance Cascades sphere-trace against this field so they never step over a
+/// glow or a thin wall.
+@budget(max_heap_allocs: 0)
+pub fn Sdf2D.rebuild_sources(mut s: Sdf2D, g: GBuffer2D) {
+    let n = std.num.min(s.mask.len(), g.texels.len())
+    let v = g.texels.view_of()
+    for i in 0..n {
+        s.mask[i] = v.occluder[i] > 0.0 || v.emissive_r[i] > 0.0 || v.emissive_g[i] > 0.0 || v.emissive_b[i] > 0.0
+    }
+    rebuild(mut s, false)
+}
+
+/// Signed distance at texel `(x, y)` (clamped to the grid).
+pub fn Sdf2D.distance(s: Sdf2D, x: i64, y: i64) -> f32 {
+    let cx = std.num.clamp(x, 0, s.width.to_i64() - 1)
+    let cy = std.num.clamp(y, 0, s.height.to_i64() - 1)
+    s.dist[(cy * s.width.to_i64() + cx).to_u64()]
+}
+
+/// Whether texel `(x, y)` is a seed (solid). Outside the grid is empty.
+pub fn Sdf2D.is_solid(s: Sdf2D, x: i64, y: i64) -> bool {
+    if x < 0 || y < 0 || x >= s.width.to_i64() || y >= s.height.to_i64() {
+        return false
+    }
+    s.mask[(y * s.width.to_i64() + x).to_u64()]
+}
+
+/// Nearest seed texel to texel `(x, y)`; `.None` when the mask is empty or out of range.
+pub fn Sdf2D.nearest_seed(s: Sdf2D, x: u32, y: u32) -> Option<(i32, i32)> {
+    if x >= s.width || y >= s.height {
+        return .None
+    }
+    let i = y.to_u64() * s.width.to_u64() + x.to_u64()
+    if s.near_x[i] < 0 { .None } else { .Some((s.near_x[i], s.near_y[i])) }
+}
+
+/// Bilinear signed distance at continuous position `(x, y)` (texel centres at `+0.5`).
+pub fn Sdf2D.sample(s: Sdf2D, x: f32, y: f32) -> f32 {
+    let u = x - 0.5
+    let v = y - 0.5
+    let fx = u.floor()
+    let fy = v.floor()
+    let tx = u - fx
+    let ty = v - fy
+    let ix = fx.to_i64()
+    let iy = fy.to_i64()
+    let d00 = s.distance(ix, iy)
+    let d10 = s.distance(ix + 1, iy)
+    let d01 = s.distance(ix, iy + 1)
+    let d11 = s.distance(ix + 1, iy + 1)
+    let top = d00 + (d10 - d00) * tx
+    let bottom = d01 + (d11 - d01) * tx
+    top + (bottom - top) * ty
+}
+
+/// Bit-exact hash of the distance column and nearest-seed map.
+pub fn Sdf2D.state_hash(s: Sdf2D) -> u64 {
+    let h = fnv_mix_u64(FNV_OFFSET_BASIS, s.width.to_u64())
+    h = fnv_mix_u64(h, s.height.to_u64())
+    for i in 0..s.dist.len() {
+        h = fnv_mix_f32(h, s.dist[i])
+        h = fnv_mix_i64(h, s.near_x[i].to_i64())
+        h = fnv_mix_i64(h, s.near_y[i].to_i64())
+    }
+    h
+}
+
+/// Exact squared distance from texel `(x, y)` to the nearest set texel of `mask`, by brute force
+/// (`std.i64.MAX` when the mask is empty). Reference for testing JFA accuracy.
+pub fn exact_nearest_dist_sq(mask: [bool], width: u32, height: u32, x: i64, y: i64) -> i64 {
+    let best = std.i64.MAX
+    let w = width.to_u64()
+    for i in 0..std.num.min(mask.len(), w * height.to_u64()) {
+        if !mask[i] {
+            continue
+        }
+        let d = dist_sq((i % w).to_i32(), (i / w).to_i32(), x, y)
+        if d < best {
+            best = d
+        }
+    }
+    best
+}
+
+/// Exact signed distance field by brute force, using the same convention as `Sdf2D`.
+pub fn exact_sdf(mask: [bool], width: u32, height: u32) -> Vec<f32> {
+    let w = width.to_u64()
+    let n = w * height.to_u64()
+    let free: Vec<bool> = Vec.with_capacity(n)
+    let any_set = false
+    let any_free = false
+    for i in 0..n {
+        let m = i < mask.len() && mask[i]
+        free.push(!m)
+        any_set = any_set || m
+        any_free = any_free || !m
+    }
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let x = (i % w).to_i64()
+        let y = (i / w).to_i64()
+        if !any_set {
+            out.push(SDF_FAR)
+        } else if !free[i] {
+            out.push(if any_free { -(exact_nearest_dist_sq(free, width, height, x, y).to_f32().sqrt() - 0.5) } else { -SDF_FAR })
+        } else {
+            out.push(exact_nearest_dist_sq(mask, width, height, x, y).to_f32().sqrt() - 0.5)
+        }
+    }
+    out
+}
+
+/// SDF soft shadow toward a light at `(lx, ly)` (iq's penumbra estimate, DS-07 B1). Marches from
+/// `(x, y)`, keeps `min(k * h / t)`, and returns 1 (lit) to 0 (shadowed). The march stops
+/// `light_radius` short of the light so an occluding emitter does not shadow itself, and ignores
+/// occluders within `SHADOW_SELF_ESCAPE` lpx of the start so lit wall faces are not self-shadowed.
+pub fn sample_soft_shadow(s: Sdf2D, x: f32, y: f32, lx: f32, ly: f32, light_radius: f32, k: f32) -> f32 {
+    let dx = lx - x
+    let dy = ly - y
+    let len = (dx * dx + dy * dy).sqrt()
+    let end = len - std.num.max(light_radius, 0.0)
+    if end <= 0.0 {
+        return 1.0
+    }
+    let ux = dx / len
+    let uy = dy / len
+    let res: f32 = 1.0
+    let t = std.num.max(0.02 * len, 0.25)
+    for _ in 0..SHADOW_MAX_STEPS {
+        if t >= end {
+            break
+        }
+        let h = s.sample(x + ux * t, y + uy * t)
+        if h <= 0.0 {
+            if t < SHADOW_SELF_ESCAPE {
+                t += 0.5
+                continue
+            }
+            return 0.0
+        }
+        res = std.num.min(res, k * h / t)
+        t += std.num.clamp(h, 0.5, std.num.max(len * 0.25, 0.5))
+    }
+    std.num.clamp(res, 0.0, 1.0)
+}
+
+/// 2D SDF ambient occlusion at `(x, y)`: samples the field at 1, 2, and 3 × `step` lpx along
+/// five directions spread over the half circle around the 2D normal `(nx, ny)`, or eight
+/// directions over the full circle when the normal faces the camera (`|n.xy|` near zero).
+/// Returns 1 (open) to 0 (fully occluded).
+pub fn sample_sdf_ao(s: Sdf2D, x: f32, y: f32, nx: f32, ny: f32, step: f32, strength: f32) -> f32 {
+    let nl = (nx * nx + ny * ny).sqrt()
+    let half = nl > 0.01
+    let dirs: u32 = if half { 5 } else { 8 }
+    let base = if half { std.f32.atan2(ny, nx) - std.f32.HALF_PI } else { 0.0 }
+    let span = if half { std.f32.PI } else { std.f32.TAU }
+    let occ: f32 = 0.0
+    let total: f32 = 0.0
+    for d in 0..dirs {
+        let a = if half { base + span * d.to_f32() / (dirs - 1).to_f32() } else { span * (d.to_f32() + 0.5) / dirs.to_f32() }
+        let (sa, ca) = std.f32.sin_cos(a)
+        let w: f32 = 1.0
+        for k in 1..4u32 {
+            let dist = step * k.to_f32()
+            let h = s.sample(x + ca * dist, y + sa * dist)
+            occ += w * std.num.clamp((dist - h) / dist, 0.0, 1.0)
+            total += w
+            w = w * 0.5
+        }
+    }
+    std.num.clamp(1.0 - strength * occ / total, 0.0, 1.0)
+}
