@@ -1,0 +1,936 @@
+// Inspectable 2D physics sandbox core bridging author.Scene2D, author.EditSession,
+// phys2.World2D, world.Schedule, world.WriteJournal, and phys2.ImpulseLedger.
+// Zero FFI, zero SDL, zero Fs.
+namespace lab
+
+pub const SANDBOX2D_BASE_PX_PER_METER: f32 = 80.0
+pub const SANDBOX2D_DEFAULT_WIDTH: u32 = 1280
+pub const SANDBOX2D_DEFAULT_HEIGHT: u32 = 720
+priv const SANDBOX2D_NUDGE_IMPULSE: f32 = 2.5
+priv const SANDBOX2D_PI: f32 = 3.14159265358979323846
+
+@derive(Eq, Show)
+pub enum SandboxError {
+    Author(author.Error)
+    Physics { reason: str }
+    UnknownEntity { id: str }
+    InvalidSystem { name: str }
+}
+
+/// Explicit 4-system schedule for Sandbox2D.
+/// Passes `world.Schedule.lint()` with zero 1-frame lag warnings or event issues.
+pub fn sandbox2d_schedule() -> world.Schedule {
+    world.Schedule.new([
+        world.SystemMeta {
+            name: "InputApply"
+            accesses: [
+                world.SystemAccess { resource: "Inputs", kind: .ReadCurrent }
+                world.SystemAccess { resource: "Grab", kind: .ReadWrite }
+                world.SystemAccess { resource: "Bodies2D", kind: .ReadWrite }
+            ]
+        }
+        world.SystemMeta {
+            name: "StepPhysics"
+            accesses: [
+                world.SystemAccess { resource: "Bodies2D", kind: .ReadWrite }
+                world.SystemAccess { resource: "Contacts2D", kind: .ReadWrite }
+                world.SystemAccess { resource: "Grab", kind: .ReadCurrent }
+                world.SystemAccess { resource: "ImpactEvents", kind: .Emit }
+            ]
+        }
+        world.SystemMeta {
+            name: "EmitAudio"
+            accesses: [
+                world.SystemAccess { resource: "ImpactEvents", kind: .Consume }
+                world.SystemAccess { resource: "Bodies2D", kind: .ReadCurrent }
+                world.SystemAccess { resource: "AudioQueue", kind: .ReadWrite }
+            ]
+        }
+        world.SystemMeta {
+            name: "UpdateMetrics"
+            accesses: [
+                world.SystemAccess { resource: "Bodies2D", kind: .ReadCurrent }
+                world.SystemAccess { resource: "Contacts2D", kind: .ReadCurrent }
+            ]
+        }
+    ])
+}
+
+@derive(Copy)
+priv struct BodySnapshot {
+    id: core.EntityId
+    x: f32
+    y: f32
+    angle: f32
+    vx: f32
+    vy: f32
+    ang_vel: f32
+}
+
+pub struct Sandbox2D {
+    pub session: author.EditSession
+    pub physics: phys2.World2D
+    pub schedule: world.Schedule
+    pub cursor: world.MidTickCursor
+    pub journal: world.WriteJournal
+    pub camera: draw.Camera2D
+    pub name_to_entity: Map<str, core.EntityId>
+    pub entity_to_name: Map<core.EntityId, str>
+    pub colors: Map<str, str>
+    pub spring_joints: Vec<(str, phys2.JointId)>
+    pub grab_joint: Option<phys2.JointId>
+    pub grabbed_entity: Option<core.EntityId>
+    pub selected_entity: Option<str>
+    pub paused: bool
+    pub tick_count: u64
+    pub total_impacts: u64
+    pub last_hash: u64
+    priv seed: u64
+    priv record_causal: bool
+    priv pending_input: core.InputFrame
+    priv pending_ptr_x: f32
+    priv pending_ptr_y: f32
+    priv pending_ui_consumed: bool
+    priv pending_ignore_pause: bool
+    priv pending_cues: Vec<myaku_audio.ImpactCue>
+    priv pre_snapshots: Vec<BodySnapshot>
+}
+
+pub fn parse_body_kind(s: str) -> phys2.BodyKind {
+    match s {
+        "static" => .Static
+        "kinematic" => .Kinematic
+        _ => .Dynamic
+    }
+}
+
+pub fn parse_surface_kind(s: str) -> phys2.SurfaceKind {
+    match s {
+        "metal" => .Metal
+        "glass" => .Glass
+        "felt" => .Felt
+        "stone" => .Stone
+        _ => .Wood
+    }
+}
+
+pub fn surface_to_audio_material(s: phys2.SurfaceKind) -> myaku_audio.SurfaceMaterial {
+    match s {
+        .Wood => .Wood
+        .Metal => .Metal
+        .Glass => .Glass
+        .Felt => .Felt
+        .Stone => .Stone
+    }
+}
+
+priv fn shape_from_def(e: author.EntityDef2D) -> phys2.Shape2D {
+    match e.shape {
+        "circle" => phys2.Shape2D.Circle { radius: e.radius }
+        "segment" => phys2.Shape2D.Segment {
+            ax: e.seg_ax
+            ay: e.seg_ay
+            bx: e.seg_bx
+            by: e.seg_by
+        }
+        _ => phys2.Shape2D.Box { half_w: e.half_w, half_h: e.half_h }
+    }
+}
+
+priv fn material_from_def(e: author.EntityDef2D, kind: phys2.BodyKind, shape: phys2.Shape2D, surface: phys2.SurfaceKind) -> phys2.Material2D {
+    let preset = surface.material()
+    let area: f32 = match shape {
+        .Circle { radius } => SANDBOX2D_PI * radius * radius
+        .Box { half_w, half_h } => 4.0 * half_w * half_h
+        .Segment { .. } => 0.0
+    }
+    let density = if kind == .Dynamic && e.mass > 0.0 && area > 0.0 {
+        e.mass / area
+    } else {
+        preset.density
+    }
+    let friction = if std.f32.is_finite(e.friction) && e.friction >= 0.0 { e.friction } else { preset.friction }
+    let restitution = if std.f32.is_finite(e.restitution) {
+        std.num.clamp(e.restitution, 0.0, 1.0)
+    } else {
+        preset.restitution
+    }
+    phys2.Material2D { friction, restitution, density }
+}
+
+priv fn body_def_from_author(e: author.EntityDef2D) -> phys2.BodyDef2D {
+    let kind = parse_body_kind(e.kind)
+    let surface = parse_surface_kind(e.surface)
+    let shape = shape_from_def(e)
+    let material = material_from_def(e, kind, shape, surface)
+    phys2.BodyDef2D {
+        shape
+        kind
+        x: e.x
+        y: e.y
+        angle: e.angle
+        surface
+        material: .Some(material)
+    }
+}
+
+priv fn camera_from_scene(scene: author.Scene2D, viewport_w: u32, viewport_h: u32) -> draw.Camera2D {
+    let zoom = if std.f32.is_finite(scene.camera_zoom) && scene.camera_zoom > 0.0 {
+        scene.camera_zoom
+    } else {
+        1.0
+    }
+    draw.Camera2D {
+        center_x: scene.camera_x
+        center_y: scene.camera_y
+        zoom_px_per_meter: zoom * SANDBOX2D_BASE_PX_PER_METER
+        viewport_w
+        viewport_h
+    }
+}
+
+pub fn Sandbox2D.camera_for_viewport(sb: Sandbox2D, viewport_w: u32, viewport_h: u32) -> draw.Camera2D {
+    let base_zoom = if std.f32.is_finite(sb.session.authored.camera_zoom) && sb.session.authored.camera_zoom > 0.0 {
+        sb.session.authored.camera_zoom
+    } else {
+        1.0
+    }
+    let scale_w = viewport_w.to_f32() / SANDBOX2D_DEFAULT_WIDTH.to_f32()
+    let scale_h = viewport_h.to_f32() / SANDBOX2D_DEFAULT_HEIGHT.to_f32()
+    let fit = std.num.min(scale_w, scale_h)
+    let px_per_m = std.num.max(1.0, base_zoom * SANDBOX2D_BASE_PX_PER_METER * fit)
+    draw.Camera2D {
+        center_x: sb.camera.center_x
+        center_y: sb.camera.center_y
+        zoom_px_per_meter: px_per_m
+        viewport_w
+        viewport_h
+    }
+}
+
+priv fn hydrate_physics(
+    scene: author.Scene2D
+    seed: u64
+    record_causal: bool
+) -> (phys2.World2D, Map<str, core.EntityId>, Map<core.EntityId, str>, Map<str, str>, Vec<(str, phys2.JointId)>) fails { SandboxError } {
+    let cfg = phys2.WorldConfig2D {
+        gravity_x: scene.gravity_x
+        gravity_y: scene.gravity_y
+        tick_rate_hz: scene.tick_rate
+        seed
+    }
+    let w = phys2.World2D.with_capacity(cfg, scene.entities.len())
+    w.record_causal = record_causal
+
+    let name_to_entity: Map<str, core.EntityId> = Map.new<str, core.EntityId>()
+    let entity_to_name: Map<core.EntityId, str> = Map.new<core.EntityId, str>()
+    let colors: Map<str, str> = Map.new<str, str>()
+    let spring_joints: Vec<(str, phys2.JointId)> = []
+
+    for e in scene.entities {
+        let def = body_def_from_author(e)
+        let id = try {
+            w.spawn_body(def)?
+        } catch {
+            phys2.InvalidBody2D { reason } => fail .Physics { reason: "${e.id}: $reason" }
+        }
+        name_to_entity.insert(e.id.clone(), id)
+        entity_to_name.insert(id, e.id.clone())
+        colors.insert(e.id.clone(), e.color_hex.clone())
+    }
+
+    for sp in scene.springs {
+        let .Some(body_a) = name_to_entity.lookup(sp.entity_a) else {
+            fail .UnknownEntity { id: sp.entity_a.clone() }
+        }
+        let body_b: Option<core.EntityId> = if sp.entity_b.is_empty() {
+            .None
+        } else {
+            let .Some(b) = name_to_entity.lookup(sp.entity_b) else {
+                fail .UnknownEntity { id: sp.entity_b.clone() }
+            }
+            .Some(b)
+        }
+        let joint = phys2.SpringJoint2D {
+            body_a
+            body_b
+            anchor_ax: sp.anchor_ax
+            anchor_ay: sp.anchor_ay
+            anchor_bx: sp.anchor_bx
+            anchor_by: sp.anchor_by
+            rest_length: sp.rest_length
+            stiffness: sp.stiffness
+            damping: sp.damping
+        }
+        let .Some(jid) = w.add_spring(joint) else {
+            fail .Physics { reason: "failed to add spring '${sp.id}'" }
+        }
+        spring_joints.push((sp.id.clone(), jid))
+    }
+
+    (w, name_to_entity, entity_to_name, colors, spring_joints)
+}
+
+pub fn Sandbox2D.from_scene(move scene: author.Scene2D, seed: u64, record_causal: bool) -> Sandbox2D fails { SandboxError } {
+    let session = try {
+        author.EditSession.new(move scene)?
+    } catch {
+        err => fail .Author(err)
+    }
+    let (physics, name_to_entity, entity_to_name, colors, spring_joints) = hydrate_physics(
+        session.authored
+        seed
+        record_causal
+    )?
+    let schedule = sandbox2d_schedule()
+    let cursor = world.MidTickCursor.new(0, schedule.systems.len())
+    let camera = camera_from_scene(session.authored, SANDBOX2D_DEFAULT_WIDTH, SANDBOX2D_DEFAULT_HEIGHT)
+    let last_hash = physics.state_hash()
+    Sandbox2D {
+        session
+        physics
+        schedule
+        cursor
+        journal: world.WriteJournal.new(world.DEFAULT_JOURNAL_CAPACITY)
+        camera
+        name_to_entity
+        entity_to_name
+        colors
+        spring_joints
+        grab_joint: .None
+        grabbed_entity: .None
+        selected_entity: .None
+        paused: false
+        tick_count: 0
+        total_impacts: 0
+        last_hash
+        seed
+        record_causal
+        pending_input: core.InputFrame.empty(0, core.SeatId.local())
+        pending_ptr_x: 0.0
+        pending_ptr_y: 0.0
+        pending_ui_consumed: false
+        pending_ignore_pause: false
+        pending_cues: []
+        pre_snapshots: []
+    }
+}
+
+pub fn Sandbox2D.reset_from_authored(mut sb: Sandbox2D) fails { SandboxError } {
+    let (physics, name_to_entity, entity_to_name, colors, spring_joints) = hydrate_physics(
+        sb.session.authored
+        sb.seed
+        sb.record_causal
+    )?
+    sb.physics = move physics
+    sb.name_to_entity = move name_to_entity
+    sb.entity_to_name = move entity_to_name
+    sb.colors = move colors
+    sb.spring_joints = move spring_joints
+    sb.grab_joint = .None
+    sb.grabbed_entity = .None
+    sb.journal.clear()
+    sb.tick_count = 0
+    sb.total_impacts = 0
+    sb.cursor = world.MidTickCursor.new(0, sb.schedule.systems.len())
+    sb.pending_cues.clear()
+    sb.pre_snapshots.clear()
+    if sb.selected_entity is .Some(name) && !sb.name_to_entity.contains(name) {
+        sb.selected_entity = .None
+    }
+    sb.last_hash = sb.physics.state_hash()
+}
+
+pub fn Sandbox2D.entity_id(sb: Sandbox2D, name: str) -> Option<core.EntityId> {
+    sb.name_to_entity.lookup(name)
+}
+
+pub fn Sandbox2D.entity_name(sb: Sandbox2D, id: core.EntityId) -> Option<str> {
+    sb.entity_to_name.lookup(id)
+}
+
+pub fn Sandbox2D.body_of(sb: Sandbox2D, name: str) -> Option<phys2.Body2D> {
+    let .Some(id) = sb.name_to_entity.lookup(name) else { return .None }
+    sb.physics.body(id)
+}
+
+pub fn Sandbox2D.state_hash(sb: Sandbox2D) -> u64 {
+    let h = sb.physics.state_hash()
+    let p: u64 = if sb.paused { 0x9E37_79B9_7F4A_7C15 } else { 0 }
+    h ^ p
+}
+
+pub fn Sandbox2D.clone_checkpoint(sb: Sandbox2D) -> Sandbox2D {
+    let cloned_session = sb.session.clone()
+    Sandbox2D {
+        session: move cloned_session
+        physics: sb.physics.clone_checkpoint()
+        schedule: sandbox2d_schedule()
+        cursor: sb.cursor
+        journal: world.WriteJournal.new(world.DEFAULT_JOURNAL_CAPACITY)
+        camera: sb.camera
+        name_to_entity: sb.name_to_entity.clone()
+        entity_to_name: sb.entity_to_name.clone()
+        colors: sb.colors.clone()
+        spring_joints: sb.spring_joints.clone()
+        grab_joint: sb.grab_joint
+        grabbed_entity: sb.grabbed_entity
+        selected_entity: sb.selected_entity.clone()
+        paused: sb.paused
+        tick_count: sb.tick_count
+        total_impacts: sb.total_impacts
+        last_hash: sb.last_hash
+        seed: sb.seed
+        record_causal: sb.record_causal
+        pending_input: sb.pending_input
+        pending_ptr_x: sb.pending_ptr_x
+        pending_ptr_y: sb.pending_ptr_y
+        pending_ui_consumed: sb.pending_ui_consumed
+        pending_ignore_pause: sb.pending_ignore_pause
+        pending_cues: []
+        pre_snapshots: []
+    }
+}
+
+priv fn fmt_f32_3(v: f32) -> str {
+    if !std.f32.is_finite(v) {
+        return "$v"
+    }
+    let neg = v < 0.0
+    let abs_v = if neg { -v } else { v }
+    let scaled = std.f32.round(abs_v * 1000.0).to_i64()
+    let whole = scaled / 1000
+    let frac = scaled % 1000
+    let sign = if neg && scaled > 0 { "-" } else { "" }
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${sign}${whole}.${pad}${frac}"
+}
+
+priv fn fmt_pose(x: f32, y: f32, angle: f32) -> str {
+    "(${fmt_f32_3(x)},${fmt_f32_3(y)},a=${fmt_f32_3(angle)})"
+}
+
+priv fn fmt_vel(vx: f32, vy: f32, ang_vel: f32) -> str {
+    "(${fmt_f32_3(vx)},${fmt_f32_3(vy)},w=${fmt_f32_3(ang_vel)})"
+}
+
+priv fn release_active_grab(mut sb: Sandbox2D) {
+    if sb.grab_joint is .Some(jid) {
+        let _ = sb.physics.remove_joint(jid)
+    }
+    sb.grab_joint = .None
+    sb.grabbed_entity = .None
+}
+
+priv fn run_input_apply(mut sb: Sandbox2D) {
+    let input = sb.pending_input
+    let tick = sb.physics.tick()
+    if input.action_pause {
+        sb.paused = !sb.paused
+    }
+    if input.action_reset {
+        try {
+            sb.reset_from_authored()?
+        } catch {
+            err => {
+                sb.journal.record(world.WriteRecord {
+                    tick
+                    system: "InputApply"
+                    entity: core.EntityId.invalid()
+                    field: "reset"
+                    before: "running"
+                    after: "error: $err"
+                })
+            }
+        }
+        return
+    }
+    if !sb.pending_ui_consumed {
+        if input.is_left_pressed() {
+            release_active_grab(mut sb)
+            if sb.physics.point_pick(sb.pending_ptr_x, sb.pending_ptr_y, phys2.ALL_LAYERS) is .Some(id) {
+                if sb.entity_to_name.lookup(id) is .Some(name) {
+                    sb.selected_entity = .Some(name)
+                }
+                if sb.physics.body(id) is .Some(b) && b.kind == .Dynamic {
+                    if sb.physics.grab_body(id, sb.pending_ptr_x, sb.pending_ptr_y) is .Some(jid) {
+                        sb.grab_joint = .Some(jid)
+                        sb.grabbed_entity = .Some(id)
+                        sb.journal.record(world.WriteRecord {
+                            tick
+                            system: "InputApply"
+                            entity: id
+                            field: "grab"
+                            before: "none"
+                            after: "attached(${fmt_f32_3(sb.pending_ptr_x)},${fmt_f32_3(sb.pending_ptr_y)})"
+                        })
+                    }
+                }
+            } else {
+                sb.selected_entity = .None
+            }
+        }
+        if input.is_left_held() {
+            if sb.grab_joint is .Some(jid) {
+                let _ = sb.physics.move_grab(jid, sb.pending_ptr_x, sb.pending_ptr_y)
+            }
+        }
+        if input.is_left_released() {
+            if sb.grabbed_entity is .Some(id) {
+                sb.journal.record(world.WriteRecord {
+                    tick
+                    system: "InputApply"
+                    entity: id
+                    field: "grab"
+                    before: "attached"
+                    after: "released"
+                })
+            }
+            release_active_grab(mut sb)
+        }
+    }
+
+    let has_move = std.f32.is_finite(input.move_x) && std.f32.is_finite(input.move_y)
+        && (input.move_x != 0.0 || input.move_y != 0.0)
+    if has_move && sb.selected_entity is .Some(name) {
+        if sb.name_to_entity.lookup(name) is .Some(id) {
+            if sb.physics.body(id) is .Some(before) && before.kind == .Dynamic {
+                let px = input.move_x * SANDBOX2D_NUDGE_IMPULSE
+                let py = input.move_y * SANDBOX2D_NUDGE_IMPULSE
+                if sb.physics.apply_impulse(id, px, py) {
+                    if sb.physics.body(id) is .Some(after) {
+                        sb.journal.record(world.WriteRecord {
+                            tick
+                            system: "InputApply"
+                            entity: id
+                            field: "vel"
+                            before: fmt_vel(before.vel_x, before.vel_y, before.ang_vel)
+                            after: fmt_vel(after.vel_x, after.vel_y, after.ang_vel)
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn run_step_physics(mut sb: Sandbox2D) {
+    if sb.paused && !sb.pending_ignore_pause {
+        return
+    }
+    let tick = sb.physics.tick()
+    sb.pre_snapshots.clear()
+    let ids = sb.physics.body_ids()
+    for id in ids {
+        if sb.physics.body(id) is .Some(b) && b.kind == .Dynamic {
+            sb.pre_snapshots.push(BodySnapshot {
+                id
+                x: b.pose.x
+                y: b.pose.y
+                angle: b.pose.angle
+                vx: b.vel_x
+                vy: b.vel_y
+                ang_vel: b.ang_vel
+            })
+        }
+    }
+
+    sb.physics.step()
+
+    for snap in sb.pre_snapshots {
+        if sb.physics.body(snap.id) is .Some(after) {
+            if after.pose.x != snap.x || after.pose.y != snap.y || after.pose.angle != snap.angle {
+                sb.journal.record(world.WriteRecord {
+                    tick
+                    system: "StepPhysics"
+                    entity: snap.id
+                    field: "pos"
+                    before: fmt_pose(snap.x, snap.y, snap.angle)
+                    after: fmt_pose(after.pose.x, after.pose.y, after.pose.angle)
+                })
+            }
+            if after.vel_x != snap.vx || after.vel_y != snap.vy || after.ang_vel != snap.ang_vel {
+                sb.journal.record(world.WriteRecord {
+                    tick
+                    system: "StepPhysics"
+                    entity: snap.id
+                    field: "vel"
+                    before: fmt_vel(snap.vx, snap.vy, snap.ang_vel)
+                    after: fmt_vel(after.vel_x, after.vel_y, after.ang_vel)
+                })
+            }
+        }
+    }
+}
+
+priv fn run_emit_audio(mut sb: Sandbox2D) {
+    if sb.paused && !sb.pending_ignore_pause {
+        return
+    }
+    let half_w = (sb.camera.viewport_w.to_f32() * 0.5) / draw.world_scale(sb.camera)
+    let denom = std.num.max(half_w, 0.001)
+    let tick_rate_hz = sb.physics.config().tick_rate_hz
+    for ev in sb.physics.events() {
+        if ev is .Impact {
+            occurrence
+            body_a
+            body_b
+            surface_a
+            surface_b
+            normal_impulse
+            world_x
+            ..
+        } {
+            let pan = std.num.clamp((world_x - sb.camera.center_x) / denom, -1.0, 1.0)
+            sb.pending_cues.push(myaku_audio.ImpactCue {
+                occurrence
+                body_a: body_a.slot
+                body_b: body_b.slot
+                surface_a: surface_to_audio_material(surface_a)
+                surface_b: surface_to_audio_material(surface_b)
+                impulse: normal_impulse
+                pan
+                tick: occurrence.tick
+                tick_rate_hz
+            })
+        }
+    }
+}
+
+priv fn run_update_metrics(mut sb: Sandbox2D) {
+    if !sb.paused || sb.pending_ignore_pause {
+        sb.tick_count += 1
+        sb.total_impacts += sb.pending_cues.len()
+    }
+    sb.last_hash = sb.state_hash()
+}
+
+/// Begins a new fixed tick for mid-tick stepping without running any systems yet.
+pub fn Sandbox2D.begin_tick(
+    mut sb: Sandbox2D
+    input: core.InputFrame
+    world_pointer_x: f32
+    world_pointer_y: f32
+    ui_consumed_pointer: bool
+) {
+    sb.pending_input = input
+    sb.pending_ptr_x = world_pointer_x
+    sb.pending_ptr_y = world_pointer_y
+    sb.pending_ui_consumed = ui_consumed_pointer
+    sb.pending_ignore_pause = false
+    sb.pending_cues.clear()
+    sb.cursor = world.MidTickCursor.new(sb.physics.tick(), sb.schedule.systems.len())
+}
+
+/// Runs a single system in the active tick cursor and returns its name.
+pub fn Sandbox2D.step_one_system(mut sb: Sandbox2D) -> Option<str> {
+    let .Some(idx) = sb.cursor.advance_one() else {
+        return .None
+    }
+    let name = sb.schedule.systems[idx].name.clone()
+    match idx {
+        0 => run_input_apply(mut sb)
+        1 => run_step_physics(mut sb)
+        2 => run_emit_audio(mut sb)
+        3 => run_update_metrics(mut sb)
+        _ => {}
+    }
+    .Some(name)
+}
+
+/// Advances systems in the active tick until immediately before `target_system`.
+pub fn Sandbox2D.run_until_system(mut sb: Sandbox2D, target_system: str) -> Vec<str> fails { SandboxError } {
+    let .Some(target_idx) = world.MidTickCursor.find_system_index(sb.schedule, target_system) else {
+        fail .InvalidSystem { name: target_system.clone() }
+    }
+    let steps = sb.cursor.steps_until(target_idx)
+    let executed: Vec<str> = []
+    for _ in 0..steps {
+        if sb.step_one_system() is .Some(name) {
+            executed.push(name)
+        }
+    }
+    executed
+}
+
+/// Runs any remaining systems in the active tick and returns emitted audio cues.
+pub fn Sandbox2D.finish_tick(mut sb: Sandbox2D) -> Vec<myaku_audio.ImpactCue> {
+    while !sb.cursor.is_finished() {
+        let _ = sb.step_one_system()
+    }
+    sb.pending_ignore_pause = false
+    std.mem.take(mut sb.pending_cues)
+}
+
+/// Executes one complete fixed tick through the 4-system schedule.
+pub fn Sandbox2D.step_tick(
+    mut sb: Sandbox2D
+    input: core.InputFrame
+    world_pointer_x: f32
+    world_pointer_y: f32
+    ui_consumed_pointer: bool
+) -> Vec<myaku_audio.ImpactCue> {
+    sb.begin_tick(input, world_pointer_x, world_pointer_y, ui_consumed_pointer)
+    sb.finish_tick()
+}
+
+/// Executes one fixed tick even while `sb.paused` is true (inspector "Step 1 Tick").
+pub fn Sandbox2D.step_tick_forced(
+    mut sb: Sandbox2D
+    input: core.InputFrame
+    world_pointer_x: f32
+    world_pointer_y: f32
+    ui_consumed_pointer: bool
+) -> Vec<myaku_audio.ImpactCue> {
+    sb.begin_tick(input, world_pointer_x, world_pointer_y, ui_consumed_pointer)
+    sb.pending_ignore_pause = true
+    sb.finish_tick()
+}
+
+priv fn sync_springs_from_authored(mut sb: Sandbox2D) {
+    for (_, jid) in sb.spring_joints {
+        let _ = sb.physics.remove_joint(jid)
+    }
+    sb.spring_joints.clear()
+    for sp in sb.session.authored.springs {
+        let .Some(body_a) = sb.name_to_entity.lookup(sp.entity_a) else { continue }
+        let body_b: Option<core.EntityId> = if sp.entity_b.is_empty() {
+            .None
+        } else {
+            let .Some(b) = sb.name_to_entity.lookup(sp.entity_b) else { continue }
+            .Some(b)
+        }
+        let joint = phys2.SpringJoint2D {
+            body_a
+            body_b
+            anchor_ax: sp.anchor_ax
+            anchor_ay: sp.anchor_ay
+            anchor_bx: sp.anchor_bx
+            anchor_by: sp.anchor_by
+            rest_length: sp.rest_length
+            stiffness: sp.stiffness
+            damping: sp.damping
+        }
+        if sb.physics.add_spring(joint) is .Some(jid) {
+            sb.spring_joints.push((sp.id.clone(), jid))
+        }
+    }
+}
+
+priv fn sync_entity_def_to_live(
+    mut sb: Sandbox2D
+    before: author.EntityDef2D
+    after: author.EntityDef2D
+    system: str
+) fails { SandboxError } {
+    let .Some(id) = sb.name_to_entity.lookup(after.id) else {
+        fail .UnknownEntity { id: after.id.clone() }
+    }
+    let tick = sb.physics.tick()
+    if after.x != before.x || after.y != before.y || after.angle != before.angle {
+        let _ = sb.physics.set_pose(id, phys2.Pose2D { x: after.x, y: after.y, angle: after.angle })
+        sb.journal.record(world.WriteRecord {
+            tick
+            system: system.clone()
+            entity: id
+            field: "pos"
+            before: fmt_pose(before.x, before.y, before.angle)
+            after: fmt_pose(after.x, after.y, after.angle)
+        })
+    }
+    if after.surface != before.surface
+        || after.mass != before.mass
+        || after.friction != before.friction
+        || after.restitution != before.restitution {
+        let kind = parse_body_kind(after.kind)
+        let shape = shape_from_def(after)
+        let surface = parse_surface_kind(after.surface)
+        let mat = material_from_def(after, kind, shape, surface)
+        let _ = sb.physics.set_surface(id, surface, .Some(mat))
+        if after.surface != before.surface {
+            sb.journal.record(world.WriteRecord {
+                tick
+                system: system.clone()
+                entity: id
+                field: "surface"
+                before: before.surface.clone()
+                after: after.surface.clone()
+            })
+        }
+        if after.mass != before.mass {
+            sb.journal.record(world.WriteRecord {
+                tick
+                system: system.clone()
+                entity: id
+                field: "mass"
+                before: fmt_f32_3(before.mass)
+                after: fmt_f32_3(after.mass)
+            })
+        }
+        if after.friction != before.friction {
+            sb.journal.record(world.WriteRecord {
+                tick
+                system: system.clone()
+                entity: id
+                field: "friction"
+                before: fmt_f32_3(before.friction)
+                after: fmt_f32_3(after.friction)
+            })
+        }
+        if after.restitution != before.restitution {
+            sb.journal.record(world.WriteRecord {
+                tick
+                system: system.clone()
+                entity: id
+                field: "restitution"
+                before: fmt_f32_3(before.restitution)
+                after: fmt_f32_3(after.restitution)
+            })
+        }
+    }
+    if after.color_hex != before.color_hex {
+        sb.colors.insert(after.id.clone(), after.color_hex.clone())
+        sb.journal.record(world.WriteRecord {
+            tick
+            system: system.clone()
+            entity: id
+            field: "color_hex"
+            before: before.color_hex.clone()
+            after: after.color_hex.clone()
+        })
+    }
+}
+
+priv fn sync_scene_diff(
+    mut sb: Sandbox2D
+    before: author.Scene2D
+    after: author.Scene2D
+    system: str
+) fails { SandboxError } {
+    let tick = sb.physics.tick()
+    if after.gravity_y != before.gravity_y || after.gravity_x != before.gravity_x {
+        sb.physics.set_gravity(after.gravity_x, after.gravity_y)
+    }
+    if after.tick_rate != before.tick_rate {
+        let cfg = sb.physics.config()
+        sb.physics.set_config(phys2.WorldConfig2D { tick_rate_hz: after.tick_rate, ..cfg })
+    }
+
+    let topology_changed = false
+    for ea in before.entities {
+        if after.entity_index(ea.id).is_none() {
+            if sb.name_to_entity.remove(ea.id) is .Some(id) {
+                if sb.grabbed_entity is .Some(g) && g == id {
+                    release_active_grab(mut sb)
+                }
+                let _ = sb.entity_to_name.remove(id)
+                let _ = sb.colors.remove(ea.id)
+                let _ = sb.physics.remove_body(id)
+                topology_changed = true
+                sb.journal.record(world.WriteRecord {
+                    tick
+                    system: system.clone()
+                    entity: id
+                    field: "spawn"
+                    before: "present"
+                    after: "removed"
+                })
+            }
+            if sb.selected_entity is .Some(sel) && sel == ea.id {
+                sb.selected_entity = .None
+            }
+        }
+    }
+
+    for eb in after.entities {
+        if before.entity_index(eb.id) is .Some(idx) {
+            sync_entity_def_to_live(mut sb, before.entities[idx], eb, system)?
+        } else {
+            let id = try {
+                sb.physics.spawn_body(body_def_from_author(eb))?
+            } catch {
+                phys2.InvalidBody2D { reason } => fail .Physics { reason: "${eb.id}: $reason" }
+            }
+            sb.name_to_entity.insert(eb.id.clone(), id)
+            sb.entity_to_name.insert(id, eb.id.clone())
+            sb.colors.insert(eb.id.clone(), eb.color_hex.clone())
+            topology_changed = true
+            sb.journal.record(world.WriteRecord {
+                tick
+                system: system.clone()
+                entity: id
+                field: "spawn"
+                before: "absent"
+                after: "spawned"
+            })
+        }
+    }
+
+    if topology_changed || before.springs != after.springs {
+        sync_springs_from_authored(mut sb)
+    }
+    sb.last_hash = sb.state_hash()
+}
+
+pub fn Sandbox2D.apply_author_edit(
+    mut sb: Sandbox2D
+    base_rev: u64
+    op: author.EditOp
+    dry_run: bool
+) -> author.EditReceipt fails { SandboxError } {
+    let prev = sb.session.authored.clone()
+    let receipt = try {
+        sb.session.apply_checked(base_rev, op, dry_run)?
+    } catch {
+        err => fail .Author(err)
+    }
+    if receipt.applied {
+        sync_scene_diff(mut sb, prev, sb.session.authored, "AuthorPatch")?
+    }
+    receipt
+}
+
+pub fn Sandbox2D.undo(mut sb: Sandbox2D) -> author.EditReceipt fails { SandboxError } {
+    let prev = sb.session.authored.clone()
+    let receipt = try {
+        sb.session.undo()?
+    } catch {
+        err => fail .Author(err)
+    }
+    if receipt.applied {
+        sync_scene_diff(mut sb, prev, sb.session.authored, "AuthorUndo")?
+    }
+    receipt
+}
+
+pub fn Sandbox2D.redo(mut sb: Sandbox2D) -> author.EditReceipt fails { SandboxError } {
+    let prev = sb.session.authored.clone()
+    let receipt = try {
+        sb.session.redo()?
+    } catch {
+        err => fail .Author(err)
+    }
+    if receipt.applied {
+        sync_scene_diff(mut sb, prev, sb.session.authored, "AuthorRedo")?
+    }
+    receipt
+}
+
+/// Explicitly saves the currently selected entity's running pose into `session.authored`.
+pub fn Sandbox2D.save_selected_pose_as_authored(mut sb: Sandbox2D) -> Option<author.EditReceipt> fails { SandboxError } {
+    let .Some(name) = sb.selected_entity.clone() else {
+        return .None
+    }
+    let .Some(id) = sb.name_to_entity.lookup(name) else {
+        return .None
+    }
+    let .Some(b) = sb.physics.body(id) else {
+        return .None
+    }
+    let receipt = try {
+        sb.session.save_running_pose_as_authored(name, b.pose.x, b.pose.y, b.pose.angle)?
+    } catch {
+        err => fail .Author(err)
+    }
+    .Some(receipt)
+}
