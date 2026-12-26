@@ -101,6 +101,48 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
+## Bloodshot temporal verification
+
+[`temporal.blood`](pkg/observe/temporal.blood) adapts the temporal verification
+math from [Bloodshot](https://github.com/anomalyco/bloodshot) at commit
+`d3585dc2473cb2bb86b89c405bec1aa82001fc01`:
+
+- `src/verify/temporal.blood` (blob `2025620204885afd16b1621c7a677e5a23ac1e4b`)
+- `src/verify/temporal_track.blood` (blob `c08830e922d14996b967793f7addb2f9a237ee60`)
+- `src/verify/rules.blood` (blob `8e092b9dc385b7d7760a5462a167669163d47ad5`)
+
+Copyright (c) 2026 Anomaly. Licensed under the MIT License.
+
+The checks (pop-in, pop-out, fade cuts, teleports, jumps, velocity snaps, and
+oscillation) are rewritten for Myaku's world-space `TrackedSample`s with cut
+windows and evidence levels; they no longer read `ui.Rect` element tracks.
+Myaku adds the planted-foot slip rule over `myaku_motion.MotionLedger`. Myaku
+does not include or depend on Bloodshot at runtime.
+
+```text
+MIT License
+
+Copyright (c) 2026 Anomaly
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## JetBrains Mono Regular
 
 [`JetBrainsMono-Regular.ttf`](assets/fonts/JetBrainsMono-Regular.ttf) is the
