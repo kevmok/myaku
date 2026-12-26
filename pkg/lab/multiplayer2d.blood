@@ -1,0 +1,904 @@
+// One fixed clock, two seat streams. The only state compared across peers is
+// the quantized snapshot. Neither local physics handles nor display poses travel.
+namespace lab
+
+priv const SERVER_2D: myaku_net.PeerId = myaku_net.PeerId { raw: 0 }
+priv const WINDOW_2D: u64 = 256
+
+@derive(Copy)
+priv struct Control2D {
+    body: core.NetId = core.NetId { raw: 0 }
+    grab: Option<phys2.JointId> = .None
+}
+
+pub struct AuthorityWorld2D {
+    pub sim: Sandbox2D
+    pub net_ids: myaku_net.NetIdMap
+    pub sessions: Vec<myaku_net.PeerSession>
+    pub gate: myaku_net.AuthorityGate
+    priv controls: Vec<Control2D>
+    priv next_id: u64 = 1
+    priv waiting: Vec<myaku_net.SeatInputWire> = []
+    priv processed_tick: u64 = 0
+    priv authenticated: Vec<bool> = [false, false]
+}
+
+priv fn link_error(e: myaku_net.Error) -> SandboxError {
+    .Physics { reason: "multiplayer transport: $e" }
+}
+
+// Allocate once per lifetime. Removing a body cannot renumber a survivor,
+// even if phys2 recycles its local slot on the following edit.
+priv fn AuthorityWorld2D.bind_bodies(mut w: AuthorityWorld2D) fails { SandboxError } {
+    for def in w.sim.session.authored.entities {
+        let .Some(id) = w.sim.entity_id(def.id) else { fail .UnknownEntity { id: def.id.clone() } }
+        if w.net_ids.lookup_net(id).is_some() { continue }
+        let net_id = core.NetId { raw: w.next_id }
+        w.net_ids.bind(net_id, id) catch { err => fail link_error(err) }
+        w.next_id += 1
+        if def.kind == "dynamic" {
+            for c in mut w.controls {
+                if !c.body.is_valid() {
+                    c.body = net_id
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn AuthorityWorld2D.new(scene: author.Scene2D, seed: u64) -> AuthorityWorld2D fails { SandboxError } {
+    validate_scene_physics(scene)?
+    let sessions: Vec<myaku_net.PeerSession> = []
+    for i in 0..2 {
+        sessions.push(myaku_net.PeerSession {
+            peer: myaku_net.PeerId { raw: i.to_u32() + 1 }
+            seat: core.SeatId { raw: i.to_u8() }
+            epoch: myaku_net.ConnEpoch { raw: 1 }
+        })
+    }
+    let w = AuthorityWorld2D {
+        sim: Sandbox2D.from_scene(scene.clone(), seed, false)?
+        net_ids: myaku_net.NetIdMap.new(), sessions
+        gate: myaku_net.AuthorityGate.new(0)
+        controls: [Control2D {}, Control2D {}]
+    }
+    w.bind_bodies()?
+    w
+}
+
+priv fn Control2D.release(mut c: Control2D, mut physics: phys2.World2D) {
+    if c.grab is .Some(joint) { let _ = physics.remove_joint(joint) }
+    c.grab = .None
+}
+
+priv fn grab_target(physics: phys2.World2D, ids: myaku_net.NetIdMap,
+    input: myaku_net.SeatInputWire) -> Option<core.NetId> {
+    let id = physics.point_pick(input.aim_x.to_f32() / 1000.0, input.aim_y.to_f32() / 1000.0, phys2.ALL_LAYERS)?
+    if physics.body(id)?.kind != .Dynamic { return .None }
+    ids.lookup_net(id)
+}
+
+priv fn Control2D.drive(mut c: Control2D, mut physics: phys2.World2D, ids: myaku_net.NetIdMap,
+    input: myaku_net.SeatInputWire, target: Option<core.NetId>) {
+    let x = input.aim_x.to_f32() / 1000.0
+    let y = input.aim_y.to_f32() / 1000.0
+    if input.grab || input.buttons == 0 { c.release(mut physics) }
+    if target is .Some(net_id) && ids.lookup_entity(net_id) is .Some(id) {
+        c.body = net_id
+        c.grab = physics.grab_body(id, x, y)
+    }
+    if c.grab is .Some(joint) { let _ = physics.move_grab(joint, x, y) }
+    if input.move_x == 0 && input.move_y == 0 { return }
+    let .Some(id) = ids.lookup_entity(c.body) else { return }
+    let .Some(b) = physics.body(id) else { return }
+    let push = b.mass * SANDBOX2D_NUDGE_ACCEL * physics.dt()
+    let px = nudge_axis(myaku_net.dequantize_milli_unit(input.move_x), b.vel_x)
+    let py = nudge_axis(-myaku_net.dequantize_milli_unit(input.move_y), b.vel_y)
+    let _ = physics.apply_impulse(id, px * push, py * push)
+}
+
+// Resolve all hits before creating joints. Selection alone never locks a
+// crate. A held joint stays exclusive until release or disconnect.
+priv fn AuthorityWorld2D.apply_inputs(mut w: AuthorityWorld2D, tick: u64, inputs: [myaku_net.SeatInputWire]) {
+    let targets: Vec<Option<core.NetId>> = [.None, .None]
+    for input in inputs {
+        let i = input.seat.raw.to_u64()
+        if input.grab || input.buttons == 0 { w.controls[i].release(mut w.sim.physics) }
+        if input.grab { targets[i] = grab_target(w.sim.physics, w.net_ids, input) }
+    }
+    if targets[0].is_some() && targets[0] == targets[1] {
+        if myaku_net.AuthorityGate.grab_winner(tick, inputs) is .Some(winner) {
+            targets[1 - winner.raw.to_u64()] = .None
+        }
+    }
+    for i in 0..2 {
+        if targets[i] is .Some(target) && w.controls[1 - i].body == target {
+            if w.controls[1 - i].grab.is_some() { targets[i] = .None }
+            else { w.controls[1 - i].body = core.NetId.invalid() }
+        }
+    }
+    for i in 0..2 {
+        for input in inputs {
+            if input.seat.raw.to_u64() == i {
+                w.controls[i].drive(mut w.sim.physics, w.net_ids, input, targets[i])
+            }
+        }
+    }
+}
+
+priv fn replicated_body(b: phys2.Body2D, net_id: core.NetId, dt: f32,
+    owner_seat: core.SeatId) -> myaku_net.NetEntityState fails { myaku_net.Error } {
+    myaku_net.NetEntityState {
+        net_id, owner_seat
+        pos_x: myaku_net.quantize_mm(b.pose.x)?, pos_y: myaku_net.quantize_mm(b.pose.y)?
+        rot: myaku_net.quantize_mm(b.pose.angle)?
+        vel_x: myaku_net.quantize_mm(b.vel_x * dt)?, vel_y: myaku_net.quantize_mm(b.vel_y * dt)?
+        ang_vel_z: myaku_net.quantize_mm(b.ang_vel * dt)?
+    }
+}
+
+pub fn AuthorityWorld2D.snapshot(w: AuthorityWorld2D) -> myaku_net.NetSnapshot fails { myaku_net.Error } {
+    let states: Vec<myaku_net.NetEntityState> = []
+    for def in w.sim.session.authored.entities {
+        let .Some(id) = w.sim.entity_id(def.id) else { fail .InvalidEntity }
+        let .Some(net_id) = w.net_ids.lookup_net(id) else { fail .InvalidNetId }
+        let .Some(body) = w.sim.physics.body(id) else { fail .InvalidEntity }
+        let owner = core.SeatId { raw: 255 }
+        for i in 0..2 {
+            if w.controls[i].body == net_id { owner = w.sessions[i].seat }
+        }
+        states.push(replicated_body(body, net_id, w.sim.physics.dt(), owner)?)
+    }
+    myaku_net.NetSnapshot.new(w.sim.physics.tick(), w.sim.session.revision,
+        [w.sessions[0].last_processed_seq, w.sessions[1].last_processed_seq], move states)?
+}
+
+priv fn handshake_2d(scene: author.Scene2D, revision: u64) -> myaku_net.HandshakeInfo {
+    let assets: u64 = 0
+    for e in scene.entities { assets = hash_mix_str(hash_mix_str(assets, e.surface), e.color_hex) }
+    let config = hash_mix_u64(scene.gravity_x.to_bits().to_u64(), scene.gravity_y.to_bits().to_u64())
+    myaku_net.HandshakeInfo {
+        build_tag: "myaku-slice3-2d-v1", tick_rate_hz: scene.tick_rate
+        scene_hash: hash_mix_str(0, scene.encode_pretty()), asset_manifest_hash: assets
+        physics_config_hash: hash_mix_str(config, "phys2/defaults/v1"), revision
+    }
+}
+
+priv fn aim_mm(x: f32) -> i16 {
+    std.num.clamp(myaku_net.quantize_mm(x) ?? 0, -32768, 32767).to_i16()
+}
+
+// The lab host supplies pointer coordinates in world metres, as in Sandbox2D.
+// Transport sequence numbers restart at one on each connection epoch.
+priv fn seat_wire(frame: core.InputFrame, session: myaku_net.PeerSession,
+    now: u64, seq: u32) -> myaku_net.SeatInputWire {
+    myaku_net.SeatInputWire {
+        seat: session.seat, tick: now, seq, epoch: session.epoch
+        move_x: myaku_net.quantize_milli_unit(frame.move_x) ?? 0
+        move_y: myaku_net.quantize_milli_unit(frame.move_y) ?? 0
+        aim_x: aim_mm(frame.pointer_x), aim_y: aim_mm(frame.pointer_y)
+        grab: frame.is_left_pressed(), action: frame.action_chime
+        buttons: if !frame.is_left_released() && (frame.is_left_held() || frame.pointer_down) { 1 } else { 0 }
+    }
+}
+
+@derive(Copy)
+priv struct NetImpact2D {
+    id: core.EventOccurrenceId
+    lo: u64
+    hi: u64
+    material: myaku_audio.SurfaceMaterial
+    energy: f32
+    pan: f32
+}
+
+// Contact order can differ in prediction. With one physics substep, a pair
+// emits at most one impact per tick. Use that pair for its occurrence ID.
+priv fn collect_impacts(physics: phys2.World2D, ids: myaku_net.NetIdMap, tick: u64) -> Vec<NetImpact2D> {
+    let out: Vec<NetImpact2D> = []
+    for event in physics.events() {
+        if event is .Impact { body_a, body_b, surface_a, surface_b, normal_impulse, world_x, .. } {
+            let .Some(a) = ids.lookup_net(body_a) else { continue }
+            let .Some(b) = ids.lookup_net(body_b) else { continue }
+            let lo = std.num.min(a.raw, b.raw)
+            let hi = std.num.max(a.raw, b.raw)
+            out.push(NetImpact2D {
+                id: core.EventOccurrenceId { tick, seq: hash_mix_u64(hash_mix_u64(0, lo), hi).to_u32() }
+                lo, hi, energy: normal_impulse, pan: std.num.clamp(world_x / 8.0, -1.0, 1.0)
+                material: myaku_audio.dominant_impact_material(surface_to_audio_material(surface_a),
+                    surface_to_audio_material(surface_b))
+            })
+        }
+    }
+    out
+}
+
+priv struct LocalPrediction2D {
+    sim: Sandbox2D
+    ids: myaku_net.NetIdMap
+    control: Control2D = Control2D {}
+}
+
+priv fn LocalPrediction2D.restore(mut local: LocalPrediction2D, snapshot: myaku_net.NetSnapshot,
+    seat: core.SeatId) fails { SandboxError } {
+    // Fresh contact caches keep a discarded prediction out of the replay.
+    local.sim.reset_from_authored()?
+    local.ids.reset()
+    local.control = Control2D {}
+    let hz = local.sim.session.authored.tick_rate.to_f32()
+    // EditSession appends new bodies and preserves survivor order, so these
+    // two lists stay aligned even after a local physics slot is recycled.
+    for i in 0..snapshot.entities.len() {
+        let e = snapshot.entities[i]
+        let .Some(id) = local.sim.entity_id(local.sim.session.authored.entities[i].id) else { fail link_error(.InvalidEntity) }
+        local.ids.bind(e.net_id, id) catch { err => fail link_error(err) }
+        if e.owner_seat == seat { local.control.body = e.net_id }
+        let _ = local.sim.physics.set_pose(id, phys2.Pose2D {
+            x: myaku_net.dequantize_mm(e.pos_x), y: myaku_net.dequantize_mm(e.pos_y)
+            angle: myaku_net.dequantize_mm(e.rot)
+        })
+        let _ = local.sim.physics.set_velocity(id, myaku_net.dequantize_mm(e.vel_x) * hz,
+            myaku_net.dequantize_mm(e.vel_y) * hz, myaku_net.dequantize_mm(e.ang_vel_z) * hz)
+    }
+}
+
+pub struct ClientNode2D {
+    pub seat: core.SeatId
+    pub epoch: myaku_net.ConnEpoch
+    pub online: bool = true
+    pub connected: bool = false
+    pub rejected: Option<myaku_net.RejectReason> = .None
+    pub handshake: myaku_net.HandshakeInfo
+    pub history: myaku_net.InputHistory
+    pub reconciler: myaku_net.PredictionReconciler = myaku_net.PredictionReconciler { epsilon: 1 }
+    pub interpolation: myaku_net.InterpolationBuffer
+    pub stats: myaku_net.PeerStats = myaku_net.PeerStats {}
+    pub audio: myaku_audio.AudioEngine
+    pub duplicate_voices: u64 = 0
+    pub frames: Vec<myaku_net.NetSnapshot> = []
+    priv prediction: LocalPrediction2D
+    priv pending: Option<myaku_net.ScheduledRevision> = .None
+    priv seq: u32 = 0
+    priv last_ack: u64 = 0
+    priv audio_start: u64 = 0
+    priv confirmed_through: u64 = 0
+    priv stale_downstream: u64 = 0
+    priv duplicate_downstream: u64 = 0
+    priv predictions: Vec<myaku_audio.OccurrenceKey> = []
+    priv sent: u64 = 0
+    priv lost: u64 = 0
+}
+
+priv fn ClientNode2D.new(scene: author.Scene2D, session: myaku_net.PeerSession,
+    baseline: myaku_net.NetSnapshot) -> ClientNode2D fails { SandboxError } {
+    let interpolation = myaku_net.InterpolationBuffer.new(32, 6, 2) catch { err => fail link_error(err) }
+    let prediction = LocalPrediction2D {
+        sim: Sandbox2D.from_scene(scene.clone(), 0, false)?, ids: myaku_net.NetIdMap.new()
+    }
+    prediction.restore(baseline, session.seat)?
+    ClientNode2D {
+        seat: session.seat, epoch: session.epoch
+        handshake: handshake_2d(scene, 0)
+        history: myaku_net.InputHistory.new(session.seat, session.epoch, WINDOW_2D)
+        interpolation, audio: myaku_audio.AudioEngine.new(48000)
+        prediction
+    }
+}
+
+pub fn ClientNode2D.authored_scene(c: ClientNode2D) -> author.Scene2D {
+    c.prediction.sim.session.authored.clone()
+}
+
+pub fn ClientNode2D.predicted_body(c: ClientNode2D) -> Option<myaku_net.NetEntityState> {
+    let net_id = c.prediction.control.body
+    let id = c.prediction.ids.lookup_entity(net_id)?
+    let b = c.prediction.sim.physics.body(id)?
+    .Some(replicated_body(b, net_id, c.prediction.sim.physics.dt(), c.seat) ?? return .None)
+}
+
+pub fn ClientNode2D.presentation_body(c: ClientNode2D, id: core.NetId, now: u64) -> Option<myaku_net.NetEntityState> {
+    if c.prediction.control.body == id { return c.predicted_body() }
+    c.interpolation.sample(id, now)
+}
+
+priv fn ClientNode2D.predict(mut c: ClientNode2D, input: myaku_net.SeatInputWire) {
+    let target: Option<core.NetId> = if input.grab { grab_target(c.prediction.sim.physics, c.prediction.ids, input) } else { .None }
+    c.prediction.control.drive(mut c.prediction.sim.physics, c.prediction.ids, input, target)
+    c.prediction.sim.physics.step()
+    let local = c.prediction.control.body.raw
+    for cue in collect_impacts(c.prediction.sim.physics, c.prediction.ids, input.tick) {
+        if cue.lo != local && cue.hi != local { continue }
+        if cue.id.tick <= c.confirmed_through { continue }
+        let key = myaku_audio.OccurrenceKey { session_id: c.epoch.raw, producer: .Physics2D, id: cue.id }
+        if c.audio.play_predicted_impact_2d(key, cue.material, cue.energy, cue.pan, cue.lo, cue.hi) {
+            c.predictions.push(key)
+        }
+    }
+}
+
+// v1 snapshots carry no audio. The in-process lab keeps a bounded event
+// journal and only confirms through a delivered snapshot. An overlapping
+// window covers retransmission without starting an already confirmed voice.
+priv fn ClientNode2D.confirm(mut c: ClientNode2D, events: [NetImpact2D], tick: u64) {
+    for cue in events {
+        if cue.id.tick <= c.audio_start || cue.id.tick > tick || cue.id.tick + 3 < c.confirmed_through { continue }
+        let key = myaku_audio.OccurrenceKey { session_id: c.epoch.raw, producer: .Physics2D, id: cue.id }
+        let started = c.audio.play_confirmed_impact_2d(key, cue.material, cue.energy, cue.pan, cue.lo, cue.hi)
+        if started && cue.id.tick <= c.confirmed_through { c.duplicate_voices += 1 }
+    }
+    c.predictions.retain { key => key.id.tick > tick }
+    // Reconcile only the committed interval. Later predictions are still live.
+    if c.predictions.is_empty() {
+        let _ = c.audio.reconcile_audio(c.epoch.raw, 0, [])
+    }
+    c.confirmed_through = tick
+}
+
+priv fn remember_frame(mut frames: Vec<myaku_net.NetSnapshot>, move frame: myaku_net.NetSnapshot) {
+    if frames.len() == WINDOW_2D { let _ = frames.try_remove(0) }
+    frames.push(move frame)
+}
+
+priv fn ClientNode2D.receive_snapshot(mut c: ClientNode2D, snapshot: myaku_net.NetSnapshot,
+    events: [NetImpact2D], now: u64) fails { SandboxError } {
+    let tick = snapshot.server_tick
+    if !c.frames.is_empty() && tick <= c.frames[c.frames.len() - 1].server_tick {
+        c.duplicate_downstream += 1
+        return
+    }
+    if snapshot.revision != c.handshake.revision || snapshot.entities.len() != c.prediction.sim.session.authored.entities.len()
+        || snapshot.ack_seq.len() != 2 || tick > now { return }
+    let ack = snapshot.ack_seq[c.seat.raw.to_u64()]
+    let held: Option<myaku_net.SeatInputWire> = .None
+    for input in c.history.unacknowledged() {
+        if input.seq == ack {
+            c.last_ack = input.tick
+            if input.buttons != 0 { held = .Some(input) }
+        }
+    }
+    c.history.acknowledge(ack) catch { err => fail link_error(err) }
+    let before = c.predicted_body()
+    c.prediction.restore(snapshot, c.seat)?
+    if held is .Some(input) && c.prediction.ids.lookup_entity(c.prediction.control.body) is .Some(id) {
+        c.prediction.control.grab = c.prediction.sim.physics.grab_body(id,
+            input.aim_x.to_f32() / 1000.0, input.aim_y.to_f32() / 1000.0)
+    }
+    c.confirm(events, tick)
+    let replay = c.history.unacknowledged().to_vec()
+    for input in replay { c.predict(input) }
+    if before is .Some(old) && c.predicted_body() is .Some(corrected) && old.net_id == corrected.net_id {
+        let _ = c.reconciler.reconcile(old, corrected) catch { err => fail link_error(err) }
+    }
+    c.interpolation.push(snapshot.clone()) catch { err => fail link_error(err) }
+    remember_frame(mut c.frames, snapshot.clone())
+}
+
+priv struct PendingEdit2D {
+    edit: myaku_net.ScheduledRevision
+    op: author.EditOp
+    info: myaku_net.HandshakeInfo
+}
+
+pub struct MultiplayerSandbox2D {
+    pub server: AuthorityWorld2D
+    pub clients: Vec<ClientNode2D>
+    pub net: myaku_net.MemoryNet
+    pub fault_preset: gameui.NetFaultPreset
+    priv info: myaku_net.HandshakeInfo
+    priv frames: Vec<myaku_net.NetSnapshot>
+    priv impacts: Vec<NetImpact2D> = []
+    priv pending: Option<PendingEdit2D> = .None
+    priv input_delay: u64
+}
+
+priv fn preset_for(p: myaku_net.LinkFaultProfile) -> gameui.NetFaultPreset {
+    if p.partitioned { .Partition }
+    else if p.loss_ppm > 0 { .Lossy }
+    else if p.latency_ticks > 0 || p.jitter_ticks > 0 || p.reorder_ppm > 0 || p.duplicate_ppm > 0 { .Jitter }
+    else { .Clean }
+}
+
+pub fn MultiplayerSandbox2D.new(scene: author.Scene2D, seed: u64,
+    fault_profile: myaku_net.LinkFaultProfile) -> MultiplayerSandbox2D fails { SandboxError } {
+    let server = AuthorityWorld2D.new(scene, seed)?
+    let net = myaku_net.MemoryNet.new(seed, 3, .Automatic, fault_profile) catch { err => fail link_error(err) }
+    let baseline = server.snapshot() catch { err => fail link_error(err) }
+    // v1 has no fragmentation. Refuse worlds that cannot fit a full baseline.
+    let _ = myaku_net.WireWriter.encode(.Snapshot { snapshot: baseline.clone() }) catch { err => fail link_error(err) }
+    let clients: Vec<ClientNode2D> = []
+    for session in server.sessions { clients.push(ClientNode2D.new(scene, session, baseline)?) }
+    MultiplayerSandbox2D {
+        server, clients, net, frames: [move baseline], info: handshake_2d(scene, 0)
+        fault_preset: preset_for(fault_profile)
+        input_delay: fault_profile.latency_ticks.to_u64() + fault_profile.jitter_ticks.to_u64()
+    }
+}
+
+pub fn MultiplayerSandbox2D.tick(mp: MultiplayerSandbox2D) -> u64 { mp.server.sim.physics.tick() }
+
+pub fn MultiplayerSandbox2D.set_fault_preset(mut mp: MultiplayerSandbox2D,
+    preset: gameui.NetFaultPreset) fails { SandboxError } {
+    let p = match preset {
+        .Clean => myaku_net.LinkFaultProfile {}
+        .Jitter => myaku_net.LinkFaultProfile { latency_ticks: 1, jitter_ticks: 3, reorder_ppm: 150000 }
+        .Lossy => myaku_net.LinkFaultProfile {
+            latency_ticks: 1, jitter_ticks: 4, loss_ppm: 180000, duplicate_ppm: 240000, reorder_ppm: 120000
+        }
+        .Partition => myaku_net.LinkFaultProfile { partitioned: true }
+    }
+    for session in mp.server.sessions {
+        mp.net.set_profile(SERVER_2D, session.peer, p) catch { err => fail link_error(err) }
+        mp.net.set_profile(session.peer, SERVER_2D, p) catch { err => fail link_error(err) }
+    }
+    mp.fault_preset = preset
+    mp.input_delay = p.latency_ticks.to_u64() + p.jitter_ticks.to_u64()
+}
+
+// The in-memory transport exposes actual queue depth. Count a send which
+// enqueued no packet as lost, including deterministic backpressure drops.
+priv fn transmit(mut net: myaku_net.MemoryNet, mut c: ClientNode2D, src: myaku_net.PeerId,
+    dst: myaku_net.PeerId, message: myaku_net.WireMessage) fails { myaku_net.Error } {
+    let payload = myaku_net.WireWriter.encode(message)?
+    let depth = net.queue_depth(src, dst)?
+    c.sent += 1
+    let _ = net.send(src, dst, payload) catch {
+        myaku_net.Error.QueueOverflow => { c.lost += 1; return }
+        err => fail err
+    }
+    if net.queue_depth(src, dst)? == depth { c.lost += 1 }
+}
+
+priv fn MultiplayerSandbox2D.broadcast_edit(mut mp: MultiplayerSandbox2D,
+    edit: myaku_net.ScheduledRevision) fails { SandboxError } {
+    for i in 0..2 {
+        if mp.clients[i].online {
+            transmit(mut mp.net, mut mp.clients[i], SERVER_2D, mp.server.sessions[i].peer,
+                .EditSync { edit }) catch { err => fail link_error(err) }
+        }
+    }
+}
+
+pub fn MultiplayerSandbox2D.schedule_edit(mut mp: MultiplayerSandbox2D, base_revision: u64,
+    op: author.EditOp, lead_ticks: u64) -> u64 fails { SandboxError } {
+    let now = mp.tick()
+    if lead_ticks == 0 || lead_ticks > std.u64.MAX - now || mp.pending.is_some() {
+        fail link_error(.InvalidRevision)
+    }
+    let trial = mp.server.sim.clone_checkpoint()
+    let receipt = trial.apply_author_edit(base_revision, op, false)?
+    if !receipt.applied { fail link_error(.InvalidRevision) }
+    let edit = myaku_net.ScheduledRevision {
+        base_revision, revision: receipt.new_revision, effective_tick: now + lead_ticks
+    }
+    let probe = myaku_net.NetSnapshot {
+        server_tick: now, revision: edit.revision, ack_seq: [0, 0]
+        entities: Vec.from_fn<myaku_net.NetEntityState>(trial.session.authored.entities.len()) { i =>
+            myaku_net.NetEntityState { net_id: core.NetId { raw: i + 1 } }
+        }
+    }
+    let _ = myaku_net.WireWriter.encode(.Snapshot { snapshot: move probe }) catch { err => fail link_error(err) }
+    let gate = mp.server.gate
+    gate.schedule(edit, now) catch { err => fail link_error(err) }
+    mp.broadcast_edit(edit)?
+    mp.server.gate = gate
+    mp.pending = .Some(PendingEdit2D { edit, op: op.clone(), info: handshake_2d(trial.session.authored, edit.revision) })
+    edit.effective_tick
+}
+
+priv fn ClientNode2D.install_revision(mut c: ClientNode2D, scene: author.Scene2D,
+    info: myaku_net.HandshakeInfo) fails { SandboxError } {
+    if c.prediction.sim.session.revision != info.revision {
+        c.prediction.sim = Sandbox2D.from_scene(scene.clone(), 0, false)?
+        c.prediction.sim.session.revision = info.revision
+        c.prediction.ids.reset()
+        c.prediction.control = Control2D {}
+    }
+    let refreshed = handshake_2d(scene, info.revision)
+    refreshed.protocol_version = c.handshake.protocol_version
+    refreshed.build_tag = c.handshake.build_tag.clone()
+    c.handshake = move refreshed
+    c.stats.revision = info.revision
+    c.pending = .None
+}
+
+priv fn LocalPrediction2D.rebind(mut prediction: LocalPrediction2D, server: AuthorityWorld2D) fails { SandboxError } {
+    let ids = myaku_net.NetIdMap.new()
+    for def in prediction.sim.session.authored.entities {
+        let .Some(local) = prediction.sim.entity_id(def.id) else { fail link_error(.InvalidEntity) }
+        let .Some(remote) = server.sim.entity_id(def.id) else { fail link_error(.InvalidEntity) }
+        let .Some(net_id) = server.net_ids.lookup_net(remote) else { fail link_error(.InvalidNetId) }
+        ids.bind(net_id, local) catch { err => fail link_error(err) }
+    }
+    if ids.lookup_entity(prediction.control.body).is_none() { prediction.control = Control2D {} }
+    prediction.ids = move ids
+}
+
+priv fn MultiplayerSandbox2D.commit_revision(mut mp: MultiplayerSandbox2D, now: u64) -> bool fails { SandboxError } {
+    let due = mp.server.gate.advance(now) catch { err => fail link_error(err) }
+    if !due { return false }
+    let .Some(change) = mp.pending else { fail link_error(.InvalidRevision) }
+    if change.op is .RemoveEntity { id } && mp.server.sim.entity_id(id) is .Some(local)
+        && mp.server.net_ids.lookup_net(local) is .Some(net_id) {
+        for c in mut mp.server.controls {
+            if c.body == net_id { c.release(mut mp.server.sim.physics); c.body = core.NetId.invalid() }
+        }
+        let _ = mp.server.net_ids.unbind(net_id)
+    }
+    let _ = mp.server.sim.apply_author_edit(change.edit.base_revision, change.op, false)?
+    mp.server.bind_bodies()?
+    mp.info = change.info.clone()
+    for c in mut mp.clients {
+        if c.online && c.pending == .Some(change.edit) {
+            // Apply to the local live poses, including partial pose masks,
+            // before predicting this tick. Only identities cross the barrier.
+            let _ = c.prediction.sim.apply_author_edit(change.edit.base_revision, change.op, false)?
+            c.prediction.rebind(mp.server)?
+            let authored = c.authored_scene()
+            c.install_revision(authored, mp.info)?
+        }
+    }
+    mp.pending = .None
+    true
+}
+
+pub fn MultiplayerSandbox2D.disconnect_client(mut mp: MultiplayerSandbox2D, seat: u8) fails { SandboxError } {
+    let i = seat.to_u64()
+    if i >= 2 { fail link_error(.InvalidSeat) }
+    if !mp.clients[i].online { return }
+    let peer = mp.server.sessions[i].peer
+    // MemoryNet purges in-flight packets on transition. Retain their headers
+    // long enough to account for actual stale drops through validate_packet.
+    let stale: Vec<myaku_net.Datagram> = []
+    for p in mp.net.pending_packets() {
+        if p.src == peer || p.dst == peer { stale.push(p.clone()) }
+    }
+    let epoch = mp.net.disconnect(peer) catch { err => fail link_error(err) }
+    for p in stale {
+        mp.net.validate_packet(p) catch {
+            myaku_net.Error.StaleEpoch => { mp.clients[i].stale_downstream += 1 }
+            err => fail link_error(err)
+        }
+    }
+    mp.server.waiting.retain { input => input.seat.raw != seat }
+    mp.server.controls[i].release(mut mp.server.sim.physics)
+    mp.server.authenticated[i] = false
+    mp.clients[i].stats.stale_epoch_drops = mp.clients[i].stale_downstream + mp.server.sessions[i].stale_epoch_drops
+    mp.clients[i].online = false
+    mp.clients[i].connected = false
+    mp.clients[i].epoch = epoch
+    mp.clients[i].pending = .None
+    let _ = mp.clients[i].audio.reconcile_audio(mp.server.sessions[i].epoch.raw, 0, [])
+    mp.clients[i].predictions.clear()
+}
+
+pub fn MultiplayerSandbox2D.reconnect_client(mut mp: MultiplayerSandbox2D, seat: u8) fails { SandboxError } {
+    let i = seat.to_u64()
+    if i >= 2 { fail link_error(.InvalidSeat) }
+    if mp.clients[i].online { return }
+    let session = mp.server.sessions[i]
+    let epoch = mp.net.reconnect(session.peer) catch { err => fail link_error(err) }
+    mp.server.sessions[i].reconnect(epoch) catch { err => fail link_error(err) }
+    mp.clients[i].epoch = epoch
+    mp.clients[i].online = true
+    mp.clients[i].rejected = .None
+    mp.clients[i].history = myaku_net.InputHistory.new(session.seat, epoch, WINDOW_2D)
+    mp.clients[i].seq = 0
+    mp.clients[i].frames.clear()
+    mp.clients[i].interpolation = myaku_net.InterpolationBuffer.new(32, 6, 2) catch { err => fail link_error(err) }
+    mp.clients[i].install_revision(mp.server.sim.session.authored, mp.info)?
+    mp.clients[i].audio_start = mp.tick()
+    mp.clients[i].confirmed_through = mp.tick()
+    mp.clients[i].last_ack = mp.tick()
+}
+
+priv fn AuthorityWorld2D.enqueue(mut w: AuthorityWorld2D, i: u64, input: myaku_net.SeatInputWire, now: u64) {
+    if !w.authenticated[i] || input.seat != w.sessions[i].seat || input.tick > now || input.seq == 0 { return }
+    w.sessions[i].validate_epoch(input.epoch) ?? return
+    if input.tick <= w.processed_tick || input.seq <= w.sessions[i].last_processed_seq {
+        w.sessions[i].duplicate_drops += 1
+        return
+    }
+    for other in w.waiting {
+        if other.seat == input.seat && (other.tick == input.tick || other.seq == input.seq) {
+            w.sessions[i].duplicate_drops += 1
+            return
+        }
+    }
+    w.waiting.push(input)
+}
+
+// Buffer both seats through the link's jitter horizon. Never let the arrival
+// order of the two datagrams choose a winner or advance a sequence early.
+priv fn AuthorityWorld2D.process(mut w: AuthorityWorld2D, through: u64) fails { myaku_net.Error } {
+    if through <= w.processed_tick { return }
+    w.waiting.sort_by_key { input => input.tick }
+    let batch: Vec<myaku_net.SeatInputWire> = []
+    let tick: u64 = 0
+    for input in w.waiting {
+        if input.tick > through { break }
+        if tick != input.tick && !batch.is_empty() {
+            w.apply_inputs(tick, batch)
+            batch.clear()
+        }
+        tick = input.tick
+        if w.sessions[input.seat.raw.to_u64()].accept_input(input)? { batch.push(input) }
+    }
+    if !batch.is_empty() { w.apply_inputs(tick, batch) }
+    w.processed_tick = through
+    w.waiting.retain { input => input.tick > through }
+}
+
+priv fn MultiplayerSandbox2D.send_server(mut mp: MultiplayerSandbox2D, i: u64,
+    message: myaku_net.WireMessage) fails { myaku_net.Error } {
+    transmit(mut mp.net, mut mp.clients[i], SERVER_2D, mp.server.sessions[i].peer, message)?
+}
+
+priv fn MultiplayerSandbox2D.receive_server(mut mp: MultiplayerSandbox2D, now: u64) fails { myaku_net.Error } {
+    loop {
+        let .Some(p) = mp.net.recv(SERVER_2D)? else { break }
+        if p.src.raw < 1 || p.src.raw > 2 { continue }
+        let i = p.src.raw.to_u64() - 1
+        mp.server.sessions[i].validate_epoch(p.src_epoch) ?? continue
+        let message = myaku_net.WireReader.decode(p.payload) ?? continue
+        match message {
+            .HandshakeReq { info } => {
+                if myaku_net.validate_handshake(mp.info, info) is .Some(reason) {
+                    mp.send_server(i, .HandshakeReject { reason })?
+                    continue
+                }
+                mp.server.authenticated[i] = true
+                mp.send_server(i, .HandshakeAck {
+                    seat: mp.server.sessions[i].seat, epoch: p.src_epoch, server_tick: mp.tick()
+                })?
+                mp.send_server(i, .Snapshot { snapshot: mp.server.snapshot()? })?
+            }
+            .InputBatch { inputs } => {
+                for input in inputs { mp.server.enqueue(i, input, now) }
+            }
+            .Ping { tick } => { mp.send_server(i, .Pong { tick, server_tick: mp.tick() })? }
+            _ => {}
+        }
+    }
+}
+
+priv fn MultiplayerSandbox2D.receive_clients(mut mp: MultiplayerSandbox2D, now: u64) fails { SandboxError } {
+    for i in 0..2 {
+        if !mp.clients[i].online { continue }
+        loop {
+            let packet = mp.net.recv(mp.server.sessions[i].peer) catch { err => fail link_error(err) }
+            let .Some(p) = packet else { break }
+            if p.src != SERVER_2D || p.dst_epoch != mp.clients[i].epoch {
+                mp.clients[i].stale_downstream += 1
+                continue
+            }
+            let message = myaku_net.WireReader.decode(p.payload) ?? continue
+            match message {
+                .HandshakeAck { seat, epoch, .. } => {
+                    if seat == mp.clients[i].seat && epoch == mp.clients[i].epoch && mp.server.authenticated[i] {
+                        mp.clients[i].connected = true
+                        mp.clients[i].rejected = .None
+                    }
+                }
+                .HandshakeReject { reason } => {
+                    if mp.clients[i].connected { continue }
+                    // A stale scene can fail the scene/config hashes before
+                    // validate_handshake reaches its revision check.
+                    if mp.clients[i].handshake.revision < mp.info.revision
+                        && reason != .ProtocolMismatch && reason != .BuildMismatch {
+                        mp.clients[i].install_revision(mp.server.sim.session.authored, mp.info)?
+                    } else { mp.clients[i].rejected = .Some(reason) }
+                }
+                .EditSync { edit } => {
+                    if mp.pending is .Some(change) && change.edit == edit
+                        && edit.base_revision == mp.clients[i].handshake.revision {
+                        mp.clients[i].pending = .Some(edit)
+                    }
+                }
+                .Snapshot { snapshot } => {
+                    if !mp.clients[i].connected { continue }
+                    // A complete baseline can repair a lost EditSync. Ignore
+                    // older revisions still in transit across the boundary.
+                    if snapshot.revision > mp.clients[i].handshake.revision && snapshot.revision == mp.info.revision {
+                        mp.clients[i].install_revision(mp.server.sim.session.authored, mp.info)?
+                    }
+                    mp.clients[i].receive_snapshot(snapshot, mp.impacts, now)?
+                }
+                .Pong { tick, .. } => {
+                    if tick <= now { mp.clients[i].stats.rtt_ticks = (now - tick).to_u32() }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn MultiplayerSandbox2D.pump(mut mp: MultiplayerSandbox2D, now: u64) fails { SandboxError } {
+    mp.net.poll(now) catch { err => fail link_error(err) }
+    mp.receive_server(now) catch { err => fail link_error(err) }
+    mp.net.poll(now) catch { err => fail link_error(err) }
+    mp.receive_clients(now)?
+}
+
+priv fn ClientNode2D.submit(mut c: ClientNode2D, mut net: myaku_net.MemoryNet,
+    session: myaku_net.PeerSession, frame: core.InputFrame, now: u64) fails { myaku_net.Error } {
+    if !c.connected { return }
+    let input = seat_wire(frame, session, now, c.seq + 1)
+    c.history.push(input)?
+    c.seq = input.seq
+    c.predict(input)
+    let inputs: Vec<myaku_net.SeatInputWire> = []
+    let pending = c.history.unacknowledged()
+    let start = if pending.len() > 4 { pending.len() - 4 } else { 0 }
+    for j in start..pending.len() { inputs.push(pending[j]) }
+    transmit(mut net, mut c, session.peer, SERVER_2D, .InputBatch { inputs })?
+    if now % 15 == 1 { transmit(mut net, mut c, session.peer, SERVER_2D, .Ping { tick: now })? }
+}
+
+priv fn ClientNode2D.measure(mut c: ClientNode2D, net: myaku_net.MemoryNet,
+    session: myaku_net.PeerSession, now: u64) fails { myaku_net.Error } {
+    c.stats.queue_depth = (net.queue_depth(SERVER_2D, session.peer)? + net.queue_depth(session.peer, SERVER_2D)?).to_u32()
+    c.stats.loss_ppm_est = if c.sent == 0 { 0 } else { (c.lost * 1000000 / c.sent).to_u32() }
+    c.stats.ack_age_ticks = (now - c.last_ack).to_u32()
+    c.stats.interp_delay_ticks = c.interpolation.interp_delay_ticks
+    c.stats.correction_count = c.reconciler.correction_count
+    c.stats.stale_epoch_drops = c.stale_downstream + session.stale_epoch_drops
+    c.stats.duplicate_drops = c.duplicate_downstream + session.duplicate_drops
+    c.stats.revision = c.handshake.revision
+    c.reconciler.decay(800000)?
+}
+
+pub fn MultiplayerSandbox2D.step_tick(mut mp: MultiplayerSandbox2D,
+    input_seat0: core.InputFrame, input_seat1: core.InputFrame) fails { SandboxError } {
+    let now = mp.tick() + 1
+    mp.net.poll(now) catch { err => fail link_error(err) }
+    for i in 0..2 {
+        // Never overwrite unacknowledged inputs. Once the replay window
+        // expires, request a fresh epoch and baseline instead.
+        if mp.clients[i].connected && mp.clients[i].history.unacknowledged().len() == WINDOW_2D {
+            mp.disconnect_client(i.to_u8())?
+            mp.reconnect_client(i.to_u8())?
+        }
+        if mp.clients[i].online && !mp.clients[i].connected && mp.clients[i].rejected.is_none() {
+            let req = myaku_net.WireMessage.HandshakeReq { info: mp.clients[i].handshake.clone() }
+            transmit(mut mp.net, mut mp.clients[i], mp.server.sessions[i].peer, SERVER_2D, req) catch { err => fail link_error(err) }
+        }
+    }
+    if mp.pending is .Some(change) { mp.broadcast_edit(change.edit)? }
+    mp.pump(now)?
+    let edited = mp.commit_revision(now)?
+    for i in 0..2 {
+        let frame = if i == 0 { input_seat0 } else { input_seat1 }
+        mp.clients[i].submit(mut mp.net, mp.server.sessions[i], frame, now) catch { err => fail link_error(err) }
+    }
+    mp.pump(now)?
+    if now > mp.input_delay { mp.server.process(now - mp.input_delay) catch { err => fail link_error(err) } }
+    mp.server.sim.physics.step()
+    mp.server.sim.tick_count = now
+    for cue in collect_impacts(mp.server.sim.physics, mp.server.net_ids, now) { mp.impacts.push(cue) }
+    mp.impacts.retain { cue => now - cue.id.tick < WINDOW_2D }
+    let interval = std.num.max(1, mp.info.tick_rate_hz.to_u64() / 20)
+    // A reconnect can request a baseline between periodic broadcasts.
+    let snapshot = mp.server.snapshot() catch { err => fail link_error(err) }
+    if edited || now % interval == 0 {
+        for i in 0..2 {
+            if mp.server.authenticated[i] {
+                mp.send_server(i, .Snapshot { snapshot: snapshot.clone() }) catch { err => fail link_error(err) }
+            }
+        }
+        mp.pump(now)?
+    }
+    remember_frame(mut mp.frames, move snapshot)
+    for i in 0..2 {
+        mp.clients[i].measure(mp.net, mp.server.sessions[i], now) catch { err => fail link_error(err) }
+    }
+}
+
+pub fn MultiplayerSandbox2D.clone_checkpoint(mp: MultiplayerSandbox2D) -> MultiplayerSandbox2D {
+    mp.clone()
+}
+
+pub fn MultiplayerSandbox2D.state_hash(mp: MultiplayerSandbox2D) -> u64 {
+    let h = hash_mix_u64(mp.server.sim.physics.state_hash(), mp.net.state_hash())
+    h = hash_mix_u64(h, mp.net.transcript_hash())
+    h = hash_mix_u64(hash_mix_u64(h, mp.info.scene_hash), mp.info.revision)
+    h = hash_mix_u64(h, mp.server.next_id)
+    if mp.pending is .Some(change) {
+        h = hash_mix_u64(hash_mix_u64(h, change.info.scene_hash), change.edit.effective_tick)
+    }
+    h = hash_mix_u64(h, mp.server.processed_tick)
+    h = hash_mix_u64(h, mp.input_delay)
+    h = hash_mix_u64(h, mp.frames[mp.frames.len() - 1].snapshot_hash())
+    for i in 0..2 {
+        let session = mp.server.sessions[i]
+        h = hash_mix_u64(h, if mp.server.authenticated[i] { 1 } else { 0 })
+        h = hash_mix_u64(h, mp.server.controls[i].body.raw)
+        h = hash_mix_u64(hash_mix_u64(h, session.ack_mask), session.last_processed_seq.to_u64())
+        h = hash_mix_u64(h, session.epoch.raw.to_u64())
+    }
+    for c in mp.clients {
+        h = hash_mix_u64(h, if c.connected { 1 } else { 0 })
+        h = hash_mix_u64(h, c.prediction.sim.physics.state_hash())
+        h = hash_mix_u64(h, c.prediction.control.body.raw)
+        h = hash_mix_u64(h, c.handshake.revision)
+        h = hash_mix_u64(h, c.handshake.scene_hash)
+        if c.pending is .Some(edit) { h = hash_mix_u64(h, edit.effective_tick) }
+        h = hash_mix_u64(h, c.seq.to_u64())
+        if !c.frames.is_empty() { h = hash_mix_u64(h, c.frames[c.frames.len() - 1].snapshot_hash()) }
+        for input in c.history.unacknowledged() { h = hash_input_2d(h, input) }
+    }
+    for input in mp.server.waiting { h = hash_input_2d(h, input) }
+    h
+}
+
+priv fn hash_input_2d(hash: u64, input: myaku_net.SeatInputWire) -> u64 {
+    let h = hash_mix_u64(hash, input.tick)
+    h = hash_mix_u64(h, input.epoch.raw.to_u64())
+    h = hash_mix_u64(h, if input.action { 1 } else { 0 })
+    h = hash_mix_u64(hash_mix_u64(h, input.seq.to_u64()), input.seat.raw.to_u64())
+    h = hash_mix_u64(hash_mix_u64(h, input.move_x.to_u64()), input.move_y.to_u64())
+    h = hash_mix_u64(hash_mix_u64(h, input.aim_x.to_u64()), input.aim_y.to_u64())
+    hash_mix_u64(h, input.buttons.to_u64() + if input.grab { 2 } else { 0 })
+}
+
+priv fn MultiplayerSandbox2D.converged(mp: MultiplayerSandbox2D) -> bool {
+    if mp.pending.is_some() || !mp.net.pending_packets().is_empty() || !mp.server.waiting.is_empty() { return false }
+    let tick = mp.tick()
+    let last = mp.frames.len() - 1
+    if mp.frames[last].server_tick != tick { return false }
+    let root = wire_digest_2d(mp.frames[last]).hash
+    for c in mp.clients {
+        if !c.connected || c.frames.is_empty() || c.stats.queue_depth != 0
+            || c.handshake.revision != mp.info.revision || !c.history.unacknowledged().is_empty() { return false }
+        if wire_digest_2d(c.frames[c.frames.len() - 1]).hash != root { return false }
+    }
+    true
+}
+
+pub fn MultiplayerSandbox2D.drain_and_converge(mut mp: MultiplayerSandbox2D, max_ticks: u64) -> bool {
+    mp.set_fault_preset(.Clean) ?? return false
+    if mp.converged() { return true }
+    for _ in 0..max_ticks {
+        let tick = mp.tick() + 1
+        mp.step_tick(core.InputFrame.empty(tick, core.SeatId.local()),
+            core.InputFrame.empty(tick, core.SeatId { raw: 1 })) ?? return false
+        if mp.converged() { return true }
+    }
+    false
+}
+
+pub fn ClientNode2D.connection_status(c: ClientNode2D) -> gameui.ConnectionStatus {
+    gameui.ConnectionStatus {
+        connected: c.connected, reconnecting: c.online && !c.connected && c.rejected.is_none()
+        rtt_ms: (c.stats.rtt_ticks.to_u64() * 1000 / c.handshake.tick_rate_hz.to_u64()).to_u32()
+        loss_pct: c.stats.loss_ppm_est.to_f32() / 10000.0
+    }
+}
+
+pub fn ClientNode2D.peer_summary(c: ClientNode2D, session: myaku_net.PeerSession) -> gameui.NetPeerSummary {
+    let stats = c.stats
+    gameui.NetPeerSummary {
+        label: "client.${session.peer.raw}", connected: c.connected, epoch: c.epoch.raw
+        rtt_ticks: stats.rtt_ticks, loss_pct: c.connection_status().loss_pct
+        queue_depth: stats.queue_depth, ack_age_ticks: stats.ack_age_ticks
+        interp_delay_ticks: stats.interp_delay_ticks, corrections: stats.correction_count
+        stale_drops: stats.stale_epoch_drops
+        dup_drops: stats.duplicate_drops, revision: stats.revision
+    }
+}
+
+pub fn MultiplayerSandbox2D.build_net_inspector_model(mp: MultiplayerSandbox2D) -> gameui.NetInspectorModel {
+    let model = gameui.NetInspectorModel {
+        tick: mp.tick(), server_revision: mp.info.revision, fault_preset: mp.fault_preset
+    }
+    for i in 0..2 {
+        model.peers.push(mp.clients[i].peer_summary(mp.server.sessions[i]))
+        let peer: PeerSelector = if i == 0 { .ClientA } else { .ClientB }
+        let report = compare_peers_2d(mp, .Server, peer, true)
+        if !mp.clients[i].connected || !report.matched || report.revision != mp.info.revision {
+            model.converged = false
+            if !report.differences.is_empty() { model.desync_summary = report.differences[0].format() }
+        }
+    }
+    model
+}
