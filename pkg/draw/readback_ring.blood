@@ -1,0 +1,376 @@
+// Non-blocking 3-slot staging ring for the live `128x72` visibility readback (`B5`, `DS-06`).
+//
+// Each slot owns an `R32Uint` ID target, an optional `D32Float` depth target, and a `.Download`
+// transfer buffer. A frame renders into a free slot, records the texture downloads, and submits
+// with a fence. Later frames poll fences with `Gpu.query_fence` only: a slot is read back once its
+// fence has signaled and is never waited on, so the presentation path cannot stall on the GPU.
+// When every slot is still in flight the frame's readback is dropped and counted instead. Only
+// `destroy` waits, at shutdown. The blocking `submit_and_read` path in `readback.blood` stays the
+// one deterministic headless captures use.
+namespace draw
+
+pub const READBACK_RING_SLOTS: u64 = 3
+/// Most harvested frames kept for a caller that begins slots without calling `poll_ready`; the
+/// oldest is dropped (and counted in `dropped_unread`) beyond this.
+pub const READBACK_RING_HARVEST_CAP: u64 = 6
+
+@derive(Copy, Eq)
+pub enum ReadbackSlotState {
+    Free
+    /// Handed out by `try_begin_slot`; the caller is recording into it.
+    Recording
+    InFlight { fence: FenceHandle, frame_id: u64, tick: u64 }
+}
+
+pub struct ReadbackSlot {
+    pub id_texture: TextureHandle
+    pub depth_texture: Option<TextureHandle>
+    pub transfer: TransferBufferHandle
+    pub state: ReadbackSlotState
+    /// The current recording downloads the depth plane too.
+    pub depth_recorded: bool
+    /// Submission order, used to return completed frames oldest first.
+    priv seq: u64
+}
+
+/// One harvested readback. Rows run top first; `depths` is empty when the ring or the frame had
+/// no depth plane.
+pub struct CompletedVisibilityFrame {
+    pub frame_id: u64
+    pub tick: u64
+    pub slot: u64
+    pub width: u32
+    pub height: u32
+    pub object_ids: Vec<u32>
+    pub depths: Vec<f32>
+    priv seq: u64
+}
+
+pub fn CompletedVisibilityFrame.to_readback(f: CompletedVisibilityFrame) -> VisibilityReadback3D {
+    VisibilityReadback3D { width: f.width, height: f.height, object_ids: f.object_ids.clone(), depths: f.depths.clone() }
+}
+
+@derive(Eq, Show)
+pub struct ReadbackRingTelemetry {
+    pub submitted: u64
+    pub completed: u64
+    /// Frames whose readback was skipped because every slot was busy.
+    pub dropped_busy: u64
+    /// Signaled frames whose transfer buffer could not be read.
+    pub read_failures: u64
+    /// In-flight fences `destroy` could not wait on before releasing them.
+    pub shutdown_wait_failures: u64
+    /// Completed frames discarded because nobody drained them with `poll_ready`.
+    pub dropped_unread: u64
+    /// `finish_submit` calls for a slot that was not recording.
+    pub invalid_submits: u64
+    /// Command buffers those invalid submits could not cancel.
+    pub cancel_failures: u64
+    pub max_in_flight: u64
+    pub in_flight: u64
+}
+
+pub struct AsyncVisibilityRing {
+    pub dev: DeviceHandle
+    pub width: u32
+    pub height: u32
+    pub with_depth: bool
+    pub submitted: u64
+    pub completed: u64
+    pub dropped_busy: u64
+    pub read_failures: u64
+    pub shutdown_wait_failures: u64
+    pub dropped_unread: u64
+    pub invalid_submits: u64
+    pub cancel_failures: u64
+    pub max_in_flight: u64
+    priv slots: Vec<ReadbackSlot>
+    priv cursor: u64
+    priv next_seq: u64
+    /// Frames harvested while `try_begin_slot` looked for a free slot, handed out by the next
+    /// `poll_ready`.
+    priv harvested: Vec<CompletedVisibilityFrame>
+}
+
+priv fn ring_plane_bytes(width: u32, height: u32) -> u64 {
+    width.to_u64() * height.to_u64() * 4
+}
+
+priv fn create_ring_slot(dev: DeviceHandle, width: u32, height: u32, with_depth: bool) -> ReadbackSlot
+    needs { Gpu } fails { GpuError } {
+    let id_texture = Gpu.create_texture(dev, TextureDesc {
+        format: .R32Uint, width, height
+        usage_sampler: false, usage_color_target: true, usage_depth_target: false
+    })?
+    errdefer Gpu.release_texture(dev, id_texture)
+    let depth_texture: Option<TextureHandle> = if with_depth {
+        .Some(Gpu.create_texture(dev, TextureDesc {
+            format: .D32Float, width, height
+            usage_sampler: false, usage_color_target: false, usage_depth_target: true
+        })?)
+    } else {
+        .None
+    }
+    errdefer { if depth_texture is .Some(d) { Gpu.release_texture(dev, d) } }
+    let planes: u64 = if with_depth { 2 } else { 1 }
+    let transfer = Gpu.create_transfer_buffer(dev, .Download, (ring_plane_bytes(width, height) * planes).to_u32())?
+    ReadbackSlot { id_texture, depth_texture, transfer, state: .Free, depth_recorded: false, seq: 0 }
+}
+
+/// Preallocates `READBACK_RING_SLOTS` slots of `width x height`. Fails with
+/// `TextureCreationFailed` for an empty size or one whose transfer buffer would not fit in `u32`;
+/// resources created before a failure are released.
+pub fn AsyncVisibilityRing.create(dev: DeviceHandle, width: u32, height: u32, with_depth: bool)
+    -> AsyncVisibilityRing needs { Gpu } fails { GpuError } {
+    // Two planes of four bytes per pixel must fit a `u32` transfer size. Checked on the pixel
+    // count so no product can overflow.
+    if width == 0 || height == 0 || width.to_u64() * height.to_u64() > std.u32.MAX.to_u64() / 8 {
+        fail .TextureCreationFailed
+    }
+    let ring = AsyncVisibilityRing {
+        dev, width, height, with_depth
+        submitted: 0, completed: 0, dropped_busy: 0, read_failures: 0, shutdown_wait_failures: 0
+        dropped_unread: 0, invalid_submits: 0, cancel_failures: 0, max_in_flight: 0
+        slots: Vec.with_capacity<ReadbackSlot>(READBACK_RING_SLOTS)
+        cursor: 0, next_seq: 0, harvested: []
+    }
+    for _ in 0..READBACK_RING_SLOTS {
+        let slot = create_ring_slot(dev, width, height, with_depth) catch {
+            e => {
+                ring.destroy()
+                fail e
+            }
+        }
+        ring.slots.push(slot)
+    }
+    ring
+}
+
+pub fn AsyncVisibilityRing.slot_count(ring: AsyncVisibilityRing) -> u64 {
+    ring.slots.len()
+}
+
+pub fn AsyncVisibilityRing.slot_state(ring: AsyncVisibilityRing, slot: u64) -> Option<ReadbackSlotState> {
+    if slot < ring.slots.len() { .Some(ring.slots[slot].state) } else { .None }
+}
+
+pub fn AsyncVisibilityRing.slot_id_texture(ring: AsyncVisibilityRing, slot: u64) -> Option<TextureHandle> {
+    if slot < ring.slots.len() { .Some(ring.slots[slot].id_texture) } else { .None }
+}
+
+pub fn AsyncVisibilityRing.slot_depth_texture(ring: AsyncVisibilityRing, slot: u64) -> Option<TextureHandle> {
+    if slot < ring.slots.len() { ring.slots[slot].depth_texture } else { .None }
+}
+
+/// The slot's ID target, cleared to background ID `0`.
+pub fn AsyncVisibilityRing.slot_color_target(ring: AsyncVisibilityRing, slot: u64) -> Option<ColorTarget> {
+    let .Some(tex) = ring.slot_id_texture(slot) else {
+        return .None
+    }
+    .Some(ColorTarget { texture: tex, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 0.0, load_op: .Clear, store_op: .Store })
+}
+
+/// The slot's depth target, cleared to `1.0` and stored so it can be downloaded.
+pub fn AsyncVisibilityRing.slot_depth_target(ring: AsyncVisibilityRing, slot: u64) -> Option<DepthTarget> {
+    let .Some(tex) = ring.slot_depth_texture(slot) else {
+        return .None
+    }
+    .Some(DepthTarget { texture: tex, clear_depth: 1.0, load_op: .Clear, store_op: .Store })
+}
+
+pub fn AsyncVisibilityRing.in_flight(ring: AsyncVisibilityRing) -> u64 {
+    let n: u64 = 0
+    for s in ring.slots {
+        if s.state is .InFlight { .. } {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn AsyncVisibilityRing.telemetry(ring: AsyncVisibilityRing) -> ReadbackRingTelemetry {
+    ReadbackRingTelemetry {
+        submitted: ring.submitted
+        completed: ring.completed
+        dropped_busy: ring.dropped_busy
+        read_failures: ring.read_failures
+        shutdown_wait_failures: ring.shutdown_wait_failures
+        dropped_unread: ring.dropped_unread
+        invalid_submits: ring.invalid_submits
+        cancel_failures: ring.cancel_failures
+        max_in_flight: ring.max_in_flight
+        in_flight: ring.in_flight()
+    }
+}
+
+/// Reads a signaled slot back, releases its fence, and frees it. Never waits.
+priv fn AsyncVisibilityRing.harvest(mut ring: AsyncVisibilityRing, i: u64) needs { Gpu } {
+    let .InFlight { fence, frame_id, tick } = ring.slots[i].state else {
+        return
+    }
+    let transfer = ring.slots[i].transfer
+    let seq = ring.slots[i].seq
+    let plane = ring_plane_bytes(ring.width, ring.height)
+    let with_depth = ring.slots[i].depth_recorded
+    let size = if with_depth { plane * 2 } else { plane }
+    let read = try Gpu.read_transfer_bytes(ring.dev, transfer, 0, size.to_u32())
+    Gpu.release_fence(ring.dev, fence)
+    ring.slots[i].state = .Free
+    ring.slots[i].depth_recorded = false
+    let .Ok(bytes) = read else {
+        ring.read_failures += 1
+        return
+    }
+    if bytes.len() != size {
+        ring.read_failures += 1
+        return
+    }
+    let n = plane / 4
+    if ring.harvested.len() >= READBACK_RING_HARVEST_CAP {
+        ring.drop_oldest_harvested()
+    }
+    ring.harvested.push(CompletedVisibilityFrame {
+        frame_id, tick, slot: i, width: ring.width, height: ring.height
+        object_ids: [std.bytes.load_u32_le(bytes, k * 4) for k in 0..n]
+        depths: if with_depth { [std.f32.from_bits(std.bytes.load_u32_le(bytes, (n + k) * 4)) for k in 0..n] } else { [] }
+        seq
+    })
+    ring.completed += 1
+}
+
+/// Discards the oldest undrained frame (lowest submission sequence).
+priv fn AsyncVisibilityRing.drop_oldest_harvested(mut ring: AsyncVisibilityRing) {
+    let oldest: u64 = 0
+    for k in 1..ring.harvested.len() {
+        if ring.harvested[k].seq < ring.harvested[oldest].seq {
+            oldest = k
+        }
+    }
+    if ring.harvested.try_remove(oldest) is .Some(_) {
+        ring.dropped_unread += 1
+    }
+}
+
+/// Harvests every in-flight slot whose fence has signaled, by non-blocking `Gpu.query_fence` only.
+priv fn AsyncVisibilityRing.poll_fences(mut ring: AsyncVisibilityRing) needs { Gpu } {
+    for i in 0..ring.slots.len() {
+        if ring.slots[i].state is .InFlight { fence, .. } && Gpu.query_fence(ring.dev, fence) {
+            ring.harvest(i)
+        }
+    }
+}
+
+/// Hands out a slot to record this frame's readback into, or `.None` when all slots are still in
+/// flight (counted in `dropped_busy`). Polls in-flight fences first without ever waiting, so a slot
+/// whose GPU work just finished is recycled; its frame is kept for the next `poll_ready`.
+pub fn AsyncVisibilityRing.try_begin_slot(mut ring: AsyncVisibilityRing) -> Option<u64> needs { Gpu } {
+    ring.poll_fences()
+    let n = ring.slots.len()
+    for k in 0..n {
+        let i = (ring.cursor + k) % n
+        if ring.slots[i].state == .Free {
+            ring.slots[i].state = .Recording
+            ring.slots[i].depth_recorded = false
+            ring.cursor = (i + 1) % n
+            return .Some(i)
+        }
+    }
+    ring.dropped_busy += 1
+    .None
+}
+
+/// Returns a slot from `try_begin_slot` unused, for a frame that abandoned its recording.
+pub fn AsyncVisibilityRing.cancel_slot(mut ring: AsyncVisibilityRing, slot: u64) {
+    if slot < ring.slots.len() && ring.slots[slot].state == .Recording {
+        ring.slots[slot].state = .Free
+        ring.slots[slot].depth_recorded = false
+    }
+}
+
+/// Records the downloads of `id_tex` (and `depth_tex` when the ring keeps depth) into `slot`'s
+/// transfer buffer: the ID plane at offset `0`, the depth plane right after it. Ignored for a slot
+/// that is not recording.
+pub fn AsyncVisibilityRing.record_download(mut ring: AsyncVisibilityRing, slot: u64, copy: CopyPassHandle,
+    id_tex: TextureHandle, depth_tex: Option<TextureHandle>) needs { Gpu } {
+    if slot >= ring.slots.len() || ring.slots[slot].state != .Recording {
+        return
+    }
+    let dst = ring.slots[slot].transfer
+    Gpu.download_from_texture(copy, id_tex, 0, 0, ring.width, ring.height, dst, 0)
+    if ring.with_depth && depth_tex is .Some(d) {
+        Gpu.download_from_texture(copy, d, 0, 0, ring.width, ring.height, dst, ring_plane_bytes(ring.width, ring.height).to_u32())
+        ring.slots[slot].depth_recorded = true
+    }
+}
+
+/// `record_download` from the slot's own targets.
+pub fn AsyncVisibilityRing.record_slot_download(mut ring: AsyncVisibilityRing, slot: u64, copy: CopyPassHandle) needs { Gpu } {
+    if slot >= ring.slots.len() {
+        return
+    }
+    let id_texture = ring.slots[slot].id_texture
+    let depth_texture = ring.slots[slot].depth_texture
+    ring.record_download(slot, copy, id_texture, depth_texture)
+}
+
+/// Submits `cmd` with a fence and marks `slot` in flight for `frame_id` at `tick`. Never waits.
+/// A slot that is not recording is a caller bug: `cmd` is cancelled, the call is counted in
+/// `invalid_submits` (and `cancel_failures` if the cancel itself failed), and it always fails with
+/// `SubmitFailed`, so the misuse is never reported as some unrelated cancel error. A failed submit
+/// frees the slot.
+pub fn AsyncVisibilityRing.finish_submit(mut ring: AsyncVisibilityRing, slot: u64, cmd: CmdHandle, frame_id: u64,
+    tick: u64) needs { Gpu } fails { GpuError } {
+    if slot >= ring.slots.len() || ring.slots[slot].state != .Recording {
+        ring.invalid_submits += 1
+        let cancelled = try Gpu.cancel_command_buffer(cmd)
+        if cancelled.is_err() {
+            ring.cancel_failures += 1
+        }
+        fail .SubmitFailed
+    }
+    let fence = Gpu.submit_and_acquire_fence(cmd) catch {
+        e => {
+            ring.slots[slot].state = .Free
+            ring.slots[slot].depth_recorded = false
+            fail e
+        }
+    }
+    ring.slots[slot].state = .InFlight { fence, frame_id, tick }
+    ring.slots[slot].seq = ring.next_seq
+    ring.next_seq += 1
+    ring.submitted += 1
+    ring.max_in_flight = std.num.max(ring.max_in_flight, ring.in_flight())
+}
+
+/// Every frame whose fence has signaled since the last call, oldest submission first. Checks
+/// fences with `Gpu.query_fence` only and never waits: returns empty while the GPU is busy.
+pub fn AsyncVisibilityRing.poll_ready(mut ring: AsyncVisibilityRing) -> Vec<CompletedVisibilityFrame> needs { Gpu } {
+    ring.poll_fences()
+    let out = std.mem.take(mut ring.harvested)
+    out.sort_by { a, b => if a.seq < b.seq { .Less } else if a.seq > b.seq { .Greater } else { .Equal } }
+    out
+}
+
+/// Shutdown only: waits on every in-flight fence, releases it, then releases every transfer
+/// buffer and texture. Unread frames are discarded. Safe to call twice.
+pub fn AsyncVisibilityRing.destroy(mut ring: AsyncVisibilityRing) needs { Gpu } {
+    let wait_failures: u64 = 0
+    for s in ring.slots {
+        if s.state is .InFlight { fence, .. } {
+            // Releasing a fence the GPU may still signal is safe in SDL; count the failed wait.
+            let waited = try Gpu.wait_for_fence(ring.dev, fence)
+            if waited.is_err() {
+                wait_failures += 1
+            }
+            Gpu.release_fence(ring.dev, fence)
+        }
+        Gpu.release_transfer_buffer(ring.dev, s.transfer)
+        if s.depth_texture is .Some(d) {
+            Gpu.release_texture(ring.dev, d)
+        }
+        Gpu.release_texture(ring.dev, s.id_texture)
+    }
+    ring.shutdown_wait_failures += wait_failures
+    ring.slots.clear()
+    ring.harvested.clear()
+}
