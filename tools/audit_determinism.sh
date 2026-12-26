@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # CI Determinism Audit (DS-12):
-# Verifies that built Blood native binaries import ZERO platform libm transcendental
-# symbols (sin/cos/tan/atan2/exp/log/pow/asin/acos/atan/sinh/cosh/tanh) and that
-# Blood emits strict IEEE-754 IR with no fast-math flags or FMA contractions in sim code.
+# 1. Verifies built Blood native binaries import ZERO platform libm transcendental symbols.
+# 2. Verifies REAL emitted LLVM IR for apps/player (covering phys2/phys3/engine code) plus
+#    a strict IEEE-754 canary has non-empty shards, zero fast-math attributes/instruction flags,
+#    zero llvm.fmuladd contractions, and zero llvm.fma contractions outside stdlib's explicit wrapper.
+# 3. Verifies physics/char packages contain zero wall-clock, Map/Set, or explicit fma calls.
 set -euo pipefail
 export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$HOME/.local/bin:$PATH"
 export LC_ALL=C
@@ -43,9 +45,9 @@ fi
 
 [[ -f "$bin_path" ]] || { echo "[audit] FAIL: binary not found: $bin_path" >&2; exit 1; }
 
-# Forbidden platform libm transcendental symbols (both macOS _sym and Linux sym forms).
+# Forbidden platform libm transcendental/special symbols (macOS _sym, Linux sym, GLIBC @, BSD $).
 # Blood implements all transcendentals in pure Blood; SDL3 dylib owns its own internal symbols.
-forbidden_re='^_?(sinf?|cosf?|tanf?|atan2f?|expf?|logf?|powf?|asinf?|acosf?|atanf?|sinhf?|coshf?|tanhf?|log2f?|log10f?|exp2f?|cbrtf?|erff?|hypotf?)($|@)'
+forbidden_re='^_?(sin|cos|tan|asin|acos|atan|atan2|sinh|cosh|tanh|asinh|acosh|atanh|exp|exp2|expm1|log|log2|log10|log1p|pow|cbrt|hypot|erf|erfc|tgamma|lgamma)[fl]?($|@|\$)'
 
 echo "[audit] scanning undefined symbols via nm -u on $bin_path"
 nm -u "$bin_path" > "$scratch/nm_u.txt"
@@ -57,8 +59,63 @@ if [[ -n "$bad_syms" ]]; then
 fi
 echo "[audit] ok: 0 forbidden libm transcendental imports"
 
-# Check pure-Blood trig/math canary IR attributes & zero implicit FMA contractions.
+audit_ir_dir() {
+    local label="$1"
+    local ir_dir="$2"
+    local ir_files
+    ir_files=$(find "$ir_dir" -type f -name '*.ll' | sort)
+    [[ -n "$ir_files" ]] || { echo "[audit] FAIL: no .ll files emitted for $label" >&2; exit 1; }
+    local shard_count=0
+    while IFS= read -r f; do
+        if [[ ! -s "$f" ]]; then
+            echo "[audit] FAIL: empty LLVM IR shard for $label: $f" >&2
+            exit 1
+        fi
+        shard_count=$((shard_count + 1))
+    done <<< "$ir_files"
+    if grep -rnE '"unsafe-fp-math"="true"|"no-nans-fp-math"="true"|"no-infs-fp-math"="true"|"less-precise-fpmad"="true"' "$ir_dir"; then
+        echo "[audit] FAIL: fast-math attribute enabled in $label LLVM IR" >&2
+        exit 1
+    fi
+    if grep -rnE '(^|[^[:alnum:]_])(fadd|fmul|fsub|fdiv|frem|fneg|fcmp|call|select)[[:space:]]+(fast|nnan|ninf|nsz|arcp|contract|afn|reassoc)([^[:alnum:]_]|$)' "$ir_dir"; then
+        echo "[audit] FAIL: fast-math instruction flag found in $label LLVM IR" >&2
+        exit 1
+    fi
+    if grep -rn 'llvm\.fmuladd\.' "$ir_dir"; then
+        echo "[audit] FAIL: llvm.fmuladd contraction found in $label LLVM IR" >&2
+        exit 1
+    fi
+    # Check all non-stdlib shards (std ships an explicit fma_f64 wrapper not called by sim code).
+    local user_ir
+    user_ir=$(find "$ir_dir" -type f -name '*.ll' ! -name '*-shard_std_*.ll' | sort)
+    if [[ -n "$user_ir" ]]; then
+        if printf '%s\n' "$user_ir" | xargs grep -n 'llvm\.fma\.'; then
+            echo "[audit] FAIL: llvm.fma contraction found in $label user LLVM IR" >&2
+            exit 1
+        fi
+    fi
+    echo "[audit] ok: strict IEEE-754 IR verified for $label across $shard_count non-empty shards"
+}
+
 if ! $skip_ir; then
+    player_ir="$scratch/player_ir"
+    echo "[audit] verifying real apps/player --release LLVM IR"
+    (cd "$root" && blood build --release --emit ir apps/player -o "$player_ir" >/dev/null)
+    audit_ir_dir "apps/player" "$player_ir"
+
+    lab_ir="$scratch/lab_ir"
+    echo "[audit] verifying real apps/lab --release LLVM IR"
+    (cd "$root" && blood build --release --emit ir apps/lab -o "$lab_ir" >/dev/null)
+    audit_ir_dir "apps/lab" "$lab_ir"
+
+    # Confirm real phys2/phys3 code is present in the audited lab IR shards.
+    if ! grep -rqlE 'verify_fp_env|phys3|phys2' "$lab_ir"; then
+        echo "[audit] FAIL: expected phys2/phys3 IR symbols not found in apps/lab shards" >&2
+        exit 1
+    fi
+    echo "[audit] ok: confirmed real phys2/phys3 IR symbols present in audited shards"
+
+    # Verify pkg/char compiles cleanly to strict IR too via a tiny check canary.
     canary_dir="$scratch/canary"
     canary_ir="$scratch/canary_ir"
     mkdir -p "$canary_dir"
@@ -75,47 +132,19 @@ pub fn fma_canary(a: f32, b: f32, c: f32) -> f32 {
     a * b + c
 }
 pub fn trig_canary(x: f32, y: f32) -> f32 {
-    let s = x.sin()
-    let c = y.cos()
-    let e = x.exp()
-    s + c + e
+    x.sin() + y.cos() + x.exp()
 }
 pub fn main() -> u8 {
     let v = fma_canary(1.1, 2.2, 3.3) + trig_canary(0.5, 0.7)
     if v.is_finite() { 0u8 } else { 1u8 }
 }
 BLOOD
-    echo "[audit] verifying strict IEEE-754 LLVM IR attributes and zero implicit FMA in canary"
-    if (cd "$canary_dir" && blood build --release --emit ir canary.main -o "$canary_ir" >/dev/null 2>&1); then
-        ir_files=$(find "$canary_ir" -type f -name '*.ll' | sort)
-        [[ -n "$ir_files" ]] || { echo "[audit] FAIL: no .ll files emitted in $canary_ir" >&2; exit 1; }
-        if grep -rnE '"unsafe-fp-math"="true"|"no-nans-fp-math"="true"|"no-infs-fp-math"="true"|"less-precise-fpmad"="true"' "$canary_ir"; then
-            echo "[audit] FAIL: fast-math attribute enabled in emitted LLVM IR" >&2
-            exit 1
-        fi
-        if grep -rnE '\b(fadd|fmul|fsub|fdiv) (fast|reassoc|contract|nsz|nnan|ninf|arcp|afn)\b' "$canary_ir"; then
-            echo "[audit] FAIL: fast-math instruction flag found in emitted LLVM IR" >&2
-            exit 1
-        fi
-        if grep -rn 'llvm\.fmuladd\.' "$canary_ir"; then
-            echo "[audit] FAIL: llvm.fmuladd contraction found in emitted LLVM IR" >&2
-            exit 1
-        fi
-        # Check non-stdlib shards (std ships an explicit fma_f64 wrapper not called by sim code).
-        user_ir=$(find "$canary_ir" -type f -name '*.ll' ! -name '*-shard_std_*.ll' | sort)
-        if [[ -n "$user_ir" ]] && grep -n 'llvm\.fma\.' $user_ir; then
-            echo "[audit] FAIL: llvm.fma contraction found in user LLVM IR" >&2
-            exit 1
-        fi
-        shard_count=$(printf '%s\n' "$ir_files" | wc -l | tr -d ' ')
-        echo "[audit] ok: strict IEEE-754 IR verified across $shard_count shards, 0 fast-math/fmuladd/user-fma"
-    else
-        echo "[audit] FAIL: canary LLVM IR emission failed" >&2
-        exit 1
-    fi
+    echo "[audit] verifying canary --release LLVM IR"
+    (cd "$canary_dir" && blood build --release --emit ir canary.main -o "$canary_ir" >/dev/null)
+    audit_ir_dir "canary" "$canary_ir"
 fi
 
-# Verify no Map/Set imports or wall-clock calls slipped into deterministic sim packages.
+# Verify no Map/Set imports, explicit fma calls, or wall-clock calls slipped into sim packages.
 echo "[audit] scanning pkg/phys2, pkg/phys3, pkg/char for wall-clock/Map/Set/explicit fma"
 if grep -rnE 'std\.f32\.fma|std\.f64\.fma|Instant\.|now_ns|HashMap|BTreeMap|\bMap<|\bSet<' "$root/pkg/phys2" "$root/pkg/phys3" "$root/pkg/char" \
     --exclude='*_tests.blood' 2>/dev/null; then
