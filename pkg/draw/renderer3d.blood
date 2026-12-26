@@ -1,0 +1,286 @@
+namespace draw
+
+pub struct DrawItem3D {
+    pub mesh_index: u64
+    pub model: math.Mat4
+    pub material: surface.VisualMaterial
+    pub casts_shadow: bool
+    pub object_id: u32
+}
+
+@derive(Copy)
+pub struct LightRig3D {
+    pub sun_dir: math.Vec3 = math.Vec3 { x: -0.4, y: 0.8, z: 0.5 }
+    pub sun_color: [f32; 3] = [1.0, 0.95, 0.88]
+    pub sun_intensity: f32 = 0.95
+    pub shadow_strength: f32 = 0.85
+    pub shadow_bias: f32 = 0.0006
+    pub shadow_half_extent: f32 = 12.0
+    pub sky_color: [f32; 3] = [0.32, 0.38, 0.48]
+    pub ground_color: [f32; 3] = [0.12, 0.10, 0.09]
+}
+
+priv const SHADOW_SIZE: u32 = 1024
+
+@derive(Copy)
+priv struct UploadedMesh {
+    buffers: Mesh
+    count: u32
+    center: math.Vec3
+}
+
+@derive(Copy)
+priv struct DrawOrder {
+    index: u64
+    depth: f32
+    alpha: bool
+}
+
+pub struct Renderer3D {
+    priv dev: DeviceHandle
+    priv format: TextureFormat
+    priv overlay: Renderer2D
+    priv shadow_pipe: PipelineHandle
+    priv scene: ScenePipelines
+    priv picking: Option<ScenePipelines>
+    priv shadow: TextureHandle
+    priv depth: TextureHandle
+    priv meshes: Vec<UploadedMesh> = []
+    priv order: Vec<DrawOrder> = []
+    pub width: u32
+    pub height: u32
+    pub presented_frames: u64 = 0
+}
+
+/// Shipping. The compact set from embedded_shipping_msl_shaders_3d()
+/// contains only the text, batch, shadow and forward programs.
+pub fn Renderer3D.init(dev: DeviceHandle, swapchain_format: TextureFormat, width: u32, height: u32,
+    shaders_3d: CookedShaderSet, glyph_atlas: GlyphAtlasUpload) -> Renderer3D needs { Gpu } fails { GpuError } {
+    init_3d(dev, swapchain_format, width, height, shaders_3d, glyph_atlas, false)?
+}
+
+/// Lab. Accepts embedded_msl_shaders_3d() or the complete manifest.
+pub fn Renderer3D.init_with_diagnostics(dev: DeviceHandle, swapchain_format: TextureFormat, width: u32, height: u32,
+    shaders_3d: CookedShaderSet, glyph_atlas: GlyphAtlasUpload) -> Renderer3D needs { Gpu } fails { GpuError } {
+    init_3d(dev, swapchain_format, width, height, shaders_3d, glyph_atlas, true)?
+}
+
+priv fn init_3d(dev: DeviceHandle, format: TextureFormat, width: u32, height: u32, set: CookedShaderSet,
+    atlas: GlyphAtlasUpload, lab: bool) -> Renderer3D needs { Gpu } fails { GpuError } {
+    let n = set.blobs.len()
+    if set.compact_2d { fail .ShaderCreationFailed }
+    if set.compact_3d {
+        if n != 10 && (lab || n != 8) { fail .ShaderCreationFailed }
+    } else if n != ALL_SHADER_COUNT {
+        fail .ShaderCreationFailed
+    }
+    let caps = Gpu.capabilities(dev)
+    if !caps.supports_d32_float || !caps.supports_d32_float_sampled || (lab && !caps.supports_r32_uint) {
+        fail .TextureCreationFailed
+    }
+    let overlay = init_2d(dev, format, width, height, set, atlas, false, true)?
+    errdefer overlay.destroy()
+    let shadow_pipe = shadow_pipeline(dev, set)?
+    errdefer Gpu.release_pipeline(dev, shadow_pipe)
+    let scene = scene_pipelines(dev, set, format)?
+    errdefer release_scene_pipelines(scene, dev)
+    let shadow = Gpu.create_texture(dev, TextureDesc {
+        format: .D32Float, width: SHADOW_SIZE, height: SHADOW_SIZE
+        usage_sampler: true, usage_color_target: false, usage_depth_target: true
+    })?
+    errdefer Gpu.release_texture(dev, shadow)
+    let depth = texture(dev, .D32Float, width, height)?
+    errdefer Gpu.release_texture(dev, depth)
+    let picking: Option<ScenePipelines> = if lab { .Some(scene_pipelines(dev, set, .R32Uint)?) } else { .None }
+    Renderer3D { dev, format, overlay, shadow_pipe, scene, picking, shadow, depth, width, height }
+}
+
+pub fn Renderer3D.destroy(r: Renderer3D) needs { Gpu } {
+    for m in r.meshes { release_mesh(m.buffers, r.dev) }
+    if r.picking is .Some(p) { release_scene_pipelines(p, r.dev) }
+    release_scene_pipelines(r.scene, r.dev)
+    Gpu.release_pipeline(r.dev, r.shadow_pipe)
+    Gpu.release_texture(r.dev, r.depth)
+    Gpu.release_texture(r.dev, r.shadow)
+    r.overlay.destroy()
+}
+
+pub fn Renderer3D.resize(mut r: Renderer3D, width: u32, height: u32) needs { Gpu } fails { GpuError } {
+    if width == 0 || height == 0 || (width == r.width && height == r.height) { return }
+    if !valid_viewport(width, height) { fail .TextureCreationFailed }
+    let depth = texture(r.dev, .D32Float, width, height)?
+    Gpu.release_texture(r.dev, r.depth)
+    r.depth = depth
+    r.width = width
+    r.height = height
+    r.overlay.width = width
+    r.overlay.height = height
+}
+
+pub fn Renderer3D.upload_mesh(mut r: Renderer3D, mesh: MeshData3D) -> u64 needs { Gpu } fails { GpuError } {
+    let limit = std.u32.MAX.to_u64()
+    if mesh.vertices.len() > limit / 48 || mesh.indices.len() > limit / 4
+        || mesh.indices.is_empty() || mesh.indices.len() % 3 != 0 { fail .BufferCreationFailed }
+    for i in mesh.indices {
+        if i.to_u64() >= mesh.vertices.len() { fail .BufferCreationFailed }
+    }
+    let nv = (mesh.vertices.len() * 48).to_u32()
+    let ni = (mesh.indices.len() * 4).to_u32()
+    let dev = r.dev
+    let buffers = new_mesh(dev, nv, ni)?
+    errdefer release_mesh(buffers, dev)
+    let vertices = stage(dev, mesh.pack_vertex_bytes())?
+    defer Gpu.release_transfer_buffer(dev, vertices)
+    let indices = stage(dev, mesh.pack_index_bytes())?
+    defer Gpu.release_transfer_buffer(dev, indices)
+    let cmd = Gpu.acquire_command_buffer(dev)?
+    let pass = Gpu.begin_copy_pass(cmd) catch {
+        e => {
+            Gpu.cancel_command_buffer(cmd)?
+            fail e
+        }
+    }
+    Gpu.upload_to_buffer(pass, vertices, 0, buffers.vertices, 0, nv, false)
+    Gpu.upload_to_buffer(pass, indices, 0, buffers.indices, 0, ni, false)
+    Gpu.end_copy_pass(pass)
+    Gpu.submit(cmd)?
+    let index = r.meshes.len()
+    let center = vec3(mesh.aabb_min).lerp(vec3(mesh.aabb_max), 0.5)
+    r.meshes.push(UploadedMesh { buffers, count: mesh.indices.len().to_u32(), center })
+    index
+}
+
+priv fn draw_uploaded(pass: RenderPassHandle, mesh: UploadedMesh) needs { Gpu } {
+    Gpu.bind_vertex_buffer(pass, 0, mesh.buffers.vertices, 0)
+    Gpu.bind_index_buffer(pass, mesh.buffers.indices, 0, .U32)
+    Gpu.draw_indexed_primitives(pass, mesh.count, 1, 0, 0, 0)
+}
+
+priv fn sunlight(lights: LightRig3D, cam: Camera3D) -> math.Mat4 {
+    let focus = if cam.mode == .Orbit { cam.target } else {
+        cam.eye_position().add(cam.forward().scale(lights.shadow_half_extent * 0.5))
+    }
+    sun_light_view_proj(lights.sun_dir, focus, lights.shadow_half_extent)
+}
+
+priv fn rgb_lane(rgb: [f32; 3], w: f32) -> [f32; 4] { [rgb[0], rgb[1], rgb[2], w] }
+
+priv fn material_uniform(m: surface.VisualMaterial, lights: LightRig3D, eye: math.Vec3, encode: f32)
+    -> Mesh3DFragUniform {
+    let mode: f32 = match m.shading { .Unlit => 0.0, .Lit => 1.0, .Toon => 2.0 }
+    let dir = lights.sun_dir.try_normalize() ?? math.Vec3.Y
+    Mesh3DFragUniform {
+        base_color_opacity: [m.base_r, m.base_g, m.base_b, m.opacity]
+        emissive_shading: [m.emissive_r, m.emissive_g, m.emissive_b, mode]
+        pbr_params: [m.metallic, m.roughness, lights.shadow_bias, encode]
+        sun_dir_intensity: rgb_lane(xyz(dir), lights.sun_intensity)
+        sun_color_shadow: rgb_lane(lights.sun_color, lights.shadow_strength)
+        hemi_sky_pad: rgb_lane(lights.sky_color, 1.0 / SHADOW_SIZE.to_f32())
+        hemi_ground_cam: rgb_lane(lights.ground_color, 0.0)
+        camera_pos_pad: rgb_lane(xyz(eye), 0.0)
+    }
+}
+
+priv fn validate_items(r: Renderer3D, items: [DrawItem3D]) fails { GpuError } {
+    for item in items {
+        if item.mesh_index >= r.meshes.len() { fail .BufferCreationFailed }
+    }
+}
+
+priv fn sort_scene(mut r: Renderer3D, cam: Camera3D, items: [DrawItem3D]) {
+    let eye = cam.eye_position()
+    let forward = cam.forward()
+    r.order.clear()
+    for i in 0..items.len() {
+        let item = items[i]
+        if item.material.opacity <= 0.0 { continue }
+        let center = item.model.transform_point3(r.meshes[item.mesh_index].center)
+        let alpha = item.material.opacity < 1.0
+        let depth = center.sub(eye).dot(forward)
+        r.order.push(DrawOrder { index: i, depth: if alpha { -depth } else { depth }, alpha })
+    }
+    r.order.sort_by { a, b =>
+        if a.alpha != b.alpha { if a.alpha { .Greater } else { .Less } }
+        else if a.depth < b.depth { .Less }
+        else if a.depth > b.depth { .Greater }
+        else { a.index.cmp(b.index) }
+    }
+}
+
+priv fn record_shadows(r: Renderer3D, cmd: CmdHandle, light: math.Mat4, items: [DrawItem3D])
+    needs { Gpu } fails { GpuError } {
+    let pass = Gpu.begin_depth_pass(cmd, DepthTarget {
+        texture: r.shadow, clear_depth: 1.0, load_op: .Clear, store_op: .Store
+    })?
+    Gpu.bind_pipeline(pass, r.shadow_pipe)
+    for item in items {
+        if !item.casts_shadow { continue }
+        let u = ShadowVertUniform { light_mvp: columns(light.mul(item.model)) }
+        Gpu.push_vertex_uniform(cmd, 0, u.to_bytes())
+        draw_uploaded(pass, r.meshes[item.mesh_index])
+    }
+    Gpu.end_render_pass(pass)
+}
+
+priv fn draw_lit(r: Renderer3D, cmd: CmdHandle, pass: RenderPassHandle, pipe: PipelineHandle,
+    vp: math.Mat4, light: math.Mat4, eye: math.Vec3, lights: LightRig3D, item: DrawItem3D) needs { Gpu } {
+    let vert = Mesh3DVertUniform {
+        mvp: columns(vp.mul(item.model)), model: columns(item.model), light_vp: columns(light)
+    }
+    let frag = material_uniform(item.material, lights, eye, encode_srgb_flag(r.format))
+    Gpu.bind_pipeline(pass, pipe)
+    Gpu.bind_fragment_sampler(pass, 0, r.shadow, r.overlay.nearest)
+    Gpu.push_vertex_uniform(cmd, 0, vert.to_bytes())
+    Gpu.push_fragment_uniform(cmd, 0, frag.to_bytes())
+    draw_uploaded(pass, r.meshes[item.mesh_index])
+}
+
+priv fn record_scene_3d(mut r: Renderer3D, cmd: CmdHandle, target: TextureHandle, cam: Camera3D,
+    lights: LightRig3D, items: [DrawItem3D], gizmos: [DrawItem3D], batch: Batch2D, quads: [TextQuad],
+    clear: (f32, f32, f32, f32)) needs { Gpu } fails { GpuError } {
+    validate_items(r, items)?
+    validate_items(r, gizmos)?
+    let .Some(alpha) = r.scene.alpha else { fail .PipelineCreationFailed }
+    let count = prepare_overlay(mut r.overlay, cmd, batch, quads, false)?
+    sort_scene(mut r, cam, items)
+    let light = sunlight(lights, cam)
+    record_shadows(r, cmd, light, items)?
+    let (red, green, blue, a) = clear
+    let bg = display_rgb(color.Rgb { r: red, g: green, b: blue }, encode_srgb_flag(r.format))
+    let pass = Gpu.begin_render_pass(cmd, clear_color(target, bg, a), .Some(clear_depth(r.depth)))?
+    let vp = cam.view_proj_matrix()
+    let eye = cam.eye_position()
+    for entry in r.order {
+        let item = items[entry.index]
+        let pair = if entry.alpha { alpha } else { r.scene.opaque }
+        draw_lit(r, cmd, pass, select_sided(pair, item.material.double_sided), vp, light, eye, lights, item)
+    }
+    for item in gizmos {
+        draw_lit(r, cmd, pass, r.scene.gizmo, vp, light, eye, lights, item)
+    }
+    draw_overlay(r.overlay, cmd, pass, r.overlay.batch_pipe, r.width, r.height, count, false)
+    Gpu.end_render_pass(pass)
+}
+
+pub fn Renderer3D.render_frame(mut r: Renderer3D, win: WindowHandle, cam: Camera3D, lights: LightRig3D,
+    items: [DrawItem3D], gizmo_items: [DrawItem3D], ui_batch: Batch2D, text_quads: [TextQuad],
+    clear_rgba: (f32, f32, f32, f32)) needs { Gpu } fails { GpuError } {
+    let cmd = Gpu.acquire_command_buffer(r.dev)?
+    let swap = Gpu.wait_and_acquire_swapchain(cmd, win) catch {
+        e => {
+            Gpu.submit(cmd)?
+            fail e
+        }
+    }
+    if !swap.valid || swap.width == 0 || swap.height == 0 {
+        Gpu.submit(cmd)?
+        return
+    }
+    let recorded = try {
+        r.resize(swap.width, swap.height)?
+        record_scene_3d(mut r, cmd, swap.texture, cam, lights, items, gizmo_items, ui_batch, text_quads, clear_rgba)?
+    }
+    Gpu.submit(cmd)?
+    recorded?
+    r.presented_frames += 1
+}

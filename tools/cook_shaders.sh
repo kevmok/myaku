@@ -48,6 +48,9 @@ pub fn embedded_msl_shaders() -> CookedShaderSet {
     uniform_pattern_msl(mut set.blobs)
     batch2d_msl(mut set.blobs)
     batch2d_id_msl(mut set.blobs)
+    shadow_msl(mut set.blobs)
+    mesh3d_msl(mut set.blobs)
+    mesh3d_id_msl(mut set.blobs)
     set
 }
 
@@ -64,18 +67,34 @@ pub fn embedded_msl_shaders_2d() -> CookedShaderSet {
     batch2d_id_msl(mut set.blobs)
     set
 }
+
+/// Compact 3D set in SHADER_INDICES_3D order. Only the lab appends picking.
+pub fn embedded_shipping_msl_shaders_3d() -> CookedShaderSet {
+    let blobs: Vec<Vec<u8>> = []
+    text_msl(mut blobs)
+    batch2d_msl(mut blobs)
+    shadow_msl(mut blobs)
+    mesh3d_msl(mut blobs)
+    CookedShaderSet.from_loaded_3d(move blobs)
+}
+
+pub fn embedded_msl_shaders_3d() -> CookedShaderSet {
+    let set = embedded_shipping_msl_shaders_3d()
+    mesh3d_id_msl(mut set.blobs)
+    set
+}
 BLOOD
 
 manifest="$tmp/manifest.json"
 printf '{"shaders": [\n' > "$manifest"
 separator=''
-for name in quad cube text object_id uniform_pattern batch2d batch2d_id; do
+for name in quad cube text object_id uniform_pattern batch2d batch2d_id shadow mesh3d mesh3d_id; do
     for ext in vert frag; do
         stage=vertex entry=vs_main uniforms=1 samplers=0
         if [[ $ext == frag ]]; then
             stage=fragment entry=fs_main
-            if [[ $name == quad || $name == text || $name == batch2d* ]]; then samplers=1; fi
-            if [[ $name == batch2d_id ]]; then uniforms=0; fi
+            if [[ $name == quad || $name == text || $name == batch2d* || $name == mesh3d ]]; then samplers=1; fi
+            if [[ $name == batch2d_id || $name == shadow ]]; then uniforms=0; fi
         elif [[ $name == uniform_pattern ]]; then
             uniforms=0
         fi
@@ -95,9 +114,11 @@ for name in quad cube text object_id uniform_pattern batch2d batch2d_id; do
             case "$stem" in
                 quad.vert|cube.frag) layout="0 16 32" ;;
                 cube.vert) layout="0 64 128" ;;
-                object_id.vert) layout="0 64" ;;
+                mesh3d.vert) layout="0 64 128 192" ;;
+                mesh3d.frag) layout="0 16 32 48 64 80 96 112 128" ;;
+                object_id.vert|mesh3d_id.vert|shadow.vert) layout="0 64" ;;
                 uniform_pattern.frag) layout="0 16 32 48 64" ;;
-                uniform_pattern.vert|batch2d_id.frag) layout="" ;;
+                uniform_pattern.vert|batch2d_id.frag|shadow.frag) layout="" ;;
                 *) layout="0 16" ;;
             esac
             # These stages have at most one uniform block. Check offsets followed by total bytes.
