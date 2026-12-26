@@ -81,7 +81,20 @@ priv fn wait_for_stale_drop(
     }
 }
 
-priv fn wait_for_rogue_drops(
+priv fn wait_for_send_epoch(
+    mut net: UdpNet
+    peer: myaku_net.PeerId
+    tick: u64
+    want_epoch: u32
+) needs { std.sys.Net, std.sys.Clock } fails { myaku_net.Error } {
+    for _ in 0..200 {
+        net.poll(tick)?
+        if net.peer_send_epoch(peer)?.raw >= want_epoch { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn wait_for_drops(
     mut net: UdpNet
     tick: u64
     want_malformed: u64
@@ -152,7 +165,7 @@ priv fn service_poll_and_recv(
     .None
 }
 
-test "real OS loopback UDP exchanges full wire protocol, enforces epoch and MTU" {
+test "real OS loopback UDP exchanges full wire protocol, survives EMSGSIZE, and auto-syncs epochs" {
     provide { std.sys.Net.Live, std.sys.Clock.Live } {
         let peer_a = myaku_net.PeerId { raw: 0 }
         let peer_b = myaku_net.PeerId { raw: 1 }
@@ -164,7 +177,12 @@ test "real OS loopback UDP exchanges full wire protocol, enforces epoch and MTU"
         assert a.local_port() != 0 && b.local_port() != 0
         assert a.local_port() != b.local_port()
 
+        // Reject self peer id, own local address, duplicate peer id, and duplicate address.
+        assert (try a.register_peer(peer_a, std.sys.SocketAddr.localhost(b.local_port()))).err() == .Some(.InvalidPeer)
+        assert (try a.register_peer(peer_b, a.local_addr())).err() == .Some(.InvalidPeer)
         a.register_peer(peer_b, std.sys.SocketAddr.localhost(b.local_port()))?
+        assert (try a.register_peer(peer_b, std.sys.SocketAddr.localhost(b.local_port() + 1))).err() == .Some(.InvalidPeer)
+        assert (try a.register_peer(myaku_net.PeerId { raw: 2 }, b.local_addr())).err() == .Some(.InvalidPeer)
         b.register_peer(peer_a, std.sys.SocketAddr.localhost(a.local_port()))?
 
         exchange_wire_round_trip(mut a, mut b, peer_a, peer_b)?
@@ -176,7 +194,8 @@ test "real OS loopback UDP exchanges full wire protocol, enforces epoch and MTU"
         // Tick regression rejected cleanly.
         assert (try b.poll(1)).err() == .Some(.TickRegression)
 
-        // Stale epoch packet sitting in OS loopback buffer is dropped after disconnect/reconnect.
+        // Receiver-only disconnect/reconnect drops pre-reconnect in-flight packet and auto-syncs
+        // peer A via EPOCH_SYNC without peer A calling disconnect/reconnect.
         let _ = a.send(peer_a, peer_b, myaku_net.WireWriter.encode(.Ping { tick: 99 })?)?
         assert b.disconnect(peer_a)?.raw == 2
         assert (try b.send(peer_b, peer_a, [1])).err() == .Some(.Disconnected)
@@ -184,27 +203,48 @@ test "real OS loopback UDP exchanges full wire protocol, enforces epoch and MTU"
         wait_for_stale_drop(mut b, 3, 1)?
         assert b.recv(peer_b)?.is_none()
         assert b.dropped_stale() == 1
+        assert b.peer_recv_epoch(peer_a)?.raw == 3
 
-        // Align sender epoch with receiver epoch and confirm live traffic resumes.
-        assert a.disconnect(peer_a)?.raw == 2
-        assert (try a.send(peer_a, peer_b, [1])).err() == .Some(.Disconnected)
-        assert a.reconnect(peer_a)?.raw == 3
+        wait_for_send_epoch(mut a, peer_b, 3, 3)?
+        assert a.peer_send_epoch(peer_b)?.raw == 3
         let ping = myaku_net.WireMessage.Ping { tick: 100 }
         let _ = a.send(peer_a, peer_b, myaku_net.WireWriter.encode(ping)?)?
         let d_ping = poll_until_datagram(mut b, peer_b, 4)?
         assert d_ping.src_epoch.raw == 3 && d_ping.dst_epoch.raw == 1
         assert myaku_net.WireReader.decode(d_ping.payload)? == ping
 
-        // Raw rogue socket: malformed bytes & unknown sender are dropped without error.
+        // Oversized 1413-byte datagram (EMSGSIZE), short garbage, malformed EPOCH_SYNC with
+        // payload, unknown sender, and registered-address spoofed src_peer are all dropped
+        // without killing the socket.
         let rogue = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
         defer std.sys.Net.close_quiet(move rogue)
+        let rogue_port = std.sys.Net.local_port(rogue)?
+        b.register_peer(myaku_net.PeerId { raw: 9 }, std.sys.SocketAddr.localhost(rogue_port))?
+
+        let oversized_wire = Vec.filled<u8>(myaku_net.MAX_PACKET_BYTES.to_u64() + UDP_ENVELOPE_BYTES + 1, 0x55)
+        assert oversized_wire.len() == 1413
+        let _ = std.sys.Net.send_to(rogue, b.local_addr(), oversized_wire.view_of())?
         let _ = std.sys.Net.send_to(rogue, b.local_addr(), [0xDE, 0xAD])?
-        let valid_unknown = [0x4Du8, 0x59, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 7]
-        let _ = std.sys.Net.send_to(rogue, b.local_addr(), valid_unknown)?
-        wait_for_rogue_drops(mut b, 5, 1, 1)?
+        let bad_sync = [0x4Du8, 0x59, 1, UDP_FLAG_EPOCH_SYNC, 9, 0, 0, 0, 5, 0, 0, 0, 1]
+        let _ = std.sys.Net.send_to(rogue, b.local_addr(), bad_sync)?
+        let spoofed_src = [0x4Du8, 0x59, 1, UDP_FLAG_DATA, 8, 0, 0, 0, 1, 0, 0, 0, 7]
+        let _ = std.sys.Net.send_to(rogue, b.local_addr(), spoofed_src)?
+
+        let stray = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move stray)
+        let valid_unknown = [0x4Du8, 0x59, 1, UDP_FLAG_DATA, 0, 0, 0, 0, 3, 0, 0, 0, 7]
+        let _ = std.sys.Net.send_to(stray, b.local_addr(), valid_unknown)?
+
+        wait_for_drops(mut b, 5, 3, 2)?
         assert b.recv(peer_b)?.is_none()
-        assert b.dropped_malformed() == 1
-        assert b.dropped_unknown() == 1
+        assert b.dropped_malformed() == 3
+        assert b.dropped_unknown() == 2
+
+        // Valid packet delivered immediately after surviving EMSGSIZE and rogue traffic.
+        let after_ping = myaku_net.WireMessage.Ping { tick: 101 }
+        let _ = a.send(peer_a, peer_b, myaku_net.WireWriter.encode(after_ping)?)?
+        let d_after = poll_until_datagram(mut b, peer_b, 6)?
+        assert myaku_net.WireReader.decode(d_after.payload)? == after_ping
     }
 }
 
@@ -250,7 +290,7 @@ test "with_udp_net wires UdpNet into myaku_net.NetTransport over real loopback" 
     }
 }
 
-test "UdpNet runs deterministically under std.sim.SimNet including partition and inbox bound" {
+test "UdpNet runs deterministically under std.sim.SimNet including lost EPOCH_SYNC recovery" {
     provide {
         std.sim.SimTapeStore()
         std.sim.SimClockStore()
@@ -274,19 +314,29 @@ test "UdpNet runs deterministically under std.sim.SimNet including partition and
 
         exchange_wire_round_trip(mut a, mut b, peer_a, peer_b)?
 
-        // Partition drops traffic while active, then healing restores delivery.
+        // Partition drops traffic while active, and drops the initial EPOCH_SYNC sent on reconnect.
         let ep_a = std.sim.Endpoint.loopback(a.local_port())
         let ep_b = std.sim.Endpoint.loopback(b.local_port())
         std.sim.Env.partition_both(ep_a, ep_b)
+        assert b.disconnect(peer_a)?.raw == 2
+        assert b.reconnect(peer_a)?.raw == 3
+        a.poll(3)?
+        assert a.peer_send_epoch(peer_b)?.raw == 1
+
+        // Heal link: A's stale epoch-1 packet is dropped by B, triggering a reactive EPOCH_SYNC
+        // that advances A's send_epoch to 3 so the very next send delivers cleanly.
+        std.sim.Env.heal_both(ep_a, ep_b)
         let _ = a.send(peer_a, peer_b, [9])?
         b.poll(3)?
         assert b.recv(peer_b)?.is_none()
+        assert b.dropped_stale() == 1
 
-        std.sim.Env.heal_both(ep_a, ep_b)
+        a.poll(4)?
+        assert a.peer_send_epoch(peer_b)?.raw == 3
         let _ = a.send(peer_a, peer_b, [10])?
         b.poll(4)?
         let .Some(healed) = b.recv(peer_b)? else { fail myaku_net.Error.InvalidPacket }
-        assert healed.payload == [10]
+        assert healed.src_epoch.raw == 3 && healed.payload == [10]
 
         // Bounded inbox rejects overflow deterministically at MAX_UDP_INBOX.
         for i in 0..(MAX_UDP_INBOX + 1) {
@@ -298,23 +348,27 @@ test "UdpNet runs deterministically under std.sim.SimNet including partition and
     }
 }
 
-test "GnsAdapter reports unavailable honestly, validates config, and bridges via UDP fallback" {
+test "GnsAdapter reports unavailable honestly, validates config, enforces max_peers, and bridges UDP" {
     match gns_availability() {
         .Unavailable { reason } => assert reason.contains("libGameNetworkingSockets")
         .Available { .. } => assert false
     }
 
     let syms = gns_abi_symbols()
-    assert syms.len() == 8
+    assert syms.len() == 10
     assert syms[0].name == "GameNetworkingSockets_Init"
-    assert syms[7].name == "GameNetworkingSockets_Kill"
-    assert gns_send_flags(.UnreliableNoDelay) == GNS_SEND_UNRELIABLE_NO_DELAY
-    assert gns_send_flags(.ReliableOrdered) == GNS_SEND_RELIABLE
+    assert syms[1].name == "SteamAPI_SteamNetworkingSockets_SteamAPI_v012"
+    assert syms[6].name == "SteamAPI_SteamNetworkingMessage_t_Release"
+    assert syms[9].name == "GameNetworkingSockets_Kill"
+    assert gns_send_flags(.Unreliable) == 0
+    assert gns_send_flags(.UnreliableNoDelay) == 5
+    assert gns_send_flags(.ReliableOrdered) == 8
 
     let good = GnsConfig {}
     good.validate()?
     assert (try (GnsConfig { max_peers: 0 }).validate()).err() == .Some(.InvalidProfile)
     assert (try (GnsConfig { mtu_bytes: 0 }).validate()).err() == .Some(.InvalidProfile)
+    assert (try (GnsConfig { mtu_bytes: 63 }).validate()).err() == .Some(.InvalidProfile)
     assert (try (GnsConfig { mtu_bytes: myaku_net.MAX_PACKET_BYTES + 1 }).validate()).err() == .Some(.InvalidProfile)
     assert (try (GnsConfig { send_buffer_bytes: 128, mtu_bytes: 512 }).validate()).err() == .Some(.InvalidProfile)
     match try GnsTransport.open_native(good) {
@@ -334,17 +388,21 @@ test "GnsAdapter reports unavailable honestly, validates config, and bridges via
         std.sim.Env.seed(11)
         let peer_a = myaku_net.PeerId { raw: 0 }
         let peer_b = myaku_net.PeerId { raw: 1 }
-        let cfg = GnsConfig { mtu_bytes: 256, send_buffer_bytes: 4096 }
+        let peer_c = myaku_net.PeerId { raw: 2 }
+        let cfg = GnsConfig { max_peers: 1, mtu_bytes: 256, send_buffer_bytes: 4096 }
         let g = GnsTransport.open_with_udp_fallback(peer_a, cfg)?
         defer g.close()
         let b = UdpNet.bind_localhost(peer_b, 0)?
         defer b.close()
+        let c = UdpNet.bind_localhost(peer_c, 0)?
+        defer c.close()
 
         assert !g.is_native()
         assert g.backend() == .UdpFallback
         assert g.connection_metrics(peer_b).is_none()
 
         g.register_peer(peer_b, std.sys.SocketAddr.localhost(b.local_port()))?
+        assert (try g.register_peer(peer_c, std.sys.SocketAddr.localhost(c.local_port()))).err() == .Some(.QueueOverflow)
         b.register_peer(peer_a, std.sys.SocketAddr.localhost(g.local_port()))?
 
         let big = Vec.filled<u8>(257, 1)
