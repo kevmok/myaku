@@ -186,7 +186,7 @@ priv fn reserve_substep(mut w: World3D) {
     w.scratch.contact_rows.clear()
     w.scratch.contact_rows.reserve(pairs * MAX_POINTS)
     w.scratch.joint_rows.clear()
-    w.scratch.joint_rows.reserve(joints)
+    w.scratch.joint_rows.reserve(joints * 12)
     w.scratch.starts.clear()
     w.scratch.starts.reserve(bodies)
     w.scratch.motions.clear()
@@ -195,12 +195,14 @@ priv fn reserve_substep(mut w: World3D) {
     w.scratch.pushes.reserve(bodies)
     w.scratch.islands.clear()
     w.scratch.islands.reserve(bodies)
+    w.scratch.ccd_frac.clear()
+    w.scratch.ccd_frac.reserve(bodies)
     // At most one end per old contact, plus one begin, impact, and scrape per new contact.
     w.events.reserve(w.contacts.len() + pairs * 3)
     if w.record_causal {
         // Gravity, force, gyroscopic, damping, and sleep per body; two sides per point and per
-        // joint, plus grab spin damping.
-        ledger_reserve(mut w.ledger, bodies * 5 + pairs * MAX_POINTS * 2 + joints * 3)
+        // joint row, plus grab spin damping.
+        ledger_reserve(mut w.ledger, bodies * 5 + pairs * MAX_POINTS * 2 + joints * 24)
     }
 }
 
@@ -278,11 +280,25 @@ priv fn run_substep(mut w: World3D, h: f32, is_last: bool) {
         )
     }
 
+    clear_ccd_frac(w.bodies.len(), mut w.scratch.ccd_frac)
+    apply_ccd_3d(
+        mut w.bodies
+        w.colliders
+        mut w.scratch.motions
+        mut w.scratch.pushes
+        mut w.scratch.ccd_frac
+        config
+        mut w.ledger
+        record
+        tick
+        h
+    )
     integrate_poses(
         mut w.bodies
         w.colliders
         w.scratch.motions
         w.scratch.pushes
+        w.scratch.ccd_frac
         mut w.ledger
         record
         tick
@@ -295,6 +311,7 @@ priv fn run_substep(mut w: World3D, h: f32, is_last: bool) {
         config.max_correction_speed * h
         mut w.scratch.islands
     )
+    project_swing_twist_limits(mut w.bodies, w.joints, w.index)
     update_sleep(
         mut w.bodies
         w.colliders
@@ -1173,12 +1190,218 @@ priv fn emit_scrapes(
     }
 }
 
+priv fn clear_ccd_frac(n: u64, mut ccd_frac: Vec<f32>) {
+    ccd_frac.clear()
+    for _ in 0..n {
+        ccd_frac.push(0.0)
+    }
+}
+
+/// Continuous Collision Detection stage run immediately before `integrate_poses`:
+/// - Returns immediately when no dynamic body is fast (`|v|*h > 0.5*min_extent`) or `is_bullet`,
+///   keeping resting and ordinary scenes bit-identical.
+/// - For `is_bullet` dynamic-vs-dynamic pairs: runs Catto bilateral advancement TOI.
+/// - For fast dynamic-vs-static pairs: runs linear-cast CCD with `0.25 * inner_radius` core fallback.
+priv fn apply_ccd_3d(
+    mut bodies: BodyRow3D.SoA
+    colliders: ColliderRow3D.SoA
+    mut motions: Vec<Motion>
+    mut pushes: Vec<Motion>
+    mut ccd_frac: Vec<f32>
+    config: WorldConfig3D
+    mut ledger: CausalLedger
+    record: bool
+    tick: u64
+    h: f32
+) {
+    let n = bodies.len()
+    let b = bodies.view_of_mut()
+    let c = colliders.view_of()
+    let any_ccd = for i in 0..n {
+        if c.kind[i] != .Dynamic || b.sleeping_flag[i] {
+            continue
+        }
+        let v = motions[i].v.add(pushes[i].v)
+        let travel = v.length() * h
+        let min_ext = shape_min_extent_3d(c.shape[i])
+        if c.is_bullet[i] || (min_ext > 0.0 && travel > CCD_SAFETY_FACTOR_3D * min_ext) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_ccd {
+        return
+    }
+    let slop = std.f32.max(config.penetration_slop, 1e-4)
+
+    // Pass 1: bilateral TOI for `is_bullet` dynamic-vs-dynamic (ordered canonically by slot).
+    for i in 0..n {
+        if c.kind[i] != .Dynamic || b.sleeping_flag[i] || c.sensor[i] {
+            continue
+        }
+        let vi = motions[i].v.add(pushes[i].v)
+        let sweep_i = Sweep3D {
+            p0: position_of(b, i)
+            p1: add_scaled(position_of(b, i), vi, h)
+            q0: rotation_of(b, i)
+            q1: if motions[i].w != math.Vec3.ZERO { rotation_of(b, i).integrate(motions[i].w, h) } else { rotation_of(b, i) }
+        }
+        let bounds_i = aabb_union_3d(
+            placed_bounds(c.shape[i], sweep_i.p0, sweep_i.q0.to_mat3())
+            placed_bounds(c.shape[i], sweep_i.p1, sweep_i.q1.to_mat3())
+        )
+        let .Some(ci) = ConvexShape3D.from_shape(c.shape[i]) else { continue }
+        for j in (i + 1)..n {
+            if c.kind[j] != .Dynamic || c.sensor[j] {
+                continue
+            }
+            if !c.is_bullet[i] && !c.is_bullet[j] {
+                continue
+            }
+            if (c.layer[i] & c.mask[j]) == 0 || (c.layer[j] & c.mask[i]) == 0 {
+                continue
+            }
+            let vj = motions[j].v.add(pushes[j].v)
+            let rel_travel = vi.sub(vj).length() * h
+                + motions[i].w.length() * h * shape_max_extent_3d(c.shape[i])
+                + motions[j].w.length() * h * shape_max_extent_3d(c.shape[j])
+            let min_comb = std.f32.min(shape_min_extent_3d(c.shape[i]), shape_min_extent_3d(c.shape[j]))
+            if !(rel_travel > CCD_SAFETY_FACTOR_3D * min_comb) {
+                continue
+            }
+            let sweep_j = Sweep3D {
+                p0: position_of(b, j)
+                p1: add_scaled(position_of(b, j), vj, h)
+                q0: rotation_of(b, j)
+                q1: if motions[j].w != math.Vec3.ZERO { rotation_of(b, j).integrate(motions[j].w, h) } else { rotation_of(b, j) }
+            }
+            let bounds_j = aabb_union_3d(
+                placed_bounds(c.shape[j], sweep_j.p0, sweep_j.q0.to_mat3())
+                placed_bounds(c.shape[j], sweep_j.p1, sweep_j.q1.to_mat3())
+            )
+            if !aabb_overlaps_3d(bounds_i, bounds_j) {
+                continue
+            }
+            let .Some(cj) = ConvexShape3D.from_shape(c.shape[j]) else { continue }
+            let hit = compute_toi3d_with_core_fallback(ToiInput3D {
+                shape_a: ci
+                shape_b: cj
+                sweep_a: sweep_i
+                sweep_b: sweep_j
+                max_fraction: 1.0
+                slop
+            })
+            if hit.state != .Touching && hit.state != .Overlapped {
+                continue
+            }
+            let t = clamp_f32(hit.fraction, 0.0, 1.0)
+            let nrm = hit.normal
+            let vn = motions[j].v.sub(motions[i].v).dot(nrm)
+            if vn >= 0.0 {
+                continue
+            }
+            let inv_m = b.inv_mass[i] + b.inv_mass[j]
+            if inv_m <= 0.0 {
+                continue
+            }
+            let e = if -vn > config.restitution_threshold { std.f32.max(b.restitution[i], b.restitution[j]) } else { 0.0 }
+            let j_imp = -(1.0 + e) * vn / inv_m
+            let dv_i = nrm.scale(-j_imp * b.inv_mass[i])
+            let dv_j = nrm.scale(j_imp * b.inv_mass[j])
+            store_position(mut b, i, add_scaled(sweep_i.p0, vi, t * h))
+            store_position(mut b, j, add_scaled(sweep_j.p0, vj, t * h))
+            ccd_frac[i] = std.f32.max(ccd_frac[i], t)
+            ccd_frac[j] = std.f32.max(ccd_frac[j], t)
+            motions[i] = Motion { v: motions[i].v.add(dv_i), w: motions[i].w }
+            motions[j] = Motion { v: motions[j].v.add(dv_j), w: motions[j].w }
+            pushes[i] = Motion {}
+            pushes[j] = Motion {}
+            b.sleeping_flag[i] = false
+            b.sleeping_flag[j] = false
+            b.sleep_timer[i] = 0.0
+            b.sleep_timer[j] = 0.0
+            if record {
+                ledger_note(mut ledger, tick, c.entity[i], .Contact { other: c.entity[j] }, dv_i, math.Vec3.ZERO)
+                ledger_note(mut ledger, tick, c.entity[j], .Contact { other: c.entity[i] }, dv_j, math.Vec3.ZERO)
+            }
+            let rem_i = (1.0 - ccd_frac[i]) * h
+            sweep_i = Sweep3D { p0: position_of(b, i), p1: add_scaled(position_of(b, i), motions[i].v, rem_i), ..sweep_i }
+        }
+    }
+
+    // Pass 2: linear-cast CCD for fast dynamic-vs-static (0.25x core fallback).
+    for i in 0..n {
+        if c.kind[i] != .Dynamic || b.sleeping_flag[i] || c.sensor[i] {
+            continue
+        }
+        let rem_h = (1.0 - ccd_frac[i]) * h
+        if rem_h <= 1e-6 {
+            continue
+        }
+        let v = motions[i].v.add(pushes[i].v)
+        let travel = v.length() * rem_h
+        let min_ext = shape_min_extent_3d(c.shape[i])
+        if !c.is_bullet[i] && !(min_ext > 0.0 && travel > CCD_SAFETY_FACTOR_3D * min_ext) {
+            continue
+        }
+        let p0 = position_of(b, i)
+        let q0 = rotation_of(b, i)
+        let q1 = if motions[i].w != math.Vec3.ZERO { q0.integrate(motions[i].w, rem_h) } else { q0 }
+        let sweep = Sweep3D { p0, p1: add_scaled(p0, v, rem_h), q0, q1 }
+        let bounds = aabb_union_3d(
+            placed_bounds(c.shape[i], sweep.p0, q0.to_mat3())
+            placed_bounds(c.shape[i], sweep.p1, q1.to_mat3())
+        )
+        let best_t: f32 = 2.0
+        let best_n = math.Vec3.Y
+        let best_id = core.EntityId.invalid()
+        for j in 0..n {
+            if c.kind[j] != .Static || c.sensor[j] {
+                continue
+            }
+            if (c.layer[i] & c.mask[j]) == 0 || (c.layer[j] & c.mask[i]) == 0 {
+                continue
+            }
+            let st_pose = Pose3D { position: position_of(b, j), rotation: rotation_of(b, j) }
+            let st_bounds = placed_bounds(c.shape[j], st_pose.position, st_pose.rotation.to_mat3())
+            if !aabb_overlaps_3d(bounds, st_bounds) {
+                continue
+            }
+            if linear_cast_toi_static_3d(c.shape[i], sweep, c.shape[j], st_pose, slop) is .Some(hit) {
+                let id = c.entity[j]
+                if hit.fraction < best_t || (hit.fraction == best_t && id.slot < best_id.slot) {
+                    best_t = hit.fraction
+                    best_n = hit.normal
+                    best_id = id
+                }
+            }
+        }
+        if best_t <= 1.0 {
+            let t = clamp_f32(best_t, 0.0, 1.0)
+            store_position(mut b, i, add_scaled(p0, v, t * rem_h))
+            ccd_frac[i] = ccd_frac[i] + (1.0 - ccd_frac[i]) * t
+            let vn = motions[i].v.dot(best_n)
+            if vn > 0.0 {
+                let e = if vn > config.restitution_threshold { b.restitution[i] } else { 0.0 }
+                let dv = best_n.scale(-(1.0 + e) * vn)
+                motions[i] = Motion { v: motions[i].v.add(dv), w: motions[i].w }
+                pushes[i] = Motion {}
+                if record {
+                    ledger_note(mut ledger, tick, c.entity[i], .Contact { other: best_id }, dv, math.Vec3.ZERO)
+                }
+            }
+        }
+    }
+}
+
 /// Stores the solved velocities and co-integrates poses and body-frame angular velocity.
 priv fn integrate_poses(
     mut bodies: BodyRow3D.SoA
     colliders: ColliderRow3D.SoA
     motions: Vec<Motion>
     pushes: Vec<Motion>
+    ccd_frac: Vec<f32>
     mut ledger: CausalLedger
     record: bool
     tick: u64
@@ -1192,7 +1415,10 @@ priv fn integrate_poses(
             continue
         }
         let m = motions[i]
-        store_position(mut b, i, add_scaled(position_of(b, i), m.v.add(pushes[i].v), h))
+        let rem_h = (1.0 - ccd_frac[i]) * h
+        if rem_h > 0.0 {
+            store_position(mut b, i, add_scaled(position_of(b, i), m.v.add(pushes[i].v), rem_h))
+        }
         let q0 = rotation_of(b, i)
         let (q_next, w_next, did_gyro) = integrate_gyroscopic_pose(q0, m.w, local_inverse_inertia(b, i), h)
         if did_gyro {

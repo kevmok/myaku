@@ -1,0 +1,523 @@
+// Dynamic AABB tree broadphase for 3D (DS-09, Box2D v3 / Jolt style):
+// SAH-guided insertion (surface-area heuristic), AVL-height tree rotations, fat AABBs,
+// incremental move/remove, deterministic fixed-stack AABB/ray/pair queries matching
+// `broadphase_brute_force` identically, and zero-alloc warmed traversal.
+namespace phys3
+
+priv const NULL_NODE_3D: u32 = 0xFFFFFFFF
+priv const TREE_STACK_CAP_3D: u64 = 64
+pub const DEFAULT_FAT_MARGIN_3D: f32 = 0.05
+
+@derive(Copy)
+priv struct TreeNode3D {
+    fat: Aabb3D
+    parent: u32
+    left: u32
+    right: u32
+    /// 0 for leaf, >0 for internal, -1 when on the free list.
+    height: i32
+    proxy_id: u32
+    layer: u32
+    mask: u32
+    is_static: bool
+    moved: bool
+}
+
+priv fn empty_aabb_3d() -> Aabb3D {
+    Aabb3D { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }
+}
+
+priv fn free_node_3d(next: u32) -> TreeNode3D {
+    TreeNode3D {
+        fat: empty_aabb_3d()
+        parent: next
+        left: NULL_NODE_3D
+        right: NULL_NODE_3D
+        height: -1
+        proxy_id: NULL_NODE_3D
+        layer: 0
+        mask: 0
+        is_static: false
+        moved: false
+    }
+}
+
+priv fn aabb_surface_area_3d(a: Aabb3D) -> f32 {
+    // Cap infinite planes cleanly so SAH stays finite.
+    let dx = std.f32.min(std.f32.max(a.max_x - a.min_x, 0.0), 1e12)
+    let dy = std.f32.min(std.f32.max(a.max_y - a.min_y, 0.0), 1e12)
+    let dz = std.f32.min(std.f32.max(a.max_z - a.min_z, 0.0), 1e12)
+    2.0 * (dx * dy + dy * dz + dz * dx)
+}
+
+priv fn aabb_union_3d(a: Aabb3D, b: Aabb3D) -> Aabb3D {
+    Aabb3D {
+        min_x: std.f32.min(a.min_x, b.min_x)
+        min_y: std.f32.min(a.min_y, b.min_y)
+        min_z: std.f32.min(a.min_z, b.min_z)
+        max_x: std.f32.max(a.max_x, b.max_x)
+        max_y: std.f32.max(a.max_y, b.max_y)
+        max_z: std.f32.max(a.max_z, b.max_z)
+    }
+}
+
+priv fn aabb_contains_3d(outer: Aabb3D, inner: Aabb3D) -> bool {
+    outer.min_x <= inner.min_x && outer.min_y <= inner.min_y && outer.min_z <= inner.min_z
+        && outer.max_x >= inner.max_x && outer.max_y >= inner.max_y && outer.max_z >= inner.max_z
+}
+
+priv fn aabb_overlaps_3d(a: Aabb3D, b: Aabb3D) -> bool {
+    a.min_x <= b.max_x && b.min_x <= a.max_x
+        && a.min_y <= b.max_y && b.min_y <= a.max_y
+        && a.min_z <= b.max_z && b.min_z <= a.max_z
+}
+
+priv fn fatten_aabb_3d(a: Aabb3D, margin: f32) -> Aabb3D {
+    Aabb3D {
+        min_x: if a.min_x <= -std.f32.MAX * 0.5 { a.min_x } else { a.min_x - margin }
+        min_y: if a.min_y <= -std.f32.MAX * 0.5 { a.min_y } else { a.min_y - margin }
+        min_z: if a.min_z <= -std.f32.MAX * 0.5 { a.min_z } else { a.min_z - margin }
+        max_x: if a.max_x >= std.f32.MAX * 0.5 { a.max_x } else { a.max_x + margin }
+        max_y: if a.max_y >= std.f32.MAX * 0.5 { a.max_y } else { a.max_y + margin }
+        max_z: if a.max_z >= std.f32.MAX * 0.5 { a.max_z } else { a.max_z + margin }
+    }
+}
+
+priv fn slab_axis_3d(o: f32, d: f32, lo: f32, hi: f32, mut tmin: f32, mut tmax: f32) -> bool {
+    if d.abs() <= 1e-12 {
+        return o >= lo && o <= hi
+    }
+    let inv = 1.0 / d
+    let t1 = (lo - o) * inv
+    let t2 = (hi - o) * inv
+    tmin = std.f32.max(tmin, std.f32.min(t1, t2))
+    tmax = std.f32.min(tmax, std.f32.max(t1, t2))
+    tmin <= tmax
+}
+
+priv fn aabb_ray_hit_3d(box: Aabb3D, origin: math.Vec3, dir: math.Vec3, max_t: f32) -> bool {
+    let tmin: f32 = 0.0
+    let tmax: f32 = max_t
+    slab_axis_3d(origin.x, dir.x, box.min_x, box.max_x, mut tmin, mut tmax)
+        && slab_axis_3d(origin.y, dir.y, box.min_y, box.max_y, mut tmin, mut tmax)
+        && slab_axis_3d(origin.z, dir.z, box.min_z, box.max_z, mut tmin, mut tmax)
+}
+
+pub struct DynamicAabbTree3D {
+    priv nodes: Vec<TreeNode3D>
+    priv root: u32
+    priv free_head: u32
+    priv count: u64
+    priv margin: f32
+}
+
+pub fn DynamicAabbTree3D.new(margin: f32) -> DynamicAabbTree3D {
+    DynamicAabbTree3D {
+        nodes: []
+        root: NULL_NODE_3D
+        free_head: NULL_NODE_3D
+        count: 0
+        margin: if margin.is_finite() && margin >= 0.0 { margin } else { DEFAULT_FAT_MARGIN_3D }
+    }
+}
+
+pub fn DynamicAabbTree3D.with_capacity(capacity: u64, margin: f32) -> DynamicAabbTree3D {
+    DynamicAabbTree3D {
+        nodes: Vec.with_capacity<TreeNode3D>(capacity * 2)
+        root: NULL_NODE_3D
+        free_head: NULL_NODE_3D
+        count: 0
+        margin: if margin.is_finite() && margin >= 0.0 { margin } else { DEFAULT_FAT_MARGIN_3D }
+    }
+}
+
+pub fn DynamicAabbTree3D.clear(mut t: DynamicAabbTree3D) {
+    t.nodes.clear()
+    t.root = NULL_NODE_3D
+    t.free_head = NULL_NODE_3D
+    t.count = 0
+}
+
+pub fn DynamicAabbTree3D.leaf_count(t: DynamicAabbTree3D) -> u64 {
+    t.count
+}
+
+pub fn DynamicAabbTree3D.height(t: DynamicAabbTree3D) -> i32 {
+    if t.root == NULL_NODE_3D { 0 } else { t.nodes[t.root.to_u64()].height }
+}
+
+priv fn alloc_node_3d(mut t: DynamicAabbTree3D) -> u32 {
+    if t.free_head != NULL_NODE_3D {
+        let id = t.free_head
+        t.free_head = t.nodes[id.to_u64()].parent
+        t.nodes[id.to_u64()] = free_node_3d(NULL_NODE_3D)
+        t.nodes[id.to_u64()].height = 0
+        return id
+    }
+    let id = t.nodes.len().to_u32()
+    t.nodes.push(free_node_3d(NULL_NODE_3D))
+    t.nodes[id.to_u64()].height = 0
+    id
+}
+
+priv fn release_node_3d(mut t: DynamicAabbTree3D, id: u32) {
+    t.nodes[id.to_u64()] = free_node_3d(t.free_head)
+    t.free_head = id
+}
+
+pub fn DynamicAabbTree3D.insert(mut t: DynamicAabbTree3D, proxy_id: u32, proxy: Proxy3D) -> u32 {
+    let leaf = alloc_node_3d(mut t)
+    t.nodes[leaf.to_u64()] = TreeNode3D {
+        fat: fatten_aabb_3d(proxy.bounds, t.margin)
+        parent: NULL_NODE_3D
+        left: NULL_NODE_3D
+        right: NULL_NODE_3D
+        height: 0
+        proxy_id
+        layer: proxy.layer
+        mask: proxy.mask
+        is_static: proxy.is_static
+        moved: true
+    }
+    insert_leaf_3d(mut t, leaf)
+    t.count += 1
+    leaf
+}
+
+pub fn DynamicAabbTree3D.remove(mut t: DynamicAabbTree3D, node_id: u32) -> bool {
+    let idx = node_id.to_u64()
+    if idx >= t.nodes.len() || t.nodes[idx].height != 0 {
+        return false
+    }
+    remove_leaf_3d(mut t, node_id)
+    release_node_3d(mut t, node_id)
+    t.count -= 1
+    true
+}
+
+pub fn DynamicAabbTree3D.fat_aabb(t: DynamicAabbTree3D, node_id: u32) -> Option<Aabb3D> {
+    let idx = node_id.to_u64()
+    if idx >= t.nodes.len() || t.nodes[idx].height != 0 {
+        return .None
+    }
+    .Some(t.nodes[idx].fat)
+}
+
+pub fn DynamicAabbTree3D.move_proxy(
+    mut t: DynamicAabbTree3D
+    node_id: u32
+    proxy: Proxy3D
+    displacement: math.Vec3
+) -> bool {
+    let idx = node_id.to_u64()
+    if idx >= t.nodes.len() || t.nodes[idx].height != 0 {
+        return false
+    }
+    let meta_same = t.nodes[idx].layer == proxy.layer
+        && t.nodes[idx].mask == proxy.mask
+        && t.nodes[idx].is_static == proxy.is_static
+    if meta_same && aabb_contains_3d(t.nodes[idx].fat, proxy.bounds) {
+        return false
+    }
+    let fat = fatten_aabb_3d(proxy.bounds, t.margin)
+    if displacement.x > 0.0 { fat.max_x += 2.0 * displacement.x } else { fat.min_x += 2.0 * displacement.x }
+    if displacement.y > 0.0 { fat.max_y += 2.0 * displacement.y } else { fat.min_y += 2.0 * displacement.y }
+    if displacement.z > 0.0 { fat.max_z += 2.0 * displacement.z } else { fat.min_z += 2.0 * displacement.z }
+    remove_leaf_3d(mut t, node_id)
+    t.nodes[idx].fat = fat
+    t.nodes[idx].layer = proxy.layer
+    t.nodes[idx].mask = proxy.mask
+    t.nodes[idx].is_static = proxy.is_static
+    t.nodes[idx].moved = true
+    insert_leaf_3d(mut t, node_id)
+    true
+}
+
+priv fn insert_leaf_3d(mut t: DynamicAabbTree3D, leaf: u32) {
+    if t.root == NULL_NODE_3D {
+        t.root = leaf
+        t.nodes[leaf.to_u64()].parent = NULL_NODE_3D
+        return
+    }
+    let leaf_aabb = t.nodes[leaf.to_u64()].fat
+    let index = t.root
+    while t.nodes[index.to_u64()].height > 0 {
+        let node = t.nodes[index.to_u64()]
+        let left = node.left
+        let right = node.right
+        let area = aabb_surface_area_3d(node.fat)
+        let combined = aabb_surface_area_3d(aabb_union_3d(node.fat, leaf_aabb))
+        let cost = 2.0 * combined
+        let inheritance_cost = 2.0 * (combined - area)
+
+        let left_node = t.nodes[left.to_u64()]
+        let left_union = aabb_surface_area_3d(aabb_union_3d(left_node.fat, leaf_aabb))
+        let cost_left = if left_node.height == 0 {
+            left_union + inheritance_cost
+        } else {
+            (left_union - aabb_surface_area_3d(left_node.fat)) + inheritance_cost
+        }
+
+        let right_node = t.nodes[right.to_u64()]
+        let right_union = aabb_surface_area_3d(aabb_union_3d(right_node.fat, leaf_aabb))
+        let cost_right = if right_node.height == 0 {
+            right_union + inheritance_cost
+        } else {
+            (right_union - aabb_surface_area_3d(right_node.fat)) + inheritance_cost
+        }
+
+        if cost < cost_left && cost < cost_right {
+            break
+        }
+        if cost_left < cost_right || (cost_left == cost_right && left < right) {
+            index = left
+        } else {
+            index = right
+        }
+    }
+
+    let sibling = index
+    let old_parent = t.nodes[sibling.to_u64()].parent
+    let new_parent = alloc_node_3d(mut t)
+    t.nodes[new_parent.to_u64()] = TreeNode3D {
+        fat: aabb_union_3d(leaf_aabb, t.nodes[sibling.to_u64()].fat)
+        parent: old_parent
+        left: sibling
+        right: leaf
+        height: t.nodes[sibling.to_u64()].height + 1
+        proxy_id: NULL_NODE_3D
+        layer: 0
+        mask: 0
+        is_static: false
+        moved: false
+    }
+    if old_parent != NULL_NODE_3D {
+        if t.nodes[old_parent.to_u64()].left == sibling {
+            t.nodes[old_parent.to_u64()].left = new_parent
+        } else {
+            t.nodes[old_parent.to_u64()].right = new_parent
+        }
+    } else {
+        t.root = new_parent
+    }
+    t.nodes[sibling.to_u64()].parent = new_parent
+    t.nodes[leaf.to_u64()].parent = new_parent
+    refit_and_balance_3d(mut t, new_parent)
+}
+
+priv fn remove_leaf_3d(mut t: DynamicAabbTree3D, leaf: u32) {
+    if leaf == t.root {
+        t.root = NULL_NODE_3D
+        return
+    }
+    let parent = t.nodes[leaf.to_u64()].parent
+    let grand = t.nodes[parent.to_u64()].parent
+    let sibling = if t.nodes[parent.to_u64()].left == leaf {
+        t.nodes[parent.to_u64()].right
+    } else {
+        t.nodes[parent.to_u64()].left
+    }
+    if grand != NULL_NODE_3D {
+        if t.nodes[grand.to_u64()].left == parent {
+            t.nodes[grand.to_u64()].left = sibling
+        } else {
+            t.nodes[grand.to_u64()].right = sibling
+        }
+        t.nodes[sibling.to_u64()].parent = grand
+        release_node_3d(mut t, parent)
+        refit_and_balance_3d(mut t, grand)
+    } else {
+        t.root = sibling
+        t.nodes[sibling.to_u64()].parent = NULL_NODE_3D
+        release_node_3d(mut t, parent)
+    }
+}
+
+priv fn refit_and_balance_3d(mut t: DynamicAabbTree3D, start: u32) {
+    let idx = start
+    while idx != NULL_NODE_3D {
+        idx = balance_node_3d(mut t, idx)
+        let l = t.nodes[idx.to_u64()].left
+        let r = t.nodes[idx.to_u64()].right
+        t.nodes[idx.to_u64()].height = 1 + std.num.max(t.nodes[l.to_u64()].height, t.nodes[r.to_u64()].height)
+        t.nodes[idx.to_u64()].fat = aabb_union_3d(t.nodes[l.to_u64()].fat, t.nodes[r.to_u64()].fat)
+        idx = t.nodes[idx.to_u64()].parent
+    }
+}
+
+priv fn balance_node_3d(mut t: DynamicAabbTree3D, ia: u32) -> u32 {
+    let a = t.nodes[ia.to_u64()]
+    if a.height < 2 {
+        return ia
+    }
+    let ib = a.left
+    let ic = a.right
+    let bal = t.nodes[ic.to_u64()].height - t.nodes[ib.to_u64()].height
+    if bal > 1 {
+        let cf = t.nodes[ic.to_u64()].left
+        let cg = t.nodes[ic.to_u64()].right
+        t.nodes[ic.to_u64()].left = ia
+        t.nodes[ic.to_u64()].parent = a.parent
+        t.nodes[ia.to_u64()].parent = ic
+        if a.parent != NULL_NODE_3D {
+            if t.nodes[a.parent.to_u64()].left == ia {
+                t.nodes[a.parent.to_u64()].left = ic
+            } else {
+                t.nodes[a.parent.to_u64()].right = ic
+            }
+        } else {
+            t.root = ic
+        }
+        if t.nodes[cf.to_u64()].height > t.nodes[cg.to_u64()].height {
+            t.nodes[ic.to_u64()].right = cf
+            t.nodes[ia.to_u64()].right = cg
+            t.nodes[cg.to_u64()].parent = ia
+            t.nodes[ia.to_u64()].fat = aabb_union_3d(t.nodes[ib.to_u64()].fat, t.nodes[cg.to_u64()].fat)
+            t.nodes[ic.to_u64()].fat = aabb_union_3d(t.nodes[ia.to_u64()].fat, t.nodes[cf.to_u64()].fat)
+            t.nodes[ia.to_u64()].height = 1 + std.num.max(t.nodes[ib.to_u64()].height, t.nodes[cg.to_u64()].height)
+            t.nodes[ic.to_u64()].height = 1 + std.num.max(t.nodes[ia.to_u64()].height, t.nodes[cf.to_u64()].height)
+        } else {
+            t.nodes[ic.to_u64()].right = cg
+            t.nodes[ia.to_u64()].right = cf
+            t.nodes[cf.to_u64()].parent = ia
+            t.nodes[ia.to_u64()].fat = aabb_union_3d(t.nodes[ib.to_u64()].fat, t.nodes[cf.to_u64()].fat)
+            t.nodes[ic.to_u64()].fat = aabb_union_3d(t.nodes[ia.to_u64()].fat, t.nodes[cg.to_u64()].fat)
+            t.nodes[ia.to_u64()].height = 1 + std.num.max(t.nodes[ib.to_u64()].height, t.nodes[cf.to_u64()].height)
+            t.nodes[ic.to_u64()].height = 1 + std.num.max(t.nodes[ia.to_u64()].height, t.nodes[cg.to_u64()].height)
+        }
+        return ic
+    }
+    if bal < -1 {
+        let bd = t.nodes[ib.to_u64()].left
+        let be = t.nodes[ib.to_u64()].right
+        t.nodes[ib.to_u64()].left = ia
+        t.nodes[ib.to_u64()].parent = a.parent
+        t.nodes[ia.to_u64()].parent = ib
+        if a.parent != NULL_NODE_3D {
+            if t.nodes[a.parent.to_u64()].left == ia {
+                t.nodes[a.parent.to_u64()].left = ib
+            } else {
+                t.nodes[a.parent.to_u64()].right = ib
+            }
+        } else {
+            t.root = ib
+        }
+        if t.nodes[bd.to_u64()].height > t.nodes[be.to_u64()].height {
+            t.nodes[ib.to_u64()].right = bd
+            t.nodes[ia.to_u64()].left = be
+            t.nodes[be.to_u64()].parent = ia
+            t.nodes[ia.to_u64()].fat = aabb_union_3d(t.nodes[ic.to_u64()].fat, t.nodes[be.to_u64()].fat)
+            t.nodes[ib.to_u64()].fat = aabb_union_3d(t.nodes[ia.to_u64()].fat, t.nodes[bd.to_u64()].fat)
+            t.nodes[ia.to_u64()].height = 1 + std.num.max(t.nodes[ic.to_u64()].height, t.nodes[be.to_u64()].height)
+            t.nodes[ib.to_u64()].height = 1 + std.num.max(t.nodes[ia.to_u64()].height, t.nodes[bd.to_u64()].height)
+        } else {
+            t.nodes[ib.to_u64()].right = be
+            t.nodes[ia.to_u64()].left = bd
+            t.nodes[bd.to_u64()].parent = ia
+            t.nodes[ia.to_u64()].fat = aabb_union_3d(t.nodes[ic.to_u64()].fat, t.nodes[bd.to_u64()].fat)
+            t.nodes[ib.to_u64()].fat = aabb_union_3d(t.nodes[ia.to_u64()].fat, t.nodes[be.to_u64()].fat)
+            t.nodes[ia.to_u64()].height = 1 + std.num.max(t.nodes[ic.to_u64()].height, t.nodes[bd.to_u64()].height)
+            t.nodes[ib.to_u64()].height = 1 + std.num.max(t.nodes[ia.to_u64()].height, t.nodes[be.to_u64()].height)
+        }
+        return ib
+    }
+    ia
+}
+
+pub fn DynamicAabbTree3D.query_aabb(t: DynamicAabbTree3D, query: Aabb3D, mut out: Vec<u32>) {
+    out.clear()
+    if t.root == NULL_NODE_3D {
+        return
+    }
+    let stack: [u32; 64] = [0; 64]
+    let sp: u64 = 1
+    stack[0] = t.root
+    while sp > 0 {
+        sp -= 1
+        let id = stack[sp]
+        let node = t.nodes[id.to_u64()]
+        if !aabb_overlaps_3d(node.fat, query) {
+            continue
+        }
+        if node.height == 0 {
+            out.push(node.proxy_id)
+        } else if sp + 2 <= TREE_STACK_CAP_3D {
+            stack[sp] = node.left
+            stack[sp + 1] = node.right
+            sp += 2
+        }
+    }
+    out.sort_unstable()
+}
+
+pub fn DynamicAabbTree3D.query_ray(
+    t: DynamicAabbTree3D
+    origin: math.Vec3
+    dir: math.Vec3
+    max_t: f32
+    mut out: Vec<u32>
+) {
+    out.clear()
+    if t.root == NULL_NODE_3D || !(max_t >= 0.0) {
+        return
+    }
+    let stack: [u32; 64] = [0; 64]
+    let sp: u64 = 1
+    stack[0] = t.root
+    while sp > 0 {
+        sp -= 1
+        let id = stack[sp]
+        let node = t.nodes[id.to_u64()]
+        if !aabb_ray_hit_3d(node.fat, origin, dir, max_t) {
+            continue
+        }
+        if node.height == 0 {
+            out.push(node.proxy_id)
+        } else if sp + 2 <= TREE_STACK_CAP_3D {
+            stack[sp] = node.left
+            stack[sp + 1] = node.right
+            sp += 2
+        }
+    }
+    out.sort_unstable()
+}
+
+pub fn DynamicAabbTree3D.find_pairs(t: DynamicAabbTree3D, proxies: [Proxy3D], mut out: Vec<BodyPair3D>) {
+    out.clear()
+    if t.root == NULL_NODE_3D {
+        return
+    }
+    let stack: [u32; 64] = [0; 64]
+    for i in 0..proxies.len() {
+        let pa = proxies[i]
+        let sp: u64 = 1
+        stack[0] = t.root
+        while sp > 0 {
+            sp -= 1
+            let id = stack[sp]
+            let node = t.nodes[id.to_u64()]
+            if !aabb_overlaps_3d(node.fat, pa.bounds) {
+                continue
+            }
+            if node.height == 0 {
+                let j = node.proxy_id.to_u64()
+                if j > i && j < proxies.len() && may_collide(pa, proxies[j]) {
+                    out.push(BodyPair3D { a: i.to_u32(), b: node.proxy_id })
+                }
+            } else if sp + 2 <= TREE_STACK_CAP_3D {
+                stack[sp] = node.left
+                stack[sp + 1] = node.right
+                sp += 2
+            }
+        }
+    }
+    out.sort_unstable()
+}
+
+pub fn broadphase_aabb_tree(proxies: [Proxy3D], mut tree: DynamicAabbTree3D, mut out: Vec<BodyPair3D>) {
+    tree.clear()
+    for i in 0..proxies.len() {
+        let _ = tree.insert(i.to_u32(), proxies[i])
+    }
+    tree.find_pairs(proxies, mut out)
+}
