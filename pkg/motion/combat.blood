@@ -1,0 +1,583 @@
+// Root motion, motion warping, the combat action state machine, and participant-scoped hitstop.
+//
+// Root motion leaves the clip in two halves that never overlap: `extract_root_motion_delta` moves
+// the character, and `strip_root_motion` removes the same motion from the pose.
+namespace myaku_motion
+
+@derive(Copy, Eq, Show)
+pub enum RootMotionAxes {
+    /// Horizontal travel and yaw. Vertical bob stays in the pose.
+    Planar
+    /// Vertical travel as well, for jumps, vaults, and climbs.
+    Full
+}
+
+/// Position and heading of a character root. Yaw turns about `+Y`, in radians.
+@derive(Copy, Eq)
+pub struct RootTransform {
+    pub pos: math.Vec3
+    pub yaw: f32
+}
+
+/// Movement over one step, in the frame of the root at the start of that step.
+@derive(Copy, Eq)
+pub struct RootMotionDelta {
+    pub translation: math.Vec3
+    pub yaw: f32
+}
+
+pub const RootMotionDelta.ZERO: RootMotionDelta = RootMotionDelta { translation: math.Vec3.ZERO, yaw: 0.0 }
+
+pub fn RootTransform.apply(root: RootTransform, delta: RootMotionDelta) -> RootTransform {
+    RootTransform {
+        pos: root.pos.add(math.Quat.from_rotation_y(root.yaw).mul_vec3(delta.translation))
+        yaw: wrap_angle(root.yaw + delta.yaw)
+    }
+}
+
+/// The delta that `apply` turns `from` into `to` with.
+pub fn RootTransform.delta_to(from: RootTransform, to: RootTransform) -> RootMotionDelta {
+    RootMotionDelta {
+        translation: math.Quat.from_rotation_y(-from.yaw).mul_vec3(to.pos.sub(from.pos))
+        yaw: wrap_angle(to.yaw - from.yaw)
+    }
+}
+
+pub fn RootTransform.to_mat4(root: RootTransform) -> math.Mat4 {
+    math.Mat4.from_rotation_translation(math.Quat.from_rotation_y(root.yaw), root.pos)
+}
+
+/// Root of `clip` at normalized `phase`. Joints the clip does not animate sit at the origin.
+priv fn clip_root_at(clip: AnimClip, root_joint: u64, phase: f32, axes: RootMotionAxes) -> RootTransform {
+    let t = clamp01(phase) * clip.duration_s
+    let out = RootTransform { pos: math.Vec3.ZERO, yaw: 0.0 }
+    for ch in clip.channels {
+        if ch.joint_index != root_joint {
+            continue
+        }
+        match ch.target {
+            .Translation => out.pos = as_vec3(sample_channel_value(ch, t))
+            .Rotation => out.yaw = quat_yaw(as_quat(sample_channel_value(ch, t)))
+            .Scale => {}
+        }
+    }
+    if axes == .Planar {
+        out.pos.y = 0.0
+    }
+    out
+}
+
+/// Root movement over `span`, the exact phase advance `MotionMachine` and `SyncPhase` report.
+/// Each loop wrap adds the clip's whole start-to-end travel once, so crossing the seam gives
+/// ordinary stride-sized steps and never the jump back to the first key.
+@budget(max_heap_allocs: 0)
+pub fn extract_root_motion_delta(clip: AnimClip, root_joint: u64, span: PhaseSpan, axes: RootMotionAxes) -> RootMotionDelta {
+    if !(span.delta_cycles > 0.0) || !span.prev_phase.is_finite() || !span.end_phase.is_finite() {
+        return RootMotionDelta.ZERO
+    }
+    let from = clip_root_at(clip, root_joint, span.prev_phase, axes)
+    let to = clip_root_at(clip, root_joint, span.end_phase, axes)
+    if !span.looping || span.full_wraps == 0 {
+        return from.delta_to(to)
+    }
+    let first = clip_root_at(clip, root_joint, 0.0, axes)
+    let last = clip_root_at(clip, root_joint, 1.0, axes)
+    let cycle = first.delta_to(last)
+    let at = RootTransform { pos: math.Vec3.ZERO, yaw: 0.0 }.apply(from.delta_to(last))
+    for _ in 1..span.full_wraps {
+        at = at.apply(cycle)
+    }
+    at = at.apply(first.delta_to(to))
+    RootMotionDelta { translation: at.pos, yaw: at.yaw }
+}
+
+/// Phase advance from `time_s` by `dt_s` through a clip lasting `duration_s`, as `PhaseSpan`s
+/// describe it. A clip that does not loop stops at its last frame.
+pub fn phase_span_from_time(duration_s: f32, time_s: f32, dt_s: f32, looping: bool) -> PhaseSpan {
+    let none = PhaseSpan { prev_phase: 0.0, end_phase: 0.0, full_wraps: 0, delta_cycles: 0.0, looping, include_start: false }
+    if !(duration_s > 0.0) || !duration_s.is_finite() || !time_s.is_finite() || !(dt_s >= 0.0) || !dt_s.is_finite() {
+        return none
+    }
+    if !looping {
+        let from = clamp01(time_s / duration_s)
+        let to = clamp01((time_s + dt_s) / duration_s)
+        return PhaseSpan { prev_phase: from, end_phase: to, delta_cycles: to - from, ..none }
+    }
+    let start = wrap_time(time_s, duration_s)
+    let total = start + dt_s
+    let wraps = std.f32.min(std.f32.floor(total / duration_s), 1.0e6)
+    let rest = clamp_f32(total - wraps * duration_s, 0.0, duration_s)
+    PhaseSpan {
+        prev_phase: start / duration_s
+        end_phase: rest / duration_s
+        full_wraps: wraps.to_u32()
+        delta_cycles: dt_s / duration_s
+        ..none
+    }
+}
+
+/// Removes from `pose` the motion `extract_root_motion_delta` hands to the character, so it is
+/// never applied twice. Lean and pitch stay in the pose.
+@budget(max_heap_allocs: 0)
+pub fn strip_root_motion(mut pose: LocalPose, root_joint: u64, axes: RootMotionAxes) {
+    if root_joint >= pose.joint_count() {
+        return
+    }
+    let y = if axes == .Planar { pose.get_translation(root_joint).y } else { 0.0 }
+    pose.set_translation(root_joint, math.Vec3 { x: 0.0, y, z: 0.0 })
+    let q = pose.get_rotation(root_joint).normalize_or_identity()
+    let yaw = math.Quat.from_rotation_y(quat_yaw(q))
+    pose.set_rotation(root_joint, yaw.conjugate().mul(q).normalize_or_identity())
+}
+
+/// Authored phases of a clip whose root may be bent toward a target.
+pub struct MotionWarpWindow {
+    pub name: str
+    pub start_phase: f32
+    pub end_phase: f32
+    /// Longest warped travel allowed, as a multiple of the authored travel.
+    pub max_stretch: f32 = 2.0
+    /// Largest yaw correction, in radians.
+    pub max_turn_rad: f32 = 3.1415927
+}
+
+@derive(Copy, Eq, Show)
+pub enum MotionWarpError {
+    /// Phases must be finite and satisfy `0 <= start < end <= 1`; limits must not be negative.
+    InvalidWindow
+    /// The target or root is not finite.
+    InvalidTarget
+}
+
+/// One warp, planned when its window opens. The path is a function of phase alone, so it cannot
+/// drift: authored motion plus a correction that eases in over the window and completes at its end.
+pub struct MotionWarpPlan {
+    pub window: str
+    pub target: RootTransform
+    /// Warped travel over authored travel, after clamping; `1` when neither moves.
+    pub stretch_ratio: f32
+    /// The window's stretch or turn limit keeps the warp from reaching the target.
+    pub clamped: bool
+    /// The clip has no root travel in the window, so there is nothing to stretch.
+    pub no_root_motion: bool
+    /// Where the root will land: the target unless `clamped`.
+    pub landing: RootTransform
+    priv start_phase: f32
+    priv end_phase: f32
+    priv root_joint: u64
+    priv axes: RootMotionAxes
+    priv start: RootTransform
+    /// World correction applied in full at the end of the window.
+    priv shift: math.Vec3
+    priv turn: f32
+}
+
+/// Root position and heading this tick, and the evidence for the motion ledger.
+pub struct MotionWarpStep {
+    pub root: RootTransform
+    pub sample: MotionWarpSample
+}
+
+priv const NO_TRAVEL_M: f32 = 0.0001
+
+/// Plans a warp for a character at `root` on the tick its clip enters `window`. Planar axes keep
+/// the character's own height.
+pub fn MotionWarpPlan.new(
+    clip: AnimClip,
+    root_joint: u64,
+    window: MotionWarpWindow,
+    axes: RootMotionAxes,
+    root: RootTransform,
+    target: RootTransform
+) -> MotionWarpPlan fails { MotionWarpError } {
+    let ok = window.start_phase >= 0.0 && window.start_phase < window.end_phase && window.end_phase <= 1.0 &&
+        window.max_stretch >= 0.0 && window.max_stretch.is_finite() && window.max_turn_rad >= 0.0
+    if !ok {
+        fail .InvalidWindow
+    }
+    if !root.pos.is_finite() || !root.yaw.is_finite() || !target.pos.is_finite() || !target.yaw.is_finite() {
+        fail .InvalidTarget
+    }
+    let goal = target
+    if axes == .Planar {
+        goal.pos.y = root.pos.y
+    }
+    let authored = root.apply(authored_between(clip, root_joint, window.start_phase, window.end_phase, axes))
+    let authored_m = authored.pos.distance(root.pos)
+    let wanted_m = goal.pos.distance(root.pos)
+    let limit_m = authored_m * window.max_stretch
+    let too_far = wanted_m > limit_m + 1.0e-5
+    let landing_pos = if too_far {
+        root.pos.add(goal.pos.sub(root.pos).scale(limit_m / wanted_m))
+    } else {
+        goal.pos
+    }
+    let turn = wrap_angle(goal.yaw - authored.yaw)
+    let limited = std.f32.clamp(turn, -window.max_turn_rad, window.max_turn_rad)
+    let no_root_motion = authored_m < NO_TRAVEL_M
+    let landed_m = landing_pos.distance(root.pos)
+    MotionWarpPlan {
+        window: window.name.clone()
+        target: goal
+        stretch_ratio: if no_root_motion { 1.0 } else { landed_m / authored_m }
+        clamped: too_far || limited != turn
+        no_root_motion
+        landing: RootTransform { pos: landing_pos, yaw: if limited == turn { wrap_angle(goal.yaw) } else { wrap_angle(authored.yaw + limited) } }
+        start_phase: window.start_phase
+        end_phase: window.end_phase
+        root_joint
+        axes
+        start: root
+        shift: landing_pos.sub(authored.pos)
+        turn: limited
+    }
+}
+
+priv fn authored_between(clip: AnimClip, root_joint: u64, from: f32, to: f32, axes: RootMotionAxes) -> RootMotionDelta {
+    clip_root_at(clip, root_joint, from, axes).delta_to(clip_root_at(clip, root_joint, to, axes))
+}
+
+/// Root on the warped path at `phase`. At the end of the window it is exactly `plan.landing`.
+/// Pass the same `clip` the plan was made from. After the window, resume plain root motion.
+@budget(max_heap_allocs: 0)
+pub fn MotionWarpPlan.root_at(plan: MotionWarpPlan, clip: AnimClip, phase: f32) -> RootTransform {
+    if phase >= plan.end_phase {
+        return plan.landing
+    }
+    if !(phase > plan.start_phase) {
+        return plan.start
+    }
+    let base = plan.start.apply(authored_between(clip, plan.root_joint, plan.start_phase, phase, plan.axes))
+    let w = smootherstep01((phase - plan.start_phase) / (plan.end_phase - plan.start_phase))
+    RootTransform { pos: base.pos.add(plan.shift.scale(w)), yaw: wrap_angle(base.yaw + plan.turn * w) }
+}
+
+/// One tick of the warp: the root to move to, and the ledger sample that explains it. Push
+/// `sample` onto `LedgerRecord.warps`.
+pub fn apply_motion_warp(plan: MotionWarpPlan, clip: AnimClip, phase: f32) -> MotionWarpStep {
+    let root = plan.root_at(clip, phase)
+    MotionWarpStep { root, sample: plan.measure(root, phase) }
+}
+
+/// Measures `root`, wherever gameplay or physics actually put it, against the plan's target.
+pub fn MotionWarpPlan.measure(plan: MotionWarpPlan, root: RootTransform, phase: f32) -> MotionWarpSample {
+    MotionWarpSample {
+        window: plan.window.clone()
+        stretch_ratio: plan.stretch_ratio
+        residual_m: root.pos.distance(plan.target.pos)
+        residual_yaw_rad: wrap_angle(plan.target.yaw - root.yaw).abs()
+        clamped: plan.clamped
+        landed: phase >= plan.end_phase
+    }
+}
+
+/// How far from its target a warp may land.
+@derive(Copy, Eq, Show)
+pub struct WarpTolerance {
+    pub position_m: f32 = 0.02
+    pub yaw_rad: f32 = 0.035
+}
+
+/// Judges every warp landing in the ledger. A landing inside `tolerance` passes on the measured
+/// residual (`Observed`). A miss is `Causal` when the recorded stretch limit accounts for it, and
+/// `Observed` when something else moved the root.
+pub fn check_ledger_warps(ledger: MotionLedger, tolerance: WarpTolerance) -> Vec<core.EvidenceCheck> {
+    let out: Vec<core.EvidenceCheck> = []
+    for rec in ledger.records_oldest_first() {
+        for w in rec.warps {
+            if !w.landed {
+                continue
+            }
+            let hit = w.residual_m <= tolerance.position_m && w.residual_yaw_rad <= tolerance.yaw_rad
+            let level: core.EvidenceLevel = if !hit && w.clamped { .Causal } else { .Observed }
+            let cause = if w.clamped { ", limited by the window's warp limits" } else { "" }
+            out.push(core.EvidenceCheck.new(
+                level
+                if hit { .Pass } else { .Fail }
+                "motion.warp.${w.window}"
+                "t=${rec.tick} landed ${std.text.fmt_f32_fixed(w.residual_m, 4)} m and ${std.text.fmt_f32_fixed(w.residual_yaw_rad, 4)} rad from the target at stretch ${std.text.fmt_f32_fixed(w.stretch_ratio, 3)}$cause"
+            ))
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum CombatPhase {
+    Startup
+    Active
+    Recovery
+}
+
+@derive(Copy, Eq, Show)
+pub enum CancelCondition {
+    Always
+    /// Only once the action has hit something.
+    OnHit
+    /// Only while it has not.
+    OnWhiff
+}
+
+/// Ticks `[start_tick, end_tick)` of an action during which another may replace it.
+@derive(Copy, Eq)
+pub struct CancelWindow {
+    pub start_tick: u32
+    pub end_tick: u32
+    pub condition: CancelCondition = .Always
+    /// The only action allowed, or any action when `.None`.
+    pub into: Option<u32> = .None
+}
+
+/// One authored action. Durations are whole simulation ticks.
+pub struct CombatAction {
+    pub id: u32
+    pub startup_ticks: u32
+    pub active_ticks: u32
+    pub recovery_ticks: u32
+    pub cancels: Vec<CancelWindow> = []
+}
+
+pub fn CombatAction.total_ticks(a: CombatAction) -> u32 {
+    a.startup_ticks + a.active_ticks + a.recovery_ticks
+}
+
+/// Phase at `tick` ticks into the action.
+pub fn CombatAction.phase_at(a: CombatAction, tick: u32) -> CombatPhase {
+    if tick < a.startup_ticks {
+        .Startup
+    } else if tick < a.startup_ticks + a.active_ticks {
+        .Active
+    } else {
+        .Recovery
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CombatEvent {
+    ActionStarted { action: u32 }
+    PhaseEntered { action: u32, phase: CombatPhase }
+    /// `from` was replaced during `phase`.
+    Cancelled { from: u32, into: u32, phase: CombatPhase }
+    /// A press waited `age_ticks` before it was accepted.
+    BufferConsumed { action: u32, age_ticks: u32 }
+    BufferExpired { action: u32 }
+    ActionEnded { action: u32 }
+}
+
+@derive(Copy, Eq)
+priv struct BufferedPress {
+    priv action: u32
+    priv age_ticks: u32
+}
+
+@derive(Copy, Eq)
+priv struct RunningAction {
+    priv index: u64
+    priv tick: u32
+    priv hit: bool
+}
+
+/// Deterministic attack state machine: phases, cancel windows, and a one-press input buffer, all
+/// counted in whole ticks.
+pub struct CombatStateMachine {
+    pub actions: Vec<CombatAction>
+    /// Ticks a press stays usable after the tick it arrived on. `0` accepts it only at once.
+    pub buffer_ticks: u32
+    priv running: Option<RunningAction>
+    priv buffered: Option<BufferedPress>
+}
+
+pub fn CombatStateMachine.new(move actions: Vec<CombatAction>, buffer_ticks: u32) -> CombatStateMachine {
+    CombatStateMachine { actions: move actions, buffer_ticks, running: .None, buffered: .None }
+}
+
+/// The running action's id, or `.None` when free.
+pub fn CombatStateMachine.current(m: CombatStateMachine) -> Option<u32> {
+    if m.running is .Some(r) { .Some(m.actions[r.index].id) } else { .None }
+}
+
+pub fn CombatStateMachine.current_phase(m: CombatStateMachine) -> Option<CombatPhase> {
+    if m.running is .Some(r) { .Some(m.actions[r.index].phase_at(r.tick)) } else { .None }
+}
+
+/// Ticks into the running action, or `0` when free.
+pub fn CombatStateMachine.action_tick(m: CombatStateMachine) -> u32 {
+    if m.running is .Some(r) { r.tick } else { 0 }
+}
+
+/// Records that the running action connected, which opens `OnHit` cancels and closes `OnWhiff`.
+pub fn CombatStateMachine.confirm_hit(mut m: CombatStateMachine) {
+    if m.running is .Some(r) {
+        m.running = .Some(RunningAction { hit: true, ..r })
+    }
+}
+
+priv fn CombatStateMachine.find(m: CombatStateMachine, id: u32) -> Option<u64> {
+    for i in 0..m.actions.len() {
+        if m.actions[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn CombatStateMachine.can_cancel(m: CombatStateMachine, r: RunningAction, into: u32) -> bool {
+    for w in m.actions[r.index].cancels {
+        let open = r.tick >= w.start_tick && r.tick < w.end_tick
+        let allowed = match w.condition {
+            .Always => true
+            .OnHit => r.hit
+            .OnWhiff => !r.hit
+        }
+        if open && allowed && (w.into is .None || w.into == .Some(into)) {
+            return true
+        }
+    }
+    false
+}
+
+/// One tick. `pressed` is the action requested this tick; a newer press replaces a buffered one,
+/// and unknown ids are ignored. While `frozen` (hitstop) the action and the buffer both stand
+/// still, but a press is still recorded. Events are appended in occurrence order.
+pub fn CombatStateMachine.step(mut m: CombatStateMachine, pressed: Option<u32>, frozen: bool, mut events: Vec<CombatEvent>) {
+    let fresh = pressed is .Some(id) && m.find(id) is .Some(_)
+    if fresh && pressed is .Some(id) {
+        m.buffered = .Some(BufferedPress { action: id, age_ticks: 0 })
+    }
+    if frozen {
+        return
+    }
+    if !fresh && m.buffered is .Some(b) {
+        if b.age_ticks >= m.buffer_ticks {
+            m.buffered = .None
+            events.push(.BufferExpired(b.action))
+        } else {
+            m.buffered = .Some(BufferedPress { age_ticks: b.age_ticks + 1, ..b })
+        }
+    }
+    if m.running is .Some(r) {
+        let action = m.actions[r.index].id
+        let next = RunningAction { tick: r.tick + 1, ..r }
+        if next.tick >= m.actions[r.index].total_ticks() {
+            m.running = .None
+            events.push(.ActionEnded(action))
+        } else {
+            m.running = .Some(next)
+            let phase = m.actions[r.index].phase_at(next.tick)
+            if phase != m.actions[r.index].phase_at(r.tick) {
+                events.push(.PhaseEntered { action, phase })
+            }
+        }
+    }
+    let .Some(b) = m.buffered else {
+        return
+    }
+    let .Some(index) = m.find(b.action) else {
+        return
+    }
+    if m.running is .Some(r) {
+        if !m.can_cancel(r, b.action) {
+            return
+        }
+        let from = m.actions[r.index]
+        events.push(.Cancelled { from: from.id, into: b.action, phase: from.phase_at(r.tick) })
+    }
+    m.buffered = .None
+    m.running = .Some(RunningAction { index, tick: 0, hit: false })
+    if b.age_ticks > 0 {
+        events.push(.BufferConsumed { action: b.action, age_ticks: b.age_ticks })
+    }
+    events.push(.ActionStarted(b.action))
+    events.push(.PhaseEntered { action: b.action, phase: m.actions[index].phase_at(0) })
+}
+
+pub fn CombatStateMachine.state_hash(m: CombatStateMachine) -> u64 {
+    let h = hash_u32(FNV_OFFSET_BASIS, m.buffer_ticks)
+    h = match m.running {
+        .Some(r) => hash_bool(hash_u32(hash_u64(hash_bool(h, true), r.index), r.tick), r.hit)
+        .None => hash_bool(h, false)
+    }
+    match m.buffered {
+        .Some(b) => hash_u32(hash_u32(hash_bool(h, true), b.action), b.age_ticks)
+        .None => hash_bool(h, false)
+    }
+}
+
+@derive(Copy, Eq)
+priv struct HitstopEntry {
+    priv entity: core.EntityId
+    priv ticks: u32
+}
+
+/// Freezes the entities in a hit for a few whole ticks while the rest of the world runs on.
+/// Each tick, step frozen entities with zero `dt`, then call `step` once.
+pub struct HitstopState {
+    /// Longest freeze any hit may cause.
+    pub max_ticks: u32
+    priv entries: Vec<HitstopEntry>
+}
+
+pub fn HitstopState.new(max_ticks: u32) -> HitstopState {
+    HitstopState { max_ticks, entries: [] }
+}
+
+/// Freezes every participant for the next `ticks` ticks. An entity already frozen keeps whichever
+/// freeze is longer: overlapping hits never add up.
+pub fn HitstopState.begin(mut h: HitstopState, participants: [core.EntityId], ticks: u32) {
+    let wanted = std.num.min(ticks, h.max_ticks)
+    if wanted == 0 {
+        return
+    }
+    for id in participants {
+        if h.find(id) is .Some(i) {
+            h.entries[i].ticks = std.num.max(h.entries[i].ticks, wanted)
+        } else {
+            h.entries.push(HitstopEntry { entity: id, ticks: wanted })
+        }
+    }
+}
+
+priv fn HitstopState.find(h: HitstopState, entity: core.EntityId) -> Option<u64> {
+    for i in 0..h.entries.len() {
+        if h.entries[i].entity == entity {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Ticks `entity` stays frozen, or `0` when it runs normally.
+pub fn HitstopState.remaining(h: HitstopState, entity: core.EntityId) -> u32 {
+    if h.find(entity) is .Some(i) { h.entries[i].ticks } else { 0 }
+}
+
+pub fn HitstopState.is_frozen(h: HitstopState, entity: core.EntityId) -> bool {
+    h.remaining(entity) > 0
+}
+
+/// `dt_s` for `entity` this tick: zero while it is frozen.
+pub fn HitstopState.entity_dt(h: HitstopState, entity: core.EntityId, dt_s: f32) -> f32 {
+    if h.is_frozen(entity) { 0.0 } else { dt_s }
+}
+
+/// Counts down one simulation tick. Keeps the order participants were added in.
+@budget(max_heap_allocs: 0)
+pub fn HitstopState.step(mut h: HitstopState) {
+    let kept: u64 = 0
+    for i in 0..h.entries.len() {
+        let e = h.entries[i]
+        if e.ticks > 1 {
+            h.entries[kept] = HitstopEntry { ticks: e.ticks - 1, ..e }
+            kept += 1
+        }
+    }
+    h.entries.truncate(kept)
+}
+
+pub fn HitstopState.state_hash(h: HitstopState) -> u64 {
+    let out = hash_u32(FNV_OFFSET_BASIS, h.max_ticks)
+    for e in h.entries {
+        out = hash_u32(hash_u32(hash_u32(out, e.entity.slot), e.entity.gen), e.ticks)
+    }
+    out
+}

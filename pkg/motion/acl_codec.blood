@@ -1,0 +1,601 @@
+// Quantized animation clips in the style of ACL: uniform resampling, constant-track elision,
+// 16-bit range-reduced translations and scales, and 48-bit "smallest three" rotations.
+// `compress_clip` measures the decoded clip against the source and fails when it cannot meet the
+// requested bounds, so a compressed clip always carries its measured error.
+namespace myaku_motion
+
+@derive(Copy, Eq, Show)
+pub enum CodecError {
+    InvalidOptions
+    /// The clip has no channels to encode.
+    EmptyClip
+    /// A track's values span more than `f32` can hold.
+    RangeOverflow
+    /// The error stayed above the bounds at the highest allowed sample rate.
+    BoundsNotMet { max_position_error: f32, max_angle_error_rad: f32 }
+    /// `CompressedClip.from_bytes` read a truncated, corrupt, or unsupported blob.
+    Malformed
+}
+
+@derive(Copy, Eq, Show)
+pub struct CodecOptions {
+    /// First sample rate tried. It doubles until the bounds hold.
+    pub sample_rate_hz: f32 = 30.0
+    pub max_sample_rate_hz: f32 = 240.0
+    /// Largest allowed error in local translation and scale units.
+    pub max_position_error: f32 = 0.0005
+    pub max_angle_error_rad: f32 = 0.002
+    /// A track that stays this close to its first value is stored as one value.
+    pub constant_position_eps: f32 = 0.00001
+    pub constant_angle_eps_rad: f32 = 0.0001
+}
+
+/// Measured at every sample, every source key, and the midpoints between samples.
+@derive(Copy, Eq, Show)
+pub struct CodecReport {
+    pub max_position_error: f32
+    pub max_angle_error_rad: f32
+    pub sample_rate_hz: f32
+    pub constant_tracks: u64
+    pub animated_tracks: u64
+    /// Keyframe times and values in the source clip.
+    pub source_bytes: u64
+    /// Track headers and quantized samples.
+    pub compressed_bytes: u64
+}
+
+/// One joint's track. A constant track keeps its value exactly; an animated one stores three
+/// 16-bit words per sample from `offset`.
+@derive(Copy, Eq)
+priv struct PackedTrack {
+    priv joint_index: u16
+    priv target: TrackTarget
+    priv constant: bool
+    priv offset: u32
+    /// The constant value, or the minimum of the range.
+    priv base: [f32; 4]
+    priv extent: [f32; 3]
+}
+
+pub struct CompressedClip {
+    pub name: str
+    pub duration_s: f32
+    pub markers: Vec<ClipMarker>
+    pub report: CodecReport
+    /// Samples per animated track, evenly spaced over `[0, duration_s]`.
+    priv sample_count: u32
+    priv tracks: Vec<PackedTrack>
+    priv words: Vec<u16>
+}
+
+/// `sqrt(2)`: the three smaller components of a unit quaternion lie within `±1 / sqrt(2)`.
+priv const SQRT_2: f32 = 1.4142135
+/// Even, so a zero component (and the identity rotation) decodes exactly.
+priv const QUAT_STEPS: f32 = 32766.0
+priv const RANGE_STEPS: f32 = 65535.0
+/// Rotation-angle error bound of `pack_quat48`, before the caller interpolates.
+pub const QUAT48_MAX_ERROR_RAD: f32 = 0.0002
+
+/// Packs a rotation into 48 bits: 15 bits for each of the three smaller components, with the
+/// index of the dropped largest one in the top bits of the first two words. `q` and `-q` pack the
+/// same way.
+pub fn pack_quat48(rotation: math.Quat) -> [u16; 3] {
+    let q = rotation.normalize_or_identity()
+    let c: [f32; 4] = [q.x, q.y, q.z, q.w]
+    let largest: u64 = 0
+    for i in 1..4 {
+        if c[i].abs() > c[largest].abs() {
+            largest = i
+        }
+    }
+    let sign: f32 = if c[largest] < 0.0 { -1.0 } else { 1.0 }
+    let words: [u16; 3] = [0; 3]
+    let slot: u64 = 0
+    for i in 0..4 {
+        if i == largest {
+            continue
+        }
+        let unit = clamp01((c[i] * sign * SQRT_2 + 1.0) * 0.5)
+        words[slot] = std.f32.round(unit * QUAT_STEPS).to_u16()
+        slot += 1
+    }
+    let tag = largest.to_u16()
+    words[0] |= (tag & 1) << 15
+    words[1] |= (tag >> 1) << 15
+    words
+}
+
+pub fn unpack_quat48(words: [u16; 3]) -> math.Quat {
+    let largest = ((words[0] >> 15) | ((words[1] >> 15) << 1)).to_u64()
+    let c: [f32; 4] = [0.0; 4]
+    let sum: f32 = 0.0
+    let slot: u64 = 0
+    for i in 0..4 {
+        if i == largest {
+            continue
+        }
+        let v = ((words[slot] & 0x7FFF).to_f32() / QUAT_STEPS * 2.0 - 1.0) / SQRT_2
+        c[i] = v
+        sum += v * v
+        slot += 1
+    }
+    c[largest] = std.f32.sqrt(std.f32.max(0.0, 1.0 - sum))
+    math.Quat { x: c[0], y: c[1], z: c[2], w: c[3] }.normalize_or_identity()
+}
+
+/// Rotation angle between two orientations. Accurate near zero, where `acos` of a dot product
+/// cannot resolve angles below about `5e-4`.
+priv fn small_angle_between(a: math.Quat, b: math.Quat) -> f32 {
+    quat_log(a.normalize_or_identity().conjugate().mul(b.normalize_or_identity())).length()
+}
+
+priv fn as_quat(v: [f32; 4]) -> math.Quat {
+    math.Quat { x: v[0], y: v[1], z: v[2], w: v[3] }
+}
+
+priv fn as_vec3(v: [f32; 4]) -> math.Vec3 {
+    math.Vec3 { x: v[0], y: v[1], z: v[2] }
+}
+
+priv fn sample_time(duration_s: f32, i: u64, last: u64) -> f32 {
+    if i >= last { duration_s } else { duration_s * (i.to_f32() / last.to_f32()) }
+}
+
+/// Compresses `clip`, raising the sample rate until the decoded clip meets `options`.
+pub fn compress_clip(clip: AnimClip, options: CodecOptions) -> CompressedClip fails { CodecError } {
+    let o = options
+    let valid = o.sample_rate_hz.is_finite() && o.sample_rate_hz > 0.0 && o.max_sample_rate_hz.is_finite() &&
+        o.max_sample_rate_hz >= o.sample_rate_hz && o.max_position_error > 0.0 && o.max_angle_error_rad > 0.0 &&
+        o.constant_position_eps >= 0.0 && o.constant_angle_eps_rad >= 0.0
+    if !valid {
+        fail .InvalidOptions
+    }
+    if clip.channels.is_empty() {
+        fail .EmptyClip
+    }
+    let rate = o.sample_rate_hz
+    loop {
+        let out = encode_at_rate(clip, o, rate)?
+        measure_error(clip, mut out)
+        let r = out.report
+        if r.max_position_error <= o.max_position_error && r.max_angle_error_rad <= o.max_angle_error_rad {
+            return out
+        }
+        if rate >= o.max_sample_rate_hz {
+            fail .BoundsNotMet { max_position_error: r.max_position_error, max_angle_error_rad: r.max_angle_error_rad }
+        }
+        rate = std.f32.min(rate * 2.0, o.max_sample_rate_hz)
+    }
+}
+
+priv fn encode_at_rate(clip: AnimClip, o: CodecOptions, rate: f32) -> CompressedClip fails { CodecError } {
+    let intervals = std.f32.min(std.f32.ceil(clip.duration_s * rate), 1.0e6).to_u64()
+    let count = if clip.duration_s > 0.0 { std.num.max(intervals, 1) + 1 } else { 1 }
+    let last = std.num.max(count - 1, 1)
+    let tracks: Vec<PackedTrack> = []
+    let words: Vec<u16> = []
+    let constant_tracks: u64 = 0
+    let source_bytes: u64 = 0
+    for ch in clip.channels {
+        source_bytes += ch.times.len() * 4 + ch.values.len() * (if ch.target == .Rotation { 16 } else { 12 })
+        let samples: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(count)
+        for i in 0..count {
+            samples.push(sample_channel_value(ch, sample_time(clip.duration_s, i, last)))
+        }
+        if is_constant_track(ch, samples, o) {
+            constant_tracks += 1
+            tracks.push(PackedTrack {
+                joint_index: ch.joint_index.to_u16(), target: ch.target, constant: true, offset: 0
+                base: samples[0], extent: [0.0; 3]
+            })
+            continue
+        }
+        let offset = words.len().to_u32()
+        if ch.target == .Rotation {
+            for v in samples {
+                for word in pack_quat48(as_quat(v)) {
+                    words.push(word)
+                }
+            }
+            tracks.push(PackedTrack {
+                joint_index: ch.joint_index.to_u16(), target: ch.target, constant: false, offset
+                base: [0.0; 4], extent: [0.0; 3]
+            })
+            continue
+        }
+        let lo = as_vec3(samples[0])
+        let hi = lo
+        for v in samples {
+            lo = lo.min(as_vec3(v))
+            hi = hi.max(as_vec3(v))
+        }
+        let extent = hi.sub(lo)
+        if !extent.is_finite() {
+            fail .RangeOverflow
+        }
+        for v in samples {
+            words.push(quantize(v[0], lo.x, extent.x))
+            words.push(quantize(v[1], lo.y, extent.y))
+            words.push(quantize(v[2], lo.z, extent.z))
+        }
+        tracks.push(PackedTrack {
+            joint_index: ch.joint_index.to_u16(), target: ch.target, constant: false, offset
+            base: [lo.x, lo.y, lo.z, 0.0], extent: [extent.x, extent.y, extent.z]
+        })
+    }
+    let animated_tracks = tracks.len() - constant_tracks
+    CompressedClip {
+        name: clip.name.clone()
+        duration_s: clip.duration_s
+        markers: clip.markers.clone()
+        report: CodecReport {
+            max_position_error: 0.0
+            max_angle_error_rad: 0.0
+            sample_rate_hz: rate
+            constant_tracks
+            animated_tracks
+            source_bytes
+            compressed_bytes: packed_bytes(tracks, words)
+        }
+        sample_count: count.to_u32()
+        tracks: move tracks
+        words: move words
+    }
+}
+
+/// Serialized size of the tracks: a 4-byte header, then one constant or a range and its samples.
+priv fn packed_bytes(tracks: [PackedTrack], words: [u16]) -> u64 {
+    let total = words.len * 2
+    for t in tracks {
+        total += 4
+        if t.constant {
+            total += if t.target == .Rotation { 16 } else { 12 }
+        } else if t.target != .Rotation {
+            total += 24
+        }
+    }
+    total
+}
+
+/// Constant when every sample and source key stays within the threshold of the first sample.
+priv fn is_constant_track(ch: ClipChannel, samples: [[f32; 4]], o: CodecOptions) -> bool {
+    let first = samples[0]
+    for v in samples {
+        if !within_constant(ch.target, first, v, o) {
+            return false
+        }
+    }
+    for t in ch.times {
+        if !within_constant(ch.target, first, sample_channel_value(ch, t), o) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn within_constant(target: TrackTarget, a: [f32; 4], b: [f32; 4], o: CodecOptions) -> bool {
+    if a == b {
+        return true
+    }
+    if target == .Rotation {
+        small_angle_between(as_quat(a), as_quat(b)) <= o.constant_angle_eps_rad
+    } else {
+        as_vec3(a).distance(as_vec3(b)) <= o.constant_position_eps
+    }
+}
+
+priv fn quantize(v: f32, lo: f32, extent: f32) -> u16 {
+    if extent <= 0.0 {
+        return 0
+    }
+    std.f32.round(clamp01((v - lo) / extent) * RANGE_STEPS).to_u16()
+}
+
+priv fn dequantize(q: u16, lo: f32, extent: f32) -> f32 {
+    lo + q.to_f32() / RANGE_STEPS * extent
+}
+
+priv fn decode_sample(clip: CompressedClip, track: PackedTrack, i: u64) -> [f32; 4] {
+    let at = track.offset.to_u64() + i * 3
+    let w: [u16; 3] = [clip.words[at], clip.words[at + 1], clip.words[at + 2]]
+    if track.target == .Rotation {
+        let q = unpack_quat48(w)
+        [q.x, q.y, q.z, q.w]
+    } else {
+        [
+            dequantize(w[0], track.base[0], track.extent[0])
+            dequantize(w[1], track.base[1], track.extent[1])
+            dequantize(w[2], track.base[2], track.extent[2])
+            0.0
+        ]
+    }
+}
+
+priv fn decode_track(clip: CompressedClip, track: PackedTrack, t: f32) -> [f32; 4] {
+    if track.constant || clip.sample_count < 2 {
+        return if track.constant { track.base } else { decode_sample(clip, track, 0) }
+    }
+    let last = (clip.sample_count - 1).to_u64()
+    let at = clamp01(t / clip.duration_s) * last.to_f32()
+    let i = std.num.min(std.f32.floor(at).to_u64(), last - 1)
+    let u = clamp01(at - i.to_f32())
+    let a = decode_sample(clip, track, i)
+    if u <= 0.0 {
+        return a
+    }
+    let b = decode_sample(clip, track, i + 1)
+    if track.target == .Rotation {
+        let q = math.Quat.slerp(as_quat(a), as_quat(b), u)
+        [q.x, q.y, q.z, q.w]
+    } else {
+        [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u, 0.0]
+    }
+}
+
+priv fn measure_error(source: AnimClip, mut out: CompressedClip) {
+    let halves = (out.sample_count.to_u64() - 1) * 2
+    for ci in 0..source.channels.len() {
+        let ch = source.channels[ci]
+        for i in 0..=halves {
+            record_error(ch, ci, sample_time(source.duration_s, i, std.num.max(halves, 1)), mut out)
+        }
+        for t in ch.times {
+            record_error(ch, ci, t, mut out)
+        }
+    }
+}
+
+priv fn record_error(ch: ClipChannel, track: u64, t: f32, mut out: CompressedClip) {
+    let want = sample_channel_value(ch, t)
+    let got = decode_track(out, out.tracks[track], t)
+    if ch.target == .Rotation {
+        out.report.max_angle_error_rad = std.f32.max(out.report.max_angle_error_rad, small_angle_between(as_quat(want), as_quat(got)))
+    } else {
+        out.report.max_position_error = std.f32.max(out.report.max_position_error, as_vec3(want).distance(as_vec3(got)))
+    }
+}
+
+/// Decodes the clip at `time_s`, overwriting only the joints it animates, like `AnimClip.sample`.
+@budget(max_heap_allocs: 0)
+pub fn CompressedClip.sample(clip: CompressedClip, time_s: f32, looping: bool, mut pose: LocalPose) {
+    let t = if !time_s.is_finite() || clip.duration_s <= 0.0 {
+        0.0
+    } else if looping {
+        wrap_time(time_s, clip.duration_s)
+    } else {
+        clamp_f32(time_s, 0.0, clip.duration_s)
+    }
+    for track in clip.tracks {
+        let joint = track.joint_index.to_u64()
+        if joint >= pose.joint_count() {
+            continue
+        }
+        let v = decode_track(clip, track, t)
+        match track.target {
+            .Translation => pose.set_translation(joint, as_vec3(v))
+            .Rotation => pose.set_rotation(joint, as_quat(v).normalize_or_identity())
+            .Scale => pose.set_scale(joint, as_vec3(v))
+        }
+    }
+}
+
+priv const CODEC_MAGIC: u32 = 0x314B414D
+priv const MARKER_PLANT: u8 = 0
+priv const MARKER_LIFT: u8 = 1
+priv const MARKER_HIT_START: u8 = 2
+priv const MARKER_HIT_END: u8 = 3
+priv const MARKER_CUE: u8 = 4
+
+priv fn put_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(v.to_bits())
+}
+
+priv fn put_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+
+/// Little-endian bytes. `from_bytes` restores every field bit for bit.
+pub fn CompressedClip.to_bytes(clip: CompressedClip) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(CODEC_MAGIC)
+    put_str(mut b, clip.name)
+    put_f32(mut b, clip.duration_s)
+    b.push_u32_le(clip.sample_count)
+    let r = clip.report
+    put_f32(mut b, r.max_position_error)
+    put_f32(mut b, r.max_angle_error_rad)
+    put_f32(mut b, r.sample_rate_hz)
+    b.push_u64_le(r.source_bytes)
+    b.push_u32_le(clip.markers.len().to_u32())
+    for m in clip.markers {
+        put_f32(mut b, m.phase)
+        match m.kind {
+            .FootPlant { foot_id, joint_index } => put_foot(mut b, MARKER_PLANT, foot_id, joint_index)
+            .FootLift { foot_id, joint_index } => put_foot(mut b, MARKER_LIFT, foot_id, joint_index)
+            .HitWindowStart { tag } => put_tag(mut b, MARKER_HIT_START, tag)
+            .HitWindowEnd { tag } => put_tag(mut b, MARKER_HIT_END, tag)
+            .AnimCue { tag } => put_tag(mut b, MARKER_CUE, tag)
+        }
+    }
+    b.push_u32_le(clip.tracks.len().to_u32())
+    for t in clip.tracks {
+        b.push_u16_le(t.joint_index)
+        b.push_byte(target_code(t.target))
+        b.push_byte(if t.constant { 1 } else { 0 })
+        if t.constant {
+            for i in 0..constant_width(t.target) {
+                put_f32(mut b, t.base[i])
+            }
+        } else if t.target != .Rotation {
+            for i in 0..3 {
+                put_f32(mut b, t.base[i])
+                put_f32(mut b, t.extent[i])
+            }
+        }
+    }
+    for w in clip.words {
+        b.push_u16_le(w)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn put_foot(mut b: std.bytes.Bytes, code: u8, foot_id: u8, joint_index: u16) {
+    b.push_byte(code)
+    b.push_byte(foot_id)
+    b.push_u16_le(joint_index)
+}
+
+priv fn put_tag(mut b: std.bytes.Bytes, code: u8, tag: str) {
+    b.push_byte(code)
+    put_str(mut b, tag)
+}
+
+priv fn target_code(t: TrackTarget) -> u8 {
+    match t {
+        .Translation => 0
+        .Rotation => 1
+        .Scale => 2
+    }
+}
+
+priv fn constant_width(t: TrackTarget) -> u64 {
+    if t == .Rotation { 4 } else { 3 }
+}
+
+/// A cursor over untrusted bytes.
+priv struct ByteReader {
+    priv bytes: Vec<u8>
+    priv at: u64
+}
+
+priv fn ByteReader.take(mut r: ByteReader, n: u64) -> u64 fails { CodecError } {
+    if n > r.bytes.len() - r.at {
+        fail .Malformed
+    }
+    let from = r.at
+    r.at += n
+    from
+}
+
+priv fn ByteReader.u8(mut r: ByteReader) -> u8 fails { CodecError } {
+    let at = r.take(1)?
+    r.bytes[at]
+}
+
+priv fn ByteReader.u16(mut r: ByteReader) -> u16 fails { CodecError } {
+    let lo = r.u8()?.to_u16()
+    lo | (r.u8()?.to_u16() << 8)
+}
+
+priv fn ByteReader.u32(mut r: ByteReader) -> u32 fails { CodecError } {
+    let lo = r.u16()?.to_u32()
+    lo | (r.u16()?.to_u32() << 16)
+}
+
+priv fn ByteReader.finite_f32(mut r: ByteReader) -> f32 fails { CodecError } {
+    let v = std.f32.from_bits(r.u32()?)
+    if !v.is_finite() {
+        fail .Malformed
+    }
+    v
+}
+
+priv fn ByteReader.text(mut r: ByteReader) -> str fails { CodecError } {
+    let n = r.u32()?.to_u64()
+    let from = r.take(n)?
+    std.text.from_utf8(r.bytes.slice(from, from + n)) catch { std.Malformed { .. } => fail .Malformed }
+}
+
+priv fn read_marker(mut r: ByteReader) -> ClipMarker fails { CodecError } {
+    let phase = r.finite_f32()?
+    let code = r.u8()?
+    let kind: MarkerKind = if code == MARKER_PLANT || code == MARKER_LIFT {
+        let foot_id = r.u8()?
+        let joint_index = r.u16()?
+        if code == MARKER_PLANT { .FootPlant { foot_id, joint_index } } else { .FootLift { foot_id, joint_index } }
+    } else if code == MARKER_HIT_START {
+        .HitWindowStart { tag: r.text()? }
+    } else if code == MARKER_HIT_END {
+        .HitWindowEnd { tag: r.text()? }
+    } else if code == MARKER_CUE {
+        .AnimCue { tag: r.text()? }
+    } else {
+        fail .Malformed
+    }
+    ClipMarker { phase, kind: move kind }
+}
+
+pub fn CompressedClip.from_bytes(move bytes: Vec<u8>) -> CompressedClip fails { CodecError } {
+    let r = ByteReader { bytes: move bytes, at: 0 }
+    if r.u32()? != CODEC_MAGIC {
+        fail .Malformed
+    }
+    let name = r.text()?
+    let duration_s = r.finite_f32()?
+    let sample_count = r.u32()?
+    if duration_s < 0.0 || sample_count == 0 || (sample_count > 1 && duration_s <= 0.0) {
+        fail .Malformed
+    }
+    let max_position_error = r.finite_f32()?
+    let max_angle_error_rad = r.finite_f32()?
+    let sample_rate_hz = r.finite_f32()?
+    let source_lo = r.u32()?.to_u64()
+    let source_bytes = source_lo | (r.u32()?.to_u64() << 32)
+    let markers: Vec<ClipMarker> = []
+    for _ in 0..r.u32()? {
+        markers.push(read_marker(mut r)?)
+    }
+    let tracks: Vec<PackedTrack> = []
+    let constant_tracks: u64 = 0
+    let word_count: u64 = 0
+    for _ in 0..r.u32()? {
+        let joint_index = r.u16()?
+        let code = r.u8()?
+        let target: TrackTarget = if code == 0 {
+            .Translation
+        } else if code == 1 {
+            .Rotation
+        } else if code == 2 {
+            .Scale
+        } else {
+            fail .Malformed
+        }
+        let constant = r.u8()? == 1
+        let base: [f32; 4] = [0.0; 4]
+        let extent: [f32; 3] = [0.0; 3]
+        if constant {
+            constant_tracks += 1
+            for i in 0..constant_width(target) {
+                base[i] = r.finite_f32()?
+            }
+        } else if target != .Rotation {
+            for i in 0..3 {
+                base[i] = r.finite_f32()?
+                extent[i] = r.finite_f32()?
+            }
+        }
+        let offset = if constant { 0 } else { word_count }
+        if !constant {
+            word_count += sample_count.to_u64() * 3
+        }
+        if word_count > std.u32.MAX.to_u64() {
+            fail .Malformed
+        }
+        tracks.push(PackedTrack { joint_index, target, constant, offset: offset.to_u32(), base, extent })
+    }
+    if word_count * 2 != r.bytes.len() - r.at {
+        fail .Malformed
+    }
+    let words: Vec<u16> = Vec.with_capacity<u16>(word_count)
+    for _ in 0..word_count {
+        words.push(r.u16()?)
+    }
+    let report = CodecReport {
+        max_position_error, max_angle_error_rad, sample_rate_hz, constant_tracks
+        animated_tracks: tracks.len() - constant_tracks
+        source_bytes
+        compressed_bytes: packed_bytes(tracks, words)
+    }
+    CompressedClip { name, duration_s, markers: move markers, report, sample_count, tracks: move tracks, words: move words }
+}

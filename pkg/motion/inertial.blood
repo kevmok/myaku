@@ -1,0 +1,377 @@
+// Single-clip pose transitions: Bollo offset inertialization (GDC 2018) and Holden dead blending
+// (2023). Both read the outgoing pose once, at the switch, and evaluate only the incoming clip
+// afterwards, so the outgoing clip can stop playing.
+//
+// Root motion is never inertialized: every parentless joint takes the incoming pose unchanged,
+// and gameplay applies its root-motion deltas separately (`combat.blood`). A rig whose pelvis is
+// its root therefore needs a separate root joint above it to smooth the pelvis.
+//
+// Joint scale is taken from the incoming pose by inertialization and interpolated by dead blending.
+namespace myaku_motion
+
+@derive(Copy, Eq, Show)
+pub enum InertialDecay {
+    /// Reaches zero offset and velocity at the end (C1).
+    Cubic
+    /// Also reaches zero acceleration at the end (C2).
+    Quintic
+}
+
+/// A scalar offset decaying to zero: `x0 >= 0`, `v0 <= 0`, over an effective duration `t1`.
+@derive(Copy, Eq)
+priv struct DecayChannel {
+    priv x0: f32
+    priv v0: f32
+    priv t1: f32
+}
+
+/// Velocity away from zero is dropped and the duration shortened when the offset closes fast, so
+/// the curve never overshoots past zero or grows beyond `x0`.
+priv fn decay_channel(x0: f32, v0: f32, duration_s: f32, decay: InertialDecay) -> DecayChannel {
+    let v = if v0 < 0.0 { v0 } else { 0.0 }
+    let reach = match decay {
+        .Cubic => 3.0
+        .Quintic => 5.0
+    }
+    let t1 = if v < 0.0 { std.f32.min(duration_s, -reach * x0 / v) } else { duration_s }
+    DecayChannel { x0, v0: v, t1 }
+}
+
+priv fn decay_value(c: DecayChannel, t: f32, decay: InertialDecay) -> f32 {
+    if !(c.x0 > 0.0) || !(c.t1 > 0.0) || t >= c.t1 {
+        return 0.0
+    }
+    if t <= 0.0 {
+        return c.x0
+    }
+    let s = t / c.t1
+    let v = c.v0 * c.t1
+    let x = match decay {
+        .Cubic => {
+            let r = 1.0 - s
+            r * r * (c.x0 * (1.0 + 2.0 * s) + v * s)
+        }
+        .Quintic => {
+            let a = std.f32.max(0.0, -8.0 * v - 20.0 * c.x0)
+            let c5 = -0.5 * (a + 6.0 * v + 12.0 * c.x0)
+            let c4 = 0.5 * (3.0 * a + 16.0 * v + 30.0 * c.x0)
+            let c3 = -0.5 * (3.0 * a + 12.0 * v + 20.0 * c.x0)
+            ((((c5 * s + c4) * s + c3) * s + 0.5 * a) * s + v) * s + c.x0
+        }
+    }
+    clamp_f32(x, 0.0, c.x0)
+}
+
+@derive(Copy, std.SoA)
+priv struct InertialRow {
+    priv pos_axis: math.Vec3
+    priv pos: DecayChannel
+    priv rot_axis: math.Vec3
+    priv rot: DecayChannel
+}
+
+/// Bollo offset inertialization. `begin` stores each joint's offset from the incoming pose along
+/// one fixed axis; `apply` adds the decayed offset back onto the incoming pose.
+pub struct InertialPoseTransition {
+    pub active: bool
+    pub elapsed_s: f32
+    pub duration_s: f32
+    pub decay: InertialDecay
+    priv rows: InertialRow.SoA
+}
+
+priv fn positive_time(t: f32) -> f32 {
+    if t.is_finite() && t > 0.0 { t } else { 0.0 }
+}
+
+pub fn InertialPoseTransition.new(joint_count: u64, decay: InertialDecay) -> InertialPoseTransition {
+    let none = DecayChannel { x0: 0.0, v0: 0.0, t1: 0.0 }
+    let rows = InertialRow.SoA.with_capacity(joint_count)
+    for _ in 0..joint_count {
+        rows.push(InertialRow { pos_axis: math.Vec3.ZERO, pos: none, rot_axis: math.Vec3.ZERO, rot: none })
+    }
+    InertialPoseTransition { active: false, elapsed_s: 0.0, duration_s: 0.0, decay, rows: move rows }
+}
+
+/// Starts a transition from the pose on screen. `out_prev` and `out_now` are the last two output
+/// poses, one `dt_s` apart, including any transition still running. `dst_now` and `dst_next` are
+/// the incoming clip at its entry time and one `dt_s` later. Only the velocity component along
+/// each offset axis is carried.
+@budget(max_heap_allocs: 0)
+pub fn InertialPoseTransition.begin(
+    mut tr: InertialPoseTransition,
+    out_prev: LocalPose,
+    out_now: LocalPose,
+    dst_now: LocalPose,
+    dst_next: LocalPose,
+    dt_s: f32,
+    duration_s: f32
+) {
+    let dt = positive_time(dt_s)
+    let duration = positive_time(duration_s)
+    let rate = if dt > 0.0 { 1.0 / dt } else { 0.0 }
+    let n = std.num.min(
+        std.num.min(tr.rows.len(), out_prev.joint_count()),
+        std.num.min(out_now.joint_count(), std.num.min(dst_now.joint_count(), dst_next.joint_count()))
+    )
+    for i in 0..n {
+        let src_p = out_now.get_translation(i)
+        let dst_p = dst_now.get_translation(i)
+        let offset = src_p.sub(dst_p)
+        let src_v = src_p.sub(out_prev.get_translation(i)).scale(rate)
+        let dst_v = dst_next.get_translation(i).sub(dst_p).scale(rate)
+        let pos_axis = offset.normalize_or_zero()
+
+        let src_q = out_now.get_rotation(i).normalize_or_identity()
+        let dst_q = dst_now.get_rotation(i).normalize_or_identity()
+        let turn = quat_log(src_q.mul(dst_q.conjugate()))
+        let src_w = angular_velocity(out_prev.get_rotation(i).normalize_or_identity(), src_q, dt)
+        let dst_w = angular_velocity(dst_q, dst_next.get_rotation(i).normalize_or_identity(), dt)
+        let rot_axis = turn.normalize_or_zero()
+        tr.rows.pos_axis[i] = pos_axis
+        tr.rows.pos[i] = decay_channel(offset.length(), src_v.sub(dst_v).dot(pos_axis), duration, tr.decay)
+        tr.rows.rot_axis[i] = rot_axis
+        tr.rows.rot[i] = decay_channel(turn.length(), src_w.sub(dst_w).dot(rot_axis), duration, tr.decay)
+    }
+    tr.elapsed_s = 0.0
+    tr.duration_s = duration
+    tr.active = duration > 0.0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn InertialPoseTransition.advance(mut tr: InertialPoseTransition, dt_s: f32) {
+    if !tr.active {
+        return
+    }
+    tr.elapsed_s += positive_time(dt_s)
+    if tr.elapsed_s >= tr.duration_s {
+        tr.active = false
+    }
+}
+
+/// Writes the incoming pose `dst` plus the decayed offsets to `out`. Parentless joints copy `dst`.
+@budget(max_heap_allocs: 0)
+pub fn InertialPoseTransition.apply(tr: InertialPoseTransition, skel: Skeleton, dst: LocalPose, mut out: LocalPose) {
+    copy_pose(dst, mut out)
+    if !tr.active {
+        return
+    }
+    let n = std.num.min(std.num.min(tr.rows.len(), skel.joint_count()), std.num.min(dst.joint_count(), out.joint_count()))
+    for i in 0..n {
+        if skel.parent_of(i) < 0 {
+            continue
+        }
+        let x = decay_value(tr.rows.pos[i], tr.elapsed_s, tr.decay)
+        out.set_translation(i, dst.get_translation(i).add(tr.rows.pos_axis[i].scale(x)))
+        let angle = decay_value(tr.rows.rot[i], tr.elapsed_s, tr.decay)
+        let q = math.Quat.from_axis_angle(tr.rows.rot_axis[i], angle).mul(dst.get_rotation(i))
+        out.set_rotation(i, q.normalize_or_identity())
+    }
+}
+
+/// Copies the joints both poses have. Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn copy_pose(from: LocalPose, mut to: LocalPose) {
+    for i in 0..std.num.min(from.joint_count(), to.joint_count()) {
+        to.set_translation(i, from.get_translation(i))
+        to.set_rotation(i, from.get_rotation(i))
+        to.set_scale(i, from.get_scale(i))
+    }
+}
+
+priv fn hash_quat(hash: u64, q: math.Quat) -> u64 {
+    hash_f32(hash_f32(hash_f32(hash_f32(hash, q.x), q.y), q.z), q.w)
+}
+
+priv fn hash_decay(hash: u64, c: DecayChannel) -> u64 {
+    hash_f32(hash_f32(hash_f32(hash, c.x0), c.v0), c.t1)
+}
+
+pub fn InertialPoseTransition.state_hash(tr: InertialPoseTransition) -> u64 {
+    let h = hash_bool(FNV_OFFSET_BASIS, tr.active)
+    if !tr.active {
+        return h
+    }
+    h = hash_f32(hash_f32(h, tr.elapsed_s), tr.duration_s)
+    h = hash_bool(h, tr.decay == .Quintic)
+    for i in 0..tr.rows.len() {
+        h = hash_decay(hash_vec3(h, tr.rows.pos_axis[i]), tr.rows.pos[i])
+        h = hash_decay(hash_vec3(h, tr.rows.rot_axis[i]), tr.rows.rot[i])
+    }
+    h
+}
+
+/// Holden's per-axis half-life limits (seconds) and ratio.
+priv const HALF_LIFE_MIN_S: f32 = 0.1
+priv const HALF_LIFE_MAX_S: f32 = 1.0
+priv const HALF_LIFE_RATIO: f32 = 0.3
+priv const LN_2: f32 = 0.6931472
+
+@derive(std.SoA)
+priv struct DeadBlendRow {
+    priv pos: math.Vec3
+    priv rot: math.Quat
+    priv scale: math.Vec3
+    priv vel: math.Vec3
+    priv ang_vel: math.Vec3
+    /// Per-axis velocity half-lives, in seconds.
+    priv pos_half_life: math.Vec3
+    priv rot_half_life: math.Vec3
+    /// The side of the double cover the blend followed last, so it never switches the short way
+    /// round mid-transition.
+    priv path: math.Quat
+}
+
+/// Holden dead blending. `begin` captures the outgoing pose and velocity; `apply` extrapolates
+/// that ghost pose with decaying velocity and blends it into the incoming clip with a smootherstep
+/// weight. Pose and velocity match the ghost at the start and the incoming clip at the end.
+pub struct DeadBlendState {
+    pub active: bool
+    pub elapsed_s: f32
+    pub duration_s: f32
+    priv rows: DeadBlendRow.SoA
+}
+
+pub fn DeadBlendState.new(joint_count: u64) -> DeadBlendState {
+    let rows = DeadBlendRow.SoA.with_capacity(joint_count)
+    for _ in 0..joint_count {
+        rows.push(DeadBlendRow {
+            pos: math.Vec3.ZERO
+            rot: math.Quat.IDENTITY
+            scale: math.Vec3.ONE
+            vel: math.Vec3.ZERO
+            ang_vel: math.Vec3.ZERO
+            pos_half_life: math.Vec3.ONE
+            rot_half_life: math.Vec3.ONE
+            path: math.Quat.IDENTITY
+        })
+    }
+    DeadBlendState { active: false, elapsed_s: 0.0, duration_s: 0.0, rows: move rows }
+}
+
+/// Velocity heading for the target coasts longer; velocity leaving it, or far too fast for the
+/// remaining distance, stops quickly.
+priv fn half_life(toward: f32, velocity: f32) -> f32 {
+    if velocity == 0.0 {
+        return HALF_LIFE_MIN_S
+    }
+    std.f32.clamp(HALF_LIFE_RATIO * toward / velocity, HALF_LIFE_MIN_S, HALF_LIFE_MAX_S)
+}
+
+priv fn half_lives(toward: math.Vec3, velocity: math.Vec3) -> math.Vec3 {
+    math.Vec3 {
+        x: half_life(toward.x, velocity.x)
+        y: half_life(toward.y, velocity.y)
+        z: half_life(toward.z, velocity.z)
+    }
+}
+
+/// Distance covered after `t` seconds by `velocity` decaying with `half_life_s`.
+priv fn coast(velocity: f32, half_life_s: f32, t: f32) -> f32 {
+    let rate = LN_2 / half_life_s
+    velocity * (1.0 - std.f32.exp(-rate * t)) / rate
+}
+
+priv fn coast3(v: math.Vec3, half_life_s: math.Vec3, t: f32) -> math.Vec3 {
+    math.Vec3 { x: coast(v.x, half_life_s.x, t), y: coast(v.y, half_life_s.y, t), z: coast(v.z, half_life_s.z, t) }
+}
+
+/// Starts a transition from the pose on screen. `out_prev` and `out_now` are the last two output
+/// poses, one `dt_s` apart; `dst_now` is the incoming clip at its entry time.
+@budget(max_heap_allocs: 0)
+pub fn DeadBlendState.begin(
+    mut db: DeadBlendState,
+    out_prev: LocalPose,
+    out_now: LocalPose,
+    dst_now: LocalPose,
+    dt_s: f32,
+    duration_s: f32
+) {
+    let dt = positive_time(dt_s)
+    let duration = positive_time(duration_s)
+    let rate = if dt > 0.0 { 1.0 / dt } else { 0.0 }
+    let n = std.num.min(
+        std.num.min(db.rows.len(), out_prev.joint_count()),
+        std.num.min(out_now.joint_count(), dst_now.joint_count())
+    )
+    for i in 0..n {
+        let pos = out_now.get_translation(i)
+        let rot = out_now.get_rotation(i).normalize_or_identity()
+        let vel = pos.sub(out_prev.get_translation(i)).scale(rate)
+        let ang_vel = angular_velocity(out_prev.get_rotation(i).normalize_or_identity(), rot, dt)
+        let turn = quat_log(dst_now.get_rotation(i).normalize_or_identity().mul(rot.conjugate()))
+        db.rows.pos[i] = pos
+        db.rows.rot[i] = rot
+        db.rows.scale[i] = out_now.get_scale(i)
+        db.rows.vel[i] = vel
+        db.rows.ang_vel[i] = ang_vel
+        db.rows.pos_half_life[i] = half_lives(dst_now.get_translation(i).sub(pos), vel)
+        db.rows.rot_half_life[i] = half_lives(turn, ang_vel)
+        db.rows.path[i] = math.Quat.IDENTITY
+    }
+    db.elapsed_s = 0.0
+    db.duration_s = duration
+    db.active = duration > 0.0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DeadBlendState.advance(mut db: DeadBlendState, dt_s: f32) {
+    if !db.active {
+        return
+    }
+    db.elapsed_s += positive_time(dt_s)
+    if db.elapsed_s >= db.duration_s {
+        db.active = false
+    }
+}
+
+/// `6u^5 - 15u^4 + 10u^3`: flat to the second derivative at both ends.
+priv fn smootherstep01(u: f32) -> f32 {
+    u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+}
+
+/// Writes the blend of the extrapolated ghost and the incoming pose `dst` to `out`. Parentless
+/// joints copy `dst`. Call once per tick: the rotation path taken is remembered.
+@budget(max_heap_allocs: 0)
+pub fn DeadBlendState.apply(mut db: DeadBlendState, skel: Skeleton, dst: LocalPose, mut out: LocalPose) {
+    copy_pose(dst, mut out)
+    if !db.active {
+        return
+    }
+    let t = db.elapsed_s
+    let alpha = smootherstep01(clamp01(t / db.duration_s))
+    let n = std.num.min(std.num.min(db.rows.len(), skel.joint_count()), std.num.min(dst.joint_count(), out.joint_count()))
+    for i in 0..n {
+        if skel.parent_of(i) < 0 {
+            continue
+        }
+        let ghost_p = db.rows.pos[i].add(coast3(db.rows.vel[i], db.rows.pos_half_life[i], t))
+        out.set_translation(i, ghost_p.lerp(dst.get_translation(i), alpha))
+        out.set_scale(i, db.rows.scale[i].lerp(dst.get_scale(i), alpha))
+
+        let ghost_q = quat_exp(coast3(db.rows.ang_vel[i], db.rows.rot_half_life[i], t)).mul(db.rows.rot[i])
+        let rel = ghost_q.conjugate().mul(dst.get_rotation(i).normalize_or_identity())
+        if db.rows.path[i].dot(rel) < 0.0 {
+            rel = rel.neg()
+        }
+        // The first step of a transition starts from identity, so it takes the short way round.
+        db.rows.path[i] = rel
+        let q = ghost_q.mul(quat_exp(rotation_vector_raw(rel).scale(alpha)))
+        out.set_rotation(i, q.normalize_or_identity())
+    }
+}
+
+pub fn DeadBlendState.state_hash(db: DeadBlendState) -> u64 {
+    let h = hash_bool(FNV_OFFSET_BASIS, db.active)
+    if !db.active {
+        return h
+    }
+    h = hash_f32(hash_f32(h, db.elapsed_s), db.duration_s)
+    for i in 0..db.rows.len() {
+        h = hash_quat(hash_vec3(h, db.rows.pos[i]), db.rows.rot[i])
+        h = hash_vec3(hash_vec3(hash_vec3(h, db.rows.scale[i]), db.rows.vel[i]), db.rows.ang_vel[i])
+        h = hash_vec3(hash_vec3(h, db.rows.pos_half_life[i]), db.rows.rot_half_life[i])
+        h = hash_quat(h, db.rows.path[i])
+    }
+    h
+}
