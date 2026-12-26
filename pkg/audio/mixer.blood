@@ -1,0 +1,331 @@
+// Zero-callback push audio producer and zero-alloc stereo f32 mixer.
+// Feeds AudioSink in fixed 256-frame blocks while keeping a bounded queue target (default 3 blocks).
+namespace myaku_audio
+
+pub const BLOCK_FRAMES: u32 = 256
+pub const BLOCK_SAMPLES: u64 = 512
+pub const BYTES_PER_SAMPLE: u32 = 4
+pub const BLOCK_BYTES: u32 = 2048
+pub const MIN_TARGET_QUEUED_BLOCKS: u32 = 1
+pub const MAX_TARGET_QUEUED_BLOCKS: u32 = 64
+pub const DEFAULT_TARGET_QUEUED_BLOCKS: u32 = 3
+pub const MAX_PUMP_BLOCKS_PER_CALL: u32 = 4
+pub const MAX_VOICES: u64 = 8
+pub const STARTUP_CLIP_INDEX: u64 = 0
+pub const ACTION_BANK_SIZE: u64 = 8
+pub const SEEN_EVENT_RING_SIZE: u64 = 64
+pub const SOFT_LIMIT_KNEE: f32 = 0.70
+pub const SOFT_LIMIT_CEILING: f32 = 0.98
+
+@derive(Copy, Eq)
+pub struct ActiveVoice {
+    pub active: bool
+    pub clip_index: u64
+    pub cursor_frame: u64
+    pub gain: f32
+    pub started_seq: u64
+}
+
+pub fn ActiveVoice.idle() -> ActiveVoice {
+    ActiveVoice {
+        active: false
+        clip_index: 0
+        cursor_frame: 0
+        gain: 0.0
+        started_seq: 0
+    }
+}
+
+pub struct AudioEngine {
+    pub spec: AudioSpec
+    pub stream: Option<StreamHandle>
+    priv clips: Vec<PcmClip>
+    pub voices: Vec<ActiveVoice>
+    pub mix_buf: Vec<f32>
+    pub seen_ids: Vec<core.EventOccurrenceId>
+    pub seen_count: u64
+    pub seen_write: u64
+    pub target_queued_blocks: u32
+    pub total_frames_pushed: u64
+    pub voices_triggered: u64
+    pub next_voice_seq: u64
+    pub muted: bool
+    pub last_stop_error: Option<AudioError>
+}
+
+priv fn palette_pitch_hz(slot: u64) -> f32 {
+    match slot {
+        0 => 329.63
+        1 => 369.99
+        2 => 392.00
+        3 => 440.00
+        4 => 493.88
+        5 => 523.25
+        6 => 587.33
+        _ => 659.25
+    }
+}
+
+priv fn select_action_clip_index(pitch_hz: f32) -> u64 {
+    let hz = if std.f32.is_finite(pitch_hz) { pitch_hz } else { 440.0 }
+    if hz <= palette_pitch_hz(0) {
+        return 1
+    }
+    if hz >= palette_pitch_hz(ACTION_BANK_SIZE - 1) {
+        return ACTION_BANK_SIZE
+    }
+    let best_slot: u64 = 0
+    let best_dist: f32 = std.f32.abs(hz - palette_pitch_hz(0))
+    for slot in 1..ACTION_BANK_SIZE {
+        let d = std.f32.abs(hz - palette_pitch_hz(slot))
+        if d < best_dist {
+            best_dist = d
+            best_slot = slot
+        }
+    }
+    1 + best_slot
+}
+
+priv fn soft_limit(x: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        return 0.0
+    }
+    let mag = std.f32.abs(x)
+    if mag <= SOFT_LIMIT_KNEE {
+        return x
+    }
+    let excess = mag - SOFT_LIMIT_KNEE
+    let span = SOFT_LIMIT_CEILING - SOFT_LIMIT_KNEE
+    let shaped = SOFT_LIMIT_KNEE + span * (excess / (excess + span))
+    let clamped = std.f32.clamp(shaped, 0.0, SOFT_LIMIT_CEILING)
+    if x < 0.0 { -clamped } else { clamped }
+}
+
+priv fn mix_block(clips: [PcmClip], mut voices: [ActiveVoice], muted: bool, mut out: [f32]) {
+    let frames = out.len() / STEREO_CHANNELS.to_u64()
+    let sample_count = frames * STEREO_CHANNELS.to_u64()
+    for sample in mut out {
+        sample = 0.0
+    }
+
+    for voice in mut voices {
+        if !voice.active { continue }
+        if voice.clip_index >= clips.len() {
+            voice = ActiveVoice.idle()
+            continue
+        }
+        let clip_frames = clips[voice.clip_index].frames()
+        let cursor = voice.cursor_frame
+        if cursor >= clip_frames {
+            voice = ActiveVoice.idle()
+            continue
+        }
+        let remaining = clip_frames - cursor
+        let to_mix = std.num.min(frames, remaining)
+        if !muted {
+            let gain = voice.gain
+            for f in 0..to_mix {
+                let src_base = (cursor + f) * 2
+                let dst_base = f * 2
+                out[dst_base] = out[dst_base] + clips[voice.clip_index].samples[src_base] * gain
+                out[dst_base + 1] = out[dst_base + 1] + clips[voice.clip_index].samples[src_base + 1] * gain
+            }
+        }
+        let next_cursor = cursor + to_mix
+        if next_cursor >= clip_frames {
+            voice = ActiveVoice.idle()
+        } else {
+            voice.cursor_frame = next_cursor
+        }
+    }
+
+    if !muted {
+        for i in 0..sample_count {
+            out[i] = soft_limit(out[i])
+        }
+    }
+}
+
+/// Builds a new AudioEngine with pre-baked startup and action chime clips,
+/// fixed voice slots, and a reusable 256-frame stereo scratch buffer.
+pub fn AudioEngine.new(sample_rate: u32) -> AudioEngine {
+    let sr = if sample_rate == 0u32 { DEFAULT_SAMPLE_RATE } else { sample_rate }
+    let clips = Vec.with_capacity<PcmClip>(1 + ACTION_BANK_SIZE)
+    clips.push(synthesize_startup_chime(sr))
+    for slot in 0..ACTION_BANK_SIZE {
+        let seed = 0x4D59_414B_5500_0000 + slot
+        clips.push(synthesize_action_chime(sr, palette_pitch_hz(slot), seed))
+    }
+    let zero_id = core.EventOccurrenceId { tick: 0, seq: 0 }
+    AudioEngine {
+        spec: AudioSpec { sample_rate: sr, channels: STEREO_CHANNELS }
+        stream: .None
+        clips: move clips
+        voices: Vec.filled(MAX_VOICES, ActiveVoice.idle())
+        mix_buf: Vec.filled(BLOCK_SAMPLES, 0.0)
+        seen_ids: Vec.filled(SEEN_EVENT_RING_SIZE, zero_id)
+        seen_count: 0
+        seen_write: 0
+        target_queued_blocks: DEFAULT_TARGET_QUEUED_BLOCKS
+        total_frames_pushed: 0
+        voices_triggered: 0
+        next_voice_seq: 1
+        muted: false
+        last_stop_error: .None
+    }
+}
+
+pub fn AudioEngine.clip_count(eng: AudioEngine) -> u64 {
+    eng.clips.len()
+}
+
+pub fn AudioEngine.target_queued_bytes(eng: AudioEngine) -> u32 {
+    let clamped = std.num.clamp(eng.target_queued_blocks, MIN_TARGET_QUEUED_BLOCKS, MAX_TARGET_QUEUED_BLOCKS)
+    clamped * BLOCK_BYTES
+}
+
+pub fn AudioEngine.active_voice_count(eng: AudioEngine) -> u64 {
+    let count: u64 = 0
+    for i in 0..eng.voices.len() {
+        if eng.voices[i].active {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn clear_voices(mut voices: [ActiveVoice]) {
+    for voice in mut voices {
+        voice = ActiveVoice.idle()
+    }
+}
+
+priv fn trigger_voice(mut eng: AudioEngine, clip_index: u64, gain: f32) {
+    if clip_index >= eng.clips.len() || eng.voices.len() == 0 {
+        return
+    }
+    let safe_gain = if std.f32.is_finite(gain) { std.f32.clamp(gain, 0.0, 1.0) } else { 0.0 }
+    let target_slot: u64 = 0
+    let oldest_seq = eng.voices[0].started_seq
+    for i in 0..eng.voices.len() {
+        if !eng.voices[i].active {
+            target_slot = i
+            break
+        }
+        if eng.voices[i].started_seq < oldest_seq {
+            oldest_seq = eng.voices[i].started_seq
+            target_slot = i
+        }
+    }
+    let seq = eng.next_voice_seq
+    eng.next_voice_seq += 1
+    eng.voices[target_slot] = ActiveVoice {
+        active: true
+        clip_index
+        cursor_frame: 0
+        gain: safe_gain
+        started_seq: seq
+    }
+    eng.voices_triggered += 1
+}
+
+priv fn record_seen_id(mut eng: AudioEngine, id: core.EventOccurrenceId) -> bool {
+    let checked = std.num.min(eng.seen_count, SEEN_EVENT_RING_SIZE)
+    for i in 0..checked {
+        if eng.seen_ids[i] == id {
+            return false
+        }
+    }
+    eng.seen_ids[eng.seen_write] = id
+    eng.seen_write = (eng.seen_write + 1) % SEEN_EVENT_RING_SIZE
+    eng.seen_count += 1
+    true
+}
+
+pub fn AudioEngine.trigger_startup(mut eng: AudioEngine) {
+    trigger_voice(mut eng, STARTUP_CLIP_INDEX, 0.90)
+}
+
+/// Consumes typed simulation events and triggers chimes with deterministic occurrence-ID dedup.
+pub fn AudioEngine.handle_events(mut eng: AudioEngine, events: [core.SimEvent]) {
+    for i in 0..events.len() {
+        let ev = events[i]
+        match ev.kind {
+            .ChimeTriggered { pitch_hz, seed: _ } => {
+                if record_seen_id(mut eng, ev.id) {
+                    let clip_idx = select_action_clip_index(pitch_hz)
+                    trigger_voice(mut eng, clip_idx, 0.85)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Pure, zero-allocation mixing kernel writing interleaved stereo f32 frames into `out`.
+pub fn AudioEngine.render_block_into(mut eng: AudioEngine, mut out: [f32]) {
+    mix_block(eng.clips, mut eng.voices, eng.muted, mut out)
+}
+
+/// Opens the playback stream, queues the startup chime up to the target queue depth, and resumes.
+pub fn AudioEngine.start(mut eng: AudioEngine) needs { AudioSink } fails { AudioError } {
+    if eng.stream is .Some(_) {
+        eng.stop()
+    }
+    let stream = AudioSink.open_playback(eng.spec)?
+    eng.stream = .Some(stream)
+    errdefer {
+        AudioSink.close(stream)
+        eng.stream = .None
+        clear_voices(mut eng.voices)
+    }
+    eng.trigger_startup()
+    let _ = eng.pump()?
+    AudioSink.resume(stream)?
+}
+
+/// Tops up the output stream in 256-frame blocks until queued bytes meet the target depth.
+/// Capped at `MAX_PUMP_BLOCKS_PER_CALL` per invocation so a stalled frame never spins.
+pub fn AudioEngine.pump(mut eng: AudioEngine) -> u32 needs { AudioSink } fails { AudioError } {
+    let .Some(stream) = eng.stream else {
+        return 0
+    }
+    let target_bytes = eng.target_queued_bytes()
+    let pushed: u32 = 0
+    for _ in 0..MAX_PUMP_BLOCKS_PER_CALL {
+        let queued = AudioSink.queued_bytes(stream)?
+        if queued >= target_bytes {
+            break
+        }
+        mix_block(eng.clips, mut eng.voices, eng.muted, mut eng.mix_buf)
+        AudioSink.push_f32(stream, eng.mix_buf)?
+        eng.total_frames_pushed += BLOCK_FRAMES.to_u64()
+        pushed += 1
+    }
+    pushed
+}
+
+/// Cleanly pauses, clears, closes the stream handle if open, and resets active voices.
+/// Any pause/clear failure is captured in `eng.last_stop_error` without skipping `close`.
+pub fn AudioEngine.stop(mut eng: AudioEngine) needs { AudioSink } {
+    eng.last_stop_error = .None
+    if eng.stream is .Some(stream) {
+        try {
+            AudioSink.pause(stream)?
+        } catch {
+            err => { eng.last_stop_error = .Some(err) }
+        }
+        try {
+            AudioSink.clear(stream)?
+        } catch {
+            err => {
+                if eng.last_stop_error is .None {
+                    eng.last_stop_error = .Some(err)
+                }
+            }
+        }
+        AudioSink.close(stream)
+        eng.stream = .None
+    }
+    clear_voices(mut eng.voices)
+}
