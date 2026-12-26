@@ -28,6 +28,69 @@ terms as the font package above; the license texts are in
 The tests are rewritten for `phys2`'s world and entity IDs. Myaku does not
 include or depend on SGL's physics implementation.
 
+## SGL for Blood glTF package
+
+Myaku vendors the [SGL for Blood `pkg/gltf` package](https://github.com/stevepryde/sgl-blood/tree/6e550c187c77e7edfb10a4738b22f8d9ae9a7f3c/pkg/gltf)
+from commit `6e550c187c77e7edfb10a4738b22f8d9ae9a7f3c` (introduced in `44e41ac`)
+of [stevepryde/sgl-blood](https://github.com/stevepryde/sgl-blood).
+Copyright (c) 2026 Stephen Pryde. Licensed under MIT OR Apache-2.0.
+The license texts are in [LICENSE-MIT](pkg/gltf/LICENSE-MIT) and
+[LICENSE-APACHE](pkg/gltf/LICENSE-APACHE).
+
+The upstream sources, tests, README, and `package.blood` are included verbatim.
+
+## SGL for Blood mikktspace package
+
+Myaku vendors the [SGL for Blood `pkg/mikktspace` package](https://github.com/stevepryde/sgl-blood/tree/6e550c187c77e7edfb10a4738b22f8d9ae9a7f3c/pkg/mikktspace)
+from commit `6e550c187c77e7edfb10a4738b22f8d9ae9a7f3c` (introduced in `0bbb6d1`)
+of [stevepryde/sgl-blood](https://github.com/stevepryde/sgl-blood).
+Copyright (c) 2026 Stephen Pryde. Licensed under `Zlib AND (MIT OR Apache-2.0)`.
+The MIT and Apache-2.0 license texts are in [LICENSE-MIT](pkg/mikktspace/LICENSE-MIT)
+and [LICENSE-APACHE](pkg/mikktspace/LICENSE-APACHE).
+
+The upstream sources, tests, README, and `package.blood` are included verbatim.
+`pkg/mikktspace` is an altered Blood adaptation of MikkTSpace via
+`bevy_mikktspace` 1.0.0 (`Zlib AND (MIT OR Apache-2.0)`). The upstream
+third-party notices are reproduced verbatim below:
+
+```text
+Copyright (C) 2011 by Morten S. Mikkelsen
+
+This software is provided 'as-is', without any express or implied
+warranty.  In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+
+MIT License
+
+Copyright (c) 2017 The mikktspace Library Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+```
+
 ## JetBrains Mono Regular
 
 [`JetBrainsMono-Regular.ttf`](assets/fonts/JetBrainsMono-Regular.ttf) is the
