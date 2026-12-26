@@ -1,0 +1,242 @@
+// Unit tests for pkg/world: EntityAllocator, SparseIndex, Schedule.lint,
+// MidTickCursor, and WriteJournal.
+namespace world
+
+priv fn sys(name: str, move accesses: Vec<SystemAccess>) -> SystemMeta {
+    SystemMeta { name: name.clone(), accesses }
+}
+
+priv fn acc(resource: str, kind: AccessKind) -> SystemAccess {
+    SystemAccess { resource: resource.clone(), kind }
+}
+
+test "entity allocator spawns despawns reuses slots and bumps generations" {
+    let a = EntityAllocator.new()
+    assert a.alive_count() == 0
+    assert !a.is_alive(core.EntityId { slot: 0, gen: 0 })
+    assert !a.is_alive(core.EntityId.invalid())
+
+    let e0 = a.spawn()
+    let e1 = a.spawn()
+    assert e0.slot == 0 && e0.gen == 1
+    assert e1.slot == 1 && e1.gen == 1
+    assert a.alive_count() == 2
+    assert a.is_alive(e0) && a.is_alive(e1)
+    assert !a.is_alive(core.EntityId { slot: 0, gen: 0 })
+
+    // Despawning rejects invalid and already-dead handles.
+    assert !a.despawn(core.EntityId { slot: 0, gen: 0 })
+    assert a.despawn(e0)
+    assert !a.despawn(e0)
+    assert !a.is_alive(e0)
+    assert a.alive_count() == 1
+    assert a.alive_ids() == [e1]
+
+    // Reusing slot 0 bumps generation so old handle e0 stays stale.
+    let e0_next = a.spawn()
+    assert e0_next.slot == 0 && e0_next.gen == 2
+    assert !a.is_alive(e0)
+    assert a.is_alive(e0_next)
+    assert a.alive_count() == 2
+    assert a.alive_ids() == [e0_next, e1]
+
+    // Generation wraps cleanly skipping 0.
+    assert next_generation(std.u32.MAX) == 1
+    assert next_generation(1) == 2
+}
+
+test "entity allocator checkpoint clone preserves exact hash and reuse sequence" {
+    let a = EntityAllocator.with_capacity(8)
+    let e0 = a.spawn()
+    let e1 = a.spawn()
+    let e2 = a.spawn()
+    assert a.despawn(e1)
+    let _ = e0
+
+    let snap = a.clone_checkpoint()
+    assert snap.state_hash() == a.state_hash()
+
+    let a_new = a.spawn()
+    let s_new = snap.spawn()
+    assert a_new == s_new
+    assert a.state_hash() == snap.state_hash()
+    assert a.is_alive(e2) && snap.is_alive(e2)
+}
+
+test "sparse index maintains dense mapping across swap remove edge cases" {
+    let s = SparseIndex.with_capacity(4)
+    let e0 = core.EntityId { slot: 0, gen: 1 }
+    let e1 = core.EntityId { slot: 1, gen: 1 }
+    let e2 = core.EntityId { slot: 2, gen: 1 }
+    let e3 = core.EntityId { slot: 3, gen: 1 }
+
+    // Rejects invalid handles and non-tail insertions.
+    assert !s.insert(core.EntityId { slot: 0, gen: 0 }, 0)
+    assert !s.insert(e0, 1)
+    assert s.insert(e0, 0)
+    assert !s.insert(e0, 1)
+    assert s.insert(e1, 1)
+    assert s.insert(e2, 2)
+    assert s.insert(e3, 3)
+    assert s.len() == 4
+    assert s.lookup(e2) == .Some(2)
+    assert s.lookup(core.EntityId { slot: 2, gen: 2 }).is_none()
+
+    let checkpoint = s.clone_checkpoint()
+    assert checkpoint.state_hash() == s.state_hash()
+
+    // Remove first: e3 moves into dense slot 0.
+    assert s.remove_swap(e0) == .Some((0, .Some(e3)))
+    assert s.lookup(e0).is_none()
+    assert s.lookup(e3) == .Some(0)
+    assert s.lookup(e1) == .Some(1)
+    assert s.lookup(e2) == .Some(2)
+    assert s.len() == 3
+
+    // Remove middle: e2 moves into dense slot 1.
+    assert s.remove_swap(e1) == .Some((1, .Some(e2)))
+    assert s.lookup(e1).is_none()
+    assert s.lookup(e3) == .Some(0)
+    assert s.lookup(e2) == .Some(1)
+    assert s.len() == 2
+
+    // Remove last: no element moves.
+    assert s.remove_swap(e2) == .Some((1, .None))
+    assert s.lookup(e2).is_none()
+    assert s.lookup(e3) == .Some(0)
+    assert s.len() == 1
+
+    // Remove single remaining element.
+    assert s.remove_swap(e3) == .Some((0, .None))
+    assert s.is_empty()
+    assert s.remove_swap(e3).is_none()
+
+    // Checkpoint stays untouched with its original hash.
+    assert checkpoint.len() == 4
+    assert checkpoint.lookup(e0) == .Some(0)
+}
+
+test "schedule lint passes clean schedule and allows ReadPrevious before ReadWrite" {
+    let schedule = Schedule.new([
+        sys("Animate", [acc("contacts", .ReadPrevious), acc("poses", .ReadWrite)])
+        sys("StepPhysics", [acc("contacts", .ReadWrite), acc("ContactEvent", .Emit)])
+        sys("AudioDirector", [acc("ContactEvent", .Consume), acc("poses", .ReadCurrent)])
+    ])
+
+    let checks = schedule.lint()
+    assert checks.len() == 1
+    assert checks[0].level == .Structural
+    assert checks[0].status == .Pass
+
+    assert schedule.writers_of("contacts") == ["StepPhysics"]
+    assert schedule.readers_of("contacts") == ["Animate"]
+    assert schedule.readers_of("poses") == ["AudioDirector"]
+    assert schedule.writers_of("poses") == ["Animate"]
+}
+
+test "schedule lint flags lag duplicate systems unused emit and unemitted consume" {
+    let schedule = Schedule.new([
+        sys("Animate", [acc("contacts", .ReadCurrent)])
+        sys("StepPhysics", [acc("contacts", .ReadWrite), acc("Impact", .Emit)])
+        sys("StepPhysics", [acc("Ghost", .Consume)])
+    ])
+
+    let checks = schedule.lint()
+    let saw_dup = false
+    let saw_lag = false
+    let saw_unused = false
+    let saw_unemitted = false
+    for c in checks {
+        assert c.level == .Structural
+        if c.subject == "schedule.duplicate" && c.status == .Fail {
+            saw_dup = true
+        }
+        if c.subject == "schedule.lag" && c.status == .Fail && c.detail.contains("1-frame lag") {
+            saw_lag = true
+        }
+        if c.subject == "schedule.event.unused" && c.status == .Warn && c.detail.contains("Impact") {
+            saw_unused = true
+        }
+        if c.subject == "schedule.event.unemitted" && c.status == .Fail && c.detail.contains("Ghost") {
+            saw_unemitted = true
+        }
+    }
+    assert saw_dup && saw_lag && saw_unused && saw_unemitted
+}
+
+test "mid tick cursor steps through schedule and computes steps_until" {
+    let schedule = Schedule.new([
+        sys("ApplyInput", [])
+        sys("StepPhysics", [])
+        sys("Publish", [])
+    ])
+    assert MidTickCursor.find_system_index(schedule, "StepPhysics") == .Some(1)
+    assert MidTickCursor.find_system_index(schedule, "Missing").is_none()
+
+    let c = MidTickCursor.new(42, schedule.systems.len())
+    assert c.tick == 42
+    assert c.phase == .Ready
+    assert !c.is_finished()
+    assert c.next_index() == .Some(0)
+    assert c.steps_until(1) == 1
+    assert c.steps_until(3) == 3
+    assert c.steps_until(99) == 3
+
+    assert c.advance_one() == .Some(0)
+    assert c.phase == .PausedBefore { index: 1 }
+    assert c.steps_until(1) == 0
+    assert c.steps_until(2) == 1
+
+    assert c.advance_one() == .Some(1)
+    assert c.phase == .PausedBefore { index: 2 }
+    assert c.advance_one() == .Some(2)
+    assert c.phase == .Finished
+    assert c.is_finished()
+    assert c.next_index().is_none()
+    assert c.advance_one().is_none()
+    assert c.steps_until(2) == 0
+
+    let empty = MidTickCursor.new(0, 0)
+    assert empty.is_finished()
+    assert empty.next_index().is_none()
+}
+
+test "write journal wraps ring buffer chronologically and filters queries" {
+    let e0 = core.EntityId { slot: 0, gen: 1 }
+    let e1 = core.EntityId { slot: 1, gen: 1 }
+    let j = WriteJournal.new(3)
+
+    j.record(WriteRecord { tick: 1, system: "Init", entity: e0, field: "pos.x", before: "0", after: "1" })
+    j.record(WriteRecord { tick: 2, system: "Phys", entity: e1, field: "pos.y", before: "0", after: "2" })
+    j.record(WriteRecord { tick: 3, system: "Phys", entity: e0, field: "pos.x", before: "1", after: "3" })
+    j.record(WriteRecord { tick: 4, system: "Phys", entity: e0, field: "pos.y", before: "0", after: "4" })
+    j.record(WriteRecord { tick: 5, system: "Phys", entity: e1, field: "pos.x", before: "0", after: "5" })
+
+    assert j.len() == 3
+    assert j.total_recorded() == 5
+
+    // Chronological order after wraparound: ticks 3, 4, 5.
+    let all = j.query(.None, .None, .None)
+    assert all.len() == 3
+    assert all[0].tick == 3 && all[1].tick == 4 && all[2].tick == 5
+
+    // Filter by entity.
+    let by_e0 = j.query(.Some(e0), .None, .None)
+    assert by_e0.len() == 2
+    assert by_e0[0].tick == 3 && by_e0[1].tick == 4
+
+    // Filter by field.
+    let by_x = j.query(.None, .Some("pos.x"), .None)
+    assert by_x.len() == 2
+    assert by_x[0].tick == 3 && by_x[1].tick == 5
+
+    // Combined entity + field + tick filter.
+    let exact = j.query(.Some(e0), .Some("pos.x"), .Some(3))
+    assert exact.len() == 1
+    assert exact[0].before == "1" && exact[0].after == "3" && exact[0].system == "Phys"
+
+    j.clear()
+    assert j.len() == 0
+    assert j.total_recorded() == 0
+    assert j.query(.None, .None, .None).is_empty()
+}
