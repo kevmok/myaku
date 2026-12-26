@@ -1,0 +1,260 @@
+// The HDR post chain that Renderer2D and the 3D renderer share: bright extract, a five-level
+// Jimenez bloom pyramid and one tone-map pass into the display target.
+namespace draw
+
+pub const BLOOM_LEVELS: u64 = 5
+
+// Manifest entries. Every program here pairs a fragment stage with the fullscreen triangle.
+priv const FULLSCREEN_VS: u64 = 31
+priv const POST_BRIGHT_FS: u64 = 33
+priv const POST_DOWNSAMPLE_FS: u64 = 34
+priv const POST_UPSAMPLE_FS: u64 = 35
+priv const POST_TONEMAP_FS: u64 = 36
+
+/// Size of bloom level `level`. Level 0 is half the scene, and every level is at least one texel.
+pub fn bloom_level_size(width: u32, height: u32, level: u64) -> (u32, u32) {
+    let shift = (std.num.min(level, 30) + 1).to_u32()
+    (std.num.max(1, width >> shift), std.num.max(1, height >> shift))
+}
+
+/// Whether `finish` runs the pyramid. A NaN or non-positive intensity counts as off.
+pub fn bloom_enabled(settings: core.RenderSettings) -> bool {
+    settings.bloom && settings.bloom_intensity > 0.0
+}
+
+@derive(Copy)
+priv struct PostPrograms {
+    bright: PipelineHandle
+    downsample: PipelineHandle
+    upsample: PipelineHandle
+    tonemap: PipelineHandle
+}
+
+/// Separate textures rather than mips, so a pass never samples the texture it renders to.
+@derive(Copy)
+priv struct PostTargets {
+    hdr: TextureHandle
+    bloom: [TextureHandle; 5]
+}
+
+/// Draw the scene into `hdr_texture`, then call `finish` once in the same command buffer.
+pub struct PostPipeline {
+    dev: DeviceHandle
+    programs: PostPrograms
+    targets: PostTargets
+    black: TextureHandle
+    linear_clamp: SamplerHandle
+    pub width: u32
+    pub height: u32
+}
+
+// The four programs share a vertex stage, so their cache keys use the fragment entry instead.
+priv fn post_program(dev: DeviceHandle, mut tracker: PsoCacheTracker, set: CookedShaderSet, vs: ShaderHandle,
+    entry: u64, format: TextureFormat, blend_mode: BlendMode) -> PipelineHandle needs { Gpu } fails { GpuError } {
+    let fs = stage_from(dev, set, entry)?
+    defer Gpu.release_shader(dev, fs)
+    create_tracked_pipeline(dev, mut tracker, GraphicsPipelineDesc {
+        vertex_shader: vs, fragment_shader: fs, vertex_buffers: [], vertex_attrs: []
+        primitive: .TriangleList, cull_mode: .None, front_face: .CounterClockwise
+        color_format: format, blend_mode
+        has_depth: false, depth_format: .D32Float, depth_test: false, depth_write: false, depth_compare: .Always
+    }, entry)?
+}
+
+priv fn post_programs(dev: DeviceHandle, mut tracker: PsoCacheTracker, set: CookedShaderSet,
+    output_format: TextureFormat) -> PostPrograms needs { Gpu } fails { GpuError } {
+    let vs = stage_from(dev, set, FULLSCREEN_VS)?
+    defer Gpu.release_shader(dev, vs)
+    let bright = post_program(dev, mut tracker, set, vs, POST_BRIGHT_FS, .Rgba16Float, .None)?
+    errdefer Gpu.release_pipeline(dev, bright)
+    let downsample = post_program(dev, mut tracker, set, vs, POST_DOWNSAMPLE_FS, .Rgba16Float, .None)?
+    errdefer Gpu.release_pipeline(dev, downsample)
+    let upsample = post_program(dev, mut tracker, set, vs, POST_UPSAMPLE_FS, .Rgba16Float, .Additive)?
+    errdefer Gpu.release_pipeline(dev, upsample)
+    let tonemap = post_program(dev, mut tracker, set, vs, POST_TONEMAP_FS, output_format, .None)?
+    PostPrograms { bright, downsample, upsample, tonemap }
+}
+
+priv fn release_post_programs(p: PostPrograms, dev: DeviceHandle) needs { Gpu } {
+    for pipe in [p.bright, p.downsample, p.upsample, p.tonemap] { Gpu.release_pipeline(dev, pipe) }
+}
+
+priv fn release_textures(dev: DeviceHandle, textures: [TextureHandle]) needs { Gpu } {
+    for tex in textures { Gpu.release_texture(dev, tex) }
+}
+
+priv fn post_targets(dev: DeviceHandle, width: u32, height: u32) -> PostTargets needs { Gpu } fails { GpuError } {
+    let made: Vec<TextureHandle> = []
+    errdefer release_textures(dev, made)
+    let desc = TextureDesc {
+        format: .Rgba16Float, width, height
+        usage_sampler: true, usage_color_target: true, usage_depth_target: false
+    }
+    made.push(Gpu.create_texture(dev, desc)?)
+    for level in 0..BLOOM_LEVELS {
+        let (w, h) = bloom_level_size(width, height, level)
+        desc.width = w
+        desc.height = h
+        made.push(Gpu.create_texture(dev, desc)?)
+    }
+    PostTargets { hdr: made[0], bloom: [made[1], made[2], made[3], made[4], made[5]] }
+}
+
+priv fn release_post_targets(t: PostTargets, dev: DeviceHandle) needs { Gpu } {
+    Gpu.release_texture(dev, t.hdr)
+    release_textures(dev, t.bloom)
+}
+
+priv fn black_texture(dev: DeviceHandle) -> TextureHandle needs { Gpu } fails { GpuError } {
+    let tex = Gpu.create_texture(dev, TextureDesc {
+        format: .Rgba16Float, width: 1, height: 1
+        usage_sampler: true, usage_color_target: false, usage_depth_target: false
+    })?
+    errdefer Gpu.release_texture(dev, tex)
+    let texel: [u8; 8] = [0; 8]
+    let zero = stage(dev, texel)?
+    defer Gpu.release_transfer_buffer(dev, zero)
+    let cmd = Gpu.acquire_command_buffer(dev)?
+    let pass = Gpu.begin_copy_pass(cmd) catch {
+        e => {
+            Gpu.cancel_command_buffer(cmd)?
+            fail e
+        }
+    }
+    Gpu.upload_to_texture(pass, zero, 0, tex, 0, 0, 1, 1, false)
+    Gpu.end_copy_pass(pass)
+    Gpu.submit(cmd)?
+    tex
+}
+
+/// `output_format` is the format of the texture `finish` writes. Every pipeline is created here,
+/// so call this before the tracker enters gameplay.
+pub fn PostPipeline.init(dev: DeviceHandle, output_format: TextureFormat, width: u32, height: u32,
+    graphics_shaders: CookedShaderSet, mut tracker: PsoCacheTracker) -> PostPipeline needs { Gpu } fails { GpuError } {
+    if !valid_viewport(width, height) { fail .TextureCreationFailed }
+    let programs = post_programs(dev, mut tracker, graphics_shaders, output_format)?
+    errdefer release_post_programs(programs, dev)
+    let targets = post_targets(dev, width, height)?
+    errdefer release_post_targets(targets, dev)
+    let black = black_texture(dev)?
+    errdefer Gpu.release_texture(dev, black)
+    let linear_clamp = sampler(dev, .Linear)?
+    PostPipeline { dev, programs, targets, black, linear_clamp, width, height }
+}
+
+/// A zero size, as from a minimized window, changes nothing. On failure the old textures stay.
+pub fn PostPipeline.resize(mut p: PostPipeline, width: u32, height: u32) needs { Gpu } fails { GpuError } {
+    if width == 0 || height == 0 || (width == p.width && height == p.height) { return }
+    if !valid_viewport(width, height) { fail .TextureCreationFailed }
+    let targets = post_targets(p.dev, width, height)?
+    release_post_targets(p.targets, p.dev)
+    p.targets = targets
+    p.width = width
+    p.height = height
+}
+
+/// Linear RGBA16F at the pipeline's size. Render the scene here before `finish`.
+pub fn PostPipeline.hdr_texture(p: PostPipeline) -> TextureHandle {
+    p.targets.hdr
+}
+
+/// One fullscreen draw into `target`, sampling `first` and optionally `second`.
+priv fn post_pass(p: PostPipeline, cmd: CmdHandle, pipe: PipelineHandle, target: TextureHandle, load_op: LoadOp,
+    first: TextureHandle, second: Option<TextureHandle>, uniform: [u8]) needs { Gpu } fails { GpuError } {
+    let pass = Gpu.begin_render_pass(cmd, ColorTarget {
+        texture: target, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 0.0, load_op, store_op: .Store
+    }, .None)?
+    Gpu.bind_pipeline(pass, pipe)
+    Gpu.bind_fragment_sampler(pass, 0, first, p.linear_clamp)
+    if second is .Some(tex) { Gpu.bind_fragment_sampler(pass, 1, tex, p.linear_clamp) }
+    Gpu.push_fragment_uniform(cmd, 0, uniform)
+    Gpu.draw_primitives(pass, 3, 1, 0, 0)
+    Gpu.end_render_pass(pass)
+}
+
+/// One texel of bloom level `level`, which the filters step by when they sample it.
+priv fn bloom_texel(p: PostPipeline, level: u64) -> [u8; 16] {
+    let (w, h) = bloom_level_size(p.width, p.height, level)
+    PostTexelUniform { texel_x: 1.0 / w.to_f32(), texel_y: 1.0 / h.to_f32(), radius: 1.0 }.to_bytes()
+}
+
+priv fn record_bloom(p: PostPipeline, cmd: CmdHandle, threshold: f32) -> PassCount needs { Gpu } fails { GpuError } {
+    let drawn = PassCount {}
+    let chain = p.targets.bloom
+    let bright = PostBrightUniform {
+        inv_tex_size: [1.0 / p.width.to_f32(), 1.0 / p.height.to_f32()]
+        threshold, knee: 0.5 * std.num.max(threshold, 0.2)
+    }
+    post_pass(p, cmd, p.programs.bright, chain[0], .DontCare, p.targets.hdr, .None, bright.to_bytes())?
+    count_draw(mut drawn, 3)
+    for i in 0..BLOOM_LEVELS - 1 {
+        post_pass(p, cmd, p.programs.downsample, chain[i + 1], .DontCare, chain[i], .None, bloom_texel(p, i))?
+        count_draw(mut drawn, 3)
+    }
+    // Each smaller level adds onto the next larger one, so level 0 ends up with every radius.
+    for back in 1..BLOOM_LEVELS {
+        let i = BLOOM_LEVELS - back
+        post_pass(p, cmd, p.programs.upsample, chain[i - 1], .Load, chain[i], .None, bloom_texel(p, i))?
+        count_draw(mut drawn, 3)
+    }
+    drawn
+}
+
+/// Blooms and tone-maps `hdr_texture` over all of `dst_color`, which must have the output format.
+/// Pass 1 for `encode_srgb` when that format does not encode sRGB itself (see `encode_srgb_flag`).
+/// Records a Bloom pass only when bloom runs, and always a Tonemap pass.
+pub fn PostPipeline.finish(p: PostPipeline, cmd: CmdHandle, dst_color: TextureHandle, settings: core.RenderSettings,
+    encode_srgb: f32, mut telemetry: FrameTelemetry) needs { Gpu } fails { GpuError } {
+    let bloom = bloom_enabled(settings)
+    if bloom {
+        let drawn = record_bloom(p, cmd, settings.bloom_threshold)?
+        telemetry.record_pass(.Bloom, drawn.draws, drawn.vertices, 0)
+    }
+    let u = PostTonemapUniform {
+        exposure: settings.exposure
+        bloom_intensity: if bloom { settings.bloom_intensity } else { 0.0 }
+        film_enabled: if settings.film { 1.0 } else { 0.0 }
+        encode_srgb
+    }
+    let glow = if bloom { p.targets.bloom[0] } else { p.black }
+    post_pass(p, cmd, p.programs.tonemap, dst_color, .DontCare, p.targets.hdr, .Some(glow), u.to_bytes())?
+    telemetry.record_pass(.Tonemap, 1, 3, 0)
+}
+
+/// Counts the cache lookups that one `finish` with these settings makes.
+pub fn PostPipeline.record_binds(p: PostPipeline, mut tracker: PsoCacheTracker, settings: core.RenderSettings) {
+    if bloom_enabled(settings) {
+        let _ = tracker.record_bind(p.programs.bright)
+        for _ in 0..BLOOM_LEVELS - 1 {
+            let _ = tracker.record_bind(p.programs.downsample)
+            let _ = tracker.record_bind(p.programs.upsample)
+        }
+    }
+    let _ = tracker.record_bind(p.programs.tonemap)
+}
+
+/// Lab-only. The latest submitted scene before bloom and tone mapping: eight bytes per pixel, top
+/// row first, as `decode_rgba16f` reads. Waits for the GPU.
+pub fn PostPipeline.download_hdr_rgba16f(p: PostPipeline, dev: DeviceHandle) -> Vec<u8> needs { Gpu } fails { GpuError } {
+    if p.width.to_u64() * p.height.to_u64() > std.u32.MAX.to_u64() / 8 { fail .TextureCreationFailed }
+    let size = p.width * p.height * 8
+    let dst = Gpu.create_transfer_buffer(dev, .Download, size)?
+    defer Gpu.release_transfer_buffer(dev, dst)
+    let cmd = Gpu.acquire_command_buffer(dev)?
+    let copy = Gpu.begin_copy_pass(cmd) catch {
+        e => {
+            Gpu.cancel_command_buffer(cmd)?
+            fail e
+        }
+    }
+    Gpu.download_from_texture(copy, p.targets.hdr, 0, 0, p.width, p.height, dst, 0)
+    Gpu.end_copy_pass(copy)
+    submit_and_read(dev, cmd, dst, size)?
+}
+
+pub fn PostPipeline.destroy(p: PostPipeline) needs { Gpu } {
+    release_post_programs(p.programs, p.dev)
+    release_post_targets(p.targets, p.dev)
+    Gpu.release_texture(p.dev, p.black)
+    Gpu.release_sampler(p.dev, p.linear_clamp)
+}
