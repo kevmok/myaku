@@ -1,0 +1,346 @@
+namespace myaku_net
+
+priv struct Endpoint {
+    epoch: ConnEpoch = ConnEpoch { raw: 1 }
+    connected: bool = true
+    inbox: Vec<Datagram> = []
+}
+
+@derive(Copy)
+priv struct Link {
+    src: PeerId
+    dst: PeerId
+    rng: core.SeededRng
+    profile: LinkFaultProfile
+}
+
+pub struct MemoryNet {
+    priv seed: u64
+    priv mode: DeliveryMode
+    priv defaults: LinkFaultProfile
+    priv peers: Vec<Endpoint>
+    priv links: Vec<Link> = []
+    priv pending: Vec<Datagram> = []
+    priv now: u64 = 0
+    priv next_id: u64 = 1
+    priv transcript: u64 = FNV_OFFSET
+}
+
+priv fn LinkFaultProfile.validate(p: LinkFaultProfile) fails { Error } {
+    if p.loss_ppm > 1000000 || p.duplicate_ppm > 1000000 || p.reorder_ppm > 1000000
+        || p.max_payload > MAX_PACKET_BYTES {
+        fail .InvalidProfile
+    }
+}
+
+// Peers are numbered 0..peer_count. Directed links are allocated on first use.
+pub fn MemoryNet.new(seed: u64, peer_count: u32, mode: DeliveryMode,
+    defaults: LinkFaultProfile) -> MemoryNet fails { Error } {
+    defaults.validate()?
+    let peers = Vec.from_fn<Endpoint>(peer_count.to_u64()) { _ => Endpoint {} }
+    MemoryNet { seed, mode, defaults, peers }
+}
+
+pub fn MemoryNet.epoch(net: MemoryNet, peer: PeerId) -> ConnEpoch fails { Error } {
+    if peer.raw.to_u64() >= net.peers.len() { fail .InvalidPeer }
+    net.peers[peer.raw.to_u64()].epoch
+}
+
+priv fn MemoryNet.online(net: MemoryNet, peer: PeerId) -> ConnEpoch fails { Error } {
+    let epoch = net.epoch(peer)?
+    if !net.peers[peer.raw.to_u64()].connected { fail .Disconnected }
+    epoch
+}
+
+pub fn MemoryNet.validate_packet(net: MemoryNet, p: Datagram) fails { Error } {
+    if net.epoch(p.src)? != p.src_epoch || net.epoch(p.dst)? != p.dst_epoch { fail .StaleEpoch }
+    if !net.peers[p.src.raw.to_u64()].connected || !net.peers[p.dst.raw.to_u64()].connected {
+        fail .Disconnected
+    }
+}
+
+priv fn MemoryNet.link(net: MemoryNet, src: PeerId, dst: PeerId) -> (u64, Link) {
+    for i in 0..net.links.len() {
+        if net.links[i].src == src && net.links[i].dst == dst { return (i, net.links[i]) }
+    }
+    let key = (src.raw.to_u64() << 32) | dst.raw.to_u64()
+    let rng = core.SeededRng.fork_stream(net.seed, key)
+    (net.links.len(), Link { src, dst, rng, profile: net.defaults })
+}
+
+priv fn MemoryNet.commit_link(mut net: MemoryNet, i: u64, link: Link) {
+    if i == net.links.len() { net.links.push(link) } else { net.links[i] = link }
+}
+
+pub fn MemoryNet.queue_depth(net: MemoryNet, src: PeerId, dst: PeerId) -> u64 fails { Error } {
+    if src.raw.to_u64() >= net.peers.len() || dst.raw.to_u64() >= net.peers.len() { fail .InvalidPeer }
+    let count: u64 = 0
+    for p in net.pending {
+        if p.src == src && p.dst == dst { count += 1 }
+    }
+    for p in net.peers[dst.raw.to_u64()].inbox {
+        if p.src == src { count += 1 }
+    }
+    count
+}
+
+// Profile changes apply to subsequent sends. Already queued traffic keeps
+// its assigned schedule, unless a partition severs the link in flight.
+pub fn MemoryNet.set_profile(mut net: MemoryNet, src: PeerId, dst: PeerId, p: LinkFaultProfile) fails { Error } {
+    p.validate()?
+    let depth = net.queue_depth(src, dst)?
+    if depth > p.max_queue.to_u64() { fail .QueueOverflow }
+    let (i, link) = net.link(src, dst)
+    link.profile = p
+    net.commit_link(i, link)
+    if p.partitioned {
+        net.pending.retain { packet => packet.src != src || packet.dst != dst }
+    }
+    let event = hash_word(hash_byte(net.transcript, 11), src.raw.to_u64())
+    net.transcript = hash_profile(hash_word(event, dst.raw.to_u64()), p)
+}
+
+priv fn packet_cmp(a: Datagram, b: Datagram) -> Ordering {
+    if a.delivery_tick != b.delivery_tick { return a.delivery_tick.cmp(b.delivery_tick) }
+    if a.order != b.order { return a.order.cmp(b.order) }
+    a.id.raw.cmp(b.id.raw)
+}
+
+pub fn MemoryNet.pending_packets(net: MemoryNet) -> [Datagram] {
+    net.pending.view_of()
+}
+
+pub fn MemoryNet.is_eligible(net: MemoryNet, p: Datagram) -> bool {
+    p.delivery_tick <= net.now
+}
+
+priv fn MemoryNet.index(net: MemoryNet, id: PacketId) -> u64 fails { Error } {
+    for i in 0..net.pending.len() {
+        if net.pending[i].id == id { return i }
+    }
+    fail .InvalidPacket
+}
+
+priv fn MemoryNet.record(mut net: MemoryNet, action: u8, p: Datagram) {
+    net.transcript = hash_packet(hash_word(hash_byte(net.transcript, action), net.now), p)
+}
+
+// Sample all faults from a temporary stream. A failed send consumes neither
+// packet numbers nor random draws. Jitter is additional delay in [0, jitter].
+pub fn MemoryNet.send(mut net: MemoryNet, src: PeerId, dst: PeerId, payload: [u8]) -> PacketId fails { Error } {
+    let src_epoch = net.online(src)?
+    let dst_epoch = net.online(dst)?
+    let (i, link) = net.link(src, dst)
+    let profile = link.profile
+    if payload.len() > profile.max_payload.to_u64() { fail .PayloadTooLarge }
+    let lost = link.rng.next_u64() % 1000000 < profile.loss_ppm.to_u64() || profile.partitioned
+    let twice = link.rng.next_u64() % 1000000 < profile.duplicate_ppm.to_u64() && !lost
+    let reorder = link.rng.next_u64() % 1000000 < profile.reorder_ppm.to_u64()
+    let delay = profile.latency_ticks.to_u64() + link.rng.next_u64() % (profile.jitter_ticks.to_u64() + 1)
+    let count: u64 = if twice { 2 } else { 1 }
+    if net.now > std.u64.MAX - delay || net.next_id > std.u64.MAX - count { fail .Exhausted }
+    if !lost && net.queue_depth(src, dst)? + count > profile.max_queue.to_u64() { fail .QueueOverflow }
+    let id = PacketId { raw: net.next_id }
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(payload)
+    let p = Datagram {
+        id, src, dst, src_epoch, dst_epoch
+        delivery_tick: net.now + delay, order: id.raw, payload: bytes
+    }
+    net.commit_link(i, link)
+    net.next_id += 1
+    if lost {
+        net.record(1, p)
+        return id
+    }
+    // Delay the preceding datagram to let this one overtake it. Neither
+    // packet can arrive before its minimum latency.
+    if reorder {
+        let j = net.pending.len()
+        while j > 0 {
+            j -= 1
+            if net.pending[j].src == src && net.pending[j].dst == dst {
+                if net.pending[j].delivery_tick <= p.delivery_tick {
+                    net.pending[j].delivery_tick = p.delivery_tick
+                    p.order = net.pending[j].order
+                    net.pending[j].order = id.raw
+                }
+                break
+            }
+        }
+    }
+    net.record(2, p)
+    net.pending.push(move p)
+    net.pending.sort_by { a, b => packet_cmp(a, b) }
+    if twice { let _ = net.duplicate_packet(id)? }
+    id
+}
+
+pub fn MemoryNet.duplicate_packet(mut net: MemoryNet, id: PacketId) -> PacketId fails { Error } {
+    let i = net.index(id)?
+    let src = net.pending[i].src
+    let dst = net.pending[i].dst
+    let (_, link) = net.link(src, dst)
+    let profile = link.profile
+    if net.queue_depth(src, dst)? >= profile.max_queue.to_u64() { fail .QueueOverflow }
+    if net.pending[i].payload.len() > profile.max_payload.to_u64() { fail .PayloadTooLarge }
+    if net.next_id == std.u64.MAX { fail .Exhausted }
+    let p = net.pending[i].clone()
+    let fresh = PacketId { raw: net.next_id }
+    net.next_id += 1
+    p.id = fresh
+    p.order = fresh.raw
+    net.record(3, p)
+    net.pending.push(move p)
+    net.pending.sort_by { a, b => packet_cmp(a, b) }
+    fresh
+}
+
+pub fn MemoryNet.drop_packet(mut net: MemoryNet, id: PacketId) fails { Error } {
+    let i = net.index(id)?
+    let .Some(p) = net.pending.try_remove(i) else { fail .InvalidPacket }
+    net.record(4, p)
+}
+
+pub fn MemoryNet.deliver_packet(mut net: MemoryNet, id: PacketId) fails { Error } {
+    let i = net.index(id)?
+    if !net.is_eligible(net.pending[i]) { fail .NotEligible }
+    net.validate_packet(net.pending[i])?
+    let .Some(p) = net.pending.try_remove(i) else { fail .InvalidPacket }
+    net.record(5, p)
+    let dst = p.dst.raw.to_u64()
+    net.peers[dst].inbox.push(move p)
+}
+
+// Reassign order within the target tick. Crossing ticks is only allowed
+// when both packets are already eligible, so no future packet leaks early.
+pub fn MemoryNet.reorder_packet_before(mut net: MemoryNet, id: PacketId, before_id: PacketId) fails { Error } {
+    let from = net.index(id)?
+    let to = net.index(before_id)?
+    if from == to { fail .InvalidPacket }
+    let tick = net.pending[to].delivery_tick
+    if net.pending[from].delivery_tick != tick && (tick > net.now || net.pending[from].delivery_tick > net.now) {
+        fail .NotEligible
+    }
+    let dest = if from < to { to - 1 } else { to }
+    let j = from
+    while j > dest {
+        net.pending.swap(j, j - 1)
+        j -= 1
+    }
+    while j < dest {
+        net.pending.swap(j, j + 1)
+        j += 1
+    }
+    net.pending[dest].delivery_tick = tick
+    for k in 0..net.pending.len() { net.pending[k].order = k + 1 }
+    net.transcript = hash_word(hash_word(hash_byte(net.transcript, 6), id.raw), before_id.raw)
+}
+
+pub fn MemoryNet.poll(mut net: MemoryNet, now_tick: u64) fails { Error } {
+    if now_tick < net.now { fail .TickRegression }
+    net.now = now_tick
+    net.transcript = hash_word(hash_byte(net.transcript, 7), now_tick)
+    if net.mode == .Automatic {
+        while !net.pending.is_empty() && net.pending[0].delivery_tick <= now_tick {
+            let id = net.pending[0].id
+            net.deliver_packet(id)?
+        }
+    }
+}
+
+pub fn MemoryNet.recv(mut net: MemoryNet, peer: PeerId) -> Option<Datagram> fails { Error } {
+    let _ = net.online(peer)?
+    let .Some(p) = net.peers[peer.raw.to_u64()].inbox.try_remove(0) else { return .None }
+    net.record(8, p)
+    .Some(move p)
+}
+
+priv fn MemoryNet.transition(mut net: MemoryNet, peer: PeerId, connected: bool) -> ConnEpoch fails { Error } {
+    let epoch = net.epoch(peer)?
+    let i = peer.raw.to_u64()
+    if net.peers[i].connected == connected { return epoch }
+    if epoch.raw == std.u32.MAX { fail .Exhausted }
+    let next = ConnEpoch { raw: epoch.raw + 1 }
+    net.peers[i].epoch = next
+    net.peers[i].connected = connected
+    net.pending.retain { p => p.src != peer && p.dst != peer }
+    for endpoint in mut net.peers {
+        endpoint.inbox.retain { p => p.src != peer && p.dst != peer }
+    }
+    net.transcript = hash_word(hash_byte(net.transcript, if connected { 9 } else { 10 }), peer.raw.to_u64())
+    next
+}
+
+pub fn MemoryNet.disconnect(mut net: MemoryNet, peer: PeerId) -> ConnEpoch fails { Error } {
+    net.transition(peer, false)?
+}
+
+pub fn MemoryNet.reconnect(mut net: MemoryNet, peer: PeerId) -> ConnEpoch fails { Error } {
+    net.transition(peer, true)?
+}
+
+priv fn hash_profile(h: u64, p: LinkFaultProfile) -> u64 {
+    let x = hash_word(hash_word(h, p.latency_ticks.to_u64()), p.jitter_ticks.to_u64())
+    x = hash_word(hash_word(x, p.loss_ppm.to_u64()), p.duplicate_ppm.to_u64())
+    x = hash_byte(hash_word(x, p.reorder_ppm.to_u64()), if p.partitioned { 1 } else { 0 })
+    hash_word(hash_word(x, p.max_queue.to_u64()), p.max_payload.to_u64())
+}
+
+priv fn hash_packet(h: u64, p: Datagram) -> u64 {
+    let x = hash_word(h, p.id.raw)
+    x = hash_word(hash_word(x, p.src.raw.to_u64()), p.dst.raw.to_u64())
+    x = hash_word(hash_word(x, p.src_epoch.raw.to_u64()), p.dst_epoch.raw.to_u64())
+    x = hash_word(hash_word(x, p.delivery_tick), p.order)
+    x = hash_word(x, p.payload.len())
+    for b in p.payload { x = hash_byte(x, b) }
+    x
+}
+
+pub fn MemoryNet.transcript_hash(net: MemoryNet) -> u64 {
+    net.transcript
+}
+
+pub fn MemoryNet.state_hash(net: MemoryNet) -> u64 {
+    let h = hash_word(hash_word(FNV_OFFSET, net.now), net.seed)
+    h = hash_byte(hash_word(h, net.next_id), if net.mode == .Automatic { 0 } else { 1 })
+    h = hash_word(hash_profile(h, net.defaults), net.peers.len())
+    for peer in net.peers {
+        h = hash_byte(hash_word(h, peer.epoch.raw.to_u64()), if peer.connected { 1 } else { 0 })
+        h = hash_word(h, peer.inbox.len())
+        for p in peer.inbox { h = hash_packet(h, p) }
+    }
+    h = hash_word(h, net.links.len())
+    for link in net.links {
+        h = hash_word(hash_word(h, link.src.raw.to_u64()), link.dst.raw.to_u64())
+        h = hash_profile(hash_word(h, link.rng.state), link.profile)
+    }
+    h = hash_word(h, net.pending.len())
+    for p in net.pending { h = hash_packet(h, p) }
+    h
+}
+
+// Use provide { with_memory_net(state) } around any NetTransport consumer.
+// The caller owns the mutex and can inspect the simulation between calls.
+pub layer with_memory_net(state: view std.sync.Mutex<MemoryNet>): NetTransport {
+    fn send(src: PeerId, dst: PeerId, payload: [u8]) -> PacketId fails { Error } {
+        let result = state.with { mut net => try net.send(src, dst, payload) }
+        result?
+    }
+    fn recv(peer: PeerId) -> Option<Datagram> fails { Error } {
+        let result = state.with { mut net => try net.recv(peer) }
+        result?
+    }
+    fn poll(now_tick: u64) fails { Error } {
+        let result = state.with { mut net => try net.poll(now_tick) }
+        result?
+    }
+    fn disconnect(peer: PeerId) -> ConnEpoch fails { Error } {
+        let result = state.with { mut net => try net.disconnect(peer) }
+        result?
+    }
+    fn reconnect(peer: PeerId) -> ConnEpoch fails { Error } {
+        let result = state.with { mut net => try net.reconnect(peer) }
+        result?
+    }
+}
