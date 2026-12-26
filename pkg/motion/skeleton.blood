@@ -1,0 +1,640 @@
+// Validated skeletal hierarchy, reusable local TRS pose buffers, and zero-allocation
+// CPU joint palette computation (`skin[i] = world[i] * ibm[i]`).
+namespace myaku_motion
+
+pub const MAX_JOINTS: u64 = 64
+
+/// Rest-pose TRS columns paired with topological parent index (`-1` for roots).
+@derive(Copy, std.SoA)
+pub struct JointRestRow {
+    pub parent: i32
+    pub tx: f32
+    pub ty: f32
+    pub tz: f32
+    pub qx: f32
+    pub qy: f32
+    pub qz: f32
+    pub qw: f32
+    pub sx: f32
+    pub sy: f32
+    pub sz: f32
+}
+
+/// Mutable per-joint local TRS pose columns, pre-sized for zero-allocation sampling and blending.
+@derive(Copy, std.SoA)
+pub struct PoseRow {
+    pub tx: f32
+    pub ty: f32
+    pub tz: f32
+    pub qx: f32
+    pub qy: f32
+    pub qz: f32
+    pub qw: f32
+    pub sx: f32
+    pub sy: f32
+    pub sz: f32
+}
+
+/// Procedural joint descriptor used by `Skeleton.from_joints` and tests.
+pub struct JointDef {
+    pub name: str
+    pub parent: i32
+    pub translation: math.Vec3
+    pub rotation: math.Quat
+    pub scale: math.Vec3
+    pub inverse_bind: math.Mat4
+}
+
+pub fn JointDef.identity(name: str, parent: i32) -> JointDef {
+    JointDef {
+        name: name.clone()
+        parent
+        translation: math.Vec3.ZERO
+        rotation: math.Quat.IDENTITY
+        scale: math.Vec3.ONE
+        inverse_bind: math.Mat4.IDENTITY
+    }
+}
+
+/// Validated skeleton with joints guaranteed to be in topological order (`parent < i`).
+pub struct Skeleton {
+    pub names: Vec<str>
+    /// glTF node index for each joint (empty or equal to joint index for procedural rigs).
+    pub node_indices: Vec<u64>
+    /// Non-joint glTF ancestor nodes skipped between a joint and its parent joint (or scene root).
+    pub skipped_ancestor_nodes: Vec<u64>
+    pub rest: JointRestRow.SoA
+    /// Accumulated static product of skipped non-joint ancestor transforms above each joint.
+    pub parent_offsets: Vec<math.Mat4>
+    pub inverse_bind_matrices: Vec<math.Mat4>
+}
+
+pub struct LocalPose {
+    pub rows: PoseRow.SoA
+}
+
+pub struct JointPalette {
+    pub world_matrices: Vec<math.Mat4>
+    pub skin_matrices: Vec<math.Mat4>
+    pub joint_positions: Vec<math.Vec3>
+}
+
+priv fn mat4_from_array(a: [f32; 16]) -> math.Mat4 {
+    math.Mat4.from_cols(
+        math.Vec4 { x: a[0], y: a[1], z: a[2], w: a[3] }
+        math.Vec4 { x: a[4], y: a[5], z: a[6], w: a[7] }
+        math.Vec4 { x: a[8], y: a[9], z: a[10], w: a[11] }
+        math.Vec4 { x: a[12], y: a[13], z: a[14], w: a[15] }
+    )
+}
+
+priv fn validate_rest_trs(t: math.Vec3, r: math.Quat, s: math.Vec3) -> math.Quat fails { Error } {
+    if !t.is_finite() || !r.is_finite() || !s.is_finite() {
+        fail .NonFiniteValue
+    }
+    r.try_normalize() ?? math.Quat.IDENTITY
+}
+
+/// Validates joint count, parent bounds, cycles, and topological ordering (`parent < i`).
+priv fn validate_topology(parents: [i32]) -> () fails { Error } {
+    let n = parents.len
+    if n == 0 {
+        fail .EmptySkeleton
+    }
+    if n > MAX_JOINTS {
+        fail .TooManyJoints
+    }
+    for i in 0..n {
+        let p = parents[i]
+        if p < -1 {
+            fail .InvalidParentIndex
+        }
+        if p >= 0 {
+            let pu = p.to_u64()
+            if pu >= n {
+                fail .InvalidParentIndex
+            }
+            if pu == i {
+                fail .CycleDetected
+            }
+        }
+    }
+    // Check for cycles explicitly before reporting non-topological ordering.
+    // 0 = unvisited, 1 = visiting, 2 = visited.
+    let state: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        state.push(0)
+    }
+    for i in 0..n {
+        if state[i] != 0 {
+            continue
+        }
+        let cur = i.to_i32()
+        while cur >= 0 {
+            let ci = cur.to_u64()
+            if state[ci] == 1 {
+                fail .CycleDetected
+            }
+            if state[ci] == 2 {
+                break
+            }
+            state[ci] = 1
+            cur = parents[ci]
+        }
+        let mark = i.to_i32()
+        while mark >= 0 {
+            let mi = mark.to_u64()
+            if state[mi] == 2 {
+                break
+            }
+            state[mi] = 2
+            mark = parents[mi]
+        }
+    }
+    // Single-pass forward palette evaluation requires every parent to precede its children.
+    for i in 0..n {
+        let p = parents[i]
+        if p >= 0 && p.to_u64() > i {
+            fail .NonTopologicalOrder
+        }
+    }
+}
+
+/// Decomposes a glTF node matrix into TRS. Handles negative-determinant mirrored nodes
+/// by folding the reflection into `sx`, and rejects non-orthogonal sheared matrices.
+priv fn decompose_matrix(m: [f32; 16]) -> (math.Vec3, math.Quat, math.Vec3) fails { Error } {
+    let mat = mat4_from_array(m)
+    if !mat.is_finite() {
+        fail .NonFiniteValue
+    }
+    let t = math.Vec3 { x: mat.w_axis.x, y: mat.w_axis.y, z: mat.w_axis.z }
+    let c0 = math.Vec3 { x: mat.x_axis.x, y: mat.x_axis.y, z: mat.x_axis.z }
+    let c1 = math.Vec3 { x: mat.y_axis.x, y: mat.y_axis.y, z: mat.y_axis.z }
+    let c2 = math.Vec3 { x: mat.z_axis.x, y: mat.z_axis.y, z: mat.z_axis.z }
+    let sx = c0.length()
+    let sy = c1.length()
+    let sz = c2.length()
+    if sx <= 1.0e-6 || sy <= 1.0e-6 || sz <= 1.0e-6 {
+        fail .InvalidTransformMatrix
+    }
+    let x = c0.scale(1.0 / sx)
+    let y = c1.scale(1.0 / sy)
+    let z = c2.scale(1.0 / sz)
+    if x.dot(y).abs() > 1.0e-3 || x.dot(z).abs() > 1.0e-3 || y.dot(z).abs() > 1.0e-3 {
+        fail .InvalidTransformMatrix
+    }
+    if x.dot(y.cross(z)) < 0.0 {
+        sx = -sx
+        x = x.neg()
+    }
+    let trace = x.x + y.y + z.z
+    let q = if trace > 0.0 {
+        let s = std.f32.sqrt(trace + 1.0) * 2.0
+        math.Quat { x: (y.z - z.y) / s, y: (z.x - x.z) / s, z: (x.y - y.x) / s, w: 0.25 * s }
+    } else if x.x > y.y && x.x > z.z {
+        let s = std.f32.sqrt(1.0 + x.x - y.y - z.z) * 2.0
+        math.Quat { x: 0.25 * s, y: (y.x + x.y) / s, z: (z.x + x.z) / s, w: (y.z - z.y) / s }
+    } else if y.y > z.z {
+        let s = std.f32.sqrt(1.0 + y.y - x.x - z.z) * 2.0
+        math.Quat { x: (y.x + x.y) / s, y: 0.25 * s, z: (z.y + y.z) / s, w: (z.x - x.z) / s }
+    } else {
+        let s = std.f32.sqrt(1.0 + z.z - x.x - y.y) * 2.0
+        math.Quat { x: (z.x + x.z) / s, y: (z.y + y.z) / s, z: 0.25 * s, w: (x.y - y.x) / s }
+    }
+    (t, q.normalize_or_identity(), math.Vec3 { x: sx, y: sy, z: sz })
+}
+
+priv fn node_local_matrix(node: gltf.Node) -> math.Mat4 fails { Error } {
+    match node.transform {
+        .Decomposed { translation, rotation, scale } => {
+            let t = math.Vec3 { x: translation[0], y: translation[1], z: translation[2] }
+            let r = math.Quat { x: rotation[0], y: rotation[1], z: rotation[2], w: rotation[3] }
+            let s = math.Vec3 { x: scale[0], y: scale[1], z: scale[2] }
+            let q = validate_rest_trs(t, r, s)?
+            math.Mat4.from_scale_rotation_translation(s, q, t)
+        }
+        .Matrix(m) => {
+            let mat = mat4_from_array(m)
+            if !mat.is_finite() {
+                fail .NonFiniteValue
+            }
+            mat
+        }
+    }
+}
+
+priv fn push_unique_u64(mut list: Vec<u64>, value: u64) {
+    for i in 0..list.len() {
+        if list[i] == value {
+            return
+        }
+    }
+    list.push(value)
+}
+
+priv fn node_trs(node: gltf.Node) -> (math.Vec3, math.Quat, math.Vec3) fails { Error } {
+    match node.transform {
+        .Decomposed { translation, rotation, scale } => {
+            let t = math.Vec3 { x: translation[0], y: translation[1], z: translation[2] }
+            let r = math.Quat { x: rotation[0], y: rotation[1], z: rotation[2], w: rotation[3] }
+            let s = math.Vec3 { x: scale[0], y: scale[1], z: scale[2] }
+            let q = validate_rest_trs(t, r, s)?
+            (t, q, s)
+        }
+        .Matrix(m) => decompose_matrix(m)?
+    }
+}
+
+pub fn Skeleton.from_joints(defs: [JointDef]) -> Skeleton fails { Error } {
+    let n = defs.len
+    let parents: Vec<i32> = Vec.with_capacity<i32>(n)
+    for d in defs {
+        parents.push(d.parent)
+    }
+    validate_topology(parents)?
+    let names: Vec<str> = Vec.with_capacity<str>(n)
+    let node_indices: Vec<u64> = Vec.with_capacity<u64>(n)
+    let rest = JointRestRow.SoA.with_capacity(n)
+    let parent_offsets: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(n)
+    let ibms: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(n)
+    for i in 0..n {
+        let d = defs[i]
+        let q = validate_rest_trs(d.translation, d.rotation, d.scale)?
+        if !d.inverse_bind.is_finite() {
+            fail .InvalidInverseBindMatrix
+        }
+        names.push(d.name.clone())
+        node_indices.push(i)
+        rest.push(JointRestRow {
+            parent: d.parent
+            tx: d.translation.x
+            ty: d.translation.y
+            tz: d.translation.z
+            qx: q.x
+            qy: q.y
+            qz: q.z
+            qw: q.w
+            sx: d.scale.x
+            sy: d.scale.y
+            sz: d.scale.z
+        })
+        parent_offsets.push(math.Mat4.IDENTITY)
+        ibms.push(d.inverse_bind)
+    }
+    Skeleton {
+        names: move names
+        node_indices: move node_indices
+        skipped_ancestor_nodes: []
+        rest: move rest
+        parent_offsets: move parent_offsets
+        inverse_bind_matrices: move ibms
+    }
+}
+
+pub fn Skeleton.from_gltf(doc: gltf.Document, buffers: [Vec<u8>], skin_index: u64) -> Skeleton fails { Error } {
+    if skin_index >= doc.skins.len() {
+        fail .InvalidSkinIndex
+    }
+    let skin = doc.skins[skin_index]
+    let n = skin.joints.len()
+    if n == 0 {
+        fail .EmptySkeleton
+    }
+    if n > MAX_JOINTS {
+        fail .TooManyJoints
+    }
+    let node_count = doc.nodes.len()
+    // Build glTF node -> parent node map.
+    let node_parent: Vec<i32> = Vec.with_capacity<i32>(node_count)
+    for _ in 0..node_count {
+        node_parent.push(-1)
+    }
+    for ni in 0..node_count {
+        for child in doc.nodes[ni].children {
+            if child < node_count {
+                node_parent[child] = ni.to_i32()
+            }
+        }
+    }
+    // Build glTF node -> skin joint index map.
+    let node_to_joint: Vec<i32> = Vec.with_capacity<i32>(node_count)
+    for _ in 0..node_count {
+        node_to_joint.push(-1)
+    }
+    for ji in 0..n {
+        let node_id = skin.joints[ji]
+        if node_id >= node_count {
+            fail .InvalidParentIndex
+        }
+        node_to_joint[node_id] = ji.to_i32()
+    }
+    // Resolve each joint's nearest ancestor inside `skin.joints` and fold any skipped
+    // non-joint ancestor transforms into `parent_offsets[ji]`.
+    let parents: Vec<i32> = Vec.with_capacity<i32>(n)
+    let parent_offsets: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(n)
+    let skipped_ancestor_nodes: Vec<u64> = []
+    for ji in 0..n {
+        let node_id = skin.joints[ji]
+        let p_node = node_parent[node_id]
+        let found: i32 = -1
+        let offset = math.Mat4.IDENTITY
+        let steps: u64 = 0
+        while p_node >= 0 && steps <= node_count {
+            let p_idx = p_node.to_u64()
+            let p_joint = node_to_joint[p_idx]
+            if p_joint >= 0 {
+                found = p_joint
+                break
+            }
+            let skipped_mat = node_local_matrix(doc.nodes[p_idx])?
+            offset = skipped_mat.mul(offset)
+            if !offset.is_finite() {
+                fail .NonFiniteValue
+            }
+            push_unique_u64(mut skipped_ancestor_nodes, p_idx)
+            p_node = node_parent[p_idx]
+            steps += 1
+        }
+        parents.push(found)
+        parent_offsets.push(offset)
+    }
+    validate_topology(parents)?
+    // Read inverse bind matrices (defaults to identity if omitted by glTF skin).
+    let ibms: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(n)
+    match skin.inverse_bind_matrices {
+        .Some(accessor_id) => {
+            let raw = match try gltf.read_mat4_f32(doc, accessor_id, buffers) {
+                .Ok(v) => move v
+                .Err(e) => fail gltf_err(e)
+            }
+            if raw.len() < n {
+                fail .InvalidInverseBindMatrix
+            }
+            for i in 0..n {
+                let m = mat4_from_array(raw[i])
+                if !m.is_finite() {
+                    fail .InvalidInverseBindMatrix
+                }
+                ibms.push(m)
+            }
+        }
+        .None => {
+            for _ in 0..n {
+                ibms.push(math.Mat4.IDENTITY)
+            }
+        }
+    }
+    let names: Vec<str> = Vec.with_capacity<str>(n)
+    let node_indices: Vec<u64> = Vec.with_capacity<u64>(n)
+    let rest = JointRestRow.SoA.with_capacity(n)
+    for ji in 0..n {
+        let node_id = skin.joints[ji]
+        let node = doc.nodes[node_id]
+        let (t, q, s) = node_trs(node)?
+        let name = match node.name {
+            .Some(nm) => nm.clone()
+            .None => ""
+        }
+        names.push(move name)
+        node_indices.push(node_id)
+        rest.push(JointRestRow {
+            parent: parents[ji]
+            tx: t.x
+            ty: t.y
+            tz: t.z
+            qx: q.x
+            qy: q.y
+            qz: q.z
+            qw: q.w
+            sx: s.x
+            sy: s.y
+            sz: s.z
+        })
+    }
+    Skeleton {
+        names: move names
+        node_indices: move node_indices
+        skipped_ancestor_nodes: move skipped_ancestor_nodes
+        rest: move rest
+        parent_offsets: move parent_offsets
+        inverse_bind_matrices: move ibms
+    }
+}
+
+pub fn Skeleton.joint_count(skel: Skeleton) -> u64 {
+    skel.rest.len()
+}
+
+pub fn Skeleton.find_joint(skel: Skeleton, name: str) -> Option<u64> {
+    let n = skel.names.len()
+    for i in 0..n {
+        if skel.names[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Skeleton.find_node(skel: Skeleton, node_index: u64) -> Option<u64> {
+    let n = skel.node_indices.len()
+    for i in 0..n {
+        if skel.node_indices[i] == node_index {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Skeleton.has_skipped_ancestor(skel: Skeleton, node_index: u64) -> bool {
+    for i in 0..skel.skipped_ancestor_nodes.len() {
+        if skel.skipped_ancestor_nodes[i] == node_index {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Skeleton.parent_of(skel: Skeleton, joint_index: u64) -> i32 {
+    skel.rest.parent[joint_index]
+}
+
+pub fn Skeleton.rest_trs(skel: Skeleton, joint_index: u64) -> (math.Vec3, math.Quat, math.Vec3) {
+    let r = skel.rest
+    (
+        math.Vec3 { x: r.tx[joint_index], y: r.ty[joint_index], z: r.tz[joint_index] },
+        math.Quat { x: r.qx[joint_index], y: r.qy[joint_index], z: r.qz[joint_index], w: r.qw[joint_index] },
+        math.Vec3 { x: r.sx[joint_index], y: r.sy[joint_index], z: r.sz[joint_index] }
+    )
+}
+
+pub fn LocalPose.from_skeleton(skel: Skeleton) -> LocalPose {
+    let n = skel.joint_count()
+    let rows = PoseRow.SoA.with_capacity(n)
+    let r = skel.rest
+    for i in 0..n {
+        rows.push(PoseRow {
+            tx: r.tx[i]
+            ty: r.ty[i]
+            tz: r.tz[i]
+            qx: r.qx[i]
+            qy: r.qy[i]
+            qz: r.qz[i]
+            qw: r.qw[i]
+            sx: r.sx[i]
+            sy: r.sy[i]
+            sz: r.sz[i]
+        })
+    }
+    LocalPose { rows: move rows }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn LocalPose.reset_to_rest(mut pose: LocalPose, skel: Skeleton) {
+    let n = std.num.min(pose.rows.len(), skel.rest.len())
+    for i in 0..n {
+        pose.rows.tx[i] = skel.rest.tx[i]
+        pose.rows.ty[i] = skel.rest.ty[i]
+        pose.rows.tz[i] = skel.rest.tz[i]
+        pose.rows.qx[i] = skel.rest.qx[i]
+        pose.rows.qy[i] = skel.rest.qy[i]
+        pose.rows.qz[i] = skel.rest.qz[i]
+        pose.rows.qw[i] = skel.rest.qw[i]
+        pose.rows.sx[i] = skel.rest.sx[i]
+        pose.rows.sy[i] = skel.rest.sy[i]
+        pose.rows.sz[i] = skel.rest.sz[i]
+    }
+}
+
+pub fn LocalPose.joint_count(pose: LocalPose) -> u64 {
+    pose.rows.len()
+}
+
+pub fn LocalPose.get_translation(pose: LocalPose, i: u64) -> math.Vec3 {
+    math.Vec3 { x: pose.rows.tx[i], y: pose.rows.ty[i], z: pose.rows.tz[i] }
+}
+
+pub fn LocalPose.get_rotation(pose: LocalPose, i: u64) -> math.Quat {
+    math.Quat { x: pose.rows.qx[i], y: pose.rows.qy[i], z: pose.rows.qz[i], w: pose.rows.qw[i] }
+}
+
+pub fn LocalPose.get_scale(pose: LocalPose, i: u64) -> math.Vec3 {
+    math.Vec3 { x: pose.rows.sx[i], y: pose.rows.sy[i], z: pose.rows.sz[i] }
+}
+
+pub fn LocalPose.set_translation(mut pose: LocalPose, i: u64, v: math.Vec3) {
+    pose.rows.tx[i] = v.x
+    pose.rows.ty[i] = v.y
+    pose.rows.tz[i] = v.z
+}
+
+pub fn LocalPose.set_rotation(mut pose: LocalPose, i: u64, q: math.Quat) {
+    pose.rows.qx[i] = q.x
+    pose.rows.qy[i] = q.y
+    pose.rows.qz[i] = q.z
+    pose.rows.qw[i] = q.w
+}
+
+pub fn LocalPose.set_scale(mut pose: LocalPose, i: u64, s: math.Vec3) {
+    pose.rows.sx[i] = s.x
+    pose.rows.sy[i] = s.y
+    pose.rows.sz[i] = s.z
+}
+
+pub fn LocalPose.clone_pose(pose: LocalPose) -> LocalPose {
+    let n = pose.rows.len()
+    let rows = PoseRow.SoA.with_capacity(n)
+    for i in 0..n {
+        rows.push(PoseRow {
+            tx: pose.rows.tx[i]
+            ty: pose.rows.ty[i]
+            tz: pose.rows.tz[i]
+            qx: pose.rows.qx[i]
+            qy: pose.rows.qy[i]
+            qz: pose.rows.qz[i]
+            qw: pose.rows.qw[i]
+            sx: pose.rows.sx[i]
+            sy: pose.rows.sy[i]
+            sz: pose.rows.sz[i]
+        })
+    }
+    LocalPose { rows: move rows }
+}
+
+pub fn JointPalette.from_skeleton(skel: Skeleton) -> JointPalette {
+    let n = skel.joint_count()
+    let world_matrices: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(n)
+    let skin_matrices: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(n)
+    let joint_positions: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(n)
+    for _ in 0..n {
+        world_matrices.push(math.Mat4.IDENTITY)
+        skin_matrices.push(math.Mat4.IDENTITY)
+        joint_positions.push(math.Vec3.ZERO)
+    }
+    JointPalette {
+        world_matrices: move world_matrices
+        skin_matrices: move skin_matrices
+        joint_positions: move joint_positions
+    }
+}
+
+pub fn JointPalette.joint_count(p: JointPalette) -> u64 {
+    p.world_matrices.len()
+}
+
+pub fn JointPalette.joint_position(p: JointPalette, i: u64) -> math.Vec3 {
+    p.joint_positions[i]
+}
+
+pub fn JointPalette.clone_palette(p: JointPalette) -> JointPalette {
+    let n = p.world_matrices.len()
+    let world_matrices: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(n)
+    let skin_matrices: Vec<math.Mat4> = Vec.with_capacity<math.Mat4>(n)
+    let joint_positions: Vec<math.Vec3> = Vec.with_capacity<math.Vec3>(n)
+    for i in 0..n {
+        world_matrices.push(p.world_matrices[i])
+        skin_matrices.push(p.skin_matrices[i])
+        joint_positions.push(p.joint_positions[i])
+    }
+    JointPalette {
+        world_matrices: move world_matrices
+        skin_matrices: move skin_matrices
+        joint_positions: move joint_positions
+    }
+}
+
+/// Evaluates world-space transforms (`parent_world * parent_offset[i] * local[i]`) and
+/// `world[i] * ibm[i]` skinning matrices in topological order.
+/// Performs zero heap allocations when `palette` is pre-sized for `skel`.
+@budget(max_heap_allocs: 0)
+pub fn compute_palette(skel: Skeleton, pose: LocalPose, root_world: math.Mat4, mut palette: JointPalette) {
+    let skel_n = std.num.min(
+        skel.rest.len(),
+        std.num.min(skel.parent_offsets.len(), skel.inverse_bind_matrices.len())
+    )
+    let pal_n = std.num.min(
+        palette.world_matrices.len(),
+        std.num.min(palette.skin_matrices.len(), palette.joint_positions.len())
+    )
+    let n = std.num.min(skel_n, std.num.min(pose.rows.len(), pal_n))
+    for i in 0..n {
+        let t = math.Vec3 { x: pose.rows.tx[i], y: pose.rows.ty[i], z: pose.rows.tz[i] }
+        let r = math.Quat { x: pose.rows.qx[i], y: pose.rows.qy[i], z: pose.rows.qz[i], w: pose.rows.qw[i] }.normalize_or_identity()
+        let s = math.Vec3 { x: pose.rows.sx[i], y: pose.rows.sy[i], z: pose.rows.sz[i] }
+        let local = math.Mat4.from_scale_rotation_translation(s, r, t)
+        let offset = skel.parent_offsets[i]
+        let parent = skel.rest.parent[i]
+        let world = if parent < 0 {
+            root_world.mul(offset).mul(local)
+        } else {
+            let pi = parent.to_u64()
+            if pi < i {
+                palette.world_matrices[pi].mul(offset).mul(local)
+            } else {
+                root_world.mul(offset).mul(local)
+            }
+        }
+        palette.world_matrices[i] = world
+        palette.skin_matrices[i] = world.mul(skel.inverse_bind_matrices[i])
+        palette.joint_positions[i] = math.Vec3 { x: world.w_axis.x, y: world.w_axis.y, z: world.w_axis.z }
+    }
+}
