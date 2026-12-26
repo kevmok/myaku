@@ -1,0 +1,654 @@
+// Authoritative 2D physics world: storage, body lifecycle, live edits, checkpoints, and
+// state hashing. The per-tick pipeline lives in solver.blood.
+namespace phys2
+
+/// Buffers rebuilt every substep. They never influence outcomes, so checkpoints and state
+/// hashes skip them; keeping them here lets warmed steps run without heap allocations.
+priv struct StepScratch {
+    places: Vec<Placement>
+    proxies: Vec<Proxy2D>
+    sweep_order: Vec<u32>
+    pairs: Vec<BodyPair>
+    slot_pairs: Vec<SlotPair>
+    contacts: Vec<ContactManifold2D>
+    links: Vec<ContactLink>
+    contact_rows: Vec<ContactRow>
+    joint_rows: Vec<JointRow>
+    pushes: Vec<PushVelocity>
+    islands: Vec<Island>
+}
+
+priv fn scratch_new() -> StepScratch {
+    StepScratch {
+        places: []
+        proxies: []
+        sweep_order: []
+        pairs: []
+        slot_pairs: []
+        contacts: []
+        links: []
+        contact_rows: []
+        joint_rows: []
+        pushes: []
+        islands: []
+    }
+}
+
+pub struct World2D {
+    priv entities: world.EntityAllocator
+    priv index: world.SparseIndex
+    priv bodies: BodyRow.SoA
+    priv colliders: ColliderRow.SoA
+    priv joints: Vec<JointSlot>
+    priv joint_free: Vec<u32>
+    /// Last substep's manifolds sorted by body slots; they carry warm-start impulses.
+    priv contacts: Vec<ContactManifold2D>
+    priv config: WorldConfig2D
+    priv tick: u64
+    /// Authoritative random stream for gameplay built on this world.
+    pub rng: core.SeededRng
+    /// Turns on the causal ledger. Diagnostic only: it never changes the simulation.
+    pub record_causal: bool
+    priv ledger: CausalLedger
+    priv events: Vec<PhysicsEvent2D>
+    priv event_seq: u32
+    priv scratch: StepScratch
+}
+
+pub fn World2D.new(config: WorldConfig2D) -> World2D {
+    World2D.with_capacity(config, 0)
+}
+
+pub fn World2D.with_capacity(config: WorldConfig2D, bodies: u64) -> World2D {
+    World2D {
+        entities: world.EntityAllocator.with_capacity(bodies)
+        index: world.SparseIndex.with_capacity(bodies)
+        bodies: BodyRow.SoA.with_capacity(bodies)
+        colliders: ColliderRow.SoA.with_capacity(bodies)
+        joints: []
+        joint_free: []
+        contacts: []
+        config: sane_config(config)
+        tick: 0
+        rng: core.SeededRng.from_seed(config.seed)
+        record_causal: false
+        ledger: ledger_new(config.causal_capacity)
+        events: []
+        event_seq: 0
+        scratch: scratch_new()
+    }
+}
+
+priv fn or_zero(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+/// Clamps settings that would otherwise divide by zero or feed NaN into the solver.
+priv fn sane_config(c: WorldConfig2D) -> WorldConfig2D {
+    WorldConfig2D {
+        gravity_x: if c.gravity_x.is_finite() { c.gravity_x } else { 0.0 }
+        gravity_y: if c.gravity_y.is_finite() { c.gravity_y } else { 0.0 }
+        tick_rate_hz: if c.tick_rate_hz == 0 { core.DEFAULT_TICK_RATE_HZ } else { c.tick_rate_hz }
+        substeps: if c.substeps < 1 { 1 } else if c.substeps > 4 { 4 } else { c.substeps }
+        velocity_iterations: if c.velocity_iterations == 0 { 1 } else { c.velocity_iterations }
+        restitution_threshold: or_zero(c.restitution_threshold)
+        penetration_slop: or_zero(c.penetration_slop)
+        correction_rate: std.f32.min(or_zero(c.correction_rate), 1.0)
+        max_correction_speed: or_zero(c.max_correction_speed)
+        sleep_linear_speed: or_zero(c.sleep_linear_speed)
+        sleep_angular_speed: or_zero(c.sleep_angular_speed)
+        sleep_time_threshold: or_zero(c.sleep_time_threshold)
+        impact_speed_threshold: or_zero(c.impact_speed_threshold)
+        ..c
+    }
+}
+
+pub fn World2D.config(w: World2D) -> WorldConfig2D {
+    w.config.clone()
+}
+
+/// Replaces the solver settings and wakes everything. The random stream and the causal
+/// ring keep their current state.
+pub fn World2D.set_config(mut w: World2D, config: WorldConfig2D) {
+    w.config = WorldConfig2D { seed: w.config.seed, causal_capacity: w.config.causal_capacity, ..sane_config(config) }
+    wake_all(mut w)
+}
+
+pub fn World2D.set_gravity(mut w: World2D, x: f32, y: f32) {
+    w.set_config(WorldConfig2D { gravity_x: x, gravity_y: y, ..w.config })
+}
+
+pub fn World2D.tick(w: World2D) -> u64 {
+    w.tick
+}
+
+/// Fixed duration of one `step`, in seconds.
+pub fn World2D.dt(w: World2D) -> f32 {
+    1.0 / w.config.tick_rate_hz.to_f32()
+}
+
+/// Events emitted by the most recent `step`, in occurrence order.
+pub fn World2D.events(w: World2D) -> [PhysicsEvent2D] {
+    w.events.view_of()
+}
+
+/// Touching pairs from the most recent `step`, ordered by body slots.
+pub fn World2D.contacts(w: World2D) -> [ContactManifold2D] {
+    w.contacts.view_of()
+}
+
+priv fn invert(v: f32) -> f32 {
+    if v > 0.0 { 1.0 / v } else { 0.0 }
+}
+
+/// Inverse mass and inverse inertia about the body origin.
+priv fn inverse_mass(kind: BodyKind, shape: Shape2D, density: f32, fixed_rotation: bool) -> (f32, f32) {
+    if kind != .Dynamic {
+        return (0.0, 0.0)
+    }
+    let (mass, inertia) = match shape {
+        .Circle { radius } => {
+            let m = density * PI * radius * radius
+            (m, 0.5 * m * radius * radius)
+        }
+        .Box { half_w, half_h } => {
+            let m = density * 4.0 * half_w * half_h
+            (m, m * (half_w * half_w + half_h * half_h) / 3.0)
+        }
+        .Segment { .. } => (0.0f32, 0.0f32)
+    }
+    (invert(mass), if fixed_rotation { 0.0 } else { invert(inertia) })
+}
+
+priv fn body_problem(def: BodyDef2D) -> Option<str> {
+    if !shape_is_valid(def.shape) {
+        return .Some("shape dimensions must be finite and positive")
+    }
+    if def.shape is .Segment { .. } && def.kind == .Dynamic {
+        return .Some("segments have no mass; use a static or kinematic body")
+    }
+    if def.material is .Some(m) && !material_is_valid(m) {
+        return .Some("material needs friction >= 0, restitution in 0..=1, and density > 0")
+    }
+    let finite = def.x.is_finite() && def.y.is_finite() && def.angle.is_finite()
+        && def.vel_x.is_finite() && def.vel_y.is_finite() && def.ang_vel.is_finite()
+    if !finite {
+        return .Some("pose and velocity must be finite")
+    }
+    if !(def.linear_damping >= 0.0 && def.linear_damping.is_finite()
+        && def.angular_damping >= 0.0 && def.angular_damping.is_finite()) {
+        return .Some("damping must be finite and non-negative")
+    }
+    .None
+}
+
+pub fn World2D.spawn_body(mut w: World2D, def: BodyDef2D) -> core.EntityId fails { InvalidBody2D } {
+    if body_problem(def) is .Some(reason) {
+        fail InvalidBody2D { reason: reason.clone() }
+    }
+    let material = def.material ?? def.surface.material()
+    let (inv_mass, inv_inertia) = inverse_mass(def.kind, def.shape, material.density, def.fixed_rotation)
+    let id = w.entities.spawn()
+    let inserted = w.index.insert(id, w.bodies.len())
+    assert inserted
+    let angle = wrap_angle(def.angle)
+    w.bodies.push(BodyRow {
+        pos_x: def.x
+        pos_y: def.y
+        prev_pos_x: def.x
+        prev_pos_y: def.y
+        angle
+        prev_angle: angle
+        vel_x: if def.kind == .Static { 0.0 } else { def.vel_x }
+        vel_y: if def.kind == .Static { 0.0 } else { def.vel_y }
+        ang_vel: if def.kind == .Static { 0.0 } else { def.ang_vel }
+        force_x: 0.0
+        force_y: 0.0
+        torque: 0.0
+        inv_mass
+        inv_inertia
+        linear_damping: def.linear_damping
+        angular_damping: def.angular_damping
+        friction: material.friction
+        restitution: material.restitution
+        sleeping_flag: false
+        sleep_timer: 0.0
+    })
+    w.colliders.push(ColliderRow {
+        entity: id
+        kind: def.kind
+        shape: def.shape
+        surface: def.surface
+        density: material.density
+        layer: def.layer
+        mask: def.mask
+        sensor: def.sensor
+        fixed_rotation: def.fixed_rotation
+        can_sleep: def.can_sleep
+    })
+    id
+}
+
+/// Removes a body and its joints, and wakes whatever was resting on it. Its contacts end
+/// with `ContactEnded` events on the next step.
+pub fn World2D.remove_body(mut w: World2D, id: core.EntityId) -> bool {
+    if !w.contains(id) {
+        return false
+    }
+    wake_neighbors(mut w, id)
+    remove_joints_of(mut w, id)
+    let .Some((at, _)) = w.index.remove_swap(id) else {
+        return false
+    }
+    let in_step = (try w.bodies.swap_remove(at)).is_ok() && (try w.colliders.swap_remove(at)).is_ok()
+    assert in_step
+    w.entities.despawn(id)
+}
+
+pub fn World2D.contains(w: World2D, id: core.EntityId) -> bool {
+    w.index.lookup(id) is .Some(_)
+}
+
+pub fn World2D.body_count(w: World2D) -> u64 {
+    w.bodies.len()
+}
+
+/// Live body IDs in ascending slot order.
+pub fn World2D.body_ids(w: World2D) -> Vec<core.EntityId> {
+    w.entities.alive_ids()
+}
+
+pub fn World2D.body(w: World2D, id: core.EntityId) -> Option<Body2D> {
+    let .Some(i) = w.index.lookup(id) else {
+        return .None
+    }
+    let b = w.bodies.view_of()
+    let c = w.colliders.view_of()
+    .Some(Body2D {
+        id
+        kind: c.kind[i]
+        shape: c.shape[i]
+        surface: c.surface[i]
+        material: Material2D { friction: b.friction[i], restitution: b.restitution[i], density: c.density[i] }
+        pose: Pose2D { x: b.pos_x[i], y: b.pos_y[i], angle: b.angle[i] }
+        vel_x: b.vel_x[i]
+        vel_y: b.vel_y[i]
+        ang_vel: b.ang_vel[i]
+        mass: if b.inv_mass[i] > 0.0 { 1.0 / b.inv_mass[i] } else { 0.0 }
+        layer: c.layer[i]
+        mask: c.mask[i]
+        sensor: c.sensor[i]
+        sleeping: b.sleeping_flag[i]
+    })
+}
+
+/// Render pose between the previous tick (`alpha` 0) and the current one (`alpha` 1),
+/// turning through the shorter arc.
+pub fn World2D.body_pose_interpolated(w: World2D, id: core.EntityId, alpha: f32) -> Option<Pose2D> {
+    let .Some(i) = w.index.lookup(id) else {
+        return .None
+    }
+    let t = if alpha.is_finite() { clamp_f32(alpha, 0.0, 1.0) } else { 1.0 }
+    let b = w.bodies.view_of()
+    .Some(Pose2D {
+        x: b.prev_pos_x[i] + (b.pos_x[i] - b.prev_pos_x[i]) * t
+        y: b.prev_pos_y[i] + (b.pos_y[i] - b.prev_pos_y[i]) * t
+        angle: wrap_angle(b.prev_angle[i] + wrap_angle(b.angle[i] - b.prev_angle[i]) * t)
+    })
+}
+
+/// Wakes a sleeping body and restarts its rest timer.
+pub fn World2D.wake(mut w: World2D, id: core.EntityId) -> bool {
+    let .Some(i) = w.index.lookup(id) else {
+        return false
+    }
+    let b = w.bodies.view_of_mut()
+    b.sleeping_flag[i] = false
+    b.sleep_timer[i] = 0.0
+    true
+}
+
+priv fn wake_all(mut w: World2D) {
+    let n = w.bodies.len()
+    let b = w.bodies.view_of_mut()
+    for i in 0..n {
+        b.sleeping_flag[i] = false
+        b.sleep_timer[i] = 0.0
+    }
+}
+
+/// Wakes every body in contact with `id` or attached to it by a spring.
+priv fn wake_neighbors(mut w: World2D, id: core.EntityId) {
+    for i in 0..w.contacts.len() {
+        let c = w.contacts[i]
+        if c.body_a == id {
+            let _ = w.wake(c.body_b)
+        } else if c.body_b == id {
+            let _ = w.wake(c.body_a)
+        }
+    }
+    for at in 0..w.joints.len() {
+        if w.joints[at].alive && joint_touches(w.joints[at].joint, id) {
+            wake_joint_bodies(mut w, w.joints[at].joint)
+        }
+    }
+}
+
+/// Changes velocity by `impulse / mass` at the center of mass. Dynamic bodies only.
+pub fn World2D.apply_impulse(mut w: World2D, id: core.EntityId, impulse_x: f32, impulse_y: f32) -> bool {
+    apply_impulse_about(mut w, id, impulse_x, impulse_y, 0.0)
+}
+
+/// Applies an impulse at a world point, adding spin when it is off-center.
+pub fn World2D.apply_impulse_at(
+    mut w: World2D
+    id: core.EntityId
+    impulse_x: f32
+    impulse_y: f32
+    world_x: f32
+    world_y: f32
+) -> bool {
+    let .Some(b) = w.body(id) else {
+        return false
+    }
+    let turn = (world_x - b.pose.x) * impulse_y - (world_y - b.pose.y) * impulse_x
+    apply_impulse_about(mut w, id, impulse_x, impulse_y, turn)
+}
+
+priv fn apply_impulse_about(mut w: World2D, id: core.EntityId, px: f32, py: f32, turn: f32) -> bool {
+    let .Some(i) = w.index.lookup(id) else {
+        return false
+    }
+    let b = w.bodies.view_of()
+    if b.inv_mass[i] == 0.0 || !px.is_finite() || !py.is_finite() || !turn.is_finite() {
+        return false
+    }
+    let next_x = b.vel_x[i] + px * b.inv_mass[i]
+    let next_y = b.vel_y[i] + py * b.inv_mass[i]
+    let next_w = b.ang_vel[i] + turn * b.inv_inertia[i]
+    write_velocity(mut w, id, i, next_x, next_y, next_w)
+    true
+}
+
+/// Overwrites velocity, recorded as a user impulse. Static bodies refuse.
+pub fn World2D.set_velocity(mut w: World2D, id: core.EntityId, vel_x: f32, vel_y: f32, ang_vel: f32) -> bool {
+    let .Some(i) = w.index.lookup(id) else {
+        return false
+    }
+    if !vel_x.is_finite() || !vel_y.is_finite() || !ang_vel.is_finite() {
+        return false
+    }
+    if w.colliders.view_of().kind[i] == .Static {
+        return false
+    }
+    write_velocity(mut w, id, i, vel_x, vel_y, ang_vel)
+    true
+}
+
+priv fn write_velocity(mut w: World2D, id: core.EntityId, i: u64, vel_x: f32, vel_y: f32, ang_vel: f32) {
+    let b = w.bodies.view_of_mut()
+    let dx = vel_x - b.vel_x[i]
+    let dy = vel_y - b.vel_y[i]
+    let dw = ang_vel - b.ang_vel[i]
+    b.vel_x[i] = vel_x
+    b.vel_y[i] = vel_y
+    b.ang_vel[i] = ang_vel
+    b.sleeping_flag[i] = false
+    b.sleep_timer[i] = 0.0
+    if w.record_causal {
+        ledger_note(mut w.ledger, w.tick, id, .UserImpulse, dx, dy, dw)
+    }
+}
+
+/// Queues a force and torque applied over the next tick, then cleared. Dynamic bodies only.
+pub fn World2D.apply_force(mut w: World2D, id: core.EntityId, force_x: f32, force_y: f32, torque: f32) -> bool {
+    let .Some(i) = w.index.lookup(id) else {
+        return false
+    }
+    let b = w.bodies.view_of_mut()
+    if b.inv_mass[i] == 0.0 || !force_x.is_finite() || !force_y.is_finite() || !torque.is_finite() {
+        return false
+    }
+    b.force_x[i] += force_x
+    b.force_y[i] += force_y
+    b.torque[i] += torque
+    b.sleeping_flag[i] = false
+    b.sleep_timer[i] = 0.0
+    true
+}
+
+/// Teleports a body. Interpolation restarts at the new pose instead of streaking to it.
+pub fn World2D.set_pose(mut w: World2D, id: core.EntityId, pose: Pose2D) -> bool {
+    let .Some(i) = w.index.lookup(id) else {
+        return false
+    }
+    if !pose.x.is_finite() || !pose.y.is_finite() || !pose.angle.is_finite() {
+        return false
+    }
+    wake_neighbors(mut w, id)
+    let b = w.bodies.view_of_mut()
+    let angle = wrap_angle(pose.angle)
+    b.pos_x[i] = pose.x
+    b.pos_y[i] = pose.y
+    b.angle[i] = angle
+    b.prev_pos_x[i] = pose.x
+    b.prev_pos_y[i] = pose.y
+    b.prev_angle[i] = angle
+    b.sleeping_flag[i] = false
+    b.sleep_timer[i] = 0.0
+    true
+}
+
+/// Swaps the surface and material together. Pass `.None` to use the surface preset.
+pub fn World2D.set_surface(
+    mut w: World2D
+    id: core.EntityId
+    surface: SurfaceKind
+    material: Option<Material2D>
+) -> bool {
+    let .Some(i) = w.index.lookup(id) else {
+        return false
+    }
+    let m = material ?? surface.material()
+    if !material_is_valid(m) {
+        return false
+    }
+    let c = w.colliders.view_of_mut()
+    c.surface[i] = surface
+    c.density[i] = m.density
+    let b = w.bodies.view_of_mut()
+    b.friction[i] = m.friction
+    b.restitution[i] = m.restitution
+    refresh_mass(mut w, i)
+    wake_neighbors(mut w, id)
+    w.wake(id)
+}
+
+pub fn World2D.set_shape(mut w: World2D, id: core.EntityId, shape: Shape2D) -> bool {
+    let .Some(i) = w.index.lookup(id) else {
+        return false
+    }
+    let c = w.colliders.view_of_mut()
+    if !shape_is_valid(shape) || (shape is .Segment { .. } && c.kind[i] == .Dynamic) {
+        return false
+    }
+    c.shape[i] = shape
+    refresh_mass(mut w, i)
+    wake_neighbors(mut w, id)
+    w.wake(id)
+}
+
+priv fn refresh_mass(mut w: World2D, i: u64) {
+    let c = w.colliders.view_of()
+    let (inv_mass, inv_inertia) = inverse_mass(c.kind[i], c.shape[i], c.density[i], c.fixed_rotation[i])
+    let b = w.bodies.view_of_mut()
+    b.inv_mass[i] = inv_mass
+    b.inv_inertia[i] = inv_inertia
+}
+
+/// Complete authoritative copy: stepping it matches stepping the original bit for bit.
+/// Events, the causal ring, and scratch buffers start empty.
+pub fn World2D.clone_checkpoint(w: World2D) -> World2D {
+    World2D {
+        entities: w.entities.clone_checkpoint()
+        index: w.index.clone_checkpoint()
+        bodies: w.bodies.clone()
+        colliders: w.colliders.clone()
+        joints: w.joints.clone()
+        joint_free: w.joint_free.clone()
+        contacts: w.contacts.clone()
+        config: w.config.clone()
+        tick: w.tick
+        rng: w.rng
+        record_causal: w.record_causal
+        ledger: ledger_new(w.ledger.capacity)
+        events: []
+        event_seq: 0
+        scratch: scratch_new()
+    }
+}
+
+/// Hash of all authoritative state. Presentation and diagnostic state is excluded.
+pub fn World2D.state_hash(w: World2D) -> u64 {
+    let h = hash_u64(FNV_OFFSET_BASIS, w.tick)
+    h = hash_u64(h, w.rng.state)
+    h = hash_u64(h, w.entities.state_hash())
+    h = hash_u64(h, w.index.state_hash())
+    h = hash_config(h, w.config)
+    h = hash_bodies(h, w.bodies)
+    h = hash_colliders(h, w.colliders)
+    h = hash_joints(h, w.joints, w.joint_free)
+    hash_contacts(h, w.contacts)
+}
+
+priv fn hash_config(hash: u64, c: WorldConfig2D) -> u64 {
+    let h = hash_u32(hash, c.tick_rate_hz)
+    h = hash_u32(h, c.substeps)
+    h = hash_u32(h, c.velocity_iterations)
+    h = hash_bool(h, c.sleep_enabled)
+    let fields = [
+        c.gravity_x
+        c.gravity_y
+        c.restitution_threshold
+        c.penetration_slop
+        c.correction_rate
+        c.max_correction_speed
+        c.sleep_linear_speed
+        c.sleep_angular_speed
+        c.sleep_time_threshold
+        c.impact_speed_threshold
+    ]
+    for v in fields {
+        h = hash_f32(h, v)
+    }
+    h
+}
+
+priv fn hash_bodies(hash: u64, bodies: BodyRow.SoA) -> u64 {
+    let n = bodies.len()
+    let b = bodies.view_of()
+    let h = hash_u64(hash, n)
+    for i in 0..n {
+        h = hash_f32(h, b.pos_x[i])
+        h = hash_f32(h, b.pos_y[i])
+        h = hash_f32(h, b.prev_pos_x[i])
+        h = hash_f32(h, b.prev_pos_y[i])
+        h = hash_f32(h, b.angle[i])
+        h = hash_f32(h, b.prev_angle[i])
+        h = hash_f32(h, b.vel_x[i])
+        h = hash_f32(h, b.vel_y[i])
+        h = hash_f32(h, b.ang_vel[i])
+        h = hash_f32(h, b.force_x[i])
+        h = hash_f32(h, b.force_y[i])
+        h = hash_f32(h, b.torque[i])
+        h = hash_f32(h, b.inv_mass[i])
+        h = hash_f32(h, b.inv_inertia[i])
+        h = hash_f32(h, b.linear_damping[i])
+        h = hash_f32(h, b.angular_damping[i])
+        h = hash_f32(h, b.friction[i])
+        h = hash_f32(h, b.restitution[i])
+        h = hash_bool(h, b.sleeping_flag[i])
+        h = hash_f32(h, b.sleep_timer[i])
+    }
+    h
+}
+
+priv fn hash_shape(hash: u64, shape: Shape2D) -> u64 {
+    match shape {
+        .Circle { radius } => hash_f32(hash_u32(hash, 0), radius)
+        .Box { half_w, half_h } => hash_f32(hash_f32(hash_u32(hash, 1), half_w), half_h)
+        .Segment { ax, ay, bx, by } => {
+            let h = hash_f32(hash_f32(hash_u32(hash, 2), ax), ay)
+            hash_f32(hash_f32(h, bx), by)
+        }
+    }
+}
+
+priv fn hash_colliders(hash: u64, colliders: ColliderRow.SoA) -> u64 {
+    let n = colliders.len()
+    let c = colliders.view_of()
+    let h = hash_u64(hash, n)
+    for i in 0..n {
+        h = hash_id(h, c.entity[i])
+        h = hash_u32(h, match c.kind[i] { .Dynamic => 0, .Static => 1, .Kinematic => 2 })
+        h = hash_shape(h, c.shape[i])
+        h = hash_u32(h, match c.surface[i] { .Wood => 0, .Metal => 1, .Glass => 2, .Felt => 3, .Stone => 4 })
+        h = hash_f32(h, c.density[i])
+        h = hash_u32(h, c.layer[i])
+        h = hash_u32(h, c.mask[i])
+        h = hash_bool(h, c.sensor[i])
+        h = hash_bool(h, c.fixed_rotation[i])
+        h = hash_bool(h, c.can_sleep[i])
+    }
+    h
+}
+
+priv fn hash_joints(hash: u64, joints: Vec<JointSlot>, free: Vec<u32>) -> u64 {
+    let h = hash_u64(hash, joints.len())
+    for j in joints {
+        h = hash_u32(h, j.gen)
+        h = hash_bool(h, j.alive)
+        // A freed slot's old payload can never be read again.
+        if !j.alive {
+            continue
+        }
+        h = hash_f32(hash_f32(h, j.impulse_x), j.impulse_y)
+        match j.joint {
+            .Spring(s) => {
+                h = hash_id(hash_u32(h, 0), s.body_a)
+                h = hash_id(h, s.body_b ?? core.EntityId.invalid())
+                for v in [s.anchor_ax, s.anchor_ay, s.anchor_bx, s.anchor_by, s.rest_length, s.stiffness, s.damping] {
+                    h = hash_f32(h, v)
+                }
+            }
+            .Grab(g) => {
+                h = hash_id(hash_u32(h, 1), g.body)
+                for v in [g.local_x, g.local_y, g.target_x, g.target_y, g.stiffness, g.damping, g.max_force] {
+                    h = hash_f32(h, v)
+                }
+            }
+        }
+    }
+    h = hash_u64(h, free.len())
+    for slot in free {
+        h = hash_u32(h, slot)
+    }
+    h
+}
+
+priv fn hash_contacts(hash: u64, contacts: Vec<ContactManifold2D>) -> u64 {
+    let h = hash_u64(hash, contacts.len())
+    for c in contacts {
+        h = hash_id(hash_id(h, c.body_a), c.body_b)
+        h = hash_bool(h, c.sensor)
+        h = hash_u32(h, c.count)
+        for i in 0..c.count.to_u64() {
+            let p = c.points[i]
+            h = hash_u32(h, p.feature_id)
+            for v in [p.world_x, p.world_y, p.normal_x, p.normal_y, p.penetration, p.normal_impulse, p.tangent_impulse] {
+                h = hash_f32(h, v)
+            }
+        }
+    }
+    h
+}

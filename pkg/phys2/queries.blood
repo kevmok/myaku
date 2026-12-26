@@ -1,0 +1,681 @@
+// Read-only spatial queries with deterministic tie-breaking by smallest entity slot.
+//
+// Every query reduces to one question about the Minkowski difference of two shapes: a
+// convex core of at most eight vertices, rounded by the circles' radii. Rays are casts of
+// a point, picks are distances to a point, and overlaps are penetration tests, so they all
+// share the same boundary rules. The arithmetic is f64 and relative to the query origin.
+//
+// Boundary rules: a blocking hit must enter a shape's interior. Tangent rays, rays sliding
+// along a face, and casts that start inside report no hit. Segments have no interior;
+// crossing one from either side blocks, endpoints included.
+namespace phys2
+
+@derive(Copy)
+pub struct RaycastHit2D {
+    pub body: core.EntityId
+    /// Fraction of the ray in 0..=1.
+    pub t: f32
+    pub x: f32
+    pub y: f32
+    pub normal_x: f32
+    pub normal_y: f32
+}
+
+/// Closed interval of the ray inside one body, sensors and tangents included.
+@derive(Copy)
+pub struct RaySpan2D {
+    pub body: core.EntityId
+    pub t_enter: f32
+    pub t_exit: f32
+    /// `.None` when the ray starts inside the body.
+    pub enter_normal: Option<(f32, f32)>
+    pub sensor: bool
+}
+
+@derive(Copy)
+pub struct SweepHit2D {
+    pub body: core.EntityId
+    pub t: f32
+    /// Displacement that stops `skin` short of the surface, measured along its normal.
+    pub safe_dx: f32
+    pub safe_dy: f32
+    pub normal_x: f32
+    pub normal_y: f32
+}
+
+@derive(Copy)
+pub struct PickOptions2D {
+    pub include_sensors: bool = false
+    /// Extra reach in meters, for picking thin segments or helping touch input.
+    pub tolerance: f32 = 0.0
+}
+
+/// Slack relative to the shapes' size that absorbs the f32 rounding of rotated corners.
+priv const RELATIVE_SLACK: f64 = 2.5e-7
+priv const TIE: f64 = 1e-12
+
+/// Convex core with counter-clockwise vertices, rounded by `r`.
+priv struct Core {
+    n: u64
+    x: [f64; 8]
+    y: [f64; 8]
+    r: f64
+}
+
+/// Where a line meets a core. `blocks` is false for tangents and faces grazed edge-on.
+@derive(Copy)
+priv struct Crossing {
+    enter: f64
+    exit: f64
+    nx: f64
+    ny: f64
+    blocks: bool
+}
+
+/// `shape` rotated by `(c, s)`, offset by `(ox, oy)`, and mirrored through the origin when
+/// `sign` is -1.
+priv fn core_of(shape: Shape2D, c: f64, s: f64, ox: f64, oy: f64, sign: f64) -> Core {
+    let out = Core { n: 1, x: [0.0; 8], y: [0.0; 8], r: 0.0 }
+    match shape {
+        .Circle { radius } => {
+            out.r = radius.to_f64()
+        }
+        .Box { half_w, half_h } => {
+            let w = half_w.to_f64()
+            let h = half_h.to_f64()
+            out.n = 4
+            out.x = [-w, w, w, -w, 0.0, 0.0, 0.0, 0.0]
+            out.y = [-h, -h, h, h, 0.0, 0.0, 0.0, 0.0]
+        }
+        .Segment { ax, ay, bx, by } => {
+            // A zero-length segment is a point.
+            out.n = if ax == bx && ay == by { 1 } else { 2 }
+            out.x[0] = ax.to_f64()
+            out.y[0] = ay.to_f64()
+            out.x[1] = bx.to_f64()
+            out.y[1] = by.to_f64()
+        }
+    }
+    for i in 0..out.n {
+        let x = out.x[i]
+        let y = out.y[i]
+        out.x[i] = ox + sign * (c * x - s * y)
+        out.y[i] = oy + sign * (s * x + c * y)
+    }
+    out
+}
+
+/// Radius of the circle about the body origin that contains `shape`.
+priv fn reach_of(shape: Shape2D) -> f64 {
+    match shape {
+        .Circle { radius } => radius.to_f64()
+        .Box { half_w, half_h } => length(half_w.to_f64(), half_h.to_f64())
+        .Segment { ax, ay, bx, by } => {
+            std.f64.max(length(ax.to_f64(), ay.to_f64()), length(bx.to_f64(), by.to_f64()))
+        }
+    }
+}
+
+priv fn length(x: f64, y: f64) -> f64 {
+    (x * x + y * y).sqrt()
+}
+
+priv fn cross(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    ax * by - ay * bx
+}
+
+priv fn lowest_vertex(k: Core) -> u64 {
+    let best: u64 = 0
+    for i in 1..k.n {
+        if k.y[i] < k.y[best] || (k.y[i] == k.y[best] && k.x[i] < k.x[best]) {
+            best = i
+        }
+    }
+    best
+}
+
+/// Edge `step` of `k` counting from vertex `start`.
+priv fn edge_from(k: Core, start: u64, step: u64) -> (f64, f64) {
+    let i = (start + step) % k.n
+    let j = (start + step + 1) % k.n
+    (k.x[j] - k.x[i], k.y[j] - k.y[i])
+}
+
+/// Orders edge directions by angle in [0, 2pi). `.Equal` means parallel and same-facing.
+priv fn compare_angles(ax: f64, ay: f64, bx: f64, by: f64) -> Ordering {
+    let upper_a = ay > 0.0 || (ay == 0.0 && ax >= 0.0)
+    let upper_b = by > 0.0 || (by == 0.0 && bx >= 0.0)
+    if upper_a != upper_b {
+        return if upper_a { .Less } else { .Greater }
+    }
+    let turn = cross(ax, ay, bx, by)
+    if turn > 0.0 { .Less } else if turn < 0.0 { .Greater } else { .Equal }
+}
+
+/// Minkowski sum by merging both edge loops in angular order from their lowest vertices.
+priv fn add_cores(a: Core, b: Core) -> Core {
+    let sa = lowest_vertex(a)
+    let sb = lowest_vertex(b)
+    let edges_a = if a.n > 1 { a.n } else { 0 }
+    let edges_b = if b.n > 1 { b.n } else { 0 }
+    let out = Core { n: 0, x: [0.0; 8], y: [0.0; 8], r: a.r + b.r }
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        out.x[out.n] = a.x[(sa + i) % a.n] + b.x[(sb + j) % b.n]
+        out.y[out.n] = a.y[(sa + i) % a.n] + b.y[(sb + j) % b.n]
+        out.n += 1
+        let order = if i >= edges_a {
+            Ordering.Greater
+        } else if j >= edges_b {
+            Ordering.Less
+        } else {
+            let (ax, ay) = edge_from(a, sa, i)
+            let (bx, by) = edge_from(b, sb, j)
+            compare_angles(ax, ay, bx, by)
+        }
+        if order != .Greater {
+            i += 1
+        }
+        if order != .Less {
+            j += 1
+        }
+        if i >= edges_a && j >= edges_b {
+            break
+        }
+    }
+    out
+}
+
+/// Target shape at `rel` minus the moving shape at the origin: the moving shape touches the
+/// target exactly when the origin touches this core.
+priv fn difference(moving: Shape2D, mc: f64, ms: f64, target: Shape2D, tc: f64, ts: f64, rx: f64, ry: f64) -> Core {
+    add_cores(core_of(target, tc, ts, rx, ry, 1.0), core_of(moving, mc, ms, 0.0, 0.0, -1.0))
+}
+
+/// Closest boundary point to `(px, py)` and the signed distance, negative inside.
+priv fn closest_on_core(k: Core, px: f64, py: f64) -> (f64, f64, f64) {
+    let best_x = k.x[0]
+    let best_y = k.y[0]
+    let best = length(px - best_x, py - best_y)
+    let inside = k.n > 2
+    for i in 0..k.n {
+        let j = (i + 1) % k.n
+        let ex = k.x[j] - k.x[i]
+        let ey = k.y[j] - k.y[i]
+        let dx = px - k.x[i]
+        let dy = py - k.y[i]
+        let len2 = ex * ex + ey * ey
+        if len2 == 0.0 {
+            continue
+        }
+        if cross(ex, ey, dx, dy) <= 0.0 {
+            inside = false
+        }
+        let u = std.f64.clamp((dx * ex + dy * ey) / len2, 0.0, 1.0)
+        let qx = k.x[i] + u * ex
+        let qy = k.y[i] + u * ey
+        let d = length(px - qx, py - qy)
+        if d < best {
+            best = d
+            best_x = qx
+            best_y = qy
+        }
+    }
+    (best_x, best_y, if inside { -best } else { best })
+}
+
+/// Narrows `[lo, hi]` to where `t * speed <= room`. Returns false once nothing is left.
+priv fn clip_line(mut lo: f64, mut hi: f64, speed: f64, room: f64) -> bool {
+    if speed == 0.0 {
+        return room >= 0.0
+    }
+    let t = room / speed
+    if speed < 0.0 {
+        lo = std.f64.max(lo, t)
+    } else {
+        hi = std.f64.min(hi, t)
+    }
+    lo <= hi
+}
+
+/// Intersects the line `t * (dx, dy)` with the rounded core. `slack` is an absolute length.
+priv fn cross_core(k: Core, dx: f64, dy: f64, slack: f64) -> Option<Crossing> {
+    if k.r > 0.0 {
+        cross_rounded(k, dx, dy)
+    } else if k.n > 2 {
+        cross_polygon(k, dx, dy, slack)
+    } else {
+        cross_segment(k, dx, dy)
+    }
+}
+
+priv fn cross_polygon(k: Core, dx: f64, dy: f64, slack: f64) -> Option<Crossing> {
+    let speed = length(dx, dy)
+    let enter = -std.f64.MAX
+    let exit = std.f64.MAX
+    let nx: f64 = 0.0
+    let ny: f64 = 0.0
+    let grazes = false
+    for i in 0..k.n {
+        let j = (i + 1) % k.n
+        let ex = k.x[j] - k.x[i]
+        let ey = k.y[j] - k.y[i]
+        let len = length(ex, ey)
+        if len == 0.0 {
+            continue
+        }
+        let ox = ey / len
+        let oy = -ex / len
+        let closing = ox * dx + oy * dy
+        let room = ox * k.x[i] + oy * k.y[i]
+        if closing.abs() <= TIE * speed {
+            if room < -slack {
+                return .None
+            }
+            grazes = grazes || room <= slack
+            continue
+        }
+        let t = room / closing
+        if closing > 0.0 {
+            exit = std.f64.min(exit, t)
+        } else if t > enter + TIE || (t >= enter - TIE && oy.abs() > ny.abs()) {
+            // Simultaneous faces at a corner resolve to the most vertical normal.
+            enter = std.f64.max(enter, t)
+            nx = ox
+            ny = oy
+        }
+    }
+    let chord = (exit - enter) * speed
+    if chord < -slack {
+        return .None
+    }
+    .Some(Crossing { enter, exit: std.f64.max(exit, enter), nx, ny, blocks: !grazes && chord > slack })
+}
+
+/// Point or segment cores with no rounding.
+priv fn cross_segment(k: Core, dx: f64, dy: f64) -> Option<Crossing> {
+    let last = k.n - 1
+    let ex = k.x[last] - k.x[0]
+    let ey = k.y[last] - k.y[0]
+    let speed2 = dx * dx + dy * dy
+    let turn = cross(dx, dy, ex, ey)
+    let offset = cross(k.x[0], k.y[0], dx, dy)
+    if turn == 0.0 {
+        // Parallel, or a single point: only a collinear line touches it, edge-on.
+        if offset != 0.0 {
+            return .None
+        }
+        let t0 = (k.x[0] * dx + k.y[0] * dy) / speed2
+        let t1 = (k.x[last] * dx + k.y[last] * dy) / speed2
+        let speed = speed2.sqrt()
+        return .Some(Crossing {
+            enter: std.f64.min(t0, t1)
+            exit: std.f64.max(t0, t1)
+            nx: -dx / speed
+            ny: -dy / speed
+            blocks: false
+        })
+    }
+    // A hair of slack at the endpoints keeps shared seams between platforms watertight.
+    let u = offset / turn
+    if u < -1e-9 || u > 1.0 + 1e-9 {
+        return .None
+    }
+    let t = cross(k.x[0], k.y[0], ex, ey) / turn
+    let len = length(ex, ey)
+    let side = if ey * dx - ex * dy > 0.0 { -1.0f64 } else { 1.0f64 }
+    .Some(Crossing { enter: t, exit: t, nx: side * ey / len, ny: -side * ex / len, blocks: true })
+}
+
+/// The boundary of a rounded core lies on its vertex discs and offset edges, so the line's
+/// extent is the union of its extents through those pieces.
+priv fn cross_rounded(k: Core, dx: f64, dy: f64) -> Option<Crossing> {
+    let speed2 = dx * dx + dy * dy
+    let enter = std.f64.MAX
+    let exit = -std.f64.MAX
+    for i in 0..k.n {
+        let toward = k.x[i] * dx + k.y[i] * dy
+        let disc = toward * toward - speed2 * (k.x[i] * k.x[i] + k.y[i] * k.y[i] - k.r * k.r)
+        if disc >= 0.0 {
+            let root = disc.sqrt()
+            enter = std.f64.min(enter, (toward - root) / speed2)
+            exit = std.f64.max(exit, (toward + root) / speed2)
+        }
+        let j = (i + 1) % k.n
+        let ex = k.x[j] - k.x[i]
+        let ey = k.y[j] - k.y[i]
+        let len = length(ex, ey)
+        if len == 0.0 {
+            continue
+        }
+        let tx = ex / len
+        let ty = ey / len
+        let along = tx * dx + ty * dy
+        let away = ty * dx - tx * dy
+        let base = ty * k.x[i] - tx * k.y[i]
+        let lo = -std.f64.MAX
+        let hi = std.f64.MAX
+        let start = tx * k.x[i] + ty * k.y[i]
+        if clip_line(mut lo, mut hi, away, base + k.r) && clip_line(mut lo, mut hi, -away, -base)
+            && clip_line(mut lo, mut hi, along, start + len) && clip_line(mut lo, mut hi, -along, -start) {
+            enter = std.f64.min(enter, lo)
+            exit = std.f64.max(exit, hi)
+        }
+    }
+    if enter > exit {
+        return .None
+    }
+    let px = enter * dx
+    let py = enter * dy
+    let (qx, qy, _) = closest_on_core(k, px, py)
+    let d = length(px - qx, py - qy)
+    let nx = if d > 0.0 { (px - qx) / d } else { 0.0 }
+    let ny = if d > 0.0 { (py - qy) / d } else { 0.0 }
+    let head_on = (nx * dx + ny * dy) / speed2.sqrt()
+    .Some(Crossing { enter, exit, nx, ny, blocks: head_on < -1e-6 && exit > enter })
+}
+
+/// Narrows a normal component, dropping rounding dust so axis-aligned hits stay exact.
+priv fn unit_component(v: f64) -> f32 {
+    if v.abs() < 1e-9 { 0.0 } else { v.to_f32() }
+}
+
+/// True when the target's bounding circle comes near the path from the origin.
+priv fn path_passes(rx: f64, ry: f64, dx: f64, dy: f64, reach: f64) -> bool {
+    let len2 = dx * dx + dy * dy
+    let u = if len2 > 0.0 { std.f64.clamp((rx * dx + ry * dy) / len2, 0.0, 1.0) } else { 0.0 }
+    length(rx - u * dx, ry - u * dy) <= reach * 1.000001
+}
+
+/// The moving shape of a query, with its rotation resolved once.
+@derive(Copy)
+priv struct Probe {
+    shape: Shape2D
+    x: f64
+    y: f64
+    c: f64
+    s: f64
+    reach: f64
+}
+
+priv fn probe_of(shape: Shape2D, x: f32, y: f32, angle: f32) -> Probe {
+    let (s, c) = std.f32.sin_cos(angle)
+    Probe { shape, x: x.to_f64(), y: y.to_f64(), c: c.to_f64(), s: s.to_f64(), reach: reach_of(shape) }
+}
+
+priv fn point_probe(x: f32, y: f32) -> Probe {
+    Probe { shape: .Circle(0.0), x: x.to_f64(), y: y.to_f64(), c: 1.0, s: 0.0, reach: 0.0 }
+}
+
+/// Core of body `i` against the probe if it could be touched while moving by `(dx, dy)`,
+/// with the absolute slack for boundary decisions.
+priv fn core_against(w: World2D, i: u64, probe: Probe, dx: f64, dy: f64) -> Option<(Core, f64)> {
+    let b = w.bodies.view_of()
+    let shape = w.colliders.view_of().shape[i]
+    let rx = b.pos_x[i].to_f64() - probe.x
+    let ry = b.pos_y[i].to_f64() - probe.y
+    let reach = probe.reach + reach_of(shape)
+    if !path_passes(rx, ry, dx, dy, reach) {
+        return .None
+    }
+    let (s, c) = std.f32.sin_cos(b.angle[i])
+    let core = difference(probe.shape, probe.c, probe.s, shape, c.to_f64(), s.to_f64(), rx, ry)
+    .Some((core, reach * RELATIVE_SLACK))
+}
+
+@derive(Copy)
+priv struct FirstHit {
+    body: core.EntityId
+    /// Entry before rounding, clamped to the start of the path.
+    enter: f64
+    t: f32
+    nx: f64
+    ny: f64
+}
+
+priv fn first_hit(w: World2D, probe: Probe, dx: f64, dy: f64, mask: u32) -> Option<FirstHit> {
+    let speed = length(dx, dy)
+    if !(speed > 0.0) || !speed.is_finite() || !probe.x.is_finite() || !probe.y.is_finite() {
+        return .None
+    }
+    let c = w.colliders.view_of()
+    let best: Option<FirstHit> = .None
+    for i in 0..w.colliders.len() {
+        if (c.layer[i] & mask) == 0 || c.sensor[i] {
+            continue
+        }
+        let .Some((core, slack)) = core_against(w, i, probe, dx, dy) else {
+            continue
+        }
+        let .Some(hit) = cross_core(core, dx, dy, slack) else {
+            continue
+        }
+        // Slack admits a start resting exactly on the surface.
+        if !hit.blocks || hit.enter * speed < -slack || hit.enter > 1.0 {
+            continue
+        }
+        let enter = std.f64.max(hit.enter, 0.0)
+        let t = enter.to_f32()
+        let id = c.entity[i]
+        if best is .Some(b) && (b.t < t || (b.t == t && b.body.slot < id.slot)) {
+            continue
+        }
+        best = .Some(FirstHit { body: id, enter, t, nx: hit.nx, ny: hit.ny })
+    }
+    best
+}
+
+/// Body containing the point, boundary included. Overlapping bodies resolve to the
+/// smallest slot, and sensors are skipped.
+pub fn World2D.point_pick(w: World2D, x: f32, y: f32, mask: u32) -> Option<core.EntityId> {
+    w.point_pick_with(x, y, mask, PickOptions2D {})
+}
+
+pub fn World2D.point_pick_with(
+    w: World2D
+    x: f32
+    y: f32
+    mask: u32
+    options: PickOptions2D
+) -> Option<core.EntityId> {
+    let probe = Probe { reach: std.f64.max(options.tolerance.to_f64(), 0.0), ..point_probe(x, y) }
+    let c = w.colliders.view_of()
+    let best: Option<core.EntityId> = .None
+    for i in 0..w.colliders.len() {
+        if (c.layer[i] & mask) == 0 || (c.sensor[i] && !options.include_sensors) {
+            continue
+        }
+        if best is .Some(b) && b.slot < c.entity[i].slot {
+            continue
+        }
+        let .Some((core, slack)) = core_against(w, i, probe, 0.0, 0.0) else {
+            continue
+        }
+        let (_, _, distance) = closest_on_core(core, 0.0, 0.0)
+        if distance - core.r <= probe.reach + slack {
+            best = .Some(c.entity[i])
+        }
+    }
+    best
+}
+
+/// First body blocking the ray from the origin to `origin + (dx, dy)`.
+pub fn World2D.raycast(
+    w: World2D
+    origin_x: f32
+    origin_y: f32
+    dx: f32
+    dy: f32
+    mask: u32
+) -> Option<RaycastHit2D> {
+    let hit = first_hit(w, point_probe(origin_x, origin_y), dx.to_f64(), dy.to_f64(), mask)
+    let .Some(h) = hit else {
+        return .None
+    }
+    .Some(RaycastHit2D {
+        body: h.body
+        t: h.t
+        x: (origin_x.to_f64() + h.enter * dx.to_f64()).to_f32()
+        y: (origin_y.to_f64() + h.enter * dy.to_f64()).to_f32()
+        normal_x: unit_component(h.nx)
+        normal_y: unit_component(h.ny)
+    })
+}
+
+/// Every body the ray touches, sensors included, ordered by entry, then slot.
+pub fn World2D.raycast_spans(
+    w: World2D
+    origin_x: f32
+    origin_y: f32
+    dx: f32
+    dy: f32
+    mask: u32
+) -> Vec<RaySpan2D> {
+    let out: Vec<RaySpan2D> = []
+    let probe = point_probe(origin_x, origin_y)
+    let dir_x = dx.to_f64()
+    let dir_y = dy.to_f64()
+    let speed = length(dir_x, dir_y)
+    if !(speed > 0.0) || !speed.is_finite() || !probe.x.is_finite() || !probe.y.is_finite() {
+        return out
+    }
+    let c = w.colliders.view_of()
+    for i in 0..w.colliders.len() {
+        if (c.layer[i] & mask) == 0 {
+            continue
+        }
+        let .Some((core, slack)) = core_against(w, i, probe, dir_x, dir_y) else {
+            continue
+        }
+        let .Some(hit) = cross_core(core, dir_x, dir_y, slack) else {
+            continue
+        }
+        if hit.exit < 0.0 || hit.enter > 1.0 {
+            continue
+        }
+        let starts_inside = hit.enter * speed < -slack
+        out.push(RaySpan2D {
+            body: c.entity[i]
+            t_enter: std.f64.max(hit.enter, 0.0).to_f32()
+            t_exit: std.f64.min(hit.exit, 1.0).to_f32()
+            enter_normal: if starts_inside { .None } else { .Some((unit_component(hit.nx), unit_component(hit.ny))) }
+            sensor: c.sensor[i]
+        })
+    }
+    out.sort_by { a, b => compare_spans(a, b) }
+    out
+}
+
+priv fn compare_spans(a: RaySpan2D, b: RaySpan2D) -> Ordering {
+    if span_before(a, b) { .Less } else if span_before(b, a) { .Greater } else { .Equal }
+}
+
+priv fn span_before(a: RaySpan2D, b: RaySpan2D) -> bool {
+    if a.t_enter != b.t_enter {
+        return a.t_enter < b.t_enter
+    }
+    a.body.slot < b.body.slot
+}
+
+/// Bodies whose interior overlaps `shape`, sensors included, sorted by slot. Shapes that
+/// only touch do not overlap.
+pub fn World2D.overlap_shape(
+    w: World2D
+    shape: Shape2D
+    x: f32
+    y: f32
+    angle: f32
+    mask: u32
+) -> Vec<core.EntityId> {
+    overlapping(w, probe_of(shape, x, y, angle), mask, false)
+}
+
+/// Like `overlap_shape`, restricted to sensors. Feed successive results to `sensor_diff`.
+pub fn World2D.overlap_sensors(
+    w: World2D
+    shape: Shape2D
+    x: f32
+    y: f32
+    angle: f32
+    mask: u32
+) -> Vec<core.EntityId> {
+    overlapping(w, probe_of(shape, x, y, angle), mask, true)
+}
+
+priv fn overlapping(w: World2D, probe: Probe, mask: u32, sensors_only: bool) -> Vec<core.EntityId> {
+    let out: Vec<core.EntityId> = []
+    let c = w.colliders.view_of()
+    for i in 0..w.colliders.len() {
+        if (c.layer[i] & mask) == 0 || (sensors_only && !c.sensor[i]) {
+            continue
+        }
+        let .Some((core, slack)) = core_against(w, i, probe, 0.0, 0.0) else {
+            continue
+        }
+        let (_, _, distance) = closest_on_core(core, 0.0, 0.0)
+        if distance - core.r < -slack {
+            out.push(c.entity[i])
+        }
+    }
+    sort_unique(mut out)
+    out
+}
+
+/// Sweeps `shape` by `(dx, dy)` and reports the first blocking body. Bodies the shape
+/// already overlaps do not block; check `overlap_shape` first if that matters.
+pub fn World2D.shape_cast(
+    w: World2D
+    shape: Shape2D
+    x: f32
+    y: f32
+    angle: f32
+    dx: f32
+    dy: f32
+    skin: f32
+    mask: u32
+) -> Option<SweepHit2D> {
+    let dir_x = dx.to_f64()
+    let dir_y = dy.to_f64()
+    let .Some(h) = first_hit(w, probe_of(shape, x, y, angle), dir_x, dir_y, mask) else {
+        return .None
+    }
+    let closing = (dir_x * h.nx + dir_y * h.ny).abs()
+    let margin = if closing > 0.0 { std.f64.max(skin.to_f64(), 0.0) / closing } else { 1.0 }
+    let safe = std.f64.max(h.enter - margin, 0.0)
+    .Some(SweepHit2D {
+        body: h.body
+        t: h.t
+        safe_dx: (dir_x * safe).to_f32()
+        safe_dy: (dir_y * safe).to_f32()
+        normal_x: unit_component(h.nx)
+        normal_y: unit_component(h.ny)
+    })
+}
+
+priv fn sort_unique(mut ids: Vec<core.EntityId>) {
+    ids.sort_by { a, b => if id_less(a, b) { Ordering.Less } else if a == b { Ordering.Equal } else { Ordering.Greater } }
+    ids.dedup()
+}
+
+/// Splits two overlap sets into `(entered, left)`, each sorted and free of duplicates.
+/// Input order and repeats do not matter.
+pub fn sensor_diff(prev: [core.EntityId], curr: [core.EntityId]) -> (Vec<core.EntityId>, Vec<core.EntityId>) {
+    (missing_from(prev, curr), missing_from(curr, prev))
+}
+
+/// Members of `set` that `base` lacks.
+priv fn missing_from(base: [core.EntityId], set: [core.EntityId]) -> Vec<core.EntityId> {
+    let out: Vec<core.EntityId> = []
+    for id in set {
+        let known = false
+        for b in base {
+            known = known || b == id
+        }
+        if !known {
+            out.push(id)
+        }
+    }
+    sort_unique(mut out)
+    out
+}
