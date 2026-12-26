@@ -1,0 +1,326 @@
+// Release assets, shipping HUD audits and the deterministic rollback benchmark.
+namespace lab_app
+
+priv fn logical_path(path: str) -> str fails { UsageError } {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") || path.split("/").contains("..") {
+        fail UsageError { detail: "expected a relative asset path without '..', got '$path'" }
+    }
+    let name = std.path.normalize(path)
+    if name == "." || name.is_empty() {
+        fail UsageError { detail: "empty asset name '$path'" }
+    }
+    name
+}
+
+priv fn check_slice5_options(c: Command, mut o: CommandOptions) fails { UsageError } {
+    if o.ui_mode != .Hud && (o.locale.is_some() || o.pseudo) {
+        fail UsageError { detail: "--locale and --pseudo require --mode hud" }
+    }
+    if c == .Asset {
+        let action = o.positional[0]
+        if action == "pack" {
+            let names: Set<str> = []
+            for i in 2..o.positional.len() {
+                let name = logical_path(o.positional[i])?
+                if !names.insert(name.clone()) {
+                    fail UsageError { detail: "duplicate asset '$name'" }
+                }
+                o.positional[i] = move name
+            }
+        } else if (action != "validate" && action != "verify") || o.positional.len() != 2 {
+            fail UsageError { detail: "expected asset validate PATH, pack OUT [PATH...] or verify IN" }
+        }
+        if o.positional[1].is_empty() { fail UsageError { detail: "asset requires a file name" } }
+    }
+    if c == .Export { take_verb(mut o, "export", "bloodshot")? }
+    if c == .Export || c == .ExportBloodshot {
+        for side in [o.width, o.height] {
+            if side < lab.BLOODSHOT_MIN_DIMENSION || side > lab.BLOODSHOT_MAX_DIMENSION || side % 2 != 0 {
+                fail UsageError { detail: "Bloodshot dimensions must be even and in 16..7680" }
+            }
+        }
+    }
+    if (c == .Export || c == .ExportBloodshot || c == .Capture5) && o.positional[0].is_empty() {
+        fail UsageError { detail: "empty output path" }
+    }
+}
+
+priv fn read_binary(path: str) -> Vec<u8> needs { std.sys.Fs } fails { LabError } {
+    std.sys.Fs.read(path) catch { _ => fail LabError { detail: "cannot read $path" } }
+}
+
+priv fn save_binary(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { LabError } {
+    std.sys.Fs.write_atomic(path, bytes) catch { _ => fail LabError { detail: "cannot write $path" } }
+}
+
+priv fn shipping_paths() -> Vec<str> needs { std.sys.Fs } fails { LabError } {
+    let paths: Vec<str> = [
+        "game.json", "scenes/sandbox2d.json", "scenes/sandbox3d.json"
+        "prefabs/crate_baku.json", "prefabs/ball_glass.json", "prefabs/ball_steel.json", "prefabs/crate_oak.json"
+        "assets/models/crate_beveled.glb", "assets/models/pedestal.glb", "assets/fonts/JetBrainsMono-Regular.ttf"
+        "locales/en.json", "locales/fr.json", SHADER_MANIFEST_PATH
+    ]
+    let json = read_file(SHADER_MANIFEST_PATH)?
+    let manifest = std.json.decode<draw.ShaderManifest>(json) catch { e => fail LabError { detail: "$SHADER_MANIFEST_PATH: $e" } }
+    if manifest.shaders.len() < draw.SHIPPING_SHADER_COUNT {
+        fail LabError { detail: "incomplete shipping shader manifest" }
+    }
+    let blobs: Vec<Vec<u8>> = []
+    for i in 0..draw.SHIPPING_SHADER_COUNT {
+        let path = logical_path(manifest.shaders[i].cooked) catch { e => fail LabError { detail: e.detail } }
+        blobs.push(read_binary(path)?)
+        paths.push(move path)
+    }
+    require_passed([draw.validate_shipping_manifest(json, draw.CookedShaderSet.from_loaded(move blobs))])?
+    paths
+}
+
+priv fn pack_kind(path: str) -> assets.AssetKind {
+    if path.starts_with("locales/") { return .LocaleTable }
+    if path.starts_with("scenes/") { return .ScenePartition }
+    if path.ends_with(".glb") { return .Mesh }
+    if path.ends_with(".ttf") { return .Font }
+    .RawBlob
+}
+
+priv fn pack_assets(out: str, paths: [str]) -> str needs { std.sys.Fs } fails { LabError } {
+    let builder = assets.MpakBuilder.new()
+    for path in paths {
+        if outputs_collide(out, path)? { fail LabError { detail: "archive would replace input $path" } }
+        let bytes = read_binary(path)?
+        builder.add_asset(assets.asset_id_from_path(path), pack_kind(path), 1, bytes) catch {
+            e => fail LabError { detail: "$path: $e" }
+        }
+    }
+    let bytes = builder.build() catch { e => fail LabError { detail: "building $out: $e" } }
+    save_binary(out, bytes)?
+    "[Structural] $out entries=${builder.len()} bytes=${bytes.len()}\n"
+}
+
+priv fn open_archive(path: str) -> assets.MpakArchive needs { std.sys.Fs } fails { LabError } {
+    let bytes = read_binary(path)?
+    assets.MpakArchive.open(move bytes) catch { e => fail LabError { detail: "[Structural] $path: $e" } }
+}
+
+/// verify_all covers the table and payloads. The v1 writer also guarantees
+/// zero alignment padding and no trailing bytes outside those digests.
+priv fn canonical_padding(archive: assets.MpakArchive, bytes: [u8]) -> bool {
+    let header = archive.header()
+    if header.toc_offset != assets.MPAK_HEADER_BYTES { return false }
+    let cursor = header.toc_offset + header.toc_len
+    for entry in archive.entries_view() {
+        if entry.offset < cursor || entry.offset - cursor >= assets.MPAK_ALIGN { return false }
+        for i in cursor..entry.offset {
+            if bytes[i] != 0 { return false }
+        }
+        cursor = entry.offset + entry.len
+    }
+    cursor == bytes.len()
+}
+
+priv fn cmd_archive(o: CommandOptions) -> (str, bool) needs { std.sys.Fs } fails { LabError } {
+    let path = o.positional[1]
+    if o.positional[0] == "verify" {
+        let bytes = read_binary(path)?
+        let archive = assets.MpakArchive.open(bytes.clone()) catch { e => fail LabError { detail: "[Structural] $path: $e" } }
+        let checks = archive.verify_all()
+        let complete = checks.len() == 3 + 2 * archive.entry_count()
+        let padding = canonical_padding(archive, bytes)
+        checks.push(core.EvidenceCheck.new(.Structural, if complete && padding { .Pass } else { .Fail },
+            "mpak.coverage", "all chunks checked=$complete canonical padding and length=$padding"))
+        return (lab.format_checks_report("myaku-lab asset verify $path", checks), lab.all_checks_passed(checks))
+    }
+    let paths = if o.positional.len() == 2 { shipping_paths()? } else { o.positional.slice(2, o.positional.len()) }
+    (pack_assets(path, paths)?, true)
+}
+
+priv fn locale_error(e: i18n.Error) -> LabError { LabError { detail: "localization: $e" } }
+
+priv fn locale_table(tag: str) -> i18n.StringTable needs { std.sys.Fs } fails { LabError } {
+    let json = read_file("locales/$tag.json")?
+    let table = i18n.StringTable.parse(json) catch { e => fail locale_error(e) }
+    if table.locale != tag || table.entries.is_empty() {
+        fail LabError { detail: "expected a nonempty '$tag' table in locales/$tag.json" }
+    }
+    table
+}
+
+priv fn hud_catalog(tag: str) -> i18n.Catalog needs { std.sys.Fs } fails { LabError } {
+    let cat = i18n.Catalog.new("en") catch { e => fail locale_error(e) }
+    let en = locale_table("en")?
+    cat.add_table(move en) catch { e => fail locale_error(e) }
+    if tag == "pseudo" {
+        return cat.with_pseudo_locale("en", i18n.PseudoConfig {}) catch { e => fail locale_error(e) }
+    }
+    if tag != "en" {
+        let table = locale_table(tag)?
+        cat.add_table(move table) catch { e => fail locale_error(e) }
+        require_passed(i18n.audit_coverage(cat, "en"))?
+    }
+    cat.set_locale(tag) catch { e => fail locale_error(e) }
+    cat
+}
+
+priv fn localized_tree(cat: i18n.Catalog, model: gameui.HudModel, overlay: draw.TextOverlay, w: u32, h: u32) -> gameui.UiTree {
+    let (char_w, line_h) = overlay.ui_metrics()
+    let tree = gameui.UiTree.new(gameui.UiTheme { char_w, line_h })
+    gameui.build_localized_hud(mut tree, model, cat)
+    tree.layout(gameui.Rect { x: 0.0, y: 0.0, w: w.to_f32() / overlay.scale, h: h.to_f32() / overlay.scale })
+    tree
+}
+
+priv fn audit_localized(cat: i18n.Catalog, model: gameui.HudModel, overlay: draw.TextOverlay, w: u32, h: u32) -> observe.UiAuditReport {
+    let tree = localized_tree(cat, model, overlay, w, h)
+    let ui = gameui.UiState.new(1)
+    let _ = ui.update(tree, gameui.UiInput { pointer_x: -1.0, pointer_y: -1.0 })
+    let report = audit_widgets(.Hud, ui.observe(tree), w, h)
+    let missing: u64 = 0
+    for node in tree.nodes {
+        if !node.text.is_empty() && !glyphs_match(overlay, node.text) { missing += 1 }
+    }
+    let complete = missing == 0 && tree.has_modal() == model.paused
+    report.checks.push(observed(complete, "ui.localized_text", "strings with missing glyphs=$missing modal=${tree.has_modal()}"))
+    report.passed = report.passed && complete
+    report
+}
+
+priv fn cmd_localized_audit(o: CommandOptions) -> (str, bool) needs { std.sys.Fs } fails { LabError } {
+    let tag = o.locale ?? "en"
+    let cat = hud_catalog(tag)?
+    let model = gameui.HudModel { paused: o.paused, fps: 60.0 }
+    let f = load_lab_font()?
+    let overlay = draw.TextOverlay.new_unicode(move f, UI_FONT_PX, 1.0) catch { e => fail atlas_fail(e) }
+    let report = audit_localized(cat, model, overlay, o.width, o.height)
+    let text = "myaku-lab ui audit hud $tag ${o.width}x${o.height} paused=${o.paused}\n${report.format()}"
+    if !o.pseudo { return (text, report.passed) }
+    let cfg = i18n.PseudoConfig {}
+    let pair = observe.audit_hud_with_pseudo_loc(cat, tag, model, o.width.to_f32(), o.height.to_f32(), cfg, observe.UiAuditOptions {}) catch {
+        e => fail locale_error(e)
+    }
+    let pseudo = cat.with_pseudo_locale(tag, cfg) catch { e => fail locale_error(e) }
+    let expanded = audit_localized(pseudo, model, overlay, o.width, o.height)
+    if pair.passed {
+        text.push("HUD pseudo-localization audit (+${pair.expansion_pct}%): PASS\n")
+    } else {
+        text.push(pair.format())
+    }
+    text.push("Unicode pseudo ${expanded.format()}")
+    (text, report.passed && pair.passed && expanded.passed)
+}
+
+// Each peer advances at its own pace. Compare a tick only once it is confirmed
+// and resimulated, before the controller's bounded hash history wraps.
+priv struct BenchPeer {
+    id: myaku_net.PeerId
+    controller: myaku_net.RollbackController
+    ring: myaku_net.CheckpointRing<core.SimWorld>
+    world: core.SimWorld
+    last_packet: u64 = 0
+}
+
+@derive(Copy)
+priv struct BenchResult {
+    compared: u64 = 0
+    mismatches: u64 = 0
+    rollbacks: u64 = 0
+    resimulated: u64 = 0
+    depth: u32 = 0
+    lost: u64 = 0
+    reordered: u64 = 0
+}
+
+priv fn bench_detail(r: BenchResult) -> str {
+    "ticks=${r.compared} rollbacks=${r.rollbacks} resimulated_ticks=${r.resimulated} max_depth=${r.depth} lost=${r.lost} reordered=${r.reordered} oracle_mismatches=${r.mismatches}"
+}
+
+priv fn bench_peer(seat: u8, o: CommandOptions) -> BenchPeer fails { myaku_net.Error } {
+    let controller = myaku_net.RollbackController.new(myaku_net.RollbackConfig {
+        max_rollback_ticks: o.window, max_prediction_ticks: o.window, input_delay_ticks: o.delay
+        local_seat: core.SeatId { raw: seat }
+    })?
+    let _ = controller.seed_initial_delay_inputs(myaku_net.ConnEpoch { raw: 1 })?
+    BenchPeer {
+        id: myaku_net.PeerId { raw: seat.to_u32() }, controller
+        ring: myaku_net.CheckpointRing.new<core.SimWorld>(o.window)?, world: core.SimWorld.new(SIM_SEED, 60)
+    }
+}
+
+priv fn bench_input(seat: u8, tick: u64, delay: u64) -> myaku_net.SeatInputWire {
+    let input = myaku_net.SeatInputWire {
+        seat: core.SeatId { raw: seat }, tick, seq: (tick + 1).to_u32(), epoch: myaku_net.ConnEpoch { raw: 1 }
+    }
+    if tick >= delay {
+        input.move_x = if (tick + seat.to_u64()) % 5 < 2 { 650 } else { -300 }
+        input.move_y = if tick % 7 < 4 { 130 } else { -410 }
+        input.action = (tick + seat.to_u64()) % 11 == 0
+    }
+    input
+}
+
+priv fn drive_peer(mut p: BenchPeer, mut net: myaku_net.MemoryNet, total: u64, mut result: BenchResult) fails { myaku_net.Error } {
+    loop {
+        let .Some(packet) = net.recv(p.id)? else { break }
+        if packet.id.raw < p.last_packet { result.reordered += 1 }
+        p.last_packet = packet.id.raw
+        let .InputBatch { inputs } = myaku_net.WireReader.decode(packet.payload)? else { fail .InvalidPacket }
+        for input in inputs { let _ = p.controller.receive_remote_input(input)? }
+    }
+    let cfg = p.controller.config()
+    let target = p.controller.current_tick() + cfg.input_delay_ticks.to_u64()
+    if target < total && p.controller.input_status(cfg.local_seat, target) == .Missing {
+        let input = bench_input(cfg.local_seat.raw, target, cfg.input_delay_ticks.to_u64())
+        let _ = p.controller.submit_local_input(input)?
+    }
+    // Repeat recent inputs even while stalled or draining the last corrections.
+    let end = std.num.min(target + 1, total)
+    let batch = p.controller.local_inputs_from(end - std.num.min(end, 24), 24)
+    if !batch.is_empty() {
+        let bytes = myaku_net.WireWriter.encode(.InputBatch { inputs: batch })?
+        let before = net.pending_packets().len()
+        let _ = net.send(p.id, myaku_net.PeerId { raw: 1 - p.id.raw }, bytes)?
+        if net.pending_packets().len() == before { result.lost += 1 }
+    }
+    if p.controller.current_tick() < total || p.controller.pending_rollback_tick().is_some() {
+        let _ = myaku_net.run_rollback_tick_for_sim(mut p.controller, mut p.ring, mut p.world)?
+    }
+}
+
+priv fn rollback_bench(o: CommandOptions) -> BenchResult fails { myaku_net.Error } {
+    let total = o.ticks ?? 120
+    let net = myaku_net.MemoryNet.new(1337, 2, .Automatic, myaku_net.LinkFaultProfile {
+        latency_ticks: 2, jitter_ticks: 2, loss_ppm: 100000, reorder_ppm: 150000
+    })?
+    let a = bench_peer(0, o)?
+    let b = bench_peer(1, o)?
+    let oracle = core.SimWorld.new(SIM_SEED, 60)
+    let r = BenchResult {}
+    for now in 0..(total * 16 + 128) {
+        net.poll(now)?
+        drive_peer(mut a, mut net, total, mut r)?
+        drive_peer(mut b, mut net, total, mut r)?
+        let confirmed = std.num.min(a.controller.safe_prune_before_tick(), b.controller.safe_prune_before_tick())
+        while r.compared < confirmed {
+            let t = r.compared
+            let inputs = [bench_input(0, t, o.delay.to_u64()), bench_input(1, t, o.delay.to_u64())]
+            let _ = core.step(mut oracle, myaku_net.merge_seat_inputs_to_frame(t, inputs))
+            let hash = oracle.state_hash()
+            if a.controller.tick_hash(t) != .Some(hash) || b.controller.tick_hash(t) != .Some(hash) {
+                r.mismatches += 1
+            }
+            r.compared += 1
+        }
+        if r.compared == total { break }
+    }
+    if r.compared != total { fail .Exhausted }
+    for stats in [a.controller.stats(), b.controller.stats()] {
+        r.rollbacks += stats.rollback_count
+        r.resimulated += stats.total_resim_ticks
+        r.depth = std.num.max(r.depth, stats.max_rollback_depth)
+    }
+    r
+}
+
+priv fn cmd_rollback(o: CommandOptions) -> (str, bool) fails { LabError } {
+    let r = rollback_bench(o) catch { e => fail LabError { detail: "rollback-bench: $e" } }
+    ("[Observed] rollback-bench ${bench_detail(r)}\n", r.mismatches == 0)
+}

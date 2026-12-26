@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="$HOME/.blood/bin:$PATH"
+export LC_ALL=C
+
+usage() { echo "usage: tools/package_release.sh [--out DIR] [--verify]"; }
+die() { echo "package_release: $*" >&2; exit 1; }
+out=
+verify=false
+while (($#)); do
+    case "$1" in
+        --out)
+            [[ -z "$out" && -n "${2:-}" && "$2" != -* ]] || { usage >&2; exit 2; }
+            out=$2
+            shift 2 ;;
+        --verify)
+            if $verify; then usage >&2; exit 2; fi
+            verify=true
+            shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+out=${out:-"$root/dist/myaku-player-macos"}
+mkdir -p "$out"
+out=$(cd "$out" && pwd -P)
+cd "$root"
+
+# Permit rebuilding an existing package, but never follow output symlinks
+# or delete unrelated contents to make the allowlist pass.
+shopt -s nullglob dotglob
+check_contents() {
+    local file
+    for file in "$out"/*; do
+        [[ -f "$file" && ! -L "$file" ]] || die "unexpected output $file"
+        case "${file##*/}" in
+            myaku-player|assets.mpak|libSDL3.0.dylib|README.txt) ;;
+            *) die "unexpected output $file" ;;
+        esac
+    done
+}
+check_contents
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/myaku-release.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+player="$out/myaku-player"
+lab="$scratch/myaku-lab"
+pak="$out/assets.mpak"
+sdl=libSDL3.0.dylib
+link="@executable_path/$sdl"
+
+blood build --release apps/player -o "$player"
+blood build --dev apps/lab -o "$lab"
+"$lab" asset pack "$pak"
+"$lab" asset verify "$pak"
+
+original=$(otool -L "$player" | awk '/\/libSDL3[.]0[.]dylib / {print $1}')
+[[ "$original" == /* && -f "$original" ]] || die "cannot locate linked SDL3 ($original)"
+cp "$original" "$scratch/$sdl"
+chmod u+w "$scratch/$sdl"
+install_name_tool -id "$link" "$scratch/$sdl"
+mv -f "$scratch/$sdl" "$out/$sdl"
+install_name_tool -change "$original" "$link" "$player"
+for binary in "$out/$sdl" "$player"; do
+    codesign --force --sign - "$binary"
+    codesign --verify --strict "$binary"
+done
+
+otool -L "$player" | tail -n +2 > "$scratch/links"
+grep -Fq "$link " "$scratch/links" || die "missing bundled SDL3 link"
+if grep -E '/opt/homebrew|/usr/local' "$scratch/links"; then die "nonportable dependency"; fi
+strings "$player" > "$scratch/strings"
+if grep -E 'ObjectIdFragUniform|ObjectId3DFragUniform|bloodshot_export|TearHost|SandboxInspector' "$scratch/strings"; then
+    die "lab diagnostics in shipping executable"
+fi
+
+cat > "$scratch/README.txt" <<'README'
+Myaku for macOS
+Keep the executable, assets.mpak and libSDL3.0.dylib together.
+Run from this directory with one of these commands.
+
+    ./myaku-player --pak assets.mpak --locale fr
+    ./myaku-player --sandbox3d --pak assets.mpak --locale en
+
+Esc opens the pause menu.
+README
+mv -f "$scratch/README.txt" "$out/README.txt"
+check_contents
+for file in myaku-player "$sdl" assets.mpak README.txt; do
+    [[ -s "$out/$file" ]] || die "missing $file"
+done
+if $verify; then
+    verify_scene() {
+        local empty
+        empty=$(mktemp -d "$scratch/empty.XXXXXX")
+        (cd "$empty" && "$player" "$@" --frames 3) 2>&1 | tee "$scratch/player.log"
+        grep -Eq '^myaku-player: presented=[1-3] \(frames=3\); exiting cleanly$' "$scratch/player.log" ||
+            die "no presentation evidence"
+        rmdir "$empty"
+    }
+    verify_scene --pak "$pak" --locale fr
+    verify_scene --sandbox3d --pak "$pak" --locale pseudo
+fi
+echo "Release verified at $out"
