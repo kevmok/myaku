@@ -1,8 +1,8 @@
-// The fixed-step pipeline: broadphase, narrowphase, contact matching, islands and waking,
-// force integration, warm-started sequential impulses, pose integration, and sleep.
-//
-// Overlap is removed through separate push velocities that move poses but are then thrown
-// away, so position correction never adds energy or pollutes the causal ledger.
+// The fixed-step pipeline (Box2D v3 Soft Step core): broadphase, narrowphase, contact
+// matching, and event emission run once per tick. Substeps reuse the tick's manifolds with
+// anchor-based separation tracking, soft mass-independent contact constraints, and a zero-bias
+// relaxation pass. Restitution runs once after all substeps against captured pre-solve
+// approach velocity so speculative contacts never silently swallow bounce.
 namespace phys2
 
 /// Broadphase pair keyed by entity slots, so solver order and contact features survive the
@@ -20,9 +20,59 @@ priv struct SlotPair {
 priv struct ContactLink {
     ia: u64
     ib: u64
+    /// True when the pair was not touching on the previous tick.
+    began: bool = false
 }
 
-/// One contact point prepared for the velocity iterations.
+/// Deferred contact began/ended event emitted once per tick after substeps complete.
+@derive(Copy)
+priv struct PendingContactEvent {
+    body_a: core.EntityId
+    body_b: core.EntityId
+    sensor: bool
+    began: bool
+}
+
+/// Per-body accumulated pose delta across a tick's substeps. Keeping deltas separate from
+/// absolute world positions preserves precision far from the origin and drives anchor-based
+/// separation tracking without re-running collision.
+@derive(Copy)
+priv struct PoseDelta {
+    x: f32
+    y: f32
+    angle: f32
+}
+
+/// Mass-independent harmonic-oscillator contact softness coefficients (`mass_scale +
+/// impulse_scale == 1`).
+@derive(Copy)
+priv struct Softness {
+    bias_rate: f32
+    mass_scale: f32
+    impulse_scale: f32
+}
+
+priv fn make_soft(hertz: f32, zeta: f32, h: f32) -> Softness {
+    if hertz <= 0.0 {
+        return Softness { bias_rate: 0.0, mass_scale: 0.0, impulse_scale: 0.0 }
+    }
+    let omega = TWO_PI * hertz
+    let a1 = 2.0 * zeta + h * omega
+    let a2 = h * omega * a1
+    let a3 = 1.0 / (1.0 + a2)
+    Softness { bias_rate: omega / a1, mass_scale: a2 * a3, impulse_scale: a3 }
+}
+
+/// Dynamic contacts use `contact_hertz` (capped at `inv_h / 4`); static contacts use twice
+/// that frequency so resting piles do not sag into floors.
+priv fn tick_softness(config: WorldConfig2D, h: f32) -> (Softness, Softness) {
+    let inv_h = 1.0 / h
+    let hertz = std.f32.min(config.contact_hertz, 0.25 * inv_h)
+    (make_soft(hertz, config.contact_damping_ratio, h),
+     make_soft(2.0 * hertz, config.contact_damping_ratio, h))
+}
+
+/// One contact point prepared once per tick and re-solved per substep.
 priv struct ContactRow {
     contact: u64
     point: u64
@@ -30,10 +80,20 @@ priv struct ContactRow {
     ib: u64
     nx: f32
     ny: f32
+    /// Anchor offsets at tick start (in world axes at `delta_angle == 0`).
+    anchor_ax: f32
+    anchor_ay: f32
+    anchor_bx: f32
+    anchor_by: f32
+    /// Current substep anchor offsets rotated by `delta_angle`.
     rax: f32
     ray: f32
     rbx: f32
     rby: f32
+    /// `s0 - dot(anchor_b - anchor_a, n)` so substep separation is pure relative arithmetic.
+    base_separation: f32
+    /// Current substep signed separation (positive = gap, negative = overlap).
+    sep: f32
     im_a: f32
     ii_a: f32
     im_b: f32
@@ -44,22 +104,24 @@ priv struct ContactRow {
     paired: bool
     /// How strongly a normal impulse at one paired point moves the other.
     coupling: f32
+    /// Soft constraint coefficients derived once per tick.
+    bias_rate: f32
+    mass_scale: f32
+    impulse_scale: f32
+    contact_speed: f32
     friction: f32
-    /// Normal velocity the solver aims for: bounce speed, or how fast a gap may close.
-    target_speed: f32
-    /// Same for the push velocities: correction speed, or zero to resist being pushed in.
-    push_speed: f32
+    restitution: f32
+    /// Relative normal velocity captured before velocity iterations, used by the separate
+    /// post-substep restitution stage.
+    vn0: f32
+    /// Peak approach speed across the tick (for `Impact` event emission).
     approach_speed: f32
+    /// Peak normal impulse across substeps (gates restitution and feeds `Impact`).
+    peak_normal: f32
+    /// Restitution impulse added by `restitution_pass` (for `Impact` reporting).
+    restitution_applied: f32
     normal: f32
     tangent: f32
-    push: f32
-}
-
-@derive(Copy)
-priv struct PushVelocity {
-    x: f32
-    y: f32
-    w: f32
 }
 
 /// Union-find node. The flags are only meaningful on an island's root.
@@ -77,12 +139,11 @@ priv struct Island {
 /// have grown to fit the scene this performs no heap allocations.
 pub fn World2D.step(mut w: World2D) {
     begin_tick(mut w)
-    let h = w.dt() / w.config.substeps.to_f32()
-    for _ in 0..w.config.substeps {
-        find_pairs(mut w)
-        reserve_substep(mut w)
-        run_substep(mut w, h)
-    }
+    let dt = w.dt()
+    let h = dt / w.config.substeps.to_f32()
+    find_pairs(mut w)
+    reserve_tick(mut w)
+    run_tick(mut w, dt, h)
     finish_tick(mut w)
 }
 
@@ -144,10 +205,11 @@ priv fn find_pairs(mut w: World2D) {
 }
 
 /// Grows every buffer the budgeted kernel may push to.
-priv fn reserve_substep(mut w: World2D) {
+priv fn reserve_tick(mut w: World2D) {
     let bodies = w.bodies.len()
     let pairs = w.scratch.pairs.len()
     let joints = w.joints.len()
+    let substeps = w.config.substeps.to_u64()
     w.scratch.slot_pairs.clear()
     w.scratch.slot_pairs.reserve(pairs)
     w.scratch.contacts.clear()
@@ -158,24 +220,28 @@ priv fn reserve_substep(mut w: World2D) {
     w.scratch.contact_rows.reserve(pairs * 2)
     w.scratch.joint_rows.clear()
     w.scratch.joint_rows.reserve(joints)
-    w.scratch.pushes.clear()
-    w.scratch.pushes.reserve(bodies)
+    w.scratch.deltas.clear()
+    w.scratch.deltas.reserve(bodies)
+    w.scratch.pending_events.clear()
+    w.scratch.pending_events.reserve(w.contacts.len() + pairs)
     w.scratch.islands.clear()
     w.scratch.islands.reserve(bodies)
     // At most one end per old contact, plus one begin and one impact per new contact.
     w.events.reserve(w.contacts.len() + pairs * 2)
     if w.record_causal {
         // Gravity, force, damping, and sleep per body; two sides per point and per joint,
-        // plus grab spin damping.
-        ledger_reserve(mut w.ledger, bodies * 4 + pairs * 4 + joints * 3)
+        // plus grab spin damping, across all substeps, plus restitution entries.
+        let per_substep = bodies * 3 + pairs * 4 + joints * 3
+        ledger_reserve(mut w.ledger, per_substep * substeps + pairs * 4 + bodies)
     }
 }
 
 @budget(max_heap_allocs: 0)
-priv fn run_substep(mut w: World2D, h: f32) {
+priv fn run_tick(mut w: World2D, dt: f32, h: f32) {
     let config = w.config
     let record = w.record_causal
     let tick = w.tick
+    let substeps = config.substeps
     order_pairs(w.scratch.pairs, w.colliders, mut w.scratch.slot_pairs)
     build_contacts(
         w.scratch.slot_pairs
@@ -185,33 +251,63 @@ priv fn run_substep(mut w: World2D, h: f32) {
         mut w.scratch.contacts
         mut w.scratch.links
     )
-    match_contacts(w.contacts, mut w.scratch.contacts, mut w.events, tick, mut w.event_seq)
+    match_contacts(
+        w.contacts
+        mut w.scratch.contacts
+        mut w.scratch.links
+        mut w.scratch.pending_events
+    )
 
     build_islands(w.scratch.contacts, w.scratch.links, w.joints, w.index, w.bodies, w.colliders, mut w.scratch.islands)
     wake_islands(mut w.bodies, w.colliders, mut w.scratch.islands)
 
-    integrate_forces(mut w.bodies, w.colliders, config, mut w.ledger, record, tick, h)
+    clear_deltas(w.bodies.len(), mut w.scratch.deltas)
     prepare_contacts(w.scratch.contacts, w.scratch.links, w.scratch.places, w.bodies, config, h, mut w.scratch.contact_rows)
-    prepare_joints(
-        mut w.joints
-        w.index
-        w.scratch.places
+
+    for s in 0..substeps {
+        integrate_forces(mut w.bodies, w.colliders, config, mut w.ledger, record, tick, h)
+        prepare_joints_with_deltas(
+            mut w.joints
+            w.index
+            w.scratch.places
+            w.scratch.deltas
+            mut w.bodies
+            mut w.scratch.joint_rows
+            mut w.ledger
+            record
+            tick
+            h
+        )
+        update_contact_substep(w.scratch.deltas, mut w.scratch.contact_rows)
+        warm_start_joints(mut w.bodies, w.scratch.joint_rows)
+        warm_start_contacts(mut w.bodies, w.scratch.contact_rows)
+        for _ in 0..config.velocity_iterations {
+            solve_joints(mut w.bodies, mut w.scratch.joint_rows)
+            solve_contacts(mut w.bodies, mut w.scratch.contact_rows, h, false)
+        }
+        integrate_deltas(mut w.bodies, mut w.scratch.deltas, h)
+        if config.relax_iterations > 0 {
+            update_contact_separation(w.scratch.deltas, mut w.scratch.contact_rows)
+            for _ in 0..config.relax_iterations {
+                solve_contacts(mut w.bodies, mut w.scratch.contact_rows, h, true)
+            }
+        }
+        store_joints(mut w.joints, w.scratch.joint_rows, mut w.ledger, record, tick)
+        store_contacts(mut w.scratch.contacts, mut w.scratch.contact_rows, mut w.ledger, record, tick, s + 1 == substeps)
+    }
+
+    restitution_pass(
         mut w.bodies
-        mut w.scratch.joint_rows
+        w.scratch.contacts
+        mut w.scratch.contact_rows
+        config.restitution_threshold
         mut w.ledger
         record
         tick
-        h
     )
-    clear_pushes(w.bodies.len(), mut w.scratch.pushes)
-    warm_start_joints(mut w.bodies, w.scratch.joint_rows)
-    warm_start_contacts(mut w.bodies, w.scratch.contact_rows)
-    for _ in 0..config.velocity_iterations {
-        solve_joints(mut w.bodies, mut w.scratch.joint_rows)
-        solve_contacts(mut w.bodies, mut w.scratch.pushes, mut w.scratch.contact_rows)
-    }
-    store_joints(mut w.joints, w.scratch.joint_rows, mut w.ledger, record, tick)
-    store_contacts(mut w.scratch.contacts, w.scratch.contact_rows, mut w.ledger, record, tick)
+    finalize_poses(mut w.bodies, w.scratch.deltas)
+    update_sleep(mut w.bodies, w.colliders, w.scratch.deltas, mut w.scratch.islands, config, mut w.ledger, record, tick, dt)
+    emit_pending_events(w.scratch.pending_events, mut w.events, tick, mut w.event_seq)
     emit_impacts(
         w.scratch.contacts
         w.scratch.contact_rows
@@ -221,10 +317,75 @@ priv fn run_substep(mut w: World2D, h: f32) {
         tick
         mut w.event_seq
     )
-
-    integrate_poses(mut w.bodies, w.scratch.pushes, h)
-    update_sleep(mut w.bodies, w.colliders, mut w.scratch.islands, config, mut w.ledger, record, tick, h)
     std.mem.swap(mut w.contacts, mut w.scratch.contacts)
+}
+
+/// Prepares joints against the current substep pose (`places + deltas`).
+priv fn prepare_joints_with_deltas(
+    mut slots: Vec<JointSlot>
+    index: world.SparseIndex
+    places: Vec<Placement>
+    deltas: Vec<PoseDelta>
+    mut bodies: BodyRow.SoA
+    mut rows: Vec<JointRow>
+    mut ledger: CausalLedger
+    record: bool
+    tick: u64
+    h: f32
+) {
+    rows.clear()
+    let v = bodies.view_of_mut()
+    for at in 0..slots.len() {
+        if !slots[at].alive {
+            continue
+        }
+        let row: Option<JointRow> = match slots[at].joint {
+            .Spring(s) => {
+                if index.lookup(s.body_a) is .Some(ia) {
+                    let pa = shifted_place(places[ia], deltas[ia])
+                    let pb = Placement { x: 0.0, y: 0.0, c: 1.0, s: 0.0 }
+                    if s.body_b is .Some(body_b) && index.lookup(body_b) is .Some(ib) {
+                        pb = shifted_place(places[ib], deltas[ib])
+                    }
+                    spring_row_placed(s, mut slots[at], index, pa, pb, v, h)
+                } else {
+                    .None
+                }
+            }
+            .Grab(g) => {
+                if index.lookup(g.body) is .Some(ia) {
+                    grab_row_placed(g, ia, shifted_place(places[ia], deltas[ia]), v, h)
+                } else {
+                    .None
+                }
+            }
+        }
+        let .Some(r) = row else {
+            continue
+        }
+        r.slot = at
+        r.jx = slots[at].impulse_x
+        r.jy = slots[at].impulse_y
+        if r.grab {
+            let spin = v.ang_vel[r.ia]
+            v.ang_vel[r.ia] = spin / (1.0 + h * GRAB_ANGULAR_DAMPING)
+            let slowed = v.ang_vel[r.ia] - spin
+            if record && slots[at].joint is .Grab(g) {
+                ledger_note(mut ledger, tick, g.body, .MouseGrab, 0.0, 0.0, slowed)
+            }
+        }
+        rows.push(r)
+    }
+}
+
+priv fn shifted_place(p: Placement, d: PoseDelta) -> Placement {
+    let (ds, dc) = std.f32.sin_cos(d.angle)
+    Placement {
+        x: p.x + d.x
+        y: p.y + d.y
+        c: p.c * dc - p.s * ds
+        s: p.s * dc + p.c * ds
+    }
 }
 
 priv fn order_pairs(pairs: Vec<BodyPair>, colliders: ColliderRow.SoA, mut out: Vec<SlotPair>) {
@@ -295,41 +456,61 @@ priv fn next_occurrence(tick: u64, mut seq: u32) -> core.EventOccurrenceId {
     id
 }
 
-priv fn end_contact(c: ContactManifold2D, mut events: Vec<PhysicsEvent2D>, tick: u64, mut seq: u32) {
-    let occurrence = next_occurrence(tick, mut seq)
-    events.push(.ContactEnded { occurrence, body_a: c.body_a, body_b: c.body_b, sensor: c.sensor })
-}
-
-/// Merges the old and new contact lists, both sorted by slots: carries warm-start impulses
-/// across by feature and reports pairs that appeared or disappeared.
-priv fn match_contacts(
-    old: Vec<ContactManifold2D>
-    mut new: Vec<ContactManifold2D>
+priv fn emit_pending_events(
+    pending: Vec<PendingContactEvent>
     mut events: Vec<PhysicsEvent2D>
     tick: u64
     mut seq: u32
 ) {
+    for p in pending {
+        let occurrence = next_occurrence(tick, mut seq)
+        if p.began {
+            events.push(.ContactBegan { occurrence, body_a: p.body_a, body_b: p.body_b, sensor: p.sensor })
+        } else {
+            events.push(.ContactEnded { occurrence, body_a: p.body_a, body_b: p.body_b, sensor: p.sensor })
+        }
+    }
+}
+
+priv fn queue_end_contact(c: ContactManifold2D, mut pending: Vec<PendingContactEvent>) {
+    pending.push(PendingContactEvent { body_a: c.body_a, body_b: c.body_b, sensor: c.sensor, began: false })
+}
+
+/// Merges the old and new contact lists, both sorted by slots: carries warm-start impulses
+/// across by feature, flags newly-begun links for sleeper wake, and queues began/ended
+/// events for single-shot emission after the substep loop.
+priv fn match_contacts(
+    old: Vec<ContactManifold2D>
+    mut new: Vec<ContactManifold2D>
+    mut links: Vec<ContactLink>
+    mut pending: Vec<PendingContactEvent>
+) {
     let at: u64 = 0
-    for c in mut new {
-        while at < old.len() && slots_before(old[at], c) {
-            end_contact(old[at], mut events, tick, mut seq)
+    for k in 0..new.len() {
+        while at < old.len() && slots_before(old[at], new[k]) {
+            queue_end_contact(old[at], mut pending)
             at += 1
         }
-        if at < old.len() && !slots_before(c, old[at]) {
+        if at < old.len() && !slots_before(new[k], old[at]) {
             let was = old[at]
             at += 1
-            if was.body_a == c.body_a && was.body_b == c.body_b {
-                carry_impulses(was, mut c)
+            if was.body_a == new[k].body_a && was.body_b == new[k].body_b {
+                carry_impulses(was, mut new[k])
                 continue
             }
             // The slots were reused by a different body.
-            end_contact(was, mut events, tick, mut seq)
+            queue_end_contact(was, mut pending)
         }
-        let occurrence = next_occurrence(tick, mut seq)
-        events.push(.ContactBegan { occurrence, body_a: c.body_a, body_b: c.body_b, sensor: c.sensor })
+        links[k].began = true
+        pending.push(PendingContactEvent {
+            body_a: new[k].body_a
+            body_b: new[k].body_b
+            sensor: new[k].sensor
+            began: true
+        })
     }
     while at < old.len() {
-        end_contact(old[at], mut events, tick, mut seq)
+        queue_end_contact(old[at], mut pending)
         at += 1
     }
 }
@@ -408,8 +589,13 @@ priv fn build_islands(
     }
     for k in 0..links.len() {
         let l = links[k]
-        if !contacts[k].sensor {
-            hold_if_driven(mut islands, b, c, l.ia, l.ib)
+        if contacts[k].sensor {
+            continue
+        }
+        hold_if_driven(mut islands, b, c, l.ia, l.ib)
+        if l.began {
+            wake_island(mut islands, l.ia)
+            wake_island(mut islands, l.ib)
         }
     }
     for slot in joints {
@@ -438,6 +624,11 @@ priv fn hold_if_driven(mut islands: Vec<Island>, b: BodyRow.SoA.View, c: Collide
     } else if drives(b, c, ib) && c.kind[ia] == .Dynamic {
         hold_island(mut islands, ia)
     }
+}
+
+priv fn wake_island(mut islands: Vec<Island>, i: u64) {
+    let root = island_root(mut islands, i)
+    islands[root].awake = true
 }
 
 priv fn hold_island(mut islands: Vec<Island>, i: u64) {
@@ -514,6 +705,7 @@ priv fn prepare_contacts(
     mut rows: Vec<ContactRow>
 ) {
     let b = bodies.view_of()
+    let (dyn_soft, static_soft) = tick_softness(config, h)
     for k in 0..contacts.len() {
         let m = contacts[k]
         let ia = links[k].ia
@@ -527,37 +719,27 @@ priv fn prepare_contacts(
         let ii_a = b.inv_inertia[ia]
         let im_b = b.inv_mass[ib]
         let ii_b = b.inv_inertia[ib]
+        let soft = if im_a == 0.0 || im_b == 0.0 { static_soft } else { dyn_soft }
         let friction = (b.friction[ia] * b.friction[ib]).sqrt()
         let restitution = std.f32.max(b.restitution[ia], b.restitution[ib])
         for point in 0..m.count.to_u64() {
             let p = m.points[point]
             let nx = p.normal_x
             let ny = p.normal_y
-            let rax = p.world_x - places[ia].x
-            let ray = p.world_y - places[ia].y
-            let rbx = p.world_x - places[ib].x
-            let rby = p.world_y - places[ib].y
-            let na = rax * ny - ray * nx
-            let nb = rbx * ny - rby * nx
-            // Tangent is the normal turned a quarter turn counter-clockwise: (-ny, nx).
-            let ta = rax * nx + ray * ny
-            let tb = rbx * nx + rby * ny
-            let dvx = b.vel_x[ib] - b.ang_vel[ib] * rby - b.vel_x[ia] + b.ang_vel[ia] * ray
-            let dvy = b.vel_y[ib] + b.ang_vel[ib] * rbx - b.vel_y[ia] - b.ang_vel[ia] * rax
-            let speed = dvx * nx + dvy * ny
-            let target_speed = if p.penetration < 0.0 {
-                p.penetration / h
-            } else if speed < -config.restitution_threshold {
-                -restitution * speed
-            } else {
-                0.0
-            }
-            let excess = std.f32.max(p.penetration - config.penetration_slop, 0.0)
-            let push_speed = if p.penetration < 0.0 {
-                p.penetration / h
-            } else {
-                std.f32.min(excess * config.correction_rate / h, config.max_correction_speed)
-            }
+            let anchor_ax = p.world_x - places[ia].x
+            let anchor_ay = p.world_y - places[ia].y
+            let anchor_bx = p.world_x - places[ib].x
+            let anchor_by = p.world_y - places[ib].y
+            let na = anchor_ax * ny - anchor_ay * nx
+            let nb = anchor_bx * ny - anchor_by * nx
+            let ta = anchor_ax * nx + anchor_ay * ny
+            let tb = anchor_bx * nx + anchor_by * ny
+            let dvx = b.vel_x[ib] - b.ang_vel[ib] * anchor_by - b.vel_x[ia] + b.ang_vel[ia] * anchor_ay
+            let dvy = b.vel_y[ib] + b.ang_vel[ib] * anchor_bx - b.vel_y[ia] - b.ang_vel[ia] * anchor_ax
+            let vn0 = dvx * nx + dvy * ny
+            // Myaku penetration is positive for overlap; Box2D separation is positive for gap.
+            let s0 = -p.penetration
+            let base_separation = s0 - ((anchor_bx - anchor_ax) * nx + (anchor_by - anchor_ay) * ny)
             rows.push(ContactRow {
                 contact: k
                 point
@@ -565,10 +747,16 @@ priv fn prepare_contacts(
                 ib
                 nx
                 ny
-                rax
-                ray
-                rbx
-                rby
+                anchor_ax
+                anchor_ay
+                anchor_bx
+                anchor_by
+                rax: anchor_ax
+                ray: anchor_ay
+                rbx: anchor_bx
+                rby: anchor_by
+                base_separation
+                sep: s0
                 im_a
                 ii_a
                 im_b
@@ -577,17 +765,75 @@ priv fn prepare_contacts(
                 mass_t: 1.0 / (im_a + im_b + ii_a * ta * ta + ii_b * tb * tb)
                 paired: false
                 coupling: 0.0
+                bias_rate: soft.bias_rate
+                mass_scale: soft.mass_scale
+                impulse_scale: soft.impulse_scale
+                contact_speed: config.contact_speed
                 friction
-                target_speed
-                push_speed
-                approach_speed: -speed
+                restitution
+                vn0
+                approach_speed: std.f32.max(0.0, -vn0)
+                peak_normal: 0.0
+                restitution_applied: 0.0
                 normal: p.normal_impulse
                 tangent: p.tangent_impulse
-                push: 0.0
             })
         }
         if m.count == 2 {
             pair_last_rows(mut rows)
+        }
+    }
+}
+
+/// Updates only signed separation from post-integrate deltas, preserving the substep's
+/// lever arms (`rax/ray/rbx/rby`) so the causal ledger matches applied impulses exactly.
+priv fn update_contact_separation(deltas: Vec<PoseDelta>, mut rows: Vec<ContactRow>) {
+    for r in mut rows {
+        let da = deltas[r.ia]
+        let db = deltas[r.ib]
+        let dpx = (db.x + r.rbx) - (da.x + r.rax)
+        let dpy = (db.y + r.rby) - (da.y + r.ray)
+        r.sep = r.base_separation + dpx * r.nx + dpy * r.ny
+    }
+}
+
+/// Updates anchor arms, signed separation, and effective masses from accumulated substep
+/// pose deltas without re-running broadphase or narrowphase.
+priv fn update_contact_substep(deltas: Vec<PoseDelta>, mut rows: Vec<ContactRow>) {
+    for r in mut rows {
+        let da = deltas[r.ia]
+        let db = deltas[r.ib]
+        let (sa, ca) = std.f32.sin_cos(da.angle)
+        let (sb, cb) = std.f32.sin_cos(db.angle)
+        let rax = ca * r.anchor_ax - sa * r.anchor_ay
+        let ray = sa * r.anchor_ax + ca * r.anchor_ay
+        let rbx = cb * r.anchor_bx - sb * r.anchor_by
+        let rby = sb * r.anchor_bx + cb * r.anchor_by
+        r.rax = rax
+        r.ray = ray
+        r.rbx = rbx
+        r.rby = rby
+        let dpx = (db.x + rbx) - (da.x + rax)
+        let dpy = (db.y + rby) - (da.y + ray)
+        r.sep = r.base_separation + dpx * r.nx + dpy * r.ny
+        let na = rax * r.ny - ray * r.nx
+        let nb = rbx * r.ny - rby * r.nx
+        let ta = rax * r.nx + ray * r.ny
+        let tb = rbx * r.nx + rby * r.ny
+        r.mass_n = 1.0 / (r.im_a + r.im_b + r.ii_a * na * na + r.ii_b * nb * nb)
+        r.mass_t = 1.0 / (r.im_a + r.im_b + r.ii_a * ta * ta + r.ii_b * tb * tb)
+    }
+    let at: u64 = 0
+    while at < rows.len() {
+        if rows[at].paired {
+            let p = rows[at]
+            let q = rows[at + 1]
+            let turn_a = (p.rax * p.ny - p.ray * p.nx) * (q.rax * q.ny - q.ray * q.nx)
+            let turn_b = (p.rbx * p.ny - p.rby * p.nx) * (q.rbx * q.ny - q.rby * q.nx)
+            rows[at].coupling = p.im_a + p.im_b + p.ii_a * turn_a + p.ii_b * turn_b
+            at += 2
+        } else {
+            at += 1
         }
     }
 }
@@ -608,9 +854,9 @@ priv fn pair_last_rows(mut rows: Vec<ContactRow>) {
     }
 }
 
-priv fn clear_pushes(n: u64, mut pushes: Vec<PushVelocity>) {
+priv fn clear_deltas(n: u64, mut deltas: Vec<PoseDelta>) {
     for _ in 0..n {
-        pushes.push(PushVelocity { x: 0.0, y: 0.0, w: 0.0 })
+        deltas.push(PoseDelta { x: 0.0, y: 0.0, angle: 0.0 })
     }
 }
 
@@ -630,7 +876,7 @@ priv fn warm_start_contacts(mut bodies: BodyRow.SoA, rows: Vec<ContactRow>) {
     }
 }
 
-priv fn solve_contacts(mut bodies: BodyRow.SoA, mut pushes: Vec<PushVelocity>, mut rows: Vec<ContactRow>) {
+priv fn solve_contacts(mut bodies: BodyRow.SoA, mut rows: Vec<ContactRow>, h: f32, relax: bool) {
     let b = bodies.view_of_mut()
     let n = rows.len()
     let at: u64 = 0
@@ -639,15 +885,12 @@ priv fn solve_contacts(mut bodies: BodyRow.SoA, mut pushes: Vec<PushVelocity>, m
         solve_friction(mut b, mut rows[at])
         if rows[at].paired {
             solve_friction(mut b, mut rows[at + 1])
-            solve_normal_pair(mut b, mut rows, at)
-            solve_push(mut pushes, mut rows[at])
-            at += 1
+            solve_normal_pair(mut b, mut rows, at, h, relax)
+            at += 2
         } else {
-            let r = rows[at]
-            apply_normal(mut b, mut rows[at], std.f32.max(r.normal - r.mass_n * normal_error(b, r), 0.0))
+            solve_normal_row(mut b, mut rows[at], h, relax)
+            at += 1
         }
-        solve_push(mut pushes, mut rows[at])
-        at += 1
     }
 }
 
@@ -658,9 +901,26 @@ priv fn contact_velocity(b: BodyRow.SoA.View, r: ContactRow) -> (f32, f32) {
     (vx, vy)
 }
 
-priv fn normal_error(b: BodyRow.SoA.View, r: ContactRow) -> f32 {
+priv fn normal_bias(r: ContactRow, h: f32, relax: bool) -> (f32, f32, f32) {
+    if relax {
+        let bias = if r.sep > 0.0 { r.sep / h } else { 0.0 }
+        (bias, 1.0, 0.0)
+    } else if r.sep > 0.0 {
+        // Speculative gap: may not close faster than the gap itself.
+        (r.sep / h, 1.0, 0.0)
+    } else {
+        // Soft constraint: mass-independent spring bias capped at `contact_speed`.
+        let bias = std.f32.max(r.mass_scale * r.bias_rate * r.sep, -r.contact_speed)
+        (bias, r.mass_scale, r.impulse_scale)
+    }
+}
+
+priv fn solve_normal_row(mut b: BodyRow.SoA.View, mut r: ContactRow, h: f32, relax: bool) {
     let (vx, vy) = contact_velocity(b, r)
-    vx * r.nx + vy * r.ny - r.target_speed
+    let vn = vx * r.nx + vy * r.ny
+    let (bias, mass_scale, impulse_scale) = normal_bias(r, h, relax)
+    let next = std.f32.max(r.normal - mass_scale * r.mass_n * (vn + bias) - impulse_scale * r.normal, 0.0)
+    apply_normal(mut b, mut r, next)
 }
 
 priv fn solve_friction(mut b: BodyRow.SoA.View, mut r: ContactRow) {
@@ -679,22 +939,36 @@ priv fn apply_normal(mut b: BodyRow.SoA.View, mut r: ContactRow, total: f32) {
     apply_contact_impulse(mut b, r, r.nx * j, r.ny * j)
 }
 
-/// Solves both normals of a two-point manifold at once, which keeps symmetric loads such as
-/// resting boxes symmetric. This is a two-variable LCP: try both points pushing, then each
-/// alone, then neither.
-priv fn solve_normal_pair(mut b: BodyRow.SoA.View, mut rows: Vec<ContactRow>, at: u64) {
+/// Solves both normals of a two-point manifold at once, keeping symmetric loads such as
+/// resting boxes symmetric. Soft compliance scales the diagonal by `1 / mass_scale`, which
+/// matches the single-row Box2D v3 Soft Step fixed point identically.
+priv fn solve_normal_pair(mut b: BodyRow.SoA.View, mut rows: Vec<ContactRow>, at: u64, h: f32, relax: bool) {
+    let (bias1, ms1, _) = normal_bias(rows[at], h, relax)
+    let (bias2, ms2, _) = normal_bias(rows[at + 1], h, relax)
     let k11 = 1.0 / rows[at].mass_n
     let k22 = 1.0 / rows[at + 1].mass_n
     let k12 = rows[at].coupling
-    // Errors as they would be with both accumulated impulses removed.
-    let e1 = normal_error(b, rows[at]) - k11 * rows[at].normal - k12 * rows[at + 1].normal
-    let e2 = normal_error(b, rows[at + 1]) - k12 * rows[at].normal - k22 * rows[at + 1].normal
-    let inv_det = 1.0 / (k11 * k22 - k12 * k12)
-    let x1 = (k12 * e2 - k22 * e1) * inv_det
-    let x2 = (k12 * e1 - k11 * e2) * inv_det
+    let (vx1, vy1) = contact_velocity(b, rows[at])
+    let (vx2, vy2) = contact_velocity(b, rows[at + 1])
+    let vn1 = vx1 * rows[at].nx + vy1 * rows[at].ny
+    let vn2 = vx2 * rows[at + 1].nx + vy2 * rows[at + 1].ny
+    // Unconstrained errors with both accumulated impulses removed.
+    let e1 = vn1 + bias1 - k11 * rows[at].normal - k12 * rows[at + 1].normal
+    let e2 = vn2 + bias2 - k12 * rows[at].normal - k22 * rows[at + 1].normal
+    let d11 = if ms1 > 0.0 { k11 / ms1 } else { k11 }
+    let d22 = if ms2 > 0.0 { k22 / ms2 } else { k22 }
+    let det = d11 * d22 - k12 * k12
+    if det <= 1e-12 {
+        solve_normal_row(mut b, mut rows[at], h, relax)
+        solve_normal_row(mut b, mut rows[at + 1], h, relax)
+        return
+    }
+    let inv_det = 1.0 / det
+    let x1 = (k12 * e2 - d22 * e1) * inv_det
+    let x2 = (k12 * e1 - d11 * e2) * inv_det
     if x1 < 0.0 || x2 < 0.0 {
-        let only1 = -e1 / k11
-        let only2 = -e2 / k22
+        let only1 = -e1 / d11
+        let only2 = -e2 / d22
         if only1 >= 0.0 && k12 * only1 + e2 >= 0.0 {
             x1 = only1
             x2 = 0.0
@@ -712,39 +986,135 @@ priv fn solve_normal_pair(mut b: BodyRow.SoA.View, mut rows: Vec<ContactRow>, at
     apply_normal(mut b, mut rows[at + 1], x2)
 }
 
-priv fn solve_push(mut pushes: Vec<PushVelocity>, mut r: ContactRow) {
-    let a = pushes[r.ia]
-    let b = pushes[r.ib]
-    let dx = b.x - b.w * r.rby - a.x + a.w * r.ray
-    let dy = b.y + b.w * r.rbx - a.y - a.w * r.rax
-    let push = std.f32.max(r.push - r.mass_n * (dx * r.nx + dy * r.ny - r.push_speed), 0.0)
-    let j = push - r.push
-    r.push = push
-    let px = r.nx * j
-    let py = r.ny * j
-    pushes[r.ia] = PushVelocity {
-        x: a.x - r.im_a * px
-        y: a.y - r.im_a * py
-        w: a.w - r.ii_a * (r.rax * py - r.ray * px)
-    }
-    pushes[r.ib] = PushVelocity {
-        x: b.x + r.im_b * px
-        y: b.y + r.im_b * py
-        w: b.w + r.ii_b * (r.rbx * py - r.rby * px)
-    }
-}
-
-/// Saves warm-start impulses and attributes each contact's total to the ledger.
-priv fn store_contacts(
-    mut contacts: Vec<ContactManifold2D>
-    rows: Vec<ContactRow>
+/// Separate post-substep restitution stage (Box2D v3 `b2_stageRestitution`). Evaluates bounce
+/// against pre-solve `vn0` captured before velocity iterations, gated on actual contact
+/// engagement (`peak_normal > 0`), so speculative gaps never silently delete restitution.
+priv fn restitution_pass(
+    mut bodies: BodyRow.SoA
+    contacts: Vec<ContactManifold2D>
+    mut rows: Vec<ContactRow>
+    threshold: f32
     mut ledger: CausalLedger
     record: bool
     tick: u64
 ) {
-    for r in rows {
-        contacts[r.contact].points[r.point].normal_impulse = r.normal
-        contacts[r.contact].points[r.point].tangent_impulse = r.tangent
+    let b = bodies.view_of_mut()
+    let n = rows.len()
+    let at: u64 = 0
+    while at < n {
+        if rows[at].paired {
+            let r1 = rows[at]
+            let r2 = rows[at + 1]
+            let arm1 = r1.restitution > 0.0 && r1.peak_normal > 0.0 && r1.vn0 < -threshold
+            let arm2 = r2.restitution > 0.0 && r2.peak_normal > 0.0 && r2.vn0 < -threshold
+            if arm1 && arm2 {
+                let (vx1, vy1) = contact_velocity(b, r1)
+                let (vx2, vy2) = contact_velocity(b, r2)
+                let e1 = vx1 * r1.nx + vy1 * r1.ny + r1.restitution * r1.vn0
+                let e2 = vx2 * r2.nx + vy2 * r2.ny + r2.restitution * r2.vn0
+                let k11 = 1.0 / r1.mass_n
+                let k22 = 1.0 / r2.mass_n
+                let k12 = r1.coupling
+                let det = k11 * k22 - k12 * k12
+                if det > 1e-12 {
+                    let inv_det = 1.0 / det
+                    let x1 = (k12 * e2 - k22 * e1) * inv_det
+                    let x2 = (k12 * e1 - k11 * e2) * inv_det
+                    if x1 < 0.0 || x2 < 0.0 {
+                        let only1 = -e1 / k11
+                        let only2 = -e2 / k22
+                        if only1 >= 0.0 && k12 * only1 + e2 >= 0.0 {
+                            x1 = only1
+                            x2 = 0.0
+                        } else if only2 >= 0.0 && k12 * only2 + e1 >= 0.0 {
+                            x1 = 0.0
+                            x2 = only2
+                        } else {
+                            x1 = 0.0
+                            x2 = 0.0
+                        }
+                    }
+                    apply_restitution_impulse(mut b, contacts, mut rows[at], x1, mut ledger, record, tick)
+                    apply_restitution_impulse(mut b, contacts, mut rows[at + 1], x2, mut ledger, record, tick)
+                } else {
+                    restitution_single(mut b, contacts, mut rows[at], threshold, mut ledger, record, tick)
+                    restitution_single(mut b, contacts, mut rows[at + 1], threshold, mut ledger, record, tick)
+                }
+            } else if arm1 {
+                restitution_single(mut b, contacts, mut rows[at], threshold, mut ledger, record, tick)
+            } else if arm2 {
+                restitution_single(mut b, contacts, mut rows[at + 1], threshold, mut ledger, record, tick)
+            }
+            at += 2
+        } else {
+            restitution_single(mut b, contacts, mut rows[at], threshold, mut ledger, record, tick)
+            at += 1
+        }
+    }
+}
+
+priv fn restitution_single(
+    mut b: BodyRow.SoA.View
+    contacts: Vec<ContactManifold2D>
+    mut r: ContactRow
+    threshold: f32
+    mut ledger: CausalLedger
+    record: bool
+    tick: u64
+) {
+    if r.restitution <= 0.0 || r.peak_normal <= 0.0 || r.vn0 >= -threshold {
+        return
+    }
+    let (vx, vy) = contact_velocity(b, r)
+    let vn = vx * r.nx + vy * r.ny
+    let j = std.f32.max(-r.mass_n * (vn + r.restitution * r.vn0), 0.0)
+    if j > 0.0 {
+        apply_restitution_impulse(mut b, contacts, mut r, j, mut ledger, record, tick)
+    }
+}
+
+priv fn apply_restitution_impulse(
+    mut b: BodyRow.SoA.View
+    contacts: Vec<ContactManifold2D>
+    mut r: ContactRow
+    j: f32
+    mut ledger: CausalLedger
+    record: bool
+    tick: u64
+) {
+    if j <= 0.0 {
+        return
+    }
+    let px = r.nx * j
+    let py = r.ny * j
+    apply_contact_impulse(mut b, r, px, py)
+    r.restitution_applied += j
+    if record {
+        let a = contacts[r.contact].body_a
+        let body_b = contacts[r.contact].body_b
+        let spin_a = r.ii_a * (r.rax * py - r.ray * px)
+        let spin_b = r.ii_b * (r.rbx * py - r.rby * px)
+        ledger_note(mut ledger, tick, a, .Contact(body_b), -r.im_a * px, -r.im_a * py, -spin_a)
+        ledger_note(mut ledger, tick, body_b, .Contact(a), r.im_b * px, r.im_b * py, spin_b)
+    }
+}
+
+/// Records peak normal impulse across substeps, logs causal impulse delta for this substep,
+/// and saves warm-start impulses on the final substep.
+priv fn store_contacts(
+    mut contacts: Vec<ContactManifold2D>
+    mut rows: Vec<ContactRow>
+    mut ledger: CausalLedger
+    record: bool
+    tick: u64
+    is_last: bool
+) {
+    for r in mut rows {
+        r.peak_normal = std.f32.max(r.peak_normal, r.normal)
+        if is_last {
+            contacts[r.contact].points[r.point].normal_impulse = r.normal
+            contacts[r.contact].points[r.point].tangent_impulse = r.tangent
+        }
         if !record {
             continue
         }
@@ -760,7 +1130,7 @@ priv fn store_contacts(
 }
 
 /// One `Impact` per contact that closed faster than the threshold, located at the
-/// impulse-weighted center of its points.
+/// impulse-weighted center of its points. Emitted once per tick after all substeps.
 priv fn emit_impacts(
     contacts: Vec<ContactManifold2D>
     rows: Vec<ContactRow>
@@ -782,9 +1152,10 @@ priv fn emit_impacts(
         while at < rows.len() && rows[at].contact == first.contact {
             let r = rows[at]
             let p = m.points[r.point]
-            total += r.normal
-            x += p.world_x * r.normal
-            y += p.world_y * r.normal
+            let weight = r.peak_normal + r.restitution_applied
+            total += weight
+            x += p.world_x * weight
+            y += p.world_y * weight
             fastest = std.f32.max(fastest, r.approach_speed)
             at += 1
         }
@@ -805,43 +1176,66 @@ priv fn emit_impacts(
     }
 }
 
-priv fn integrate_poses(mut bodies: BodyRow.SoA, pushes: Vec<PushVelocity>, h: f32) {
+priv fn integrate_deltas(mut bodies: BodyRow.SoA, mut deltas: Vec<PoseDelta>, h: f32) {
+    let n = bodies.len()
+    let b = bodies.view_of()
+    for i in 0..n {
+        if b.sleeping_flag[i] {
+            continue
+        }
+        deltas[i] = PoseDelta {
+            x: deltas[i].x + b.vel_x[i] * h
+            y: deltas[i].y + b.vel_y[i] * h
+            angle: deltas[i].angle + b.ang_vel[i] * h
+        }
+    }
+}
+
+priv fn finalize_poses(mut bodies: BodyRow.SoA, deltas: Vec<PoseDelta>) {
     let n = bodies.len()
     let b = bodies.view_of_mut()
     for i in 0..n {
         if b.sleeping_flag[i] {
             continue
         }
-        b.pos_x[i] += (b.vel_x[i] + pushes[i].x) * h
-        b.pos_y[i] += (b.vel_y[i] + pushes[i].y) * h
-        b.angle[i] = wrap_angle(b.angle[i] + (b.ang_vel[i] + pushes[i].w) * h)
+        b.pos_x[i] += deltas[i].x
+        b.pos_y[i] += deltas[i].y
+        b.angle[i] = wrap_angle(b.angle[i] + deltas[i].angle)
     }
 }
 
-/// Advances rest timers and puts an island to sleep once every member has been slow for
-/// the configured time.
+/// Advances rest timers once per tick and puts an island to sleep once every member's
+/// farthest-point velocity (`|v| + |w| * max_extent`) and displacement stay below threshold.
 priv fn update_sleep(
     mut bodies: BodyRow.SoA
     colliders: ColliderRow.SoA
+    deltas: Vec<PoseDelta>
     mut islands: Vec<Island>
     config: WorldConfig2D
     mut ledger: CausalLedger
     record: bool
     tick: u64
-    h: f32
+    dt: f32
 ) {
     let n = bodies.len()
     let b = bodies.view_of_mut()
     let c = colliders.view_of()
-    let max_speed2 = config.sleep_linear_speed * config.sleep_linear_speed
+    let inv_dt = if dt > 0.0 { 1.0 / dt } else { 0.0 }
     for i in 0..n {
         if c.kind[i] != .Dynamic || b.sleeping_flag[i] {
             continue
         }
-        let speed2 = b.vel_x[i] * b.vel_x[i] + b.vel_y[i] * b.vel_y[i]
+        let speed = (b.vel_x[i] * b.vel_x[i] + b.vel_y[i] * b.vel_y[i]).sqrt()
+        let spin = b.ang_vel[i].abs()
+        let ext = c.max_extent[i]
+        let v_effective = speed + spin * ext
+        let dp = (deltas[i].x * deltas[i].x + deltas[i].y * deltas[i].y).sqrt()
+        let delta_speed = 0.5 * inv_dt * (dp + deltas[i].angle.abs() * ext)
+        let sleep_speed = std.f32.max(v_effective, delta_speed)
         let resting = config.sleep_enabled && c.can_sleep[i]
-            && speed2 <= max_speed2 && b.ang_vel[i].abs() <= config.sleep_angular_speed
-        b.sleep_timer[i] = if resting { b.sleep_timer[i] + h } else { 0.0 }
+            && sleep_speed <= config.sleep_linear_speed
+            && spin <= config.sleep_angular_speed
+        b.sleep_timer[i] = if resting { b.sleep_timer[i] + dt } else { 0.0 }
         let root = island_root(mut islands, i)
         islands[root].rest_time = std.f32.min(islands[root].rest_time, b.sleep_timer[i])
         islands[root].held = islands[root].held || !resting
