@@ -1,0 +1,263 @@
+// The live window around the shipping sandbox: SDL3 input through the HUD, fixed ticks, impact
+// audio, and the shipping 2D pipelines.
+namespace player
+
+/// JetBrains Mono advances 0.6 em, so this size lands on a whole 8 px column at 1x.
+priv const UI_FONT_PX: f32 = 13.333333
+priv const FPS_WINDOW_NS: u64 = 250_000_000
+/// Keeps chime IDs clear of physics occurrences, which count up from 0 each tick.
+priv const CHIME_SEQ: u32 = 0xFFFF_FFFF
+
+/// The game behind the window. Nothing here touches the GPU, so tests can drive it.
+priv struct Play2D {
+    overlay: draw.TextOverlay
+    metrics: platform.WindowMetrics
+    audio: myaku_audio.AudioEngine
+    clock: core.TickClock
+    sb: Sandbox
+    ui: gameui.UiState
+    nav: gameui.NavLatch
+    latched: core.InputFrame
+    fps: f32 = 0.0
+    chimes: u64 = 0
+    quit: bool = false
+}
+
+priv struct Live2D {
+    window: platform.Window
+    win: draw.WindowHandle
+    dev: draw.DeviceHandle
+    format: draw.TextureFormat
+    renderer: draw.Renderer2D
+    play: Play2D
+    resize_pending: bool = false
+    /// Frames presented by renderers replaced after a display-scale change.
+    retired_presented: u64 = 0
+    last_ns: u64
+    fps_frames: u64 = 0
+    fps_since: u64
+}
+
+priv fn new_play(move sb: Sandbox, move overlay: draw.TextOverlay, metrics: platform.WindowMetrics, audio_rate: u32) -> Play2D fails { LiveError } {
+    let clock = core.TickClock.new(sb.scene.tick_rate) catch { e => fail LiveError { detail: "tick clock: $e" } }
+    Play2D {
+        overlay, metrics, clock
+        audio: myaku_audio.AudioEngine.new(audio_rate)
+        sb: move sb
+        ui: gameui.UiState.new(1)
+        nav: gameui.NavLatch.new()
+        latched: core.InputFrame.empty(0, core.SeatId.local())
+    }
+}
+
+priv fn hud_tree(play: Play2D) -> gameui.UiTree {
+    let (char_w, line_h) = play.overlay.ui_metrics()
+    let t = gameui.UiTree.new(gameui.UiTheme { char_w, line_h })
+    gameui.build_hud(mut t, gameui.HudModel {
+        title: "Myaku: ${play.sb.scene.name}"
+        fps: play.fps
+        paused: play.sb.paused
+    })
+    t.layout(gameui.Rect {
+        x: 0.0
+        y: 0.0
+        w: play.metrics.pixel_width.to_f32() / play.overlay.scale
+        h: play.metrics.pixel_height.to_f32() / play.overlay.scale
+    })
+    t
+}
+
+priv fn play_camera(play: Play2D) -> draw.Camera2D {
+    sandbox_camera(play.sb.scene, play.metrics.pixel_width, play.metrics.pixel_height, gameui.HUD_DOCK_HEIGHT * play.overlay.scale)
+}
+
+/// Routes one poll through the HUD first. Returns gameplay's input, with the pointer in world
+/// meters, and whether the UI owns the pointer.
+priv fn route_input(mut play: Play2D, polled: core.InputFrame) -> (core.InputFrame, bool) {
+    let frame = polled
+    let (px, py) = play.metrics.to_pixels(frame.pointer_x, frame.pointer_y)
+    let input = gameui.UiInput {
+        pointer_x: px / play.overlay.scale
+        pointer_y: py / play.overlay.scale
+        ..gameui.UiInput.from_frame(frame)
+    }
+    play.nav.apply(frame, play.sb.paused, mut input)
+    let out = play.ui.update(hud_tree(play), input)
+    // Escape opens and closes the menu. The window's close button is handled before routing.
+    frame.action_pause = frame.action_pause || frame.quit_requested
+    for action in out.actions {
+        match gameui.HudCommand.from_action(action) {
+            .Some(.Resume) => frame.action_pause = true
+            .Some(.Reset) => frame.action_reset = true
+            .Some(.Quit) => play.quit = true
+            .None => {}
+        }
+    }
+    if out.route.ui_consumed_nav {
+        frame.move_x = 0.0
+        frame.move_y = 0.0
+        frame.action_chime = false
+    }
+    // A body already in hand stays there while it crosses the HUD strip.
+    let dragging = play.sb.grab.is_some() && out.route.layer != .Modal
+    let ui_owns_pointer = out.route.ui_consumed_pointer && !dragging
+    if ui_owns_pointer {
+        // Releases still pass, so a press latched before the UI took over can never stick.
+        frame.pointer_pressed = 0
+        play.latched.pointer_pressed = 0
+    }
+    let (wx, wy) = draw.screen_to_world(play_camera(play), px, py)
+    frame.pointer_x = wx
+    frame.pointer_y = wy
+    (frame, ui_owns_pointer)
+}
+
+priv fn advance(mut play: Play2D, frame: core.InputFrame, ui_owns_pointer: bool, dt: u64) fails { LiveError } {
+    if frame.action_chime {
+        play.chimes += 1
+        let pitch_hz = 330.0 + (play.chimes % 7).to_f32() * 47.0
+        play.audio.handle_events([core.SimEvent.new(play.chimes, CHIME_SEQ, .ChimeTriggered { pitch_hz, seed: play.chimes })])
+    }
+    play.latched.latch_actions(frame)
+    let cam = play_camera(play)
+    let steps = play.clock.advance(dt)
+    for s in 0..steps {
+        let input = core.InputFrame.for_tick(frame, play.latched, play.sb.physics.tick(), s == 0)
+        let out = step_sandbox(mut play.sb, input, ui_owns_pointer, cam)?
+        if out.restarted {
+            play.audio.forget_events()
+        }
+        for cue in out.cues {
+            let _ = play.audio.handle_impact(cue)
+        }
+    }
+    if steps > 0 {
+        play.latched = core.InputFrame.empty(play.sb.physics.tick(), core.SeatId.local())
+    }
+}
+
+priv fn update_time(mut live: Live2D) -> u64 needs { platform.Native } {
+    let now = platform.ticks_ns()
+    let dt = if now > live.last_ns { now - live.last_ns } else { 0 }
+    live.last_ns += dt
+    live.fps_frames += 1
+    let window = live.last_ns - live.fps_since
+    if window >= FPS_WINDOW_NS {
+        live.play.fps = (live.fps_frames.to_f64() * 1000000000.0 / window.to_f64()).to_f32()
+        live.fps_frames = 0
+        live.fps_since = live.last_ns
+    }
+    dt
+}
+
+priv fn new_renderer(dev: draw.DeviceHandle, format: draw.TextureFormat, m: platform.WindowMetrics, overlay: draw.TextOverlay)
+    -> draw.Renderer2D needs { draw.Gpu, platform.Native } fails { LiveError } {
+    draw.Renderer2D.init(dev, format, m.pixel_width, m.pixel_height, draw.embedded_shipping_msl_shaders_2d(), overlay.upload()) catch {
+        e => fail gpu_fail("renderer init", e)
+    }
+}
+
+/// Adopts new drawable metrics. The atlas texture is fixed at init, so a new display scale needs
+/// a new renderer. A minimized window has no drawable: keep the last metrics until it returns.
+priv fn refresh_drawable(mut live: Live2D) needs { platform.Native, draw.Gpu, std.sys.Stdio } fails { LiveError } {
+    let m = platform.window_metrics(live.window)
+    if !m.has_drawable() {
+        return
+    }
+    live.resize_pending = false
+    live.play.metrics = m
+    let rebuilt = live.play.overlay.rescale(m.ui_scale()) catch { e => fail atlas_fail(e) }
+    if rebuilt {
+        let next = new_renderer(live.dev, live.format, m, live.play.overlay)?
+        wait_idle(live.dev)
+        live.retired_presented += live.renderer.presented_frames
+        live.renderer.destroy()
+        live.renderer = next
+    }
+}
+
+/// One displayed frame: input, fixed ticks, then drawing. Returns false to quit.
+priv fn frame_2d(mut live: Live2D, mut input: platform.InputState, sequence: u32)
+    -> bool needs { platform.Native, draw.Gpu, std.sys.Stdio } fails { LiveError } {
+    let poll = platform.poll_input(mut input, live.play.sb.physics.tick(), core.SeatId.local(), sequence)
+    if poll.close_requested {
+        return false
+    }
+    if poll.resized is .Some(_) {
+        live.resize_pending = true
+    }
+    if live.resize_pending {
+        refresh_drawable(mut live)?
+    }
+    let dt = update_time(mut live)
+    let (frame, ui_owns_pointer) = route_input(mut live.play, poll.frame)
+    if live.play.quit {
+        return false
+    }
+    advance(mut live.play, frame, ui_owns_pointer, dt)?
+
+    // A paused world shows its latest tick instead of drifting between the last two.
+    let alpha: f32 = if live.play.sb.paused { 1.0 } else { live.play.clock.alpha() }
+    let (batch, quads) = draw_sandbox(live.play.sb, play_camera(live.play), alpha, live.play.ui.draw(hud_tree(live.play)), live.play.overlay)
+    let bg = draw.Color2D.srgba(24, 29, 38, 255)
+    live.renderer.render_frame(live.win, batch, quads, (bg.r, bg.g, bg.b, 1.0)) catch { e => fail gpu_fail("render frame", e) }
+    true
+}
+
+priv fn run_sandbox(
+    move scene: author.Scene2D
+    manifest: core.GameManifest
+    move f: font.Font
+    max_frames: Option<u64>
+) -> FrameStats needs { platform.Native, draw.Gpu, myaku_audio.AudioSink, std.sys.Stdio } fails { LiveError } {
+    let sb = new_sandbox(move scene)?
+    let session = platform.Session.open() catch { e => fail platform_fail("SDL init", e) }
+    defer platform.Session.close(move session)
+    let window = platform.create_window(platform.WindowDesc {
+        title: "Myaku - ${sb.scene.name}"
+        width: manifest.window_width
+        height: manifest.window_height
+        resizable: true
+        high_dpi: true
+        hidden: false
+    }) catch { e => fail platform_fail("create window", e) }
+    defer platform.destroy_window(window)
+    let input = platform.InputState.new()
+    defer input.close()
+    let win = platform.window_gpu_handle(window)
+
+    let dev = draw.Gpu.create_device(false) catch { e => fail gpu_fail("create GPU device", e) }
+    defer draw.Gpu.destroy_device(dev)
+    draw.Gpu.claim_window(dev, win) catch { e => fail gpu_fail("claim window", e) }
+    defer draw.Gpu.release_window(dev, win)
+    let format = draw.Gpu.configure_swapchain(dev, win, swapchain_mode(manifest), .Vsync) catch {
+        e => fail gpu_fail("configure swapchain", e)
+    }
+
+    let metrics = platform.window_metrics(window)
+    let overlay = draw.TextOverlay.new(move f, UI_FONT_PX, metrics.ui_scale()) catch { e => fail atlas_fail(e) }
+    let play = new_play(move sb, move overlay, metrics, manifest.audio_sample_rate)?
+    let renderer = new_renderer(dev, format, metrics, play.overlay)?
+    let now = platform.ticks_ns()
+    let live = Live2D { window, win, dev, format, renderer, play, last_ns: now, fps_since: now }
+    defer live.renderer.destroy()
+    defer wait_idle(dev)
+    defer stop_audio(mut live.play.audio)
+    if (try live.play.audio.start()) is .Err(e) {
+        std.sys.Stdio.eprintln("myaku-player: audio unavailable ($e); running silent")
+    }
+
+    let audio_warned = false
+    let frames: u64 = 0
+    while max_frames is .None || frames < (max_frames ?? 0) {
+        if !frame_2d(mut live, mut input, (frames & 0xFFFF_FFFF).to_u32())? {
+            break
+        }
+        if (try live.play.audio.pump()) is .Err(e) && !audio_warned {
+            std.sys.Stdio.eprintln("myaku-player: audio pump failed: $e")
+            audio_warned = true
+        }
+        frames += 1
+    }
+    FrameStats { frames, presented: live.retired_presented + live.renderer.presented_frames }
+}

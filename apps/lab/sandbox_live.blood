@@ -1,0 +1,498 @@
+// The live 2D sandbox: `--sandbox2d` is the interactive window with the inspector, and
+// `smoke-2d` drives the same window, renderer and audio path and reports evidence for each stage.
+namespace lab_app
+
+/// JetBrains Mono advances 0.6 em, so this size lands on a whole 8 px column at 1x.
+priv const UI_FONT_PX: f32 = 13.333333
+/// Inspector width plus its margins, in logical pixels: the scene is framed beside it.
+priv const INSPECTOR_DOCK_WIDTH: f32 = 344.0
+priv const MESSAGE_NS: u64 = 4_000_000_000
+priv const FPS_WINDOW_NS: u64 = 250_000_000
+priv const BACKDROP: (u8, u8, u8) = (24, 29, 38)
+priv const SMOKE_2D_FRAMES: u64 = 5
+priv const SMOKE_ID_WIDTH: u32 = 640
+priv const SMOKE_ID_HEIGHT: u32 = 360
+/// Keeps chime IDs clear of physics occurrences, which count up from 0 each tick.
+priv const CHIME_SEQ: u32 = 0xFFFF_FFFF
+
+priv fn backdrop() -> (f32, f32, f32, f32) {
+    let (r, g, b) = BACKDROP
+    let c = draw.Color2D.srgba(r, g, b, 255)
+    (c.r, c.g, c.b, 1.0)
+}
+
+priv struct UiView {
+    inspector: bool
+    saved_revision: u64
+    fps: f32 = 0.0
+    message: str = ""
+}
+
+/// Lays out the lab's HUD, status message, and optional inspector for a drawable of `w`x`h` px.
+priv fn lab_ui(sb: lab.Sandbox2D, v: UiView, overlay: draw.TextOverlay, w: u32, h: u32) -> gameui.UiTree {
+    let (char_w, line_h) = overlay.ui_metrics()
+    let t = gameui.UiTree.new(gameui.UiTheme { char_w, line_h })
+    let state = if sb.paused { "   paused" } else { "" }
+    gameui.build_hud(mut t, gameui.HudModel {
+        title: "Myaku Lab: ${sb.session.authored.name}"
+        status: "tick ${sb.physics.tick()}   ${sb.physics.config().tick_rate_hz} Hz   impacts ${sb.total_impacts}$state"
+        fps: v.fps
+        hints: ["Drag: grab and throw", "WASD / Arrows: nudge selected", "P: pause  R: reset  Esc: quit"]
+    })
+    if !v.message.is_empty() {
+        t.begin_panel("lab.message", .BottomLeft, .Intrinsic, .Intrinsic)
+        t.label("lab.message_text", v.message)
+        t.end()
+    }
+    if v.inspector {
+        gameui.build_inspector(mut t, sb.inspector_model(v.saved_revision))
+    }
+    t.layout(gameui.Rect { x: 0.0, y: 0.0, w: w.to_f32() / overlay.scale, h: h.to_f32() / overlay.scale })
+    t
+}
+
+/// Frames the scene clear of the HUD strip and, when shown, the inspector.
+priv fn dock_ui(mut sb: lab.Sandbox2D, inspector: bool, w: u32, h: u32, scale: f32) {
+    sb.view_inset_top = gameui.HUD_DOCK_HEIGHT * scale / h.to_f32()
+    sb.view_inset_right = if inspector { INSPECTOR_DOCK_WIDTH * scale / w.to_f32() } else { 0.0 }
+}
+
+priv struct Live2D {
+    window: platform.Window
+    win: draw.WindowHandle
+    dev: draw.DeviceHandle
+    format: draw.TextureFormat
+    shaders: draw.CookedShaderSet
+    renderer: draw.Renderer2D
+    overlay: draw.TextOverlay
+    metrics: platform.WindowMetrics
+    resize_pending: bool = false
+    /// Frames presented by renderers replaced after a display-scale change.
+    retired_presented: u64 = 0
+    audio: myaku_audio.AudioEngine
+    clock: core.TickClock
+    sb: lab.Sandbox2D
+    scene_path: str
+    ui: gameui.UiState
+    nav: gameui.NavLatch
+    view: UiView
+    message_until: u64 = 0
+    latched: core.InputFrame
+    last_ns: u64
+    fps_frames: u64 = 0
+    fps_since: u64
+    chimes: u64 = 0
+}
+
+priv fn show_message(mut live: Live2D, message: str) {
+    if !message.is_empty() {
+        live.view.message = message.clone()
+        live.message_until = live.last_ns + MESSAGE_NS
+    }
+}
+
+priv fn save_scene(mut live: Live2D) needs { std.sys.Fs } {
+    let json = live.sb.session.authored.encode_pretty()
+    match try std.sys.write_text(live.scene_path, json) {
+        .Ok(_) => {
+            live.view.saved_revision = live.sb.session.revision
+            show_message(mut live, "saved ${live.scene_path}")
+        }
+        .Err(e) => show_message(mut live, "cannot write ${live.scene_path}: $e")
+    }
+}
+
+priv fn play_cues(mut live: Live2D, cues: [myaku_audio.ImpactCue]) {
+    for cue in cues {
+        let _ = live.audio.handle_impact(cue)
+    }
+}
+
+priv fn apply_command(mut live: Live2D, cmd: gameui.InspectorCommand) needs { std.sys.Fs } {
+    let result = live.sb.apply_inspector(cmd)
+    if cmd == .Reset {
+        live.audio.forget_events()
+    }
+    play_cues(mut live, result.cues)
+    show_message(mut live, result.message)
+    if result.save_requested {
+        save_scene(mut live)
+    }
+}
+
+/// Routes one poll through the inspector first. Returns what is left for gameplay.
+priv fn route_input(mut live: Live2D, poll: platform.PollResult) -> (core.InputFrame, bool) needs { std.sys.Fs } {
+    let m = live.metrics
+    let tree = lab_ui(live.sb, live.view, live.overlay, m.pixel_width, m.pixel_height)
+    let frame = poll.frame
+    let (px, py) = m.to_pixels(frame.pointer_x, frame.pointer_y)
+    let input = gameui.UiInput {
+        pointer_x: px / live.overlay.scale
+        pointer_y: py / live.overlay.scale
+        ..gameui.UiInput.from_frame(frame)
+    }
+    // Nudging does nothing while paused, so a gamepad can then drive the inspector.
+    let nav_to_ui = live.sb.paused || live.ui.focused.is_some()
+    live.nav.apply(frame, nav_to_ui, mut input)
+    let out = live.ui.update(tree, input)
+    for action in out.actions {
+        if gameui.InspectorCommand.from_action(action) is .Some(cmd) {
+            apply_command(mut live, cmd)
+        }
+    }
+    if out.route.ui_consumed_pointer {
+        // Releases still pass, so a press latched before the UI took over can never stick.
+        frame.pointer_pressed = 0
+        live.latched.pointer_pressed = 0
+    } else if frame.is_left_pressed() {
+        live.ui.blur()
+    }
+    if nav_to_ui || out.route.ui_consumed_nav {
+        frame.move_x = 0.0
+        frame.move_y = 0.0
+        frame.action_chime = false
+    }
+    let cam = live.sb.camera_for_viewport(m.pixel_width, m.pixel_height)
+    let (wx, wy) = draw.screen_to_world(cam, px, py)
+    frame.pointer_x = wx
+    frame.pointer_y = wy
+    (frame, out.route.ui_consumed_pointer)
+}
+
+priv fn update_time(mut live: Live2D) -> u64 needs { platform.Native } {
+    let now = platform.ticks_ns()
+    let dt = if now > live.last_ns { now - live.last_ns } else { 0 }
+    live.last_ns += dt
+    live.fps_frames += 1
+    let window = live.last_ns - live.fps_since
+    if window >= FPS_WINDOW_NS {
+        live.view.fps = (live.fps_frames.to_f64() * 1000000000.0 / window.to_f64()).to_f32()
+        live.fps_frames = 0
+        live.fps_since = live.last_ns
+    }
+    if live.last_ns >= live.message_until {
+        live.view.message = ""
+    }
+    dt
+}
+
+priv fn advance_2d(mut live: Live2D, frame: core.InputFrame, ui_consumed: bool, dt: u64) {
+    if frame.action_chime {
+        live.chimes += 1
+        let pitch_hz = 330.0 + (live.chimes % 7).to_f32() * 47.0
+        live.audio.handle_events([core.SimEvent.new(live.chimes, CHIME_SEQ, .ChimeTriggered { pitch_hz, seed: live.chimes })])
+    }
+    live.latched.latch_actions(frame)
+    let was_paused = live.sb.paused
+    let steps = live.clock.advance(dt)
+    for s in 0..steps {
+        let before = live.sb.physics.tick()
+        let input = core.InputFrame.for_tick(frame, live.latched, before, s == 0)
+        let cues = live.sb.step_tick(input, frame.pointer_x, frame.pointer_y, ui_consumed)
+        if live.sb.physics.tick() < before {
+            live.audio.forget_events()
+        }
+        play_cues(mut live, cues)
+    }
+    if steps > 0 {
+        live.latched = core.InputFrame.empty(live.sb.physics.tick(), core.SeatId.local())
+    }
+    if was_paused && !live.sb.paused {
+        live.ui.blur()
+    }
+}
+
+/// Adopts new drawable metrics. The atlas texture is fixed at init, so a new display scale needs
+/// a new renderer. A minimized window has no drawable: keep the last metrics until it returns.
+priv fn refresh_drawable(mut live: Live2D) needs { platform.Native, draw.Gpu, std.sys.Stdio } fails { LabError } {
+    let m = platform.window_metrics(live.window)
+    if !m.has_drawable() {
+        return
+    }
+    live.resize_pending = false
+    live.metrics = m
+    let rebuilt = live.overlay.rescale(m.ui_scale()) catch { e => fail atlas_fail(e) }
+    if rebuilt {
+        let next = draw.Renderer2D.init_with_diagnostics(live.dev, live.format, m.pixel_width, m.pixel_height, live.shaders, live.overlay.upload()) catch {
+            e => fail gpu_fail("renderer rebuild", e)
+        }
+        wait_idle(live.dev)
+        live.retired_presented += live.renderer.presented_frames
+        live.renderer.destroy()
+        live.renderer = next
+    }
+    dock_ui(mut live.sb, live.view.inspector, m.pixel_width, m.pixel_height, live.overlay.scale)
+}
+
+/// One displayed frame: input, fixed ticks, audio, then drawing. Returns false to quit.
+priv fn frame_2d(mut live: Live2D, mut input: platform.InputState, sequence: u32)
+    -> bool needs { platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs } fails { LabError } {
+    let poll = platform.poll_input(mut input, live.sb.physics.tick(), core.SeatId.local(), sequence)
+    if poll.close_requested || poll.frame.quit_requested {
+        return false
+    }
+    if poll.resized is .Some(_) {
+        live.resize_pending = true
+    }
+    if live.resize_pending {
+        refresh_drawable(mut live)?
+    }
+    let dt = update_time(mut live)
+    let (frame, ui_consumed) = route_input(mut live, poll)
+    advance_2d(mut live, frame, ui_consumed, dt)
+
+    let m = live.metrics
+    let tree = lab_ui(live.sb, live.view, live.overlay, m.pixel_width, m.pixel_height)
+    // A paused world shows its latest tick instead of drifting between the last two.
+    let alpha: f32 = if live.sb.paused { 1.0 } else { live.clock.alpha() }
+    let (batch, quads) = lab.build_sandbox_frame(live.sb, alpha, m.pixel_width, m.pixel_height, live.ui.draw(tree), live.overlay)
+    live.renderer.render_frame(live.win, batch, quads, backdrop()) catch { e => fail gpu_fail("render frame", e) }
+    true
+}
+
+priv struct SandboxRequest {
+    smoke: bool
+    hidden: bool
+    frames: Option<u64>
+    scene_path: str
+}
+
+priv fn run_sandbox_gpu(
+    req: SandboxRequest
+    manifest: core.GameManifest
+    move shaders: draw.CookedShaderSet
+    move f: font.Font
+    move sb: lab.Sandbox2D
+    mut checks: Vec<core.EvidenceCheck>
+) needs { platform.Native, draw.Gpu, myaku_audio.AudioSink, std.sys.Stdio, std.sys.Fs } fails { LabError } {
+    let clock = core.TickClock.new(sb.session.authored.tick_rate) catch {
+        e => fail LabError { detail: "tick clock: $e" }
+    }
+    let session = platform.Session.open() catch { e => fail platform_fail("SDL init", e) }
+    defer platform.Session.close(move session)
+    let window = platform.create_window(platform.WindowDesc {
+        title: if req.smoke { "myaku-lab 2D smoke" } else { "myaku-lab - ${sb.session.authored.name}" }
+        width: manifest.window_width
+        height: manifest.window_height
+        resizable: true
+        high_dpi: true
+        hidden: req.hidden
+    }) catch { e => fail platform_fail("create window", e) }
+    defer platform.destroy_window(window)
+    let input = platform.InputState.new()
+    defer input.close()
+    let win = platform.window_gpu_handle(window)
+
+    // Metal API validation is on for the smoke run so misuse fails loudly.
+    let dev = draw.Gpu.create_device(req.smoke) catch { e => fail gpu_fail("create GPU device", e) }
+    defer draw.Gpu.destroy_device(dev)
+    draw.Gpu.claim_window(dev, win) catch { e => fail gpu_fail("claim window", e) }
+    defer draw.Gpu.release_window(dev, win)
+    let requested: draw.SwapchainMode = if manifest.swapchain_mode == "sdr" { .Sdr } else { .SdrLinear }
+    let format = draw.Gpu.configure_swapchain(dev, win, requested, .Vsync) catch {
+        e => fail gpu_fail("configure swapchain", e)
+    }
+    checks.push(observed(true, "GPU device", "driver=${draw.Gpu.capabilities(dev).driver_name} debug_mode=${req.smoke} format=$format"))
+
+    let metrics = platform.window_metrics(window)
+    let overlay = draw.TextOverlay.new(move f, UI_FONT_PX, metrics.ui_scale()) catch { e => fail atlas_fail(e) }
+    let renderer = draw.Renderer2D.init_with_diagnostics(dev, format, metrics.pixel_width, metrics.pixel_height, shaders, overlay.upload()) catch {
+        e => fail gpu_fail("renderer init", e)
+    }
+    let now = platform.ticks_ns()
+    let live = Live2D {
+        window, win, dev, format, renderer, overlay, metrics, clock
+        shaders: move shaders
+        audio: myaku_audio.AudioEngine.new(manifest.audio_sample_rate)
+        sb: move sb
+        scene_path: req.scene_path.clone()
+        ui: gameui.UiState.new(1)
+        nav: gameui.NavLatch.new()
+        view: UiView { inspector: true, saved_revision: 0 }
+        latched: core.InputFrame.empty(0, core.SeatId.local())
+        last_ns: now
+        fps_since: now
+    }
+    defer live.renderer.destroy()
+    defer wait_idle(dev)
+    defer stop_audio(mut live.audio)
+    dock_ui(mut live.sb, live.view.inspector, metrics.pixel_width, metrics.pixel_height, live.overlay.scale)
+    if req.smoke {
+        smoke_2d_body(mut live, mut input, req, mut checks)
+    } else {
+        sandbox_body(mut live, mut input, req.frames)?
+    }
+}
+
+priv fn sandbox_body(mut live: Live2D, mut input: platform.InputState, max_frames: Option<u64>)
+    needs { platform.Native, draw.Gpu, myaku_audio.AudioSink, std.sys.Stdio, std.sys.Fs } fails { LabError } {
+    if (try live.audio.start()) is .Err(e) {
+        std.sys.Stdio.eprintln("myaku-lab: audio unavailable ($e); running silent")
+    }
+    let audio_warned = false
+    let frames: u64 = 0
+    while max_frames is .None || frames < (max_frames ?? 0) {
+        if !frame_2d(mut live, mut input, (frames & 0xFFFF_FFFF).to_u32())? {
+            break
+        }
+        if (try live.audio.pump()) is .Err(e) && !audio_warned {
+            std.sys.Stdio.eprintln("myaku-lab: audio pump failed: $e")
+            audio_warned = true
+        }
+        frames += 1
+    }
+    if max_frames is .Some(_) {
+        std.sys.Stdio.eprintln("myaku-lab: presented=${live.retired_presented + live.renderer.presented_frames} (frames=$frames); exiting cleanly")
+    }
+}
+
+/// Every ID the GPU wrote must belong to a live body, and a body whose center is on screen must
+/// own the pixel there unless an ID-less overlay such as a spring covers it.
+priv fn check_entity_ids(sb: lab.Sandbox2D, drawable: (u32, u32), ids: [u32], width: u32, height: u32) -> core.EvidenceCheck {
+    let known: Set<u32> = []
+    for id in sb.physics.body_ids() {
+        let _ = known.insert(id.slot + 1)
+    }
+    let found: Set<u32> = []
+    let unknown_px: u64 = 0
+    let entity_px: u64 = 0
+    for id in ids {
+        if id == 0 {
+            continue
+        }
+        entity_px += 1
+        if known.contains(id) {
+            let _ = found.insert(id)
+        } else {
+            unknown_px += 1
+        }
+    }
+    let (drawable_w, drawable_h) = drawable
+    let cam = sb.camera_for_viewport(drawable_w, drawable_h)
+    let matched: u64 = 0
+    let mismatched: u64 = 0
+    for body_id in sb.physics.body_ids() {
+        let .Some(body) = sb.physics.body(body_id) else { continue }
+        let (sx, sy) = draw.world_to_screen(cam, body.pose.x, body.pose.y)
+        let x = sx * width.to_f32() / drawable_w.to_f32()
+        let y = sy * height.to_f32() / drawable_h.to_f32()
+        if x < 0.0 || y < 0.0 || x >= width.to_f32() || y >= height.to_f32() {
+            continue
+        }
+        let id = ids[y.to_u64() * width.to_u64() + x.to_u64()]
+        if id == body_id.slot + 1 {
+            matched += 1
+        } else if id != 0 {
+            mismatched += 1
+        }
+    }
+    let ok = unknown_px == 0 && mismatched == 0 && matched > 0 && found.len() == known.len()
+    observed(ok, "2D object-ID readback R32_UINT",
+        "${width}x$height distinct_ids=${found.len()}/${known.len()} entity_px=$entity_px unknown_px=$unknown_px centers_matched=$matched centers_mismatched=$mismatched")
+}
+
+priv fn smoke_audio(mut audio: myaku_audio.AudioEngine) -> core.EvidenceCheck needs { myaku_audio.AudioSink } {
+    let started = try audio.start()
+    let before = audio.voices_triggered
+    let pump_error: Option<myaku_audio.AudioError> = .None
+    let materials: [myaku_audio.SurfaceMaterial; 3] = [.Wood, .Metal, .Glass]
+    for i in 0..3u32 {
+        let surface = materials[i.to_u64()]
+        let _ = audio.handle_impact(myaku_audio.ImpactCue {
+            occurrence: core.EventOccurrenceId { tick: 1_000_000, seq: i }
+            body_a: 0, body_b: i + 1, surface_a: surface, surface_b: surface
+            impulse: 6.0, pan: i.to_f32() - 1.0, tick: 1_000_000, tick_rate_hz: 60
+        })
+        if (try audio.pump()) is .Err(e) {
+            pump_error = .Some(e)
+        }
+    }
+    let peak: f32 = 0.0
+    let block: Vec<f32> = Vec.filled(myaku_audio.BLOCK_SAMPLES, 0.0)
+    audio.render_block_into(mut block)
+    for sample in block {
+        peak = std.num.max(peak, std.f32.abs(sample))
+    }
+    let voices = audio.voices_triggered - before
+    let pushed = audio.total_frames_pushed
+    let rate = audio.spec.sample_rate
+    audio.stop()
+    let errors: Vec<str> = []
+    if started is .Err(e) { errors.push("start=$e") }
+    if pump_error is .Some(e) { errors.push("pump=$e") }
+    if audio.last_stop_error is .Some(e) { errors.push("stop=$e") }
+    let ok = errors.is_empty() && voices == 3 && pushed > 0 && peak > 0.0
+    let note = if errors.is_empty() { "errors=none" } else { std.text.join(errors, " ") }
+    observed(ok, "SDL3 impact audio", "rate=${rate}Hz impact_voices=$voices/3 (Wood, Metal, Glass) frames_pushed=$pushed mixed_peak=${std.text.fmt_f32_fixed(peak, 3)} $note")
+}
+
+priv fn smoke_2d_body(mut live: Live2D, mut input: platform.InputState, req: SandboxRequest, mut checks: Vec<core.EvidenceCheck>)
+    needs { platform.Native, draw.Gpu, myaku_audio.AudioSink, std.sys.Stdio, std.sys.Fs } {
+    let frames = req.frames ?? SMOKE_2D_FRAMES
+    let done: u64 = 0
+    let problem = ""
+    while done < frames {
+        match try frame_2d(mut live, mut input, (done & 0xFFFF_FFFF).to_u32()) {
+            .Ok(true) => done += 1
+            .Ok(false) => {
+                problem = " interrupted=quit or close requested"
+                break
+            }
+            .Err(e) => {
+                problem = " error=${e.detail}"
+                break
+            }
+        }
+    }
+    let presented = live.retired_presented + live.renderer.presented_frames
+    // A visible window must present every frame; a hidden one may legitimately have no drawable.
+    let ok = done == frames && (req.hidden || presented == frames)
+    let m = live.metrics
+    checks.push(observed(ok, "Renderer2D swapchain frames",
+        "hidden=${req.hidden} frames=$done/$frames presented=$presented ${m.pixel_width}x${m.pixel_height} ui_scale=${std.text.fmt_f32_fixed(live.overlay.scale, 2)}$problem"))
+
+    // read_object_ids scales the drawable onto its target, so build at the drawable's size.
+    let drawable = (live.renderer.width, live.renderer.height)
+    let batch = lab.build_sandbox_batch(live.sb, 1.0, drawable.0, drawable.1, [], live.overlay.scale)
+    checks.push(match try live.renderer.read_object_ids(batch, SMOKE_ID_WIDTH, SMOKE_ID_HEIGHT) {
+        .Ok(ids) => check_entity_ids(live.sb, drawable, ids, SMOKE_ID_WIDTH, SMOKE_ID_HEIGHT)
+        .Err(e) => observed(false, "2D object-ID readback R32_UINT", "GPU error $e (${platform.last_error()})")
+    })
+    checks.push(smoke_audio(mut live.audio))
+}
+
+/// The assets every 2D window or capture needs, with the checks that vouch for them.
+priv struct SandboxAssets {
+    manifest: core.GameManifest
+    shaders: Option<draw.CookedShaderSet>
+    font: Option<font.Font>
+    checks: Vec<core.EvidenceCheck>
+}
+
+priv fn load_sandbox_assets() -> SandboxAssets needs { std.sys.Fs } {
+    let (manifest_check, manifest) = check_game_manifest(MANIFEST_PATH)
+    let (shader_check, shaders) = check_cooked_shaders()
+    let (font_check, loaded_font) = read_font(manifest.font_path)
+    SandboxAssets { manifest, shaders, font: loaded_font, checks: [manifest_check, shader_check, font_check] }
+}
+
+priv fn run_sandbox_window(o: CommandOptions) -> u8
+    needs { platform.Native, draw.Gpu, myaku_audio.AudioSink, std.sys.Stdio, std.sys.Fs } {
+    let assets = load_sandbox_assets()
+    if !lab.all_checks_passed(assets.checks) {
+        return emit(lab.format_checks_report("myaku-lab sandbox2d: startup checks failed", assets.checks), false)
+    }
+    let (.Some(set), .Some(f)) = (assets.shaders, assets.font) else { return 1 }
+    let req = SandboxRequest { smoke: false, hidden: false, frames: o.frames, scene_path: o.scene.clone() }
+    let unused: Vec<core.EvidenceCheck> = []
+    try {
+        let sb = new_sandbox(load_scene(o.scene)?, SIM_SEED, true)?
+        run_sandbox_gpu(req, assets.manifest, move set, move f, move sb, mut unused)?
+    } catch {
+        LabError { detail } => {
+            std.sys.Stdio.eprintln("myaku-lab: $detail")
+            return 1
+        }
+    }
+    0
+}
