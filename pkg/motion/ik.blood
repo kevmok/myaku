@@ -1,0 +1,685 @@
+// Limb IK, pelvis drop, foot lock, joint cone limits, and spring chains.
+//
+// Every kernel here is authoritative simulation, so all arithmetic is IEEE-754 `+ - * /` and
+// square root, which round identically on every platform. No joint angle is ever computed:
+// rotations come from orthonormal frames and half-way quaternions, and limits are stored as
+// half-angle quaternion parts.
+namespace myaku_motion
+
+/// Fraction of a limb's full length IK will straighten to.
+pub const MAX_REACH: f32 = 0.999
+priv const EPS_LENGTH: f32 = 1.0e-6
+
+/// Shortest rotation taking direction `from` to direction `to`: `normalize(1 + dot, cross)`.
+/// Opposite directions make a half turn about a perpendicular axis, and a zero or non-finite
+/// direction gives identity.
+pub fn quat_between(from: math.Vec3, to: math.Vec3) -> math.Quat {
+    math.Quat.from_rotation_arc(from, to)
+}
+
+/// Distance a limb of length `length` stretches to for a target `distance` away. Follows
+/// `distance` exactly until `softness * length` short of the limit, then eases toward the limit
+/// with a matching slope and never passes it.
+pub fn soft_reach(distance: f32, length: f32, softness: f32) -> f32 {
+    let soft = clamp_f32(softness, 0.0, 0.5) * length
+    let hard = length - soft
+    if distance <= hard {
+        return distance
+    }
+    if soft <= EPS_LENGTH {
+        return length
+    }
+    let x = (distance - hard) / soft
+    // Written so an enormous `distance` divides to 1 instead of overflowing to NaN.
+    hard + soft * (1.0 - 1.0 / (1.0 + x))
+}
+
+/// A hip-knee-ankle or shoulder-elbow-wrist chain. `mid` descends from `root`, `tip` from `mid`.
+@derive(Copy, Eq)
+pub struct TwoBoneChain {
+    pub root: u16
+    pub mid: u16
+    pub tip: u16
+    /// Share of the reach spent easing into full extension; see `soft_reach`.
+    pub softness: f32 = 0.02
+    /// Keep the tip's world rotation, so a planted sole stays flat while the shin tilts.
+    pub hold_tip_rotation: bool = true
+}
+
+@derive(Copy, Eq)
+pub struct TwoBoneGoal {
+    pub target: math.Vec3
+    /// World direction the knee or elbow points in. Zero keeps the current bend direction.
+    pub pole: math.Vec3 = math.Vec3.ZERO
+    /// Blend from the input pose (`0`) to the solution (`1`).
+    pub weight: f32 = 1.0
+}
+
+@derive(Copy, Eq)
+pub struct TwoBoneResult {
+    /// The tip is on the target in the pose just written, to within `1e-4` of the limb's length.
+    /// A partial weight normally leaves it short.
+    pub reached: bool
+    /// Distance from the tip to the target in that pose. Infinite when IK was refused.
+    pub miss_m: f32
+    /// World positions in that pose: exactly what `compute_palette` will give, float rounding far
+    /// from the origin included.
+    pub mid_pos: math.Vec3
+    pub tip_pos: math.Vec3
+}
+
+priv fn any_perpendicular(dir: math.Vec3) -> math.Vec3 {
+    let axis = if dir.y.abs() < 0.9 { math.Vec3.Y } else { math.Vec3.X }
+    axis.sub(dir.scale(axis.dot(dir))).normalize_or_zero()
+}
+
+/// Unit part of `v` perpendicular to unit `dir`, or `.None` when `v` is zero or parallel to it.
+priv fn perpendicular_part(v: math.Vec3, dir: math.Vec3) -> Option<math.Vec3> {
+    let p = v.sub(dir.scale(v.dot(dir)))
+    if !p.is_finite() || p.length_sq() <= 1.0e-8 * v.length_sq() {
+        return .None
+    }
+    // Projected twice: the first pass leaves rounding error along `dir` when `v` is nearly parallel.
+    let u = p.normalize_or_zero()
+    p = u.sub(dir.scale(u.dot(dir)))
+    p.try_normalize()
+}
+
+/// World rotation taking the frame (`from`, `normal_from`) to (`to`, `normal_to`). Each normal is
+/// a unit vector perpendicular to its unit direction.
+priv fn rotate_frame(from: math.Vec3, normal_from: math.Vec3, to: math.Vec3, normal_to: math.Vec3) -> math.Quat {
+    let a = quat_from_basis(from, normal_from, from.cross(normal_from))
+    let b = quat_from_basis(to, normal_to, to.cross(normal_to))
+    b.mul(a.conjugate()).normalize_or_identity()
+}
+
+/// Analytic two-bone IK. Rotates `root` and `mid` in `pose` so `tip` reaches the target, with the
+/// knee bending toward the pole. The knee turns about its hinge axis only: twist the solve needs
+/// goes to the hip. `palette` is the world pose of `pose`; run `compute_palette` again afterwards.
+/// A non-finite target or a zero-length bone leaves the pose unchanged. So does non-uniform scale
+/// or shear on the hip or knee or anywhere above the tip: turning a joint there also changes bone
+/// lengths and skews the tip.
+@budget(max_heap_allocs: 0)
+pub fn solve_two_bone_ik(mut pose: LocalPose, palette: JointPalette, chain: TwoBoneChain, goal: TwoBoneGoal) -> TwoBoneResult {
+    let root = chain.root.to_u64()
+    let mid = chain.mid.to_u64()
+    let tip = chain.tip.to_u64()
+    let n = std.num.min(pose.joint_count(), palette.joint_count())
+    let refused = TwoBoneResult { reached: false, miss_m: std.f32.INFINITY, mid_pos: math.Vec3.ZERO, tip_pos: math.Vec3.ZERO }
+    if root >= n || mid >= n || tip >= n || !goal.target.is_finite() {
+        return refused
+    }
+    let a = palette.joint_position(root)
+    let b = palette.joint_position(mid)
+    let c = palette.joint_position(tip)
+    let upper = b.distance(a)
+    let lower = c.distance(b)
+    if !(upper > EPS_LENGTH) || !(lower > EPS_LENGTH) || !upper.is_finite() || !lower.is_finite() {
+        return refused
+    }
+    let even = is_uniform_scale(pose.get_scale(root)) && is_uniform_scale(pose.get_scale(mid))
+    if !even || !turns_rigidly(pose, palette, root) || !turns_rigidly(pose, palette, mid) || !turns_rigidly(pose, palette, tip) {
+        return refused
+    }
+    let thigh = b.sub(a).scale(1.0 / upper)
+    let shin = c.sub(b).scale(1.0 / lower)
+
+    let to_target = goal.target.sub(a)
+    let distance = to_target.length()
+    // A target on the root has no direction; keep aiming where the limb already points.
+    let aim = to_target.try_normalize() ?? (c.sub(a).try_normalize() ?? thigh)
+
+    // The knee's side of the root-tip line, before and after.
+    let line = c.sub(a).try_normalize() ?? thigh
+    let bend_now = perpendicular_part(b.sub(a), line)
+    // A target far outside the pose turns the limb a long way; carry the bend round with it.
+    let bend_carried = quat_between(line, aim).mul_vec3(bend_now ?? any_perpendicular(line))
+    let bend_kept = perpendicular_part(bend_carried, aim) ?? any_perpendicular(aim)
+    let bend = perpendicular_part(goal.pole, aim) ?? bend_kept
+    let hinge = aim.cross(bend)
+    let hinge_now = if bend_now is .Some(side) {
+        line.cross(side)
+    } else {
+        // A straight limb has no bend plane, so take the one the solution wants.
+        let back = quat_between(aim, line).mul_vec3(bend)
+        line.cross(perpendicular_part(back, line) ?? any_perpendicular(line))
+    }
+
+    let reach = upper + lower
+    let limit = reach * MAX_REACH
+    let nearest = std.f32.min((upper - lower).abs() + 0.001 * reach, limit)
+    let aimed = std.f32.clamp(soft_reach(distance, limit, chain.softness), nearest, limit)
+
+    // Law of cosines, kept as lengths: the knee sits `along` the aim line and `out` to its side.
+    let along = (upper * upper + aimed * aimed - lower * lower) / (2.0 * aimed)
+    let out = std.f32.sqrt(std.f32.max(upper * upper - along * along, 0.0))
+    let mid_pos = a.add(aim.scale(along)).add(bend.scale(out))
+    let tip_pos = a.add(aim.scale(aimed))
+    let thigh_new = mid_pos.sub(a).normalize_or_zero()
+    let shin_new = tip_pos.sub(mid_pos).normalize_or_zero()
+
+    let root_turn = rotate_frame(thigh, normal_to(hinge_now, thigh), thigh_new, normal_to(hinge, thigh_new))
+    let mid_turn = rotate_frame(shin, normal_to(hinge_now, shin), shin_new, normal_to(hinge, shin_new))
+
+    let w = clamp01(goal.weight)
+    let hip = joint_turn(pose, palette, root)
+    let knee = joint_turn(pose, palette, mid)
+    let ankle = joint_turn(pose, palette, tip)
+    let hip_solved = hip.local_after(math.Quat.IDENTITY, root_turn)
+    let knee_solved = knee.local_after(root_turn, mid_turn)
+    let hip_local = blend_local(hip.local, hip_solved, w)
+    let knee_local = blend_local(knee.local, knee_solved, w)
+    pose.set_rotation(root, hip_local)
+    pose.set_rotation(mid, knee_local)
+    if chain.hold_tip_rotation {
+        // Held against the shin as blended. Blending the ankle's own rotation instead would tilt
+        // the foot at every weight between the ends.
+        let shin_turn = knee.world_turn(hip.world_turn(math.Quat.IDENTITY, hip_local), knee_local)
+        pose.set_rotation(tip, ankle.local_after(shin_turn, math.Quat.IDENTITY))
+    }
+
+    let written_mid = column3(reposed_world(palette, pose, root, mid).w_axis)
+    let written_tip = column3(reposed_world(palette, pose, root, tip).w_axis)
+    let miss_m = written_tip.distance(goal.target)
+    TwoBoneResult { reached: miss_m <= 1.0e-4 * reach, miss_m, mid_pos: written_mid, tip_pos: written_tip }
+}
+
+/// Whether turning joint `i` moves everything below it rigidly: the frame it turns in, its own
+/// scale excluded, must be a rotation with one scale for all axes.
+priv fn turns_rigidly(pose: LocalPose, palette: JointPalette, i: u64) -> bool {
+    let s = pose.get_scale(i)
+    if s.x == 0.0 || s.y == 0.0 || s.z == 0.0 {
+        return false
+    }
+    let m = palette.world_matrices[i]
+    let zero = math.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    is_conformal(math.Mat4.from_cols(m.x_axis.scale(1.0 / s.x), m.y_axis.scale(1.0 / s.y), m.z_axis.scale(1.0 / s.z), zero))
+}
+
+/// `normal` re-squared against `dir`. Falls back for a normal that rounding made unusable.
+priv fn normal_to(normal: math.Vec3, dir: math.Vec3) -> math.Vec3 {
+    perpendicular_part(normal, dir) ?? any_perpendicular(dir)
+}
+
+/// One joint's rotation split into its parent frame and its own local part. The frame is recovered
+/// from the world and local rotations, so root transforms and skipped glTF ancestors need no
+/// special case.
+@derive(Copy, Eq)
+priv struct JointTurn {
+    priv world: math.Quat
+    priv frame: math.Quat
+    priv local: math.Quat
+}
+
+priv fn joint_turn(pose: LocalPose, palette: JointPalette, i: u64) -> JointTurn {
+    let world = quat_from_mat4(palette.world_matrices[i])
+    let local = pose.get_rotation(i).normalize_or_identity()
+    JointTurn { world, frame: world.mul(local.conjugate()), local }
+}
+
+/// Local rotation that turns the joint by the world rotation `turn` when its parent has already
+/// turned by `parent_turn`.
+priv fn JointTurn.local_after(j: JointTurn, parent_turn: math.Quat, turn: math.Quat) -> math.Quat {
+    parent_turn.mul(j.frame).conjugate().mul(turn.mul(j.world)).normalize_or_identity()
+}
+
+/// World turn of the joint once its parent has turned by `parent_turn` and its own rotation is
+/// `local`.
+priv fn JointTurn.world_turn(j: JointTurn, parent_turn: math.Quat, local: math.Quat) -> math.Quat {
+    parent_turn.mul(j.frame).mul(local).mul(j.world.conjugate()).normalize_or_identity()
+}
+
+/// Blending the local rotation keeps a knee on its hinge at every weight.
+priv fn blend_local(from: math.Quat, to: math.Quat, weight: f32) -> math.Quat {
+    if weight >= 1.0 { to } else { from.nlerp(to, weight) }
+}
+
+/// One leg's reach requirement for `solve_pelvis_drop`.
+@derive(Copy, Eq)
+pub struct LegReach {
+    /// Hip joint and ankle target, in world space.
+    pub hip: math.Vec3
+    pub target: math.Vec3
+    /// Longest hip-to-ankle distance allowed, usually a little under the leg length.
+    pub max_reach_m: f32
+}
+
+@derive(Copy, Eq)
+pub struct PelvisDrop {
+    /// Distance to lower the pelvis along `-up`, inside `[min_drop, max_drop]`.
+    pub drop_m: f32
+    /// Drop the most demanding leg needs, before clamping.
+    pub required_m: f32
+    /// `max_drop` was too small: some leg will miss its target.
+    pub saturated: bool
+}
+
+/// Smallest pelvis drop along unit `up` that brings every leg's target within reach, limited to
+/// `[min_drop, max_drop]`. Exact, and continuous in the hips and targets. A target too far to the
+/// side for any drop asks for the hip to come level with it. With no legs the drop is `min_drop`.
+@budget(max_heap_allocs: 0)
+pub fn solve_pelvis_drop(legs: [LegReach], up: math.Vec3, min_drop: f32, max_drop: f32) -> PelvisDrop {
+    let required = min_drop
+    for leg in legs {
+        let offset = leg.hip.sub(leg.target)
+        if !offset.is_finite() || !leg.max_reach_m.is_finite() {
+            continue
+        }
+        let height = offset.dot(up)
+        let side_sq = offset.sub(up.scale(height)).length_sq()
+        let span = std.f32.sqrt(std.f32.max(leg.max_reach_m * leg.max_reach_m - side_sq, 0.0))
+        required = std.f32.max(required, height - span)
+    }
+    let ceiling = std.f32.max(min_drop, max_drop)
+    PelvisDrop { drop_m: std.f32.min(required, ceiling), required_m: required, saturated: required > ceiling + EPS_LENGTH }
+}
+
+/// One step of a damped spring toward `target`, solved with backward Euler, so it stays stable
+/// for any stiffness and time step. `omega` is the natural frequency in rad/s; `damping` is the
+/// damping ratio (`1` is critical). Never overshoots at or above critical damping. Returns
+/// `(position, velocity)`.
+///
+/// Semi-implicit Euler, which leaves the pull explicit, is not used: it gains energy without limit
+/// once `omega * dt` nears `2`, and at lower stiffness when the time step varies.
+priv fn spring_step(x: math.Vec3, v: math.Vec3, target: math.Vec3, accel: math.Vec3, omega: f32, damping: f32, dt: f32) -> (math.Vec3, math.Vec3) {
+    let k = omega * omega
+    let pull = target.sub(x).scale(k).add(accel).scale(dt)
+    let v_new = v.add(pull).scale(1.0 / (1.0 + 2.0 * damping * omega * dt + k * dt * dt))
+    (x.add(v_new.scale(dt)), v_new)
+}
+
+/// Eases the pelvis toward each tick's `solve_pelvis_drop` result so steps in the terrain do not
+/// jolt the hips. While it lags, legs may miss their targets by up to the remaining distance.
+@derive(Copy, Eq)
+pub struct PelvisDropSmoother {
+    pub drop_m: f32
+    pub velocity: f32
+}
+
+pub fn PelvisDropSmoother.new() -> PelvisDropSmoother {
+    PelvisDropSmoother { drop_m: 0.0, velocity: 0.0 }
+}
+
+/// Moves toward `target_m` with a critically damped spring of `omega` rad/s.
+pub fn PelvisDropSmoother.step(mut s: PelvisDropSmoother, target_m: f32, omega: f32, dt_s: f32) -> f32 {
+    if !target_m.is_finite() || !(dt_s > 0.0) || !(omega > 0.0) {
+        return s.drop_m
+    }
+    let up = math.Vec3.Y
+    let (x, v) = spring_step(up.scale(s.drop_m), up.scale(s.velocity), up.scale(target_m), math.Vec3.ZERO, omega, 1.0, dt_s)
+    s.drop_m = x.y
+    s.velocity = v.y
+    x.y
+}
+
+/// The surface under a foot. `entity` is `.None` for static ground.
+@derive(Copy, Eq)
+pub struct SupportFrame {
+    pub entity: Option<core.EntityId> = .None
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub rot: math.Quat = math.Quat.IDENTITY
+}
+
+pub fn SupportFrame.to_world(s: SupportFrame, local: math.Vec3) -> math.Vec3 {
+    s.pos.add(s.rot.mul_vec3(local))
+}
+
+/// Holds one foot still on its support from plant to lift, then releases it smoothly.
+///
+/// The lock point is stored in the support's frame, so a planted foot rides moving and rotating
+/// platforms with no slip. On release the gap back to the animated foot closes over `release_s`
+/// along a cubic that starts at the locked foot's position and velocity, so nothing pops.
+pub struct FootLockController {
+    pub release_s: f32
+    pub locked: bool
+    priv anchor_local: math.Vec3
+    priv support: Option<core.EntityId>
+    /// Gap and gap velocity at release, and time since.
+    priv offset: math.Vec3
+    priv offset_velocity: math.Vec3
+    priv released_for_s: f32
+    priv last_input: math.Vec3
+    priv last_output: math.Vec3
+    priv started: bool
+}
+
+pub fn FootLockController.new(release_s: f32) -> FootLockController {
+    FootLockController {
+        release_s: positive_time(release_s)
+        locked: false
+        anchor_local: math.Vec3.ZERO
+        support: .None
+        offset: math.Vec3.ZERO
+        offset_velocity: math.Vec3.ZERO
+        released_for_s: positive_time(release_s)
+        last_input: math.Vec3.ZERO
+        last_output: math.Vec3.ZERO
+        started: false
+    }
+}
+
+/// Forgets the lock and any release in progress. Call it when the character teleports.
+pub fn FootLockController.reset(mut f: FootLockController) {
+    f = FootLockController.new(f.release_s)
+}
+
+/// One tick. `animated` is the foot's world position from the clip and `planted` the clip's
+/// `FootPlant`/`FootLift` intent. Returns the world target for `solve_two_bone_ik`. A non-finite
+/// input holds the last output.
+@budget(max_heap_allocs: 0)
+pub fn FootLockController.step(mut f: FootLockController, animated: math.Vec3, planted: bool, support: SupportFrame, dt_s: f32) -> math.Vec3 {
+    if !animated.is_finite() || !support.pos.is_finite() || !support.rot.is_finite() {
+        return f.last_output
+    }
+    let dt = positive_time(dt_s)
+    if !f.started {
+        f.started = true
+        f.last_input = animated
+        f.last_output = animated
+    }
+    if f.locked && !planted {
+        f.locked = false
+        // The support carried the locked foot; the foot leaves with that velocity, not at rest.
+        let carried = if support.entity == f.support { support.to_world(f.anchor_local) } else { f.last_output }
+        let rate = if dt > 0.0 { 1.0 / dt } else { 0.0 }
+        let foot_velocity = carried.sub(f.last_output).scale(rate)
+        let clip_velocity = animated.sub(f.last_input).scale(rate)
+        f.offset = f.last_output.sub(f.last_input)
+        f.offset_velocity = foot_velocity.sub(clip_velocity)
+        f.released_for_s = 0.0
+    }
+    let out = if f.locked && support.entity == f.support {
+        support.to_world(f.anchor_local)
+    } else if f.locked {
+        // Stepped onto another support without lifting: hold the foot where it stands.
+        f.lock_at(f.last_output, support)
+        f.last_output
+    } else {
+        f.released_for_s = std.f32.min(f.released_for_s + dt, f.release_s)
+        let free = animated.add(f.release_offset())
+        if planted {
+            f.lock_at(free, support)
+        }
+        free
+    }
+    f.last_input = animated
+    f.last_output = out
+    out
+}
+
+priv fn FootLockController.lock_at(mut f: FootLockController, world: math.Vec3, support: SupportFrame) {
+    f.locked = true
+    f.support = support.entity
+    f.anchor_local = support_local_point(world, support.pos, support.rot)
+}
+
+/// Cubic Hermite from the release gap to zero offset and velocity.
+priv fn FootLockController.release_offset(f: FootLockController) -> math.Vec3 {
+    if f.released_for_s >= f.release_s {
+        return math.Vec3.ZERO
+    }
+    let s = f.released_for_s / f.release_s
+    let r = 1.0 - s
+    f.offset.scale(r * r * (1.0 + 2.0 * s)).add(f.offset_velocity.scale(r * r * s * f.release_s))
+}
+
+pub fn FootLockController.state_hash(f: FootLockController) -> u64 {
+    let h = hash_bool(hash_bool(FNV_OFFSET_BASIS, f.locked), f.started)
+    h = hash_f32(hash_f32(h, f.release_s), f.released_for_s)
+    h = hash_vec3(hash_vec3(hash_vec3(h, f.anchor_local), f.offset), f.offset_velocity)
+    h = hash_vec3(hash_vec3(h, f.last_input), f.last_output)
+    match f.support {
+        .Some(id) => hash_u32(hash_u32(hash_bool(h, true), id.slot), id.gen)
+        .None => hash_bool(h, false)
+    }
+}
+
+/// Swing and twist limits about a bone's own axis. Limits are stored as the `w` part of the
+/// limiting half-angle quaternion: `1` allows no rotation and `0` allows a half turn each way.
+/// Build one from angles with `cone_limit_from_angles`.
+@derive(Copy, Eq)
+pub struct ConeLimit {
+    /// Unit bone axis in the joint's local frame.
+    pub axis: math.Vec3
+    pub min_swing_w: f32
+    pub min_twist_w: f32
+}
+
+/// Limits `q` to the cone. Swing keeps its direction and twist its sign, so a clamped joint stops
+/// at the limit instead of flipping. A rotation inside both limits keeps its orientation.
+@budget(max_heap_allocs: 0)
+pub fn clamp_swing_twist_cone(q: math.Quat, limit: ConeLimit) -> math.Quat {
+    let axis = limit.axis.normalize_or_zero()
+    let unit = q.normalize_or_identity().canon()
+    if axis == math.Vec3.ZERO {
+        return unit
+    }
+    let twist = quat_twist(unit, axis)
+    let swing = unit.mul(twist.conjugate())
+    clamp_half_turn(swing, limit.min_swing_w).mul(clamp_half_turn(twist, limit.min_twist_w)).normalize_or_identity()
+}
+
+/// Limits a rotation with non-negative `w` to the rotation about the same axis whose `w` is `min_w`.
+priv fn clamp_half_turn(q: math.Quat, min_w: f32) -> math.Quat {
+    let w = clamp01(min_w)
+    if q.w >= w {
+        return q
+    }
+    let v = math.Vec3 { x: q.x, y: q.y, z: q.z }.normalize_or_zero().scale(std.f32.sqrt(1.0 - w * w))
+    math.Quat { x: v.x, y: v.y, z: v.z, w }
+}
+
+/// A capsule the spring chain stays outside of. Equal ends make a sphere.
+@derive(Copy, Eq)
+pub struct CapsuleCollider {
+    pub a: math.Vec3
+    pub b: math.Vec3
+    pub radius: f32
+}
+
+@derive(Copy, Eq)
+pub struct SpringChainConfig {
+    /// Natural frequency of the pull toward the animated pose, in rad/s.
+    pub omega: f32 = 12.0
+    /// `1` settles fastest without overshoot; lower values swing.
+    pub damping: f32 = 0.6
+    pub gravity: math.Vec3 = math.Vec3.ZERO
+    /// Joint radius against colliders.
+    pub radius: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum SpringChainError {
+    /// A chain needs a pinned joint and at least one more.
+    TooShort
+    /// Joint `index` in the list is not in the skeleton or not a child of the one before it.
+    NotAChain { index: u64 }
+    InvalidConfig
+}
+
+/// Hair, cape, or tail joints that trail their animated pose. The first joint is pinned to the
+/// animation. Springs are leaves: solve IK first, and never put an IK joint below a chain.
+pub struct SpringChain {
+    pub config: SpringChainConfig
+    priv joints: Vec<u16>
+    priv positions: Vec<math.Vec3>
+    priv velocities: Vec<math.Vec3>
+}
+
+pub fn SpringChain.new(skel: Skeleton, palette: JointPalette, move joints: Vec<u16>, config: SpringChainConfig) -> SpringChain fails { SpringChainError } {
+    if joints.len() < 2 {
+        fail .TooShort
+    }
+    let n = std.num.min(skel.joint_count(), palette.joint_count())
+    for i in 0..joints.len() {
+        let j = joints[i].to_u64()
+        if j >= n || (i > 0 && skel.parent_of(j) != joints[i - 1].to_i32()) {
+            fail .NotAChain { index: i }
+        }
+    }
+    let ok = config.omega >= 0.0 && config.damping >= 0.0 && (config.omega * config.omega).is_finite() &&
+        (config.omega * config.damping).is_finite() &&
+        config.gravity.is_finite() && config.radius.is_finite() && config.radius >= 0.0
+    if !ok {
+        fail .InvalidConfig
+    }
+    let zero = [math.Vec3.ZERO for _ in joints]
+    let chain = SpringChain { config, joints: move joints, positions: zero.clone(), velocities: zero }
+    chain.reset(palette)
+    chain
+}
+
+/// Snaps the chain to the animated pose at rest. Call it when the character teleports.
+@budget(max_heap_allocs: 0)
+pub fn SpringChain.reset(mut chain: SpringChain, palette: JointPalette) {
+    for i in 0..chain.joints.len() {
+        chain.positions[i] = palette.joint_position(chain.joints[i].to_u64())
+        chain.velocities[i] = math.Vec3.ZERO
+    }
+}
+
+/// World positions of the simulated joints.
+pub fn SpringChain.positions_view(chain: SpringChain) -> [math.Vec3] {
+    chain.positions.view_of()
+}
+
+/// One fixed step. `palette` is the final animated pose, after IK. Each joint springs toward its
+/// animated position with an implicit Euler step, then position projection restores its segment
+/// length and swings it clear of `colliders`. Segments never stretch.
+@budget(max_heap_allocs: 0)
+pub fn SpringChain.step(mut chain: SpringChain, palette: JointPalette, colliders: [CapsuleCollider], dt_s: f32) {
+    let n = chain.joints.len()
+    for i in 0..n {
+        if chain.joints[i].to_u64() >= palette.joint_count() || !chain.animated(palette, i).is_finite() {
+            return
+        }
+    }
+    if !dt_s.is_finite() || dt_s <= 0.0 {
+        return
+    }
+    let c = chain.config
+    chain.velocities[0] = chain.animated(palette, 0).sub(chain.positions[0]).scale(1.0 / dt_s)
+    chain.positions[0] = chain.animated(palette, 0)
+    for i in 1..n {
+        let start = chain.positions[i]
+        let (moved, _) = spring_step(start, chain.velocities[i], chain.animated(palette, i), c.gravity, c.omega, c.damping, dt_s)
+        // Parents are already final, so one root-to-tip pass settles every segment.
+        let head = chain.positions[i - 1]
+        let rest = chain.animated(palette, i).sub(chain.animated(palette, i - 1))
+        let x = with_length(head, moved, rest)
+        // Clearing one collider can enter another, and a capsule's nearest point shifts as the joint
+        // swings, so go round a few times.
+        for _ in 0..4 {
+            for col in colliders {
+                x = swing_clear(head, x, rest, col, c.radius)
+            }
+        }
+        chain.positions[i] = x
+        // Taken from the constrained motion, so a blocked joint loses the speed it could not use.
+        chain.velocities[i] = x.sub(start).scale(1.0 / dt_s)
+    }
+}
+
+priv fn SpringChain.animated(chain: SpringChain, palette: JointPalette, i: u64) -> math.Vec3 {
+    palette.joint_position(chain.joints[i].to_u64())
+}
+
+/// The point toward `x` from `head` at the length of `rest`. Falls back to `rest`'s direction.
+priv fn with_length(head: math.Vec3, x: math.Vec3, rest: math.Vec3) -> math.Vec3 {
+    match x.sub(head).try_normalize() {
+        .Some(dir) => head.add(dir.scale(rest.length()))
+        .None => head.add(rest)
+    }
+}
+
+/// Moves `x` out of a collider while keeping its distance from `head`.
+priv fn swing_clear(head: math.Vec3, x: math.Vec3, rest: math.Vec3, col: CapsuleCollider, radius: f32) -> math.Vec3 {
+    let axis = col.b.sub(col.a)
+    let len_sq = axis.length_sq()
+    let u = if len_sq > 0.0 { clamp01(x.sub(col.a).dot(axis) / len_sq) } else { 0.0 }
+    let center = col.a.add(axis.scale(u))
+    let clearance = col.radius + radius
+    if !(x.distance(center) < clearance) {
+        return x
+    }
+    let line = axis.normalize_or_zero()
+    if u > 0.0 && u < 1.0 && line != math.Vec3.ZERO {
+        swing_off_cylinder(head, x, rest, center, line, clearance)
+    } else {
+        swing_off_sphere(head, x, rest, center, line, clearance)
+    }
+}
+
+/// Swings to the nearest point where the segment's reach meets the sphere's surface. A segment
+/// aimed straight at the centre has no side to swing to, so it goes across the capsule's `line`,
+/// then toward the animated segment, then along a fixed perpendicular. When the whole segment fits
+/// inside the sphere it points straight out.
+priv fn swing_off_sphere(head: math.Vec3, x: math.Vec3, rest: math.Vec3, center: math.Vec3, line: math.Vec3, clearance: f32) -> math.Vec3 {
+    let to_center = center.sub(head)
+    let .Some(toward) = to_center.try_normalize() else {
+        return x
+    }
+    let length = x.distance(head)
+    let along = meet(length, to_center.length(), clearance)
+    let out = std.f32.sqrt(std.f32.max(length * length - along * along, 0.0))
+    let across = toward.cross(line).try_normalize() ?? (perpendicular_part(rest, toward) ?? any_perpendicular(toward))
+    let side = perpendicular_part(x.sub(head), toward) ?? across
+    head.add(toward.scale(along)).add(side.scale(out))
+}
+
+/// The same in the plane across the capsule's `line`, so the joint leaves by the nearest side and
+/// keeps its place along the capsule. Sliding along it would never get out.
+priv fn swing_off_cylinder(head: math.Vec3, x: math.Vec3, rest: math.Vec3, center: math.Vec3, line: math.Vec3, clearance: f32) -> math.Vec3 {
+    let length = x.distance(head)
+    let offset = x.sub(head)
+    let lengthwise = offset.dot(line)
+    let inward = center.sub(head)
+    let to_line = inward.sub(line.scale(inward.dot(line)))
+    let distance = to_line.length()
+    // With the head inside too, the joint must point far enough across the line to get out at all.
+    let across = std.f32.sqrt(std.f32.max(length * length - lengthwise * lengthwise, 0.0))
+    let needed = std.f32.min(clearance - distance, length)
+    if across < needed {
+        across = needed
+        let kept = std.f32.sqrt(std.f32.max(length * length - needed * needed, 0.0))
+        lengthwise = if lengthwise < 0.0 { -kept } else { kept }
+    }
+    let toward = to_line.try_normalize() ?? (perpendicular_part(offset, line) ?? (perpendicular_part(rest, line) ?? any_perpendicular(line)))
+    let along = if distance > EPS_LENGTH { meet(across, distance, clearance) } else { across }
+    let out = std.f32.sqrt(std.f32.max(across * across - along * along, 0.0))
+    let side = line.cross(toward)
+    let sign: f32 = if offset.dot(side) < 0.0 { -1.0 } else { 1.0 }
+    head.add(line.scale(lengthwise)).add(toward.scale(along)).add(side.scale(out * sign))
+}
+
+/// How far toward a centre `distance` away a segment of `length` must aim to end `clearance` from
+/// it: the law of cosines, limited to what the segment can do.
+priv fn meet(length: f32, distance: f32, clearance: f32) -> f32 {
+    clamp_f32((length * length + distance * distance - clearance * clearance) / (2.0 * distance), -length, length)
+}
+
+/// Turns the chain's joints in `pose` to follow the simulation. `palette` is the animated world
+/// pose passed to `step`. Run `compute_palette` again afterwards.
+@budget(max_heap_allocs: 0)
+pub fn SpringChain.apply(chain: SpringChain, palette: JointPalette, mut pose: LocalPose) {
+    let parent_turn = math.Quat.IDENTITY
+    for i in 0..chain.joints.len() - 1 {
+        let joint = chain.joints[i].to_u64()
+        if joint >= pose.joint_count() || joint >= palette.joint_count() {
+            return
+        }
+        let rest = chain.animated(palette, i + 1).sub(chain.animated(palette, i))
+        // Continue from the parent's turn, so no segment twists relative to the one before it.
+        let turn = quat_between(parent_turn.mul_vec3(rest), chain.positions[i + 1].sub(chain.positions[i])).mul(parent_turn)
+        pose.set_rotation(joint, joint_turn(pose, palette, joint).local_after(parent_turn, turn))
+        parent_turn = turn
+    }
+}
+
+pub fn SpringChain.state_hash(chain: SpringChain) -> u64 {
+    let h = hash_u64(FNV_OFFSET_BASIS, chain.joints.len())
+    for i in 0..chain.joints.len() {
+        h = hash_vec3(hash_vec3(hash_u32(h, chain.joints[i].to_u32()), chain.positions[i]), chain.velocities[i])
+    }
+    h
+}

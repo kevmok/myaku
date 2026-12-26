@@ -1,0 +1,417 @@
+// Parametric blend spaces: 1D (speed, lean), polar 2D (directional locomotion), and barycentric
+// 2D (freeform). Every clip in a space is sampled at one shared phase, so feet stay in step while
+// the parameter moves.
+namespace myaku_motion
+
+@derive(Copy, Eq, Show)
+pub enum BlendSpaceError {
+    Empty
+    /// A sample coordinate is not finite.
+    NonFinite
+    /// Coordinates must strictly increase, and polar directions must lie in `[0, TAU)`.
+    Unsorted
+    /// The clip table does not match `speeds * directions`.
+    WrongClipCount { expected: u64, actual: u64 }
+    /// Triangle `index` names a missing sample or has no area.
+    BadTriangle { index: u64 }
+}
+
+/// Up to four clips and their weights, which sum to one. Unused slots have zero weight.
+@derive(Copy, Eq, Show)
+pub struct BlendWeights {
+    pub count: u64
+    pub clips: [u64; 4]
+    pub weights: [f32; 4]
+}
+
+priv fn BlendWeights.none() -> BlendWeights {
+    BlendWeights { count: 0, clips: [0; 4], weights: [0.0; 4] }
+}
+
+/// Adds a positive weight, merging clips that appear twice.
+priv fn BlendWeights.add(mut w: BlendWeights, clip: u64, weight: f32) {
+    if !(weight > 0.0) {
+        return
+    }
+    for i in 0..w.count {
+        if w.clips[i] == clip {
+            w.weights[i] += weight
+            return
+        }
+    }
+    if w.count < 4 {
+        w.clips[w.count] = clip
+        w.weights[w.count] = weight
+        w.count += 1
+    }
+}
+
+/// Phase shared by every clip in a blend space, held as an unsigned 32-bit fraction of a cycle.
+/// Fixed-point steps wrap exactly, so the phase keeps the same precision however long it runs.
+@derive(Copy, Eq, Show)
+pub struct SyncPhase {
+    pub fraction: u32
+    pub cycles: u64
+    priv started: bool
+}
+
+priv const PHASE_ONE: f64 = 4294967296.0
+
+pub fn SyncPhase.new() -> SyncPhase {
+    SyncPhase { fraction: 0, cycles: 0, started: false }
+}
+
+/// Phase in `[0, 1)`.
+pub fn SyncPhase.value(p: SyncPhase) -> f32 {
+    // Truncated to 24 bits so the nearest `f32` never rounds up to 1.
+    (p.fraction & 0xFFFF_FF00).to_f32() / 4294967296.0
+}
+
+/// Advances by `dt_s` through a cycle lasting `cycle_s`, and returns the span for
+/// `collect_phase_events_unwrapped`. A non-positive step or cycle leaves the phase unchanged.
+pub fn SyncPhase.advance(mut p: SyncPhase, dt_s: f32, cycle_s: f32) -> PhaseSpan {
+    let prev = p.value()
+    let cycles = if cycle_s.is_finite() && cycle_s > 0.0 && dt_s.is_finite() && dt_s > 0.0 {
+        std.f64.min(dt_s.to_f64() / cycle_s.to_f64(), 1.0e6)
+    } else {
+        0.0
+    }
+    let step = std.f64.round(cycles * PHASE_ONE).to_u64()
+    if step == 0 {
+        return PhaseSpan { prev_phase: prev, end_phase: prev, full_wraps: 0, delta_cycles: 0.0, looping: true, include_start: false }
+    }
+    let total = p.fraction.to_u64() + step
+    let wraps = total >> 32
+    let include_start = !p.started
+    p.fraction = (total & 0xFFFF_FFFF).to_u32()
+    p.cycles += wraps
+    p.started = true
+    PhaseSpan { prev_phase: prev, end_phase: p.value(), full_wraps: wraps.to_u32(), delta_cycles: cycles.to_f32(), looping: true, include_start }
+}
+
+/// Weighted cycle length of the blended clips, which keeps stride rate continuous as weights move.
+pub fn blended_duration(clips: [AnimClip], w: BlendWeights) -> f32 {
+    let total: f32 = 0.0
+    for i in 0..w.count {
+        if w.clips[i] < clips.len {
+            total += w.weights[i] * clips[w.clips[i]].duration_s
+        }
+    }
+    total
+}
+
+@derive(Copy, Eq)
+pub struct BlendSample1D {
+    pub clip_index: u64
+    pub x: f32
+}
+
+/// Clips along one parameter, each blended with its neighbour.
+pub struct BlendSpace1D {
+    priv samples: Vec<BlendSample1D>
+}
+
+/// `samples` must be sorted by strictly increasing `x`.
+pub fn BlendSpace1D.new(move samples: Vec<BlendSample1D>) -> BlendSpace1D fails { BlendSpaceError } {
+    if samples.is_empty() {
+        fail .Empty
+    }
+    for i in 0..samples.len() {
+        if !samples[i].x.is_finite() {
+            fail .NonFinite
+        }
+        if i > 0 && samples[i].x <= samples[i - 1].x {
+            fail .Unsorted
+        }
+    }
+    BlendSpace1D { samples: move samples }
+}
+
+/// The two clips around `x`, clamped to the ends of the range. A non-finite `x` uses the first.
+@budget(max_heap_allocs: 0)
+pub fn BlendSpace1D.weights(space: BlendSpace1D, x: f32) -> BlendWeights {
+    let w = BlendWeights.none()
+    let last = space.samples.len() - 1
+    if !(x > space.samples[0].x) {
+        w.add(space.samples[0].clip_index, 1.0)
+        return w
+    }
+    for i in 0..last {
+        let hi = space.samples[i + 1]
+        if x < hi.x {
+            let lo = space.samples[i]
+            let u = (x - lo.x) / (hi.x - lo.x)
+            w.add(lo.clip_index, 1.0 - u)
+            w.add(hi.clip_index, u)
+            return w
+        }
+    }
+    w.add(space.samples[last].clip_index, 1.0)
+    w
+}
+
+@derive(Copy, Eq)
+pub struct BlendSample2D {
+    pub clip_index: u64
+    pub x: f32
+    pub y: f32
+}
+
+/// A two-parameter blend space.
+pub enum BlendSpace2D {
+    /// Directions times speeds, with an optional idle clip at zero speed. `clips` is row-major:
+    /// every direction of the slowest speed first.
+    Polar { idle_clip: Option<u64>, directions: Vec<f32>, speeds: Vec<f32>, clips: Vec<u64> }
+    /// Freeform samples joined by triangles.
+    Barycentric { samples: Vec<BlendSample2D>, triangles: Vec<[u64; 3]> }
+}
+
+/// `directions` are radians in `[0, TAU)` measured from `+x` toward `+y`; `speeds` are positive.
+/// Both strictly increase.
+pub fn BlendSpace2D.polar(
+    idle_clip: Option<u64>,
+    move directions: Vec<f32>,
+    move speeds: Vec<f32>,
+    move clips: Vec<u64>
+) -> BlendSpace2D fails { BlendSpaceError } {
+    if directions.is_empty() || speeds.is_empty() {
+        fail .Empty
+    }
+    for i in 0..directions.len() {
+        if !directions[i].is_finite() {
+            fail .NonFinite
+        }
+        if directions[i] < 0.0 || directions[i] >= std.f32.TAU || (i > 0 && directions[i] <= directions[i - 1]) {
+            fail .Unsorted
+        }
+    }
+    for i in 0..speeds.len() {
+        if !speeds[i].is_finite() {
+            fail .NonFinite
+        }
+        if speeds[i] <= 0.0 || (i > 0 && speeds[i] <= speeds[i - 1]) {
+            fail .Unsorted
+        }
+    }
+    let expected = directions.len() * speeds.len()
+    if clips.len() != expected {
+        fail .WrongClipCount { expected, actual: clips.len() }
+    }
+    .Polar { idle_clip, directions: move directions, speeds: move speeds, clips: move clips }
+}
+
+/// Triangles may wind either way but must not overlap, or the blend jumps where they do.
+pub fn BlendSpace2D.barycentric(
+    move samples: Vec<BlendSample2D>,
+    move triangles: Vec<[u64; 3]>
+) -> BlendSpace2D fails { BlendSpaceError } {
+    if samples.is_empty() || triangles.is_empty() {
+        fail .Empty
+    }
+    for s in samples {
+        if !s.x.is_finite() || !s.y.is_finite() {
+            fail .NonFinite
+        }
+    }
+    for ti in 0..triangles.len() {
+        let t = triangles[ti]
+        if t[0] >= samples.len() || t[1] >= samples.len() || t[2] >= samples.len() {
+            fail .BadTriangle { index: ti }
+        }
+        let a = samples[t[0]]
+        let b = samples[t[1]]
+        let c = samples[t[2]]
+        let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        if !area.is_finite() || area.abs() < 1.0e-9 {
+            fail .BadTriangle { index: ti }
+        }
+    }
+    .Barycentric { samples: move samples, triangles: move triangles }
+}
+
+/// Weights at parameter `(x, y)`. A polar space reads it as a velocity. Points outside the space
+/// clamp to its edge, so no weight is ever negative.
+@budget(max_heap_allocs: 0)
+pub fn BlendSpace2D.weights(space: BlendSpace2D, x: f32, y: f32) -> BlendWeights {
+    let px = if x.is_finite() { x } else { 0.0 }
+    let py = if y.is_finite() { y } else { 0.0 }
+    match space {
+        .Polar { idle_clip, directions, speeds, clips } => polar_weights(idle_clip, directions, speeds, clips, px, py)
+        .Barycentric { samples, triangles } => barycentric_weights(samples, triangles, px, py)
+    }
+}
+
+priv fn polar_weights(idle_clip: Option<u64>, directions: [f32], speeds: [f32], clips: [u64], x: f32, y: f32) -> BlendWeights {
+    let out = BlendWeights.none()
+    let speed = std.f32.sqrt(x * x + y * y)
+    if speed <= 0.0 && idle_clip is .Some(idle) {
+        out.add(idle, 1.0)
+        return out
+    }
+    let raw = std.f32.atan2(y, x)
+    let angle = if raw < 0.0 { raw + std.f32.TAU } else { raw }
+
+    // Neighbouring directions, wrapping past the last one back to the first.
+    let n = directions.len
+    let d0: u64 = n - 1
+    for i in 0..n {
+        if directions[i] <= angle {
+            d0 = i
+        }
+    }
+    let d1 = (d0 + 1) % n
+    let span = wrap_positive(directions[d1] - directions[d0])
+    let du = if n > 1 && span > 0.0 { clamp01(wrap_positive(angle - directions[d0]) / span) } else { 0.0 }
+
+    // Neighbouring speed bands; below the slowest one the idle clip takes over.
+    let last = speeds.len - 1
+    if speed < speeds[0] {
+        let su = if idle_clip is .Some(idle) {
+            out.add(idle, 1.0 - speed / speeds[0])
+            speed / speeds[0]
+        } else {
+            1.0
+        }
+        out.add(clips[d0], su * (1.0 - du))
+        out.add(clips[d1], su * du)
+        return out
+    }
+    let s0: u64 = last
+    let su: f32 = 0.0
+    for i in 0..last {
+        if speed >= speeds[i] && speed < speeds[i + 1] {
+            s0 = i
+            su = (speed - speeds[i]) / (speeds[i + 1] - speeds[i])
+        }
+    }
+    let s1 = std.num.min(s0 + 1, last)
+    out.add(clips[s0 * n + d0], (1.0 - su) * (1.0 - du))
+    out.add(clips[s0 * n + d1], (1.0 - su) * du)
+    out.add(clips[s1 * n + d0], su * (1.0 - du))
+    out.add(clips[s1 * n + d1], su * du)
+    out
+}
+
+priv fn wrap_positive(rad: f32) -> f32 {
+    if rad < 0.0 { rad + std.f32.TAU } else { rad }
+}
+
+/// Weights `(a, b, c)` of the point of triangle `abc` closest to `p`.
+priv fn closest_barycentric(a: math.Vec2, b: math.Vec2, c: math.Vec2, p: math.Vec2) -> math.Vec3 {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let den = ab.x * ac.y - ab.y * ac.x
+    let v = (ap.x * ac.y - ap.y * ac.x) / den
+    let w = (ab.x * ap.y - ab.y * ap.x) / den
+    if v >= 0.0 && w >= 0.0 && v + w <= 1.0 {
+        return math.Vec3 { x: 1.0 - v - w, y: v, z: w }
+    }
+    let ub = edge_parameter(a, b, p)
+    let uc = edge_parameter(a, c, p)
+    let ubc = edge_parameter(b, c, p)
+    let on_ab = math.Vec3 { x: 1.0 - ub, y: ub, z: 0.0 }
+    let on_ac = math.Vec3 { x: 1.0 - uc, y: 0.0, z: uc }
+    let on_bc = math.Vec3 { x: 0.0, y: 1.0 - ubc, z: ubc }
+    let best = on_ab
+    let best_sq = p.distance_sq(a.lerp(b, ub))
+    let ac_sq = p.distance_sq(a.lerp(c, uc))
+    if ac_sq < best_sq {
+        best = on_ac
+        best_sq = ac_sq
+    }
+    if p.distance_sq(b.lerp(c, ubc)) < best_sq { on_bc } else { best }
+}
+
+priv fn edge_parameter(a: math.Vec2, b: math.Vec2, p: math.Vec2) -> f32 {
+    let ab = b.sub(a)
+    clamp01(p.sub(a).dot(ab) / ab.length_sq())
+}
+
+priv fn barycentric_weights(samples: [BlendSample2D], triangles: [[u64; 3]], x: f32, y: f32) -> BlendWeights {
+    let p = math.Vec2 { x, y }
+    let best_sq = std.f32.INFINITY
+    let best: u64 = 0
+    let bary = math.Vec3.X
+    // Ties, such as a point on a shared edge, keep the earliest triangle.
+    for ti in 0..triangles.len {
+        let t = triangles[ti]
+        let a = math.Vec2 { x: samples[t[0]].x, y: samples[t[0]].y }
+        let b = math.Vec2 { x: samples[t[1]].x, y: samples[t[1]].y }
+        let c = math.Vec2 { x: samples[t[2]].x, y: samples[t[2]].y }
+        let w = closest_barycentric(a, b, c, p)
+        let sq = p.distance_sq(a.scale(w.x).add(b.scale(w.y)).add(c.scale(w.z)))
+        if sq < best_sq {
+            best_sq = sq
+            best = ti
+            bary = w
+        }
+    }
+    let out = BlendWeights.none()
+    let t = triangles[best]
+    out.add(samples[t[0]].clip_index, bary.x)
+    out.add(samples[t[1]].clip_index, bary.y)
+    out.add(samples[t[2]].clip_index, bary.z)
+    out
+}
+
+/// Samples the weighted clips at one shared `phase` and blends them into `out`, using the caller's
+/// two scratch poses. Rotations are summed in the hemisphere of the heaviest clip and normalized,
+/// so a clip whose weight reaches zero leaves without a pop. No clips gives the rest pose.
+@budget(max_heap_allocs: 0)
+pub fn blend_clips_at_phase(
+    skel: Skeleton,
+    clips: [AnimClip],
+    w: BlendWeights,
+    phase: f32,
+    mut anchor_pose: LocalPose,
+    mut scratch: LocalPose,
+    mut out: LocalPose
+) {
+    LocalPose.reset_to_rest(mut out, skel)
+    let anchor: Option<u64> = .None
+    for i in 0..w.count {
+        if w.clips[i] >= clips.len {
+            continue
+        }
+        if anchor is .Some(a) && w.weights[i] <= w.weights[a] {
+            continue
+        }
+        anchor = .Some(i)
+    }
+    let .Some(first) = anchor else {
+        return
+    }
+    let p = clamp01(phase)
+    let lead = clips[w.clips[first]]
+    lead.sample_from_rest(skel, p * lead.duration_s, false, mut anchor_pose)
+    let n = std.num.min(anchor_pose.joint_count(), std.num.min(scratch.joint_count(), out.joint_count()))
+    let total = w.weights[first]
+    for i in 0..n {
+        out.set_translation(i, anchor_pose.get_translation(i).scale(total))
+        out.set_rotation(i, quat_add_scaled(math.Quat.ZERO, anchor_pose.get_rotation(i), total))
+        out.set_scale(i, anchor_pose.get_scale(i).scale(total))
+    }
+    for k in 0..w.count {
+        if k == first || w.clips[k] >= clips.len {
+            continue
+        }
+        let clip = clips[w.clips[k]]
+        clip.sample_from_rest(skel, p * clip.duration_s, false, mut scratch)
+        let kw = w.weights[k]
+        total += kw
+        for i in 0..n {
+            let q = scratch.get_rotation(i)
+            let sign = if anchor_pose.get_rotation(i).dot(q) < 0.0 { -kw } else { kw }
+            out.set_translation(i, out.get_translation(i).add(scratch.get_translation(i).scale(kw)))
+            out.set_rotation(i, quat_add_scaled(out.get_rotation(i), q, sign))
+            out.set_scale(i, out.get_scale(i).add(scratch.get_scale(i).scale(kw)))
+        }
+    }
+    let inv = 1.0 / total
+    for i in 0..n {
+        out.set_translation(i, out.get_translation(i).scale(inv))
+        out.set_rotation(i, out.get_rotation(i).normalize_or_identity())
+        out.set_scale(i, out.get_scale(i).scale(inv))
+    }
+}

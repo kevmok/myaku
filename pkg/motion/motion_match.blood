@@ -1,0 +1,479 @@
+// Motion matching over a small curated clip set (15-30 clips). `MotionDatabase.build` indexes
+// features offline; `search` finds the closest frame through two layers of bounding boxes and
+// returns exactly what the brute-force scan returns, bit for bit.
+//
+// The two agree because box distances and frame costs add the same non-negative terms in the
+// same order. IEEE rounding is monotonic, so a box distance is never above the cost of any frame
+// inside it, and skipping boxes that cannot beat the best so far never skips a winner.
+namespace myaku_motion
+
+/// Three future root positions and facings (12), two foot positions and velocities (12), and the
+/// hip velocity (3).
+pub const MATCH_FEATURES: u64 = 27
+priv const TRAJECTORY_POINTS: u64 = 3
+/// Frames per fine box, and fine boxes per coarse box.
+priv const FINE_FRAMES: u64 = 16
+priv const COARSE_BOXES: u64 = 4
+priv const MAX_CLIP_FRAMES: f32 = 1000000.0
+/// Most loops of a clip that one feature may look ahead over.
+priv const MAX_LOOPS_AHEAD: f32 = 10000.0
+priv const STD_FLOOR: f64 = 0.0001
+/// Largest weight used as given. Squared distances over it still fit in `f32`.
+priv const MAX_WEIGHT: f64 = 1000000.0
+
+@derive(Copy, Eq, Show)
+pub enum MotionMatchError {
+    /// No clip contributes a frame.
+    EmptyDatabase
+    /// A rate or lookahead is not above zero, or one frame at the rate has no finite duration.
+    InvalidConfig
+    /// A database entry names a missing clip, a clip with no duration, or one of more than
+    /// 1,000,000 frames. So does a loop so long that times ahead of it overflow `f32`, or so short
+    /// that one frame or trajectory point ahead is over 10,000 loops away.
+    InvalidClip { index: u64 }
+    /// A joint in the config is not in the skeleton.
+    InvalidJoint { joint: u16 }
+    /// A sampled feature is not finite.
+    NonFinite { clip_index: u64 }
+}
+
+/// A future root position and unit facing on the ground plane, in the character's root frame.
+@derive(Copy, Eq)
+pub struct TrajectoryPoint {
+    pub pos: math.Vec2
+    pub facing: math.Vec2
+}
+
+/// What gameplay wants, in the character's root frame: `x` and `z` across the ground, `+y` up.
+/// `trajectory` holds `x`/`z` pairs at the config's `trajectory_s` times.
+@derive(Eq)
+pub struct MotionQuery {
+    pub trajectory: [TrajectoryPoint; 3]
+    pub foot_pos: [math.Vec3; 2]
+    pub foot_vel: [math.Vec3; 2]
+    pub hip_vel: math.Vec3
+}
+
+/// Relative importance of each feature group. If any weight is above `1e6` all are scaled down
+/// together so that costs stay finite; negative and non-finite weights count as `0`.
+@derive(Copy, Eq)
+pub struct MatchWeights {
+    pub trajectory_pos: f32 = 1.0
+    pub trajectory_facing: f32 = 1.5
+    pub foot_pos: f32 = 0.75
+    pub foot_vel: f32 = 1.0
+    pub hip_vel: f32 = 1.0
+}
+
+@derive(Copy)
+pub struct MotionMatchConfig {
+    pub root_joint: u16
+    pub hip_joint: u16
+    pub foot_joints: [u16; 2]
+    pub sample_rate_hz: f32 = 30.0
+    pub trajectory_s: [f32; 3] = [0.33, 0.66, 1.0]
+    pub weights: MatchWeights = MatchWeights {}
+}
+
+@derive(Copy, Eq)
+pub struct MatchClip {
+    pub clip_index: u64
+    pub looping: bool
+}
+
+/// One indexed frame.
+@derive(Copy, Eq)
+pub struct MotionFrame {
+    pub clip_index: u64
+    pub time_s: f32
+    pub looping: bool
+}
+
+@derive(Copy, Eq)
+pub struct MatchResult {
+    /// Index into the database's frames.
+    pub frame: u64
+    /// Squared weighted, normalized feature distance.
+    pub cost: f32
+    /// Frames whose cost was evaluated.
+    pub frames_tested: u64
+}
+
+pub struct MotionDatabase {
+    priv frames: Vec<MotionFrame>
+    /// `MATCH_FEATURES` normalized, weighted values per frame.
+    priv features: Vec<f32>
+    priv mean: [f32; 27]
+    priv scale: [f32; 27]
+    /// `MATCH_FEATURES` minimums then maximums per box.
+    priv fine: Vec<f32>
+    priv coarse: Vec<f32>
+}
+
+priv fn feature_group(i: u64) -> u64 {
+    if i < TRAJECTORY_POINTS * 4 {
+        // Each trajectory point stores its position, then its facing.
+        if i % 4 < 2 { 0 } else { 1 }
+    } else if i < 18 {
+        2
+    } else if i < 24 {
+        3
+    } else {
+        4
+    }
+}
+
+priv fn query_features(q: MotionQuery) -> [f32; 27] {
+    let f: [f32; 27] = [0.0; 27]
+    for i in 0..TRAJECTORY_POINTS {
+        f[i * 4] = q.trajectory[i].pos.x
+        f[i * 4 + 1] = q.trajectory[i].pos.y
+        f[i * 4 + 2] = q.trajectory[i].facing.x
+        f[i * 4 + 3] = q.trajectory[i].facing.y
+    }
+    for k in 0..2 {
+        put_vec3(mut f, 12 + k * 3, q.foot_pos[k])
+        put_vec3(mut f, 18 + k * 3, q.foot_vel[k])
+    }
+    put_vec3(mut f, 24, q.hip_vel)
+    f
+}
+
+priv fn put_vec3(mut f: [f32; 27], at: u64, v: math.Vec3) {
+    f[at] = v.x
+    f[at + 1] = v.y
+    f[at + 2] = v.z
+}
+
+/// Joint positions in the root's frame at `time_s`, with root travel over `ahead_s` included, so
+/// differences across a loop seam give true velocities.
+priv struct FeatureProbe {
+    priv pose: LocalPose
+    priv palette: JointPalette
+}
+
+priv fn FeatureProbe.sample(mut p: FeatureProbe, skel: Skeleton, clip: AnimClip, looping: bool, config: MotionMatchConfig, time_s: f32, ahead_s: f32) -> [math.Vec3; 3] {
+    let root_joint = config.root_joint.to_u64()
+    let span = phase_span_from_time(clip.duration_s, time_s, ahead_s, looping)
+    let travel = extract_root_motion_delta(clip, root_joint, span, .Planar)
+    clip.sample_from_rest(skel, span.end_phase * clip.duration_s, false, mut p.pose)
+    strip_root_motion(mut p.pose, root_joint, .Planar)
+    let world = RootTransform { pos: travel.translation, yaw: travel.yaw }.to_mat4()
+    compute_palette(skel, p.pose, world, mut p.palette)
+    [
+        p.palette.joint_position(config.foot_joints[0].to_u64())
+        p.palette.joint_position(config.foot_joints[1].to_u64())
+        p.palette.joint_position(config.hip_joint.to_u64())
+    ]
+}
+
+/// The query that `clip` at `time_s` answers perfectly. Useful to seed a search from the pose
+/// being played and to test one.
+pub fn motion_query_at(skel: Skeleton, clip: AnimClip, looping: bool, config: MotionMatchConfig, time_s: f32) -> MotionQuery {
+    let probe = FeatureProbe { pose: LocalPose.from_skeleton(skel), palette: JointPalette.from_skeleton(skel) }
+    query_with(mut probe, skel, clip, looping, config, time_s)
+}
+
+priv fn query_with(mut probe: FeatureProbe, skel: Skeleton, clip: AnimClip, looping: bool, config: MotionMatchConfig, time_s: f32) -> MotionQuery {
+    let h = 1.0 / config.sample_rate_hz
+    // The last frames of a one-shot have nothing ahead of them; measure velocity from behind.
+    let t0 = if looping || time_s + h <= clip.duration_s { time_s } else { std.f32.max(0.0, clip.duration_s - h) }
+    let step = if looping { h } else { std.f32.min(h, clip.duration_s - t0) }
+    let a = probe.sample(skel, clip, looping, config, t0, 0.0)
+    let b = probe.sample(skel, clip, looping, config, t0, step)
+    let here = if t0 == time_s { a } else { probe.sample(skel, clip, looping, config, time_s, 0.0) }
+    let rate = if step > 0.0 { 1.0 / step } else { 0.0 }
+    // Those velocities are in the root frame at `t0`; turn them into the queried frame's.
+    let since = extract_root_motion_delta(clip, config.root_joint.to_u64(), phase_span_from_time(clip.duration_s, t0, time_s - t0, looping), .Planar)
+    let into = math.Quat.from_rotation_y(-since.yaw)
+    let trajectory = [TrajectoryPoint { pos: math.Vec2.ZERO, facing: math.Vec2.Y }; 3]
+    for i in 0..TRAJECTORY_POINTS {
+        let span = phase_span_from_time(clip.duration_s, time_s, config.trajectory_s[i], looping)
+        let d = extract_root_motion_delta(clip, config.root_joint.to_u64(), span, .Planar)
+        let facing = math.Quat.from_rotation_y(d.yaw).mul_vec3(math.Vec3.Z)
+        trajectory[i] = TrajectoryPoint {
+            pos: math.Vec2 { x: d.translation.x, y: d.translation.z }
+            facing: math.Vec2 { x: facing.x, y: facing.z }
+        }
+    }
+    MotionQuery {
+        trajectory
+        foot_pos: [here[0], here[1]]
+        foot_vel: [into.mul_vec3(b[0].sub(a[0]).scale(rate)), into.mul_vec3(b[1].sub(a[1]).scale(rate))]
+        hip_vel: into.mul_vec3(b[2].sub(a[2]).scale(rate))
+    }
+}
+
+/// Indexes every frame of `entries`. Features are centred, divided by their group's standard
+/// deviation, and weighted.
+pub fn MotionDatabase.build(skel: Skeleton, clips: [AnimClip], entries: [MatchClip], config: MotionMatchConfig) -> MotionDatabase fails { MotionMatchError } {
+    let ahead_s = 1.0 / config.sample_rate_hz
+    if !(config.sample_rate_hz > 0.0) || !config.sample_rate_hz.is_finite() || !ahead_s.is_finite() {
+        fail .InvalidConfig
+    }
+    for t in config.trajectory_s {
+        if !(t > 0.0) || !t.is_finite() {
+            fail .InvalidConfig
+        }
+        ahead_s = std.f32.max(ahead_s, t)
+    }
+    for j in [config.root_joint, config.hip_joint, config.foot_joints[0], config.foot_joints[1]] {
+        if j.to_u64() >= skel.joint_count() {
+            fail .InvalidJoint { joint: j }
+        }
+    }
+    let probe = FeatureProbe { pose: LocalPose.from_skeleton(skel), palette: JointPalette.from_skeleton(skel) }
+    let frames: Vec<MotionFrame> = []
+    let features: Vec<f32> = []
+    for ei in 0..entries.len {
+        let e = entries[ei]
+        if e.clip_index >= clips.len || !(clips[e.clip_index].duration_s > 0.0) {
+            fail .InvalidClip { index: ei }
+        }
+        let clip = clips[e.clip_index]
+        // A loop's last key repeats its first, so only one of them is indexed.
+        let wanted = std.f32.round(clip.duration_s * config.sample_rate_hz)
+        if !(wanted <= MAX_CLIP_FRAMES) {
+            fail .InvalidClip { index: ei }
+        }
+        if e.looping && (!(clip.duration_s + ahead_s).is_finite() || !(ahead_s / clip.duration_s <= MAX_LOOPS_AHEAD)) {
+            fail .InvalidClip { index: ei }
+        }
+        let count = std.num.max(wanted.to_u64(), 1)
+        let last = if e.looping { count } else { count + 1 }
+        for i in 0..last {
+            let time_s = sample_time(clip.duration_s, i, count)
+            for v in query_features(query_with(mut probe, skel, clip, e.looping, config, time_s)) {
+                if !v.is_finite() {
+                    fail .NonFinite { clip_index: e.clip_index }
+                }
+                features.push(v)
+            }
+            frames.push(MotionFrame { clip_index: e.clip_index, time_s, looping: e.looping })
+        }
+    }
+    if frames.is_empty() {
+        fail .EmptyDatabase
+    }
+    let (mean, scale) = normalization(features, config.weights)
+    for i in 0..features.len() {
+        let d = i % MATCH_FEATURES
+        features[i] = (features[i] - mean[d]) * scale[d]
+    }
+    let fine = bounds_of(features, FINE_FRAMES)
+    let coarse = merge_bounds(fine, COARSE_BOXES)
+    MotionDatabase { frames: move frames, features: move features, mean, scale, fine: move fine, coarse: move coarse }
+}
+
+/// Per-feature mean, and weight over the group's standard deviation. A group that never varies
+/// cannot tell frames apart, so its floor keeps the scale finite.
+priv fn normalization(features: [f32], w: MatchWeights) -> ([f32; 27], [f32; 27]) {
+    let n = (features.len / MATCH_FEATURES).to_f64()
+    let sum: [f64; 27] = [0.0; 27]
+    let sum_sq: [f64; 27] = [0.0; 27]
+    for i in 0..features.len {
+        sum[i % MATCH_FEATURES] += features[i].to_f64()
+    }
+    for i in 0..features.len {
+        let d = features[i].to_f64() - sum[i % MATCH_FEATURES] / n
+        sum_sq[i % MATCH_FEATURES] += d * d
+    }
+    let group_std: [f64; 5] = [0.0; 5]
+    let group_size: [f64; 5] = [0.0; 5]
+    for d in 0..MATCH_FEATURES {
+        group_std[feature_group(d)] += std.f64.sqrt(sum_sq[d] / n)
+        group_size[feature_group(d)] += 1.0
+    }
+    let weights: [f64; 5] = [0.0; 5]
+    let heaviest: f64 = 0.0
+    let given: [f32; 5] = [w.trajectory_pos, w.trajectory_facing, w.foot_pos, w.foot_vel, w.hip_vel]
+    for g in 0..5 {
+        weights[g] = usable_weight(given[g]).to_f64()
+        heaviest = max_f64(heaviest, weights[g])
+    }
+    let shrink = if heaviest > MAX_WEIGHT { MAX_WEIGHT / heaviest } else { 1.0 }
+    let mean: [f32; 27] = [0.0; 27]
+    let scale: [f32; 27] = [0.0; 27]
+    for d in 0..MATCH_FEATURES {
+        let g = feature_group(d)
+        let spread = max_f64(group_std[g] / group_size[g], STD_FLOOR)
+        mean[d] = (sum[d] / n).to_f32()
+        scale[d] = (weights[g] * shrink / spread).to_f32()
+    }
+    (mean, scale)
+}
+
+/// Bounds of each run of `per_box` frames: minimums, then maximums.
+priv fn bounds_of(features: [f32], per_box: u64) -> Vec<f32> {
+    let stride = MATCH_FEATURES * per_box
+    let out: Vec<f32> = []
+    let at: u64 = 0
+    while at < features.len {
+        let end = std.num.min(at + stride, features.len)
+        for d in 0..MATCH_FEATURES {
+            let lo = features[at + d]
+            for i in at / MATCH_FEATURES..end / MATCH_FEATURES {
+                lo = std.f32.min(lo, features[i * MATCH_FEATURES + d])
+            }
+            out.push(lo)
+        }
+        for d in 0..MATCH_FEATURES {
+            let hi = features[at + d]
+            for i in at / MATCH_FEATURES..end / MATCH_FEATURES {
+                hi = std.f32.max(hi, features[i * MATCH_FEATURES + d])
+            }
+            out.push(hi)
+        }
+        at = end
+    }
+    out
+}
+
+priv fn merge_bounds(fine: [f32], per_box: u64) -> Vec<f32> {
+    let width = MATCH_FEATURES * 2
+    let boxes = fine.len / width
+    let out: Vec<f32> = []
+    let first: u64 = 0
+    while first < boxes {
+        let end = std.num.min(first + per_box, boxes)
+        for d in 0..width {
+            let v = fine[first * width + d]
+            for b in first..end {
+                let other = fine[b * width + d]
+                v = if d < MATCH_FEATURES { std.f32.min(v, other) } else { std.f32.max(v, other) }
+            }
+            out.push(v)
+        }
+        first = end
+    }
+    out
+}
+
+pub fn MotionDatabase.len(db: MotionDatabase) -> u64 {
+    db.frames.len()
+}
+
+pub fn MotionDatabase.frame(db: MotionDatabase, i: u64) -> Option<MotionFrame> {
+    db.frames.get_cloned(i)
+}
+
+priv fn MotionDatabase.normalize(db: MotionDatabase, q: MotionQuery) -> [f32; 27] {
+    let f = query_features(q)
+    for d in 0..MATCH_FEATURES {
+        f[d] = (f[d] - db.mean[d]) * db.scale[d]
+    }
+    f
+}
+
+priv fn MotionDatabase.frame_cost(db: MotionDatabase, f: [f32; 27], frame: u64) -> f32 {
+    let base = frame * MATCH_FEATURES
+    let cost: f32 = 0.0
+    for d in 0..MATCH_FEATURES {
+        let v = db.features[base + d]
+        let gap = if f[d] < v { v - f[d] } else { f[d] - v }
+        cost += gap * gap
+    }
+    cost
+}
+
+/// Lower bound on `frame_cost` over a box: the same sum with each gap taken to the nearest face.
+priv fn box_cost(f: [f32; 27], bounds: [f32], index: u64) -> f32 {
+    let lo = index * MATCH_FEATURES * 2
+    let hi = lo + MATCH_FEATURES
+    let cost: f32 = 0.0
+    for d in 0..MATCH_FEATURES {
+        let gap = if f[d] < bounds[lo + d] {
+            bounds[lo + d] - f[d]
+        } else if f[d] > bounds[hi + d] {
+            f[d] - bounds[hi + d]
+        } else {
+            0.0
+        }
+        cost += gap * gap
+    }
+    cost
+}
+
+/// Closest frame by scanning every one. Equal costs keep the lowest frame index. A query that is
+/// not finite matches nothing and returns frame `0` with infinite cost.
+@budget(max_heap_allocs: 0)
+pub fn MotionDatabase.search_brute_force(db: MotionDatabase, q: MotionQuery) -> MatchResult {
+    let f = db.normalize(q)
+    let best = MatchResult { frame: 0, cost: std.f32.INFINITY, frames_tested: db.frames.len() }
+    for i in 0..db.frames.len() {
+        let cost = db.frame_cost(f, i)
+        if cost < best.cost {
+            best.frame = i
+            best.cost = cost
+        }
+    }
+    best
+}
+
+/// The same frame and cost as `search_brute_force`, testing far fewer frames.
+@budget(max_heap_allocs: 0)
+pub fn MotionDatabase.search(db: MotionDatabase, q: MotionQuery) -> MatchResult {
+    let f = db.normalize(q)
+    let best = MatchResult { frame: 0, cost: std.f32.INFINITY, frames_tested: 0 }
+    let width = MATCH_FEATURES * 2
+    let fine_boxes = db.fine.len() / width
+    // Boxes are visited in frame order, so on a tie the earlier frame is already the best and a
+    // box that can only equal it is safe to skip.
+    for c in 0..db.coarse.len() / width {
+        if box_cost(f, db.coarse, c) >= best.cost {
+            continue
+        }
+        for b in c * COARSE_BOXES..std.num.min((c + 1) * COARSE_BOXES, fine_boxes) {
+            if box_cost(f, db.fine, b) >= best.cost {
+                continue
+            }
+            for i in b * FINE_FRAMES..std.num.min((b + 1) * FINE_FRAMES, db.frames.len()) {
+                best.frames_tested += 1
+                let cost = db.frame_cost(f, i)
+                if cost < best.cost {
+                    best.frame = i
+                    best.cost = cost
+                }
+            }
+        }
+    }
+    best
+}
+
+/// What to play next.
+@derive(Copy, Eq)
+pub struct MatchSelection {
+    pub frame: u64
+    pub cost: f32
+    /// Playback should jump to `frame` through a pose transition. When false, `frame` is the one
+    /// already playing.
+    pub switched: bool
+}
+
+/// Searches, but keeps playing `current` unless the best frame costs less than the current one
+/// by more than `continuing_bias`, so near-ties never make playback flicker between clips.
+@budget(max_heap_allocs: 0)
+pub fn MotionDatabase.select(db: MotionDatabase, q: MotionQuery, current: Option<u64>, continuing_bias: f32) -> MatchSelection {
+    let best = db.search(q)
+    if current is .Some(now) && now < db.frames.len() {
+        let cost = db.frame_cost(db.normalize(q), now)
+        if best.frame == now || !(best.cost + usable_weight(continuing_bias) < cost) {
+            return MatchSelection { frame: now, cost, switched: false }
+        }
+    }
+    MatchSelection { frame: best.frame, cost: best.cost, switched: true }
+}
+
+/// Database frame nearest to `time_s` in `clip_index`, to feed `select` the frame being played.
+pub fn MotionDatabase.frame_at(db: MotionDatabase, clip_index: u64, time_s: f32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_gap = std.f32.INFINITY
+    for i in 0..db.frames.len() {
+        let gap = (db.frames[i].time_s - time_s).abs()
+        if db.frames[i].clip_index == clip_index && gap < best_gap {
+            best_gap = gap
+            best = .Some(i)
+        }
+    }
+    best
+}

@@ -1,0 +1,264 @@
+// CPU reference for linear blend skinning (LBS) and dual-quaternion skinning (DQS).
+//
+// DQS blends rigid transforms, so a twisted limb keeps its radius where LBS collapses it (the
+// "candy wrapper"). A dual quaternion cannot hold scale or shear, so a rig that animates or
+// inherits either one falls back to LBS. `DualQuat` is two `float4`s, the layout a DQS vertex
+// shader reads per bone.
+namespace myaku_motion
+
+/// Largest deviation from a unit, orthogonal, right-handed basis that still counts as rigid.
+priv const RIGID_EPS: f32 = 1.0e-3
+
+/// Unit dual quaternion `real + e * dual`: rotate by `real`, then translate by
+/// `2 * dual * conj(real)`.
+@derive(Copy, Eq)
+pub struct DualQuat {
+    pub real: math.Quat
+    pub dual: math.Quat
+}
+
+pub const DualQuat.IDENTITY: DualQuat = DualQuat { real: math.Quat.IDENTITY, dual: math.Quat.ZERO }
+
+@derive(Copy, Eq, Show)
+pub enum SkinningMode {
+    DqsDefault
+    /// The rig scales or shears a joint, which dual quaternions cannot represent.
+    LbsFallback
+}
+
+pub fn DualQuat.from_rotation_translation(rotation: math.Quat, t: math.Vec3) -> DualQuat {
+    let real = rotation.normalize_or_identity()
+    let dual = math.Quat { x: t.x, y: t.y, z: t.z, w: 0.0 }.mul(real)
+    DualQuat { real, dual: math.Quat { x: dual.x * 0.5, y: dual.y * 0.5, z: dual.z * 0.5, w: dual.w * 0.5 } }
+}
+
+/// `.None` when `m` is not a rotation plus a translation.
+pub fn DualQuat.from_mat4(m: math.Mat4) -> Option<DualQuat> {
+    if !is_rigid(m) {
+        return .None
+    }
+    .Some(DualQuat.from_rotation_translation(quat_from_mat4(m), column3(m.w_axis)))
+}
+
+pub fn DualQuat.translation(dq: DualQuat) -> math.Vec3 {
+    let r = math.Vec3 { x: dq.real.x, y: dq.real.y, z: dq.real.z }
+    let d = math.Vec3 { x: dq.dual.x, y: dq.dual.y, z: dq.dual.z }
+    d.scale(dq.real.w).sub(r.scale(dq.dual.w)).add(r.cross(d)).scale(2.0)
+}
+
+/// True when `m`'s upper 3x3 is a proper rotation: unit, orthogonal, right-handed columns.
+pub fn is_rigid(m: math.Mat4) -> bool {
+    let x = column3(m.x_axis)
+    let y = column3(m.y_axis)
+    let z = column3(m.z_axis)
+    m.is_finite() && is_conformal(m) && (x.length_sq() - 1.0).abs() <= 2.0 * RIGID_EPS && x.dot(y.cross(z)) > 0.0
+}
+
+/// True when `m` rotates and scales all axes equally (it may mirror), so no child joint shears.
+priv fn is_conformal(m: math.Mat4) -> bool {
+    let x = column3(m.x_axis)
+    let y = column3(m.y_axis)
+    let z = column3(m.z_axis)
+    let sq = x.length_sq()
+    let tol = 2.0 * RIGID_EPS * sq
+    (y.length_sq() - sq).abs() <= tol && (z.length_sq() - sq).abs() <= tol &&
+        x.dot(y).abs() <= tol && x.dot(z).abs() <= tol && y.dot(z).abs() <= tol
+}
+
+priv fn is_uniform_scale(s: math.Vec3) -> bool {
+    let tol = RIGID_EPS * s.x.abs()
+    (s.y - s.x).abs() <= tol && (s.z - s.x).abs() <= tol
+}
+
+/// Chooses the mode once for a whole rig, so skinning never switches mid-animation. `clips` are
+/// every clip the rig plays. Falls back to LBS when the rest pose has non-uniform scale or shear
+/// anywhere, when the bind pose is not rigid, or when any clip animates scale: even uniform
+/// animated scale has no dual quaternion.
+pub fn SkinningMode.for_rig(skel: Skeleton, clips: [AnimClip]) -> SkinningMode {
+    for i in 0..skel.joint_count() {
+        let (_, _, scale) = skel.rest_trs(i)
+        if !is_uniform_scale(scale) || !is_conformal(skel.parent_offsets[i]) {
+            return .LbsFallback
+        }
+    }
+    let palette = JointPalette.from_skeleton(skel)
+    compute_palette(skel, LocalPose.from_skeleton(skel), math.Mat4.IDENTITY, mut palette)
+    if SkinningMode.for_palette(palette) == .LbsFallback {
+        return .LbsFallback
+    }
+    for clip in clips {
+        for ch in clip.channels {
+            if ch.target == .Scale && ch.joint_index < skel.joint_count() && animates_scale(ch, skel) {
+                return .LbsFallback
+            }
+        }
+    }
+    .DqsDefault
+}
+
+/// Whether the scale ever leaves its rest value, between the keys of a cubic track included.
+priv fn animates_scale(ch: ClipChannel, skel: Skeleton) -> bool {
+    let (_, _, rest) = skel.rest_trs(ch.joint_index)
+    !(channel_deviation(ch, rest) <= RIGID_EPS * std.f32.max(1.0, rest.length()))
+}
+
+/// Checks one evaluated pose: LBS when any joint's skin matrix is not rigid.
+@budget(max_heap_allocs: 0)
+pub fn SkinningMode.for_palette(palette: JointPalette) -> SkinningMode {
+    for i in 0..palette.skin_matrices.len() {
+        if !is_rigid(palette.skin_matrices[i]) {
+            return .LbsFallback
+        }
+    }
+    .DqsDefault
+}
+
+/// Fills `out` (pre-sized to the joint count) with each joint's skin transform for upload.
+/// Returns `.LbsFallback`, leaving the offending joints at identity, when a joint is not rigid.
+@budget(max_heap_allocs: 0)
+pub fn compute_dual_quats(palette: JointPalette, mut out: Vec<DualQuat>) -> SkinningMode {
+    let mode: SkinningMode = .DqsDefault
+    for i in 0..std.num.min(palette.skin_matrices.len(), out.len()) {
+        match DualQuat.from_mat4(palette.skin_matrices[i]) {
+            .Some(dq) => out[i] = dq
+            .None => {
+                out[i] = DualQuat.IDENTITY
+                mode = .LbsFallback
+            }
+        }
+    }
+    mode
+}
+
+priv fn usable_weight(w: f32) -> f32 {
+    if w.is_finite() && w > 0.0 { w } else { 0.0 }
+}
+
+/// Normalized dual-quaternion blend of up to four influences. Each `q_k` with a negative dot
+/// product against the heaviest influence is negated first, because `q` and `-q` are the same
+/// rotation and would otherwise cancel. All-zero weights give identity.
+@budget(max_heap_allocs: 0)
+pub fn blend_dual_quats_4(dqs: [DualQuat; 4], weights: [f32; 4]) -> DualQuat {
+    let anchor: u64 = 0
+    for i in 1..4 {
+        if usable_weight(weights[i]) > usable_weight(weights[anchor]) {
+            anchor = i
+        }
+    }
+    if usable_weight(weights[anchor]) == 0.0 {
+        return DualQuat.IDENTITY
+    }
+    let r = math.Quat.ZERO
+    let d = math.Quat.ZERO
+    for i in 0..4 {
+        let w = usable_weight(weights[i])
+        let s = if dqs[anchor].real.dot(dqs[i].real) < 0.0 { -w } else { w }
+        r = quat_add_scaled(r, dqs[i].real, s)
+        d = quat_add_scaled(d, dqs[i].dual, s)
+    }
+    // Every aligned term has a non-negative dot product with the anchor, so `r` cannot vanish.
+    let inv = 1.0 / r.length()
+    let real = quat_add_scaled(math.Quat.ZERO, r, inv)
+    let dual = quat_add_scaled(math.Quat.ZERO, d, inv)
+    DualQuat { real, dual: quat_add_scaled(dual, real, -real.dot(dual)) }
+}
+
+priv fn quat_add_scaled(a: math.Quat, b: math.Quat, s: f32) -> math.Quat {
+    math.Quat { x: a.x + b.x * s, y: a.y + b.y * s, z: a.z + b.z * s, w: a.w + b.w * s }
+}
+
+pub fn skin_point_dqs(dq: DualQuat, p: math.Vec3) -> math.Vec3 {
+    dq.real.mul_vec3(p).add(dq.translation())
+}
+
+pub fn skin_normal_dqs(dq: DualQuat, n: math.Vec3) -> math.Vec3 {
+    dq.real.mul_vec3(n).normalize_or_zero()
+}
+
+/// Weighted sum of four skin matrices.
+@budget(max_heap_allocs: 0)
+pub fn blend_skin_matrices_4(mats: [math.Mat4; 4], weights: [f32; 4]) -> math.Mat4 {
+    let x = math.Vec4.ZERO
+    let y = math.Vec4.ZERO
+    let z = math.Vec4.ZERO
+    let w = math.Vec4.ZERO
+    for i in 0..4 {
+        let k = usable_weight(weights[i])
+        x = x.add(mats[i].x_axis.scale(k))
+        y = y.add(mats[i].y_axis.scale(k))
+        z = z.add(mats[i].z_axis.scale(k))
+        w = w.add(mats[i].w_axis.scale(k))
+    }
+    math.Mat4.from_cols(x, y, z, w)
+}
+
+pub fn skin_point_lbs(blended: math.Mat4, p: math.Vec3) -> math.Vec3 {
+    column3(blended.x_axis).scale(p.x)
+        .add(column3(blended.y_axis).scale(p.y))
+        .add(column3(blended.z_axis).scale(p.z))
+        .add(column3(blended.w_axis))
+}
+
+/// Transforms a normal by the cofactor matrix, which stays perpendicular to the surface under
+/// non-uniform scale and shear.
+pub fn skin_normal_lbs(blended: math.Mat4, n: math.Vec3) -> math.Vec3 {
+    let x = column3(blended.x_axis)
+    let y = column3(blended.y_axis)
+    let z = column3(blended.z_axis)
+    y.cross(z).scale(n.x).add(z.cross(x).scale(n.y)).add(x.cross(y).scale(n.z)).normalize_or_zero()
+}
+
+/// One vertex's joint indices and weights.
+@derive(Copy, Eq)
+pub struct SkinInfluences {
+    pub joints: [u16; 4]
+    pub weights: [f32; 4]
+}
+
+@derive(Copy, Eq)
+pub struct SkinnedVertex {
+    pub position: math.Vec3
+    pub normal: math.Vec3
+}
+
+/// Skins one vertex the way the chosen shader path does. `dual_quats` comes from
+/// `compute_dual_quats` over the same palette. Out-of-range joints carry no weight.
+@budget(max_heap_allocs: 0)
+pub fn skin_vertex(
+    mode: SkinningMode,
+    palette: JointPalette,
+    dual_quats: [DualQuat],
+    influences: SkinInfluences,
+    position: math.Vec3,
+    normal: math.Vec3
+) -> SkinnedVertex {
+    let weights = influences.weights
+    match mode {
+        .DqsDefault => {
+            let dqs = [DualQuat.IDENTITY; 4]
+            for i in 0..4 {
+                let j = influences.joints[i].to_u64()
+                if j < dual_quats.len {
+                    dqs[i] = dual_quats[j]
+                } else {
+                    weights[i] = 0.0
+                }
+            }
+            let dq = blend_dual_quats_4(dqs, weights)
+            SkinnedVertex { position: skin_point_dqs(dq, position), normal: skin_normal_dqs(dq, normal) }
+        }
+        .LbsFallback => {
+            let mats = [math.Mat4.IDENTITY; 4]
+            for i in 0..4 {
+                let j = influences.joints[i].to_u64()
+                if j < palette.joint_count() {
+                    mats[i] = palette.skin_matrices[j]
+                } else {
+                    weights[i] = 0.0
+                }
+            }
+            let m = blend_skin_matrices_4(mats, weights)
+            SkinnedVertex { position: skin_point_lbs(m, position), normal: skin_normal_lbs(m, normal) }
+        }
+    }
+}

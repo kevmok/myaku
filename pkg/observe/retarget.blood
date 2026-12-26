@@ -1,0 +1,853 @@
+// Shared-ledger retargeting: moves a clip onto a skeleton with other proportions and proves the
+// result with the same planted-foot slip and angular-pop analyzers the rest of `observe` uses.
+//
+// Root motion scales with leg length, so a short character takes short strides. Each foot is then
+// locked from its `FootPlant` marker to its `FootLift` marker by `myaku_motion.FootLockController`,
+// the pelvis drops when a leg cannot reach, and `solve_two_bone_ik` puts the foot on its lock.
+// The baked clip is played back into a `MotionLedger` and judged there, so the report describes
+// what the game will play and not what the solver intended.
+//
+// Both rigs must stand upright along `+Y` on the same ground height and face the same way in
+// their rest poses.
+namespace observe
+
+/// The hip, knee, and foot joints of one leg. `foot_id` matches the clip's foot markers.
+@derive(Copy, Eq, Show)
+pub struct LegChain {
+    pub foot_id: u8
+    pub hip: u16
+    pub knee: u16
+    pub foot: u16
+}
+
+/// Names a target joint that follows a differently named source joint.
+@derive(Eq)
+pub struct JointPair {
+    pub source: str
+    pub target: str
+}
+
+pub struct RetargetConfig {
+    /// Entity the verification ledger and its findings are recorded under.
+    pub entity: core.EntityId
+    pub looping: bool = true
+    /// Baked keys per second. Keys are also placed on every foot marker.
+    pub sample_rate_hz: f32 = 60.0
+    /// Joints match by name; pairs listed here win over a name match.
+    pub joint_pairs: Vec<JointPair> = []
+    /// Legs of each rig. Any foot not listed uses the joint its markers name, that joint's parent
+    /// as the knee, and its grandparent as the hip.
+    pub source_legs: Vec<LegChain> = []
+    pub target_legs: Vec<LegChain> = []
+    /// Travel the game adds to an in-place source clip, in m/s. Clips with root motion need none.
+    pub root_velocity: math.Vec3 = math.Vec3.ZERO
+    /// Time a lifted foot takes to rejoin its animated path. Shortened to fit the foot's swing.
+    pub release_s: f32 = 0.15
+    /// Share of the leg's length the pelvis may drop so that both feet reach.
+    pub max_pelvis_drop: f32 = 0.25
+    /// Time the pelvis takes to ease into and out of a drop.
+    pub pelvis_ease_s: f32 = 0.12
+    pub slip: LedgerSlipOptions = LedgerSlipOptions {}
+    pub angular_limit_rad: f32 = 0.85
+}
+
+@derive(Copy, Eq, Show)
+pub enum RetargetError {
+    /// The source clip has no duration.
+    EmptyClip
+    /// A setting is out of range. A rate is also too slow when tick times overflow `f32`, or when
+    /// playback would cross the loop seam more than `MAX_LEDGER_TICKS` times.
+    InvalidConfig
+    /// The clip's length times the sample rate asks for more than `MAX_LEDGER_TICKS` ticks.
+    TooManyTicks
+    /// A slip limit is negative or not finite, or the angular limit is not above zero. Such a
+    /// limit would pass any motion.
+    InvalidThreshold
+    /// A foot marker or the pelvis names a joint the skeleton does not have.
+    InvalidJoint { joint: u16 }
+    /// The clip has no foot markers, so there is nothing to lock or measure.
+    NoFeet
+    /// No target joint matches the source foot.
+    UnmappedFoot { foot_id: u8 }
+    /// The leg's joints are missing or out of order, or its thigh or shin has no length.
+    InvalidLeg { foot_id: u8 }
+    /// The legs share no pelvis joint above them.
+    NoPelvis
+    /// A baked key was not finite.
+    NonFiniteKey
+}
+
+pub struct RetargetReport {
+    /// `target_leg_m / source_leg_m`, applied to all travel.
+    pub scale: f32
+    pub source_leg_m: f32
+    pub target_leg_m: f32
+    /// Largest distance the pelvis was lowered to keep the feet in reach.
+    pub max_pelvis_drop_m: f32
+    /// Planted keys whose foot could not reach its lock, even with the pelvis lowered, and the
+    /// farthest any of them fell short. Any miss fails the report.
+    pub planted_misses: u64
+    pub max_plant_miss_m: f32
+    /// Measured on the baked clip, played back at `sample_rate_hz`.
+    pub plant_intervals: u64
+    pub max_plant_drift_m: f32
+    pub foot_slip_findings: u64
+    pub angular_findings: u64
+    pub checks: Vec<core.EvidenceCheck>
+}
+
+/// Whether every check passed.
+pub fn RetargetReport.pass(r: RetargetReport) -> bool {
+    checks_pass(r.checks)
+}
+
+pub fn RetargetReport.format(r: RetargetReport) -> str {
+    let head = "retarget: scale ${format_fixed3(r.scale)} (leg ${format_fixed3(r.source_leg_m)} -> ${format_fixed3(r.target_leg_m)} m), pelvis drop ${format_fixed3(r.max_pelvis_drop_m)} m, missed plants ${r.planted_misses}\n"
+    "${head}${format_checks(r.checks)}"
+}
+
+pub struct RetargetResult {
+    pub clip: myaku_motion.AnimClip
+    /// The baked clip as played back: two cycles of a looping clip, one pass of a one-shot.
+    pub ledger: myaku_motion.MotionLedger
+    pub report: RetargetReport
+}
+
+/// How `record_clip_ledger` plays a clip.
+@derive(Copy)
+pub struct ClipPlayback {
+    pub entity: core.EntityId
+    pub looping: bool = true
+    pub rate_hz: f32 = 60.0
+    /// Passes to play. A clip that does not loop plays once.
+    pub cycles: u32 = 2
+    /// Joint whose start-to-end travel carries the character from one cycle to the next.
+    pub pelvis_joint: u16
+    pub root_velocity: math.Vec3 = math.Vec3.ZERO
+}
+
+// Reach, as a share of leg length, up to which two-bone IK hits its target exactly.
+priv const EXACT_REACH: f32 = 0.975
+/// Most ticks one recording may hold: twenty minutes at 60 Hz.
+pub const MAX_LEDGER_TICKS: u64 = 72000
+priv const MIN_BONE_M: f32 = 0.0001
+
+priv struct Leg {
+    priv source: LegChain
+    priv target: LegChain
+    priv length_m: f32
+    priv lock: myaku_motion.FootLockController
+}
+
+/// Rest-pose frames of one rig.
+priv struct Rig {
+    priv rest: myaku_motion.JointPalette
+    priv rot: Vec<math.Quat>
+    /// Rotation from each joint's local frame to model space with its own rotation removed.
+    priv frame_rot: Vec<math.Quat>
+}
+
+priv fn Rig.new(skel: myaku_motion.Skeleton) -> Rig {
+    let rest = myaku_motion.JointPalette.from_skeleton(skel)
+    myaku_motion.compute_palette(skel, myaku_motion.LocalPose.from_skeleton(skel), math.Mat4.IDENTITY, mut rest)
+    let rot: Vec<math.Quat> = []
+    let frame_rot: Vec<math.Quat> = []
+    for i in 0..skel.joint_count() {
+        let world = myaku_motion.quat_from_mat4(rest.world_matrices[i])
+        let (_, local, _) = skel.rest_trs(i)
+        rot.push(world)
+        frame_rot.push(world.mul(local.normalize_or_identity().conjugate()).normalize_or_identity())
+    }
+    Rig { rest: move rest, rot: move rot, frame_rot: move frame_rot }
+}
+
+/// Retargets `clip` from `source` to `target` and verifies the result. Feet that could not be
+/// held, and joints that pop, are reported as failed checks in `report`, not as errors.
+pub fn retarget_clip_with_ledger(
+    source: myaku_motion.Skeleton,
+    clip: myaku_motion.AnimClip,
+    target: myaku_motion.Skeleton,
+    config: RetargetConfig
+) -> RetargetResult fails { RetargetError } {
+    if !(clip.duration_s > 0.0) || !clip.duration_s.is_finite() {
+        fail .EmptyClip
+    }
+    let valid = config.sample_rate_hz > 0.0 && config.sample_rate_hz <= 1000.0 && config.root_velocity.is_finite() &&
+        config.release_s >= 0.0 && config.release_s.is_finite() && config.pelvis_ease_s >= 0.0 && config.pelvis_ease_s.is_finite() &&
+        config.max_pelvis_drop >= 0.0 && config.max_pelvis_drop < 1.0
+    if !valid {
+        fail .InvalidConfig
+    }
+    if !is_limit(config.slip.per_tick_m) || !is_limit(config.slip.cumulative_m) || !is_limit(config.angular_limit_rad) || config.angular_limit_rad == 0.0 {
+        fail .InvalidThreshold
+    }
+    // Checked before baking, which needs as many keys as the verification has ticks.
+    let _ = ledger_ticks(clip.duration_s, config.sample_rate_hz, if config.looping { 2 } else { 1 })?
+    let src = Rig.new(source)
+    let dst = Rig.new(target)
+    let map = map_joints(source, target, config.joint_pairs)
+    let (legs, source_leg_m, target_leg_m) = find_legs(source, src, clip, target, dst, mut map, config)?
+    let scale = target_leg_m / source_leg_m
+    let source_pelvis = common_pelvis(source, [l.source for l in legs])?
+    let target_pelvis = common_pelvis(target, [l.target for l in legs])?
+    map[target_pelvis] = .Some(source_pelvis)
+
+    // Joints from the root down to the pelvis carry travel; all others keep the target's own
+    // bone lengths.
+    let carries_travel = [false for _ in 0..target.joint_count()]
+    let up = target_pelvis.to_i64()
+    while up >= 0 {
+        carries_travel[up.to_u64()] = true
+        up = target.parent_of(up.to_u64()).to_i64()
+    }
+    let body = Body {
+        src: move src
+        dst: move dst
+        map: move map
+        carries_travel: move carries_travel
+        source_pelvis
+        scale
+        cycle: if config.looping { cycle_travel(source, clip, source_pelvis) } else { myaku_motion.RootMotionDelta.ZERO }
+        root_velocity: config.root_velocity
+        src_pose: myaku_motion.LocalPose.from_skeleton(source)
+        src_palette: myaku_motion.JointPalette.from_skeleton(source)
+        pose: myaku_motion.LocalPose.from_skeleton(target)
+        palette: myaku_motion.JointPalette.from_skeleton(target)
+        rotations: []
+        heading: math.Quat.IDENTITY
+    }
+
+    let phases = key_phases(clip, config.sample_rate_hz)
+    let times: Vec<f32> = [p * clip.duration_s for p in phases]
+    times[times.len() - 1] = clip.duration_s
+    let contacts = plan_contacts(mut body, mut legs, source, clip, target, phases, times, config.looping)
+    let ceiling = config.max_pelvis_drop * target_leg_m
+    let drops = ease_drops([std.f32.min(c.drop_m, ceiling) for c in contacts], times, config.pelvis_ease_s, config.looping)
+
+    let rotations: Vec<Vec<[f32; 4]>> = [Vec.with_capacity<[f32; 4]>(times.len()) for _ in 0..target.joint_count()]
+    let travels: Vec<Vec<[f32; 4]>> = [[] for _ in 0..target.joint_count()]
+    let max_drop: f32 = 0.0
+    let misses: u64 = 0
+    let max_miss: f32 = 0.0
+    for k in 0..times.len() {
+        let world = body.place(source, clip, target, recorded_pass(config.looping), times[k])
+        if drops[k] > 0.0 {
+            max_drop = std.f32.max(max_drop, drops[k])
+            shift_joint(body.palette, target_pelvis, math.Vec3.Y.scale(-drops[k]), mut body.pose)
+            myaku_motion.compute_palette(target, body.pose, world, mut body.palette)
+        }
+        for i in 0..legs.len() {
+            let chain = myaku_motion.TwoBoneChain { root: legs[i].target.hip, mid: legs[i].target.knee, tip: legs[i].target.foot }
+            let solved = myaku_motion.solve_two_bone_ik(mut body.pose, body.palette, chain, myaku_motion.TwoBoneGoal { target: contacts[k].goals[i] })
+            if contacts[k].planted[i] && !solved.reached {
+                misses += 1
+                max_miss = std.f32.max(max_miss, solved.miss_m)
+            }
+        }
+        for j in 0..target.joint_count() {
+            let q = body.pose.get_rotation(j)
+            let t = body.pose.get_translation(j)
+            if !q.is_finite() || !t.is_finite() {
+                fail .NonFiniteKey
+            }
+            rotations[j].push([q.x, q.y, q.z, q.w])
+            if body.carries_travel[j] {
+                travels[j].push([t.x, t.y, t.z, 0.0])
+            }
+        }
+    }
+
+    let channels: Vec<myaku_motion.ClipChannel> = []
+    for j in 0..target.joint_count() {
+        if body.carries_travel[j] {
+            channels.push(myaku_motion.ClipChannel { joint_index: j, target: .Translation, interpolation: .Linear, times: times.clone(), values: std.mem.take(mut travels[j]) })
+        }
+        channels.push(myaku_motion.ClipChannel { joint_index: j, target: .Rotation, interpolation: .Linear, times: times.clone(), values: std.mem.take(mut rotations[j]) })
+    }
+    let baked = myaku_motion.AnimClip.new(clip.name, move channels, target_markers(clip, legs)) catch {
+        _ => fail .NonFiniteKey
+    }
+
+    let ledger = record_clip_ledger(target, baked, ClipPlayback {
+        entity: config.entity
+        looping: config.looping
+        rate_hz: config.sample_rate_hz
+        pelvis_joint: target_pelvis.to_u16()
+        root_velocity: config.root_velocity.scale(scale)
+    })?
+    let report = RetargetReport {
+        scale
+        source_leg_m
+        target_leg_m
+        max_pelvis_drop_m: max_drop
+        planted_misses: misses
+        max_plant_miss_m: max_miss
+        plant_intervals: 0
+        max_plant_drift_m: 0.0
+        foot_slip_findings: 0
+        angular_findings: 0
+        checks: []
+    }
+    judge(ledger, config, mut report)
+    RetargetResult { clip: move baked, ledger: move ledger, report: move report }
+}
+
+priv fn is_limit(v: f32) -> bool {
+    v.is_finite() && v >= 0.0
+}
+
+/// Runs both ledger analyzers, then judges reach. The analyzers either contribute one passing
+/// check or one per finding. Reach always contributes one: a foot short of its lock can drift by
+/// less than the slip limits and still be off the ground.
+priv fn judge(ledger: myaku_motion.MotionLedger, config: RetargetConfig, mut report: RetargetReport) {
+    let who = entity_label(config.entity)
+    for iv in measure_plant_intervals(ledger, config.slip.per_tick_m, []) {
+        report.plant_intervals += 1
+        report.max_plant_drift_m = std.f32.max(report.max_plant_drift_m, iv.max_drift_m)
+    }
+    let slips = analyze_motion_ledger_slip_with(ledger, config.slip, [])
+    report.foot_slip_findings = slips.len()
+    if slips.is_empty() {
+        report.checks.push(core.EvidenceCheck.new(.Observed, .Pass, "retarget.foot-slip.$who", "${report.plant_intervals} planted intervals drifted at most ${format_fixed3(report.max_plant_drift_m)} m over ${ledger.len()} ticks (limits ${format_fixed3(config.slip.per_tick_m)} m per tick, ${format_fixed3(config.slip.cumulative_m)} m cumulative)"))
+    }
+    for f in slips {
+        report.checks.push(f.check())
+    }
+    let pops = analyze_motion_ledger_angular(ledger, config.angular_limit_rad, [])
+    report.angular_findings = pops.len()
+    if pops.is_empty() {
+        report.checks.push(core.EvidenceCheck.new(.Observed, .Pass, "retarget.angular-pop.$who", "no joint turned more than ${format_fixed3(config.angular_limit_rad)} rad per tick over ${ledger.len()} ticks"))
+    }
+    for f in pops {
+        report.checks.push(f.check())
+    }
+    let (status, detail): (core.CheckStatus, str) = if report.planted_misses == 0 {
+        (.Pass, "every planted key reached its lock")
+    } else {
+        (.Fail, "${report.planted_misses} planted keys fell short of their lock by up to ${format_fixed3(report.max_plant_miss_m)} m with the pelvis at most ${format_fixed3(report.max_pelvis_drop_m)} m down")
+    }
+    report.checks.push(core.EvidenceCheck.new(.Observed, status, "retarget.reach.$who", detail))
+}
+
+/// Ticks that `cycles` passes of the clip take. Fails above `MAX_LEDGER_TICKS`, and when a tick's
+/// time or its count of whole cycles cannot be played.
+priv fn ledger_ticks(duration_s: f32, rate_hz: f32, cycles: u32) -> u64 fails { RetargetError } {
+    // `f64` holds the product of any three such values, so the limit is checked before converting.
+    let ticks = std.f64.ceil(duration_s.to_f64() * rate_hz.to_f64() * cycles.to_f64() - 1.0e-3)
+    if !(ticks <= MAX_LEDGER_TICKS.to_f64()) {
+        fail .TooManyTicks
+    }
+    let count = std.num.max(ticks.to_i64(), 0).to_u64()
+    // The same arithmetic as playback, at its last and largest time.
+    let dt = 1.0 / rate_hz
+    let end = count.to_f32() * dt
+    if !(dt > 0.0) || !dt.is_finite() || !end.is_finite() || !(end / duration_s <= MAX_LEDGER_TICKS.to_f32()) {
+        fail .InvalidConfig
+    }
+    count
+}
+
+/// Plays `clip` on `skel` into a ledger: root and foot positions in world space, foot intent from
+/// the clip's markers, and every joint's local rotation. Root travel accumulates across cycles.
+/// In a clip that does not loop, a foot is not planted before its first `FootPlant`.
+pub fn record_clip_ledger(skel: myaku_motion.Skeleton, clip: myaku_motion.AnimClip, playback: ClipPlayback) -> myaku_motion.MotionLedger fails { RetargetError } {
+    if !(clip.duration_s > 0.0) || !clip.duration_s.is_finite() {
+        fail .EmptyClip
+    }
+    if !(playback.rate_hz > 0.0) || playback.rate_hz > 1000.0 || !playback.root_velocity.is_finite() {
+        fail .InvalidConfig
+    }
+    if playback.pelvis_joint.to_u64() >= skel.joint_count() {
+        fail .InvalidJoint { joint: playback.pelvis_joint }
+    }
+    let feet = marked_feet(skel, clip)?
+    let cycles = if playback.looping { std.num.max(playback.cycles, 1) } else { 1 }
+    let ticks = ledger_ticks(clip.duration_s, playback.rate_hz, cycles)?
+    let ledger = myaku_motion.MotionLedger.new(ticks + 1)
+    let dt = 1.0 / playback.rate_hz
+    let pelvis = playback.pelvis_joint.to_u64()
+    let cycle = if playback.looping { cycle_travel(skel, clip, pelvis) } else { myaku_motion.RootMotionDelta.ZERO }
+    let pose = myaku_motion.LocalPose.from_skeleton(skel)
+    let palette = myaku_motion.JointPalette.from_skeleton(skel)
+    let at = myaku_motion.RootTransform { pos: math.Vec3.ZERO, yaw: 0.0 }
+    let done: u64 = 0
+    let last_root = math.Vec3.ZERO
+    let last_feet = [math.Vec3.ZERO for _ in feet]
+    for tick in 0..=ticks {
+        let time = tick.to_f32() * dt
+        let wraps = if playback.looping { std.f32.floor(time / clip.duration_s).to_u64() } else { 0 }
+        while done < wraps {
+            at = at.apply(cycle)
+            done += 1
+        }
+        let local = time - wraps.to_f32() * clip.duration_s
+        let phase = if local >= clip.duration_s { 1.0 } else { std.f32.max(local / clip.duration_s, 0.0) }
+        clip.sample_from_rest(skel, local, false, mut pose)
+        let world = math.Mat4.from_translation(playback.root_velocity.scale(time)).mul(at.to_mat4())
+        myaku_motion.compute_palette(skel, pose, world, mut palette)
+        let root = palette.joint_position(pelvis)
+        let moved = if tick == 0 { math.Vec3.ZERO } else { root.sub(last_root) }
+        let states: Vec<myaku_motion.FootState> = []
+        for i in 0..feet.len() {
+            let pos = palette.joint_position(feet[i].1.to_u64())
+            let speed = if tick == 0 { 0.0 } else { pos.distance(last_feet[i]) / dt }
+            states.push(myaku_motion.FootState { foot_id: feet[i].0, joint_index: feet[i].1, planted: myaku_motion.foot_planted_in_playback(clip, feet[i].0, phase, playback.looping), world_pos: pos, speed })
+            last_feet[i] = pos
+        }
+        last_root = root
+        ledger.record(myaku_motion.LedgerRecord {
+            tick
+            dt_s: dt
+            entity: playback.entity
+            clip_index: 0
+            phase
+            outgoing_clip_index: 0
+            blend_weight: 1.0
+            target_root_vel: moved.scale(playback.rate_hz)
+            active_hit_windows: []
+            root_pos: root
+            root_displacement: moved
+            feet: move states
+            joint_rotations: [myaku_motion.JointRotation { joint_index: j.to_u16(), rot: pose.get_rotation(j) } for j in 0..skel.joint_count()]
+        })
+    }
+    ledger
+}
+
+/// Source joint each target joint follows.
+priv fn map_joints(source: myaku_motion.Skeleton, target: myaku_motion.Skeleton, pairs: [JointPair]) -> Vec<Option<u64>> {
+    let map: Vec<Option<u64>> = []
+    for j in 0..target.joint_count() {
+        let from = source.find_joint(target.names[j])
+        for p in pairs {
+            if p.target == target.names[j] {
+                from = source.find_joint(p.source)
+            }
+        }
+        map.push(from)
+    }
+    map
+}
+
+/// Every foot the clip's markers name, in marker order, with its joint. Fails when any foot marker
+/// names a joint outside `skel`.
+priv fn marked_feet(skel: myaku_motion.Skeleton, clip: myaku_motion.AnimClip) -> Vec<(u8, u16)> fails { RetargetError } {
+    let feet: Vec<(u8, u16)> = []
+    for m in clip.markers {
+        let foot: Option<(u8, u16)> = match m.kind {
+            .FootPlant { foot_id, joint_index } => .Some((foot_id, joint_index))
+            .FootLift { foot_id, joint_index } => .Some((foot_id, joint_index))
+            _ => .None
+        }
+        if foot is .Some((_, joint)) && joint.to_u64() >= skel.joint_count() {
+            fail .InvalidJoint { joint }
+        }
+        if foot is .Some((id, joint)) && !(feet.any { f => f.0 == id }) {
+            feet.push((id, joint))
+        }
+    }
+    feet
+}
+
+/// The listed leg for `foot_id`, or the one above `foot` in the hierarchy.
+priv fn leg_chain(skel: myaku_motion.Skeleton, listed: [LegChain], foot_id: u8, foot: u64) -> LegChain fails { RetargetError } {
+    for l in listed {
+        if l.foot_id == foot_id {
+            let n = skel.joint_count()
+            if l.hip.to_u64() >= n || !descends(skel, l.knee.to_u64(), l.hip.to_u64()) || !descends(skel, l.foot.to_u64(), l.knee.to_u64()) {
+                fail .InvalidLeg { foot_id }
+            }
+            return l
+        }
+    }
+    if foot >= skel.joint_count() {
+        fail .InvalidLeg { foot_id }
+    }
+    let knee = skel.parent_of(foot)
+    let hip = if knee >= 0 { skel.parent_of(knee.to_u64()) } else { -1 }
+    if hip < 0 {
+        fail .InvalidLeg { foot_id }
+    }
+    LegChain { foot_id, hip: hip.to_u16(), knee: knee.to_u16(), foot: foot.to_u16() }
+}
+
+/// Whether `joint` is below `ancestor`.
+priv fn descends(skel: myaku_motion.Skeleton, joint: u64, ancestor: u64) -> bool {
+    if joint >= skel.joint_count() {
+        return false
+    }
+    let up = skel.parent_of(joint)
+    while up >= 0 {
+        if up.to_u64() == ancestor {
+            return true
+        }
+        up = skel.parent_of(up.to_u64())
+    }
+    false
+}
+
+/// Thigh plus shin. Fails unless both have length: IK cannot bend a leg that lacks either.
+priv fn leg_length(rig: Rig, leg: LegChain) -> f32 fails { RetargetError } {
+    let knee = rig.rest.joint_position(leg.knee.to_u64())
+    let thigh = rig.rest.joint_position(leg.hip.to_u64()).distance(knee)
+    let shin = knee.distance(rig.rest.joint_position(leg.foot.to_u64()))
+    if !(thigh > MIN_BONE_M) || !(shin > MIN_BONE_M) || !thigh.is_finite() || !shin.is_finite() {
+        fail .InvalidLeg { foot_id: leg.foot_id }
+    }
+    thigh + shin
+}
+
+/// Pairs every marked foot's legs, points the joint map at them, and averages both leg lengths.
+priv fn find_legs(
+    source: myaku_motion.Skeleton,
+    src: Rig,
+    clip: myaku_motion.AnimClip,
+    target: myaku_motion.Skeleton,
+    dst: Rig,
+    mut map: Vec<Option<u64>>,
+    config: RetargetConfig
+) -> (Vec<Leg>, f32, f32) fails { RetargetError } {
+    let feet = marked_feet(source, clip)?
+    if feet.is_empty() {
+        fail .NoFeet
+    }
+    let legs: Vec<Leg> = []
+    let source_sum: f32 = 0.0
+    let target_sum: f32 = 0.0
+    for (foot_id, joint) in feet {
+        let from = leg_chain(source, config.source_legs, foot_id, joint.to_u64())?
+        let listed = config.target_legs.any { l => l.foot_id == foot_id }
+        let foot: Option<u64> = if listed { .Some(0) } else { find_mapped(map, from.foot.to_u64()) }
+        let .Some(target_foot) = foot else {
+            fail .UnmappedFoot { foot_id }
+        }
+        let to = leg_chain(target, config.target_legs, foot_id, target_foot)?
+        map[to.hip.to_u64()] = .Some(from.hip.to_u64())
+        map[to.knee.to_u64()] = .Some(from.knee.to_u64())
+        map[to.foot.to_u64()] = .Some(from.foot.to_u64())
+        let from_m = leg_length(src, from)?
+        let to_m = leg_length(dst, to)?
+        source_sum += from_m
+        target_sum += to_m
+        // A release longer than the swing would still be running when the foot lands.
+        let release = std.f32.min(config.release_s, shortest_swing(clip, foot_id, config.looping) * clip.duration_s * 0.9)
+        legs.push(Leg { source: from, target: to, length_m: to_m, lock: myaku_motion.FootLockController.new(release) })
+    }
+    let n = legs.len().to_f32()
+    (move legs, source_sum / n, target_sum / n)
+}
+
+priv fn find_mapped(map: [Option<u64>], source_joint: u64) -> Option<u64> {
+    for j in 0..map.len {
+        if map[j] == .Some(source_joint) {
+            return .Some(j)
+        }
+    }
+    .None
+}
+
+/// Shortest phase distance from a lift of the foot to its next plant.
+priv fn shortest_swing(clip: myaku_motion.AnimClip, foot_id: u8, looping: bool) -> f32 {
+    let shortest: f32 = 1.0
+    for lift in clip.markers {
+        if !(lift.kind is .FootLift { foot_id: id, .. } && id == foot_id) {
+            continue
+        }
+        for plant in clip.markers {
+            if plant.kind is .FootPlant { foot_id: id, .. } && id == foot_id {
+                let gap = plant.phase - lift.phase
+                if gap > 0.0 || looping {
+                    shortest = std.f32.min(shortest, if gap > 0.0 { gap } else { gap + 1.0 })
+                }
+            }
+        }
+    }
+    shortest
+}
+
+/// Deepest joint above every hip.
+priv fn common_pelvis(skel: myaku_motion.Skeleton, legs: [LegChain]) -> u64 fails { RetargetError } {
+    let up = skel.parent_of(legs[0].hip.to_u64())
+    while up >= 0 {
+        let joint = up.to_u64()
+        if (legs.all { l => descends(skel, l.hip.to_u64(), joint) }) {
+            return joint
+        }
+        up = skel.parent_of(joint)
+    }
+    fail .NoPelvis
+}
+
+/// Baked key phases: an even grid plus every foot marker, so contacts begin and end on a key.
+/// Always starts at `0` and ends at `1`.
+priv fn key_phases(clip: myaku_motion.AnimClip, rate_hz: f32) -> Vec<f32> {
+    let steps = std.num.max(std.f32.ceil(clip.duration_s * rate_hz - 1.0e-3).to_u64(), 1)
+    let spacing = 1.0 / steps.to_f32()
+    let phases: Vec<f32> = [0.0, 1.0]
+    for m in clip.markers {
+        let is_foot = m.kind is .FootPlant { .. } || m.kind is .FootLift { .. }
+        if is_foot && m.phase.is_finite() && !near_any(phases, m.phase, spacing * 0.01) && m.phase > 0.0 && m.phase < 1.0 {
+            phases.push(m.phase)
+        }
+    }
+    let fixed = phases.clone()
+    for i in 1..steps {
+        let p = i.to_f32() * spacing
+        if !near_any(fixed, p, spacing * 0.25) {
+            phases.push(p)
+        }
+    }
+    phases.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    phases
+}
+
+priv fn near_any(phases: [f32], p: f32, within: f32) -> bool {
+    phases.any { q => (q - p).abs() <= within }
+}
+
+/// Whether the foot is planted at a key. The key on a lift marker still holds the foot: the
+/// playback before it is planted, and must not blend toward a foot that has already moved.
+priv fn planted_at_key(clip: myaku_motion.AnimClip, foot_id: u8, phase: f32, looping: bool, closes_loop: bool) -> bool {
+    for m in clip.markers {
+        if m.kind is .FootLift { foot_id: id, .. } && id == foot_id {
+            let gap = (m.phase - phase).abs()
+            if gap < 1.0e-5 || (closes_loop && 1.0 - gap < 1.0e-5) {
+                // The foot's state just before the lift.
+                let before = m.phase - 2.0e-5
+                if before < 0.0 && !looping {
+                    return false
+                }
+                return myaku_motion.foot_planted_in_playback(clip, foot_id, if before < 0.0 { before + 1.0 } else { before }, looping)
+            }
+        }
+    }
+    // A looping clip's last key is the next cycle's first instant.
+    myaku_motion.foot_planted_in_playback(clip, foot_id, if closes_loop { 0.0 } else { phase }, looping)
+}
+
+/// Ground-plane travel and turn of the pelvis from the clip's first key to its last, as the rigid
+/// motion that carries one cycle onto the next.
+priv fn cycle_travel(skel: myaku_motion.Skeleton, clip: myaku_motion.AnimClip, pelvis: u64) -> myaku_motion.RootMotionDelta {
+    let pose = myaku_motion.LocalPose.from_skeleton(skel)
+    let palette = myaku_motion.JointPalette.from_skeleton(skel)
+    clip.sample_from_rest(skel, 0.0, false, mut pose)
+    myaku_motion.compute_palette(skel, pose, math.Mat4.IDENTITY, mut palette)
+    let first = palette.joint_position(pelvis)
+    let first_rot = myaku_motion.quat_from_mat4(palette.world_matrices[pelvis])
+    clip.sample_from_rest(skel, clip.duration_s, false, mut pose)
+    myaku_motion.compute_palette(skel, pose, math.Mat4.IDENTITY, mut palette)
+    let last = palette.joint_position(pelvis)
+    let last_rot = myaku_motion.quat_from_mat4(palette.world_matrices[pelvis])
+    let yaw = myaku_motion.quat_yaw(last_rot.mul(first_rot.conjugate()))
+    let turned = math.Quat.from_rotation_y(yaw).mul_vec3(first)
+    let t = last.sub(turned)
+    myaku_motion.RootMotionDelta { translation: math.Vec3 { x: t.x, y: 0.0, z: t.z }, yaw }
+}
+
+/// Turn of the pelvis about `+Y` since the rest pose.
+priv fn heading_of(src: Rig, palette: myaku_motion.JointPalette, pelvis: u64) -> math.Quat {
+    let turned = myaku_motion.quat_from_mat4(palette.world_matrices[pelvis]).mul(src.rot[pelvis].conjugate())
+    myaku_motion.quat_twist(turned.normalize_or_identity(), math.Vec3.Y)
+}
+
+/// Moves joint `j` by `shift` in world space. Goes through the full parent matrix, because rigs
+/// exported in centimetres carry a scale above their root.
+priv fn shift_joint(palette: myaku_motion.JointPalette, j: u64, shift: math.Vec3, mut pose: myaku_motion.LocalPose) {
+    let .Some(inverse) = palette.world_matrices[j].try_inverse() else {
+        return
+    }
+    let own = inverse.transform_vector3(shift)
+    let s = pose.get_scale(j)
+    let local = pose.get_rotation(j).mul_vec3(math.Vec3 { x: own.x * s.x, y: own.y * s.y, z: own.z * s.z })
+    pose.set_translation(j, pose.get_translation(j).add(local))
+}
+
+/// Everything needed to pose the target from the source at any moment of the clip.
+priv struct Body {
+    priv src: Rig
+    priv dst: Rig
+    priv map: Vec<Option<u64>>
+    priv carries_travel: Vec<bool>
+    priv source_pelvis: u64
+    priv scale: f32
+    priv cycle: myaku_motion.RootMotionDelta
+    priv root_velocity: math.Vec3
+    priv src_pose: myaku_motion.LocalPose
+    /// Source pose in model space, without the travel of earlier cycles.
+    priv src_palette: myaku_motion.JointPalette
+    priv pose: myaku_motion.LocalPose
+    priv palette: myaku_motion.JointPalette
+    /// Model-space rotation of each target joint.
+    priv rotations: Vec<math.Quat>
+    priv heading: math.Quat
+}
+
+/// Copies the source pose at `time_s` into `pose` and `palette`, before any contact fixes, and
+/// returns the target's world transform `pass` cycles into the playback. Each mapped joint turns
+/// away from its rest pose as its source does, whatever the two rigs' bone axes are. Unmapped
+/// joints stay at rest.
+priv fn Body.place(mut b: Body, source: myaku_motion.Skeleton, clip: myaku_motion.AnimClip, target: myaku_motion.Skeleton, pass: u64, time_s: f32) -> math.Mat4 {
+    clip.sample_from_rest(source, time_s, false, mut b.src_pose)
+    myaku_motion.compute_palette(source, b.src_pose, math.Mat4.IDENTITY, mut b.src_palette)
+    b.heading = heading_of(b.src, b.src_palette, b.source_pelvis)
+
+    myaku_motion.LocalPose.reset_to_rest(mut b.pose, target)
+    b.rotations.clear()
+    for j in 0..target.joint_count() {
+        let parent = target.parent_of(j)
+        let frame = if parent < 0 {
+            b.dst.frame_rot[j]
+        } else {
+            let p = parent.to_u64()
+            b.rotations[p].mul(b.dst.rot[p].conjugate().mul(b.dst.frame_rot[j]))
+        }
+        if b.map[j] is .Some(s) {
+            let turn = myaku_motion.quat_from_mat4(b.src_palette.world_matrices[s]).mul(b.src.rot[s].conjugate())
+            b.pose.set_rotation(j, frame.conjugate().mul(turn.mul(b.dst.rot[j])).normalize_or_identity())
+        }
+        b.rotations.push(frame.mul(b.pose.get_rotation(j)).normalize_or_identity())
+    }
+    for j in 0..target.joint_count() {
+        if b.carries_travel[j] && b.map[j] is .Some(s) {
+            let to = b.transfer_point(s, j)
+            myaku_motion.compute_palette(target, b.pose, math.Mat4.IDENTITY, mut b.palette)
+            shift_joint(b.palette, j, to.sub(b.palette.joint_position(j)), mut b.pose)
+        }
+    }
+
+    let at = myaku_motion.RootTransform { pos: math.Vec3.ZERO, yaw: 0.0 }
+    for _ in 0..pass {
+        at = at.apply(b.cycle)
+    }
+    let treadmill = b.root_velocity.scale(pass.to_f32() * clip.duration_s + time_s)
+    let travelled = myaku_motion.RootTransform { pos: at.pos.add(treadmill).scale(b.scale), yaw: at.yaw }
+    let world = travelled.to_mat4()
+    myaku_motion.compute_palette(target, b.pose, world, mut b.palette)
+    world
+}
+
+/// Where source joint `s` puts target joint `j`, in target model space. Its motion away from rest
+/// scales, while the rest position itself (hip width, ankle height) comes from the target rig and
+/// turns with the pelvis.
+priv fn Body.transfer_point(b: Body, s: u64, j: u64) -> math.Vec3 {
+    let moved = b.src_palette.joint_position(s).sub(b.heading.mul_vec3(b.src.rest.joint_position(s)))
+    moved.scale(b.scale).add(b.heading.mul_vec3(b.dst.rest.joint_position(j)))
+}
+
+/// Contact goals for one baked key, in leg order.
+priv struct KeyContacts {
+    priv goals: Vec<math.Vec3>
+    priv planted: Vec<bool>
+    /// Pelvis drop this key needs on its own.
+    priv drop_m: f32
+}
+
+/// A looping clip first runs one cycle unrecorded, so a foot already planted at the first key
+/// starts from where the previous stride locked it.
+priv fn recorded_pass(looping: bool) -> u64 {
+    if looping { 1 } else { 0 }
+}
+
+/// Runs every foot lock through the clip and returns the recorded pass's contacts.
+priv fn plan_contacts(
+    mut body: Body,
+    mut legs: Vec<Leg>,
+    source: myaku_motion.Skeleton,
+    clip: myaku_motion.AnimClip,
+    target: myaku_motion.Skeleton,
+    phases: [f32],
+    times: [f32],
+    looping: bool
+) -> Vec<KeyContacts> {
+    let out: Vec<KeyContacts> = []
+    let last = times.len - 1
+    for pass in 0..=recorded_pass(looping) {
+        for k in 0..times.len {
+            let closes_loop = looping && k == last
+            if closes_loop && pass < recorded_pass(looping) {
+                // The same instant as the next pass's first key.
+                continue
+            }
+            let dt = if k > 0 { times[k] - times[k - 1] } else if pass > 0 { times[last] - times[last - 1] } else { 0.0 }
+            let world = body.place(source, clip, target, pass, times[k])
+            let key = KeyContacts { goals: [], planted: [], drop_m: 0.0 }
+            let reaches: Vec<myaku_motion.LegReach> = []
+            for leg in mut legs {
+                let free = world.transform_point3(body.transfer_point(leg.source.foot.to_u64(), leg.target.foot.to_u64()))
+                let planted = planted_at_key(clip, leg.source.foot_id, phases[k], looping, closes_loop)
+                let goal = leg.lock.step(free, planted, myaku_motion.SupportFrame {}, dt)
+                reaches.push(myaku_motion.LegReach { hip: body.palette.joint_position(leg.target.hip.to_u64()), target: goal, max_reach_m: leg.length_m * EXACT_REACH })
+                key.goals.push(goal)
+                key.planted.push(planted)
+            }
+            if pass == recorded_pass(looping) {
+                key.drop_m = myaku_motion.solve_pelvis_drop(reaches, math.Vec3.Y, 0.0, std.f32.MAX).drop_m
+                out.push(move key)
+            }
+        }
+    }
+    out
+}
+
+/// Smooths per-key pelvis drops without giving any key less than it needs: each key takes the
+/// largest drop within `ease_s`, and those are averaged over the same window.
+priv fn ease_drops(needed: [f32], times: [f32], ease_s: f32, looping: bool) -> Vec<f32> {
+    let last = times.len - 1
+    let period = times[last]
+    let widest: Vec<f32> = []
+    for k in 0..times.len {
+        let most = needed[k]
+        for i in 0..times.len {
+            if key_gap(times[k], times[i], period, looping) <= ease_s {
+                most = std.f32.max(most, needed[i])
+            }
+        }
+        widest.push(most)
+    }
+    let out: Vec<f32> = []
+    for k in 0..times.len {
+        let sum = widest[k]
+        let weights: f32 = 1.0
+        for i in 0..times.len {
+            // The last key of a loop repeats the first; count that instant once.
+            let gap = key_gap(times[k], times[i], period, looping)
+            if i != k && gap > 0.0 && gap < ease_s && !(looping && i == last) {
+                let w = 1.0 - gap / ease_s
+                sum += widest[i] * w
+                weights += w
+            }
+        }
+        out.push(sum / weights)
+    }
+    out
+}
+
+priv fn key_gap(a: f32, b: f32, period: f32, looping: bool) -> f32 {
+    let gap = (a - b).abs()
+    if looping { std.f32.min(gap, period - gap) } else { gap }
+}
+
+/// The source clip's markers, with foot markers naming the target rig's feet.
+priv fn target_markers(clip: myaku_motion.AnimClip, legs: [Leg]) -> Vec<myaku_motion.ClipMarker> {
+    let out: Vec<myaku_motion.ClipMarker> = []
+    for m in clip.markers {
+        let kind: myaku_motion.MarkerKind = match m.kind {
+            .FootPlant { foot_id, joint_index } => .FootPlant { foot_id, joint_index: target_foot(legs, foot_id, joint_index) }
+            .FootLift { foot_id, joint_index } => .FootLift { foot_id, joint_index: target_foot(legs, foot_id, joint_index) }
+            .HitWindowStart { tag } => .HitWindowStart { tag: tag.clone() }
+            .HitWindowEnd { tag } => .HitWindowEnd { tag: tag.clone() }
+            .AnimCue { tag } => .AnimCue { tag: tag.clone() }
+        }
+        out.push(myaku_motion.ClipMarker { phase: m.phase, kind: move kind })
+    }
+    out
+}
+
+priv fn target_foot(legs: [Leg], foot_id: u8, fallback: u16) -> u16 {
+    for l in legs {
+        if l.target.foot_id == foot_id {
+            return l.target.foot
+        }
+    }
+    fallback
+}
