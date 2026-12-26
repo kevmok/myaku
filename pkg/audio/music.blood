@@ -1,0 +1,735 @@
+// Beat-quantized horizontal + vertical adaptive music transport built on audio.BeatGrid & audio.AutoLanes.
+// Supports seamless procedural multi-stem sections, click-free equal-power section crossfades,
+// smooth vertical stem ramps, and zero-allocation hot mixing.
+namespace myaku_audio
+
+pub const MAX_MUSIC_STEMS: u64 = 4
+pub const DEFAULT_MUSIC_BPM: f64 = 120.0
+pub const MIN_MUSIC_BPM: f64 = 40.0
+pub const MAX_MUSIC_BPM: f64 = 240.0
+pub const DEFAULT_CROSSFADE_MS: f32 = 120.0
+pub const DEFAULT_STEM_RAMP_MS: f32 = 50.0
+pub const STEM_TARGET_PEAK: f32 = 0.34
+
+@derive(Copy, Eq, Show)
+pub enum MusicQuantize {
+    Immediate
+    NextBeat
+    NextBar
+}
+
+pub struct MusicSection {
+    pub name: str
+    pub bar_count: u32
+    pub loop_frames: u64
+    pub stem_count: u64
+    pub stem_names: [str; 4]
+    pub stems: Vec<PcmClip>
+}
+
+pub fn MusicSection.frames(sec: MusicSection) -> u64 {
+    sec.loop_frames
+}
+
+priv fn is_valid_stereo_stem(clip: PcmClip, expected_sr: u32) -> bool {
+    clip.channels == STEREO_CHANNELS
+        && clip.samples.len() > 0
+        && clip.samples.len() % STEREO_CHANNELS.to_u64() == 0
+        && (clip.sample_rate == 0u32 || clip.sample_rate == expected_sr)
+}
+
+/// Validates that a section has a non-zero loop length and valid stereo stems at `expected_sr`.
+pub fn MusicSection.is_valid(sec: MusicSection, expected_sr: u32) -> bool {
+    if sec.loop_frames == 0 || sec.stems.is_empty() {
+        return false
+    }
+    let sr = if expected_sr == 0u32 { DEFAULT_SAMPLE_RATE } else { expected_sr }
+    let stem_limit = std.num.min(sec.stem_count, sec.stems.len())
+    let count = std.num.min(stem_limit, MAX_MUSIC_STEMS)
+    if count == 0 {
+        return false
+    }
+    for s in 0..count {
+        if !is_valid_stereo_stem(sec.stems[s], sr) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn frames_per_beat_f64(grid: audio.BeatGrid, sample_rate: u32) -> f64 {
+    let sr = if sample_rate == 0u32 { DEFAULT_SAMPLE_RATE } else { sample_rate }
+    grid.beat_s() * sr.to_f64()
+}
+
+priv fn round_frame_u64(x: f64) -> u64 {
+    if !std.f64.is_finite(x) || x <= 0.0 {
+        return 0
+    }
+    (x + 0.5).to_u64()
+}
+
+priv fn grid_beat_boundary(grid: audio.BeatGrid, sample_rate: u32, beat_index: u64) -> u64 {
+    round_frame_u64(beat_index.to_f64() * frames_per_beat_f64(grid, sample_rate))
+}
+
+priv fn grid_bar_boundary(grid: audio.BeatGrid, sample_rate: u32, bar_index: u64) -> u64 {
+    let bpb = std.num.max(1, grid.beats_per_bar.to_u64())
+    grid_beat_boundary(grid, sample_rate, bar_index * bpb)
+}
+
+/// Renders one full loop cycle of the section weighted by `gains` into an `audio.Buffer`
+/// suitable for `audio.analyze_qa_loop`, `audio.analyze_qa`, or `audio.analyze_critic`.
+pub fn MusicSection.to_audio_buffer(sec: MusicSection, gains: [f32; 4]) -> audio.Buffer {
+    let frames = sec.loop_frames
+    let total = frames * STEREO_CHANNELS.to_u64()
+    let sr = if sec.stems.len() > 0 && sec.stems[0].sample_rate > 0u32 {
+        sec.stems[0].sample_rate
+    } else {
+        DEFAULT_SAMPLE_RATE
+    }
+    let out: Vec<f32> = Vec.filled(total, 0.0)
+    let stem_limit = std.num.min(sec.stem_count, sec.stems.len())
+    let count = std.num.min(stem_limit, MAX_MUSIC_STEMS)
+    for s in 0..count {
+        if sec.stems[s].channels != STEREO_CHANNELS || sec.stems[s].samples.len() % STEREO_CHANNELS.to_u64() != 0 {
+            continue
+        }
+        let g = if std.f32.is_finite(gains[s]) { std.f32.clamp(gains[s], 0.0, 1.0) } else { 0.0 }
+        if g <= 0.0 {
+            continue
+        }
+        let s_frames = std.num.min(frames, sec.stems[s].frames())
+        for f in 0..s_frames {
+            let base = f * 2
+            out[base] = out[base] + sec.stems[s].samples[base] * g
+            out[base + 1] = out[base + 1] + sec.stems[s].samples[base + 1] * g
+        }
+    }
+    audio.Buffer { sample_rate: sr, samples: move out }
+}
+
+priv fn clamp_bpm(bpm: f64) -> f64 {
+    if !std.f64.is_finite(bpm) {
+        return DEFAULT_MUSIC_BPM
+    }
+    std.f64.clamp(bpm, MIN_MUSIC_BPM, MAX_MUSIC_BPM)
+}
+
+priv fn quantize_cycles_f64(freq_hz: f64, loop_dur_s: f64) -> f64 {
+    let raw = freq_hz * loop_dur_s
+    if !std.f64.is_finite(raw) || raw < 1.0 {
+        return 1.0
+    }
+    let rounded = (raw + 0.5).to_u64()
+    if rounded == 0 { 1.0 } else { rounded.to_f64() }
+}
+
+priv fn raised_cos_env(t: f64) -> f64 {
+    let clamped = std.f64.clamp(t, 0.0, 1.0)
+    0.5 * (1.0 - std.f64.cos(2.0 * std.f64.PI * clamped))
+}
+
+priv fn make_stem_clip(sr: u32, move samples: Vec<f32>, target_peak: f32) -> PcmClip {
+    let total = samples.len()
+    let peak: f32 = 0.0
+    for i in 0..total {
+        let s = samples[i]
+        if !std.f32.is_finite(s) {
+            samples[i] = 0.0
+        } else {
+            let a = std.f32.abs(s)
+            if a > peak { peak = a }
+        }
+    }
+    if peak > target_peak && peak > 0.0 {
+        let scale = target_peak / peak
+        for i in 0..total {
+            samples[i] = samples[i] * scale
+        }
+        peak = target_peak
+    }
+    PcmClip {
+        sample_rate: sr
+        channels: STEREO_CHANNELS
+        samples: move samples
+        peak
+    }
+}
+
+priv fn mode_section_name(intensity_mode: u32) -> str {
+    match intensity_mode {
+        0 => "explore"
+        1 => "tension"
+        _ => "combat"
+    }
+}
+
+priv fn melody_ratio(mode: u32, step_idx: u64) -> f64 {
+    let slot = step_idx % 8
+    match mode {
+        0 => match slot {
+            0 => 1.0
+            1 => 1.1892
+            2 => 1.4983
+            3 => 1.3348
+            4 => 1.4983
+            5 => 1.7818
+            6 => 1.4983
+            _ => 1.1892
+        }
+        1 => match slot {
+            0 => 1.0
+            1 => 1.3348
+            2 => 1.4983
+            3 => 1.5874
+            4 => 1.4983
+            5 => 1.3348
+            6 => 1.1892
+            _ => 1.0595
+        }
+        _ => match slot {
+            0 => 1.0
+            1 => 1.4983
+            2 => 1.7818
+            3 => 2.0
+            4 => 1.7818
+            5 => 1.4983
+            6 => 1.3348
+            _ => 1.1892
+        }
+    }
+}
+
+/// Synthesizes a mathematically loop-clean 4-stem stereo `MusicSection` aligned to `bars` bars
+/// of `audio.BeatGrid.new(bpm)`. All pitched oscillators use exact integer cycle counts across
+/// `loop_frames`, and rhythmic envelopes open and close smoothly inside each beat/bar so loop
+/// wrapping produces zero clicks and minimal seam delta.
+pub fn synthesize_adaptive_section(
+    sample_rate: u32,
+    bpm: f64,
+    bars: u32,
+    root_hz: f32,
+    intensity_mode: u32,
+) -> MusicSection {
+    let sr = if sample_rate == 0u32 { DEFAULT_SAMPLE_RATE } else { sample_rate }
+    let safe_bpm = clamp_bpm(bpm)
+    let safe_bars = if bars == 0u32 { 2u32 } else { bars }
+    let safe_root: f64 = if std.f32.is_finite(root_hz) {
+        std.f64.clamp(root_hz.to_f64(), 55.0, 440.0)
+    } else {
+        110.0
+    }
+    let grid = audio.BeatGrid.new(safe_bpm)
+    // Align loop length to the exact shared f64 BeatGrid bar boundary (0-frame drift at fractional BPMs).
+    let loop_frames = std.num.max(64, grid_bar_boundary(grid, sr, safe_bars.to_u64()))
+    let total_samples = loop_frames * STEREO_CHANNELS.to_u64()
+    let loop_dur_s = loop_frames.to_f64() / sr.to_f64()
+    let two_pi = 2.0 * std.f64.PI
+
+    let total_beats = safe_bars.to_u64() * grid.beats_per_bar.to_u64()
+    let inv_frames = 1.0 / loop_frames.to_f64()
+
+    // Exact integer cycle counts across loop_frames guarantee seamless periodic wrap.
+    let c_root = quantize_cycles_f64(safe_root, loop_dur_s)
+    let c_fifth = quantize_cycles_f64(safe_root * 1.498307, loop_dur_s)
+    let c_oct = quantize_cycles_f64(safe_root * 2.0, loop_dur_s)
+    let c_third = quantize_cycles_f64(safe_root * (if intensity_mode == 0u32 { 1.189207 } else { 1.259921 }), loop_dur_s)
+    let c_high_fifth = quantize_cycles_f64(safe_root * 2.996614, loop_dur_s)
+    let c_shimmer = quantize_cycles_f64(safe_root * 4.0, loop_dur_s)
+    let c_kick = quantize_cycles_f64(58.0 + intensity_mode.to_f64() * 6.0, loop_dur_s)
+    let c_hat_a = quantize_cycles_f64(2480.0, loop_dur_s)
+    let c_hat_b = quantize_cycles_f64(3710.0, loop_dur_s)
+    let c_hat_c = quantize_cycles_f64(5120.0, loop_dur_s)
+
+    let stem0 = Vec.with_capacity<f32>(total_samples)
+    let stem1 = Vec.with_capacity<f32>(total_samples)
+    let stem2 = Vec.with_capacity<f32>(total_samples)
+    let stem3 = Vec.with_capacity<f32>(total_samples)
+
+    let subdiv: u64 = if intensity_mode == 0u32 { 1 } else if intensity_mode == 1u32 { 2 } else { 4 }
+    let mel_steps: u64 = total_beats * (if intensity_mode == 0u32 { 1 } else { 2 })
+    let mode_drive: f64 = match intensity_mode {
+        0 => 0.72
+        1 => 0.88
+        _ => 1.00
+    }
+    let bar_count_f = safe_bars.to_f64()
+    let beats_f = total_beats.to_f64()
+
+    for f in 0..loop_frames {
+        let u = f.to_f64() * inv_frames
+        let theta = two_pi * u
+
+        // Stem 0: warm stereo bass/pad bed (pure integer-cycle harmonics + slow bar breath).
+        let breath = 0.72 + 0.28 * std.f64.cos(two_pi * bar_count_f * u)
+        let pad_pan = std.f64.sin(two_pi * bar_count_f * 0.5 * u) * 0.25
+        let base_sig = (
+            std.f64.sin(theta * c_root) * 0.58
+                + std.f64.sin(theta * c_fifth) * 0.26
+                + std.f64.sin(theta * c_oct) * 0.16
+        ) * breath * mode_drive
+        let s0_l = (base_sig * (1.0 - pad_pan) * 0.90).to_f32()
+        let s0_r = (base_sig * (1.0 + pad_pan) * 0.90).to_f32()
+        stem0.push(s0_l)
+        stem0.push(s0_r)
+
+        // Stem 1: beat-locked kick + harmonic shaker (windowed to zero at every beat boundary).
+        let beat_pos = u * beats_f
+        let beat_frac = beat_pos - beat_pos.to_u64().to_f64()
+        let beat_idx = beat_pos.to_u64()
+        let kick_env = if beat_frac < 0.42 {
+            raised_cos_env(beat_frac / 0.42) * std.f64.exp(-beat_frac * 5.2)
+        } else {
+            0.0
+        }
+        let kick_weight: f64 = if intensity_mode == 0u32 && (beat_idx % 2 == 1) { 0.42 } else { 1.0 }
+        let kick_sig = std.f64.sin(theta * c_kick) * kick_env * kick_weight * 0.85
+
+        let sub_pos = beat_pos * subdiv.to_f64()
+        let sub_frac = sub_pos - sub_pos.to_u64().to_f64()
+        let hat_env = if sub_frac < 0.28 {
+            raised_cos_env(sub_frac / 0.28)
+        } else {
+            0.0
+        }
+        let hat_tone = (
+            std.f64.sin(theta * c_hat_a)
+                + std.f64.sin(theta * c_hat_b) * 0.7
+                + std.f64.sin(theta * c_hat_c) * 0.5
+        ) * 0.08 * hat_env
+        let hat_pan = if (sub_pos.to_u64() % 2) == 0 { -0.25 } else { 0.25 }
+        let s1_l = (kick_sig + hat_tone * (1.0 - hat_pan)).to_f32()
+        let s1_r = (kick_sig + hat_tone * (1.0 + hat_pan)).to_f32()
+        stem1.push(s1_l)
+        stem1.push(s1_r)
+
+        // Stem 2: quantized arpeggiated melody with raised-cosine step envelopes (zero at step edges).
+        let mel_pos = u * mel_steps.to_f64()
+        let mel_idx = mel_pos.to_u64()
+        let mel_frac = mel_pos - mel_idx.to_f64()
+        let mel_env = raised_cos_env(mel_frac)
+        let ratio = melody_ratio(intensity_mode, mel_idx)
+        let c_mel = quantize_cycles_f64(safe_root * 2.0 * ratio, loop_dur_s)
+        let c_mel_h = quantize_cycles_f64(safe_root * 4.0 * ratio, loop_dur_s)
+        let mel_sig = (std.f64.sin(theta * c_mel) * 0.78 + std.f64.sin(theta * c_mel_h) * 0.22) * mel_env * mode_drive
+        let mel_pan = std.f64.sin(two_pi * bar_count_f * u) * 0.35
+        let s2_l = (mel_sig * (1.0 - mel_pan)).to_f32()
+        let s2_r = (mel_sig * (1.0 + mel_pan)).to_f32()
+        stem2.push(s2_l)
+        stem2.push(s2_r)
+
+        // Stem 3: high intensity shimmer/chord swell locked to bar boundaries.
+        let pulse_cycles = if intensity_mode >= 2u32 { beats_f } else { bar_count_f * 2.0 }
+        let swell = 0.25 + 0.75 * (0.5 - 0.5 * std.f64.cos(two_pi * pulse_cycles * u))
+        let shim_l_raw = std.f64.sin(theta * c_third) * 0.40
+            + std.f64.sin(theta * c_high_fifth) * 0.35
+            + std.f64.sin(theta * c_shimmer) * 0.25
+        let shim_r_raw = std.f64.sin(theta * c_third + 0.45) * 0.40
+            + std.f64.sin(theta * c_high_fifth - 0.35) * 0.35
+            + std.f64.sin(theta * c_shimmer + 0.25) * 0.25
+        let s3_l = (shim_l_raw * swell * mode_drive).to_f32()
+        let s3_r = (shim_r_raw * swell * mode_drive).to_f32()
+        stem3.push(s3_l)
+        stem3.push(s3_r)
+    }
+
+    let stems = Vec.with_capacity<PcmClip>(MAX_MUSIC_STEMS)
+    stems.push(make_stem_clip(sr, move stem0, STEM_TARGET_PEAK))
+    stems.push(make_stem_clip(sr, move stem1, STEM_TARGET_PEAK))
+    stems.push(make_stem_clip(sr, move stem2, STEM_TARGET_PEAK))
+    stems.push(make_stem_clip(sr, move stem3, STEM_TARGET_PEAK))
+
+    MusicSection {
+        name: mode_section_name(intensity_mode)
+        bar_count: safe_bars
+        loop_frames
+        stem_count: MAX_MUSIC_STEMS
+        stem_names: ["base", "percussion", "melody", "intensity"]
+        stems: move stems
+    }
+}
+
+priv fn ms_to_frames_music(ms: f32, sample_rate: u32) -> u64 {
+    if !std.f32.is_finite(ms) || ms <= 0.0 {
+        return 0
+    }
+    let sr = if sample_rate == 0u32 { DEFAULT_SAMPLE_RATE } else { sample_rate }
+    let raw = (ms.to_f64() * sr.to_f64()) / 1000.0 + 0.5
+    if raw <= 0.0 { 0 } else { raw.to_u64() }
+}
+
+priv fn sample_section_stereo(sec: MusicSection, frame_idx: u64, gains: [f32; 4]) -> (f32, f32) {
+    if sec.loop_frames == 0 || sec.stems.len() == 0 {
+        return (0.0, 0.0)
+    }
+    let idx = frame_idx % sec.loop_frames
+    let base = idx * 2
+    let l: f32 = 0.0
+    let r: f32 = 0.0
+    let stem_limit = std.num.min(sec.stem_count, sec.stems.len())
+    let count = std.num.min(stem_limit, MAX_MUSIC_STEMS)
+    for s in 0..count {
+        let g = gains[s]
+        if g <= 0.0 {
+            continue
+        }
+        if sec.stems[s].channels != STEREO_CHANNELS {
+            continue
+        }
+        let s_frames = sec.stems[s].frames()
+        if idx >= s_frames || base + 1 >= sec.stems[s].samples.len() {
+            continue
+        }
+        l = l + sec.stems[s].samples[base] * g
+        r = r + sec.stems[s].samples[base + 1] * g
+    }
+    (l, r)
+}
+
+pub struct MusicTransport {
+    pub grid: audio.BeatGrid
+    pub sample_rate: u32
+    pub sections: Vec<MusicSection>
+    pub active_section: u64
+    pub pending_section: Option<u64>
+    pub pending_quantize: MusicQuantize
+    pub switch_at_frame: u64
+    pub playhead_frame: u64
+    pub stem_target_gains: [f32; 4]
+    pub stem_current_gains: [f32; 4]
+    pub stem_ramp_start: [f32; 4]
+    pub stem_ramp_left: [u64; 4]
+    pub stem_ramp_total: [u64; 4]
+    pub autos: audio.AutoLanes
+    pub crossfade_frames_left: u64
+    pub crossfade_total_frames: u64
+    pub outgoing_section: u64
+    pub outgoing_frame: u64
+    pub default_crossfade_frames: u64
+    pub playing: bool
+    pub switches_completed: u64
+}
+
+/// Lightweight idle transport with zero clip allocations (used by `AudioEngine.new`).
+pub fn MusicTransport.empty(sample_rate: u32) -> MusicTransport {
+    let sr = if sample_rate == 0u32 { DEFAULT_SAMPLE_RATE } else { sample_rate }
+    MusicTransport {
+        grid: audio.BeatGrid.new(DEFAULT_MUSIC_BPM)
+        sample_rate: sr
+        sections: []
+        active_section: 0
+        pending_section: .None
+        pending_quantize: .NextBar
+        switch_at_frame: 0
+        playhead_frame: 0
+        stem_target_gains: [1.0, 0.0, 0.0, 0.0]
+        stem_current_gains: [1.0, 0.0, 0.0, 0.0]
+        stem_ramp_start: [1.0, 0.0, 0.0, 0.0]
+        stem_ramp_left: [0, 0, 0, 0]
+        stem_ramp_total: [0, 0, 0, 0]
+        autos: audio.AutoLanes.new()
+        crossfade_frames_left: 0
+        crossfade_total_frames: 0
+        outgoing_section: 0
+        outgoing_frame: 0
+        default_crossfade_frames: ms_to_frames_music(DEFAULT_CROSSFADE_MS, sr)
+        playing: false
+        switches_completed: 0
+    }
+}
+
+/// Builds a playing `MusicTransport` initialized with valid stereo `sections` matching `sample_rate`.
+/// Invalid stems (non-stereo, odd length, empty, or mismatched sample rate) are rejected.
+pub fn MusicTransport.new(sample_rate: u32, bpm: f64, move sections: Vec<MusicSection>) -> MusicTransport {
+    let sr = if sample_rate == 0u32 { DEFAULT_SAMPLE_RATE } else { sample_rate }
+    let safe_bpm = clamp_bpm(bpm)
+    let valid_sections = Vec.with_capacity<MusicSection>(sections.len())
+    for sec in move sections {
+        if sec.is_valid(sr) {
+            valid_sections.push(move sec)
+        }
+    }
+    let has_sections = !valid_sections.is_empty()
+    let autos = audio.AutoLanes.new()
+    autos.start(.GlassGain, 0.0, 0.0, 1, .Step, false)
+    MusicTransport {
+        grid: audio.BeatGrid.new(safe_bpm)
+        sample_rate: sr
+        sections: move valid_sections
+        active_section: 0
+        pending_section: .None
+        pending_quantize: .NextBar
+        switch_at_frame: 0
+        playhead_frame: 0
+        stem_target_gains: [1.0, 0.0, 0.0, 0.0]
+        stem_current_gains: [1.0, 0.0, 0.0, 0.0]
+        stem_ramp_start: [1.0, 0.0, 0.0, 0.0]
+        stem_ramp_left: [0, 0, 0, 0]
+        stem_ramp_total: [0, 0, 0, 0]
+        autos
+        crossfade_frames_left: 0
+        crossfade_total_frames: 0
+        outgoing_section: 0
+        outgoing_frame: 0
+        default_crossfade_frames: ms_to_frames_music(DEFAULT_CROSSFADE_MS, sr)
+        playing: has_sections
+        switches_completed: 0
+    }
+}
+
+/// Starts or resumes transport playback if at least one valid section is loaded.
+pub fn MusicTransport.play(mut t: MusicTransport) {
+    if !t.sections.is_empty() {
+        t.playing = true
+    }
+}
+
+/// Pauses playback and clears pending transitions, active crossfades, and playhead position
+/// while retaining preallocated section clips so playback can resume cleanly.
+pub fn MusicTransport.stop_and_reset(mut t: MusicTransport) {
+    t.playing = false
+    t.pending_section = .None
+    t.switch_at_frame = 0
+    t.playhead_frame = 0
+    t.crossfade_frames_left = 0
+    t.crossfade_total_frames = 0
+    t.outgoing_section = t.active_section
+    t.outgoing_frame = 0
+    for s in 0..MAX_MUSIC_STEMS {
+        t.stem_current_gains[s] = t.stem_target_gains[s]
+        t.stem_ramp_start[s] = t.stem_target_gains[s]
+        t.stem_ramp_left[s] = 0
+        t.stem_ramp_total[s] = 0
+    }
+    t.autos.start(.GlassGain, t.stem_target_gains[3], t.stem_target_gains[3], 1, .Step, false)
+}
+
+/// Convenience builder creating 3 seamless adaptive sections (`explore`, `tension`, `combat`).
+pub fn MusicTransport.new_default_adaptive(sample_rate: u32, bpm: f64) -> MusicTransport {
+    let sr = if sample_rate == 0u32 { DEFAULT_SAMPLE_RATE } else { sample_rate }
+    let safe_bpm = clamp_bpm(bpm)
+    let sections = Vec.with_capacity<MusicSection>(3)
+    sections.push(synthesize_adaptive_section(sr, safe_bpm, 2, 110.0, 0))
+    sections.push(synthesize_adaptive_section(sr, safe_bpm, 2, 123.47, 1))
+    sections.push(synthesize_adaptive_section(sr, safe_bpm, 2, 130.81, 2))
+    MusicTransport.new(sr, safe_bpm, move sections)
+}
+
+pub fn MusicTransport.has_audio(t: MusicTransport) -> bool {
+    t.playing && !t.sections.is_empty()
+}
+
+/// Returns the exact frame index of `beat_index` (0-based) on the shared f64 BeatGrid timeline.
+pub fn MusicTransport.beat_boundary_frame(t: MusicTransport, beat_index: u64) -> u64 {
+    grid_beat_boundary(t.grid, t.sample_rate, beat_index)
+}
+
+/// Returns the exact frame index of `bar_index` (0-based) on the shared f64 BeatGrid timeline.
+pub fn MusicTransport.bar_boundary_frame(t: MusicTransport, bar_index: u64) -> u64 {
+    grid_bar_boundary(t.grid, t.sample_rate, bar_index)
+}
+
+pub fn MusicTransport.beat_frames(t: MusicTransport) -> u64 {
+    std.num.max(1, grid_beat_boundary(t.grid, t.sample_rate, 1))
+}
+
+pub fn MusicTransport.bar_frames(t: MusicTransport) -> u64 {
+    std.num.max(1, grid_bar_boundary(t.grid, t.sample_rate, 1))
+}
+
+/// Returns `(bar_index_0based, beat_in_bar_0based, beat_phase_0_to_1)` for the current playhead.
+pub fn MusicTransport.current_bar_and_beat(t: MusicTransport) -> (u64, u32, f32) {
+    let fpb = frames_per_beat_f64(t.grid, t.sample_rate)
+    let bpb = std.num.max(1, t.grid.beats_per_bar.to_u64())
+    let total_beat: u64 = if fpb > 0.0 { (t.playhead_frame.to_f64() / fpb).to_u64() } else { 0 }
+    if grid_beat_boundary(t.grid, t.sample_rate, total_beat + 1) <= t.playhead_frame {
+        total_beat += 1
+    } else if total_beat > 0 && grid_beat_boundary(t.grid, t.sample_rate, total_beat) > t.playhead_frame {
+        total_beat -= 1
+    }
+    let b_start = grid_beat_boundary(t.grid, t.sample_rate, total_beat)
+    let b_end = grid_beat_boundary(t.grid, t.sample_rate, total_beat + 1)
+    let span = std.num.max(1, if b_end > b_start { b_end - b_start } else { 1 })
+    let elapsed = if t.playhead_frame > b_start { t.playhead_frame - b_start } else { 0 }
+    let bar_idx = total_beat / bpb
+    let beat_idx = (total_beat % bpb).to_u32()
+    let phase = (elapsed.to_f64() / span.to_f64()).to_f32()
+    (bar_idx, beat_idx, std.f32.clamp(phase, 0.0, 0.999999))
+}
+
+priv fn next_beat_boundary(grid: audio.BeatGrid, sample_rate: u32, playhead: u64) -> u64 {
+    let fpb = frames_per_beat_f64(grid, sample_rate)
+    if fpb <= 0.0 {
+        return playhead
+    }
+    let idx = (playhead.to_f64() / fpb).to_u64()
+    let cand = grid_beat_boundary(grid, sample_rate, idx)
+    if cand >= playhead {
+        return cand
+    }
+    grid_beat_boundary(grid, sample_rate, idx + 1)
+}
+
+priv fn next_bar_boundary(grid: audio.BeatGrid, sample_rate: u32, playhead: u64) -> u64 {
+    let bpb = std.num.max(1, grid.beats_per_bar.to_u64())
+    let fpbar = frames_per_beat_f64(grid, sample_rate) * bpb.to_f64()
+    if fpbar <= 0.0 {
+        return playhead
+    }
+    let idx = (playhead.to_f64() / fpbar).to_u64()
+    let cand = grid_bar_boundary(grid, sample_rate, idx)
+    if cand >= playhead {
+        return cand
+    }
+    grid_bar_boundary(grid, sample_rate, idx + 1)
+}
+
+/// Queues a horizontal transition to `section_idx`, firing at exact `Immediate`,
+/// `NextBeat`, or `NextBar` frame boundary with a click-free equal-power crossfade.
+pub fn MusicTransport.request_section(mut t: MusicTransport, section_idx: u64, quantize: MusicQuantize) {
+    if section_idx >= t.sections.len() {
+        return
+    }
+    let target_frame = match quantize {
+        .Immediate => t.playhead_frame
+        .NextBeat => next_beat_boundary(t.grid, t.sample_rate, t.playhead_frame)
+        .NextBar => next_bar_boundary(t.grid, t.sample_rate, t.playhead_frame)
+    }
+    t.pending_section = .Some(section_idx)
+    t.pending_quantize = quantize
+    t.switch_at_frame = target_frame
+}
+
+/// Smoothly ramps vertical stem `stem_idx` (`0..4`) toward `gain` (`[0.0, 1.0]`, finite-clamped)
+/// over `ramp_ms` milliseconds without clicks or zipper noise.
+pub fn MusicTransport.set_stem_gain(mut t: MusicTransport, stem_idx: u64, gain: f32, ramp_ms: f32) {
+    if stem_idx >= MAX_MUSIC_STEMS {
+        return
+    }
+    let safe_gain = if std.f32.is_finite(gain) { std.f32.clamp(gain, 0.0, 1.0) } else { 0.0 }
+    let clamped_ms = if std.f32.is_finite(ramp_ms) { std.f32.clamp(ramp_ms, 0.0, 10_000.0) } else { 0.0 }
+    let ramp_frames = ms_to_frames_music(clamped_ms, t.sample_rate)
+    let cur = t.stem_current_gains[stem_idx]
+    t.stem_target_gains[stem_idx] = safe_gain
+    t.stem_ramp_start[stem_idx] = cur
+    t.stem_ramp_total[stem_idx] = ramp_frames
+    t.stem_ramp_left[stem_idx] = ramp_frames
+    if ramp_frames == 0 {
+        t.stem_current_gains[stem_idx] = safe_gain
+    }
+    if stem_idx == 3 {
+        let dur = if ramp_frames == 0 { 1 } else { ramp_frames }
+        let curve: audio.AutoCurve = if ramp_frames == 0 { .Step } else { .Linear }
+        t.autos.start(.GlassGain, cur, safe_gain, dur, curve, false)
+    }
+}
+
+priv fn smooth_range(x: f32, lo: f32, hi: f32) -> f32 {
+    if hi <= lo {
+        return if x >= hi { 1.0 } else { 0.0 }
+    }
+    std.f32.clamp((x - lo) / (hi - lo), 0.0, 1.0)
+}
+
+/// Maps normalized gameplay intensity `[0.0, 1.0]` smoothly onto all 4 vertical stems.
+pub fn MusicTransport.set_intensity(mut t: MusicTransport, intensity: f32, ramp_ms: f32) {
+    let x = if std.f32.is_finite(intensity) { std.f32.clamp(intensity, 0.0, 1.0) } else { 0.0 }
+    t.set_stem_gain(0, 1.0, ramp_ms)
+    t.set_stem_gain(1, smooth_range(x, 0.15, 0.50), ramp_ms)
+    t.set_stem_gain(2, smooth_range(x, 0.35, 0.75), ramp_ms)
+    t.set_stem_gain(3, smooth_range(x, 0.60, 1.00), ramp_ms)
+}
+
+/// Zero-allocation mixing kernel writing `frame_count` interleaved stereo f32 frames into `out_stereo`.
+pub fn MusicTransport.mix_frames(mut t: MusicTransport, mut out_stereo: [f32], frame_count: u64) {
+    let cap_frames = out_stereo.len() / STEREO_CHANNELS.to_u64()
+    let frames = std.num.min(frame_count, cap_frames)
+    let total_samples = frames * STEREO_CHANNELS.to_u64()
+    for s in 0..total_samples {
+        out_stereo[s] = 0.0
+    }
+    if !t.playing || t.sections.is_empty() {
+        return
+    }
+
+    for f in 0..frames {
+        // Trigger pending horizontal section switch on the exact quantized frame boundary.
+        // If a crossfade is already running, defer until it completes so the outgoing section never drops mid-fade.
+        if t.crossfade_frames_left == 0 && t.pending_section is .Some(next_idx) && t.playhead_frame >= t.switch_at_frame {
+            if next_idx < t.sections.len() && next_idx != t.active_section {
+                t.outgoing_section = t.active_section
+                t.outgoing_frame = t.playhead_frame
+                t.active_section = next_idx
+                let xfade = if t.default_crossfade_frames > 0 { t.default_crossfade_frames } else { 1 }
+                t.crossfade_total_frames = xfade
+                t.crossfade_frames_left = xfade
+                t.switches_completed += 1
+            }
+            t.pending_section = .None
+        }
+
+        // Advance per-stem smooth linear ramps and Blood AutoLanes.
+        for s in 0..MAX_MUSIC_STEMS {
+            let left = t.stem_ramp_left[s]
+            if left > 0 {
+                let total = t.stem_ramp_total[s]
+                let rem = left - 1
+                t.stem_ramp_left[s] = rem
+                if rem == 0 || total == 0 {
+                    t.stem_current_gains[s] = t.stem_target_gains[s]
+                } else {
+                    let done = (total - rem).to_f32() / total.to_f32()
+                    let start = t.stem_ramp_start[s]
+                    t.stem_current_gains[s] = start + (t.stem_target_gains[s] - start) * done
+                }
+            }
+        }
+        t.autos.advance(1)
+
+        let gains: [f32; 4] = [
+            t.stem_current_gains[0],
+            t.stem_current_gains[1],
+            t.stem_current_gains[2],
+            std.f32.clamp(t.autos.value_or(.GlassGain, t.stem_current_gains[3]), 0.0, 1.0),
+        ]
+
+        let l: f32 = 0.0
+        let r: f32 = 0.0
+        if t.active_section < t.sections.len() {
+            let (al, ar) = sample_section_stereo(t.sections[t.active_section], t.playhead_frame, gains)
+            l = al
+            r = ar
+        }
+
+        if t.crossfade_frames_left > 0 {
+            let total = std.num.max(1, t.crossfade_total_frames)
+            let done = total - t.crossfade_frames_left
+            let progress = std.f32.clamp(done.to_f32() / total.to_f32(), 0.0, 1.0)
+            let angle = progress * (std.f32.PI * 0.5)
+            let w_in = std.f32.sin(angle)
+            let w_out = std.f32.cos(angle)
+            let (ol, or_s): (f32, f32) = if t.outgoing_section < t.sections.len() {
+                sample_section_stereo(t.sections[t.outgoing_section], t.outgoing_frame, gains)
+            } else {
+                let z: f32 = 0.0
+                (z, z)
+            }
+            l = l * w_in + ol * w_out
+            r = r * w_in + or_s * w_out
+            t.outgoing_frame += 1
+            t.crossfade_frames_left -= 1
+        }
+
+        let base = f * 2
+        out_stereo[base] = if std.f32.is_finite(l) { l } else { 0.0 }
+        out_stereo[base + 1] = if std.f32.is_finite(r) { r } else { 0.0 }
+        t.playhead_frame += 1
+    }
+}
+
+/// Zero-allocation mixing kernel writing interleaved stereo f32 frames into `out_stereo`.
+pub fn MusicTransport.mix_block(mut t: MusicTransport, mut out_stereo: [f32]) {
+    let frames = out_stereo.len() / STEREO_CHANNELS.to_u64()
+    t.mix_frames(mut out_stereo, frames)
+}
