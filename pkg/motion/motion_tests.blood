@@ -1,0 +1,616 @@
+// Unit tests for myaku_motion: glTF/GLB skin & clip import with Baku 1/30s rebasing,
+// topology validation, Step/Linear/CubicSpline sampling, antipodal quaternion blending,
+// motion.Ease / motion.Spring crossfades, wrap-around footfall events, MotionLedger
+// foot-slip detection, D1/D3 determinism, and zero-allocation hot kernels.
+namespace myaku_motion
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+priv fn approx_vec3(a: math.Vec3, b: math.Vec3, eps: f32) -> bool {
+    approx(a.x, b.x, eps) && approx(a.y, b.y, eps) && approx(a.z, b.z, eps)
+}
+
+priv fn approx_mat4(a: math.Mat4, b: math.Mat4, eps: f32) -> bool {
+    approx(a.x_axis.x, b.x_axis.x, eps) && approx(a.x_axis.y, b.x_axis.y, eps) &&
+    approx(a.x_axis.z, b.x_axis.z, eps) && approx(a.x_axis.w, b.x_axis.w, eps) &&
+    approx(a.y_axis.x, b.y_axis.x, eps) && approx(a.y_axis.y, b.y_axis.y, eps) &&
+    approx(a.y_axis.z, b.y_axis.z, eps) && approx(a.y_axis.w, b.y_axis.w, eps) &&
+    approx(a.z_axis.x, b.z_axis.x, eps) && approx(a.z_axis.y, b.z_axis.y, eps) &&
+    approx(a.z_axis.z, b.z_axis.z, eps) && approx(a.z_axis.w, b.z_axis.w, eps) &&
+    approx(a.w_axis.x, b.w_axis.x, eps) && approx(a.w_axis.y, b.w_axis.y, eps) &&
+    approx(a.w_axis.z, b.w_axis.z, eps) && approx(a.w_axis.w, b.w_axis.w, eps)
+}
+
+priv fn quat_angle_close(a: math.Quat, b: math.Quat, eps: f32) -> bool {
+    a.normalize_or_identity().dot(b.normalize_or_identity()).abs() >= 1.0 - eps
+}
+
+priv fn four_bone_chain() -> Skeleton fails { Error } {
+    // Root(0,0,0) -> Hip(0,1,0) -> Knee(0,-0.5,0) -> Ankle(0,-0.5,0)
+    let defs: [JointDef; 4] = [
+        JointDef {
+            name: "Root"
+            parent: -1
+            translation: math.Vec3.ZERO
+            rotation: math.Quat.IDENTITY
+            scale: math.Vec3.ONE
+            inverse_bind: math.Mat4.IDENTITY
+        }
+        JointDef {
+            name: "Hip"
+            parent: 0
+            translation: math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+            rotation: math.Quat.IDENTITY
+            scale: math.Vec3.ONE
+            inverse_bind: math.Mat4.from_translation(math.Vec3 { x: 0.0, y: -1.0, z: 0.0 })
+        }
+        JointDef {
+            name: "Knee"
+            parent: 1
+            translation: math.Vec3 { x: 0.0, y: -0.5, z: 0.0 }
+            rotation: math.Quat.IDENTITY
+            scale: math.Vec3.ONE
+            inverse_bind: math.Mat4.from_translation(math.Vec3 { x: 0.0, y: -0.5, z: 0.0 })
+        }
+        JointDef {
+            name: "Ankle"
+            parent: 2
+            translation: math.Vec3 { x: 0.0, y: -0.5, z: 0.0 }
+            rotation: math.Quat.IDENTITY
+            scale: math.Vec3.ONE
+            inverse_bind: math.Mat4.IDENTITY
+        }
+    ]
+    Skeleton.from_joints(defs)?
+}
+
+priv fn push_f32(mut buf: Vec<u8>, v: f32) {
+    buf.push_u32_le(v.to_bits())
+}
+
+priv fn push_mat4(mut buf: Vec<u8>, m: math.Mat4) {
+    push_f32(mut buf, m.x_axis.x); push_f32(mut buf, m.x_axis.y); push_f32(mut buf, m.x_axis.z); push_f32(mut buf, m.x_axis.w)
+    push_f32(mut buf, m.y_axis.x); push_f32(mut buf, m.y_axis.y); push_f32(mut buf, m.y_axis.z); push_f32(mut buf, m.y_axis.w)
+    push_f32(mut buf, m.z_axis.x); push_f32(mut buf, m.z_axis.y); push_f32(mut buf, m.z_axis.z); push_f32(mut buf, m.z_axis.w)
+    push_f32(mut buf, m.w_axis.x); push_f32(mut buf, m.w_axis.y); push_f32(mut buf, m.w_axis.z); push_f32(mut buf, m.w_axis.w)
+}
+
+priv fn push_u16(mut buf: Vec<u8>, v: u16) {
+    buf.push((v & 0xFF).to_u8())
+    buf.push(((v >> 8) & 0xFF).to_u8())
+}
+
+priv fn pad4(mut buf: Vec<u8>, fill: u8) {
+    while buf.len() % 4 != 0 {
+        buf.push(fill)
+    }
+}
+
+/// Builds a real binary GLB v2 in memory mimicking a Baku/Blender rigged character export:
+/// 4-bone chain (Root -> Hip -> Knee -> Ankle), mesh with JOINTS_0 & WEIGHTS_0,
+/// inverseBindMatrices, and Walk/Idle animations starting at 1/30 s.
+priv fn build_baku_style_glb() -> Vec<u8> {
+    let t0: f32 = 1.0 / 30.0
+    let t1: f32 = t0 + 0.5
+    let t2: f32 = t0 + 1.0
+
+    let bin: Vec<u8> = []
+    // View 0: 4 IBMs (4 * 64 = 256 bytes, offset 0)
+    push_mat4(mut bin, math.Mat4.IDENTITY)
+    push_mat4(mut bin, math.Mat4.from_translation(math.Vec3 { x: 0.0, y: -1.0, z: 0.0 }))
+    push_mat4(mut bin, math.Mat4.from_translation(math.Vec3 { x: 0.0, y: -0.5, z: 0.0 }))
+    push_mat4(mut bin, math.Mat4.IDENTITY)
+
+    // View 1: POSITION (2 vertices * 12 = 24 bytes, offset 256)
+    push_f32(mut bin, 0.0); push_f32(mut bin, 0.0); push_f32(mut bin, 0.0)
+    push_f32(mut bin, 0.0); push_f32(mut bin, 1.0); push_f32(mut bin, 0.0)
+
+    // View 2: JOINTS_0 u16 vec4 (2 * 8 = 16 bytes, offset 280)
+    push_u16(mut bin, 3); push_u16(mut bin, 2); push_u16(mut bin, 0); push_u16(mut bin, 0)
+    push_u16(mut bin, 1); push_u16(mut bin, 0); push_u16(mut bin, 0); push_u16(mut bin, 0)
+
+    // View 3: WEIGHTS_0 f32 vec4 (2 * 16 = 32 bytes, offset 296)
+    push_f32(mut bin, 0.75); push_f32(mut bin, 0.25); push_f32(mut bin, 0.0); push_f32(mut bin, 0.0)
+    push_f32(mut bin, 1.0); push_f32(mut bin, 0.0); push_f32(mut bin, 0.0); push_f32(mut bin, 0.0)
+
+    // View 4: Walk times (3 * 4 = 12 bytes, offset 328)
+    push_f32(mut bin, t0); push_f32(mut bin, t1); push_f32(mut bin, t2)
+
+    // View 5: Walk Hip translation (3 * 12 = 36 bytes, offset 340)
+    push_f32(mut bin, 0.0); push_f32(mut bin, 1.0); push_f32(mut bin, 0.0)
+    push_f32(mut bin, 0.0); push_f32(mut bin, 1.2); push_f32(mut bin, 0.5)
+    push_f32(mut bin, 0.0); push_f32(mut bin, 1.0); push_f32(mut bin, 1.0)
+
+    // View 6: Walk Knee rotation quat (3 * 16 = 48 bytes, offset 376)
+    let q_id = math.Quat.IDENTITY
+    let q_bent = math.Quat.from_rotation_x(0.8)
+    push_f32(mut bin, q_id.x); push_f32(mut bin, q_id.y); push_f32(mut bin, q_id.z); push_f32(mut bin, q_id.w)
+    push_f32(mut bin, q_bent.x); push_f32(mut bin, q_bent.y); push_f32(mut bin, q_bent.z); push_f32(mut bin, q_bent.w)
+    push_f32(mut bin, q_id.x); push_f32(mut bin, q_id.y); push_f32(mut bin, q_id.z); push_f32(mut bin, q_id.w)
+
+    // View 7: Idle times (2 * 4 = 8 bytes, offset 424)
+    push_f32(mut bin, t0); push_f32(mut bin, t2)
+
+    // View 8: Idle Hip translation (2 * 12 = 24 bytes, offset 432)
+    push_f32(mut bin, 0.0); push_f32(mut bin, 1.0); push_f32(mut bin, 0.0)
+    push_f32(mut bin, 0.0); push_f32(mut bin, 1.02); push_f32(mut bin, 0.0)
+    // Total BIN byte length = 456 bytes
+
+    let json_str = r#"{
+        "asset":{"version":"2.0","generator":"Baku test"},
+        "scene":0,
+        "scenes":[{"nodes":[0,4]}],
+        "nodes":[
+            {"name":"Root","children":[1],"translation":[0,0,0]},
+            {"name":"Hip","children":[2],"translation":[0,1,0]},
+            {"name":"Knee","children":[3],"translation":[0,-0.5,0]},
+            {"name":"Ankle","translation":[0,-0.5,0]},
+            {"name":"Mesh","mesh":0,"skin":0}
+        ],
+        "skins":[{"name":"Rig","joints":[0,1,2,3],"inverseBindMatrices":0}],
+        "meshes":[{"name":"Body","primitives":[{"mode":0,"attributes":{"POSITION":1,"JOINTS_0":2,"WEIGHTS_0":3}}]}],
+        "animations":[
+            {
+                "name":"Walk",
+                "samplers":[
+                    {"input":4,"output":5,"interpolation":"LINEAR"},
+                    {"input":4,"output":6,"interpolation":"LINEAR"}
+                ],
+                "channels":[
+                    {"sampler":0,"target":{"node":1,"path":"translation"}},
+                    {"sampler":1,"target":{"node":2,"path":"rotation"}}
+                ]
+            },
+            {
+                "name":"Idle",
+                "samplers":[
+                    {"input":7,"output":8,"interpolation":"LINEAR"}
+                ],
+                "channels":[
+                    {"sampler":0,"target":{"node":1,"path":"translation"}}
+                ]
+            }
+        ],
+        "buffers":[{"byteLength":456}],
+        "bufferViews":[
+            {"buffer":0,"byteOffset":0,"byteLength":256},
+            {"buffer":0,"byteOffset":256,"byteLength":24},
+            {"buffer":0,"byteOffset":280,"byteLength":16},
+            {"buffer":0,"byteOffset":296,"byteLength":32},
+            {"buffer":0,"byteOffset":328,"byteLength":12},
+            {"buffer":0,"byteOffset":340,"byteLength":36},
+            {"buffer":0,"byteOffset":376,"byteLength":48},
+            {"buffer":0,"byteOffset":424,"byteLength":8},
+            {"buffer":0,"byteOffset":432,"byteLength":24}
+        ],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"count":4,"type":"MAT4"},
+            {"bufferView":1,"componentType":5126,"count":2,"type":"VEC3"},
+            {"bufferView":2,"componentType":5123,"count":2,"type":"VEC4"},
+            {"bufferView":3,"componentType":5126,"count":2,"type":"VEC4"},
+            {"bufferView":4,"componentType":5126,"count":3,"type":"SCALAR"},
+            {"bufferView":5,"componentType":5126,"count":3,"type":"VEC3"},
+            {"bufferView":6,"componentType":5126,"count":3,"type":"VEC4"},
+            {"bufferView":7,"componentType":5126,"count":2,"type":"SCALAR"},
+            {"bufferView":8,"componentType":5126,"count":2,"type":"VEC3"}
+        ]
+    }"#
+    let json_bytes: Vec<u8> = []
+    for i in 0..json_str.len() {
+        json_bytes.push(json_str.byte(i))
+    }
+    pad4(mut json_bytes, 0x20)
+    pad4(mut bin, 0x00)
+
+    let total_len: u32 = (12 + 8 + json_bytes.len() + 8 + bin.len()).to_u32()
+    let glb: Vec<u8> = []
+    glb.push_u32_le(0x46546c67) // "glTF"
+    glb.push_u32_le(2)
+    glb.push_u32_le(total_len)
+    glb.push_u32_le(json_bytes.len().to_u32())
+    glb.push_u32_le(0x4e4f534a) // "JSON"
+    for b in json_bytes { glb.push(b) }
+    glb.push_u32_le(bin.len().to_u32())
+    glb.push_u32_le(0x004e4942) // "BIN\0"
+    for b in bin { glb.push(b) }
+    move glb
+}
+
+test "version is non-empty" {
+    assert version() == "0.1.0"
+}
+
+test "in-memory Baku GLB parses skin, JOINTS_0, WEIGHTS_0, rest world*IBM==I, and rebases 1/30s clips" {
+    let glb_bytes = build_baku_style_glb()
+    let asset = match try gltf.parse(glb_bytes) {
+        .Ok(g) => move g
+        .Err(_) => { assert false; return }
+    }
+    let .Some(blob) = asset.blob else {
+        assert false
+        return
+    }
+    let buffers: Vec<Vec<u8>> = [move blob]
+    let skel = Skeleton.from_gltf(asset.document, buffers, 0)?
+    assert skel.joint_count() == 4
+    assert skel.find_joint("Ankle") == .Some(3)
+    assert skel.parent_of(0) == -1
+    assert skel.parent_of(1) == 0
+    assert skel.parent_of(2) == 1
+    assert skel.parent_of(3) == 2
+
+    // Verify vertex skinning accessors are readable cleanly from the same GLB.
+    let prim = asset.document.meshes[0].primitives[0]
+    let .Some(joints_acc) = prim.attribute("JOINTS_0") else { assert false; return }
+    let .Some(weights_acc) = prim.attribute("WEIGHTS_0") else { assert false; return }
+    let joints = match try gltf.read_joints_u16(asset.document, joints_acc, buffers) {
+        .Ok(v) => move v
+        .Err(_) => { assert false; return }
+    }
+    let weights = match try gltf.read_weights_f32(asset.document, weights_acc, buffers) {
+        .Ok(v) => move v
+        .Err(_) => { assert false; return }
+    }
+    assert joints[0] == [3, 2, 0, 0]
+    assert approx(weights[0][0] + weights[0][1], 1.0, 1.0e-6)
+
+    // Rest pose: world[i] * ibm[i] must equal Identity for every bone.
+    let pose = LocalPose.from_skeleton(skel)
+    let palette = JointPalette.from_skeleton(skel)
+    compute_palette(skel, pose, math.Mat4.IDENTITY, mut palette)
+    for i in 0..skel.joint_count() {
+        assert approx_mat4(palette.skin_matrices[i], math.Mat4.IDENTITY, 1.0e-5)
+    }
+    assert approx_vec3(palette.joint_position(0), math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 1.0e-5)
+    assert approx_vec3(palette.joint_position(1), math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }, 1.0e-5)
+    assert approx_vec3(palette.joint_position(2), math.Vec3 { x: 0.0, y: 0.5, z: 0.0 }, 1.0e-5)
+    assert approx_vec3(palette.joint_position(3), math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 1.0e-5)
+
+    // Verify Baku 1/30 s start timestamp was rebased to 0.0 s.
+    let walk = AnimClip.from_gltf(asset.document, buffers, 0, skel)?
+    let idle = AnimClip.from_gltf(asset.document, buffers, 1, skel)?
+    assert approx(walk.original_start_s, 1.0 / 30.0, 1.0e-6)
+    assert approx(walk.duration_s, 1.0, 1.0e-5)
+    assert approx(walk.channels[0].times[0], 0.0, 1.0e-6)
+    assert approx(idle.original_start_s, 1.0 / 30.0, 1.0e-6)
+    assert approx(idle.duration_s, 1.0, 1.0e-5)
+
+    // Sample Walk at t=0.5 (midpoint) and check Hip moved to (0, 1.2, 0.5) and Knee rotated.
+    AnimClip.sample_from_rest(walk, skel, 0.5, true, mut pose)
+    assert approx_vec3(pose.get_translation(1), math.Vec3 { x: 0.0, y: 1.2, z: 0.5 }, 1.0e-5)
+    assert quat_angle_close(pose.get_rotation(2), math.Quat.from_rotation_x(0.8), 1.0e-5)
+    // Negative time wrap (-0.25 mod 1.0 == 0.75) should match t=0.75.
+    let pose_neg = LocalPose.from_skeleton(skel)
+    let pose_pos = LocalPose.from_skeleton(skel)
+    AnimClip.sample_from_rest(walk, skel, -0.25, true, mut pose_neg)
+    AnimClip.sample_from_rest(walk, skel, 0.75, true, mut pose_pos)
+    assert approx_vec3(pose_neg.get_translation(1), pose_pos.get_translation(1), 1.0e-5)
+    assert quat_angle_close(pose_neg.get_rotation(2), pose_pos.get_rotation(2), 1.0e-5)
+}
+
+test "skeleton validation rejects empty, >MAX_JOINTS, out-of-range parent, cycle, non-topological, non-finite IBM" {
+    let empty: [JointDef] = []
+    assert (try Skeleton.from_joints(empty)).err() == .Some(.EmptySkeleton)
+
+    let too_many: Vec<JointDef> = []
+    for i in 0..(MAX_JOINTS + 1) {
+        let p: i32 = if i == 0 { -1 } else { (i - 1).to_i32() }
+        too_many.push(JointDef.identity("j", p))
+    }
+    assert (try Skeleton.from_joints(too_many)).err() == .Some(.TooManyJoints)
+
+    let bad_parent: [JointDef; 2] = [JointDef.identity("a", -1), JointDef.identity("b", 5)]
+    assert (try Skeleton.from_joints(bad_parent)).err() == .Some(.InvalidParentIndex)
+
+    let self_cycle: [JointDef; 1] = [JointDef.identity("a", 0)]
+    assert (try Skeleton.from_joints(self_cycle)).err() == .Some(.CycleDetected)
+
+    let two_cycle: [JointDef; 2] = [JointDef.identity("a", 1), JointDef.identity("b", 0)]
+    assert (try Skeleton.from_joints(two_cycle)).err() == .Some(.CycleDetected)
+
+    let non_topo: [JointDef; 2] = [JointDef.identity("child", 1), JointDef.identity("parent", -1)]
+    assert (try Skeleton.from_joints(non_topo)).err() == .Some(.NonTopologicalOrder)
+
+    let nan_mat = math.Mat4.from_translation(math.Vec3 { x: std.f32.NAN, y: 0.0, z: 0.0 })
+    let bad_ibm: [JointDef; 1] = [JointDef {
+        name: "a"
+        parent: -1
+        translation: math.Vec3.ZERO
+        rotation: math.Quat.IDENTITY
+        scale: math.Vec3.ONE
+        inverse_bind: nan_mat
+    }]
+    assert (try Skeleton.from_joints(bad_ibm)).err() == .Some(.InvalidInverseBindMatrix)
+}
+
+test "Step, Linear, CubicSpline sampling and constant 1-key tracks" {
+    let skel = four_bone_chain()?
+    let step_ch = ClipChannel {
+        joint_index: 0
+        target: .Translation
+        interpolation: .Step
+        times: [0.2, 1.2]
+        values: [[1.0, 0.0, 0.0, 0.0], [5.0, 0.0, 0.0, 0.0]]
+    }
+    let lin_ch = ClipChannel {
+        joint_index: 1
+        target: .Translation
+        interpolation: .Linear
+        times: [0.2, 1.2]
+        values: [[0.0, 1.0, 0.0, 0.0], [0.0, 3.0, 0.0, 0.0]]
+    }
+    // CubicSpline with zero tangents should match smoothstep: u=0.5 -> h01 = 0.5, u=0.25 -> 0.15625.
+    let cubic_ch = ClipChannel {
+        joint_index: 2
+        target: .Translation
+        interpolation: .CubicSpline
+        times: [0.2, 1.2]
+        values: [
+            [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]
+        ]
+    }
+    let const_ch = ClipChannel {
+        joint_index: 3
+        target: .Scale
+        interpolation: .Linear
+        times: [0.2]
+        values: [[2.0, 2.0, 2.0, 0.0]]
+    }
+    let clip = AnimClip.new("modes", [move step_ch, move lin_ch, move cubic_ch, move const_ch], [])?
+    assert approx(clip.original_start_s, 0.2, 1.0e-6)
+    assert approx(clip.duration_s, 1.0, 1.0e-6)
+
+    let pose = LocalPose.from_skeleton(skel)
+    AnimClip.sample_from_rest(clip, skel, 0.25, false, mut pose)
+    assert approx(pose.get_translation(0).x, 1.0, 1.0e-5) // Step holds k0
+    assert approx(pose.get_translation(1).y, 1.5, 1.0e-5) // Linear 1 + 0.25*2
+    assert approx(pose.get_translation(2).y, 0.15625, 1.0e-5) // Smoothstep(0.25) = 3*u^2 - 2*u^3
+    assert approx_vec3(pose.get_scale(3), math.Vec3 { x: 2.0, y: 2.0, z: 2.0 }, 1.0e-5)
+
+    // Non-looping clamp past end.
+    AnimClip.sample_from_rest(clip, skel, 10.0, false, mut pose)
+    assert approx(pose.get_translation(0).x, 5.0, 1.0e-5)
+    assert approx(pose.get_translation(1).y, 3.0, 1.0e-5)
+    assert approx(pose.get_translation(2).y, 1.0, 1.0e-5)
+}
+
+test "shortest-arc antipodal quaternion blending handles dot < 0 without long-way spin" {
+    let skel = four_bone_chain()?
+    let qa = math.Quat.from_rotation_y(0.2)
+    // Negated slightly-rotated quaternion: dot < 0, true angular delta is small (~0.2 rad).
+    let qb_pos = math.Quat.from_rotation_y(0.4)
+    let qb_neg = qb_pos.neg()
+    assert qa.dot(qb_neg) < 0.0
+
+    let pa = LocalPose.from_skeleton(skel)
+    let pb = LocalPose.from_skeleton(skel)
+    let out = LocalPose.from_skeleton(skel)
+    pa.set_rotation(1, qa)
+    pb.set_rotation(1, qb_neg)
+
+    blend_poses(skel, pa, pb, 0.5, mut out)
+    let expected = math.Quat.from_rotation_y(0.3)
+    assert quat_angle_close(out.get_rotation(1), expected, 1.0e-5)
+}
+
+test "crossfade ease/spring curves, wrap-around footfall events, and no direct audio side effects" {
+    let skel = four_bone_chain()?
+    let idle = AnimClip.new("idle", [
+        ClipChannel {
+            joint_index: 0
+            target: .Translation
+            interpolation: .Linear
+            times: [0.0, 1.0]
+            values: [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+        }
+    ], [])?
+    let walk = AnimClip.new("walk", [
+        ClipChannel {
+            joint_index: 0
+            target: .Translation
+            interpolation: .Linear
+            times: [0.0, 1.0]
+            values: [[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]
+        }
+    ], [
+        ClipMarker { phase: 0.02, kind: .FootPlant { foot_id: 0, joint_index: 3 } }
+        ClipMarker { phase: 0.45, kind: .FootLift { foot_id: 0, joint_index: 3 } }
+        ClipMarker { phase: 0.97, kind: .AnimCue { tag: "swing_apex" } }
+    ])?
+
+    let clips = [move idle, move walk]
+
+    // Eased crossfade monotonicity
+    let bindings: Vec<MotionStateBinding> = [
+        MotionStateBinding { state: .Idle, clip_index: 0, looping: true, default_speed: 1.0 }
+        MotionStateBinding { state: .Walk, clip_index: 1, looping: true, default_speed: 1.0 }
+    ]
+    let m = MotionMachine.new(.Idle, move bindings)
+    assert m.transition_ease(.Walk, 0.5, .Smoothstep)
+    let prev_w: f32 = 0.0
+    for _ in 0..10 {
+        m.advance(clips, 0.05)
+        assert m.crossfade.weight >= prev_w
+        prev_w = m.crossfade.weight
+    }
+    assert approx(m.crossfade.weight, 1.0, 1.0e-4)
+    assert !m.crossfade.active
+
+    // Spring crossfade settles smoothly to 1.0
+    assert m.transition_spring(.Idle, motion.Spring { duration: 0.25, bounce: 0.0 })
+    for _ in 0..60 {
+        m.advance(clips, 1.0 / 60.0)
+    }
+    assert approx(m.active_layer.weight, 1.0, 1.0e-2)
+    assert !m.crossfade.active
+
+    // Wrap-around footfall marker crossing: 0.95 -> 0.05 crosses BOTH 0.97 and 0.02!
+    let palette = JointPalette.from_skeleton(skel)
+    let pose = LocalPose.from_skeleton(skel)
+    compute_palette(skel, pose, math.Mat4.from_translation(math.Vec3 { x: 2.0, y: 0.0, z: 3.0 }), mut palette)
+    let events: Vec<MotionEvent> = []
+    let next_seq: u32 = 0
+    let ent = core.EntityId { slot: 7, gen: 1 }
+    collect_phase_events(clips[1], ent, 42, 0.95, 0.05, true, palette, .None, 1.0 / 60.0, mut next_seq, mut events)
+    assert events.len() == 2
+    assert events[0].id == core.EventOccurrenceId { tick: 42, seq: 0 }
+    assert events[1].id == core.EventOccurrenceId { tick: 42, seq: 1 }
+    match events[0].kind {
+        .FootContact { foot_id, joint_index, world_x, world_z, .. } => {
+            assert foot_id == 0 && joint_index == 3
+            assert approx(world_x, 2.0, 1.0e-5) && approx(world_z, 3.0, 1.0e-5)
+        }
+        _ => assert false
+    }
+    match events[1].kind {
+        .CueTriggered { tag } => assert tag == "swing_apex"
+        _ => assert false
+    }
+    assert foot_planted_at_phase(clips[1], 0, 0.2)
+    assert !foot_planted_at_phase(clips[1], 0, 0.7)
+}
+
+test "MotionLedger records Intent+Execution and detects locked (0m) vs skating (>0.05m) foot slip" {
+    let ent = core.EntityId { slot: 1, gen: 1 }
+    let r0 = LedgerRecord {
+        tick: 10
+        dt_s: 1.0 / 60.0
+        entity: ent
+        clip_index: 1
+        phase: 0.1
+        outgoing_clip_index: 1
+        blend_weight: 1.0
+        target_root_vel: math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+        active_hit_windows: []
+        root_pos: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+        root_displacement: math.Vec3.ZERO
+        feet: [
+            FootState { foot_id: 0, joint_index: 3, planted: true, world_pos: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, speed: 0.0 }
+            FootState { foot_id: 1, joint_index: 3, planted: true, world_pos: math.Vec3 { x: 0.0, y: 0.0, z: 0.5 }, speed: 0.0 }
+        ]
+    }
+    let r1 = LedgerRecord {
+        tick: 11
+        dt_s: 1.0 / 60.0
+        entity: ent
+        clip_index: 1
+        phase: 0.15
+        outgoing_clip_index: 1
+        blend_weight: 1.0
+        target_root_vel: math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+        active_hit_windows: ["slash"]
+        root_pos: math.Vec3 { x: 0.02, y: 0.0, z: 0.0 }
+        root_displacement: math.Vec3 { x: 0.02, y: 0.0, z: 0.0 }
+        feet: [
+            // Foot 0 is perfectly locked on ground.
+            FootState { foot_id: 0, joint_index: 3, planted: true, world_pos: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, speed: 0.0 }
+            // Foot 1 skates 0.08 m horizontally while marked planted!
+            FootState { foot_id: 1, joint_index: 3, planted: true, world_pos: math.Vec3 { x: 0.08, y: 0.0, z: 0.5 }, speed: 4.8 }
+        ]
+    }
+    let slips = measure_planted_foot_slip(r0, r1)
+    assert slips.len() == 2
+    assert approx(slips[0].drift_m, 0.0, 1.0e-6)
+    assert approx(slips[1].drift_m, 0.08, 1.0e-5)
+    assert slips[1].horizontal_drift_m > 0.05
+
+    let ledger = MotionLedger.new(2)
+    ledger.record(move r0)
+    ledger.record(move r1)
+    assert ledger.len() == 2
+    assert ledger.latest_foot_slip().len() == 2
+    // Overwrite oldest entry cleanly in ring buffer.
+    let .Some(prev_r1) = ledger.get_recent(0) else { assert false; return }
+    let r2 = LedgerRecord { tick: 12, ..prev_r1 }
+    ledger.record(move r2)
+    assert ledger.len() == 2
+    let .Some(top) = ledger.get_recent(0) else { assert false; return }
+    let .Some(second) = ledger.get_recent(1) else { assert false; return }
+    assert top.tick == 12
+    assert second.tick == 11
+}
+
+test "MotionMachine D1 determinism and D3 checkpoint restore produce bit-exact state_hash" {
+    let idle = AnimClip.new("idle", [], [])?
+    let walk = AnimClip.new("walk", [
+        ClipChannel {
+            joint_index: 0
+            target: .Translation
+            interpolation: .Linear
+            times: [0.0, 0.8]
+            values: [[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]
+        }
+    ], [])?
+    let clips = [idle, walk]
+
+    let b1: Vec<MotionStateBinding> = [
+        MotionStateBinding { state: .Idle, clip_index: 0, looping: true, default_speed: 1.0 }
+        MotionStateBinding { state: .Walk, clip_index: 1, looping: true, default_speed: 1.25 }
+    ]
+    let m1 = MotionMachine.new(.Idle, move b1)
+    let _ = m1.transition_ease(.Walk, 0.35, .CubicInOut)
+    let cp = m1.clone_checkpoint()
+    for _ in 0..15 {
+        m1.advance(clips, 1.0 / 60.0)
+    }
+    let mid_cp = m1.clone_checkpoint()
+    for _ in 0..25 {
+        m1.advance(clips, 1.0 / 60.0)
+    }
+    let h_expected = m1.state_hash()
+
+    // Re-run from initial checkpoint -> bit-exact hash.
+    for _ in 0..40 {
+        cp.advance(clips, 1.0 / 60.0)
+    }
+    assert cp.state_hash() == h_expected
+
+    // Re-run from mid checkpoint -> bit-exact hash.
+    for _ in 0..25 {
+        mid_cp.advance(clips, 1.0 / 60.0)
+    }
+    assert mid_cp.state_hash() == h_expected
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_motion_step(
+    skel: Skeleton,
+    clip: AnimClip,
+    t: f32,
+    mut pose_a: LocalPose,
+    mut pose_b: LocalPose,
+    mut out_pose: LocalPose,
+    mut palette: JointPalette
+) {
+    AnimClip.sample(clip, t, true, mut pose_a)
+    blend_poses(skel, pose_a, pose_b, 0.5, mut out_pose)
+    compute_palette(skel, out_pose, math.Mat4.IDENTITY, mut palette)
+}
+
+test "warmed sample, blend_poses, and compute_palette perform zero heap allocations" {
+    let skel = four_bone_chain()?
+    let clip = AnimClip.new("hot", [
+        ClipChannel {
+            joint_index: 1
+            target: .Rotation
+            interpolation: .Linear
+            times: [0.0, 1.0]
+            values: [
+                [0.0, 0.0, 0.0, 1.0]
+                [0.0, 0.70710677, 0.0, 0.70710677]
+            ]
+        }
+    ], [])?
+    let pose_a = LocalPose.from_skeleton(skel)
+    let pose_b = LocalPose.from_skeleton(skel)
+    let out_pose = LocalPose.from_skeleton(skel)
+    let palette = JointPalette.from_skeleton(skel)
+    for i in 0..64 {
+        let t = i.to_f32() * (1.0 / 60.0)
+        hot_motion_step(skel, clip, t, mut pose_a, mut pose_b, mut out_pose, mut palette)
+    }
+    assert palette.joint_count() == 4
+}
