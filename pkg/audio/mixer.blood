@@ -20,18 +20,24 @@ pub const SOFT_LIMIT_CEILING: f32 = 0.98
 @derive(Copy, Eq)
 pub struct ActiveVoice {
     pub active: bool
+    pub is_impact: bool
     pub clip_index: u64
     pub cursor_frame: u64
     pub gain: f32
+    pub gain_l: f32
+    pub gain_r: f32
     pub started_seq: u64
 }
 
 pub fn ActiveVoice.idle() -> ActiveVoice {
     ActiveVoice {
         active: false
+        is_impact: false
         clip_index: 0
         cursor_frame: 0
         gain: 0.0
+        gain_l: 0.0
+        gain_r: 0.0
         started_seq: 0
     }
 }
@@ -40,11 +46,15 @@ pub struct AudioEngine {
     pub spec: AudioSpec
     pub stream: Option<StreamHandle>
     priv clips: Vec<PcmClip>
+    priv impact_clips: Vec<PcmClip>
     pub voices: Vec<ActiveVoice>
     pub mix_buf: Vec<f32>
     pub seen_ids: Vec<core.EventOccurrenceId>
     pub seen_count: u64
     pub seen_write: u64
+    pub cooldowns: Vec<CooldownEntry>
+    pub cooldown_write: u64
+    pub impacts_suppressed: u64
     pub target_queued_blocks: u32
     pub total_frames_pushed: u64
     pub voices_triggered: u64
@@ -101,7 +111,13 @@ priv fn soft_limit(x: f32) -> f32 {
     if x < 0.0 { -clamped } else { clamped }
 }
 
-priv fn mix_block(clips: [PcmClip], mut voices: [ActiveVoice], muted: bool, mut out: [f32]) {
+priv fn mix_block(
+    clips: [PcmClip],
+    impact_clips: [PcmClip],
+    mut voices: [ActiveVoice],
+    muted: bool,
+    mut out: [f32],
+) {
     let frames = out.len() / STEREO_CHANNELS.to_u64()
     let sample_count = frames * STEREO_CHANNELS.to_u64()
     for sample in mut out {
@@ -110,11 +126,12 @@ priv fn mix_block(clips: [PcmClip], mut voices: [ActiveVoice], muted: bool, mut 
 
     for voice in mut voices {
         if !voice.active { continue }
-        if voice.clip_index >= clips.len() {
+        let bank = if voice.is_impact { impact_clips } else { clips }
+        if voice.clip_index >= bank.len() {
             voice = ActiveVoice.idle()
             continue
         }
-        let clip_frames = clips[voice.clip_index].frames()
+        let clip_frames = bank[voice.clip_index].frames()
         let cursor = voice.cursor_frame
         if cursor >= clip_frames {
             voice = ActiveVoice.idle()
@@ -123,12 +140,13 @@ priv fn mix_block(clips: [PcmClip], mut voices: [ActiveVoice], muted: bool, mut 
         let remaining = clip_frames - cursor
         let to_mix = std.num.min(frames, remaining)
         if !muted {
-            let gain = voice.gain
+            let gain_l = voice.gain_l
+            let gain_r = voice.gain_r
             for f in 0..to_mix {
                 let src_base = (cursor + f) * 2
                 let dst_base = f * 2
-                out[dst_base] = out[dst_base] + clips[voice.clip_index].samples[src_base] * gain
-                out[dst_base + 1] = out[dst_base + 1] + clips[voice.clip_index].samples[src_base + 1] * gain
+                out[dst_base] = out[dst_base] + bank[voice.clip_index].samples[src_base] * gain_l
+                out[dst_base + 1] = out[dst_base + 1] + bank[voice.clip_index].samples[src_base + 1] * gain_r
             }
         }
         let next_cursor = cursor + to_mix
@@ -146,8 +164,8 @@ priv fn mix_block(clips: [PcmClip], mut voices: [ActiveVoice], muted: bool, mut 
     }
 }
 
-/// Builds a new AudioEngine with pre-baked startup and action chime clips,
-/// fixed voice slots, and a reusable 256-frame stereo scratch buffer.
+/// Builds a new AudioEngine with pre-baked startup, action chime, and ModalMaterial impact banks,
+/// fixed voice slots, cooldown ring buffer, and a reusable 256-frame stereo scratch buffer.
 pub fn AudioEngine.new(sample_rate: u32) -> AudioEngine {
     let sr = if sample_rate == 0u32 { DEFAULT_SAMPLE_RATE } else { sample_rate }
     let clips = Vec.with_capacity<PcmClip>(1 + ACTION_BANK_SIZE)
@@ -161,11 +179,15 @@ pub fn AudioEngine.new(sample_rate: u32) -> AudioEngine {
         spec: AudioSpec { sample_rate: sr, channels: STEREO_CHANNELS }
         stream: .None
         clips: move clips
+        impact_clips: build_impact_bank(sr)
         voices: Vec.filled(MAX_VOICES, ActiveVoice.idle())
         mix_buf: Vec.filled(BLOCK_SAMPLES, 0.0)
         seen_ids: Vec.filled(SEEN_EVENT_RING_SIZE, zero_id)
         seen_count: 0
         seen_write: 0
+        cooldowns: Vec.filled(COOLDOWN_RING_SIZE, CooldownEntry.empty())
+        cooldown_write: 0
+        impacts_suppressed: 0
         target_queued_blocks: DEFAULT_TARGET_QUEUED_BLOCKS
         total_frames_pushed: 0
         voices_triggered: 0
@@ -177,6 +199,10 @@ pub fn AudioEngine.new(sample_rate: u32) -> AudioEngine {
 
 pub fn AudioEngine.clip_count(eng: AudioEngine) -> u64 {
     eng.clips.len()
+}
+
+pub fn AudioEngine.impact_clip_count(eng: AudioEngine) -> u64 {
+    eng.impact_clips.len()
 }
 
 pub fn AudioEngine.target_queued_bytes(eng: AudioEngine) -> u32 {
@@ -200,11 +226,31 @@ priv fn clear_voices(mut voices: [ActiveVoice]) {
     }
 }
 
-priv fn trigger_voice(mut eng: AudioEngine, clip_index: u64, gain: f32) {
-    if clip_index >= eng.clips.len() || eng.voices.len() == 0 {
+priv fn clamp_gain(gain: f32) -> f32 {
+    if std.f32.is_finite(gain) { std.f32.clamp(gain, 0.0, 1.0) } else { 0.0 }
+}
+
+priv fn pan_gains(gain: f32, pan: f32) -> (f32, f32) {
+    let safe_gain = clamp_gain(gain)
+    let safe_pan = if std.f32.is_finite(pan) { std.f32.clamp(pan, -1.0, 1.0) } else { 0.0 }
+    let angle = (safe_pan + 1.0) * (std.f32.PI * 0.25)
+    let l = std.f32.clamp(std.f32.cos(angle), 0.0, 1.0)
+    let r = std.f32.clamp(std.f32.sin(angle), 0.0, 1.0)
+    (safe_gain * l, safe_gain * r)
+}
+
+priv fn trigger_voice_raw(
+    mut eng: AudioEngine,
+    is_impact: bool,
+    clip_index: u64,
+    gain: f32,
+    gain_l: f32,
+    gain_r: f32,
+) {
+    let bank_len = if is_impact { eng.impact_clips.len() } else { eng.clips.len() }
+    if clip_index >= bank_len || eng.voices.len() == 0 {
         return
     }
-    let safe_gain = if std.f32.is_finite(gain) { std.f32.clamp(gain, 0.0, 1.0) } else { 0.0 }
     let target_slot: u64 = 0
     let oldest_seq = eng.voices[0].started_seq
     for i in 0..eng.voices.len() {
@@ -221,12 +267,102 @@ priv fn trigger_voice(mut eng: AudioEngine, clip_index: u64, gain: f32) {
     eng.next_voice_seq += 1
     eng.voices[target_slot] = ActiveVoice {
         active: true
+        is_impact
         clip_index
         cursor_frame: 0
-        gain: safe_gain
+        gain
+        gain_l
+        gain_r
         started_seq: seq
     }
     eng.voices_triggered += 1
+}
+
+priv fn trigger_voice(mut eng: AudioEngine, clip_index: u64, gain: f32) {
+    let safe_gain = clamp_gain(gain)
+    trigger_voice_raw(mut eng, false, clip_index, safe_gain, safe_gain, safe_gain)
+}
+
+priv fn check_and_record_cooldown(
+    mut eng: AudioEngine,
+    body_a: u32,
+    body_b: u32,
+    tick: u64,
+    tick_rate_hz: u32,
+) -> bool {
+    let pair_lo = std.num.min(body_a, body_b)
+    let pair_hi = std.num.max(body_a, body_b)
+    let cooldown = impact_cooldown_ticks(tick_rate_hz)
+    let len = eng.cooldowns.len()
+    if len == 0 {
+        return true
+    }
+
+    for i in 0..len {
+        let entry = eng.cooldowns[i]
+        if entry.active && entry.pair_lo == pair_lo && entry.pair_hi == pair_hi {
+            if tick >= entry.last_tick && tick - entry.last_tick < cooldown {
+                return false
+            }
+            eng.cooldowns[i] = CooldownEntry {
+                active: true
+                pair_lo
+                pair_hi
+                last_tick: tick
+            }
+            return true
+        }
+    }
+
+    eng.cooldowns[eng.cooldown_write] = CooldownEntry {
+        active: true
+        pair_lo
+        pair_hi
+        last_tick: tick
+    }
+    eng.cooldown_write = (eng.cooldown_write + 1) % len
+    true
+}
+
+/// Decodes a WAV clip (resampling linearly to the engine's sample rate) and appends it
+/// to the clip bank, returning its `clip_index` for `trigger_clip`.
+pub fn AudioEngine.register_wav_clip(mut eng: AudioEngine, wav_bytes: [u8]) -> u64 fails { WavError } {
+    let clip = decode_wav_clip(wav_bytes, eng.spec.sample_rate)?
+    let index = eng.clips.len()
+    eng.clips.push(move clip)
+    index
+}
+
+/// Triggers a registered main-bank clip with clamped gain and equal-power stereo pan (`[-1, 1]`).
+pub fn AudioEngine.trigger_clip(mut eng: AudioEngine, clip_index: u64, gain: f32, pan: f32) {
+    let safe_gain = clamp_gain(gain)
+    let (gain_l, gain_r) = pan_gains(safe_gain, pan)
+    trigger_voice_raw(mut eng, false, clip_index, safe_gain, gain_l, gain_r)
+}
+
+/// Handles a physics impact cue with impulse threshold filtering, occurrence-ID deduplication,
+/// canonical body-pair cooldown aggregation, deterministic variant selection, and 2D panning.
+/// Returns `true` if a voice was triggered, or `false` if suppressed.
+pub fn AudioEngine.handle_impact(mut eng: AudioEngine, cue: ImpactCue) -> bool {
+    let gain = impulse_to_gain(cue.impulse)
+    if gain <= 0.0 {
+        eng.impacts_suppressed += 1
+        return false
+    }
+    if !record_seen_id(mut eng, cue.occurrence) {
+        eng.impacts_suppressed += 1
+        return false
+    }
+    if !check_and_record_cooldown(mut eng, cue.body_a, cue.body_b, cue.tick, cue.tick_rate_hz) {
+        eng.impacts_suppressed += 1
+        return false
+    }
+    let mat = dominant_impact_material(cue.surface_a, cue.surface_b)
+    let variant = select_impact_variant(cue.body_a, cue.body_b, cue.tick, mat)
+    let slot = impact_clip_slot(mat, variant)
+    let (gain_l, gain_r) = pan_gains(gain, cue.pan)
+    trigger_voice_raw(mut eng, true, slot, gain, gain_l, gain_r)
+    true
 }
 
 priv fn record_seen_id(mut eng: AudioEngine, id: core.EventOccurrenceId) -> bool {
@@ -264,7 +400,7 @@ pub fn AudioEngine.handle_events(mut eng: AudioEngine, events: [core.SimEvent]) 
 
 /// Pure, zero-allocation mixing kernel writing interleaved stereo f32 frames into `out`.
 pub fn AudioEngine.render_block_into(mut eng: AudioEngine, mut out: [f32]) {
-    mix_block(eng.clips, mut eng.voices, eng.muted, mut out)
+    mix_block(eng.clips, eng.impact_clips, mut eng.voices, eng.muted, mut out)
 }
 
 /// Opens the playback stream, queues the startup chime up to the target queue depth, and resumes.
@@ -297,7 +433,7 @@ pub fn AudioEngine.pump(mut eng: AudioEngine) -> u32 needs { AudioSink } fails {
         if queued >= target_bytes {
             break
         }
-        mix_block(eng.clips, mut eng.voices, eng.muted, mut eng.mix_buf)
+        mix_block(eng.clips, eng.impact_clips, mut eng.voices, eng.muted, mut eng.mix_buf)
         AudioSink.push_f32(stream, eng.mix_buf)?
         eng.total_frames_pushed += BLOCK_FRAMES.to_u64()
         pushed += 1
