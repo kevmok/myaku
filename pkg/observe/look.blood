@@ -48,8 +48,9 @@ priv fn check_frame(rgba: [u8], width: u32, height: u32) -> u64 fails { Error } 
         fail .EmptyFrame
     }
     let pixels = width.to_u64() * height.to_u64()
-    if rgba.len() != pixels * 4 {
-        fail .SizeMismatch { expected: pixels * 4, actual: rgba.len() }
+    let expected = frame_len(width, height, 4) ?? std.u64.MAX
+    if rgba.len() != expected {
+        fail .SizeMismatch { expected, actual: rgba.len() }
     }
     pixels
 }
@@ -65,14 +66,24 @@ priv fn luma(r: f32, g: f32, b: f32) -> f32 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
-/// Nearest-rank percentile of an ascending slice: index `round(p * (n - 1))`.
-priv fn percentile(sorted: [f32], p: f32) -> f32 {
+/// Nearest-rank percentile of an ascending slice: index `round(pct / 100 * (n - 1))`, rounding
+/// halves up, in exact integer arithmetic (an `f32` 0.95 sits just below a rank boundary).
+priv fn percentile(sorted: [f32], pct: u64) -> f32 {
     if sorted.is_empty() {
         return 0.0
     }
     let last = sorted.len() - 1
-    let idx = (p.to_f64() * last.to_f64() + 0.5).to_u64()
+    let idx = (last * std.num.min(pct, 100) + 50) / 100
     sorted[std.num.min(idx, last)]
+}
+
+/// `width * height * bytes_per_pixel`, or `.None` when it does not fit in a `u64`.
+priv fn frame_len(width: u32, height: u32, per_pixel: u64) -> Option<u64> {
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels > std.u64.MAX / per_pixel {
+        return .None
+    }
+    .Some(pixels * per_pixel)
 }
 
 pub fn measure_look(rgba: [u8], width: u32, height: u32, encoding: PixelEncoding) -> LookStats fails { Error } {
@@ -106,15 +117,15 @@ pub fn measure_look(rgba: [u8], width: u32, height: u32, encoding: PixelEncoding
         }
     }
     ys.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
-    let p05 = percentile(ys, 0.05)
-    let p95 = percentile(ys, 0.95)
+    let p05 = percentile(ys, 5)
+    let p95 = percentile(ys, 95)
     let inv = 1.0 / n.to_f64()
     let stops = if p95 <= 0.0 { 0.0 } else { std.f32.log2(p95 / std.num.max(p05, LOOK_LUMA_FLOOR)) }
     LookStats {
         width
         height
         p05
-        p50: percentile(ys, 0.5)
+        p50: percentile(ys, 50)
         p95
         mean: (sum_y * inv).to_f32()
         crushed_black_pct: pct(crushed, n)
@@ -251,4 +262,275 @@ pub fn apply_cube_lut_rgba(lut_source: str, rgba: [u8], width: u32, height: u32,
         out[i * 4 + 3] = rgba[i * 4 + 3]
     }
     out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Slice 6: pre-tone-map HDR metrics and `myaku compare --toggle <effect>`
+
+/// Luminance floor for EV percentiles (`log2(1e-4)` is about -13.3 EV).
+pub const HDR_LUMA_FLOOR: f32 = 0.0001
+/// Denominator floor for `bloom_energy_ratio` on all-black frames.
+pub const HDR_ENERGY_FLOOR: f64 = 0.000001
+
+/// Rejected HDR input that `Error` (frame shape) does not cover.
+@derive(Copy, Eq, Show)
+pub enum HdrError {
+    /// A NaN or infinite float at this index of the flattened RGBA buffer.
+    NonFiniteSample { index: u64 }
+    /// `bloom_threshold` must be finite and >= 0.
+    InvalidThreshold
+}
+
+/// Scene-referred luminance of one linear HDR frame, measured before tone mapping. Luminance is
+/// Rec.709 (`0.2126 R + 0.7152 G + 0.0722 B`, negative channels count as 0); percentiles use
+/// nearest rank over every pixel and are reported in EV, `log2(max(luma, HDR_LUMA_FLOOR))`.
+@derive(Copy, Eq, Show)
+pub struct HdrLookMetrics {
+    pub width: u32
+    pub height: u32
+    pub p50_ev: f32
+    pub p95_ev: f32
+    pub max_luma: f32
+    /// Percentage of pixels with luminance above 1.0 (true HDR highlights).
+    pub hdr_above_one_pct: f32
+    /// `sum(max(luma - threshold, 0)) / max(sum(luma), 1e-6)`: the share of light bloom extracts.
+    pub bloom_energy_ratio: f32
+}
+
+pub fn HdrLookMetrics.format(m: HdrLookMetrics) -> str {
+    "${m.width}x${m.height} p50 ${format_fixed3(m.p50_ev)} EV p95 ${format_fixed3(m.p95_ev)} EV max ${format_fixed3(m.max_luma)} >1.0 ${format_fixed3(m.hdr_above_one_pct)}% bloom energy ${format_fixed3(m.bloom_energy_ratio)}"
+}
+
+priv fn ev_of(luma: f32) -> f32 {
+    std.f32.log2(std.num.max(luma, HDR_LUMA_FLOOR))
+}
+
+/// Measures an interleaved linear RGBA32F frame (`width * height * 4` floats). Alpha must be
+/// finite but is otherwise ignored.
+pub fn measure_hdr_look(rgba_f32: [f32], width: u32, height: u32, bloom_threshold: f32) -> HdrLookMetrics fails { Error, HdrError } {
+    if width == 0 || height == 0 {
+        fail .EmptyFrame
+    }
+    let n = width.to_u64() * height.to_u64()
+    // An unrepresentable length can never match, so it reports `u64::MAX` instead of trapping.
+    let expected = frame_len(width, height, 4) ?? std.u64.MAX
+    if rgba_f32.len() != expected {
+        fail .SizeMismatch { expected, actual: rgba_f32.len() }
+    }
+    if !(std.f32.is_finite(bloom_threshold) && bloom_threshold >= 0.0) {
+        fail HdrError.InvalidThreshold
+    }
+    let ys: Vec<f32> = Vec.with_capacity<f32>(n)
+    let sum: f64 = 0.0
+    let excess: f64 = 0.0
+    let max_luma: f32 = 0.0
+    let above: u64 = 0
+    for i in 0..n {
+        for c in 0..4 {
+            if !std.f32.is_finite(rgba_f32[i * 4 + c]) {
+                fail HdrError.NonFiniteSample { index: i * 4 + c }
+            }
+        }
+        let r = std.num.max(rgba_f32[i * 4], 0.0)
+        let g = std.num.max(rgba_f32[i * 4 + 1], 0.0)
+        let b = std.num.max(rgba_f32[i * 4 + 2], 0.0)
+        let y = luma(r, g, b)
+        ys.push(y)
+        sum += y.to_f64()
+        if y > bloom_threshold {
+            excess += (y - bloom_threshold).to_f64()
+        }
+        max_luma = std.num.max(max_luma, y)
+        if y > 1.0 {
+            above += 1
+        }
+    }
+    ys.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let denom = if sum > HDR_ENERGY_FLOOR { sum } else { HDR_ENERGY_FLOOR }
+    HdrLookMetrics {
+        width
+        height
+        p50_ev: ev_of(percentile(ys, 50))
+        p95_ev: ev_of(percentile(ys, 95))
+        max_luma
+        hdr_above_one_pct: pct(above, n)
+        bloom_energy_ratio: (excess / denom).to_f32()
+    }
+}
+
+/// IEEE 754 binary16 to binary32, exact for every input (subnormals, infinities, and NaNs too).
+pub fn f16_to_f32(h: u16) -> f32 {
+    let bits = h.to_u32()
+    let sign = (bits >> 15) << 31
+    let exp = (bits >> 10) & 0x1F
+    let mant = bits & 0x3FF
+    if exp == 0 {
+        // Signed zero or subnormal: mant * 2^-24, exact in f32.
+        let mag = mant.to_f32() * 0.000000059604645
+        return std.f32.from_bits(sign | mag.to_bits())
+    }
+    if exp == 31 {
+        return std.f32.from_bits(sign | 0x7F80_0000 | (mant << 13))
+    }
+    std.f32.from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+}
+
+/// Measures a little-endian RGBA16F readback (`width * height * 8` bytes), as the `RGBA16F`
+/// HDR target produces, by unpacking every half float first.
+pub fn measure_hdr_look_f16_bytes(rgba16f: [u8], width: u32, height: u32, bloom_threshold: f32) -> HdrLookMetrics fails { Error, HdrError } {
+    if width == 0 || height == 0 {
+        fail .EmptyFrame
+    }
+    let n = width.to_u64() * height.to_u64()
+    let expected = frame_len(width, height, 8) ?? std.u64.MAX
+    if rgba16f.len() != expected {
+        fail .SizeMismatch { expected, actual: rgba16f.len() }
+    }
+    let floats: Vec<f32> = Vec.with_capacity<f32>(n * 4)
+    for i in 0..n * 4 {
+        let lo = rgba16f[i * 2].to_u16()
+        let hi = rgba16f[i * 2 + 1].to_u16()
+        floats.push(f16_to_f32(lo | (hi << 8)))
+    }
+    measure_hdr_look(floats, width, height, bloom_threshold)?
+}
+
+/// What turning one `RenderSettings` switch did to the frame. Pixel deltas compare two sRGB RGBA8
+/// captures in 8-bit code values; HDR deltas (`toggled - baseline`) are present when both
+/// pre-tone-map measurements were supplied.
+pub struct EffectToggleReport {
+    pub effect: str
+    pub width: u32
+    pub height: u32
+    /// Per-channel RGB RMSE in 8-bit code values.
+    pub rmse: f32
+    pub max_channel_delta: u8
+    pub differing_pixels: u64
+    pub baseline_hdr: Option<HdrLookMetrics>
+    pub toggled_hdr: Option<HdrLookMetrics>
+    pub p50_ev_delta: Option<f32>
+    pub p95_ev_delta: Option<f32>
+    pub max_luma_delta: Option<f32>
+    pub hdr_above_one_delta: Option<f32>
+    pub bloom_energy_delta: Option<f32>
+    pub passed: bool
+    pub checks: Vec<core.EvidenceCheck>
+}
+
+pub fn EffectToggleReport.format(r: EffectToggleReport) -> str {
+    let verdict = if r.passed { "PASS" } else { "FAIL" }
+    let out: str = "compare --toggle ${r.effect}: $verdict\n"
+    out.push("  rmse ${format_fixed3(r.rmse)} max ${r.max_channel_delta} differing ${r.differing_pixels} px\n")
+    if r.baseline_hdr is .Some(a) {
+        out.push("  baseline hdr: ${a.format()}\n")
+    }
+    if r.toggled_hdr is .Some(b) {
+        out.push("  toggled hdr: ${b.format()}\n")
+    }
+    out.push(format_checks(r.checks))
+    out
+}
+
+priv fn delta(a: Option<HdrLookMetrics>, b: Option<HdrLookMetrics>, pick: HdrField) -> Option<f32> {
+    let .Some(x) = a else { return .None }
+    let .Some(y) = b else { return .None }
+    .Some(pick.of(y) - pick.of(x))
+}
+
+@derive(Copy, Eq)
+priv enum HdrField {
+    P50Ev
+    P95Ev
+    MaxLuma
+    AboveOne
+    BloomEnergy
+}
+
+priv fn HdrField.of(f: HdrField, m: HdrLookMetrics) -> f32 {
+    match f {
+        .P50Ev => m.p50_ev
+        .P95Ev => m.p95_ev
+        .MaxLuma => m.max_luma
+        .AboveOne => m.hdr_above_one_pct
+        .BloomEnergy => m.bloom_energy_ratio
+    }
+}
+
+/// Compares a baseline capture with one where `effect_name` was toggled. Passes when the toggle
+/// measurably changed the image (`rmse > 0`); a switch that changes nothing fails. Every check
+/// is `.Observed`: these are measured pixels, not a causal proof of which pass changed them.
+pub fn compare_effect_toggle(
+    effect_name: str
+    baseline_rgba8: [u8]
+    toggled_rgba8: [u8]
+    width: u32
+    height: u32
+    baseline_hdr: Option<HdrLookMetrics>
+    toggled_hdr: Option<HdrLookMetrics>
+) -> EffectToggleReport fails { Error } {
+    let n = check_frame(baseline_rgba8, width, height)?
+    let _ = check_frame(toggled_rgba8, width, height)?
+    let sq: f64 = 0.0
+    let max_delta: u8 = 0
+    let differing: u64 = 0
+    for i in 0..n {
+        let any = false
+        for c in 0..3 {
+            let x = baseline_rgba8[i * 4 + c]
+            let y = toggled_rgba8[i * 4 + c]
+            let d: u8 = if x > y { x - y } else { y - x }
+            if d > 0 {
+                any = true
+            }
+            max_delta = std.num.max(max_delta, d)
+            sq += d.to_f64() * d.to_f64()
+        }
+        if any {
+            differing += 1
+        }
+    }
+    let rmse = std.f64.sqrt(sq / (n * 3).to_f64()).to_f32()
+    let subject = "toggle.$effect_name"
+    let checks: Vec<core.EvidenceCheck> = []
+    let impact = if rmse > 0.0 { core.CheckStatus.Pass } else { core.CheckStatus.Fail }
+    let impact_detail = if rmse > 0.0 {
+        "rmse ${format_fixed3(rmse)}, max channel delta $max_delta, $differing of $n px differ"
+    } else {
+        "toggling '$effect_name' left every pixel identical (no measurable visual impact)"
+    }
+    checks.push(core.EvidenceCheck.new(.Observed, impact, "$subject.visual_impact", impact_detail))
+
+    let p50 = delta(baseline_hdr, toggled_hdr, .P50Ev)
+    let p95 = delta(baseline_hdr, toggled_hdr, .P95Ev)
+    let max_luma = delta(baseline_hdr, toggled_hdr, .MaxLuma)
+    let above = delta(baseline_hdr, toggled_hdr, .AboveOne)
+    let bloom = delta(baseline_hdr, toggled_hdr, .BloomEnergy)
+    if baseline_hdr is .Some(a) && toggled_hdr is .Some(b) {
+        let sized = a.width == width && a.height == height && b.width == width && b.height == height
+        if sized {
+            let detail = "p50 ${format_fixed3(p50 ?? 0.0)} EV, p95 ${format_fixed3(p95 ?? 0.0)} EV, max luma ${format_fixed3(max_luma ?? 0.0)}, >1.0 ${format_fixed3(above ?? 0.0)}%, bloom energy ${format_fixed3(bloom ?? 0.0)}"
+            checks.push(core.EvidenceCheck.new(.Observed, .Pass, "$subject.hdr", detail))
+        } else {
+            checks.push(core.EvidenceCheck.new(.Observed, .Warn, "$subject.hdr", "HDR metrics (${a.width}x${a.height}, ${b.width}x${b.height}) do not match the ${width}x${height} captures"))
+        }
+    } else if baseline_hdr.is_some() || toggled_hdr.is_some() {
+        checks.push(core.EvidenceCheck.new(.Observed, .Warn, "$subject.hdr", "only one side supplied HDR metrics; HDR deltas omitted"))
+    }
+    EffectToggleReport {
+        effect: effect_name.clone()
+        width
+        height
+        rmse
+        max_channel_delta: max_delta
+        differing_pixels: differing
+        baseline_hdr
+        toggled_hdr
+        p50_ev_delta: p50
+        p95_ev_delta: p95
+        max_luma_delta: max_luma
+        hdr_above_one_delta: above
+        bloom_energy_delta: bloom
+        passed: checks_pass(checks)
+        checks: move checks
+    }
 }
