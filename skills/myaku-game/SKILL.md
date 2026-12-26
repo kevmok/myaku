@@ -101,7 +101,7 @@ stage=$(mktemp -d)
 mkdir -p "$stage/game" "$stage/myaku/pkg"
 cp -R package.blood src "$stage/game/"
 cp -R ../myaku/pkg/core "$stage/myaku/pkg/"
-printf '%s\n' 'Workspace { members: ["game", "myaku/pkg/core"] }' > "$stage/workspace.blood"
+printf '%s\n' 'Workspace { toolchain: "0.0.23", members: ["game", "myaku/pkg/core"] }' > "$stage/workspace.blood"
 (cd "$stage" && blood run game_river_run.main)
 ```
 
