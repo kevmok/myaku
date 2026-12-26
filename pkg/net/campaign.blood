@@ -1,0 +1,162 @@
+// In-process weighted exploration. The RNG chooses from the same actions
+// offered to Tear. Once recorded, replay never consults a random stream.
+namespace myaku_net
+
+@derive(Copy)
+pub struct FaultCoverage {
+    pub drops: u64 = 0
+    pub duplicates: u64 = 0
+    pub reorders: u64 = 0
+    pub disconnects: u64 = 0
+    pub reconnects: u64 = 0
+    pub revisions: u64 = 0
+}
+
+priv fn FaultCoverage.record(mut counts: FaultCoverage, op: SchedulerOp) {
+    match op {
+        .DropPacket { .. } => counts.drops += 1
+        .DuplicatePacket { .. } => counts.duplicates += 1
+        .ReorderPacket { .. } => counts.reorders += 1
+        .Disconnect { .. } => counts.disconnects += 1
+        .Reconnect { .. } => counts.reconnects += 1
+        .ApplyRevision { .. } => counts.revisions += 1
+        _ => {}
+    }
+}
+
+pub struct CampaignReport {
+    pub coverage: FaultCoverage = FaultCoverage {}
+    pub runs: u32 = 0
+    pub trial_seed: u64 = 0
+    pub transcript_hash: u64 = FNV_OFFSET
+    pub digest: str = ""
+    pub violation: Option<InvariantViolation> = .None
+    pub trace: Vec<SchedulerOp> = []
+    pub minimized: Vec<SchedulerOp> = []
+}
+
+priv fn draw_op(mut rng: core.SeededRng, choices: [WeightedChoice]) -> SchedulerOp {
+    let total: u64 = 0
+    for c in choices { total += c.weight.to_u64() }
+    let ticket = rng.next_u64() % total
+    for c in choices {
+        if ticket < c.weight.to_u64() { return c.op }
+        ticket -= c.weight.to_u64()
+    }
+    .CheckInvariants
+}
+
+pub fn replay_tear_trace(seed: u64, trace: [SchedulerOp], bug_mode: FaultBugMode) -> Option<InvariantViolation> {
+    replay_ops(seed, trace, bug_mode, false)
+}
+
+priv fn replay_ops(seed: u64, trace: [SchedulerOp], bug_mode: FaultBugMode,
+    require_offered: bool) -> Option<InvariantViolation> {
+    let s = NetScheduler.open(seed, bug_mode)
+    for op in trace {
+        // Deletion can leave an orphaned packet or an invalid revision.
+        // An impossible trace is never evidence for the assertion.
+        if require_offered && !(s.choices().any { c => c.op == op }) { return .None }
+        if s.act(op) is .Some(v) { return .Some(v) }
+    }
+    s.check_invariants()
+}
+
+// A deleted send frees its packet numbers. Keep surviving consumers aimed
+// at the same packets, and discard references to the deleted send itself.
+priv fn shifted(id: PacketId, start: u64, end: u64) -> Option<PacketId> {
+    if id.raw < start { return .Some(id) }
+    if id.raw < end { return .None }
+    .Some(PacketId { raw: id.raw - (end - start) })
+}
+
+priv fn retarget(op: SchedulerOp, start: u64, end: u64) -> Option<SchedulerOp> {
+    match op {
+        .DeliverPacket { packet_id } => .Some(.DeliverPacket { packet_id: shifted(packet_id, start, end)? })
+        .DropPacket { packet_id } => .Some(.DropPacket { packet_id: shifted(packet_id, start, end)? })
+        .DuplicatePacket { packet_id } => .Some(.DuplicatePacket { packet_id: shifted(packet_id, start, end)? })
+        .ReorderPacket { packet_id, before_id } => .Some(.ReorderPacket {
+            packet_id: shifted(packet_id, start, end)?, before_id: shifted(before_id, start, end)?
+        })
+        _ => .Some(op)
+    }
+}
+
+priv fn same_failure(result: Option<InvariantViolation>, name: str) -> bool {
+    let .Some(v) = result else { return false }
+    v.name == name
+}
+
+// Restart after a successful deletion. Try exact deletion first, then
+// account for packet renumbering so irrelevant sends need not survive.
+priv fn shrink_trace(seed: u64, trace: [SchedulerOp], bug_mode: FaultBugMode, name: str) -> Vec<SchedulerOp> {
+    let best: Vec<SchedulerOp> = []
+    for op in trace { best.push(op) }
+    let prefix = NetScheduler.open(seed, bug_mode)
+    let i: u64 = 0
+    while i < best.len() {
+        let start = prefix.net.next_id
+        let _ = prefix.act(best[i])
+        let end = prefix.net.next_id
+        let candidate = best.clone()
+        let _ = candidate.try_remove(i)
+        let result = replay_ops(seed, candidate, bug_mode, true)
+        if start != end && !same_failure(result, name) {
+            candidate.clear()
+            for j in 0..best.len() {
+                if j == i { continue }
+                if retarget(best[j], start, end) is .Some(op) { candidate.push(op) }
+            }
+            result = replay_ops(seed, candidate, bug_mode, true)
+        }
+        if same_failure(result, name) {
+            best = move candidate
+            prefix = NetScheduler.open(seed, bug_mode)
+            i = 0
+        } else {
+            i += 1
+        }
+    }
+    best
+}
+
+pub fn run_tear_campaign(seed: u64, runs: u32, max_steps: u32, bug_mode: FaultBugMode) -> CampaignReport {
+    let report = CampaignReport {}
+    let digest = FNV_OFFSET
+    for run in 0..runs.to_u64() {
+        let trial_seed = if run == 0 { seed } else { core.SeededRng.fork_stream(seed, run).state }
+        let rng = core.SeededRng.from_seed(trial_seed)
+        let s = NetScheduler.open(trial_seed, bug_mode)
+        let failure: Option<InvariantViolation> = .None
+        for _ in 0..max_steps.to_u64() {
+            let op = draw_op(mut rng, s.choices())
+            report.coverage.record(op)
+            failure = s.act(op)
+            if failure.is_some() { break }
+        }
+        if failure.is_none() {
+            // At most two new packets per generated step, plus retransmits
+            // and the final authoritative broadcast.
+            let budget = std.num.min(max_steps.to_u64() * 2 + 10, std.u32.MAX.to_u64())
+            failure = s.drain_and_verify_convergence(budget.to_u32())
+        }
+        report.runs += 1
+        report.trial_seed = trial_seed
+        let h = hash_word(report.transcript_hash, trial_seed)
+        for op in s.transcript {
+            let action = std.json.encode(action_wire(op))
+            for i in 0..action.len() { h = hash_byte(h, action.byte(i)) }
+        }
+        report.transcript_hash = hash_word(h, s.net.transcript_hash())
+        let state = s.state_digest()
+        for i in 0..state.len() { digest = hash_byte(digest, state.byte(i)) }
+        report.digest = "$digest"
+        if failure is .Some(v) {
+            report.minimized = shrink_trace(trial_seed, s.transcript, bug_mode, v.name)
+            report.trace = move s.transcript
+            report.violation = .Some(v)
+            break
+        }
+    }
+    report
+}
