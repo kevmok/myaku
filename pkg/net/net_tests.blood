@@ -1,0 +1,503 @@
+namespace myaku_net
+
+test "ping frame is little endian" {
+    let ping = WireMessage.Ping { tick: 513 }
+    let bytes = WireWriter.encode(ping)?
+    assert bytes == [1, 0, 7, 1, 2, 0, 0, 0, 0, 0, 0]
+    assert WireReader.decode(bytes)? == ping
+}
+
+priv fn send_ping() -> PacketId needs { NetTransport } fails { Error } {
+    NetTransport.send(PeerId { raw: 0 }, PeerId { raw: 1 }, [1, 2])?
+}
+
+test "transport wiring" {
+    let state = std.sync.Mutex.new(MemoryNet.new(1, 2, .Automatic, LinkFaultProfile {})?)
+    let result = provide { with_memory_net(state) } { try send_ping() }
+    let net = std.sync.Mutex.into_inner(move state)
+    let id = result?
+    assert net.pending_packets()[0].id == id
+    net.poll(0)?
+    assert net.recv(PeerId { raw: 1 })?.is_some()
+}
+
+priv fn transport_cycle(src: PeerId, dst: PeerId) needs { NetTransport } fails { Error } {
+    let id = NetTransport.send(src, dst, [8])?
+    NetTransport.poll(3)?
+    let .Some(p) = NetTransport.recv(dst)? else { fail Error.InvalidPacket }
+    assert p.id == id && p.payload == [8]
+    assert NetTransport.disconnect(src)?.raw == 2
+    assert (try NetTransport.send(src, dst, [])).err() == .Some(.Disconnected)
+    assert NetTransport.reconnect(src)?.raw == 3
+}
+
+test "all transport service operations propagate results and errors" {
+    let state = std.sync.Mutex.new(MemoryNet.new(0, 2, .Automatic, LinkFaultProfile {})?)
+    let result = provide { with_memory_net(state) } {
+        try transport_cycle(PeerId { raw: 0 }, PeerId { raw: 1 })
+    }
+    let net = std.sync.Mutex.into_inner(move state)
+    result?
+    assert net.epoch(PeerId { raw: 0 })?.raw == 3
+}
+
+priv struct Run {
+    transcript: Vec<Datagram> = []
+    hashes: Vec<u64> = []
+    hash: u64 = 0
+}
+
+priv fn run_network(seed: u64) -> Run fails { Error } {
+    let net = MemoryNet.new(seed, 3, .Automatic, LinkFaultProfile {
+        latency_ticks: 2, jitter_ticks: 6, loss_ppm: 210000, duplicate_ppm: 200000, reorder_ppm: 350000
+    })?
+    let run = Run {}
+    let dst = PeerId { raw: 2 }
+    for tick in 0..110 {
+        net.poll(tick)?
+        if tick < 100 {
+            let bytes = WireWriter.encode(.Ping { tick })?
+            let _ = net.send(PeerId { raw: (tick % 2).to_u32() }, dst, bytes)?
+        }
+        while true {
+            let .Some(p) = net.recv(dst)? else { break }
+            assert p.delivery_tick <= tick
+            run.transcript.push(move p)
+        }
+        run.hashes.push(net.state_hash())
+    }
+    assert net.pending_packets().is_empty()
+    run.hash = net.transcript_hash()
+    run
+}
+
+test "seeded transcripts include identical bytes, ids, schedules and state at each tick" {
+    let a = run_network(42)?
+    let b = run_network(42)?
+    let c = run_network(43)?
+    assert a.transcript.len() > 50
+    assert a.transcript == b.transcript && a.hashes == b.hashes && a.hash == b.hash
+    assert a.hash != c.hash && a.hashes != c.hashes && a.transcript != c.transcript
+}
+
+test "jitter is bounded and directed link streams are independent" {
+    let profile = LinkFaultProfile { latency_ticks: 3, jitter_ticks: 7 }
+    let a = MemoryNet.new(42, 2, .Explicit, profile)?
+    let b = MemoryNet.new(42, 2, .Explicit, profile)?
+    let src = PeerId { raw: 0 }
+    let dst = PeerId { raw: 1 }
+    a.poll(5)?
+    b.poll(5)?
+    let varied = false
+    for i in 0..32 {
+        let _ = b.send(dst, src, [99])?
+        let _ = a.send(src, dst, [i.to_u8()])?
+        let _ = b.send(src, dst, [i.to_u8()])?
+    }
+    let j: u64 = 0
+    for p in b.pending_packets() {
+        if p.src == src {
+            assert p.delivery_tick >= 8 && p.delivery_tick <= 15
+            assert p.delivery_tick == a.pending_packets()[j].delivery_tick
+            assert p.payload == a.pending_packets()[j].payload
+            if p.delivery_tick != a.pending_packets()[0].delivery_tick { varied = true }
+            j += 1
+        }
+    }
+    assert varied && j == 32
+    assert (try b.poll(4)).err() == .Some(.TickRegression)
+}
+
+test "automatic delivery respects latency, inbox bounds, peer and payload checks" {
+    let src = PeerId { raw: 0 }
+    let dst = PeerId { raw: 1 }
+    let net = MemoryNet.new(1, 2, .Automatic, LinkFaultProfile {
+        latency_ticks: 2, max_queue: 1, max_payload: 2
+    })?
+    let initial = net.state_hash()
+    assert (try net.send(src, PeerId { raw: 2 }, [])).err() == .Some(.InvalidPeer)
+    assert (try net.send(src, dst, [1, 2, 3])).err() == .Some(.PayloadTooLarge)
+    assert net.state_hash() == initial
+    let first = net.send(src, dst, [1, 2])?
+    assert first.raw == 1
+    net.poll(1)?
+    assert net.recv(dst)?.is_none()
+    let full = net.state_hash()
+    assert (try net.send(src, dst, [])).err() == .Some(.QueueOverflow)
+    assert net.state_hash() == full
+    net.poll(2)?
+    assert (try net.send(src, dst, [])).err() == .Some(.QueueOverflow)
+    let .Some(p) = net.recv(dst)? else { fail Error.InvalidPacket }
+    assert p.id == first && p.payload == [1, 2]
+    assert net.send(src, dst, [])?.raw == 2
+}
+
+test "forced faults include loss, partition, duplication and reordering" {
+    let src = PeerId { raw: 0 }
+    let dst = PeerId { raw: 1 }
+    let net = MemoryNet.new(13, 2, .Automatic, LinkFaultProfile {})?
+    assert (try net.set_profile(src, dst, LinkFaultProfile { loss_ppm: 1000001 })).err() == .Some(.InvalidProfile)
+    net.set_profile(src, dst, LinkFaultProfile { loss_ppm: 1000000 })?
+    let _ = net.send(src, dst, [1])?
+    assert net.pending_packets().is_empty()
+    net.set_profile(src, dst, LinkFaultProfile { duplicate_ppm: 1000000, max_queue: 1 })?
+    assert (try net.send(src, dst, [2])).err() == .Some(.QueueOverflow)
+    assert net.pending_packets().is_empty()
+    net.set_profile(src, dst, LinkFaultProfile { duplicate_ppm: 1000000, max_queue: 2 })?
+    let id = net.send(src, dst, [3])?
+    assert net.pending_packets().len() == 2
+    assert net.pending_packets()[1].id != id
+    assert net.pending_packets()[1].payload == [3]
+    net.set_profile(src, dst, LinkFaultProfile { partitioned: true })?
+    let _ = net.send(src, dst, [4])?
+    assert net.pending_packets().is_empty()
+    let reverse = net.send(dst, src, [5])?
+    net.set_profile(src, dst, LinkFaultProfile { reorder_ppm: 1000000 })?
+    let a = net.send(src, dst, [6])?
+    let b = net.send(src, dst, [7])?
+    net.poll(0)?
+    let .Some(p) = net.recv(src)? else { fail Error.InvalidPacket }
+    let .Some(q) = net.recv(dst)? else { fail Error.InvalidPacket }
+    let .Some(r) = net.recv(dst)? else { fail Error.InvalidPacket }
+    assert p.id == reverse && q.id == b && r.id == a
+    assert net.recv(dst)?.is_none()
+}
+
+test "Tear enumeration stays ordered and delivery is explicit" {
+    let src = PeerId { raw: 0 }
+    let dst = PeerId { raw: 1 }
+    let net = MemoryNet.new(8, 2, .Explicit, LinkFaultProfile { latency_ticks: 4, max_queue: 3 })?
+    let a = net.send(src, dst, [10])?
+    let b = net.send(src, dst, [20])?
+    let c = net.duplicate_packet(b)?
+    assert c != b && c != a
+    assert (try net.duplicate_packet(a)).err() == .Some(.QueueOverflow)
+    assert (try net.deliver_packet(c)).err() == .Some(.NotEligible)
+    net.poll(4)?
+    assert net.recv(dst)?.is_none()
+    net.reorder_packet_before(c, a)?
+    assert net.pending_packets()[0].id == c && net.pending_packets()[1].id == a
+    assert net.pending_packets()[2].id == b && net.pending_packets()[0].payload == [20]
+    net.drop_packet(a)?
+    assert (try net.deliver_packet(a)).err() == .Some(.InvalidPacket)
+    net.deliver_packet(c)?
+    net.deliver_packet(b)?
+    let .Some(p) = net.recv(dst)? else { fail Error.InvalidPacket }
+    let .Some(q) = net.recv(dst)? else { fail Error.InvalidPacket }
+    assert p.id == c && q.id == b && q.payload == p.payload
+    assert net.pending_packets().is_empty()
+}
+
+test "disconnect purges both directions and rejects retained old datagrams" {
+    let a = PeerId { raw: 0 }
+    let b = PeerId { raw: 1 }
+    let c = PeerId { raw: 2 }
+    let net = MemoryNet.new(3, 3, .Explicit, LinkFaultProfile {})?
+    let id = net.send(a, b, [1])?
+    let old = net.pending_packets()[0].clone()
+    net.deliver_packet(id)?
+    let _ = net.send(b, a, [2])?
+    let unaffected = net.send(c, b, [3])?
+    assert net.disconnect(a)?.raw == 2
+    assert (try net.recv(a)).err() == .Some(.Disconnected)
+    assert (try net.send(b, a, [])).err() == .Some(.Disconnected)
+    assert net.reconnect(a)?.raw == 3
+    assert (try net.validate_packet(old)).err() == .Some(.StaleEpoch)
+    assert net.recv(b)?.is_none()
+    assert net.pending_packets().len() == 1 && net.pending_packets()[0].id == unaffected
+}
+
+priv fn handshake() -> HandshakeInfo {
+    HandshakeInfo {
+        build_tag: "myaku-脈", tick_rate_hz: 60, scene_hash: 12
+        asset_manifest_hash: 30, physics_config_hash: 19, revision: 4
+    }
+}
+
+priv fn input_for(seat: u8, seq: u32) -> SeatInputWire {
+    SeatInputWire {
+        seat: core.SeatId { raw: seat }, seq, tick: 21, epoch: ConnEpoch { raw: 3 }
+        move_x: -1000, move_y: 250, aim_x: -20, aim_y: 4, buttons: 9, grab: true, action: true
+    }
+}
+
+priv fn body_state(raw: u64, pos_x: i32) -> NetEntityState {
+    NetEntityState {
+        net_id: core.NetId { raw }, pos_x, pos_y: -123, pos_z: 9, rot: 17
+        vel_x: 10, vel_y: -10, vel_z: -2, ang_vel_x: -40, ang_vel_y: 8, ang_vel_z: -5
+        flags: 32769, owner_seat: core.SeatId { raw: 2 }
+    }
+}
+
+priv fn roundtrip(message: WireMessage) fails { Error } {
+    let bytes = WireWriter.encode(message)?
+    let decoded = WireReader.decode(bytes)?
+    assert decoded == message
+    assert WireWriter.encode(decoded)? == bytes
+    for n in 0..bytes.len() {
+        assert (try WireReader.decode(bytes[0..n])).is_err()
+    }
+    bytes.push(0)
+    assert (try WireReader.decode(bytes)).err() == .Some(.DecodeError)
+}
+
+test "all v1 variants round trip, reject every truncated prefix and trailing bytes" {
+    roundtrip(.HandshakeReq { info: handshake() })?
+    roundtrip(.HandshakeAck { seat: core.SeatId.local(), epoch: ConnEpoch { raw: 3 }, server_tick: 21 })?
+    let reasons: Vec<RejectReason> = [
+        .ProtocolMismatch, .BuildMismatch, .TickRateMismatch, .SceneHashMismatch,
+        .AssetHashMismatch, .PhysicsHashMismatch, .RevisionMismatch, .SessionFull
+    ]
+    for reason in reasons { roundtrip(.HandshakeReject { reason })? }
+    roundtrip(.InputBatch { inputs: [input_for(0, 1), input_for(1, 2)] })?
+    let e = body_state(42, std.i32.MIN)
+    e.quat_x = -400
+    e.quat_y = 200
+    e.quat_z = 800
+    e.quat_w = 200
+    roundtrip(.Snapshot { snapshot: NetSnapshot.new(42, 4, [1, 2], [e, body_state(1, std.i32.MAX)])? })?
+    roundtrip(.EditSync { edit: ScheduledRevision { base_revision: 4, revision: 5, effective_tick: 100 } })?
+    roundtrip(.Ping { tick: std.u64.MAX })?
+    roundtrip(.Pong { tick: 19, server_tick: 20 })?
+    roundtrip(.DisconnectNotice { epoch: ConnEpoch { raw: 3 } })?
+}
+
+test "decode enforces version, tag, UTF-8, reserved bits, size and count bounds" {
+    assert (try WireReader.decode([2, 0, 7])).err() == .Some(.VersionMismatch)
+    assert (try WireReader.decode([1, 0, 255])).err() == .Some(.DecodeError)
+    assert (try WireReader.decode([1, 0, 3, 8])).err() == .Some(.DecodeError)
+    assert (try WireReader.decode([1, 0, 4, 255, 255])).err() == .Some(.DecodeError)
+    let req = WireWriter.encode(.HandshakeReq { info: handshake() })?
+    req[7] = 255
+    assert (try WireReader.decode(req)).err() == .Some(.DecodeError)
+    let batch = WireWriter.encode(.InputBatch { inputs: [input_for(1, 1)] })?
+    batch[batch.len() - 1] = 4
+    assert (try WireReader.decode(batch)).err() == .Some(.DecodeError)
+    let huge = Vec.filled<u8>(1401, 0)
+    assert (try WireReader.decode(huge)).err() == .Some(.PayloadTooLarge)
+    let inputs = Vec.filled<SeatInputWire>(50, input_for(1, 1))
+    assert (try WireWriter.encode(.InputBatch { inputs })).err() == .Some(.PayloadTooLarge)
+    let info = handshake()
+    info.build_tag = ""
+    for _ in 0..1357 { info.build_tag.push("a") }
+    let max_frame = WireWriter.encode(.HandshakeReq { info: info.clone() })?
+    assert max_frame.len() == MAX_PACKET_BYTES.to_u64()
+    assert WireReader.decode(max_frame)? == .HandshakeReq { info: info.clone() }
+    info.build_tag.push("b")
+    assert (try WireWriter.encode(.HandshakeReq { info })).err() == .Some(.PayloadTooLarge)
+}
+
+test "handshake identifies each incompatible field" {
+    let server = handshake()
+    let client = server.clone()
+    assert validate_handshake(server, client).is_none()
+    client.protocol_version += 1
+    assert validate_handshake(server, client) == .Some(.ProtocolMismatch)
+    client = server.clone()
+    client.build_tag = "other"
+    assert validate_handshake(server, client) == .Some(.BuildMismatch)
+    client = server.clone()
+    client.tick_rate_hz += 1
+    assert validate_handshake(server, client) == .Some(.TickRateMismatch)
+    client = server.clone()
+    client.scene_hash += 1
+    assert validate_handshake(server, client) == .Some(.SceneHashMismatch)
+    client = server.clone()
+    client.asset_manifest_hash += 1
+    assert validate_handshake(server, client) == .Some(.AssetHashMismatch)
+    client = server.clone()
+    client.physics_config_hash += 1
+    assert validate_handshake(server, client) == .Some(.PhysicsHashMismatch)
+    client = server.clone()
+    client.revision += 1
+    assert validate_handshake(server, client) == .Some(.RevisionMismatch)
+}
+
+test "epoch and sequence gating, replay window and deterministic same-tick grabs" {
+    let s = PeerSession { peer: PeerId { raw: 1 }, seat: core.SeatId { raw: 2 }, epoch: ConnEpoch { raw: 3 } }
+    let a = input_for(2, 1)
+    let b = input_for(2, 4)
+    assert s.accept_input(a)?
+    assert s.accept_input(b)?
+    assert !s.accept_input(a)? && !s.accept_input(b)? && !s.accept_input(input_for(2, 3))?
+    assert s.last_processed_seq == 4 && s.duplicate_drops == 3 && s.ack_mask == 9
+    assert (try s.accept_input(input_for(1, 5))).err() == .Some(.InvalidSeat)
+    assert s.accept_input(input_for(2, 70))? && s.ack_mask == 1
+    s.reconnect(ConnEpoch { raw: 5 })?
+    assert (try s.accept_input(a)).err() == .Some(.StaleEpoch)
+    assert s.stale_epoch_drops == 1 && s.ack_mask == 0 && s.last_processed_seq == 0
+    let other = input_for(1, 1)
+    let ignored = input_for(0, 1)
+    ignored.tick = 20
+    assert AuthorityGate.grab_winner(21, [a, ignored, other]) == .Some(other.seat)
+    assert AuthorityGate.grab_winner(21, [other, a, ignored]) == .Some(other.seat)
+    assert AuthorityGate.grab_winner(22, [a, other]).is_none()
+}
+
+test "revision changes exactly once at the agreed tick" {
+    let gate = AuthorityGate.new(7)
+    let edit = ScheduledRevision { base_revision: 7, revision: 8, effective_tick: 11 }
+    gate.schedule(edit, 8)?
+    assert (try gate.schedule(edit, 9)).err() == .Some(.InvalidRevision)
+    assert !gate.advance(10)? && gate.revision == 7
+    assert gate.advance(11)? && gate.revision == 8
+    assert !gate.advance(12)?
+    assert (try gate.schedule(edit, 8)).err() == .Some(.InvalidRevision)
+}
+
+test "canonical snapshot ordering, invalid ids and duplicate wire records" {
+    let a = body_state(4, 7)
+    let b = body_state(2, 8)
+    let s = NetSnapshot.new(5, 6, [3], [a, b])?
+    let ordered = NetSnapshot.new(5, 6, [3], [b, a])?
+    assert s.entities == [b, a] && s.snapshot_hash() == ordered.snapshot_hash()
+    assert (try NetSnapshot.new(5, 6, [], [a, b, a])).err() == .Some(.DuplicateNetId)
+    assert (try NetSnapshot.new(5, 6, [], [body_state(0, 1)])).err() == .Some(.InvalidNetId)
+    let invalid = NetSnapshot { server_tick: 5, revision: 6, entities: [a, b] }
+    assert (try WireWriter.encode(.Snapshot { snapshot: invalid })).err() == .Some(.InvalidPacket)
+    let frame = WireWriter.encode(.Snapshot { snapshot: s })?
+    frame[26] = 4
+    assert (try WireReader.decode(frame)).err() == .Some(.DuplicateNetId)
+    frame[26] = 0
+    assert (try WireReader.decode(frame)).err() == .Some(.InvalidNetId)
+}
+
+test "NetIdMap never resolves a stale generation" {
+    let m = NetIdMap.new()
+    let id = core.NetId { raw: 17 }
+    let other = core.NetId { raw: 18 }
+    let old = core.EntityId { slot: 2, gen: 1 }
+    let fresh = core.EntityId { slot: 2, gen: 2 }
+    assert (try m.bind(core.NetId.invalid(), old)).err() == .Some(.InvalidNetId)
+    assert (try m.bind(id, core.EntityId.invalid())).err() == .Some(.InvalidEntity)
+    m.bind(id, old)?
+    assert m.lookup_entity(id) == .Some(old) && m.lookup_net(old) == .Some(id)
+    assert (try m.bind(id, fresh)).err() == .Some(.DuplicateNetId)
+    assert (try m.bind(other, fresh)).err() == .Some(.DuplicateEntity)
+    assert m.unbind(id) == .Some(old)
+    m.bind(other, fresh)?
+    assert m.lookup_net(old).is_none() && m.lookup_entity(id).is_none()
+    assert m.lookup_net(fresh) == .Some(other)
+    m.reset()
+    assert m.lookup_net(fresh).is_none() && m.lookup_entity(other).is_none()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_hash(s: NetSnapshot, value: f32) -> u64 fails { Error } {
+    hash_word(s.snapshot_hash(), quantize_mm(value)?.to_u64())
+}
+
+test "quantization clamps, rejects nonfinite values and warmed hashing allocates nothing" {
+    assert (try quantize_mm(std.f32.NAN)).err() == .Some(.NonFinite)
+    assert (try quantize_milli_unit(std.f32.NAN)).err() == .Some(.NonFinite)
+    assert quantize_mm(1.25)? == 1250 && quantize_mm(-1.25)? == -1250
+    assert dequantize_mm(-1250) == -1.25
+    assert quantize_mm(10000000.0)? == std.i32.MAX
+    assert quantize_mm(-10000000.0)? == std.i32.MIN
+    assert quantize_milli_unit(3.0)? == 1000 && quantize_milli_unit(-2.0)? == -1000
+    assert dequantize_milli_unit(500) == 0.5
+    let s = NetSnapshot.new(5, 6, [2], [body_state(3, -20)])?
+    assert s.snapshot_hash() == 0xd3f3650e8e60f6cc
+    let expected = hash_word(s.snapshot_hash(), 1250)
+    for _ in 0..64 { assert hot_hash(s, 1.25)? == expected }
+}
+
+test "history trims acknowledged inputs and replays only remaining ordered requests" {
+    let h = InputHistory.new(core.SeatId.local(), ConnEpoch { raw: 3 }, 3)
+    h.push(input_for(0, 1))?
+    h.push(input_for(0, 3))?
+    h.push(input_for(0, 4))?
+    assert (try h.push(input_for(0, 5))).err() == .Some(.QueueOverflow)
+    h.acknowledge(2)?
+    h.push(input_for(0, 5))?
+    let seqs: Vec<u32> = []
+    for input in h.unacknowledged() { seqs.push(input.seq) }
+    assert seqs == [3, 4, 5]
+    h.acknowledge(5)?
+    assert h.unacknowledged().is_empty()
+    assert (try h.push(input_for(0, 4))).err() == .Some(.InvalidSequence)
+    assert (try h.push(input_for(1, 6))).err() == .Some(.InvalidSeat)
+}
+
+test "prediction corrects beyond epsilon and preserves a decaying visual offset" {
+    let p = PredictionReconciler { epsilon: 2 }
+    let a = body_state(1, 15)
+    assert !p.reconcile(a, body_state(1, 13))?
+    assert p.reconcile(a, body_state(1, 10))?
+    assert p.correction_count == 1 && p.offset_x == 5.0
+    p.decay(500000)?
+    assert p.offset_x == 2.5
+    let b = a
+    b.vel_z += 3
+    assert p.reconcile(a, b)? && p.correction_count == 2
+    p.decay(0)?
+    assert p.offset_x == 0.0
+}
+
+test "ring interpolates delayed samples, wraps, rejects regressions and limits extrapolation" {
+    let ring = InterpolationBuffer.new(2, 2, 3)?
+    let a = body_state(3, 0)
+    let b = body_state(3, 100)
+    a.rot = 3100
+    b.rot = -3100
+    a.quat_w = 1000
+    b.quat_w = -1000
+    let id = a.net_id
+    assert ring.sample(id, 4).is_none()
+    ring.push(NetSnapshot.new(10, 1, [], [a])?)?
+    ring.push(NetSnapshot.new(20, 1, [], [b])?)?
+    assert (try ring.push(NetSnapshot.new(19, 1, [], [a])?)).err() == .Some(.TickRegression)
+    assert ring.sample(id, 0) == .Some(a)
+    let .Some(mid) = ring.sample(id, 17) else { fail Error.InvalidPacket }
+    assert mid.pos_x == 50 && mid.rot >= 3141 && mid.rot <= 3142 && mid.quat_w == 1000
+    let .Some(held) = ring.sample(id, 100) else { fail Error.InvalidPacket }
+    assert held.pos_x == 130 && ring.sample(id, 25) == .Some(held)
+    ring.push(NetSnapshot.new(30, 2, [], [a])?)?
+    assert ring.sample(id, 12) == .Some(b)
+    assert ring.sample(id, 27) == .Some(b)
+    assert ring.sample(id, 32) == .Some(a)
+}
+
+test "hierarchical observed diff isolates the first quantized divergence" {
+    let s = NetSnapshot.new(83, 4, [12], [body_state(90, 2), body_state(7, 8)])?
+    let a = WorldDigest.from_snapshot("Physics", "Bodies", s)?
+    s.ack_seq[0] = 15
+    let same = WorldDigest.from_snapshot("Physics", "Bodies", s)?
+    assert diff_world_digests("server", a, "client", same).is_none()
+    s.entities[1].vel_z = 5
+    let b = WorldDigest.from_snapshot("Physics", "Bodies", s)?
+    assert a.hash != b.hash && a.systems[0].hash != b.systems[0].hash
+    assert a.systems[0].pools[0].hash != b.systems[0].pools[0].hash
+    assert a.systems[0].pools[0].entities[0].hash == b.systems[0].pools[0].entities[0].hash
+    let .Some(d) = diff_world_digests("server", a, "client", b) else { fail Error.InvalidPacket }
+    assert d.evidence == .Observed && d.tick == 83 && d.revision == 4
+    assert d.system == "Physics" && d.pool == "Bodies" && d.net_id.raw == 90
+    assert d.field == "vel_z" && d.value_a == -2 && d.value_b == 5 && d.delta == 7
+    assert d.format() == "[Observed] tick=83 revision=4 | Physics / Bodies / net=90 / vel_z | server=-2 client=5 delta=7"
+    let missing = WorldDigest.from_snapshot("Physics", "Bodies", NetSnapshot.new(83, 4, [], [body_state(90, 2)])?)?
+    let .Some(diff) = diff_world_digests("server", a, "client", missing) else { fail Error.InvalidPacket }
+    assert diff.net_id.raw == 7 && diff.field == "present" && diff.delta == -1
+}
+
+priv fn hierarchy(s: NetSnapshot, reverse: bool) -> WorldDigest fails { Error } {
+    let empty = NetSnapshot { server_tick: s.server_tick, revision: s.revision }
+    let a = PoolDigest.from_snapshot("Actors", empty)?
+    let b = PoolDigest.from_snapshot("Bodies", s)?
+    let pools: Vec<PoolDigest> = if reverse { [b, a] } else { [a, b] }
+    let physics = SystemDigest.new("Physics", move pools)?
+    let gameplay = SystemDigest.new("Gameplay", [])?
+    let systems: Vec<SystemDigest> = if reverse { [physics, gameplay] } else { [gameplay, physics] }
+    WorldDigest.new(s.server_tick, s.revision, move systems)?
+}
+
+test "digest order is independent of system, pool and entity insertion" {
+    let s = NetSnapshot.new(10, 4, [], [body_state(5, 1), body_state(1, 1)])?
+    let a = hierarchy(s, false)?
+    let b = hierarchy(s, true)?
+    assert a.hash == b.hash
+    s.entities[0].flags = 8
+    s.entities[1].pos_x = 8
+    let changed = hierarchy(s, true)?
+    let .Some(d) = diff_world_digests("a", a, "b", changed) else { fail Error.InvalidPacket }
+    assert d.system == "Physics" && d.pool == "Bodies" && d.net_id.raw == 1 && d.field == "flags"
+}
