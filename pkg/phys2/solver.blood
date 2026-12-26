@@ -52,9 +52,13 @@ priv struct Softness {
     impulse_scale: f32
 }
 
+/// Tolerance for considering a speculative contact point to have closed its gap.
+priv const CONTACT_CLOSED_EPS: f32 = 1e-4
+
 priv fn make_soft(hertz: f32, zeta: f32, h: f32) -> Softness {
     if hertz <= 0.0 {
-        return Softness { bias_rate: 0.0, mass_scale: 0.0, impulse_scale: 0.0 }
+        // Hard, unbiased velocity constraint (consistent across 1-point and 2-point solvers).
+        return Softness { bias_rate: 0.0, mass_scale: 1.0, impulse_scale: 0.0 }
     }
     let omega = TWO_PI * hertz
     let a1 = 2.0 * zeta + h * omega
@@ -94,6 +98,10 @@ priv struct ContactRow {
     base_separation: f32
     /// Current substep signed separation (positive = gap, negative = overlap).
     sep: f32
+    /// Smallest separation reached during the tick (positive means the gap never closed).
+    min_sep: f32
+    /// Overlap left uncorrected before soft spring bias activates.
+    slop: f32
     im_a: f32
     ii_a: f32
     im_b: f32
@@ -116,7 +124,11 @@ priv struct ContactRow {
     vn0: f32
     /// Peak approach speed across the tick (for `Impact` event emission).
     approach_speed: f32
-    /// Peak normal impulse across substeps (gates restitution and feeds `Impact`).
+    /// Peak normal impulse applied during biased velocity solves (gates restitution).
+    compression_normal: f32
+    /// Cumulative restitution impulse applied this tick (for Box2D v3 allowance bound).
+    restitution_impulse: f32
+    /// Peak normal impulse across substeps (feeds `Impact` event reporting).
     peak_normal: f32
     /// Restitution impulse added by `restitution_pass` (for `Impact` reporting).
     restitution_applied: f32
@@ -176,9 +188,34 @@ priv fn finish_tick(mut w: World2D) {
     w.tick += 1
 }
 
+priv fn expand_bounds_for_sweep(bounds: Aabb2D, vx: f32, vy: f32, dt: f32, margin: f32) -> Aabb2D {
+    let dx = vx * dt
+    let dy = vy * dt
+    let min_x = std.f32.min(bounds.min_x, bounds.min_x + dx) - margin
+    let max_x = std.f32.max(bounds.max_x, bounds.max_x + dx) + margin
+    let min_y = std.f32.min(bounds.min_y, bounds.min_y + dy) - margin
+    let max_y = std.f32.max(bounds.max_y, bounds.max_y + dy) + margin
+    Aabb2D { min_x, min_y, max_x, max_y }
+}
+
 priv fn build_proxies(
     bodies: BodyRow.SoA
     colliders: ColliderRow.SoA
+    mut places: Vec<Placement>
+    mut proxies: Vec<Proxy2D>
+) {
+    build_proxies_swept(bodies, colliders, 0.0, 0.0, 0.0, 0.0, mut places, mut proxies)
+}
+
+/// Builds broadphase proxies inflated by each moving body's full-tick displacement plus
+/// the speculative contact envelope so once-per-tick broadphase catches fast collisions.
+priv fn build_proxies_swept(
+    bodies: BodyRow.SoA
+    colliders: ColliderRow.SoA
+    dt: f32
+    gx: f32
+    gy: f32
+    speculative: f32
     mut places: Vec<Placement>
     mut proxies: Vec<Proxy2D>
 ) {
@@ -190,8 +227,16 @@ priv fn build_proxies(
     for i in 0..n {
         let p = placement_of(b.pos_x[i], b.pos_y[i], b.angle[i])
         places.push(p)
+        let tight = placed_bounds(c.shape[i], p)
+        let bounds = if c.kind[i] == .Static || (dt == 0.0 && speculative == 0.0) {
+            tight
+        } else if c.kind[i] == .Dynamic {
+            expand_bounds_for_sweep(tight, b.vel_x[i] + gx * dt, b.vel_y[i] + gy * dt, dt, speculative)
+        } else {
+            expand_bounds_for_sweep(tight, b.vel_x[i], b.vel_y[i], dt, speculative)
+        }
         proxies.push(Proxy2D {
-            bounds: placed_bounds(c.shape[i], p)
+            bounds
             layer: c.layer[i]
             mask: c.mask[i]
             is_static: c.kind[i] == .Static
@@ -200,7 +245,18 @@ priv fn build_proxies(
 }
 
 priv fn find_pairs(mut w: World2D) {
-    build_proxies(w.bodies, w.colliders, mut w.scratch.places, mut w.scratch.proxies)
+    let dt = w.dt()
+    let speculative = SPECULATIVE_SLOP_SCALE * w.config.penetration_slop
+    build_proxies_swept(
+        w.bodies
+        w.colliders
+        dt
+        w.config.gravity_x
+        w.config.gravity_y
+        speculative
+        mut w.scratch.places
+        mut w.scratch.proxies
+    )
     broadphase_sap(w.scratch.proxies, mut w.scratch.sweep_order, mut w.scratch.pairs)
 }
 
@@ -243,11 +299,13 @@ priv fn run_tick(mut w: World2D, dt: f32, h: f32) {
     let tick = w.tick
     let substeps = config.substeps
     order_pairs(w.scratch.pairs, w.colliders, mut w.scratch.slot_pairs)
-    build_contacts(
+    let speculative = SPECULATIVE_SLOP_SCALE * config.penetration_slop
+    build_contacts_speculative(
         w.scratch.slot_pairs
         w.scratch.places
         w.colliders
         config.penetration_slop
+        speculative
         mut w.scratch.contacts
         mut w.scratch.links
     )
@@ -279,18 +337,22 @@ priv fn run_tick(mut w: World2D, dt: f32, h: f32) {
             h
         )
         update_contact_substep(w.scratch.deltas, mut w.scratch.contact_rows)
+        record_approach_speeds(w.bodies, mut w.scratch.contact_rows)
         warm_start_joints(mut w.bodies, w.scratch.joint_rows)
         warm_start_contacts(mut w.bodies, w.scratch.contact_rows)
         for _ in 0..config.velocity_iterations {
             solve_joints(mut w.bodies, mut w.scratch.joint_rows)
             solve_contacts(mut w.bodies, mut w.scratch.contact_rows, h, false)
         }
+        record_compression_impulses(mut w.scratch.contact_rows)
         integrate_deltas(mut w.bodies, mut w.scratch.deltas, h)
         if config.relax_iterations > 0 {
             update_contact_separation(w.scratch.deltas, mut w.scratch.contact_rows)
             for _ in 0..config.relax_iterations {
                 solve_contacts(mut w.bodies, mut w.scratch.contact_rows, h, true)
             }
+        } else {
+            update_contact_separation(w.scratch.deltas, mut w.scratch.contact_rows)
         }
         store_joints(mut w.joints, w.scratch.joint_rows, mut w.ledger, record, tick)
         store_contacts(mut w.scratch.contacts, mut w.scratch.contact_rows, mut w.ledger, record, tick, s + 1 == substeps)
@@ -410,6 +472,18 @@ priv fn build_contacts(
     mut contacts: Vec<ContactManifold2D>
     mut links: Vec<ContactLink>
 ) {
+    build_contacts_speculative(pairs, places, colliders, margin, 0.0, mut contacts, mut links)
+}
+
+priv fn build_contacts_speculative(
+    pairs: Vec<SlotPair>
+    places: Vec<Placement>
+    colliders: ColliderRow.SoA
+    margin: f32
+    speculative: f32
+    mut contacts: Vec<ContactManifold2D>
+    mut links: Vec<ContactLink>
+) {
     let c = colliders.view_of()
     for pair in pairs {
         let ia = pair.a.to_u64()
@@ -418,7 +492,7 @@ priv fn build_contacts(
         if !sensor && c.kind[ia] != .Dynamic && c.kind[ib] != .Dynamic {
             continue
         }
-        let raw = collide_shapes(c.shape[ia], places[ia], c.shape[ib], places[ib], margin)
+        let raw = collide_shapes_speculative(c.shape[ia], places[ia], c.shape[ib], places[ib], margin, speculative)
         if raw.count == 0 {
             continue
         }
@@ -757,6 +831,8 @@ priv fn prepare_contacts(
                 rby: anchor_by
                 base_separation
                 sep: s0
+                min_sep: s0
+                slop: config.penetration_slop
                 im_a
                 ii_a
                 im_b
@@ -773,6 +849,8 @@ priv fn prepare_contacts(
                 restitution
                 vn0
                 approach_speed: std.f32.max(0.0, -vn0)
+                compression_normal: 0.0
+                restitution_impulse: 0.0
                 peak_normal: 0.0
                 restitution_applied: 0.0
                 normal: p.normal_impulse
@@ -785,15 +863,43 @@ priv fn prepare_contacts(
     }
 }
 
-/// Updates only signed separation from post-integrate deltas, preserving the substep's
-/// lever arms (`rax/ray/rbx/rby`) so the causal ledger matches applied impulses exactly.
+/// Captures peak closing speed across substeps (after force integration, before warm start).
+priv fn record_approach_speeds(bodies: BodyRow.SoA, mut rows: Vec<ContactRow>) {
+    let b = bodies.view_of()
+    for r in mut rows {
+        let (vx, vy) = contact_velocity(b, r)
+        let vn = vx * r.nx + vy * r.ny
+        if vn < 0.0 {
+            r.approach_speed = std.f32.max(r.approach_speed, -vn)
+        }
+    }
+}
+
+/// Records peak normal impulse produced by the biased velocity solve (separate from
+/// speculative relaxation impulses).
+priv fn record_compression_impulses(mut rows: Vec<ContactRow>) {
+    for r in mut rows {
+        r.compression_normal = std.f32.max(r.compression_normal, r.normal)
+    }
+}
+
+/// Updates only signed separation from post-integrate deltas (including latest angular
+/// displacement via temporary rotated arms), preserving the substep's impulse lever arms
+/// (`rax/ray/rbx/rby`) so causal-ledger torque attribution stays exact.
 priv fn update_contact_separation(deltas: Vec<PoseDelta>, mut rows: Vec<ContactRow>) {
     for r in mut rows {
         let da = deltas[r.ia]
         let db = deltas[r.ib]
-        let dpx = (db.x + r.rbx) - (da.x + r.rax)
-        let dpy = (db.y + r.rby) - (da.y + r.ray)
+        let (sa, ca) = std.f32.sin_cos(da.angle)
+        let (sb, cb) = std.f32.sin_cos(db.angle)
+        let cur_rax = ca * r.anchor_ax - sa * r.anchor_ay
+        let cur_ray = sa * r.anchor_ax + ca * r.anchor_ay
+        let cur_rbx = cb * r.anchor_bx - sb * r.anchor_by
+        let cur_rby = sb * r.anchor_bx + cb * r.anchor_by
+        let dpx = (db.x + cur_rbx) - (da.x + cur_rax)
+        let dpy = (db.y + cur_rby) - (da.y + cur_ray)
         r.sep = r.base_separation + dpx * r.nx + dpy * r.ny
+        r.min_sep = std.f32.min(r.min_sep, r.sep)
     }
 }
 
@@ -816,6 +922,7 @@ priv fn update_contact_substep(deltas: Vec<PoseDelta>, mut rows: Vec<ContactRow>
         let dpx = (db.x + rbx) - (da.x + rax)
         let dpy = (db.y + rby) - (da.y + ray)
         r.sep = r.base_separation + dpx * r.nx + dpy * r.ny
+        r.min_sep = std.f32.min(r.min_sep, r.sep)
         let na = rax * r.ny - ray * r.nx
         let nb = rbx * r.ny - rby * r.nx
         let ta = rax * r.nx + ray * r.ny
@@ -882,13 +989,34 @@ priv fn solve_contacts(mut bodies: BodyRow.SoA, mut rows: Vec<ContactRow>, h: f3
     let at: u64 = 0
     while at < n {
         // Friction first, bounded by the normal impulses accumulated so far.
-        solve_friction(mut b, mut rows[at])
         if rows[at].paired {
-            solve_friction(mut b, mut rows[at + 1])
-            solve_normal_pair(mut b, mut rows, at, h, relax)
+            if relax {
+                let touch1 = rows[at].sep <= 0.0
+                let touch2 = rows[at + 1].sep <= 0.0
+                if touch1 {
+                    solve_friction(mut b, mut rows[at])
+                }
+                if touch2 {
+                    solve_friction(mut b, mut rows[at + 1])
+                }
+                if touch1 && touch2 {
+                    solve_normal_pair(mut b, mut rows, at, h, true)
+                } else if touch1 {
+                    solve_normal_row(mut b, mut rows[at], h, true)
+                } else if touch2 {
+                    solve_normal_row(mut b, mut rows[at + 1], h, true)
+                }
+            } else {
+                solve_friction(mut b, mut rows[at])
+                solve_friction(mut b, mut rows[at + 1])
+                solve_normal_pair(mut b, mut rows, at, h, false)
+            }
             at += 2
         } else {
-            solve_normal_row(mut b, mut rows[at], h, relax)
+            if !relax || rows[at].sep <= 0.0 {
+                solve_friction(mut b, mut rows[at])
+                solve_normal_row(mut b, mut rows[at], h, relax)
+            }
             at += 1
         }
     }
@@ -903,14 +1031,21 @@ priv fn contact_velocity(b: BodyRow.SoA.View, r: ContactRow) -> (f32, f32) {
 
 priv fn normal_bias(r: ContactRow, h: f32, relax: bool) -> (f32, f32, f32) {
     if relax {
-        let bias = if r.sep > 0.0 { r.sep / h } else { 0.0 }
-        (bias, 1.0, 0.0)
+        // Relax only removes post-move bounce energy on actually touching points; it never
+        // re-applies speculative braking across remaining gaps.
+        (0.0, 1.0, 0.0)
     } else if r.sep > 0.0 {
         // Speculative gap: may not close faster than the gap itself.
         (r.sep / h, 1.0, 0.0)
     } else {
-        // Soft constraint: mass-independent spring bias capped at `contact_speed`.
-        let bias = std.f32.max(r.mass_scale * r.bias_rate * r.sep, -r.contact_speed)
+        // Soft constraint: leave overlaps within `penetration_slop` uncorrected so resting
+        // contacts persist quietly; cap push-out speed at `contact_speed`.
+        let excess = r.sep + r.slop
+        let bias = if excess >= 0.0 {
+            0.0
+        } else {
+            std.f32.max(r.mass_scale * r.bias_rate * excess, -r.contact_speed)
+        }
         (bias, r.mass_scale, r.impulse_scale)
     }
 }
@@ -986,9 +1121,17 @@ priv fn solve_normal_pair(mut b: BodyRow.SoA.View, mut rows: Vec<ContactRow>, at
     apply_normal(mut b, mut rows[at + 1], x2)
 }
 
+priv fn is_restitution_armed(r: ContactRow, threshold: f32) -> bool {
+    r.restitution > 0.0
+        && r.min_sep <= CONTACT_CLOSED_EPS
+        && r.compression_normal > 0.0
+        && r.vn0 < -threshold
+}
+
 /// Separate post-substep restitution stage (Box2D v3 `b2_stageRestitution`). Evaluates bounce
-/// against pre-solve `vn0` captured before velocity iterations, gated on actual contact
-/// engagement (`peak_normal > 0`), so speculative gaps never silently delete restitution.
+/// against pre-solve `vn0` captured before velocity iterations, gated on actual gap closure
+/// (`min_sep <= CONTACT_CLOSED_EPS`) and biased compression impulse (`compression_normal > 0`)
+/// so still-separated speculative corners never bounce prematurely.
 priv fn restitution_pass(
     mut bodies: BodyRow.SoA
     contacts: Vec<ContactManifold2D>
@@ -1005,8 +1148,8 @@ priv fn restitution_pass(
         if rows[at].paired {
             let r1 = rows[at]
             let r2 = rows[at + 1]
-            let arm1 = r1.restitution > 0.0 && r1.peak_normal > 0.0 && r1.vn0 < -threshold
-            let arm2 = r2.restitution > 0.0 && r2.peak_normal > 0.0 && r2.vn0 < -threshold
+            let arm1 = is_restitution_armed(r1, threshold)
+            let arm2 = is_restitution_armed(r2, threshold)
             if arm1 && arm2 {
                 let (vx1, vy1) = contact_velocity(b, r1)
                 let (vx2, vy2) = contact_velocity(b, r2)
@@ -1034,8 +1177,10 @@ priv fn restitution_pass(
                             x2 = 0.0
                         }
                     }
-                    apply_restitution_impulse(mut b, contacts, mut rows[at], x1, mut ledger, record, tick)
-                    apply_restitution_impulse(mut b, contacts, mut rows[at + 1], x2, mut ledger, record, tick)
+                    let c1 = clamp_restitution_impulse(r1, x1, vx1 * r1.nx + vy1 * r1.ny)
+                    let c2 = clamp_restitution_impulse(r2, x2, vx2 * r2.nx + vy2 * r2.ny)
+                    apply_restitution_impulse(mut b, contacts, mut rows[at], c1, mut ledger, record, tick)
+                    apply_restitution_impulse(mut b, contacts, mut rows[at + 1], c2, mut ledger, record, tick)
                 } else {
                     restitution_single(mut b, contacts, mut rows[at], threshold, mut ledger, record, tick)
                     restitution_single(mut b, contacts, mut rows[at + 1], threshold, mut ledger, record, tick)
@@ -1053,6 +1198,17 @@ priv fn restitution_pass(
     }
 }
 
+/// Box2D v3 restitution energy allowance: ensures bounce impulse never exceeds the
+/// momentum transferred during impact compression plus remaining closing approach.
+priv fn clamp_restitution_impulse(r: ContactRow, raw: f32, vn: f32) -> f32 {
+    if raw <= 0.0 {
+        return 0.0
+    }
+    let approach = std.f32.max(0.0, -vn) * r.mass_n
+    let allowance = r.restitution * (r.compression_normal + approach) - r.restitution_impulse
+    std.f32.min(raw, approach + std.f32.max(allowance, 0.0))
+}
+
 priv fn restitution_single(
     mut b: BodyRow.SoA.View
     contacts: Vec<ContactManifold2D>
@@ -1062,12 +1218,13 @@ priv fn restitution_single(
     record: bool
     tick: u64
 ) {
-    if r.restitution <= 0.0 || r.peak_normal <= 0.0 || r.vn0 >= -threshold {
+    if !is_restitution_armed(r, threshold) {
         return
     }
     let (vx, vy) = contact_velocity(b, r)
     let vn = vx * r.nx + vy * r.ny
-    let j = std.f32.max(-r.mass_n * (vn + r.restitution * r.vn0), 0.0)
+    let raw = std.f32.max(-r.mass_n * (vn + r.restitution * r.vn0), 0.0)
+    let j = clamp_restitution_impulse(r, raw, vn)
     if j > 0.0 {
         apply_restitution_impulse(mut b, contacts, mut r, j, mut ledger, record, tick)
     }
@@ -1088,6 +1245,7 @@ priv fn apply_restitution_impulse(
     let px = r.nx * j
     let py = r.ny * j
     apply_contact_impulse(mut b, r, px, py)
+    r.restitution_impulse += j
     r.restitution_applied += j
     if record {
         let a = contacts[r.contact].body_a
@@ -1111,6 +1269,9 @@ priv fn store_contacts(
 ) {
     for r in mut rows {
         r.peak_normal = std.f32.max(r.peak_normal, r.normal)
+        if r.min_sep <= CONTACT_CLOSED_EPS {
+            r.compression_normal = std.f32.max(r.compression_normal, r.normal)
+        }
         if is_last {
             contacts[r.contact].points[r.point].normal_impulse = r.normal
             contacts[r.contact].points[r.point].tangent_impulse = r.tangent
