@@ -1,0 +1,686 @@
+// The Slice 4 animated character showcase: one skinned walker on a lit 3D stage.
+//
+// `CharacterDemo.step_tick` is the pure simulation step. It advances the motion machine, moves the
+// root by the distance the planted foot pushed back, and emits typed `MotionEvent`s. It never
+// touches audio. `CharacterAudio` consumes those events and turns them into transient-aligned
+// footsteps, bar-quantized music, and a ducked dialogue cue.
+namespace lab
+
+pub const CHARACTER_OBJECT_ID: u32 = 101
+pub const CHARACTER_NAME: str = "character_walker"
+pub const CHARACTER_TICK_HZ: u32 = 60
+pub const CHARACTER_SAMPLE_RATE: u32 = 48000
+/// One bar at this tempo is 100 ticks at 60 Hz, so section switches land on whole ticks.
+pub const CHARACTER_BPM: f64 = 144.0
+/// The first tick that advances under `Walk`; everything before it is pure `Idle`.
+pub const CHARACTER_WALK_TICK: u64 = 25
+/// After the music has switched section, so the duck is heard over the fuller mix.
+pub const CHARACTER_DIALOGUE_TICK: u64 = 130
+/// Skating speed that `--inject-slip` adds: 0.03 m per tick against a 0.02 m limit.
+pub const CHARACTER_SKATE_MPS: f32 = 1.8
+pub const CHARACTER_FOOT_L: u8 = 0
+pub const CHARACTER_FOOT_R: u8 = 1
+pub const CUE_WALK: str = "state.walk"
+pub const CUE_DIALOGUE: str = "dialogue.greeting"
+
+/// What the temporal analyzer follows.
+priv const TRACK_ROOT: str = "character_walker.root"
+priv const TRACK_FOOT_L: str = "character_walker.foot_l"
+priv const TRACK_FOOT_R: str = "character_walker.foot_r"
+
+priv const CLIP_IDLE: u64 = 0
+priv const CLIP_WALK: u64 = 1
+priv const WALK_CROSSFADE_S: f32 = 0.25
+/// The left leg is under the hips and the right is mid-swing here, so a character standing still
+/// steps off with the right foot and neither foot has to slide to its first stance.
+priv const WALK_START_PHASE: f32 = 0.25
+/// Measured on the asset: the left foot reaches its stance at phase 0 and the right at 0.533.
+/// Each foot stays planted through heel-off until the other lands.
+priv const WALK_PLANT_L: f32 = 0.0
+priv const WALK_PLANT_R: f32 = 0.53
+priv const LEDGER_CAPACITY: u64 = 1024
+priv const TRACE_CAPACITY: u64 = 4096
+/// The clips are baked at 30 fps, and interpolating between keys ripples a planted ankle by up to
+/// 1.2 mm a tick (0.072 m/s). Slower reversals than this are that ripple, not foot jitter.
+pub const BAKE_RIPPLE_MPS: f32 = 0.10
+
+@derive(Copy, Eq, Show)
+pub enum CharacterDemoError {
+    BadGlb
+    MissingSkin
+    MissingClip
+    MissingJoint
+    BadMotion { error: myaku_motion.Error }
+}
+
+@derive(Copy)
+pub enum StageShape {
+    Box { half: math.Vec3 }
+    Ball { radius: f32 }
+}
+
+priv const WALKWAY_ID: u32 = 2
+priv const STRIDE_MARK: str = "stride_mark"
+
+/// One static prop. Object IDs run from 1 in stage order; the painted marks share the walkway's.
+pub struct StageProp {
+    pub name: str
+    pub object_id: u32
+    pub shape: StageShape
+    pub position: math.Vec3
+    pub yaw: f32
+    pub material: surface.VisualMaterial
+}
+
+/// One foot, its ankle joint, and whether the clip wants it on the ground this tick.
+@derive(Copy, Eq)
+pub struct CharacterFoot {
+    pub foot_id: u8
+    pub joint: u64
+    pub planted: bool
+}
+
+pub struct CharacterDemo {
+    pub skeleton: myaku_motion.Skeleton
+    pub clips: Vec<myaku_motion.AnimClip>
+    pub machine: myaku_motion.MotionMachine
+    /// World-space joints, and `world * inverse bind` for the skinned vertex shader.
+    pub palette: myaku_motion.JointPalette
+    priv prev_palette: Option<myaku_motion.JointPalette>
+    priv pose: myaku_motion.LocalPose
+    priv pose_from: myaku_motion.LocalPose
+    priv pose_to: myaku_motion.LocalPose
+    pub entity: core.EntityId
+    pub feet: [CharacterFoot; 2]
+    pub root_pos: math.Vec3
+    pub root_step: math.Vec3
+    /// The root velocity the stance foot implied, before any injected skating.
+    pub target_root_vel: math.Vec3
+    pub tick: u64
+    /// Extra forward root speed that no foot accounts for. Zero unless a check injects a defect.
+    pub skate_mps: f32
+    /// This tick's events, in occurrence order.
+    pub events: Vec<myaku_motion.MotionEvent>
+    pub ledger: myaku_motion.MotionLedger
+    pub stage: Vec<StageProp>
+    /// Observers. They never feed back into the step, so checkpoints start them empty.
+    pub temporal: observe.TemporalAnalyzer
+    /// The last tick `temporal` accepted for each entity it follows.
+    priv last_tracked_tick: Map<str, u64>
+    pub trace: observe.TraceLog
+}
+
+priv fn planted_marker(phase: f32, foot: u8, joint: u64) -> myaku_motion.ClipMarker {
+    myaku_motion.ClipMarker { phase, kind: .FootPlant { foot_id: foot, joint_index: joint.to_u16() } }
+}
+
+priv fn lifted_marker(phase: f32, foot: u8, joint: u64) -> myaku_motion.ClipMarker {
+    myaku_motion.ClipMarker { phase, kind: .FootLift { foot_id: foot, joint_index: joint.to_u16() } }
+}
+
+priv fn load_clip(doc: gltf.Document, buffers: [Vec<u8>], name: str, skel: myaku_motion.Skeleton)
+    -> myaku_motion.AnimClip fails { CharacterDemoError } {
+    for i in 0..doc.animations.len() {
+        if doc.animations[i].name is .Some(n) && n == name {
+            return myaku_motion.AnimClip.from_gltf(doc, buffers, i, skel) catch { e => fail .BadMotion { error: e } }
+        }
+    }
+    fail .MissingClip
+}
+
+priv fn find_foot(skel: myaku_motion.Skeleton, name: str) -> u64 fails { CharacterDemoError } {
+    skel.find_joint(name) ?? fail .MissingJoint
+}
+
+/// Hydrates the walker from GLB bytes and stands it at the origin in the first `Idle` frame.
+pub fn CharacterDemo.from_glb(glb: [u8]) -> CharacterDemo fails { CharacterDemoError } {
+    let parsed = gltf.parse(glb) catch { _ => fail .BadGlb }
+    let buffers: Vec<Vec<u8>> = []
+    if parsed.blob is .Some(bin) {
+        buffers.push(bin.clone())
+    }
+    if parsed.document.skins.is_empty() {
+        fail .MissingSkin
+    }
+    let skeleton = myaku_motion.Skeleton.from_gltf(parsed.document, buffers, 0) catch { e => fail .BadMotion { error: e } }
+    let foot_l = find_foot(skeleton, "FootL")?
+    let foot_r = find_foot(skeleton, "FootR")?
+    let idle = load_clip(parsed.document, buffers, "Idle", skeleton)?
+    let walk = load_clip(parsed.document, buffers, "Walk", skeleton)?
+    walk.markers.push(planted_marker(WALK_PLANT_L, CHARACTER_FOOT_L, foot_l))
+    walk.markers.push(lifted_marker(WALK_PLANT_R, CHARACTER_FOOT_L, foot_l))
+    walk.markers.push(planted_marker(WALK_PLANT_R, CHARACTER_FOOT_R, foot_r))
+    walk.markers.push(lifted_marker(WALK_PLANT_L, CHARACTER_FOOT_R, foot_r))
+
+    let machine = myaku_motion.MotionMachine.new(.Idle, [
+        myaku_motion.MotionStateBinding { state: .Idle, clip_index: CLIP_IDLE, looping: true, default_speed: 1.0 }
+        myaku_motion.MotionStateBinding { state: .Walk, clip_index: CLIP_WALK, looping: true, default_speed: 1.0 }
+    ])
+    let palette = myaku_motion.JointPalette.from_skeleton(skeleton)
+    let trace = observe.TraceLog.new(TRACE_CAPACITY)
+    trace.record(observe.TraceEntry.new(0, CHARACTER_NAME, .Provenance, .Structural,
+        "GLB ${glb.len()} bytes: ${skeleton.joint_count()} joints, clips Idle ${observe.format_fixed3(idle.duration_s)} s and Walk ${observe.format_fixed3(walk.duration_s)} s, ${walk.markers.len()} authored foot markers"))
+    let d = CharacterDemo {
+        machine: move machine
+        palette: move palette
+        prev_palette: .Some(myaku_motion.JointPalette.from_skeleton(skeleton))
+        pose: myaku_motion.LocalPose.from_skeleton(skeleton)
+        pose_from: myaku_motion.LocalPose.from_skeleton(skeleton)
+        pose_to: myaku_motion.LocalPose.from_skeleton(skeleton)
+        skeleton: move skeleton
+        clips: [move idle, move walk]
+        entity: core.EntityId { slot: CHARACTER_OBJECT_ID, gen: 0 }
+        feet: [
+            CharacterFoot { foot_id: CHARACTER_FOOT_L, joint: foot_l, planted: true }
+            CharacterFoot { foot_id: CHARACTER_FOOT_R, joint: foot_r, planted: true }
+        ]
+        root_pos: math.Vec3.ZERO
+        root_step: math.Vec3.ZERO
+        target_root_vel: math.Vec3.ZERO
+        tick: 0
+        skate_mps: 0.0
+        events: []
+        ledger: myaku_motion.MotionLedger.new(LEDGER_CAPACITY)
+        stage: build_stage()
+        temporal: new_character_analyzer()
+        last_tracked_tick: Map.new()
+        trace: move trace
+    }
+    d.machine.evaluate(d.skeleton, d.clips, mut d.pose_from, mut d.pose_to, mut d.pose)
+    myaku_motion.compute_palette(d.skeleton, d.pose, math.Mat4.IDENTITY, mut d.palette)
+    d.record_evidence(1.0 / CHARACTER_TICK_HZ.to_f32())
+    d
+}
+
+priv fn new_character_analyzer() -> observe.TemporalAnalyzer {
+    observe.TemporalAnalyzer.new(observe.TemporalThresholds { osc_min_speed: BAKE_RIPPLE_MPS })
+}
+
+priv fn state_label(s: myaku_motion.MotionStateKind) -> str {
+    match s {
+        .Idle => "Idle"
+        .Walk => "Walk"
+        _ => "Other"
+    }
+}
+
+pub fn CharacterDemo.state_name(d: CharacterDemo) -> str { state_label(d.machine.current_state) }
+
+/// Crossfades into `Walk` from its passing pose instead of its first frame.
+priv fn begin_walk(mut d: CharacterDemo) {
+    if !d.machine.transition_ease(.Walk, WALK_CROSSFADE_S, .Smoothstep) {
+        return
+    }
+    let start_s = WALK_START_PHASE * d.clips[CLIP_WALK].duration_s
+    d.machine.active_layer.time_s = start_s
+    d.machine.crossfade.to_time_s = start_s
+    d.machine.phase = WALK_START_PHASE
+    d.machine.prev_phase = WALK_START_PHASE
+    d.machine.just_started = false
+}
+
+priv fn foot_wanted(d: CharacterDemo, foot: CharacterFoot) -> bool {
+    match d.machine.current_state {
+        .Walk => myaku_motion.foot_planted_at_phase(d.clips[CLIP_WALK], foot.foot_id, d.machine.phase)
+        _ => true
+    }
+}
+
+/// The foot that carries the body from the last tick into this one: the one planted in both, or
+/// the one leaving the ground when the feet trade places.
+priv fn stance_foot(d: CharacterDemo, wanted: [bool; 2]) -> Option<u64> {
+    if d.machine.current_state != .Walk {
+        return .None
+    }
+    for i in 0..2u64 {
+        if d.feet[i].planted && wanted[i] {
+            return .Some(i)
+        }
+    }
+    for i in 0..2u64 {
+        if d.feet[i].planted {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Poses the character for the next tick. The walk clip is in place, so the root moves by exactly
+/// what the stance foot moved backwards, which leaves that foot still in the world.
+@budget(max_heap_allocs: 0)
+priv fn advance_pose(mut d: CharacterDemo, dt_s: f32) {
+    d.machine.advance(d.clips, dt_s)
+    d.machine.evaluate(d.skeleton, d.clips, mut d.pose_from, mut d.pose_to, mut d.pose)
+    let wanted: [bool; 2] = [foot_wanted(d, d.feet[0]), foot_wanted(d, d.feet[1])]
+
+    // The oldest palette's storage becomes this tick's, so the swap allocates nothing.
+    if std.mem.replace(mut d.prev_palette, .None) is .Some(spare) {
+        d.prev_palette = .Some(std.mem.replace(mut d.palette, move spare))
+    }
+    myaku_motion.compute_palette(d.skeleton, d.pose, math.Mat4.from_translation(d.root_pos), mut d.palette)
+    let step = math.Vec3.ZERO
+    if stance_foot(d, wanted) is .Some(i) && d.prev_palette is .Some(before) {
+        let moved = d.palette.joint_position(d.feet[i].joint).sub(before.joint_position(d.feet[i].joint))
+        step = math.Vec3.new(-moved.x, 0.0, -moved.z)
+    }
+    d.target_root_vel = if dt_s > 0.0 { step.scale(1.0 / dt_s) } else { math.Vec3.ZERO }
+    if d.machine.current_state == .Walk {
+        step.z += d.skate_mps * dt_s
+    }
+    d.root_step = step
+    d.root_pos = d.root_pos.add(step)
+    myaku_motion.compute_palette(d.skeleton, d.pose, math.Mat4.from_translation(d.root_pos), mut d.palette)
+    for i in 0..2u64 {
+        d.feet[i].planted = wanted[i]
+    }
+}
+
+/// One fixed tick: `Idle` until `CHARACTER_WALK_TICK`, then `Walk`. Replaces `events`.
+pub fn CharacterDemo.step_tick(mut d: CharacterDemo, dt_s: f32) {
+    let dt = if std.f32.is_finite(dt_s) && dt_s > 0.0 { dt_s } else { 0.0 }
+    d.events.clear()
+    d.tick += 1
+    let seq: u32 = 0
+    let was_planted: [bool; 2] = [d.feet[0].planted, d.feet[1].planted]
+    let started = d.tick == CHARACTER_WALK_TICK
+    if started {
+        begin_walk(mut d)
+        push_cue(mut d, CUE_WALK, mut seq)
+    }
+    if d.tick == CHARACTER_DIALOGUE_TICK {
+        push_cue(mut d, CUE_DIALOGUE, mut seq)
+    }
+    advance_pose(mut d, dt)
+    if started {
+        // Entering the clip mid-cycle skips the marker that would have lifted this foot.
+        for i in 0..2u64 {
+            if was_planted[i] && !d.feet[i].planted {
+                d.events.push(myaku_motion.MotionEvent {
+                    id: core.EventOccurrenceId { tick: d.tick, seq }, entity: d.entity, tick: d.tick
+                    kind: .FootLifted { foot_id: d.feet[i].foot_id, joint_index: d.feet[i].joint.to_u16() }
+                })
+                seq += 1
+            }
+        }
+    }
+    myaku_motion.collect_machine_phase_events(d.machine, d.clips, d.entity, d.palette, d.prev_palette, dt, mut seq, mut d.events)
+    d.record_evidence(dt)
+}
+
+/// Runs `ticks` steps at the fixed rate.
+pub fn CharacterDemo.run(mut d: CharacterDemo, ticks: u64) {
+    for _ in 0..ticks {
+        d.step_tick(1.0 / CHARACTER_TICK_HZ.to_f32())
+    }
+}
+
+priv fn push_cue(mut d: CharacterDemo, tag: str, mut seq: u32) {
+    d.events.push(myaku_motion.MotionEvent {
+        id: core.EventOccurrenceId { tick: d.tick, seq }, entity: d.entity, tick: d.tick
+        kind: .CueTriggered { tag: tag.clone() }
+    })
+    seq += 1
+}
+
+pub fn CharacterDemo.foot_position(d: CharacterDemo, foot: u64) -> math.Vec3 {
+    d.palette.joint_position(d.feet[foot].joint)
+}
+
+/// Shows the analyzer where `name` is now. A sample it refuses is not coverage, so only an accepted
+/// one moves the name's last tracked tick.
+priv fn track(mut d: CharacterDemo, name: str, dt_s: f32, at: math.Vec3) {
+    let found = d.temporal.observe(observe.TrackedSample.new(name, d.tick, dt_s, at.x, at.y, at.z, 1.0, true))
+    if found > 0 {
+        let last = d.temporal.findings[d.temporal.findings.len() - 1].kind
+        if last == .NonFinite || last == .DuplicateSample {
+            return
+        }
+    }
+    d.last_tracked_tick.insert(name.clone(), d.tick)
+}
+
+/// How many entities the temporal analyzer has followed up to exactly this tick. The root and both
+/// feet make three. An analyzer that was swapped out holds fewer tracks than were recorded, and
+/// then nothing counts.
+pub fn CharacterDemo.tracked_entities_at_final_tick(d: CharacterDemo) -> u64 {
+    if !d.temporal.format().starts_with("temporal: ${d.last_tracked_tick.len()} entities,") {
+        return 0
+    }
+    let out: u64 = 0
+    for name in [TRACK_ROOT, TRACK_FOOT_L, TRACK_FOOT_R] {
+        if d.last_tracked_tick.lookup(name) == .Some(d.tick) { out += 1 }
+    }
+    out
+}
+
+/// How many tick-to-tick movements of a planted `foot_id` the ledger holds, which is what the
+/// foot-slip rule judges.
+pub fn CharacterDemo.stance_samples(d: CharacterDemo, foot_id: u8) -> u64 {
+    let out: u64 = 0
+    for age in 1..d.ledger.len() {
+        if d.ledger.get_recent(age) is .Some(before) && d.ledger.get_recent(age - 1) is .Some(after) {
+            for s in myaku_motion.measure_planted_foot_slip(before, after) {
+                if s.foot_id == foot_id { out += 1 }
+            }
+        }
+    }
+    out
+}
+
+priv fn format_vec3(v: math.Vec3) -> str {
+    "(${observe.format_fixed3(v.x)}, ${observe.format_fixed3(v.y)}, ${observe.format_fixed3(v.z)})"
+}
+
+priv fn CharacterDemo.record_evidence(mut d: CharacterDemo, dt_s: f32) {
+    let feet = Vec.with_capacity<myaku_motion.FootState>(2)
+    for i in 0..2u64 {
+        let pos = d.foot_position(i)
+        let speed: f32 = if d.tick > 0 && dt_s > 0.0 && d.prev_palette is .Some(before) {
+            pos.sub(before.joint_position(d.feet[i].joint)).length() / dt_s
+        } else {
+            0.0
+        }
+        feet.push(myaku_motion.FootState {
+            foot_id: d.feet[i].foot_id, joint_index: d.feet[i].joint.to_u16(), planted: d.feet[i].planted
+            world_pos: pos, speed
+        })
+        track(mut d, if i == 0 { TRACK_FOOT_L } else { TRACK_FOOT_R }, dt_s, pos)
+    }
+    let root = d.root_pos
+    track(mut d, TRACK_ROOT, dt_s, root)
+    d.ledger.record(myaku_motion.LedgerRecord {
+        tick: d.tick, dt_s, entity: d.entity
+        clip_index: d.machine.active_layer.clip_index
+        phase: d.machine.phase
+        outgoing_clip_index: d.machine.outgoing_layer.clip_index
+        blend_weight: d.machine.crossfade.weight
+        target_root_vel: d.target_root_vel
+        active_hit_windows: []
+        root_pos: root
+        root_displacement: d.root_step
+        feet: move feet
+    })
+    for ev in d.events {
+        let (dimension, summary): (observe.TraceDimension, str) = match ev.kind {
+            .FootContact { foot_id, world_x, world_y, world_z, .. } => (.Execution,
+                "event #${ev.id.seq} foot $foot_id contact at ${format_vec3(math.Vec3.new(world_x, world_y, world_z))}")
+            .FootLifted { foot_id, .. } => (.Execution, "event #${ev.id.seq} foot $foot_id lifted")
+            .CueTriggered { tag } => (.Intent, "event #${ev.id.seq} cue $tag")
+            .HitWindowActive { tag } => (.Intent, "event #${ev.id.seq} hit window $tag opened")
+            .HitWindowEnded { tag } => (.Intent, "event #${ev.id.seq} hit window $tag closed")
+        }
+        d.trace.record(observe.TraceEntry.new(d.tick, CHARACTER_NAME, dimension, .Observed, summary))
+    }
+    let planted = if d.feet[0].planted && d.feet[1].planted { "both feet" } else if d.feet[0].planted { "left foot" } else { "right foot" }
+    d.trace.record(observe.TraceEntry.new(d.tick, CHARACTER_NAME, .Intent, .Observed,
+        "${d.state_name()} phase ${observe.format_fixed3(d.machine.phase)} blend ${observe.format_fixed3(d.machine.crossfade.weight)} plants $planted, root velocity ${format_vec3(d.target_root_vel)} m/s"))
+    d.trace.record(observe.TraceEntry.new(d.tick, CHARACTER_NAME, .Execution, .Observed,
+        "root ${format_vec3(root)} moved ${format_vec3(d.root_step)} m"))
+}
+
+/// An independent copy of the simulation. The trace and the temporal analyzer watch the step
+/// without feeding it, so the copy starts both empty and observes from its own first tick.
+pub fn CharacterDemo.clone_checkpoint(d: CharacterDemo) -> CharacterDemo {
+    let ledger = myaku_motion.MotionLedger.new(d.ledger.capacity())
+    let n = d.ledger.len()
+    for i in 0..n {
+        if d.ledger.get_recent(n - 1 - i) is .Some(rec) {
+            ledger.record(move rec)
+        }
+    }
+    CharacterDemo {
+        skeleton: d.skeleton.clone()
+        clips: d.clips.clone()
+        machine: d.machine.clone_checkpoint()
+        palette: d.palette.clone_palette()
+        prev_palette: if d.prev_palette is .Some(p) { .Some(p.clone_palette()) } else { .None }
+        pose: d.pose.clone_pose()
+        pose_from: d.pose_from.clone_pose()
+        pose_to: d.pose_to.clone_pose()
+        entity: d.entity
+        feet: d.feet
+        root_pos: d.root_pos
+        root_step: d.root_step
+        target_root_vel: d.target_root_vel
+        tick: d.tick
+        skate_mps: d.skate_mps
+        events: d.events.clone()
+        ledger: move ledger
+        stage: d.stage.clone()
+        temporal: new_character_analyzer()
+        last_tracked_tick: Map.new()
+        trace: observe.TraceLog.new(d.trace.capacity())
+    }
+}
+
+/// Covers everything the next step reads, plus the skin matrices the renderer is given.
+pub fn CharacterDemo.state_hash(d: CharacterDemo) -> u64 {
+    let h = d.machine.state_hash()
+    h = hash3d_u64(h, d.tick)
+    h = hash3d_vec3(h, d.root_pos)
+    h = hash3d_vec3(h, d.root_step)
+    h = hash3d_vec3(h, d.target_root_vel)
+    h = hash3d_f32(h, d.skate_mps)
+    for foot in d.feet {
+        h = hash3d_u64(h, if foot.planted { 1 } else { 0 })
+    }
+    for m in d.palette.skin_matrices {
+        for c in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] {
+            h = hash3d_f32(hash3d_vec3(h, math.Vec3.new(c.x, c.y, c.z)), c.w)
+        }
+    }
+    hash3d_u64(h, d.events.len())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Presentation: audio
+
+/// The character's ears: consumes `MotionEvent`s and owns every sound they cause.
+pub struct CharacterAudio {
+    pub engine: myaku_audio.AudioEngine
+    pub ground: myaku_audio.SurfaceMaterial
+    pub footsteps_scheduled: u64
+    /// Absolute frame each footstep's transient lands on.
+    pub transient_frames: Vec<u64>
+    /// The frame the music was told to switch section at.
+    pub switch_frame: Option<u64>
+    /// The smallest ducker gain reached.
+    pub min_duck_gain: f32
+    pub frames: u64
+}
+
+/// How long after a contact its transient lands. The stone clip takes 36 ms to reach its peak, so
+/// this is the shortest round lead that plays the whole attack.
+pub const FOOTSTEP_LEAD_MS: f32 = 40.0
+priv const SECTION_ACTIVE: u64 = 1
+/// Bus gains that bring the four-second demo mix to -16 LUFS.
+priv const CHARACTER_MUSIC_GAIN: f32 = 0.7
+priv const CHARACTER_SFX_GAIN: f32 = 0.7
+
+/// `explore` plays from frame 0, with `active` ready for the walk.
+pub fn CharacterAudio.new() -> CharacterAudio {
+    let explore = myaku_audio.synthesize_adaptive_section(CHARACTER_SAMPLE_RATE, CHARACTER_BPM, 2, 110.0, 0)
+    let active = myaku_audio.synthesize_adaptive_section(CHARACTER_SAMPLE_RATE, CHARACTER_BPM, 2, 110.0, 1)
+    active.name = "active"
+    let music = myaku_audio.MusicTransport.new(CHARACTER_SAMPLE_RATE, CHARACTER_BPM, [move explore, move active])
+    music.set_intensity(0.3, 0.0)
+    let engine = myaku_audio.AudioEngine.new(CHARACTER_SAMPLE_RATE)
+    let _ = engine.attach_music(move music)
+    engine.attach_footsteps()
+    engine.set_bus_gain(.Music, CHARACTER_MUSIC_GAIN)
+    engine.set_bus_gain(.Sfx, CHARACTER_SFX_GAIN)
+    CharacterAudio {
+        engine: move engine, ground: .Stone, footsteps_scheduled: 0, transient_frames: []
+        switch_frame: .None, min_duck_gain: 1.0, frames: 0
+    }
+}
+
+/// Interleaved stereo samples in one tick.
+pub fn CharacterAudio.block_samples() -> u64 { (CHARACTER_SAMPLE_RATE / CHARACTER_TICK_HZ * 2).to_u64() }
+
+/// Turns `d`'s events for this tick into sound, then renders the tick's block. What it did goes in
+/// the trace as Presentation.
+pub fn CharacterAudio.present_tick(mut a: CharacterAudio, mut d: CharacterDemo, mut block: [f32]) {
+    let notes: Vec<str> = []
+    for ev in d.events {
+        match ev.kind {
+            .FootContact { foot_id, .. } => {
+                let pan: f32 = if foot_id == CHARACTER_FOOT_L { -0.2 } else { 0.2 }
+                if a.engine.schedule_footstep(a.ground, FOOTSTEP_LEAD_MS, 0.7, pan) is .Some(s) {
+                    let offset = (s.transient_offset_s.to_f64() * CHARACTER_SAMPLE_RATE.to_f64() + 0.5).to_u64()
+                    let at = a.frames + s.delay_frames + offset - s.skip_frames
+                    a.footsteps_scheduled += 1
+                    a.transient_frames.push(at)
+                    notes.push("event #${ev.id.seq} footstep $foot_id: clip ${s.clip_index} starts in ${s.delay_frames} frames, transient at frame $at")
+                }
+            }
+            .CueTriggered { tag } => {
+                if tag == CUE_WALK {
+                    a.engine.request_music_section(SECTION_ACTIVE, .NextBar)
+                    a.engine.music.set_intensity(1.0, 1200.0)
+                    a.switch_frame = .Some(a.engine.music.switch_at_frame)
+                    notes.push("event #${ev.id.seq} music explore -> active at the bar on frame ${a.engine.music.switch_at_frame}")
+                } else if tag == CUE_DIALOGUE {
+                    a.engine.trigger_clip_on_bus(0, 0.6, 0.0, .Dialogue)
+                    notes.push("event #${ev.id.seq} dialogue cue ducks the music")
+                }
+            }
+            _ => {}
+        }
+    }
+    for note in notes {
+        d.trace.record(observe.TraceEntry.new(d.tick, CHARACTER_NAME, .Presentation, .Observed, note))
+    }
+    a.engine.render_block_into(mut block)
+    a.min_duck_gain = std.num.min(a.min_duck_gain, a.engine.current_ducker_gain())
+    a.frames += block.len() / 2
+}
+
+/// Steps `d` for `ticks` and returns everything it sounded like.
+pub fn CharacterAudio.render_run(mut a: CharacterAudio, mut d: CharacterDemo, ticks: u64) -> Vec<f32> {
+    let block: Vec<f32> = Vec.filled(CharacterAudio.block_samples(), 0.0)
+    let pcm = Vec.with_capacity<f32>(block.len() * ticks)
+    for _ in 0..ticks {
+        d.step_tick(1.0 / CHARACTER_TICK_HZ.to_f32())
+        a.present_tick(mut d, mut block)
+        for s in block {
+            pcm.push(s)
+        }
+    }
+    pcm
+}
+
+// ---------------------------------------------------------------------------------------------
+// Presentation: stage and draw items
+
+priv fn matte(slug: str, r: f32, g: f32, b: f32, metallic: f32, roughness: f32) -> surface.VisualMaterial {
+    surface.VisualMaterial {
+        slug: slug.clone(), shading: .Lit, base_r: r, base_g: g, base_b: b, opacity: 1.0, metallic, roughness
+        emissive_r: 0.0, emissive_g: 0.0, emissive_b: 0.0, double_sided: false, approximation_warnings: []
+    }
+}
+
+priv fn add_prop(mut stage: Vec<StageProp>, name: str, shape: StageShape, x: f32, y: f32, z: f32, yaw: f32, material: surface.VisualMaterial) {
+    stage.push(StageProp {
+        name: name.clone(), object_id: if name == STRIDE_MARK { WALKWAY_ID } else { (stage.len() + 1).to_u32() }, shape
+        position: math.Vec3.new(x, y, z), yaw, material: material.clone()
+    })
+}
+
+priv fn cuboid(hx: f32, hy: f32, hz: f32) -> StageShape { .Box { half: math.Vec3.new(hx, hy, hz) } }
+
+/// A studio floor with a raised walkway along +Z. The walkway's top is y = 0, where the feet are.
+priv fn build_stage() -> Vec<StageProp> {
+    let floor = matte("studio_floor", 0.040, 0.044, 0.054, 0.0, 0.95)
+    let walkway = matte("walkway", 0.23, 0.21, 0.18, 0.0, 0.85)
+    let mark = matte("stride_mark", 0.80, 0.36, 0.06, 0.0, 0.70)
+    let catalog = surface.Registry.default_catalog()
+    let oak = catalog.resolve_or_default("surface.oak").visual
+    let steel = catalog.resolve_or_default("surface.brushed_steel").visual
+    let felt = catalog.resolve_or_default("surface.felt").visual
+    // Yaws keep every box face well off parallel to the sun, where a shadow map streaks.
+    let stage: Vec<StageProp> = []
+    add_prop(mut stage, "studio_floor", cuboid(40.0, 0.10, 60.0), 0.0, -0.16, 14.0, 0.0, floor)
+    add_prop(mut stage, "walkway", cuboid(0.85, 0.03, 20.0), 0.0, -0.03, 14.0, 0.0, walkway)
+    add_prop(mut stage, "crate_large", cuboid(0.42, 0.42, 0.42), 1.95, 0.36, -2.70, 0.30, oak)
+    add_prop(mut stage, "crate_small", cuboid(0.26, 0.26, 0.26), 1.90, 1.04, -2.74, 0.02, oak)
+    add_prop(mut stage, "steel_ball", .Ball { radius: 0.30 }, 2.90, 0.24, 1.15, 0.0, steel)
+    add_prop(mut stage, "felt_block", cuboid(0.36, 0.24, 0.36), 3.60, 0.18, -0.35, 0.12, felt)
+    // Marks every metre show how far the character travels, and that a planted foot stays put.
+    for i in 0..12u64 {
+        add_prop(mut stage, STRIDE_MARK, cuboid(0.10, 0.004, 0.02), 0.72, 0.0, i.to_f32() - 1.0, 0.0, mark)
+    }
+    stage
+}
+
+/// The objects a view should show: the character, plus every prop whose centre is in frame. The
+/// floor and walkway run past every edge, so they always count.
+pub fn CharacterDemo.objects_in_view(d: CharacterDemo, cam: draw.Camera3D) -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = [(CHARACTER_OBJECT_ID, CHARACTER_NAME.clone())]
+    let vp = cam.view_proj_matrix()
+    for p in d.stage {
+        if p.name == STRIDE_MARK {
+            continue
+        }
+        let c = vp.mul_vec4(math.Vec4 { x: p.position.x, y: p.position.y, z: p.position.z, w: 1.0 })
+        let centred = c.w > 0.0 && std.f32.abs(c.x) < c.w && std.f32.abs(c.y) < c.w
+        if centred || p.object_id <= WALKWAY_ID {
+            out.push((p.object_id, p.name.clone()))
+        }
+    }
+    out
+}
+
+/// One mesh per prop, in stage order.
+pub fn CharacterDemo.stage_meshes(d: CharacterDemo) -> Vec<draw.MeshData3D> {
+    let out: Vec<draw.MeshData3D> = []
+    for p in d.stage {
+        out.push(match p.shape {
+            .Box { half } => draw.MeshData3D.box(half.x, half.y, half.z)
+            .Ball { radius } => draw.MeshData3D.sphere(radius, 48, 24)
+        })
+    }
+    out
+}
+
+/// `first_mesh` is the renderer index of the first `stage_meshes` upload.
+pub fn CharacterDemo.stage_items(d: CharacterDemo, first_mesh: u64) -> Vec<draw.Item3D> {
+    let out: Vec<draw.Item3D> = []
+    for i in 0..d.stage.len() {
+        let p = d.stage[i]
+        out.push(draw.Item3D {
+            mesh_index: first_mesh + i
+            model: math.Mat4.from_translation(p.position).mul(math.Mat4.from_rotation_y(p.yaw))
+            material: p.material.clone(), casts_shadow: true, object_id: p.object_id
+        })
+    }
+    out
+}
+
+/// The palette is already in world space, so the model matrix is the identity.
+pub fn CharacterDemo.skinned_item(d: CharacterDemo, mesh_index: u64, material: surface.VisualMaterial) -> draw.SkinnedItem3D {
+    draw.SkinnedItem3D {
+        mesh_index, model: math.Mat4.IDENTITY, joint_matrices: d.palette.skin_matrices.clone()
+        material: material.clone(), casts_shadow: true, object_id: CHARACTER_OBJECT_ID
+    }
+}
+
+/// A three-quarter view that follows the character down the walkway, which runs left to right.
+pub fn CharacterDemo.camera(d: CharacterDemo, viewport_w: f32, viewport_h: f32) -> draw.Camera3D {
+    draw.Camera3D {
+        target: math.Vec3.new(0.0, 0.86, d.root_pos.z)
+        yaw: -0.92, pitch: 0.17, distance: 4.1, fov_y_rad: 0.60, near_plane: 0.1, far_plane: 60.0
+        viewport_w, viewport_h
+    }
+}
+
+/// Warm key light from the camera's left, cool sky fill, and a shadow map tight enough to
+/// resolve millimetres (7.2 m over 1024 texels).
+pub fn CharacterDemo.lights(_d: CharacterDemo) -> draw.LightRig3D {
+    draw.LightRig3D {
+        sun_dir: math.Vec3.new(-0.70, 0.84, -0.22)
+        sun_color: [1.0, 0.90, 0.76], sun_intensity: 1.45
+        shadow_strength: 0.88, shadow_half_extent: 3.6
+        sky_color: [0.34, 0.40, 0.52], ground_color: [0.13, 0.11, 0.10]
+    }
+}
