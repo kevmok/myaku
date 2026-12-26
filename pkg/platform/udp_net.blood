@@ -1,0 +1,379 @@
+// Non-blocking UDP NetTransport over std.sys.Net (works with both Net.Live and std.sim.SimNet).
+//
+// Each UDP datagram carries a 12-byte little-endian envelope before the caller payload:
+//   [0..2]  magic   = "MY" (0x4D, 0x59)
+//   [2]     version = 1
+//   [3]     flags   = 0
+//   [4..8]  src_peer (u32 LE)
+//   [8..12] src_epoch (u32 LE)
+//
+// Stripping the envelope on receive keeps inner payloads byte-identical to myaku_net.WireWriter
+// and myaku_net.WireReader frames (up to the full MAX_PACKET_BYTES = 1400 bytes) while letting
+// receivers drop stale datagrams that sat in the OS socket buffer across disconnect/reconnect.
+namespace platform
+
+pub const MAX_UDP_INBOX: u64 = 256
+pub const UDP_ENVELOPE_BYTES: u64 = 12
+pub const UDP_ENVELOPE_VERSION: u8 = 1
+
+priv const UDP_MAGIC_0: u8 = 0x4D
+priv const UDP_MAGIC_1: u8 = 0x59
+priv const MAX_UDP_WIRE_BYTES: u64 = myaku_net.MAX_PACKET_BYTES.to_u64() + UDP_ENVELOPE_BYTES
+
+@derive(Copy)
+pub struct UdpPeerEndpoint {
+    pub peer: myaku_net.PeerId
+    pub addr: std.sys.SocketAddr
+    pub epoch: myaku_net.ConnEpoch = myaku_net.ConnEpoch { raw: 1 }
+    pub connected: bool = true
+}
+
+@derive(Copy)
+priv struct UdpEnvelope {
+    src_peer: myaku_net.PeerId
+    src_epoch: myaku_net.ConnEpoch
+}
+
+priv fn socket_addr_eq(a: std.sys.SocketAddr, b: std.sys.SocketAddr) -> bool {
+    match a {
+        .V4 { ip: ip_a, port: port_a } => match b {
+            .V4 { ip: ip_b, port: port_b } => port_a == port_b && ip_a.bits() == ip_b.bits()
+            .V6 { .. } => false
+        }
+        .V6 { ip: ip_a, port: port_a, scope_id: scope_a } => match b {
+            .V4 { .. } => false
+            .V6 { ip: ip_b, port: port_b, scope_id: scope_b } => {
+                port_a == port_b && scope_a == scope_b && ip_a.octets() == ip_b.octets()
+            }
+        }
+    }
+}
+
+priv fn encode_envelope(mut buf: std.bytes.Bytes, src_peer: myaku_net.PeerId, src_epoch: myaku_net.ConnEpoch, payload: [u8]) {
+    buf.clear()
+    buf.push_byte(UDP_MAGIC_0)
+    buf.push_byte(UDP_MAGIC_1)
+    buf.push_byte(UDP_ENVELOPE_VERSION)
+    buf.push_byte(0)
+    buf.push_u32_le(src_peer.raw)
+    buf.push_u32_le(src_epoch.raw)
+    buf.push_bytes(payload)
+}
+
+priv fn decode_envelope(frame: [u8]) -> Option<UdpEnvelope> {
+    if frame.len() < UDP_ENVELOPE_BYTES { return .None }
+    let r = std.bytes.Reader.new(frame)
+    let m0 = r.u8()?
+    let m1 = r.u8()?
+    let ver = r.u8()?
+    let flags = r.u8()?
+    if m0 != UDP_MAGIC_0 || m1 != UDP_MAGIC_1 || ver != UDP_ENVELOPE_VERSION || flags != 0 {
+        return .None
+    }
+    let src_peer = myaku_net.PeerId { raw: r.u32_le()? }
+    let src_epoch = myaku_net.ConnEpoch { raw: r.u32_le()? }
+    .Some(UdpEnvelope { src_peer, src_epoch })
+}
+
+pub linear struct UdpNet {
+    priv socket: std.os.Fd
+    priv local_peer: myaku_net.PeerId
+    priv local_addr: std.sys.SocketAddr
+    priv local_epoch: myaku_net.ConnEpoch = myaku_net.ConnEpoch { raw: 1 }
+    priv local_connected: bool = true
+    priv peers: Vec<UdpPeerEndpoint> = []
+    priv inbox: Vec<myaku_net.Datagram> = []
+    priv tx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_UDP_WIRE_BYTES)
+    priv rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_UDP_WIRE_BYTES)
+    priv now: u64 = 0
+    priv next_id: u64 = 1
+    priv dropped_stale: u64 = 0
+    priv dropped_malformed: u64 = 0
+    priv dropped_unknown: u64 = 0
+    priv dropped_overflow: u64 = 0
+}
+
+/// Opens a non-blocking UDP socket bound to `bind_addr` (port `0` picks an ephemeral port).
+pub fn UdpNet.bind(
+    local_peer: myaku_net.PeerId
+    bind_addr: std.sys.SocketAddr
+) -> UdpNet needs { std.sys.Net } fails { myaku_net.Error } {
+    let fd = try {
+        std.sys.bind_udp(bind_addr)?
+    } catch {
+        std.sys.IoError { .. } => fail myaku_net.Error.InvalidProfile
+    }
+    let setup_res: Result<u16, std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.local_port(fd)?
+    }
+    let port = match setup_res {
+        .Ok { value } => value
+        .Err { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            fail myaku_net.Error.InvalidProfile
+        }
+    }
+    UdpNet {
+        socket: move fd
+        local_peer
+        local_addr: bind_addr.with_port(port)
+    }
+}
+
+/// Opens a non-blocking UDP socket bound to `127.0.0.1:port` (`0` selects an ephemeral port).
+pub fn UdpNet.bind_localhost(
+    local_peer: myaku_net.PeerId
+    port: u16
+) -> UdpNet needs { std.sys.Net } fails { myaku_net.Error } {
+    UdpNet.bind(local_peer, std.sys.SocketAddr.localhost(port))?
+}
+
+pub fn UdpNet.local_peer(u: UdpNet) -> myaku_net.PeerId {
+    u.local_peer
+}
+
+pub fn UdpNet.local_port(u: UdpNet) -> u16 {
+    u.local_addr.port()
+}
+
+pub fn UdpNet.local_addr(u: UdpNet) -> std.sys.SocketAddr {
+    u.local_addr
+}
+
+pub fn UdpNet.inbox_len(u: UdpNet) -> u64 {
+    u.inbox.len()
+}
+
+pub fn UdpNet.dropped_stale(u: UdpNet) -> u64 {
+    u.dropped_stale
+}
+
+pub fn UdpNet.dropped_malformed(u: UdpNet) -> u64 {
+    u.dropped_malformed
+}
+
+pub fn UdpNet.dropped_unknown(u: UdpNet) -> u64 {
+    u.dropped_unknown
+}
+
+pub fn UdpNet.dropped_overflow(u: UdpNet) -> u64 {
+    u.dropped_overflow
+}
+
+priv fn UdpNet.peer_index(u: UdpNet, peer: myaku_net.PeerId) -> Option<u64> {
+    for i in 0..u.peers.len() {
+        if u.peers[i].peer == peer { return .Some(i) }
+    }
+    .None
+}
+
+priv fn UdpNet.peer_index_by_addr(u: UdpNet, addr: std.sys.SocketAddr) -> Option<u64> {
+    for i in 0..u.peers.len() {
+        if socket_addr_eq(u.peers[i].addr, addr) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn UdpNet.peer_epoch(u: UdpNet, peer: myaku_net.PeerId) -> myaku_net.ConnEpoch fails { myaku_net.Error } {
+    if peer == u.local_peer { return u.local_epoch }
+    let .Some(i) = u.peer_index(peer) else { fail .InvalidPeer }
+    u.peers[i].epoch
+}
+
+pub fn UdpNet.peer_connected(u: UdpNet, peer: myaku_net.PeerId) -> bool fails { myaku_net.Error } {
+    if peer == u.local_peer { return u.local_connected }
+    let .Some(i) = u.peer_index(peer) else { fail .InvalidPeer }
+    u.peers[i].connected
+}
+
+pub fn UdpNet.register_peer(
+    mut u: UdpNet
+    peer: myaku_net.PeerId
+    addr: std.sys.SocketAddr
+) fails { myaku_net.Error } {
+    if peer == u.local_peer { fail .InvalidPeer }
+    if u.peer_index(peer).is_some() { fail .InvalidPeer }
+    if u.peer_index_by_addr(addr).is_some() { fail .InvalidPeer }
+    u.peers.push(UdpPeerEndpoint { peer, addr })
+}
+
+pub fn UdpNet.send(
+    mut u: UdpNet
+    src: myaku_net.PeerId
+    dst: myaku_net.PeerId
+    payload: [u8]
+) -> myaku_net.PacketId needs { std.sys.Net } fails { myaku_net.Error } {
+    if src != u.local_peer { fail .InvalidPeer }
+    if !u.local_connected { fail .Disconnected }
+    let .Some(i) = u.peer_index(dst) else { fail .InvalidPeer }
+    if !u.peers[i].connected { fail .Disconnected }
+    if payload.len() > myaku_net.MAX_PACKET_BYTES.to_u64() { fail .PayloadTooLarge }
+    if u.next_id == std.u64.MAX { fail .Exhausted }
+
+    let dst_addr = u.peers[i].addr
+    encode_envelope(mut u.tx_buf, src, u.local_epoch, payload)
+    let wire_len = u.tx_buf.len()
+    let sent = try {
+        std.sys.Net.send_to(u.socket, dst_addr, u.tx_buf.view_of())?
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail myaku_net.Error.QueueOverflow
+        _ => fail myaku_net.Error.Disconnected
+    }
+    if sent != wire_len { fail .QueueOverflow }
+
+    let id = myaku_net.PacketId { raw: u.next_id }
+    u.next_id += 1
+    id
+}
+
+/// Drains all currently readable datagrams without blocking, verifying the transport envelope,
+/// sender address mapping, connection state, and peer epoch.
+pub fn UdpNet.poll(
+    mut u: UdpNet
+    now_tick: u64
+) needs { std.sys.Net } fails { myaku_net.Error } {
+    if now_tick < u.now { fail .TickRegression }
+    u.now = now_tick
+
+    while true {
+        u.rx_buf.clear()
+        let recv_res: Option<std.sys.DatagramInfo> = try {
+            Option.Some(std.sys.Net.recv_from(u.socket, mut u.rx_buf, MAX_UDP_WIRE_BYTES)?)
+        } catch {
+            err => {
+                if err.kind == .WouldBlock {
+                    Option.None
+                } else {
+                    fail myaku_net.Error.Disconnected
+                }
+            }
+        }
+        let .Some(info) = recv_res else { break }
+
+        let frame = u.rx_buf.view_of()
+        let .Some(env) = decode_envelope(frame) else {
+            u.dropped_malformed += 1
+            continue
+        }
+        let payload_len = frame.len() - UDP_ENVELOPE_BYTES
+        if payload_len > myaku_net.MAX_PACKET_BYTES.to_u64() {
+            u.dropped_malformed += 1
+            continue
+        }
+        let .Some(idx) = u.peer_index_by_addr(info.addr) else {
+            u.dropped_unknown += 1
+            continue
+        }
+        let endpoint = u.peers[idx]
+        if endpoint.peer != env.src_peer {
+            u.dropped_unknown += 1
+            continue
+        }
+        if !u.local_connected || !endpoint.connected || endpoint.epoch != env.src_epoch {
+            u.dropped_stale += 1
+            continue
+        }
+        if u.inbox.len() >= MAX_UDP_INBOX {
+            u.dropped_overflow += 1
+            fail .QueueOverflow
+        }
+        if u.next_id == std.u64.MAX { fail .Exhausted }
+
+        let payload: Vec<u8> = Vec.with_capacity(payload_len)
+        payload.push_bytes(frame[UDP_ENVELOPE_BYTES..frame.len()])
+        let id = myaku_net.PacketId { raw: u.next_id }
+        u.next_id += 1
+        u.inbox.push(myaku_net.Datagram {
+            id
+            src: endpoint.peer
+            dst: u.local_peer
+            src_epoch: env.src_epoch
+            dst_epoch: u.local_epoch
+            delivery_tick: now_tick
+            order: id.raw
+            payload: move payload
+        })
+    }
+}
+
+pub fn UdpNet.recv(
+    mut u: UdpNet
+    peer: myaku_net.PeerId
+) -> Option<myaku_net.Datagram> fails { myaku_net.Error } {
+    if peer != u.local_peer { fail .InvalidPeer }
+    if !u.local_connected { fail .Disconnected }
+    u.inbox.try_remove(0)
+}
+
+priv fn UdpNet.transition(
+    mut u: UdpNet
+    peer: myaku_net.PeerId
+    connected: bool
+) -> myaku_net.ConnEpoch fails { myaku_net.Error } {
+    if peer == u.local_peer {
+        if u.local_connected == connected { return u.local_epoch }
+        if u.local_epoch.raw == std.u32.MAX { fail .Exhausted }
+        let next = myaku_net.ConnEpoch { raw: u.local_epoch.raw + 1 }
+        u.local_epoch = next
+        u.local_connected = connected
+        u.inbox.clear()
+        return next
+    }
+    let .Some(i) = u.peer_index(peer) else { fail .InvalidPeer }
+    if u.peers[i].connected == connected { return u.peers[i].epoch }
+    if u.peers[i].epoch.raw == std.u32.MAX { fail .Exhausted }
+    let next = myaku_net.ConnEpoch { raw: u.peers[i].epoch.raw + 1 }
+    u.peers[i].epoch = next
+    u.peers[i].connected = connected
+    u.inbox.retain { p => p.src != peer && p.dst != peer }
+    next
+}
+
+pub fn UdpNet.disconnect(
+    mut u: UdpNet
+    peer: myaku_net.PeerId
+) -> myaku_net.ConnEpoch fails { myaku_net.Error } {
+    u.transition(peer, false)?
+}
+
+pub fn UdpNet.reconnect(
+    mut u: UdpNet
+    peer: myaku_net.PeerId
+) -> myaku_net.ConnEpoch fails { myaku_net.Error } {
+    u.transition(peer, true)?
+}
+
+/// Closes the underlying OS/simulated UDP socket.
+pub fn UdpNet.close(move u: UdpNet) needs { std.sys.Net } {
+    let UdpNet { socket, .. } = move u
+    std.sys.Net.close_quiet(move socket)
+}
+
+/// Wires a shared `UdpNet` into `myaku_net.NetTransport` (matching `myaku_net.with_memory_net`).
+/// Callers depending only on `needs { myaku_net.NetTransport }` swap seamlessly between
+/// `MemoryNet` and real OS UDP (or `std.sim.SimNet`).
+pub layer with_udp_net(
+    state: view std.sync.Mutex<UdpNet>
+): myaku_net.NetTransport needs { std.sys.Net } {
+    fn send(src: myaku_net.PeerId, dst: myaku_net.PeerId, payload: [u8]) -> myaku_net.PacketId fails { myaku_net.Error } {
+        let result = state.with { mut net => try net.send(src, dst, payload) }
+        result?
+    }
+    fn recv(peer: myaku_net.PeerId) -> Option<myaku_net.Datagram> fails { myaku_net.Error } {
+        let result = state.with { mut net => try net.recv(peer) }
+        result?
+    }
+    fn poll(now_tick: u64) fails { myaku_net.Error } {
+        let result = state.with { mut net => try net.poll(now_tick) }
+        result?
+    }
+    fn disconnect(peer: myaku_net.PeerId) -> myaku_net.ConnEpoch fails { myaku_net.Error } {
+        let result = state.with { mut net => try net.disconnect(peer) }
+        result?
+    }
+    fn reconnect(peer: myaku_net.PeerId) -> myaku_net.ConnEpoch fails { myaku_net.Error } {
+        let result = state.with { mut net => try net.reconnect(peer) }
+        result?
+    }
+}
