@@ -1,0 +1,398 @@
+// The live 3D sandbox: `sandbox3d` is the interactive window with the 3D inspector and translate
+// gizmo, and `smoke-3d` drives the same window, renderer and audio path (see smoke_3d).
+namespace lab_app
+
+/// Inspector width plus its margins, in logical pixels: the scene is framed beside it.
+priv const INSPECTOR_3D_DOCK_WIDTH: f32 = 364.0
+priv const BACKDROP_3D: (u8, u8, u8) = (122, 138, 158)
+
+priv fn backdrop_3d() -> (f32, f32, f32, f32) {
+    let (r, g, b) = BACKDROP_3D
+    let c = draw.Color2D.srgba(r, g, b, 255)
+    (c.r, c.g, c.b, 1.0)
+}
+
+/// Lays out the lab's 3D HUD, status message, and optional inspector for a `w`x`h` px drawable.
+/// The inspector pauses, so the HUD's modal pause menu stays out of the lab.
+priv fn lab_ui_3d(sb: lab.Sandbox3D, v: UiView, overlay: draw.TextOverlay, w: u32, h: u32) -> gameui.UiTree {
+    let (char_w, line_h) = overlay.ui_metrics()
+    let t = gameui.UiTree.new(gameui.UiTheme { char_w, line_h })
+    let state = if sb.paused { "   paused" } else { "" }
+    gameui.build_hud(mut t, gameui.HudModel {
+        title: "Myaku Lab: ${sb.session.authored.name}"
+        status: "tick ${sb.physics.tick()}   ${sb.physics.config().tick_rate_hz} Hz   impacts ${sb.total_impacts}   scrapes ${sb.total_scrapes}$state"
+        fps: v.fps
+        hints: ["LMB: grab / gizmo", "RMB: look", "Wheel: zoom", "WASD: fly", "P: pause", "R: reset", "Esc: quit"]
+    })
+    if !v.message.is_empty() {
+        t.begin_panel("lab.message", .BottomLeft, .Intrinsic, .Intrinsic)
+        t.label("lab.message_text", v.message)
+        t.end()
+    }
+    if v.inspector {
+        gameui.build_inspector_3d(mut t, sb.build_inspector_model(v.saved_revision))
+    }
+    t.layout(gameui.Rect { x: 0.0, y: 0.0, w: w.to_f32() / overlay.scale, h: h.to_f32() / overlay.scale })
+    t
+}
+
+/// Sets the one viewport and inset that drawing, picking and the audio listener share.
+priv fn dock_ui_3d(mut sb: lab.Sandbox3D, inspector: bool, w: u32, h: u32, scale: f32) {
+    sb.set_viewport(w, h, if inspector { INSPECTOR_3D_DOCK_WIDTH * scale / w.to_f32() } else { 0.0 })
+}
+
+/// The procedural meshes plus every `.glb` the scene names. A missing or invalid file fails its
+/// check and leaves that entity drawn as its collision box.
+priv fn load_meshes_3d(p: Project3D, sb: lab.Sandbox3D) -> (lab.MeshCache3D, Vec<core.EvidenceCheck>) needs { std.sys.Fs } {
+    let cache = lab.MeshCache3D.build_procedural_meshes()
+    let checks: Vec<core.EvidenceCheck> = []
+    let seen: Set<str> = []
+    for e in p.scene.entities {
+        let .Some(r) = sb.resolved_of(e.id) else { continue }
+        if r.mesh_path.is_empty() || !seen.insert(r.mesh_path.clone()) {
+            continue
+        }
+        let path = std.path.join(p.root, r.mesh_path)
+        match try std.sys.Fs.read(path) {
+            .Err(_) => checks.push(structural(false, "Baku GLB", "cannot read $path"))
+            .Ok(bytes) => {
+                let report = lab.validate_glb_asset(path, bytes)
+                let loaded = report.valid && (try cache.register_glb_bytes(r.mesh_path, bytes)).is_ok()
+                let note = if report.error is .Some(e) { " error=$e" } else { "" }
+                checks.push(structural(loaded, "Baku GLB",
+                    "$path meshes=${report.mesh_count} vertices=${report.vertex_count} triangles=${report.triangle_count} warnings=${report.warnings.len()}$note"))
+            }
+        }
+    }
+    (cache, checks)
+}
+
+/// Uploads `cache` in order, so a mesh's index in the cache is its index in the renderer.
+priv fn new_renderer_3d(dev: draw.DeviceHandle, format: draw.TextureFormat, w: u32, h: u32, shaders: draw.CookedShaderSet,
+    overlay: draw.TextOverlay, cache: lab.MeshCache3D) -> draw.Renderer3D needs { platform.Native, draw.Gpu } fails { LabError } {
+    let renderer = draw.Renderer3D.init_with_diagnostics(dev, format, w, h, shaders, overlay.upload()) catch {
+        e => fail gpu_fail("renderer init", e)
+    }
+    for mesh in cache.meshes {
+        let _ = renderer.upload_mesh(mesh) catch {
+            e => {
+                renderer.destroy()
+                fail gpu_fail("upload mesh '${mesh.name}'", e)
+            }
+        }
+    }
+    renderer
+}
+
+priv struct Live3D {
+    window: platform.Window
+    win: draw.WindowHandle
+    dev: draw.DeviceHandle
+    format: draw.TextureFormat
+    shaders: draw.CookedShaderSet
+    renderer: draw.Renderer3D
+    meshes: lab.MeshCache3D
+    overlay: draw.TextOverlay
+    metrics: platform.WindowMetrics
+    resize_pending: bool = false
+    /// Frames presented by renderers replaced after a display-scale change.
+    retired_presented: u64 = 0
+    audio: myaku_audio.AudioEngine
+    clock: core.TickClock
+    sb: lab.Sandbox3D
+    scene_path: str
+    ui: gameui.UiState
+    nav: gameui.NavLatch
+    view: UiView
+    message_until: u64 = 0
+    latched: core.InputFrame
+    last_ns: u64
+    fps_frames: u64 = 0
+    fps_since: u64
+}
+
+priv fn show_message_3d(mut live: Live3D, message: str) {
+    if !message.is_empty() {
+        live.view.message = message.clone()
+        live.message_until = live.last_ns + MESSAGE_NS
+    }
+}
+
+priv fn save_scene_3d(mut live: Live3D) needs { std.sys.Fs } {
+    let json = live.sb.session.authored.encode_pretty()
+    match try std.sys.write_text(live.scene_path, json) {
+        .Ok(_) => {
+            live.view.saved_revision = live.sb.session.revision
+            show_message_3d(mut live, "saved ${live.scene_path}")
+        }
+        .Err(e) => show_message_3d(mut live, "cannot write ${live.scene_path}: $e")
+    }
+}
+
+/// Plays the last tick's cues. A reset restarts occurrence IDs, so the old ones are forgotten.
+priv fn play_tick_audio(sb: lab.Sandbox3D, mut audio: myaku_audio.AudioEngine) {
+    for event in sb.last_sim_events {
+        if event.kind is .SimulationReset {
+            audio.forget_events()
+        }
+    }
+    let _ = sb.emit_audio(mut audio)
+}
+
+priv fn apply_command_3d(mut live: Live3D, cmd: gameui.Inspector3DCommand) needs { std.sys.Fs } {
+    let result = live.sb.apply_inspector_command(cmd)
+    if cmd == .Reset {
+        live.audio.forget_events()
+    } else if cmd == .Step {
+        play_tick_audio(live.sb, mut live.audio)
+    }
+    show_message_3d(mut live, result.message)
+    if result.save_requested {
+        save_scene_3d(mut live)
+    }
+}
+
+/// Routes one poll through the inspector first. Returns what is left for gameplay, with the
+/// pointer in drawable pixels, and whether the UI owns the pointer.
+priv fn route_input_3d(mut live: Live3D, polled: core.InputFrame) -> (core.InputFrame, bool) needs { std.sys.Fs } {
+    let m = live.metrics
+    let tree = lab_ui_3d(live.sb, live.view, live.overlay, m.pixel_width, m.pixel_height)
+    let frame = polled
+    let (px, py) = m.to_pixels(frame.pointer_x, frame.pointer_y)
+    let input = gameui.UiInput {
+        pointer_x: px / live.overlay.scale
+        pointer_y: py / live.overlay.scale
+        ..gameui.UiInput.from_frame(frame)
+    }
+    // The orbit camera has no use for the movement keys while paused, so a gamepad can then
+    // drive the inspector. The fly camera keeps them.
+    let nav_to_ui = live.ui.focused.is_some() || (live.sb.paused && live.sb.camera_mode == .Orbit)
+    live.nav.apply(frame, nav_to_ui, mut input)
+    let out = live.ui.update(tree, input)
+    for action in out.actions {
+        if gameui.Inspector3DCommand.from_action(action) is .Some(cmd) {
+            apply_command_3d(mut live, cmd)
+        }
+    }
+    // A body or gizmo already in hand stays there while it crosses the panels.
+    let dragging = live.sb.grab_joint.is_some() || live.sb.gizmo_drag.active
+    let ui_consumed = out.route.ui_consumed_pointer && !dragging
+    if ui_consumed {
+        // Releases still pass, so a press latched before the UI took over can never stick.
+        frame.pointer_pressed = 0
+        live.latched.pointer_pressed = 0
+    } else if frame.is_left_pressed() {
+        live.ui.blur()
+    }
+    if nav_to_ui || out.route.ui_consumed_nav {
+        frame.move_x = 0.0
+        frame.move_y = 0.0
+    }
+    frame.pointer_x = px
+    frame.pointer_y = py
+    (frame, ui_consumed)
+}
+
+priv fn update_time_3d(mut live: Live3D) -> u64 needs { platform.Native } {
+    let now = platform.ticks_ns()
+    let dt = if now > live.last_ns { now - live.last_ns } else { 0 }
+    live.last_ns += dt
+    live.fps_frames += 1
+    let window = live.last_ns - live.fps_since
+    if window >= FPS_WINDOW_NS {
+        live.view.fps = (live.fps_frames.to_f64() * 1000000000.0 / window.to_f64()).to_f32()
+        live.fps_frames = 0
+        live.fps_since = live.last_ns
+    }
+    if live.last_ns >= live.message_until {
+        live.view.message = ""
+    }
+    dt
+}
+
+priv fn advance_3d(mut live: Live3D, frame: core.InputFrame, ui_consumed: bool, dt: u64) {
+    live.latched.latch_actions(frame)
+    let was_paused = live.sb.paused
+    let steps = live.clock.advance(dt)
+    for s in 0..steps {
+        let input = core.InputFrame.for_tick(frame, live.latched, live.sb.physics.tick(), s == 0)
+        live.sb.step_tick(input, ui_consumed)
+        play_tick_audio(live.sb, mut live.audio)
+    }
+    if steps > 0 {
+        live.latched = core.InputFrame.empty(live.sb.physics.tick(), core.SeatId.local())
+    }
+    if was_paused && !live.sb.paused {
+        live.ui.blur()
+    }
+}
+
+/// Adopts new drawable metrics. The atlas texture is fixed at init, so a new display scale needs
+/// a new renderer. A minimized window has no drawable: keep the last metrics until it returns.
+priv fn refresh_drawable_3d(mut live: Live3D) needs { platform.Native, draw.Gpu, std.sys.Stdio } fails { LabError } {
+    let m = platform.window_metrics(live.window)
+    if !m.has_drawable() {
+        return
+    }
+    live.resize_pending = false
+    live.metrics = m
+    let rebuilt = live.overlay.rescale(m.ui_scale()) catch { e => fail atlas_fail(e) }
+    if rebuilt {
+        let next = new_renderer_3d(live.dev, live.format, m.pixel_width, m.pixel_height, live.shaders, live.overlay, live.meshes)?
+        wait_idle(live.dev)
+        live.retired_presented += live.renderer.presented_frames
+        live.renderer.destroy()
+        live.renderer = next
+    }
+    dock_ui_3d(mut live.sb, live.view.inspector, m.pixel_width, m.pixel_height, live.overlay.scale)
+}
+
+/// One displayed frame: input, fixed ticks, audio, then drawing. Returns false to quit.
+priv fn frame_3d(mut live: Live3D, mut input: platform.InputState, sequence: u32)
+    -> bool needs { platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs } fails { LabError } {
+    let poll = platform.poll_input(mut input, live.sb.physics.tick(), core.SeatId.local(), sequence)
+    if poll.close_requested || poll.frame.quit_requested {
+        return false
+    }
+    if poll.resized is .Some(_) {
+        live.resize_pending = true
+    }
+    if live.resize_pending {
+        refresh_drawable_3d(mut live)?
+    }
+    let dt = update_time_3d(mut live)
+    let (frame, ui_consumed) = route_input_3d(mut live, poll.frame)
+    advance_3d(mut live, frame, ui_consumed, dt)
+
+    let m = live.metrics
+    // A paused world shows its latest tick instead of drifting between the last two.
+    let alpha: f32 = if live.sb.paused { 1.0 } else { live.clock.alpha() }
+    let cam = live.sb.active_camera()
+    let (items, gizmos) = lab.build_draw_items_3d(live.sb, live.meshes, cam, live.view.inspector, alpha)
+    let tree = lab_ui_3d(live.sb, live.view, live.overlay, m.pixel_width, m.pixel_height)
+    let (batch, quads) = lab.render_ui_overlay_3d(tree, live.ui, live.overlay)
+    live.renderer.render_frame(live.win, cam, lab.build_light_rig_3d(live.sb.session.authored), items, gizmos, batch, quads, backdrop_3d()) catch {
+        e => fail gpu_fail("render frame", e)
+    }
+    true
+}
+
+priv fn run_sandbox3d_gpu(
+    req: SandboxRequest
+    manifest: core.GameManifest
+    move shaders: draw.CookedShaderSet
+    move f: font.Font
+    move meshes: lab.MeshCache3D
+    move sb: lab.Sandbox3D
+    mut checks: Vec<core.EvidenceCheck>
+) needs { platform.Native, draw.Gpu, myaku_audio.AudioSink, std.sys.Stdio, std.sys.Fs } fails { LabError } {
+    let clock = core.TickClock.new(sb.session.authored.tick_rate) catch {
+        e => fail LabError { detail: "tick clock: $e" }
+    }
+    let session = platform.Session.open() catch { e => fail platform_fail("SDL init", e) }
+    defer platform.Session.close(move session)
+    let window = platform.create_window(platform.WindowDesc {
+        title: if req.smoke { "myaku-lab 3D smoke" } else { "myaku-lab - ${sb.session.authored.name}" }
+        width: manifest.window_width
+        height: manifest.window_height
+        resizable: true
+        high_dpi: true
+        hidden: req.hidden
+    }) catch { e => fail platform_fail("create window", e) }
+    defer platform.destroy_window(window)
+    let input = platform.InputState.new()
+    defer input.close()
+    let win = platform.window_gpu_handle(window)
+
+    // Metal API validation is on for the smoke run so misuse fails loudly.
+    let dev = draw.Gpu.create_device(req.smoke) catch { e => fail gpu_fail("create GPU device", e) }
+    defer draw.Gpu.destroy_device(dev)
+    draw.Gpu.claim_window(dev, win) catch { e => fail gpu_fail("claim window", e) }
+    defer draw.Gpu.release_window(dev, win)
+    let requested: draw.SwapchainMode = if manifest.swapchain_mode == "sdr" { .Sdr } else { .SdrLinear }
+    let format = draw.Gpu.configure_swapchain(dev, win, requested, .Vsync) catch {
+        e => fail gpu_fail("configure swapchain", e)
+    }
+    checks.push(observed(true, "GPU device", "driver=${draw.Gpu.capabilities(dev).driver_name} debug_mode=${req.smoke} format=$format"))
+
+    // A window minimized or unmapped at launch has no drawable yet.
+    let measured = platform.window_metrics(window)
+    let metrics = measured.or_requested(manifest.window_width, manifest.window_height)
+    let overlay = draw.TextOverlay.new(move f, UI_FONT_PX, metrics.ui_scale()) catch { e => fail atlas_fail(e) }
+    let renderer = new_renderer_3d(dev, format, metrics.pixel_width, metrics.pixel_height, shaders, overlay, meshes)?
+    let now = platform.ticks_ns()
+    let live = Live3D {
+        window, win, dev, format, renderer, overlay, metrics, clock
+        shaders: move shaders
+        meshes: move meshes
+        audio: myaku_audio.AudioEngine.new(manifest.audio_sample_rate)
+        sb: move sb
+        scene_path: req.scene_path.clone()
+        ui: gameui.UiState.new(1)
+        nav: gameui.NavLatch.new()
+        view: UiView { inspector: true, saved_revision: 0 }
+        resize_pending: !measured.has_drawable()
+        latched: core.InputFrame.empty(0, core.SeatId.local())
+        last_ns: now
+        fps_since: now
+    }
+    defer live.renderer.destroy()
+    defer wait_idle(dev)
+    defer stop_audio(mut live.audio)
+    dock_ui_3d(mut live.sb, live.view.inspector, metrics.pixel_width, metrics.pixel_height, live.overlay.scale)
+    if req.smoke {
+        smoke_3d_body(mut live, mut input, req, mut checks)
+    } else {
+        sandbox_3d_body(mut live, mut input, req.frames)?
+    }
+}
+
+priv fn sandbox_3d_body(mut live: Live3D, mut input: platform.InputState, max_frames: Option<u64>)
+    needs { platform.Native, draw.Gpu, myaku_audio.AudioSink, std.sys.Stdio, std.sys.Fs } fails { LabError } {
+    if (try live.audio.start()) is .Err(e) {
+        std.sys.Stdio.eprintln("myaku-lab: audio unavailable ($e); running silent")
+    }
+    let audio_warned = false
+    let frames: u64 = 0
+    while max_frames is .None || frames < (max_frames ?? 0) {
+        if !frame_3d(mut live, mut input, (frames & 0xFFFF_FFFF).to_u32())? {
+            break
+        }
+        if (try live.audio.pump()) is .Err(e) && !audio_warned {
+            std.sys.Stdio.eprintln("myaku-lab: audio pump failed: $e")
+            audio_warned = true
+        }
+        frames += 1
+    }
+    if max_frames is .Some(_) {
+        std.sys.Stdio.eprintln("myaku-lab: presented=${live.retired_presented + live.renderer.presented_frames} (frames=$frames); exiting cleanly")
+    }
+}
+
+priv fn run_sandbox3d_window(o: CommandOptions) -> u8
+    needs { platform.Native, draw.Gpu, myaku_audio.AudioSink, std.sys.Stdio, std.sys.Fs } {
+    let assets = load_sandbox_assets()
+    if !lab.all_checks_passed(assets.checks) {
+        return emit(lab.format_checks_report("myaku-lab sandbox3d: startup checks failed", assets.checks), false)
+    }
+    let (.Some(set), .Some(f)) = (assets.shaders, assets.font) else { return 1 }
+    let req = SandboxRequest { smoke: false, hidden: false, frames: o.frames, scene_path: o.scene.clone() }
+    let unused: Vec<core.EvidenceCheck> = []
+    try {
+        let project = load_project_3d(o.scene)?
+        let sb = new_sandbox_3d(project, SIM_SEED, true)?
+        let (meshes, mesh_checks) = load_meshes_3d(project, sb)
+        for check in mesh_checks {
+            if check.status != .Pass {
+                std.sys.Stdio.eprintln("myaku-lab: ${check.detail}; drawing its collision box")
+            }
+        }
+        run_sandbox3d_gpu(req, assets.manifest, move set, move f, move meshes, move sb, mut unused)?
+    } catch {
+        LabError { detail } => {
+            std.sys.Stdio.eprintln("myaku-lab: $detail")
+            return 1
+        }
+    }
+    0
+}
