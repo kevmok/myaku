@@ -265,10 +265,21 @@ pub fn RollbackController.new(config: RollbackConfig) -> RollbackController fail
             slot_inputs.push(neutral)
         }
     }
+    // Pre-confirm deterministic neutral startup inputs for `local_seat` across `0..input_delay_ticks`
+    // so startup never leaves unfillable local input gaps.
+    let local_base = config.local_seat.raw.to_u64() * history_cap
+    for t in 0..config.input_delay_ticks.to_u64() {
+        let idx = local_base + (t % history_cap)
+        let neutral = neutral_input(config.local_seat, t)
+        neutral.seq = (t + 1).to_u32()
+        slot_inputs[idx] = neutral
+        slot_ticks[idx] = t
+        slot_status[idx] = .Confirmed
+    }
     let hash_valid = Vec.filled<bool>(history_cap, false)
     let hash_ticks = Vec.filled<u64>(history_cap, 0)
     let hash_values = Vec.filled<u64>(history_cap, 0)
-    RollbackController {
+    let ctrl = RollbackController {
         config
         history_cap
         slot_status
@@ -279,6 +290,8 @@ pub fn RollbackController.new(config: RollbackConfig) -> RollbackController fail
         hash_ticks
         hash_values
     }
+    ctrl.advance_confirmed_tick()
+    ctrl
 }
 
 priv fn RollbackController.slot_index(c: RollbackController, seat_raw: u8, tick: u64) -> u64 {
@@ -303,6 +316,25 @@ pub fn RollbackController.confirmed_tick(c: RollbackController) -> u64 {
 
 pub fn RollbackController.first_unconfirmed_tick(c: RollbackController) -> u64 {
     if c.has_confirmed { c.confirmed_tick_val + 1 } else { 0 }
+}
+
+pub fn RollbackController.pending_rollback_tick(c: RollbackController) -> Option<u64> {
+    c.earliest_dirty_tick
+}
+
+// Lowest tick that must stay retained in input history and checkpoint rings.
+// Always <= first_unconfirmed_tick, current_tick, and any pending dirty tick.
+priv fn RollbackController.safe_retain_floor(c: RollbackController) -> u64 {
+    let floor = std.num.min(c.first_unconfirmed_tick(), c.current_tick)
+    if c.earliest_dirty_tick is .Some(dirty) {
+        std.num.min(floor, dirty)
+    } else {
+        floor
+    }
+}
+
+pub fn RollbackController.safe_prune_before_tick(c: RollbackController) -> u64 {
+    c.safe_retain_floor()
 }
 
 pub fn RollbackController.stats(c: RollbackController) -> RollbackStats {
@@ -362,7 +394,18 @@ priv fn RollbackController.predict_input_for(c: RollbackController, seat_raw: u8
     }
 }
 
+priv fn RollbackController.invalidate_hashes_from(mut c: RollbackController, from_tick: u64) {
+    for i in 0..c.history_cap {
+        if c.hash_valid[i] && c.hash_ticks[i] >= from_tick {
+            c.hash_valid[i] = false
+            c.hash_ticks[i] = 0
+            c.hash_values[i] = 0
+        }
+    }
+}
+
 priv fn RollbackController.mark_dirty(mut c: RollbackController, tick: u64) {
+    c.invalidate_hashes_from(tick)
     if c.earliest_dirty_tick is .Some(prev) {
         if tick < prev { c.earliest_dirty_tick = .Some(tick) }
     } else {
@@ -388,7 +431,7 @@ pub fn RollbackController.seed_initial_delay_inputs(mut c: RollbackController,
             out.push(c.slot_inputs[idx])
             continue
         }
-        if t >= c.first_unconfirmed_tick() + c.history_cap {
+        if t >= c.safe_retain_floor() + c.history_cap {
             fail .QueueOverflow
         }
         c.slot_inputs[idx] = input
@@ -406,8 +449,7 @@ pub fn RollbackController.submit_local_input(mut c: RollbackController,
     input: SeatInputWire) -> u64 fails { Error } {
     if input.seat != c.config.local_seat { fail .InvalidSeat }
     let target_tick = c.current_tick + c.config.input_delay_ticks.to_u64()
-    let floor = c.first_unconfirmed_tick()
-    if target_tick >= floor + c.history_cap {
+    if target_tick >= c.safe_retain_floor() + c.history_cap {
         fail .QueueOverflow
     }
     let scheduled = input
@@ -453,9 +495,10 @@ pub fn RollbackController.receive_remote_input(mut c: RollbackController,
     if input.seat.raw >= c.config.seat_count || input.seat == c.config.local_seat {
         fail .InvalidSeat
     }
-    let floor = c.first_unconfirmed_tick()
+    let unconf_floor = c.first_unconfirmed_tick()
+    let retain_floor = c.safe_retain_floor()
     let idx = c.slot_index(input.seat.raw, input.tick)
-    if input.tick < floor {
+    if input.tick < unconf_floor {
         if c.slot_ticks[idx] == input.tick && c.slot_status[idx] == .Confirmed {
             if !inputs_semantically_equal(c.slot_inputs[idx], input) {
                 fail .InvalidSequence
@@ -463,7 +506,7 @@ pub fn RollbackController.receive_remote_input(mut c: RollbackController,
         }
         return false
     }
-    if input.tick >= floor + c.history_cap {
+    if input.tick >= retain_floor + c.history_cap {
         fail .QueueOverflow
     }
     let slot_matches = c.slot_ticks[idx] == input.tick
@@ -542,6 +585,12 @@ pub fn RollbackController.plan_next_step(mut c: RollbackController) -> RollbackS
         c.stats.stalls_at_window_limit += 1
         return .Stalled { waiting_tick: c.current_tick, confirmed_tick: c.confirmed_tick_val }
     }
+    // Never predict the local seat or advance past an unsubmitted local input.
+    let local_idx = c.slot_index(c.config.local_seat.raw, c.current_tick)
+    if c.slot_ticks[local_idx] != c.current_tick || c.slot_status[local_idx] != .Confirmed {
+        c.stats.stalls_at_window_limit += 1
+        return .Stalled { waiting_tick: c.current_tick, confirmed_tick: c.confirmed_tick_val }
+    }
     let tick = c.current_tick
     let inputs = c.resolve_tick_inputs(tick)
     c.current_tick = tick + 1
@@ -570,12 +619,18 @@ pub fn RollbackController.tick_hash(c: RollbackController, tick: u64) -> Option<
     }
 }
 
-// Compares a remote peer's checksum against the local hash once `tick` is confirmed.
+// Compares a remote peer's checksum against the local hash once `tick` is confirmed
+// and no rollback covering `tick` is pending (speculative hashes are invalidated).
 // Increments `checksum_mismatches` and returns false on any confirmed-tick divergence.
 pub fn RollbackController.verify_remote_checksum(mut c: RollbackController,
     tick: u64, remote_hash: u64) -> bool {
     if !c.has_confirmed || tick > c.confirmed_tick_val {
         return true
+    }
+    if c.earliest_dirty_tick is .Some(dirty) {
+        if tick >= dirty {
+            return true
+        }
     }
     let .Some(local_hash) = c.tick_hash(tick) else { return true }
     if local_hash != remote_hash {
@@ -659,32 +714,43 @@ pub fn merge_seat_inputs_to_frame(tick: u64, inputs: [SeatInputWire]) -> core.In
 }
 
 // Drives one explicit rollback step for `core.SimWorld`, handling checkpoint
-// save/restore, speculative re-simulation, and post-step state hash recording.
+// save/restore, speculative re-simulation, safe pruning, and post-step hashing.
+// Restores pending rollback cleanly if the required checkpoint cannot be read.
 pub fn run_rollback_tick_for_sim(mut controller: RollbackController,
     mut ring: CheckpointRing<core.SimWorld>,
     mut world: core.SimWorld) -> RollbackStepPlan fails { Error } {
-    let floor = controller.first_unconfirmed_tick()
+    let prune_floor = controller.safe_prune_before_tick()
+    let preloaded_restore: Option<core.SimWorld> = .None
+    if controller.pending_rollback_tick() is .Some(dirty) {
+        if dirty < controller.current_tick() {
+            preloaded_restore = .Some(ring.restore_cloned(dirty)?)
+        }
+    }
     let plan = controller.plan_next_step()
     match plan {
         .Stalled { .. } => {}
         .Advance { tick, inputs, save_checkpoint_before } => {
             if save_checkpoint_before {
-                ring.save(tick, world.clone_checkpoint(), world.state_hash(), floor)?
+                ring.save(tick, world.clone_checkpoint(), world.state_hash(), prune_floor)?
             }
             let frame = merge_seat_inputs_to_frame(tick, inputs)
             let _ = core.step(mut world, frame)
             controller.record_tick_hash(tick, world.state_hash())
         }
         .RollbackAndResim { restore_tick, resim_from_tick, per_tick_inputs, .. } => {
-            world = ring.restore_cloned(restore_tick)?
+            world = match preloaded_restore {
+                .Some(restored) => restored
+                .None => ring.restore_cloned(restore_tick)?
+            }
             for i in 0..per_tick_inputs.len() {
                 let tick = resim_from_tick + i
-                ring.save(tick, world.clone_checkpoint(), world.state_hash(), floor)?
+                ring.save(tick, world.clone_checkpoint(), world.state_hash(), prune_floor)?
                 let frame = merge_seat_inputs_to_frame(tick, per_tick_inputs[i])
                 let _ = core.step(mut world, frame)
                 controller.record_tick_hash(tick, world.state_hash())
             }
         }
     }
+    let _ = ring.prune_before(controller.safe_prune_before_tick())
     plan
 }
