@@ -1,0 +1,228 @@
+// Deterministic LRU streaming cache for `.mpak` assets.
+// Eviction order is strictly (last_used_tick asc, asset_id.raw asc).
+// Ref-counted pins protect resident assets from eviction.
+// Hot-reload invalidation drops only changed entries matching new hash/revision.
+namespace assets
+
+pub const DEFAULT_CACHE_MAX_BYTES: u64 = 67108864 // 64 MiB
+
+@derive(Copy, Eq)
+pub struct AssetCacheConfig {
+    pub max_bytes: u64 = DEFAULT_CACHE_MAX_BYTES
+}
+
+@derive(Copy, Eq)
+pub struct AssetCacheStats {
+    pub resident_bytes: u64
+    pub pinned_bytes: u64
+    pub max_bytes: u64
+    pub entry_count: u64
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+    pub invalidations: u64
+}
+
+priv struct CacheEntry {
+    id: core.AssetId
+    bytes: Vec<u8>
+    pin_count: u32
+    last_used_tick: u64
+    revision: u64
+    content_blake3: [u8; 32]
+}
+
+priv fn cache_bytes32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub struct StreamingCache {
+    priv max_bytes: u64
+    priv resident_bytes: u64
+    priv pinned_bytes: u64
+    priv hits: u64
+    priv misses: u64
+    priv evictions: u64
+    priv invalidations: u64
+    priv entries: Vec<CacheEntry>
+    priv index: Map<core.AssetId, u64>
+}
+
+pub fn StreamingCache.new(config: AssetCacheConfig) -> StreamingCache fails { Error } {
+    if config.max_bytes == 0 { fail .BudgetExceeded }
+    StreamingCache {
+        max_bytes: config.max_bytes
+        resident_bytes: 0
+        pinned_bytes: 0
+        hits: 0
+        misses: 0
+        evictions: 0
+        invalidations: 0
+        entries: []
+        index: Map.new()
+    }
+}
+
+pub fn StreamingCache.stats(c: StreamingCache) -> AssetCacheStats {
+    AssetCacheStats {
+        resident_bytes: c.resident_bytes
+        pinned_bytes: c.pinned_bytes
+        max_bytes: c.max_bytes
+        entry_count: c.entries.len()
+        hits: c.hits
+        misses: c.misses
+        evictions: c.evictions
+        invalidations: c.invalidations
+    }
+}
+
+pub fn StreamingCache.is_resident(c: StreamingCache, id: core.AssetId) -> bool {
+    c.index.contains(id)
+}
+
+pub fn StreamingCache.pin_count(c: StreamingCache, id: core.AssetId) -> u32 {
+    match c.index.lookup(id) {
+        .Some(idx) => c.entries[idx].pin_count
+        .None => 0
+    }
+}
+
+priv fn StreamingCache.remove_entry_at(mut c: StreamingCache, idx: u64) {
+    let last_idx = c.entries.len() - 1
+    let removed_id = c.entries[idx].id
+    let removed_len = c.entries[idx].bytes.len()
+    let was_pinned = c.entries[idx].pin_count > 0
+
+    c.index.remove(removed_id)
+    let _gone = c.entries.swap_remove(idx) catch { NotFound => return }
+    if idx < last_idx {
+        let moved_id = c.entries[idx].id
+        c.index.insert(moved_id, idx)
+    }
+
+    c.resident_bytes -= removed_len
+    if was_pinned {
+        c.pinned_bytes -= removed_len
+    }
+}
+
+pub fn StreamingCache.evict_unpinned_to_budget(mut c: StreamingCache, target_bytes: u64) -> u64 {
+    let evicted: u64 = 0
+    while c.resident_bytes > target_bytes {
+        let found = false
+        let victim_idx: u64 = 0
+        let victim_tick: u64 = 0
+        let victim_id: u64 = 0
+
+        for i in 0..c.entries.len() {
+            if c.entries[i].pin_count == 0 {
+                let tick = c.entries[i].last_used_tick
+                let id_raw = c.entries[i].id.raw
+                if !found || tick < victim_tick || (tick == victim_tick && id_raw < victim_id) {
+                    found = true
+                    victim_idx = i
+                    victim_tick = tick
+                    victim_id = id_raw
+                }
+            }
+        }
+
+        if !found { break }
+        c.remove_entry_at(victim_idx)
+        c.evictions += 1
+        evicted += 1
+    }
+    evicted
+}
+
+pub fn StreamingCache.get_or_load(
+    mut c: StreamingCache
+    archive: MpakArchive
+    id: core.AssetId
+    now_tick: u64
+    verify: bool
+) -> [u8] fails { Error } {
+    if !id.is_valid() { fail .InvalidAssetId }
+
+    match c.index.lookup(id) {
+        .Some(idx) => {
+            c.entries[idx].last_used_tick = now_tick
+            c.hits += 1
+            return c.entries[idx].bytes.view_of()
+        }
+        .None => {}
+    }
+
+    let meta = archive.lookup(id) ?? fail .AssetNotFound
+    let chunk_len = meta.len
+    if chunk_len > c.max_bytes || c.pinned_bytes > c.max_bytes - chunk_len {
+        fail .BudgetExceeded
+    }
+
+    let slice = if verify {
+        archive.read_verified(id)?
+    } else {
+        archive.read_slice(id)?
+    }
+
+    let target = c.max_bytes - chunk_len
+    let _evicted = c.evict_unpinned_to_budget(target)
+
+    let buf: Vec<u8> = Vec.with_capacity_u8(chunk_len)
+    buf.push_bytes(slice)
+    let new_idx = c.entries.len()
+    c.entries.push(CacheEntry {
+        id
+        bytes: move buf
+        pin_count: 0
+        last_used_tick: now_tick
+        revision: meta.revision
+        content_blake3: meta.content_blake3
+    })
+    c.index.insert(id, new_idx)
+    c.resident_bytes += chunk_len
+    c.misses += 1
+    c.entries[new_idx].bytes.view_of()
+}
+
+pub fn StreamingCache.pin(mut c: StreamingCache, id: core.AssetId) fails { Error } {
+    let idx = c.index.lookup(id) ?? fail .AssetNotFound
+    if c.entries[idx].pin_count == 0 {
+        c.pinned_bytes += c.entries[idx].bytes.len()
+    }
+    if c.entries[idx].pin_count < std.u32.MAX {
+        c.entries[idx].pin_count += 1
+    }
+}
+
+pub fn StreamingCache.unpin(mut c: StreamingCache, id: core.AssetId) fails { Error } {
+    let idx = c.index.lookup(id) ?? fail .AssetNotFound
+    if c.entries[idx].pin_count > 0 {
+        c.entries[idx].pin_count -= 1
+        if c.entries[idx].pin_count == 0 {
+            c.pinned_bytes -= c.entries[idx].bytes.len()
+        }
+    }
+}
+
+pub fn StreamingCache.hot_reload_invalidate(
+    mut c: StreamingCache
+    id: core.AssetId
+    new_blake3: [u8; 32]
+    new_revision: u64
+) -> bool {
+    match c.index.lookup(id) {
+        .Some(idx) => {
+            let changed = c.entries[idx].revision != new_revision
+                || !cache_bytes32_eq(c.entries[idx].content_blake3, new_blake3)
+            if !changed { return false }
+            c.remove_entry_at(idx)
+            c.invalidations += 1
+            true
+        }
+        .None => false
+    }
+}
