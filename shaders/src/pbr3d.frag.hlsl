@@ -122,7 +122,7 @@ float3 hemisphere(float3 n) {
 
 float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
     float2 p = v.uv * uv_transform.zw;
-    float2 uv = uv_transform.xy + p.x * uv_rot.xy + p.y * float2(-uv_rot.y, uv_rot.x);
+    float2 uv = uv_transform.xy + p * uv_rot.x + float2(p.y, -p.x) * uv_rot.y;
     float4 base = albedo_tex.Sample(albedo_samp, uv) * base_color_factor;
     if (alpha_mode == 1 && base.a < alpha_cutoff) discard;
     float3 orm = orm_tex.Sample(orm_samp, uv).rgb;
@@ -170,19 +170,26 @@ float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
         }
     }
 
-    float ao = lerp(1.0, orm.r, saturate(occlusion_strength));
-    if ((flags & 4u) != 0u)
-        ao *= lerp(1.0, ao_tex.SampleLevel(ao_samp, v.sv_pos.xy * inv_screen, 0), saturate(ao_strength));
+    // The depth pass contains only opaque and masked geometry.
+    float ao = 1.0;
+    if (!glass && alpha_mode != 2) {
+        ao = lerp(1.0, orm.r, saturate(occlusion_strength));
+        if ((flags & 4u) != 0u)
+            ao *= lerp(1.0, ao_tex.SampleLevel(ao_samp, v.sv_pos.xy * inv_screen, 0), saturate(ao_strength));
+    }
     float3 reflected = reflect(-view, n);
-    float3 env = hemisphere(reflected);
-    float3 ambient = hemisphere(n) * diffuse;
     float3 f = fresnel(f0, nv);
+    float3 env, diffuse_light, ambient;
     if ((flags & 16u) != 0u) {
         float2 env_uv = float2(atan2(reflected.z, reflected.x) / (2.0 * PI) + 0.5,
                                acos(clamp(reflected.y, -1.0, 1.0)) / PI);
         env = env_tex.SampleLevel(env_samp, env_uv, roughness * max_lod).rgb * ibl_strength;
-        ambient = irradiance(n) * diffuse * (1.0 - f) * ibl_strength / PI
-            + env * EnvBRDFApprox(f0, roughness, nv);
+        diffuse_light = irradiance(n) * ibl_strength / PI;
+        ambient = diffuse_light * diffuse * (1.0 - f) + env * EnvBRDFApprox(f0, roughness, nv);
+    } else {
+        env = hemisphere(reflected);
+        diffuse_light = hemisphere(n);
+        ambient = diffuse_light * diffuse + 0.25 * metallic * env * f;
     }
     float alpha = alpha_mode == 2 ? saturate(base.a) : 1.0;
     float3 rgb = direct + ao * ambient;
@@ -190,7 +197,8 @@ float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
         // Straight-alpha output. Preserve reflection energy even at low absorption.
         float absorption = saturate(base.a);
         alpha = f.r + (1.0 - f.r) * absorption;
-        rgb = (direct + ao * env * f + base.rgb * absorption * (1.0 - f)) / alpha;
+        float3 tint = diffuse_light * base.rgb * absorption * (1.0 - f);
+        rgb = (direct + env * f + tint) / alpha;
     }
     rgb += emission;
     if ((flags & 1u) != 0u && fog_color_density.w > 0.0)

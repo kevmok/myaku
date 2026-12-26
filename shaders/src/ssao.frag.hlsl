@@ -40,7 +40,7 @@ float fs_main(float2 uv : TEXCOORD0) : SV_Target0 {
         float2 tap = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
         if (any(tap < 0.0) || any(tap > 1.0)) continue;
         float z = view_pos(tap, depth_tex.SampleLevel(depth_samp, tap, 0)).z;
-        float range = 1.0 - smoothstep(0.0, radius, abs(p.z - z));
+        float range = smoothstep(0.0, 1.0, radius / max(abs(p.z - z), 1e-4));
         blocked += range * step(abs(z) + bias, abs(q.z));
     }
     return saturate(1.0 - strength * blocked / count);

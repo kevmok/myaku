@@ -19,8 +19,9 @@ struct fs_main_in
 
 fragment void fs_main(fs_main_in in [[stage_in]], constant DepthCutoutFragUniform& _18 [[buffer(0)]], texture2d<float> albedo_tex [[texture(0)]], sampler albedo_samp [[sampler(0)]])
 {
-    float2 _81 = in.uv * _18.uv_transform.zw;
-    if (albedo_tex.sample(albedo_samp, ((_18.uv_transform.xy + (_18.uv_rot.xy * _81.x)) + (float2(-_18.uv_rot.y, _18.uv_rot.x) * _81.y))).w < _18.alpha_cutoff)
+    float2 _85 = in.uv * _18.uv_transform.zw;
+    float2 _79 = _85;
+    if (albedo_tex.sample(albedo_samp, ((_18.uv_transform.xy + (_85 * _18.uv_rot.x)) + (float2(_79.y, -_79.x) * _18.uv_rot.y))).w < _18.alpha_cutoff)
     {
         discard_fragment();
     }

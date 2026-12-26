@@ -22,7 +22,7 @@ uint fs_main(float2 uv : TEXCOORD0) : SV_Target0 {
 void fs_main(float2 uv : TEXCOORD0) {
 #endif
     float2 p = uv * uv_transform.zw;
-    uv = uv_transform.xy + p.x * uv_rot.xy + p.y * float2(-uv_rot.y, uv_rot.x);
+    uv = uv_transform.xy + p * uv_rot.x + float2(p.y, -p.x) * uv_rot.y;
     if (albedo_tex.Sample(albedo_samp, uv).a < alpha_cutoff) discard;
 #ifdef OBJECT_ID
     return object_id;
