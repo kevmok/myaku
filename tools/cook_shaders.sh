@@ -51,6 +51,10 @@ pub fn embedded_msl_shaders() -> CookedShaderSet {
     shadow_msl(mut set.blobs)
     mesh3d_msl(mut set.blobs)
     mesh3d_id_msl(mut set.blobs)
+    skinned3d_msl(mut set.blobs)
+    skinned3d_shadow_msl(mut set.blobs)
+    skinned3d_id_msl(mut set.blobs)
+    sprite_lit2d_msl(mut set.blobs)
     set
 }
 
@@ -83,25 +87,54 @@ pub fn embedded_msl_shaders_3d() -> CookedShaderSet {
     mesh3d_id_msl(mut set.blobs)
     set
 }
+
+/// Compact skinned 3D set in SHADER_INDICES_SKINNED_3D order. Only the lab appends picking.
+pub fn embedded_shipping_msl_shaders_skinned_3d() -> CookedShaderSet {
+    let set = embedded_shipping_msl_shaders_3d()
+    skinned3d_msl(mut set.blobs)
+    skinned3d_shadow_msl(mut set.blobs)
+    CookedShaderSet.from_loaded_skinned_3d(std.mem.take(mut set.blobs))
+}
+
+pub fn embedded_msl_shaders_skinned_3d() -> CookedShaderSet {
+    let set = embedded_shipping_msl_shaders_skinned_3d()
+    mesh3d_id_msl(mut set.blobs)
+    skinned3d_id_msl(mut set.blobs)
+    set
+}
+
+/// The vertex and fragment stages of SpriteLit2DRenderer.
+pub fn embedded_msl_shaders_sprite_lit2d() -> CookedShaderSet {
+    let blobs: Vec<Vec<u8>> = []
+    sprite_lit2d_msl(mut blobs)
+    CookedShaderSet.from_loaded_sprite_lit2d(move blobs)
+}
 BLOOD
 
 manifest="$tmp/manifest.json"
 printf '{"shaders": [\n' > "$manifest"
 separator=''
-for name in quad cube text object_id uniform_pattern batch2d batch2d_id shadow mesh3d mesh3d_id; do
-    for ext in vert frag; do
-        stage=vertex entry=vs_main uniforms=1 samplers=0
+# Append only: shader indices are positions in this order. Skinned programs link with the
+# fragment stage of their static counterpart, so they have no fragment stage of their own.
+for program in quad cube text object_id uniform_pattern batch2d batch2d_id shadow mesh3d mesh3d_id \
+    skinned3d:vert skinned3d_shadow:vert skinned3d_id:vert sprite_lit2d; do
+    name=${program%%:*}
+    exts="vert frag"
+    if [[ $program == *:* ]]; then exts=${program#*:}; fi
+    printf '\npriv fn %s_msl(mut blobs: Vec<Vec<u8>>) {\n' "$name" >> "$fallback"
+    for ext in $exts; do
+        stage=vertex entry=vs_main uniforms=1 samplers=0 storage=0
         if [[ $ext == frag ]]; then
             stage=fragment entry=fs_main
             if [[ $name == quad || $name == text || $name == batch2d* || $name == mesh3d ]]; then samplers=1; fi
+            if [[ $name == sprite_lit2d ]]; then samplers=2; fi
             if [[ $name == batch2d_id || $name == shadow ]]; then uniforms=0; fi
         elif [[ $name == uniform_pattern ]]; then
             uniforms=0
+        elif [[ $name == skinned3d* ]]; then
+            storage=1
         fi
         stem="$name.$ext"
-        if [[ $ext == vert ]]; then
-            printf '\npriv fn %s_msl(mut blobs: Vec<Vec<u8>>) {\n' "$name" >> "$fallback"
-        fi
         src="shaders/src/$stem.hlsl"
         dst="shaders/cooked/$stem.metal"
         file="$tmp/$stem.metal"
@@ -109,26 +142,37 @@ for name in quad cube text object_id uniform_pattern batch2d batch2d_id shadow m
             shadercross "$src" -s HLSL -d MSL -I shaders/src --msl-version 2.1.0 \
                 -t "$stage" -e "$entry" -o "$file"
         elif [[ $cook == spirv-cross ]]; then
-            glslang -D -V -e "$entry" -Ishaders/src -o "$tmp/$stem.spv" "$src"
+            # SDL's MSL order is uniform buffers, then storage buffers. SPIRV-Cross numbers them the
+            # other way round by default, so shift the storage bindings and keep them as given.
+            shift_args=() binding_args=()
+            if [[ $storage == 1 ]]; then
+                shift_args=(--shift-ssbo-binding "$uniforms") binding_args=(--msl-decoration-binding)
+            fi
+            glslang -D -V ${shift_args[@]+"${shift_args[@]}"} -e "$entry" -Ishaders/src -o "$tmp/$stem.spv" "$src"
             spirv-val "$tmp/$stem.spv"
             case "$stem" in
                 quad.vert|cube.frag) layout="0 16 32" ;;
                 cube.vert) layout="0 64 128" ;;
                 mesh3d.vert) layout="0 64 128 192" ;;
                 mesh3d.frag) layout="0 16 32 48 64 80 96 112 128" ;;
+                skinned3d.vert) layout="0 0 0 64 128 192 0 208" ;;
+                skinned3d_shadow.vert|skinned3d_id.vert) layout="0 0 0 64 0 80" ;;
+                sprite_lit2d.frag) layout="0 16 32 96 160" ;;
                 object_id.vert|mesh3d_id.vert|shadow.vert) layout="0 64" ;;
                 uniform_pattern.frag) layout="0 16 32 48 64" ;;
                 uniform_pattern.vert|batch2d_id.frag|shadow.frag) layout="" ;;
                 *) layout="0 16" ;;
             esac
-            # These stages have at most one uniform block. Check offsets followed by total bytes.
+            # These stages have at most one uniform block. Check offsets followed by total bytes. A
+            # joint palette comes first: its matrix and element offsets, then a runtime-sized 0 total.
             reflected=$(spirv-cross "$tmp/$stem.spv" --reflect |
                 awk '/"(offset|block_size)"[[:space:]]*:/ {gsub(/,/, "", $3); printf "%s%s", sep, $3; sep=" "}')
             if [[ $reflected != "$layout" ]]; then
                 echo "Unexpected uniform layout in $stem (got '$reflected', expected '$layout')" >&2
                 exit 1
             fi
-            spirv-cross "$tmp/$stem.spv" --msl --msl-version 20100 --output "$file"
+            spirv-cross "$tmp/$stem.spv" --msl --msl-version 20100 \
+                ${binding_args[@]+"${binding_args[@]}"} --output "$file"
         else
             cp "$dst" "$file"
         fi
@@ -138,21 +182,24 @@ for name in quad cube text object_id uniform_pattern batch2d batch2d_id shadow m
             printf '%s\n' "$source_text" > "$file"
         fi
         grep -Eq "[[:space:]]$entry[[:space:]]*\\(" "$file"
-        if [[ $uniforms == 1 ]]; then grep -Fq '[[buffer(0)]]' "$file"; fi
-        if [[ $samplers == 1 ]]; then
-            grep -Fq '[[texture(0)]]' "$file"
-            grep -Fq '[[sampler(0)]]' "$file"
-        fi
-        printf '%s    {"name":"%s","stage":"%s","entrypoint":"%s","format":"msl","num_samplers":%d,"num_uniform_buffers":%d,"source":"%s","cooked":"%s","fnv1a":"%s"}' \
-            "$separator" "$name" "$stage" "$entry" "$samplers" "$uniforms" "$src" "$dst" "$(fnv1a "$file")" >> "$manifest"
+        if [[ $uniforms == 1 ]]; then grep -Eq 'constant [A-Za-z0-9_]+& [A-Za-z0-9_]+ \[\[buffer\(0\)\]\]' "$file"; fi
+        if [[ $storage == 1 ]]; then grep -Eq "const device [^,]* \[\[buffer\($uniforms\)\]\]" "$file"; fi
+        for ((slot = 0; slot < samplers; slot++)); do
+            grep -Fq "[[texture($slot)]]" "$file"
+            grep -Fq "[[sampler($slot)]]" "$file"
+        done
+        storage_field=''
+        if [[ $storage == 1 ]]; then storage_field='"num_storage_buffers":1,'; fi
+        printf '%s    {"name":"%s","stage":"%s","entrypoint":"%s","format":"msl","num_samplers":%d,"num_uniform_buffers":%d,%s"source":"%s","cooked":"%s","fnv1a":"%s"}' \
+            "$separator" "$name" "$stage" "$entry" "$samplers" "$uniforms" "$storage_field" "$src" "$dst" "$(fnv1a "$file")" >> "$manifest"
         separator=$',\n'
         # Multiline literals strip common indentation and the final newline.
         echo '    blobs.push(std.bytes.of_str("""' >> "$fallback"
         sed '/./s/^/        /' "$file" >> "$fallback"
         echo >> "$fallback"
         echo '        """))' >> "$fallback"
-        if [[ $ext == frag ]]; then printf '}\n' >> "$fallback"; fi
     done
+    printf '}\n' >> "$fallback"
 done
 printf '\n]}\n' >> "$manifest"
 mkdir -p shaders/cooked
