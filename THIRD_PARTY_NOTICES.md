@@ -49,6 +49,10 @@ The MIT and Apache-2.0 license texts are in [LICENSE-MIT](pkg/mikktspace/LICENSE
 and [LICENSE-APACHE](pkg/mikktspace/LICENSE-APACHE).
 
 The upstream sources, tests, README, and `package.blood` are included verbatim.
+[`tools/cook_bloodshot_glb/mikktspace_local.blood`](tools/cook_bloodshot_glb/mikktspace_local.blood)
+is an altered offline adaptation of `pkg/mikktspace` (changed types, names, and
+fixed 180-degree threshold API) used strictly by the offline GLB post-cooker,
+with zero runtime dependency in engine packages or `apps/player`.
 `pkg/mikktspace` is an altered Blood adaptation of MikkTSpace via
 `bevy_mikktspace` 1.0.0 (`Zlib AND (MIT OR Apache-2.0)`). The upstream
 third-party notices are reproduced verbatim below:
@@ -142,6 +146,21 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Bloodshot procedural asset factory attribution
+
+The offline procedural asset factory under [`recipes/bloodshot/`](recipes/bloodshot/)
+and the GLB post-cooker under [`tools/cook_bloodshot_glb/`](tools/cook_bloodshot_glb/)
+follow procedural recipe conventions inspired by
+[Bloodshot](https://github.com/anomalyco/bloodshot) at commit
+`d3585dc2473cb2bb86b89c405bec1aa82001fc01`.
+Copyright (c) 2026 Anomaly. Licensed under the MIT License (full license text
+reproduced in the Bloodshot temporal verification section above).
+
+All recipes in `recipes/bloodshot/` and cooked assets in `assets/outdoor/` are
+generated strictly offline by self-contained pure-Blood programs. Myaku does
+NOT include, link, or depend on Bloodshot or Baku at runtime in engine packages
+or `apps/player` (`AGENTS.md` Invariant #7).
 
 ## JetBrains Mono Regular
 
