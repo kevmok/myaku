@@ -1,0 +1,330 @@
+#!/usr/bin/env bash
+# Package portable macOS Apple Silicon distribution artifacts for Myaku:
+#   1. myaku-v<VER>-macos-arm64.tar.gz   (CLI + MCP server + libSDL3 + starter pack + SKILL.md)
+#   2. myaku-v<VER>-macos-arm64.mcpb     (One-click Claude Desktop binary extension, Manifest 0.3)
+#   3. install.sh                        (SHA-256 verified macOS one-line installer)
+#   4. SHA256SUMS.txt                    (Checksums for release archives)
+set -euo pipefail
+export PATH="$HOME/.blood/bin:$PATH"
+export LC_ALL=C
+
+usage() { echo "usage: tools/package_dist.sh [--version 0.1.0] [--out DIR] [--verify]"; }
+die() { echo "package_dist: $*" >&2; exit 1; }
+
+version="0.1.0"
+out=""
+verify=false
+while (($#)); do
+    case "$1" in
+        --version)
+            [[ -n "${2:-}" && "$2" != -* ]] || { usage >&2; exit 2; }
+            version="${2#v}"
+            shift 2 ;;
+        --out)
+            [[ -n "${2:-}" && "$2" != -* ]] || { usage >&2; exit 2; }
+            out="$2"
+            shift 2 ;;
+        --verify)
+            verify=true
+            shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+out=${out:-"$root/dist/release-v$version"}
+mkdir -p "$out"
+out=$(cd "$out" && pwd -P)
+cd "$root"
+
+[[ -f "$root/LICENSE" ]] || die "missing LICENSE at repo root"
+[[ -f "$root/install.sh" ]] || die "missing install.sh at repo root"
+[[ -f "$root/site/public/assets/logo.png" ]] || die "missing 128x128 icon at site/public/assets/logo.png"
+
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/myaku-dist.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+
+sdl="libSDL3.0.dylib"
+link="@executable_path/$sdl"
+
+echo "Building portable release myaku binary (apps/lab)..."
+mkdir -p "$scratch/bin"
+myaku_bin="$scratch/bin/myaku"
+blood build --release apps/lab -o "$myaku_bin"
+
+original=$(otool -L "$myaku_bin" | awk '/\/libSDL3[.]0[.]dylib / {print $1}')
+[[ "$original" == /* && -f "$original" ]] || die "cannot locate linked SDL3 ($original)"
+cp "$original" "$scratch/bin/$sdl"
+chmod u+w "$scratch/bin/$sdl"
+install_name_tool -id "$link" "$scratch/bin/$sdl"
+install_name_tool -change "$original" "$link" "$myaku_bin"
+for binary in "$scratch/bin/$sdl" "$myaku_bin"; do
+    codesign --force --sign - "$binary"
+    codesign --verify --strict "$binary"
+done
+
+otool -L "$myaku_bin" | tail -n +2 > "$scratch/links"
+grep -Fq "$link " "$scratch/links" || die "missing bundled SDL3 link"
+if grep -E '/opt/homebrew|/usr/local' "$scratch/links"; then
+    die "nonportable Homebrew/usr-local dependency in myaku binary"
+fi
+
+ver_out=$("$myaku_bin" --version)
+[[ "$ver_out" == "myaku $version" ]] || die "expected 'myaku $version', got '$ver_out'"
+
+# Assemble self-contained starter workspace (2D + 3D scenes, prefabs, models, font, locales).
+starter="$scratch/starter"
+mkdir -p "$starter/scenes" "$starter/prefabs" "$starter/assets/fonts" "$starter/assets/models" "$starter/locales"
+cat > "$starter/game.json" <<'GAMEJSON'
+{
+  "name": "Myaku Starter",
+  "version": "0.1.0",
+  "tick_rate": 60,
+  "window_width": 1280,
+  "window_height": 720,
+  "window_title": "Myaku Starter",
+  "audio_sample_rate": 48000,
+  "swapchain_mode": "sdr_linear",
+  "font_path": "assets/fonts/JetBrainsMono-Regular.ttf",
+  "entry_scene": "scenes/sandbox3d.json"
+}
+GAMEJSON
+
+for scene in sandbox2d.json sandbox3d.json neon2d.json courtyard3d.json; do
+    cp "$root/scenes/$scene" "$starter/scenes/$scene"
+done
+cp "$root"/prefabs/*.json "$starter/prefabs/"
+cp "$root/assets/fonts/JetBrainsMono-Regular.ttf" "$root/assets/fonts/OFL.txt" "$starter/assets/fonts/"
+cp "$root"/assets/models/*.glb "$starter/assets/models/"
+cp "$root/locales/en.json" "$root/locales/fr.json" "$starter/locales/"
+cat > "$starter/AGENTS.md" <<'STARTER_AGENTS'
+# Myaku Starter Workspace
+
+Use Myaku's 3-tool Code Mode MCP server (`search`, `describe`, `execute`) to inspect, edit,
+simulate, and render scenes in this workspace.
+
+Included starter scenes:
+- `scenes/sandbox3d.json` — 3D physics diorama with crates, ramp, steel ball, pendulum, and spring
+- `scenes/sandbox2d.json` — 2D physics sandbox with wooden crates, ramp, and bouncing balls
+- `scenes/neon2d.json` — 2D HDR neon arcade scene with emissive bloom
+- `scenes/courtyard3d.json` — 3D PBR courtyard with textured stone, lanterns, and shadows
+
+Start with `search({ query: "load scene" })` or load a scene directly in Lua:
+`myaku.scene.load("scenes/sandbox3d.json")`.
+STARTER_AGENTS
+
+# ---------------------------------------------------------------------------
+# Artifact 1: CLI + MCP macOS arm64 tarball
+# ---------------------------------------------------------------------------
+tar_stage="$scratch/tarball/myaku"
+mkdir -p "$tar_stage/bin" "$tar_stage/skills/myaku-game"
+cp -p "$myaku_bin" "$scratch/bin/$sdl" "$tar_stage/bin/"
+cp -R "$starter" "$tar_stage/starter"
+cp "$root/skills/myaku-game/SKILL.md" "$tar_stage/skills/myaku-game/SKILL.md"
+cp "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$tar_stage/"
+cat > "$tar_stage/README.txt" <<README
+Myaku v$version (macOS Apple Silicon)
+
+Keep bin/myaku and bin/libSDL3.0.dylib together.
+
+Quickstart:
+  ./bin/myaku --version
+  ./bin/myaku mcp --stdio --workspace ./starter --allow-writes
+  ./bin/myaku dev ./starter --mcp-http --allow-writes
+  ./bin/myaku mcp --print-client-config claude --allow-writes
+
+Full guide: https://github.com/kevmok/myaku
+README
+
+tar_name="myaku-v${version}-macos-arm64.tar.gz"
+tar -C "$scratch/tarball" -czf "$out/$tar_name" myaku
+
+# ---------------------------------------------------------------------------
+# Artifact 2: Claude Desktop .mcpb binary extension (Manifest 0.3)
+# ---------------------------------------------------------------------------
+mcpb_stage="$scratch/mcpb"
+mkdir -p "$mcpb_stage/bin" "$mcpb_stage/skills/myaku-game"
+cp -p "$myaku_bin" "$scratch/bin/$sdl" "$mcpb_stage/bin/"
+cp -R "$starter" "$mcpb_stage/starter"
+cp "$root/skills/myaku-game/SKILL.md" "$mcpb_stage/skills/myaku-game/SKILL.md"
+cp "$root/site/public/assets/logo.png" "$mcpb_stage/icon.png"
+cp "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$mcpb_stage/"
+
+cat > "$mcpb_stage/manifest.json" <<MANIFEST
+{
+  "manifest_version": "0.3",
+  "name": "myaku",
+  "display_name": "Myaku Game Engine",
+  "version": "$version",
+  "description": "Open-source 2D and 3D native Metal game engine for AI agents over 3-tool Code Mode MCP.",
+  "long_description": "Build, simulate, debug, and render native 2D and 3D desktop games with Claude using Myaku's 3-tool Code Mode MCP server (search, describe, execute). Includes deterministic rollback transactions, speculative physics sweeps, causal diagnostics, and native Apple Metal rendering with zero external dependencies.",
+  "author": {
+    "name": "Kevin Mok",
+    "url": "https://github.com/kevmok/myaku"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kevmok/myaku"
+  },
+  "homepage": "https://github.com/kevmok/myaku",
+  "documentation": "https://github.com/kevmok/myaku#readme",
+  "support": "https://github.com/kevmok/myaku/issues",
+  "icon": "icon.png",
+  "keywords": ["game-engine", "2d", "3d", "metal", "physics", "code-mode", "blood"],
+  "license": "MIT",
+  "server": {
+    "type": "binary",
+    "entry_point": "bin/myaku",
+    "mcp_config": {
+      "command": "\${__dirname}/bin/myaku",
+      "args": [
+        "mcp",
+        "--stdio",
+        "--workspace",
+        "\${user_config.workspace_dir}",
+        "--allow-writes",
+        "--init-starter"
+      ]
+    }
+  },
+  "user_config": {
+    "workspace_dir": {
+      "type": "directory",
+      "title": "Game Project Folder",
+      "description": "Folder where Myaku creates and edits your game scenes and assets. Empty folders are seeded automatically with 2D and 3D starter scenes.",
+      "default": "\${HOME}/MyakuGames",
+      "required": true
+    }
+  },
+  "tools": [
+    {
+      "name": "search",
+      "description": "Search Myaku engine operations by keyword or namespace."
+    },
+    {
+      "name": "describe",
+      "description": "Inspect exact parameter types, return shapes, and Lua examples for Myaku operations."
+    },
+    {
+      "name": "execute",
+      "description": "Run a sandboxed Lua 5.1 script against the live game engine inside a deterministic rollback transaction."
+    }
+  ],
+  "compatibility": {
+    "claude_desktop": ">=0.10.0",
+    "platforms": ["darwin"]
+  }
+}
+MANIFEST
+
+mcpb_name="myaku-v${version}-macos-arm64.mcpb"
+rm -f "$out/$mcpb_name"
+(cd "$mcpb_stage" && zip -q -r "$out/$mcpb_name" .)
+
+# ---------------------------------------------------------------------------
+# Artifact 3 & 4: install.sh + SHA256SUMS.txt
+# ---------------------------------------------------------------------------
+cp "$root/install.sh" "$out/install.sh"
+chmod +x "$out/install.sh"
+(
+    cd "$out"
+    shasum -a 256 "$tar_name" "$mcpb_name" > SHA256SUMS.txt
+)
+
+if $verify; then
+    echo "Verifying tarball, installer, and .mcpb bundle from isolated temp directories..."
+
+    # 1. Verify install.sh end-to-end into an isolated MYAKU_HOME (no PATH edits).
+    test_home="$scratch/test_install_home"
+    MYAKU_HOME="$test_home" MYAKU_VERSION="v$version" MYAKU_ARCHIVE_DIR="$out" MYAKU_NO_PATH=1 sh "$out/install.sh"
+    [[ "$("$test_home/bin/myaku" --version)" == "myaku $version" ]] || die "installed myaku --version mismatch"
+
+    # 2. Verify symlink dyld @executable_path resolution.
+    mkdir -p "$scratch/symlink_bin"
+    ln -sf "$test_home/bin/myaku" "$scratch/symlink_bin/myaku"
+    [[ "$("$scratch/symlink_bin/myaku" --version)" == "myaku $version" ]] || die "symlinked myaku failed"
+
+    # 3. Verify .mcpb unzip, manifest.json validity, empty workspace auto-seeding,
+    #    Code Mode MCP initialize -> tools/list -> execute + real Apple Metal render_shot!
+    mcpb_verify="$scratch/mcpb_verify"
+    mkdir -p "$mcpb_verify"
+    unzip -q "$out/$mcpb_name" -d "$mcpb_verify"
+    python3 - "$mcpb_verify" "$version" <<'PYEOF'
+import json, os, sys
+root, ver = sys.argv[1], sys.argv[2]
+with open(os.path.join(root, "manifest.json")) as f:
+    m = json.load(f)
+assert m["manifest_version"] == "0.3", m["manifest_version"]
+assert m["version"] == ver, m["version"]
+assert m["server"]["type"] == "binary"
+ep = os.path.join(root, m["server"]["entry_point"])
+assert os.path.isfile(ep) and os.access(ep, os.X_OK), ep
+assert os.path.isfile(os.path.join(root, m["icon"])), m["icon"]
+assert "workspace_dir" in m["user_config"]
+print("MCPB manifest.json validated OK")
+PYEOF
+
+    fresh_ws="$scratch/fresh_claude_desktop_workspace"
+    empty_cwd="$scratch/empty_cwd"
+    mkdir -p "$empty_cwd"
+    # Run from an empty cwd with zero repo files — exactly how Claude Desktop launches .mcpb binaries!
+    python3 - "$mcpb_verify/bin/myaku" "$fresh_ws" "$empty_cwd" <<'PYEOF'
+import json, os, subprocess, sys
+bin_path, ws, cwd = sys.argv[1], sys.argv[2], sys.argv[3]
+reqs = [
+    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25",
+        "capabilities": {},
+        "clientInfo": {"name": "mcpb-verify", "version": "0.1.0"}
+    }},
+    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+    {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+        "name": "execute",
+        "arguments": {
+            "language": "lua",
+            "dry_run": False,
+            "commit": True,
+            "code": (
+                "myaku.scene.load('scenes/sandbox3d.json')\n"
+                "myaku.sim.step(10)\n"
+                "local shot = myaku.render.shot({ width = 320, height = 180, inspector = true })\n"
+                "return { tick = myaku.sim.meta().tick, uri = shot.uri, width = shot.width, height = shot.height }\n"
+            )
+        }
+    }}
+]
+payload = "\n".join(json.dumps(r) for r in reqs) + "\n"
+proc = subprocess.run(
+    [bin_path, "mcp", "--stdio", "--workspace", ws, "--allow-writes", "--init-starter"],
+    input=payload.encode(),
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    cwd=cwd,
+    timeout=60,
+)
+if proc.returncode != 0:
+    print("STDERR:", proc.stderr.decode(errors="replace"), file=sys.stderr)
+    sys.exit(f"myaku mcp exited {proc.returncode}")
+lines = [ln for ln in proc.stdout.decode().splitlines() if ln.strip()]
+assert len(lines) == 3, f"expected 3 responses, got {len(lines)}: {lines}"
+r1, r2, r3 = [json.loads(ln) for ln in lines]
+assert r1["result"]["serverInfo"]["name"] == "myaku", r1
+tool_names = [t["name"] for t in r2["result"]["tools"]]
+assert tool_names == ["search", "describe", "execute"], tool_names
+res3 = r3["result"]
+assert not res3.get("isError", False), res3
+body = json.loads(res3["content"][0]["text"])
+assert body["ok"] is True and body["committed"] is True, body
+val = body["value"]
+assert val["tick"] == 10 and val["width"] == 320 and val["height"] == 180 and val["uri"].startswith("myaku://artifacts/"), val
+assert os.path.isfile(os.path.join(ws, "scenes/sandbox3d.json")), "starter not seeded"
+print("MCPB live Metal stdio verify OK:", val)
+PYEOF
+fi
+
+echo ""
+echo "Distribution artifacts ready in $out:"
+ls -lh "$out"
+cat "$out/SHA256SUMS.txt"

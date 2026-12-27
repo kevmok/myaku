@@ -29,12 +29,15 @@ JSON files, pack `.mpak` assets, or commit `language: "blood"` module reloads.
 Available transports:
 
 - **Stdio (default, zero-config local agents):** `myaku-lab mcp` (or
-  `myaku-lab mcp --stdio [--scene PATH] [--allow-writes] [--reload-verify CMD]`).
+  `myaku-lab mcp --stdio [--workspace DIR] [--allow-writes] [--init-starter] [--scene PATH] [--reload-verify CMD]`).
   Protocol frames go to `stdout` only; engine, Metal and SDL diagnostics stay
-  on `stderr`. `--reload-verify` applies to `mcp` only.
+  on `stderr`. `--workspace DIR` (or `MYAKU_WORKSPACE`) jails file operations to
+  that game directory instead of `.`; with `--init-starter` and `--allow-writes`,
+  an empty or missing workspace is populated with starter scenes without ever
+  overwriting existing files. `--reload-verify` applies to `mcp` only.
 - **Hardened loopback HTTP (multi-agent attachment):** `myaku-lab mcp --http`
-  (optional `--port PORT`, `--host 127.0.0.1`, `--scene PATH`,
-  `--token-file PATH` inside the workspace, `--allow-writes`,
+  (optional `--workspace DIR`, `--port PORT`, `--host 127.0.0.1`, `--scene PATH`,
+  `--token-file PATH` inside the workspace, `--allow-writes`, `--init-starter`,
   `--reload-verify CMD`). Binds strictly to `127.0.0.1`, requires a per-session
   256-bit `Bearer` token (`401` when missing or wrong), and rejects every
   request carrying an `Origin` header (`403`).
