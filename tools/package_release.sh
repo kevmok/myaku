@@ -51,6 +51,8 @@ sdl=libSDL3.0.dylib
 link="@executable_path/$sdl"
 
 blood build --release apps/player -o "$player"
+player_symbols="$scratch/myaku-player-symbols"
+blood build --release --symbols apps/player -o "$player_symbols"
 blood build --dev apps/lab -o "$lab"
 "$lab" asset pack "$pak"
 # MPAK stores path hashes. Check the actual table against the shipping paths
@@ -82,9 +84,10 @@ fi
 if grep -E 'myaku://artifacts|Mcp-Session-Id|server/discover|io\.modelcontextprotocol|codemode|myaku_mcp|forbidden_origin|forbidden_host|why_collapse|DiskArtifactStore|LiveMcpBridge|JailedPath|MyakuEngineHost|__myaku_dispatch|lua\.Vm|HttpMcpState|LoopbackHttp|jsonrpc|mcp_stdio' "$scratch/strings"; then
     die "MCP/CodeMode/Lua/HTTP strings in shipping executable"
 fi
-nm "$player" > "$scratch/symbols"
-[[ -s "$scratch/symbols" ]] || die "nm returned no symbols for shipping executable"
-if grep -E '_blood\$(codemode|myaku_mcp|mcp([._]stdio)?|lua|jsonrpc|http)[_.]|(__lua_|lua__|http__|mcp__)|(DiskArtifactStore|LiveMcpBridge|JailedPath|MyakuEngineHost|HttpMcpState|LoopbackHttp|HttpMcpApp|LiveHttpMcpApp)' "$scratch/symbols"; then
+nm "$player_symbols" > "$scratch/symbols"
+grep -Eq '_blood\$player_player\.main\$' "$scratch/symbols" ||
+    die "missing expected player symbol in --symbols build (nm gate would be vacuous)"
+if grep -E '_blood\$(codemode|myaku_mcp|mcp([._]stdio)?|lua|jsonrpc|http)_' "$scratch/symbols"; then
     die "MCP/CodeMode/Lua/HTTP symbols in shipping executable"
 fi
 

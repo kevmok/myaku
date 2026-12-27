@@ -71,19 +71,22 @@ Always work through the three tools in order:
   `max_host_calls` / `max_gpu_renders` is exceeded, the entire world rolls back
   bit-for-bit (`rollback_verified: true`, `post_hash == pre_hash`) with a
   structured causal trace.
-- **Zero ambient Lua I/O:** `os`, `io`, `dofile`, `loadfile`, `require`,
-  `debug`, and `package` are removed. Only the global `myaku` table is exposed.
+- **Safe Lua 5.1 sandbox:** `os`, `io`, `dofile`, `loadfile`, `require`,
+  `debug`, and `package` are removed. Safe Lua standard libraries (`string`,
+  `table`, `math`, and `bit`) remain available alongside the global `myaku`
+  table.
 - **Speculative A/B tuning (`myaku.sim.sweep`):** test multiple parameter
   candidates from one checkpoint inside a single `execute` call instead of
-  iterating across turns:
+  iterating across turns (example assumes `scenes/physics_diorama3d.json` is
+  loaded):
 
 ```lua
 local base = myaku.sim.checkpoint()
 local best = myaku.sim.sweep({
-  candidates = { 40, 60, 80, 100, 120 },
-  each = function(stiffness)
+  candidates = { 0.2, 0.4, 0.6, 0.8 },
+  each = function(friction)
     myaku.sim.restore(base)
-    myaku.scene.patch("tower_leg", { spring_stiffness = stiffness })
+    myaku.scene.patch("block_t0_1", { friction = friction })
     myaku.sim.step(240)
     return myaku.physics.why_collapse({ baseline = base, slop = 0.02 })
   end,
@@ -91,7 +94,10 @@ local best = myaku.sim.sweep({
   pick = "first",
   apply = true,
 })
-return { found = best.found, stiffness = best.candidate, summary = best.result.summary }
+if best.found then
+  return { found = true, friction = best.candidate, summary = best.result.summary }
+end
+return { found = false, trials = #best.trials }
 ```
 
 - **Anti-bloat media (`ResourceLink` default):** `myaku.render.shot()`,
@@ -111,11 +117,15 @@ To replace an allowlisted module under `src/` (never `pkg/`, `apps/`,
 
 - Call `execute` with `language: "blood"`, `target: "src/your_module.blood"`,
   and the complete replacement source in `code`.
-- Start with `dry_run: true` to compile, smoke-test, and verify checkpoint
-  hashes without modifying disk.
-- Only when the server runs with `--allow-writes`, rerun with
-  `dry_run: false, commit: true`. Any build, smoke, or hash failure restores
-  the original file and session bytes atomically.
+- Start with `dry_run: true`: checks run in an isolated temporary copy and the
+  workspace module is never written.
+- Committing (`dry_run: false, commit: true`) requires `--allow-writes` on the
+  server **and** either a configured verifier (`reload_verify`) or a dev
+  session with `reload_build` and `reload_candidate`. Without one of those, a
+  type-check-only pass is refused with `verification_unavailable`.
+- On any build, smoke, or hash failure, both the module and dev-session files
+  are restored from backup (or a rollback/restoration failure is reported if
+  restoration itself fails).
 
 ## Standalone CLI fallback and CI automation
 
