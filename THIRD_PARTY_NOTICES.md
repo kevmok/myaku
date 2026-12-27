@@ -49,6 +49,10 @@ The MIT and Apache-2.0 license texts are in [LICENSE-MIT](pkg/mikktspace/LICENSE
 and [LICENSE-APACHE](pkg/mikktspace/LICENSE-APACHE).
 
 The upstream sources, tests, README, and `package.blood` are included verbatim.
+[`tools/cook_bloodshot_glb/mikktspace_local.blood`](tools/cook_bloodshot_glb/mikktspace_local.blood)
+is an altered offline adaptation of `pkg/mikktspace` (changed types, names, and
+fixed 180-degree threshold API) used strictly by the offline GLB post-cooker,
+with zero runtime dependency in engine packages or `apps/player`.
 `pkg/mikktspace` is an altered Blood adaptation of MikkTSpace via
 `bevy_mikktspace` 1.0.0 (`Zlib AND (MIT OR Apache-2.0)`). The upstream
 third-party notices are reproduced verbatim below:
