@@ -2,6 +2,10 @@
 //
 // `codemode.JailedPath` checks text only. The functions here add what needs a disk: they follow every
 // link in a path and refuse one that leaves the workspace, or that leaves `src/` for a module.
+//
+// `std.sys.Fs` opens by path only; it has no `openat`. So the `_anchored` functions take a resolved
+// path, refuse a link at its last name, and check afterwards that the directories are still the real
+// ones and that the path names the very file they used. A swap in between is caught, not prevented.
 namespace myaku_mcp
 
 pub const MAX_ARTIFACT_BYTES: u64 = 16_777_216
@@ -10,6 +14,8 @@ pub const MAX_ARTIFACTS: u64 = 256
 pub const MAX_ARTIFACT_STORE_BYTES: u64 = 536_870_912
 priv const ARTIFACT_INDEX_FILE: str = "index.json"
 priv const MAX_ARTIFACT_INDEX_BYTES: u64 = 1_048_576
+/// Marks an index as this store's own, so that some other `index.json` is never taken for one.
+priv const ARTIFACT_INDEX_FORMAT: str = "myaku-artifacts-1"
 
 /// RFC 4648 base64 with the standard alphabet and padding.
 pub fn encode_base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .Standard) }
@@ -81,6 +87,109 @@ pub fn canonicalize_within_root(root: str, raw_rel: str) -> (codemode.JailedPath
     (rel, target)
 }
 
+/// Refuses any link among `names`, one below the other, under `root`, even one that stays inside. Outputs need
+/// this: writing through a link would replace a file the caller did not name.
+priv fn refuse_links(root: str, names: [str]) needs { std.sys.Fs } fails { ArtifactError } {
+    let at = canonical_root(root)?
+    for name in names {
+        at = std.path.join(at, name)
+        let st = std.sys.Fs.lstat(at) catch { e => if e.kind == .NotFound { return } else { fail artifact_io(e) } }
+        if st.kind == .Symlink { fail path_violation(std.text.join([n.clone() for n in names], "/"), "$at is a link, and nothing is written through one") }
+    }
+}
+
+/// The identity of the directory at `dir`, which must be its own resolved path: no link anywhere in it.
+priv fn real_dir_id(dir: str) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { ArtifactError } {
+    let now = std.sys.Fs.resolve(dir) catch { e => fail artifact_io(e) }
+    let st = std.sys.Fs.lstat(dir) catch { e => fail artifact_io(e) }
+    if now != dir || st.kind != .Dir { fail .PathViolation { detail: "$dir was replaced by a link or a file" } }
+    st.file_id()
+}
+
+/// Makes every missing directory from `base`, a resolved one, down through `names`. Unlike
+/// `make_dir_all`, a link standing at a step is refused.
+priv fn make_real_dirs(base: str, names: [str]) -> str needs { std.sys.Fs } fails { ArtifactError } {
+    let at = base.clone()
+    for name in names {
+        at = std.path.join(at, name)
+        std.sys.Fs.create_dir(at) catch { e => if e.kind != .Exists { fail artifact_io(e) } }
+        let st = std.sys.Fs.lstat(at) catch { e => fail artifact_io(e) }
+        if st.kind != .Dir { fail .PathViolation { detail: "$at is a link or a file, not a directory" } }
+    }
+    let canon = std.sys.Fs.resolve(at) catch { e => fail artifact_io(e) }
+    let _ = real_dir_id(canon)?
+    canon
+}
+
+priv fn parent_dir(path: str) -> str { std.path.parent(path) ?? "/" }
+
+priv fn read_open_file(fd: std.os.Fd, path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { ArtifactError } {
+    let st = std.sys.Fs.stat_fd(fd) catch { e => fail artifact_io(e) }
+    if st.kind != .File { fail .PathViolation { detail: "$path is not a regular file" } }
+    if st.len > max { fail .TooLarge { size_bytes: st.len, max_bytes: max } }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, max) catch { _ => fail .Io { detail: "$path: cannot be read, or grew above $max bytes" } }
+    let _ = real_dir_id(parent_dir(path))?
+    let at = std.sys.Fs.lstat(path) catch { e => fail artifact_io(e) }
+    if at.kind != .File || at.file_id() != st.file_id() { fail .PathViolation { detail: "$path was replaced while it was read" } }
+    bytes.view_of().to_vec()
+}
+
+/// Reads the plain file at `path`, whose directory must be a resolved path. A link there is refused.
+priv fn read_anchored(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { ArtifactError } {
+    let _ = real_dir_id(parent_dir(path))?
+    let st = std.sys.Fs.lstat(path) catch { e => fail artifact_io(e) }
+    if st.kind != .File { fail .PathViolation { detail: "$path is a link or not a regular file" } }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { e => fail artifact_io(e) }
+    let r = try read_open_file(fd, path, max)
+    std.sys.Fs.close_quiet(move fd)
+    r?
+}
+
+/// Writes a file that must not exist yet, so nothing already there is overwritten or followed.
+priv fn create_file(path: str, bytes: [u8]) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    errdefer { let _ = try std.sys.Fs.remove(path) }
+    let written: Result<Option<std.sys.FileId>, std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.stat_fd(fd)?.file_id()
+    }
+    std.sys.Fs.close_quiet(move fd)
+    written?
+}
+
+/// Refuses to write over anything but a plain file. `over_link` admits a link as well, since the
+/// rename that follows replaces the link itself.
+priv fn check_replaceable(path: str, over_link: bool) needs { std.sys.Fs } fails { ArtifactError } {
+    let st = std.sys.Fs.lstat(path) catch { e => if e.kind == .NotFound { return } else { fail artifact_io(e) } }
+    if st.kind == .File || (over_link && st.kind == .Symlink) { return }
+    fail .PathViolation { detail: "$path is a link or not a regular file, so it is not overwritten" }
+}
+
+/// Replaces the file at `path` in one rename. The rename never follows a link, but one is refused
+/// unless `over_link`, which a rollback uses to put a file back over a planted link.
+priv fn write_anchored(path: str, bytes: [u8], over_link: bool = false) needs { std.sys.Fs } fails { ArtifactError } {
+    let dir = parent_dir(path)
+    let dir_id = real_dir_id(dir)?
+    check_replaceable(path, over_link)?
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let staged = std.path.join(dir, ".myaku-$pid-$nonce.tmp")
+    let id = create_file(staged, bytes) catch { e => fail artifact_io(e) }
+    errdefer { let _ = try std.sys.Fs.remove(staged) }
+    if real_dir_id(dir)? != dir_id { fail .PathViolation { detail: "$dir was replaced during a write" } }
+    check_replaceable(path, over_link)?
+    std.sys.Fs.rename(staged, path) catch { e => fail artifact_io(e) }
+    let now = std.sys.Fs.lstat(path) catch { e => fail artifact_io(e) }
+    if real_dir_id(dir)? != dir_id || now.file_id() != id { fail .PathViolation { detail: "$path was replaced during a write" } }
+}
+
+/// Deletes the plain file at `path`. With `over_link` a link there goes too, but never its target.
+priv fn remove_anchored(path: str, over_link: bool = false) needs { std.sys.Fs } fails { ArtifactError } {
+    let _ = real_dir_id(parent_dir(path))?
+    let st = std.sys.Fs.lstat(path) catch { e => if e.kind == .NotFound { return } else { fail artifact_io(e) } }
+    if st.kind != .File && !(over_link && st.kind == .Symlink) { fail .PathViolation { detail: "$path is not a regular file, so it is not removed" } }
+    std.sys.Fs.remove(path) catch { e => fail artifact_io(e) }
+}
+
 /// Like `canonicalize_within_root`, for a module that `language: "blood"` replaces. The resolved path
 /// must obey the module rules too, so a link from `src/` into `pkg/` is refused even though it stays
 /// inside the workspace.
@@ -110,7 +219,9 @@ pub fn check_disk_collision(a: str, b: str) -> bool needs { std.sys.Fs } {
 
 /// What is on disk beside the artifacts, so a restarted server still knows them.
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct ArtifactIndex {
+    format: str
     next_seq: u64
     entries: Vec<StoredArtifact>
 }
@@ -119,6 +230,11 @@ priv struct ArtifactIndex {
 pub struct ArtifactStoreState {
     /// Resolved directory of a disk store; empty for one in memory.
     priv dir: str = ""
+    /// Which directory that was when the store opened.
+    priv dir_id: Option<std.sys.FileId> = .None
+    /// The resolved directory `dir` was made below, and the names from there to it.
+    priv base: str = ""
+    priv names: Vec<str> = []
     /// The directory as configured, which `rel_path` shows.
     priv dir_label: str = ""
     priv next_seq: u64 = 1
@@ -134,18 +250,6 @@ priv fn is_artifact_token(s: str, max: u64, allow_dash: bool) -> bool {
         if !plain && !(allow_dash && i > 0 && (c == '-' || c == '_')) { return false }
     }
     true
-}
-
-priv fn mime_of_extension(id: str) -> str {
-    let parts = id.split(".")
-    match parts[parts.len() - 1] {
-        "png" => "image/png"
-        "mp4" => "video/mp4"
-        "json" => "application/json"
-        "txt" => "text/plain"
-        "md" => "text/markdown"
-        _ => "application/octet-stream"
-    }
 }
 
 /// How a new artifact is named and described.
@@ -164,6 +268,7 @@ priv fn artifact_label(prefix: str, ext: str, of: (str, str)) -> ArtifactLabel {
 /// names the same bytes.
 priv fn plan_artifact(st: ArtifactStoreState, label: ArtifactLabel, size_bytes: u64) -> StoredArtifact fails { ArtifactError } {
     if size_bytes > MAX_ARTIFACT_BYTES { fail .TooLarge { size_bytes, max_bytes: MAX_ARTIFACT_BYTES } }
+    if st.next_seq == std.u64.MAX { fail .Io { detail: "the store has used every artifact number" } }
     if !is_artifact_token(label.prefix, 64, true) { fail .InvalidId { detail: "the prefix must be lowercase letters, digits, - or _" } }
     if !is_artifact_token(label.ext, 16, false) { fail .InvalidId { detail: "the extension must be lowercase letters and digits" } }
     let id = codemode.JailedPath.parse_artifact_id("${label.prefix}-${st.next_seq}.${label.ext}") catch { e => fail .InvalidId { detail: "$e" } }
@@ -179,6 +284,11 @@ priv fn plan_artifact(st: ArtifactStoreState, label: ArtifactLabel, size_bytes: 
 priv fn admit_artifact(mut st: ArtifactStoreState, meta: StoredArtifact) -> Vec<str> {
     st.entries.push(meta.clone())
     st.next_seq += 1
+    trim_artifacts(mut st)
+}
+
+/// Drops the oldest artifacts until both limits hold, always keeping the newest one.
+priv fn trim_artifacts(mut st: ArtifactStoreState) -> Vec<str> {
     let total: u64 = 0
     for e in st.entries { total += e.size_bytes }
     let drop: u64 = 0
@@ -211,104 +321,154 @@ priv fn artifact_data(move meta: StoredArtifact, move bytes: Vec<u8>) -> Artifac
 }
 
 priv fn save_artifact_index(st: ArtifactStoreState) needs { std.sys.Fs } fails { ArtifactError } {
-    let index = ArtifactIndex { next_seq: st.next_seq, entries: st.entries.clone() }
-    let text = std.json.encode(index)
-    std.sys.Fs.write_atomic(std.path.join(st.dir, ARTIFACT_INDEX_FILE), text) catch { e => fail artifact_io(e) }
+    let index = ArtifactIndex { format: ARTIFACT_INDEX_FORMAT, next_seq: st.next_seq, entries: st.entries.clone() }
+    write_anchored(std.path.join(st.dir, ARTIFACT_INDEX_FILE), std.json.encode(index))?
 }
 
 /// The sequence number in `<prefix>-<seq>.<ext>`, or `None` for a file this store did not name.
 priv fn artifact_seq(id: str) -> Option<u64> {
-    let stem = id.split(".")[0].clone()
-    let parts = stem.split("-")
-    if parts.len() < 2 { return .None }
-    let n: Option<u64> = try std.text.parse_u64(parts[parts.len() - 1])
-    n
+    let parts = id.split(".")
+    if parts.len() != 2 || !is_artifact_token(parts[1], 16, false) { return .None }
+    let dash = std.text.rfind(parts[0], "-") catch { NotFound => return .None }
+    if !is_artifact_token(parts[0][..dash], 64, true) { return .None }
+    let digits = parts[0][dash + 1..].clone()
+    let n: Option<u64> = try std.text.parse_u64(digits)
+    // `01` and `1` would give two names one number.
+    if n is .Some(seq) && "$seq" == digits { n } else { .None }
 }
 
-/// Trusts the index only about files that are really there, plain, and named the way the store names
-/// them. Files the index lost are listed again by extension.
-priv fn load_artifact_entries(mut st: ArtifactStoreState) needs { std.sys.Fs } fails { ArtifactError } {
-    let known: Map<str, StoredArtifact> = Map.new()
-    let index_path = std.path.join(st.dir, ARTIFACT_INDEX_FILE)
+/// The index of the store at `dir`, or `None` for a new store. A file there that is not an index of
+/// this store fails, because the next save would replace it.
+priv fn read_artifact_index(dir: str) -> Option<ArtifactIndex> needs { std.sys.Fs } fails { ArtifactError } {
+    let path = std.path.join(dir, ARTIFACT_INDEX_FILE)
+    let there = std.sys.Fs.exists(path) catch { e => fail artifact_io(e) }
+    if !there { return .None }
+    let bytes = read_anchored(path, MAX_ARTIFACT_INDEX_BYTES)?
     let index: Option<ArtifactIndex> = try {
-        let bytes = std.sys.Fs.read_regular_bounded(index_path, MAX_ARTIFACT_INDEX_BYTES)?
         std.json.decode<ArtifactIndex>(std.bytes.to_str(bytes)?)?
     }
-    if index is .Some(found) {
-        st.next_seq = std.num.max(st.next_seq, found.next_seq)
-        for e in found.entries { known.insert(e.id.clone(), e.clone()) }
-    }
+    if index is .Some(found) && found.format == ARTIFACT_INDEX_FORMAT { return .Some(found.clone()) }
+    fail .Io { detail: "$path is not an artifact index. Move it away, or choose another artifact directory" }
+}
+
+/// Lists what the index records and the disk confirms: a plain file, named the way the store names
+/// them. The index is the only claim of ownership. Nothing else in the directory is listed, read or
+/// deleted.
+priv fn load_artifact_entries(mut st: ArtifactStoreState) needs { std.sys.Fs } fails { ArtifactError } {
+    let Some(index) = read_artifact_index(st.dir)? else { return }
+    st.next_seq = std.num.max(st.next_seq, index.next_seq)
     let rows: Vec<(u64, StoredArtifact)> = []
-    let listing = std.sys.Fs.list(st.dir) catch { e => fail artifact_io(e) }
-    for entry in listing {
-        let .Ok(id) = try codemode.JailedPath.parse_artifact_id(entry.name) else { continue }
-        let Some(seq) = artifact_seq(id) else { continue }
-        let .Ok(info) = try std.sys.Fs.stat(std.path.join(st.dir, id)) else { continue }
-        if info.kind != .File || info.len > MAX_ARTIFACT_BYTES { continue }
+    let seen: Set<str> = Set.new()
+    for e in index.entries {
+        let .Ok(id) = try codemode.JailedPath.parse_artifact_id(e.id) else { continue }
+        let .Some(seq) = artifact_seq(id) else { continue }
+        let .Ok(info) = try std.sys.Fs.lstat(std.path.join(st.dir, id)) else { continue }
+        if info.kind != .File || info.len > MAX_ARTIFACT_BYTES || !seen.insert(id.clone()) { continue }
         st.next_seq = std.num.max(st.next_seq, std.u64.saturating_add(seq, 1))
-        let old = known.lookup(id)
         rows.push((seq, StoredArtifact {
-            uri: "$ARTIFACT_URI_PREFIX$id", name: id.clone()
-            mime_type: if old is .Some(o) { o.mime_type.clone() } else { mime_of_extension(id) }
-            description: if old is .Some(o) { o.description.clone() } else { "" }
+            uri: "$ARTIFACT_URI_PREFIX$id", name: id.clone(), mime_type: e.mime_type.clone(), description: e.description.clone()
             size_bytes: info.len, rel_path: "${st.dir_label}/$id", id
         }))
     }
-    rows.sort_by { a, b => a.0.cmp(b.0) }
+    rows.sort_by { a, b => if a.0 == b.0 { a.1.id.cmp(b.1.id) } else { a.0.cmp(b.0) } }
     st.entries = [row.1.clone() for row in rows]
+    let evicted = trim_artifacts(mut st)
+    if evicted.is_empty() { return }
+    save_artifact_index(st)?
+    delete_artifacts(st, evicted)?
+}
+
+/// Where an artifact directory starts, resolved, and the names below it that must not be links.
+priv fn artifact_dir_parts(config: ServerConfig) -> (str, Vec<str>) needs { std.sys.Fs } fails { ArtifactError } {
+    let label = config.artifacts_dir
+    let root = canonical_root(config.workspace_root)?
+    if !label.starts_with("/") {
+        let rel = codemode.JailedPath.parse(label) catch { e => fail path_violation(label, "$e") }
+        return (root, rel.segments())
+    }
+    let path = std.path.normalize(label)
+    for base in [root.clone(), std.path.normalize(config.workspace_root)] {
+        if base.starts_with("/") && path.starts_with("$base/") {
+            let rest = path[base.len() + 1..].clone()
+            return (root, rest.split("/"))
+        }
+    }
+    // Only root can place a link in `/`, so `/tmp` and `/var` are followed there and nowhere else.
+    let below = path[1..].clone()
+    let names = below.split("/")
+    if names[0].is_empty() { fail path_violation(label, "the artifact directory cannot be /") }
+    let first = "/${names[0]}"
+    let there = std.sys.Fs.exists(first) catch { e => fail artifact_io(e) }
+    if !there { return ("/", names) }
+    let top = std.sys.Fs.resolve(first) catch { e => fail artifact_io(e) }
+    (top, [names[i].clone() for i in 1..names.len()])
 }
 
 /// Opens, and creates if missing, the artifact directory of `config`. A relative one must stay inside
-/// the workspace. An absolute one is the operator's own choice.
+/// the workspace. An absolute one is the operator's own choice. Neither may pass through a link.
 pub fn open_artifact_store(config: ServerConfig) -> ArtifactStoreState needs { std.sys.Fs } fails { ArtifactError } {
-    let label = config.artifacts_dir.clone()
-    let dir = if label.starts_with("/") { label.clone() } else { canonicalize_within_root(config.workspace_root, label)?.1 }
-    std.sys.Fs.make_dir_all(dir) catch { e => fail artifact_io(e) }
-    let canon = std.sys.Fs.resolve(dir) catch { e => fail artifact_io(e) }
-    let st = ArtifactStoreState { dir: canon, dir_label: label }
+    let (base, names) = artifact_dir_parts(config)?
+    let dir = make_real_dirs(base, names)?
+    let st = ArtifactStoreState { dir_id: real_dir_id(dir)?, dir, base, names, dir_label: config.artifacts_dir.clone() }
     load_artifact_entries(mut st)?
     st
 }
 
-/// The file of an artifact, refused if the directory has since become a link to somewhere else.
+/// The file of an artifact, refused if the directory is no longer the one the store opened.
 priv fn artifact_file(st: ArtifactStoreState, id: str) -> str needs { std.sys.Fs } fails { ArtifactError } {
-    let now = std.sys.Fs.resolve(st.dir) catch { e => fail artifact_io(e) }
-    if now != st.dir { fail .PathViolation { detail: "the artifact directory was replaced by a link" } }
+    if real_dir_id(st.dir)? != st.dir_id { fail .PathViolation { detail: "the artifact directory was replaced. Restart the server to use the new one" } }
     std.path.join(st.dir, id)
 }
 
-priv fn artifact_exists(st: ArtifactStoreState, id: str) -> bool needs { std.sys.Fs } fails { ArtifactError } {
-    let path = artifact_file(st, id)?
-    std.sys.Fs.exists(path) catch { e => fail artifact_io(e) }
+/// Deletes files the store itself wrote. Something else now standing at such a name is not the
+/// store's any more, so it stays.
+priv fn delete_artifacts(st: ArtifactStoreState, ids: [str]) needs { std.sys.Fs } fails { ArtifactError } {
+    for id in ids {
+        let path = artifact_file(st, id)?
+        remove_anchored(path) catch { e => if !(e is .PathViolation { detail: _ }) { fail e } }
+    }
 }
 
 priv fn disk_store(mut st: ArtifactStoreState, label: ArtifactLabel, data: [u8]) -> StoredArtifact
     needs { std.sys.Fs } fails { ArtifactError } {
-    std.sys.Fs.make_dir_all(st.dir) catch { e => fail artifact_io(e) }
-    let meta = plan_artifact(st, label, data.len())?
-    // Another server on the same workspace may have taken the number.
-    while artifact_exists(st, meta.id)? {
-        st.next_seq += 1
-        meta = plan_artifact(st, label, data.len())?
+    // Nothing the live store holds changes until the file and the index are both on disk.
+    let next = st.clone()
+    let there = std.sys.Fs.exists(next.dir) catch { e => fail artifact_io(e) }
+    if !there {
+        // Clearing `.myaku/` under a running server is fine: the store starts again, ids go on.
+        next.dir = make_real_dirs(next.base, next.names)?
+        next.dir_id = real_dir_id(next.dir)?
+        next.entries = []
     }
-    let path = artifact_file(st, meta.id)?
-    std.sys.Fs.write_atomic(path, data) catch { e => fail artifact_io(e) }
-    for id in admit_artifact(mut st, meta) {
-        let old = artifact_file(st, id)?
-        std.sys.Fs.remove(old) catch { e => if e.kind != .NotFound { fail artifact_io(e) } }
+    let meta = plan_artifact(next, label, data.len())?
+    loop {
+        let path = artifact_file(next, meta.id)?
+        let made = try create_file(path, data)
+        match made {
+            .Ok(_) => break
+            // Something else has this name, such as an artifact of another server on this workspace.
+            .Err(e) => if e.kind != .Exists { fail artifact_io(e) }
+        }
+        next.next_seq += 1
+        meta = plan_artifact(next, label, data.len())?
     }
-    save_artifact_index(st)?
+    let evicted = admit_artifact(mut next, meta)
+    save_artifact_index(next) catch { e => {
+        delete_artifacts(next, [meta.id.clone()]) catch { left => fail .Io { detail: "$e, and ${meta.id} was left behind: $left" } }
+        fail e
+    } }
+    st = move next
+    delete_artifacts(st, evicted)?
     meta
 }
 
 priv fn disk_read(st: ArtifactStoreState, raw_id: str) -> ArtifactData needs { std.sys.Fs } fails { ArtifactError } {
     let meta = find_artifact(st, raw_id)?
     let path = artifact_file(st, meta.id)?
-    let info = std.sys.Fs.stat(path) catch { _ => fail .NotFound { id: meta.id.clone() } }
-    if info.kind != .File { fail .PathViolation { detail: "artifact ${meta.id} is not a regular file" } }
-    if info.len > MAX_ARTIFACT_BYTES { fail .TooLarge { size_bytes: info.len, max_bytes: MAX_ARTIFACT_BYTES } }
-    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_ARTIFACT_BYTES) catch { e => fail artifact_io(e) }
-    artifact_data(move meta, bytes.view_of().to_vec())
+    let there = std.sys.Fs.exists(path) catch { e => fail artifact_io(e) }
+    if !there { fail .NotFound { id: meta.id.clone() } }
+    let bytes = read_anchored(path, MAX_ARTIFACT_BYTES)?
+    artifact_data(move meta, move bytes)
 }
 
 priv fn memory_store(mut st: ArtifactStoreState, label: ArtifactLabel, data: Vec<u8>) -> StoredArtifact fails { ArtifactError } {
