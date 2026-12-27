@@ -301,28 +301,44 @@ const CAPABILITIES = [
   }
 ];
 
+const RELEASE_BASE = "https://github.com/kevmok/myaku/releases/latest/download";
+const CURSOR_DEEPLINK = "cursor://anysphere.cursor-deeplink/mcp/install?name=myaku&config=eyJjb21tYW5kIjoiL2Jpbi9zaCIsImFyZ3MiOlsiLWMiLCJleGVjIFwiJEhPTUUvLm15YWt1L2Jpbi9teWFrdVwiIG1jcCAtLXN0ZGlvIC0tYWxsb3ctd3JpdGVzIl19";
+const VSCODE_DEEPLINK = "vscode:mcp/install?%7B%22name%22%3A%22myaku%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22%2Fbin%2Fsh%22%2C%22args%22%3A%5B%22-c%22%2C%22exec%20%5C%22%24HOME%2F.myaku%2Fbin%2Fmyaku%5C%22%20mcp%20--stdio%20--allow-writes%22%5D%7D";
+
 const MCP_SNIPPETS = {
-  claude: {
-    lead: "Register Myaku once in Claude Code over stdio:",
-    code: "claude mcp add myaku -- .myaku/bin/myaku-lab mcp --allow-writes",
+  desktop: {
+    lead: "No terminal needed. Download the Claude Desktop extension and drop it into Settings > Extensions:",
+    actions: [
+      { label: "Download for Claude Desktop (.mcpb)", href: `${RELEASE_BASE}/myaku-v0.1.0-macos-arm64.mcpb`, primary: true, download: true },
+      { label: "View v0.1.0 release notes", href: "https://github.com/kevmok/myaku/releases/latest", primary: false }
+    ],
+    sub: "Then paste this first prompt into Claude:",
+    code: "Load scenes/sandbox3d.json, render a Metal screenshot, and build a taller crate tower under warm twilight lighting.",
+    note: "Empty game folders (default ~/MyakuGames) are seeded automatically with 2D and 3D starter scenes and embedded Metal shaders."
+  },
+  prompt: {
+    lead: "Paste this into Claude Code, Codex, Cursor, or OpenCode to let your AI handle setup:",
+    actions: [],
+    sub: "",
+    code: `Install Myaku with \`curl -fsSL ${RELEASE_BASE}/install.sh | sh\`, register ~/.myaku/bin/myaku mcp --allow-writes as an MCP server, open the starter 3D scene in ~/.myaku/starter, render a Metal screenshot, and launch the live window so I can see it.`,
     note: "Exposes 3 Code Mode tools (search, describe, execute) under 500 tokens with bit-exact rollback transactions."
   },
-  json: {
-    lead: "Connect Codex, Gemini, OpenCode, Cursor, or any MCP client:",
-    code: JSON.stringify({
-      mcpServers: {
-        myaku: {
-          command: ".myaku/bin/myaku-lab",
-          args: ["mcp", "--allow-writes"]
-        }
-      }
-    }, null, 2),
-    note: "Runs 100% locally in pure Blood with zero cloud accounts and default dry-run safety when --allow-writes is omitted."
+  ide: {
+    lead: "Run the one-line installer once, then click your editor to register Myaku:",
+    actions: [
+      { label: "Open in Cursor", href: CURSOR_DEEPLINK, primary: true },
+      { label: "Open in VS Code", href: VSCODE_DEEPLINK, primary: false }
+    ],
+    sub: "Step 1: install ~/.myaku/bin/myaku in Terminal:",
+    code: `curl -fsSL ${RELEASE_BASE}/install.sh | sh`,
+    note: "SHA-256 verified install into ~/.myaku/bin/myaku with bundled libSDL3.0.dylib. No Homebrew or Blood compiler required."
   },
-  live: {
-    lead: "Watch live edits in a native Metal window while chatting:",
-    code: ".myaku/bin/myaku-lab dev my_game --mcp-http --port 7420",
-    note: "Hard-binds to 127.0.0.1 with per-session Bearer auth and Origin rejection, applying edits cleanly at tick boundaries."
+  cli: {
+    lead: "Install Myaku and register MCP in Claude Code or Codex:",
+    actions: [],
+    sub: "",
+    code: `curl -fsSL ${RELEASE_BASE}/install.sh | sh\n\n# Claude Code\nclaude mcp add myaku -- "$HOME/.myaku/bin/myaku" mcp --allow-writes\n\n# Codex\ncodex mcp add myaku -- "$HOME/.myaku/bin/myaku" mcp --allow-writes`,
+    note: "Run `myaku mcp --print-client-config cursor --allow-writes` (or claude, codex, vscode) anytime for exact local config."
   }
 };
 
@@ -1022,21 +1038,44 @@ document.querySelectorAll("[data-open-reel]").forEach((btn) => {
 
 const mcpDialog = document.getElementById("mcp-dialog");
 const mcpLead = document.getElementById("mcp-pane-lead");
+const mcpActionRow = document.getElementById("mcp-action-row");
+const mcpSub = document.getElementById("mcp-pane-sub");
 const mcpSnippet = document.getElementById("mcp-snippet");
 const mcpNote = document.getElementById("mcp-pane-note");
 const mcpCopy = document.getElementById("mcp-copy");
 
 function selectMcpClient(key) {
-  const s = MCP_SNIPPETS[key];
+  const s = MCP_SNIPPETS[key] || MCP_SNIPPETS.desktop;
   document.querySelectorAll("#mcp-client-tabs button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.client === key)));
   mcpLead.textContent = s.lead;
+
+  mcpActionRow.innerHTML = "";
+  const hasActions = Array.isArray(s.actions) && s.actions.length > 0;
+  mcpActionRow.classList.toggle("is-hidden", !hasActions);
+  if (hasActions) {
+    s.actions.forEach((act) => {
+      const a = document.createElement("a");
+      a.className = act.primary ? "btn-primary" : "btn-outline";
+      a.textContent = act.label;
+      a.href = act.href;
+      if (act.href.startsWith("https://")) {
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+      }
+      if (act.download) a.setAttribute("download", "");
+      mcpActionRow.appendChild(a);
+    });
+  }
+
+  mcpSub.textContent = s.sub || "";
+  mcpSub.classList.toggle("is-hidden", !s.sub);
   mcpSnippet.textContent = s.code;
   mcpNote.textContent = s.note;
   mcpCopy.textContent = "Copy";
 }
 
 document.querySelectorAll("#mcp-client-tabs button").forEach((btn) => btn.addEventListener("click", () => selectMcpClient(btn.dataset.client)));
-document.querySelectorAll("[data-open-mcp]").forEach((btn) => btn.addEventListener("click", () => { selectMcpClient("claude"); mcpDialog.showModal(); }));
+document.querySelectorAll("[data-open-mcp]").forEach((btn) => btn.addEventListener("click", () => { selectMcpClient("desktop"); mcpDialog.showModal(); }));
 document.getElementById("mcp-close").addEventListener("click", () => mcpDialog.close());
 mcpDialog.addEventListener("click", (e) => { if (e.target === mcpDialog) mcpDialog.close(); });
 
