@@ -53,7 +53,9 @@ link="@executable_path/$sdl"
 blood build --release apps/player -o "$player"
 blood build --dev apps/lab -o "$lab"
 "$lab" asset pack "$pak"
-"$lab" asset verify "$pak"
+# MPAK stores path hashes. Check the actual table against the shipping paths
+# and reject showcase/ entries in that list before signing.
+"$lab" asset verify "$pak" --shipping
 
 original=$(otool -L "$player" | awk '/\/libSDL3[.]0[.]dylib / {print $1}')
 [[ "$original" == /* && -f "$original" ]] || die "cannot locate linked SDL3 ($original)"
@@ -71,7 +73,7 @@ otool -L "$player" | tail -n +2 > "$scratch/links"
 grep -Fq "$link " "$scratch/links" || die "missing bundled SDL3 link"
 if grep -E '/opt/homebrew|/usr/local' "$scratch/links"; then die "nonportable dependency"; fi
 strings "$player" > "$scratch/strings"
-if grep -E 'ObjectIdFragUniform|ObjectId3DFragUniform|bloodshot_export|TearHost|SandboxInspector' "$scratch/strings"; then
+if grep -E 'ObjectIdFragUniform|ObjectId3DFragUniform|bloodshot_export|TearHost|SandboxInspector|Showcase10|feature_clips_10|sizzle_audio|smoke_10|ArcaneLibrary|showcase/media' "$scratch/strings"; then
     die "lab diagnostics in shipping executable"
 fi
 if grep -E 'recipes/bloodshot|cook_bloodshot_glb|Bloodshot|Baku' "$scratch/strings"; then
