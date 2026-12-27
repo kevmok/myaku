@@ -23,11 +23,17 @@ pub struct EngineOptions {
     /// Compiler that checks a module written by `language: "blood"`.
     pub check_program: str = "blood"
     pub check_args: Vec<str> = ["check"]
-    pub command_timeout_ns: u64 = 300_000_000_000
-    /// Builds and starts the replacement game when a dev session is open. With no candidate the
-    /// session checkpoint is verified in process instead.
+    /// Limit for each command below that sets none of its own.
+    pub command_timeout_ns: u64 = 30_000_000_000
+    /// Proves a module beyond the type check, by building and testing the package for example. A commit
+    /// needs this or a candidate; with neither, it is refused.
+    pub reload_verify: Option<std.sys.Command> = .None
+    /// Builds and starts the replacement game when a dev session is open. The candidate must restore the
+    /// session by itself and agree on the next tick.
     pub reload_build: Option<std.sys.Command> = .None
     pub reload_candidate: Option<std.sys.Command> = .None
+    /// Where a dry run copies the workspace to. It must lie outside the workspace.
+    pub staging_dir: str = "/tmp"
 }
 
 /// The live world. At most one of the two holds one sandbox.
@@ -54,7 +60,7 @@ priv struct RunOrigin {
     world: World
 }
 
-/// Steps since the scene loaded, was edited or was restored, with worlds to replay them from.
+/// Steps since the scene loaded or was edited, with worlds to replay them from. A checkpoint keeps it.
 priv struct RunHistory {
     steps: u64 = 0
     origins: Vec<RunOrigin> = []
@@ -631,10 +637,8 @@ priv fn path_error(e: ArtifactError) -> codemode.BridgeError {
 
 priv fn file_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
 
-priv fn read_file(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { ArtifactError } {
-    let bytes = std.sys.Fs.read_regular_bounded(path, max) catch { e => fail artifact_io(e) }
-    bytes.view_of().to_vec()
-}
+/// Reads a file by its resolved path, as `canonicalize_within_root` returns it.
+priv fn read_file(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { ArtifactError } { read_anchored(path, max)? }
 
 priv fn read_text_file(path: str, max: u64) -> str needs { std.sys.Fs } fails { ArtifactError } {
     let bytes = read_file(path, max)?
@@ -1403,6 +1407,15 @@ priv fn scene_validate(st: EngineState) -> codemode.BridgeReply needs { std.sys.
     checks_reply(checks)
 }
 
+/// Makes the directory of `path`, a resolved path in the workspace, without passing through a link.
+priv fn ensure_parent(st: EngineState, path: str) needs { std.sys.Fs } fails { ArtifactError } {
+    let root = canonical_root(st.config.workspace_root)?
+    if !codemode.validate_realpath_within(root, path) || path == root { fail .PathViolation { detail: "$path is outside the workspace" } }
+    let below = path[root.len() + 1..].clone()
+    let names = below.split("/")
+    let _ = make_real_dirs(root, [names[i].clone() for i in 0..names.len() - 1])?
+}
+
 /// Writes `bytes` and remembers what they replaced until no checkpoint needs it.
 priv fn record_write(mut st: EngineState, path: str, bytes: [u8]) -> bool needs { std.sys.Fs } fails { codemode.BridgeError } {
     let replaced = file_exists(path)
@@ -1411,31 +1424,46 @@ priv fn record_write(mut st: EngineState, path: str, bytes: [u8]) -> bool needs 
     } else {
         .None
     }
-    let parent = std.path.parent(path) ?? "/"
-    std.sys.Fs.make_dir_all(parent) catch { e => fail op_error("invalid_path", io_detail(e)) }
-    std.sys.Fs.write_atomic(path, bytes) catch { e => fail op_error("invalid_path", io_detail(e)) }
+    ensure_parent(st, path) catch { e => fail path_error(e) }
+    write_anchored(path, bytes) catch { e => fail path_error(e) }
     st.writes.push(DiskWrite { seq: st.next_write, path: path.clone(), previous, written_hash: std.hash.fnv1a(bytes) })
     st.next_write += 1
     replaced
 }
 
-/// Undoes writes made since `mark`, newest first. A file someone else has changed since is left alone
-/// and reported.
-priv fn revert_writes(mut st: EngineState, mark: u64) needs { std.sys.Fs } fails { codemode.BridgeError } {
-    while !st.writes.is_empty() && st.writes[st.writes.len() - 1].seq >= mark {
-        let w = st.writes[st.writes.len() - 1].clone()
-        if file_exists(w.path) {
-            let now = read_file(w.path, MAX_ASSET_BYTES) catch { e => fail restore_failed("${w.path} cannot be read back: ${path_error(e).message}") }
-            if std.hash.fnv1a(now) != w.written_hash { fail restore_failed("${w.path} was changed by something else after the script wrote it") }
-        }
-        match w.previous {
-            .Some(old) => std.sys.Fs.write_atomic(w.path, old) catch { e => fail restore_failed(io_detail(e)) }
-            .None => if file_exists(w.path) {
-                std.sys.Fs.remove(w.path) catch { e => fail restore_failed(io_detail(e)) }
-            }
-        }
-        st.writes.retain({ other => other.seq != w.seq })
+priv fn revert_write(st: EngineState, w: DiskWrite) needs { std.sys.Fs } fails { ArtifactError } {
+    if file_exists(w.path) {
+        let now = read_file(w.path, MAX_ASSET_BYTES)?
+        if std.hash.fnv1a(now) != w.written_hash { fail .Io { detail: "${w.path} was changed by something else after the script wrote it" } }
     }
+    match w.previous {
+        .Some(old) => {
+            ensure_parent(st, w.path)?
+            write_anchored(w.path, old)?
+        }
+        .None => remove_anchored(w.path)?
+    }
+}
+
+/// Undoes writes made since `mark`, newest first, and returns what could not be undone. A file someone
+/// else has changed since is left alone, and does not keep the other files from being put back.
+priv fn revert_writes(mut st: EngineState, mark: u64) -> Vec<str> needs { std.sys.Fs } {
+    let problems: Vec<str> = []
+    let kept: Vec<DiskWrite> = []
+    while st.writes.len() > 0 && st.writes[st.writes.len() - 1].seq >= mark {
+        let w = st.writes[st.writes.len() - 1].clone()
+        st.writes.retain({ other => other.seq != w.seq })
+        if (try revert_write(st, w)) is .Err(e) {
+            problems.push(path_error(e).message.clone())
+            kept.push(w)
+        }
+    }
+    while kept.len() > 0 {
+        let w = kept[kept.len() - 1].clone()
+        kept.retain({ other => other.seq != w.seq })
+        st.writes.push(w)
+    }
+    problems
 }
 
 priv fn restore_failed(message: str) -> codemode.BridgeError {
@@ -1446,7 +1474,8 @@ priv fn require_writes(st: EngineState) fails { codemode.BridgeError } {
     if !st.config.allow_writes { fail op_error("writes_disabled", "this server was started without write access") }
 }
 
-/// An output path inside the workspace that no hidden directory holds.
+/// An output path inside the workspace that no hidden directory holds. It may still pass through a
+/// link; `refuse_output_link` rules that out before a write.
 priv fn output_path(st: EngineState, raw: str, ext: str) -> (str, str) needs { std.sys.Fs } fails { codemode.BridgeError } {
     let (rel, abs) = canonicalize_within_root(st.config.workspace_root, raw) catch { e => fail path_error(e) }
     if rel.extension() != .Some(ext.clone()) { fail op_error("invalid_path", "${quoted(raw)} must end in .$ext") }
@@ -1456,11 +1485,26 @@ priv fn output_path(st: EngineState, raw: str, ext: str) -> (str, str) needs { s
     (rel.as_str().to_owned(), abs)
 }
 
+priv fn refuse_output_link(st: EngineState, rel: str) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    refuse_links(st.config.workspace_root, rel.split("/")) catch { e => fail path_error(e) }
+}
+
+/// Saving over the loaded scene is an ordinary save when its own path is given. Any other name for that
+/// file is refused, since the caller may not know what the save would replace.
+priv fn refuse_source_alias(st: EngineState, rel: str, abs: str) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    if rel == st.source.path { return }
+    let (_, source) = canonicalize_within_root(st.config.workspace_root, st.source.path) catch { e => fail path_error(e) }
+    if !check_disk_collision(abs, source) { return }
+    fail op_error("invalid_path", "${quoted(rel)} is another name for the loaded scene. Pass ${quoted(st.source.path)} to replace it")
+}
+
 priv fn scene_save(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
     let raw = arg_str(args, 0, "path", "invalid_path")?
     require_writes(st)?
     require_world(st)?
     let (rel, abs) = output_path(st, raw, "json")?
+    refuse_output_link(st, rel)?
+    refuse_source_alias(st, rel, abs)?
     let inputs = st.world.asset_paths()
     for p in st.source.prefab_paths { inputs.push(p.clone()) }
     for input in inputs {
@@ -1566,20 +1610,28 @@ priv fn take_checkpoint(mut st: EngineState) -> codemode.CheckpointHandle {
     codemode.CheckpointHandle { id, state_hash: hash, tick: st.world.tick(), revision: st.revision }
 }
 
+/// Puts back the world and the files of a checkpoint. A file that cannot be put back never keeps the
+/// world from being restored: the world comes back first, and then the failure is reported.
 priv fn restore_checkpoint(mut st: EngineState, handle: codemode.CheckpointHandle) -> u64 needs { std.sys.Fs } fails { codemode.BridgeError } {
     let i = saved_index(st, handle.id, handle.state_hash)?
-    revert_writes(mut st, st.saved[i].next_write)?
+    let problems = revert_writes(mut st, st.saved[i].next_write)
     st.world = st.saved[i].world.duplicate()
+    st.history = st.saved[i].history.duplicate()
     st.source = st.saved[i].source.clone()
     st.tuning = st.saved[i].tuning
     st.pristine = st.saved[i].pristine
     st.revision = st.saved[i].revision
     st.seed = st.saved[i].seed
     st.rng = st.saved[i].rng
-    reset_history(mut st)
     let hash = engine_hash(st)
-    if hash != handle.state_hash { fail restore_failed("checkpoint ${handle.id} restored to hash $hash, not ${handle.state_hash}") }
-    hash
+    let world_back = hash == handle.state_hash
+    if world_back && problems.is_empty() { return hash }
+    let world = if world_back { "the world is back at hash $hash" } else { "checkpoint ${handle.id} restored to hash $hash, not ${handle.state_hash}" }
+    let error = restore_failed(if problems.is_empty() { world.clone() } else { "$world, but files were not put back: ${std.text.join(problems, "; ")}" })
+    error.causal_trace = .Some(codemode.obj([
+        ("world_restored", .Bool(world_back)), ("state_hash", hash_string(hash)), ("expected_hash", hash_string(handle.state_hash)), ("disk", text_list(problems))
+    ]).to_json())
+    fail error
 }
 
 priv fn saved_index(st: EngineState, id: u64, state_hash: u64) -> u64 fails { codemode.BridgeError } {
@@ -1638,17 +1690,11 @@ priv fn next_random(mut state: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// Draws a fraction in [0, 1) as `{ value }`. The script side maps it to a range, so this takes none.
 priv fn sim_random(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
-    let opts = codemode.obj([("m", arg_at(args, 0)), ("n", arg_at(args, 1))])
+    if args is .Array(items) && !items.is_empty() { fail op_error("lua_error", "the engine draws a fraction; map it to a range in the script") }
     let z = next_random(mut st.rng)
-    if is_missing(opts, "m") {
-        return codemode.BridgeReply { value: .Float((z >> 11).to_f64() / 9_007_199_254_740_992.0), mutated: true }
-    }
-    let m = opts.get_i64("m") ?? 0
-    let (lo, hi): (i64, i64) = if is_missing(opts, "n") { (1, m) } else { (m, opts.get_i64("n") ?? (m - 1)) }
-    if hi < lo { fail op_error("lua_error", "the range $lo to $hi is empty") }
-    let span = (hi - lo).to_u64() + 1
-    codemode.BridgeReply { value: .Int(lo + (z % span).to_i64()), mutated: true }
+    codemode.BridgeReply { value: codemode.obj([("value", .Float((z >> 11).to_f64() / 9_007_199_254_740_992.0))]), mutated: true }
 }
 
 /// Starts the authored scene again at tick 0, without touching the live world.
@@ -2216,7 +2262,7 @@ priv fn physics_why_collapse(st: EngineState, args: codemode.CodeValue) -> codem
     let opts = arg_opts(args, 0, ["baseline", "slop"], "invalid_slop")?
     let slop = opt_f32(opts, "slop", 0.02, "invalid_slop")?
     if slop < 0.0 { fail op_error("invalid_slop", "slop must be at least 0") }
-    if st.history.origins.is_empty() { fail op_error("no_history", "no ticks have run since the scene was loaded, edited or restored") }
+    if st.history.origins.is_empty() { fail op_error("no_history", "no ticks have run since the scene was loaded or edited") }
     let origin = st.history.origins[0].duplicate()
     let from = origin.world.tick()
     let ticks = st.history.steps - origin.step
@@ -2722,6 +2768,16 @@ priv fn render_source(st: EngineState, w: World, still: bool) -> RenderSource {
 
 priv fn render_failed(e: RenderError) -> codemode.BridgeError { hinted_error(e.code, e.message, e.hint) }
 
+/// Ends the script at once when a frame held NaN. Call it before anything else reads the frame: any
+/// later error is one a script may catch, and it would then commit the world that drew the frame.
+priv fn refuse_nan(has_nan_hdr: bool, what: str, summary: str) fails { codemode.BridgeError } {
+    if !has_nan_hdr { return }
+    fail codemode.BridgeError {
+        code: "nan_hdr_readback", message: "$what holds NaN in its HDR pixels", uncatchable: true
+        causal_trace: .Some(codemode.obj([("frame", text(what)), ("has_nan_hdr", .Bool(true)), ("summary", text(summary))]).to_json())
+    }
+}
+
 priv fn artifact_failed(e: ArtifactError) -> codemode.BridgeError {
     match e {
         .NotFound { id } => op_error("unknown_artifact", "no artifact is called ${quoted(id)}")
@@ -2800,6 +2856,7 @@ priv fn render_shot_op(st: EngineState, args: codemode.CodeValue) -> codemode.Br
         scene_path: src.path.clone(), scene_json: src.json.clone(), is_3d: src.is_3d, tick: src.tick, width, height
         effects: style.effects, cam_path: style.cam_path, inspector
     }) catch { e => fail render_failed(e) }
+    refuse_nan(shot.has_nan_hdr, "the shot", shot.summary)?
     let tick = st.world.tick()
     let img = decode_png(shot.png_bytes, "the rendered frame")?
     let stored = store_png("shot", "${st.source.path} at tick $tick, ${shot.width}x${shot.height}", shot.png_bytes)?
@@ -2822,10 +2879,10 @@ priv fn render_shot_op(st: EngineState, args: codemode.CodeValue) -> codemode.Br
             ("uri", text(stored.uri)), ("width", .Int(shot.width.to_i64())), ("height", .Int(shot.height.to_i64())), ("tick", codemode.unsigned_value(tick))
             ("mean_luma", number64(mean_luma(img))), ("clipped_white_pct", number(shot.clipped_pct)), ("crushed_black_pct", number(shot.crushed_pct))
             ("p05", number(shot.luma_p05)), ("p50", number(shot.luma_p50)), ("p95", number(shot.luma_p95)), ("hdr_max", number(shot.hdr_max))
-            ("has_nan_hdr", .Bool(shot.has_nan_hdr)), ("bytes", .Int(shot.png_bytes.len().to_i64())), ("rendered_on_gpu", .Bool(shot.rendered_on_gpu))
+            ("has_nan_hdr", .Bool(false)), ("bytes", .Int(shot.png_bytes.len().to_i64())), ("rendered_on_gpu", .Bool(shot.rendered_on_gpu))
             ("inlined", .Bool(inlined)), ("inline_note", note), ("note", pose_note(src)), ("summary", text(shot.summary))
         ])
-        artifacts: [link], gpu_renders: 1, has_nan_hdr: shot.has_nan_hdr
+        artifacts: [link], gpu_renders: 1
     }
 }
 
@@ -2842,6 +2899,7 @@ priv fn render_contact_sheet_op(st: EngineState, args: codemode.CodeValue) -> co
         scene_path: src.path.clone(), scene_json: src.json.clone(), is_3d: src.is_3d, ticks, frames: frames.to_u32(), width, height
         effects: style.effects, cam_path: style.cam_path
     }) catch { e => fail render_failed(e) }
+    refuse_nan(sheet.has_nan_hdr, "the contact sheet", sheet.summary)?
     let start = st.world.tick()
     let stored = store_png("sheet", "${st.source.path}, $frames frames from tick $start to ${start + ticks}", sheet.png_bytes)?
     let marks: Vec<codemode.CodeValue> = []
@@ -2849,10 +2907,10 @@ priv fn render_contact_sheet_op(st: EngineState, args: codemode.CodeValue) -> co
     codemode.BridgeReply {
         value: codemode.obj([
             ("uri", text(stored.uri)), ("width", .Int(sheet.width.to_i64())), ("height", .Int(sheet.height.to_i64())), ("ticks", codemode.arr(marks))
-            ("frames", .Int(sheet.frames.to_i64())), ("has_nan_hdr", .Bool(sheet.has_nan_hdr)), ("bytes", .Int(sheet.png_bytes.len().to_i64()))
+            ("frames", .Int(sheet.frames.to_i64())), ("has_nan_hdr", .Bool(false)), ("bytes", .Int(sheet.png_bytes.len().to_i64()))
             ("note", pose_note(src)), ("summary", text(sheet.summary))
         ])
-        artifacts: [artifact_ref(stored)], gpu_renders: frames, has_nan_hdr: sheet.has_nan_hdr
+        artifacts: [artifact_ref(stored)], gpu_renders: frames
     }
 }
 
@@ -2881,7 +2939,6 @@ priv struct LightingPair {
     png_a: Vec<u8>
     png_b: Vec<u8>
     hdr_delta: f32
-    has_nan_hdr: bool
     posed: bool
     summary: str
 }
@@ -2902,13 +2959,15 @@ priv fn render_proposed(st: EngineState, opts: codemode.CodeValue, width: u32, h
     for w in [st.world.duplicate(), proposed] {
         let src = render_source(st, w, true)
         posed = src.posed
-        shots.push(RenderPort.render_shot(RenderShotRequest {
+        let shot = RenderPort.render_shot(RenderShotRequest {
             scene_path: src.path.clone(), scene_json: src.json.clone(), is_3d: src.is_3d, tick: src.tick, width, height
-        }) catch { e => fail render_failed(e) })
+        }) catch { e => fail render_failed(e) }
+        refuse_nan(shot.has_nan_hdr, if shots.is_empty() { "the current frame" } else { "the proposed frame" }, shot.summary)?
+        shots.push(move shot)
     }
     LightingPair {
         png_a: shots[0].png_bytes.clone(), png_b: shots[1].png_bytes.clone(), hdr_delta: shots[1].hdr_max - shots[0].hdr_max
-        has_nan_hdr: shots[0].has_nan_hdr || shots[1].has_nan_hdr, posed, summary: "current: ${shots[0].summary}; proposed: ${shots[1].summary}"
+        posed, summary: "current: ${shots[0].summary}; proposed: ${shots[1].summary}"
     }
 }
 
@@ -2931,7 +2990,8 @@ priv fn render_compare_lighting_op(st: EngineState, args: codemode.CodeValue) ->
         let r = RenderPort.compare_lighting(CompareLightingRequest {
             scene_path: src.path.clone(), scene_json: src.json.clone(), is_3d: src.is_3d, tick: src.tick, toggle_effect, effects_a, effects_b, lut_name, width, height
         }) catch { e => fail render_failed(e) }
-        LightingPair { png_a: r.png_a_bytes, png_b: r.png_b_bytes, hdr_delta: r.hdr_delta, has_nan_hdr: r.has_nan_hdr, posed: src.posed, summary: r.summary }
+        refuse_nan(r.has_nan_hdr, "the lighting comparison", r.summary)?
+        LightingPair { png_a: r.png_a_bytes, png_b: r.png_b_bytes, hdr_delta: r.hdr_delta, posed: src.posed, summary: r.summary }
     }
     let a = decode_png(pair.png_a, "the current frame")?
     let b = decode_png(pair.png_b, "the proposed frame")?
@@ -2947,9 +3007,9 @@ priv fn render_compare_lighting_op(st: EngineState, args: codemode.CodeValue) ->
             ("uri", text(sheet.uri)), ("current_uri", text(left.uri)), ("proposed_uri", text(right.uri)), ("current", look_value(report.a))
             ("proposed", look_value(report.b)), ("measured", text("whole frame")), ("mean_luma_delta", number(report.mean_luma_delta)), ("rmse", number(report.rmse))
             ("max_diff", .Int(report.max_channel_diff.to_i64())), ("changed_pixels", .Int(report.differing_pixels.to_i64())), ("hdr_delta", number(pair.hdr_delta))
-            ("has_nan_hdr", .Bool(pair.has_nan_hdr)), ("summary", text(pair.summary))
+            ("has_nan_hdr", .Bool(false)), ("summary", text(pair.summary))
         ])
-        artifacts: [artifact_ref(sheet), artifact_ref(left), artifact_ref(right)], gpu_renders: 2, has_nan_hdr: pair.has_nan_hdr
+        artifacts: [artifact_ref(sheet), artifact_ref(left), artifact_ref(right)], gpu_renders: 2
     }
 }
 
@@ -2966,6 +3026,7 @@ priv fn render_record_clip_op(st: EngineState, args: codemode.CodeValue) -> code
         scene_path: src.path.clone(), scene_json: src.json.clone(), is_3d: src.is_3d, ticks, width, height, fps: st.world.tick_rate()
         effects: style.effects, cam_path: style.cam_path
     }) catch { e => fail render_failed(e) }
+    refuse_nan(clip.has_nan_hdr, "the clip", clip.summary)?
     let what = "${st.source.path}, $ticks ticks from tick ${st.world.tick()}"
     let video = ArtifactAccess.store_bytes("clip", "mp4", "video/mp4", what, clip.mp4_bytes) catch { e => fail artifact_failed(e) }
     let poster = store_png("poster", "$what, first frame", clip.poster_png_bytes)?
@@ -2973,9 +3034,9 @@ priv fn render_record_clip_op(st: EngineState, args: codemode.CodeValue) -> code
         value: codemode.obj([
             ("uri", text(video.uri)), ("poster_uri", text(poster.uri)), ("frames", .Int(clip.frame_count.to_i64())), ("fps", .Int(clip.fps.to_i64()))
             ("duration_s", number64(clip.duration_ms.to_f64() / 1000.0)), ("bytes", .Int(clip.mp4_bytes.len().to_i64())), ("width", .Int(clip.width.to_i64()))
-            ("height", .Int(clip.height.to_i64())), ("has_nan_hdr", .Bool(clip.has_nan_hdr)), ("note", pose_note(src)), ("summary", text(clip.summary))
+            ("height", .Int(clip.height.to_i64())), ("has_nan_hdr", .Bool(false)), ("note", pose_note(src)), ("summary", text(clip.summary))
         ])
-        artifacts: [artifact_ref(video), artifact_ref(poster)], has_nan_hdr: clip.has_nan_hdr
+        artifacts: [artifact_ref(video), artifact_ref(poster)]
     }
 }
 
@@ -3087,6 +3148,7 @@ priv fn observe_visibility(st: EngineState, args: codemode.CodeValue) -> codemod
     let seen = RenderPort.render_visibility(VisibilityRequest { scene_path: src.path.clone(), scene_json: src.json.clone(), is_3d: src.is_3d, tick: src.tick }) catch {
         e => fail render_failed(e)
     }
+    refuse_nan(seen.has_nan_hdr, "the visibility pass", seen.summary)?
     let names = st.world.entity_names()
     let expected: Vec<(u32, str)> = [((i + 1).to_u32(), names[i].clone()) for i in 0..names.len()]
     let estimate = observe.estimate_projected_visibility(st.world.screen_boxes(), expected) catch { _ => fail op_error("render_failed", "the scene could not be projected") }
@@ -3117,10 +3179,10 @@ priv fn observe_visibility(st: EngineState, args: codemode.CodeValue) -> codemod
     codemode.BridgeReply {
         value: codemode.obj([
             ("passed", .Bool(missing.is_empty())), ("entities", codemode.arr(rows)), ("missing", text_list(missing))
-            ("background_pct", number64(std.num.clamp<f64>(100.0 - covered, 0.0, 100.0))), ("has_nan_hdr", .Bool(seen.has_nan_hdr))
+            ("background_pct", number64(std.num.clamp<f64>(100.0 - covered, 0.0, 100.0))), ("has_nan_hdr", .Bool(false))
             ("note", text("Coverage is read back from the renderer. clipped_edge and occluder are estimated from projected bounding boxes."))
         ])
-        gpu_renders: 1, has_nan_hdr: seen.has_nan_hdr
+        gpu_renders: 1
     }
 }
 
@@ -3641,6 +3703,7 @@ priv fn assets_pack(mut st: EngineState, args: codemode.CodeValue) -> codemode.B
         }
         inputs.push((rel, abs))
     }
+    refuse_output_link(st, out_rel)?
     if file_exists(out_abs) {
         let old = read_file(out_abs, MAX_ASSET_BYTES) catch { e => fail path_error(e) }
         if (try assets.MpakArchive.open(move old)) is .Err(_) { fail op_error("invalid_path", "${quoted(out_rel)} exists and is not a pack, so it is not overwritten") }
@@ -3671,96 +3734,250 @@ priv fn assets_pack(mut st: EngineState, args: codemode.CodeValue) -> codemode.B
 // language: "blood"
 
 priv const MAX_MODULE_BYTES: u64 = 4_194_304
-priv const RELOAD_SCHEMA_VERSION: u32 = 1
+/// What `lab.run_transactional_reload` hands its candidate, beside the session.
+priv const RELOAD_TRANSFER_PATH: str = ".myaku/reload-checkpoint.json"
+priv const MAX_STAGED_FILES: u64 = 50_000
+priv const MAX_STAGED_BYTES: u64 = 2_147_483_648
+/// Build output at the top of a workspace. Hidden directories are not staged either.
+priv const UNSTAGED_DIRS: [str; 3] = ["build", "target", "node_modules"]
 
-/// Whether the written module held up, with the exit code of its check and what each step found.
+/// What the checks of a module found. `verified` means that something stronger than a type check
+/// passed. `smoke_hash` is the hash a candidate process agreed on, and 0 when none ran.
 priv struct ReloadVerdict {
     ok: bool
     summary: str
-    exit_code: i32 = 0
-    diagnostic: str = ""
     lines: Vec<str> = []
+    verified: bool = false
+    smoke_hash: u64 = 0
 }
 
-/// The hash of the world after one more tick, on a copy. 0 with no world.
-priv fn smoke_tick(st: EngineState) -> u64 {
-    let w = st.world.duplicate()
-    let _ = advance(mut w, st.history.tape, st.history.steps) catch { e => return hash_text(HASH_BASIS, sandbox_detail(e)) }
-    w.state_hash()
+/// `text` with every path below `from` moved to `to`.
+priv fn moved_path(raw: str, from: str, to: str) -> str { if raw == from { to.clone() } else { raw.replace("$from/", "$to/") } }
+
+/// The configured command, run in `tree`. For a staged tree, paths into the live workspace are pointed
+/// at the copy, so that a build does not write its output to the workspace.
+priv fn command_in(st: EngineState, cmd: std.sys.Command, tree: str) -> std.sys.Command needs { std.sys.Fs } fails { ArtifactError } {
+    let out = cmd.clone()
+    if out.timeout_ns == 0 { out.timeout_ns = st.options.command_timeout_ns }
+    if out.cwd.is_empty() { out.cwd = tree.clone() }
+    let live = canonical_root(st.config.workspace_root)?
+    for root in [live, std.path.normalize(st.config.workspace_root)] {
+        if !root.starts_with("/") || root == tree { continue }
+        out.program = moved_path(out.program, root, tree)
+        out.cwd = moved_path(out.cwd, root, tree)
+        out.args = [moved_path(a, root, tree) for a in out.args]
+    }
+    out
 }
 
-priv fn run_check(st: EngineState) -> ReloadVerdict needs { std.sys.Process } {
-    let program = st.options.check_program.clone()
-    let cmd = std.sys.command(program)
-    cmd.args = st.options.check_args.clone()
-    cmd.cwd = st.config.workspace_root.clone()
-    cmd.timeout_ns = st.options.command_timeout_ns
-    let label = "$program ${std.text.join(st.options.check_args, " ")}"
+/// Runs one command that passes by exiting 0. `role` names it in the audit.
+priv fn run_step(role: str, cmd: std.sys.Command) -> ReloadVerdict needs { std.sys.Process } {
+    let label = codemode.sanitize_untrusted_field("", "${cmd.program} ${std.text.join(cmd.args, " ")}", 300)
     let out = std.sys.Process.run_status(cmd) catch {
-        e => return ReloadVerdict { ok: false, summary: "`$label` could not be run or timed out", exit_code: -1, diagnostic: io_detail(e) }
+        e => return ReloadVerdict { ok: false, summary: "`$label` could not be run or timed out", lines: ["[Observed] $role: `$label` did not finish: ${io_detail(e)}"] }
     }
-    let code: i32 = match out.status {
-        .Code { code } => code.to_i32()
-        _ => -1
-    }
-    if code == 0 && !out.timed_out { return ReloadVerdict { ok: true, summary: "`$label` passed", lines: ["[Observed] check: `$label` exited 0"] } }
+    if out.timed_out { return ReloadVerdict { ok: false, summary: "`$label` timed out", lines: ["[Observed] $role: `$label` timed out"] } }
+    if out.status is .Code { code: 0 } { return ReloadVerdict { ok: true, summary: "`$label` passed", lines: ["[Observed] $role: `$label` exited 0"] } }
     let said = codemode.sanitize_untrusted_field("", if out.stderr.is_empty() { out.stdout } else { out.stderr }, 4000)
-    ReloadVerdict { ok: false, summary: "`$label` refused the module", exit_code: if code == 0 { -1 } else { code }, diagnostic: said, lines: ["[Observed] check: `$label` exited $code: $said"] }
+    ReloadVerdict { ok: false, summary: "`$label` refused the module", lines: ["[Observed] $role: `$label` ended with ${out.status}: $said"] }
 }
 
-/// Checks an open dev session against the new module. A configured candidate is built and swapped in
-/// by `lab.run_transactional_reload`; without one, only the session's own checkpoint is replayed.
-priv fn run_dev_session(st: EngineState, dry_run: bool) -> ReloadVerdict needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
-    let root = st.config.workspace_root
-    let session = std.path.join(root, author.DEV_SESSION_PATH)
-    if !file_exists(session) {
-        return ReloadVerdict { ok: true, summary: "no dev session is open", lines: ["[Observed] session: no dev session is open, so no candidate was started"] }
+/// The dev session file of `root`, or `None` when no session is open. No name on the way to it, or to
+/// the transfer file beside it, may be a link: `lab` opens both by path.
+priv fn dev_session_file(root: str) -> Option<str> needs { std.sys.Fs } fails { codemode.BridgeError } {
+    for path in [author.DEV_SESSION_PATH, RELOAD_TRANSFER_PATH] { refuse_links(root, path.split("/")) catch { e => fail path_error(e) } }
+    let (_, session) = canonicalize_within_root(root, author.DEV_SESSION_PATH) catch { e => fail path_error(e) }
+    if file_exists(session) { .Some(session) } else { .None }
+}
+
+/// The hash one tick past the session's checkpoint, worked out here from the session alone. A
+/// candidate that committed reported this same hash.
+priv fn session_smoke(root: str) -> u64 needs { std.sys.Fs } fails { lab.DevOpError } {
+    let (state, world) = lab.dev_restore_sandbox(root)?
+    let input = core.InputFrame.empty(state.checkpoint.tick, core.SeatId.local())
+    match move world {
+        .Game2D(sb) => {
+            let _ = sb.step_tick(input, 0.0, 0.0, false)
+            sb.state_hash()
+        }
+        .Game3D(sb) => {
+            sb.step_tick(input, false)
+            sb.state_hash()
+        }
     }
+}
+
+priv fn no_candidate(ok: bool, why: str) -> ReloadVerdict {
+    ReloadVerdict { ok, summary: why.clone(), lines: ["[Structural] candidate_verified: false. $why, so smoke_hash is 0"] }
+}
+
+/// Builds the configured candidate from `tree` and has it restore the open dev session by itself. With
+/// no candidate, the session's own checkpoint is replayed here, which says nothing about the module.
+priv fn run_dev_session(st: EngineState, tree: str) -> ReloadVerdict needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
+    if dev_session_file(tree)?.is_none() { return no_candidate(true, "no dev session is open") }
     if st.options.reload_build is .Some(build) && st.options.reload_candidate is .Some(candidate) {
-        let before = read_file(session, MAX_SCENE_BYTES) catch { e => fail path_error(e) }
-        let attempt = try lab.run_transactional_reload(root, build, candidate)
-        let verdict = match attempt {
-            .Ok(tx) => {
-                let ok = tx.phase() == .Committed
-                let lines = ["[${a.level.label()}] ${a.phase}: ${codemode.sanitize_untrusted_field("", a.detail, 1000)}" for a in tx.audit()]
-                ReloadVerdict { ok, summary: if ok { "the candidate restored the session" } else { "the candidate was rolled back" }, lines }
-            }
-            .Err(e) => ReloadVerdict { ok: false, summary: "the session reload failed: $e", lines: ["[Observed] session: $e"] }
+        let build_cmd = command_in(st, build, tree) catch { e => fail path_error(e) }
+        let candidate_cmd = command_in(st, candidate, tree) catch { e => fail path_error(e) }
+        let tx = lab.run_transactional_reload(tree, build_cmd, candidate_cmd) catch { e => return no_candidate(false, "the session reload failed: $e") }
+        let lines = ["[${a.level.label()}] ${a.phase}: ${codemode.sanitize_untrusted_field("", a.detail, 1000)}" for a in tx.audit()]
+        if tx.phase() != .Committed {
+            lines.push("[Observed] candidate_verified: false")
+            return ReloadVerdict { ok: false, summary: "the candidate was rolled back", lines }
         }
-        if dry_run && verdict.ok {
-            std.sys.Fs.write_atomic(session, before) catch { e => fail restore_failed(io_detail(e)) }
-            verdict.lines.push("[Observed] session: the dev session was put back, because this is a dry run")
-        }
-        return verdict
+        let smoke_hash = session_smoke(tree) catch { e => return no_candidate(false, "the session does not replay after the reload: $e") }
+        lines.push("[Observed] candidate_verified: true. A separate process restored the session and agreed on smoke hash $smoke_hash")
+        return ReloadVerdict { ok: true, summary: "the candidate restored the session", lines, verified: true, smoke_hash }
     }
-    let restored = try lab.dev_restore_sandbox(root)
-    match restored {
-        .Ok((state, _)) => ReloadVerdict {
-            ok: true, summary: "the session checkpoint still replays"
-            lines: ["[Observed] session: checkpoint at tick ${state.checkpoint.tick} replays to hash ${state.checkpoint.state_hash}. No candidate process was started"]
-        }
-        .Err(e) => ReloadVerdict { ok: false, summary: "the session checkpoint no longer replays: $e", lines: ["[Observed] session: $e"] }
+    let _ = lab.dev_restore_sandbox(tree) catch { e => return no_candidate(false, "the session checkpoint no longer replays: $e") }
+    no_candidate(true, "a dev session is open, but no candidate and build are configured")
+}
+
+/// A module to try: the resolved path it would have in the tree at hand, and its new text.
+priv struct ModuleEdit {
+    path: str
+    code: str
+}
+
+priv fn joined(a: [str], b: [str]) -> Vec<str> {
+    let out = [l.clone() for l in a]
+    for l in b { out.push(l.clone()) }
+    out
+}
+
+/// Runs every configured check on the module, already written in `tree`, and then makes sure they left it
+/// alone: a check that rewrote or deleted the file did not check what would be committed.
+priv fn verify_module(st: EngineState, tree: str, edit: ModuleEdit) -> ReloadVerdict needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
+    let check = std.sys.command(st.options.check_program)
+    check.args = st.options.check_args.clone()
+    let verdict = run_step("check", command_in(st, check, tree) catch { e => fail path_error(e) })
+    if verdict.ok && st.options.reload_verify is .Some(verify) {
+        let v = run_step("verify", command_in(st, verify, tree) catch { e => fail path_error(e) })
+        verdict = ReloadVerdict { verified: v.ok, lines: joined(verdict.lines, v.lines), ..v }
     }
+    if verdict.ok {
+        let session = run_dev_session(st, tree)?
+        verdict = ReloadVerdict {
+            ok: session.ok, verified: verdict.verified || session.verified, smoke_hash: session.smoke_hash
+            summary: if session.ok && !session.verified { verdict.summary.clone() } else { session.summary.clone() }
+            lines: joined(verdict.lines, session.lines)
+        }
+    }
+    if !verdict.ok { return verdict }
+    let now = try read_file(edit.path, MAX_MODULE_BYTES)
+    if now is .Ok(bytes) && bytes == std.bytes.of_str(edit.code) { return verdict }
+    let why = if now is .Err(e) { path_error(e).message } else { "the file holds other bytes" }
+    verdict.lines.push("[Observed] module: a check changed the module: $why")
+    ReloadVerdict { ok: false, summary: "a check changed or removed the module it was given", ..verdict }
 }
 
 priv fn module_hash(st: EngineState, path: str) -> u64 needs { std.sys.Fs } fails { codemode.BridgeError } {
     if !file_exists(path) { return hash_u64(engine_hash(st), 0) }
     let bytes = read_file(path, MAX_MODULE_BYTES) catch { e => fail path_error(e) }
-    hash_u64(engine_hash(st), std.hash.fnv1a(bytes) | 1)
+    content_hash(st, bytes)
 }
 
-/// Puts the module back as it was and proves it by reading it again.
-priv fn restore_module(path: str, original: Option<Vec<u8>>) needs { std.sys.Fs } fails { codemode.BridgeError } {
-    match original {
-        .Some(bytes) => {
-            std.sys.Fs.write_atomic(path, bytes) catch { e => fail restore_failed(io_detail(e)) }
-            let now = read_file(path, MAX_MODULE_BYTES) catch { _ => fail restore_failed("$path cannot be read back after a rollback") }
-            if now != bytes { fail restore_failed("$path does not hold its original bytes after a rollback") }
-        }
-        .None => {
-            if file_exists(path) { std.sys.Fs.remove(path) catch { e => fail restore_failed(io_detail(e)) } }
+priv fn content_hash(st: EngineState, module: [u8]) -> u64 { hash_u64(engine_hash(st), std.hash.fnv1a(module) | 1) }
+
+/// Puts a file back as it was, over whatever stands there now, and proves it by reading it again.
+priv fn restore_file(st: EngineState, path: str, original: Option<Vec<u8>>) needs { std.sys.Fs } fails { ArtifactError } {
+    let .Some(bytes) = original else { return remove_anchored(path, true)? }
+    ensure_parent(st, path)?
+    write_anchored(path, bytes, true)?
+    if read_file(path, MAX_SCENE_BYTES)? != bytes { fail .Io { detail: "$path does not hold its original bytes after a rollback" } }
+}
+
+/// The files a reload may change, as they were before it.
+priv struct ReloadBackup {
+    path: str
+    module: Option<Vec<u8>>
+    session: Option<(str, Vec<u8>)>
+}
+
+/// Restores every file even when one fails, then reports the failures with what led to the rollback.
+priv fn undo_reload(st: EngineState, backup: ReloadBackup, cause: str) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let problems: Vec<str> = []
+    if (try restore_file(st, backup.path, backup.module)) is .Err(e) { problems.push(path_error(e).message.clone()) }
+    if backup.session is .Some(s) && (try restore_file(st, s.0, .Some(s.1.clone()))) is .Err(e) { problems.push(path_error(e).message.clone()) }
+    if problems.is_empty() { return }
+    let error = restore_failed("the reload was not undone: ${std.text.join(problems, "; ")}")
+    error.causal_trace = .Some(codemode.obj([("cause", text(cause)), ("disk", text_list(problems))]).to_json())
+    fail error
+}
+
+/// Copies the plain files of the workspace to `stage`. Links are left out, so nothing in the copy
+/// leads back to the original.
+priv fn stage_workspace(root: str, stage: str) needs { std.sys.Fs } fails { ArtifactError } {
+    let pending: Vec<str> = [""]
+    let files: u64 = 0
+    let bytes: u64 = 0
+    while (try pending.pop()) is .Ok(dir) {
+        let _ = real_dir_id("$root$dir")?
+        let entries = std.sys.Fs.list("$root$dir") catch { e => fail artifact_io(e) }
+        for entry in entries {
+            let at = "$dir/${entry.name}"
+            if entry.kind == .Dir {
+                if entry.name.starts_with(".") || (dir.is_empty() && has_name(UNSTAGED_DIRS, entry.name)) { continue }
+                std.sys.Fs.create_dir("$stage$at") catch { e => fail artifact_io(e) }
+                pending.push(at.clone())
+            }
+            if entry.kind != .File { continue }
+            files += 1
+            let info = std.sys.Fs.lstat("$root$at") catch { e => fail artifact_io(e) }
+            bytes = std.u64.saturating_add(bytes, info.len)
+            if files > MAX_STAGED_FILES || bytes > MAX_STAGED_BYTES {
+                fail .Io { detail: "the workspace is above $MAX_STAGED_FILES files or $MAX_STAGED_BYTES bytes, too large to copy for a dry run" }
+            }
+            let _ = std.sys.Fs.copy_file("$root$at", "$stage$at") catch { e => fail artifact_io(e) }
         }
     }
+}
+
+/// A new private directory for one dry run, outside the workspace.
+priv fn open_stage(st: EngineState, root: str) -> str needs { std.sys.Fs } fails { ArtifactError } {
+    let base = std.sys.Fs.resolve(st.options.staging_dir) catch { e => fail artifact_io(e) }
+    if codemode.validate_realpath_within(root, base) { fail .PathViolation { detail: "the staging directory $base is inside the workspace" } }
+    let (pid, nonce) = std.sys.Fs.temp_seed("myaku-reload")
+    let stage = std.path.join(base, "myaku-reload-$pid-$nonce")
+    std.sys.Fs.create_dir_mode(stage, 0o700) catch { e => fail artifact_io(e) }
+    stage
+}
+
+priv fn verify_staged(st: EngineState, root: str, stage: str, edit: ModuleEdit) -> ReloadVerdict needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
+    let session = dev_session_file(root)?
+    let staged = ModuleEdit { path: "$stage${edit.path[root.len()..]}", code: edit.code.clone() }
+    try {
+        stage_workspace(root, stage)?
+        if session is .Some(live) {
+            let bytes = read_file(live, MAX_SCENE_BYTES)?
+            let dir = make_real_dirs(stage, [".myaku"])?
+            write_anchored("$dir/dev-session.json", bytes)?
+        }
+        write_anchored(staged.path, staged.code)?
+    } catch { e => fail path_error(e) }
+    verify_module(st, stage, staged)?
+}
+
+/// A reload that commits nothing. All its work happens in a copy, so a server without write access never
+/// touches the workspace.
+priv fn reload_dry(st: EngineState, root: str, edit: ModuleEdit) -> ReloadVerdict needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
+    let stage = open_stage(st, root) catch { e => fail path_error(e) }
+    let r = try verify_staged(st, root, stage, edit)
+    let removed = try std.sys.Fs.remove_tree(stage)
+    let verdict = r?
+    if removed is .Err(e) { verdict.lines.push("[Observed] staging: the copy was not removed: ${io_detail(e)}") }
+    verdict
+}
+
+/// Writes the module, checks it in place and returns the verdict with the hash to commit. The caller
+/// undoes the write on any failure or refusal.
+priv fn reload_in_place(st: EngineState, root: str, edit: ModuleEdit) -> (ReloadVerdict, u64) needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
+    write_anchored(edit.path, edit.code) catch { e => fail path_error(e) }
+    let verdict = verify_module(st, root, edit)?
+    if verdict.ok && !verdict.verified {
+        verdict = ReloadVerdict { ok: false, summary: "only a type check passed, which is not enough to commit", ..verdict }
+    }
+    // `verify_module` has just read these same bytes back from the file.
+    (verdict, content_hash(st, edit.code))
 }
 
 priv fn reload_module(mut st: EngineState, req: codemode.BloodReloadRequest) -> codemode.BloodReloadReply needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
@@ -3769,72 +3986,59 @@ priv fn reload_module(mut st: EngineState, req: codemode.BloodReloadRequest) -> 
     if req.code.len() > MAX_MODULE_BYTES { fail op_error("invalid_path", "the module is ${req.code.len()} bytes, above the limit of $MAX_MODULE_BYTES") }
     let wants_commit = req.commit && !req.dry_run
     if wants_commit && !(req.allow_writes && st.config.allow_writes) { fail op_error("writes_disabled", "committing a module needs allow_writes, and a server started with write access") }
-    let parent = std.path.parent(path) ?? "/"
-    if !file_exists(parent) { fail op_error("invalid_path", "the directory of ${quoted(rel.as_str().to_owned())} does not exist") }
-    let original: Option<Vec<u8>> = .None
-    if file_exists(path) { original = .Some(read_file(path, MAX_MODULE_BYTES) catch { e => fail path_error(e) }) }
+    if !file_exists(parent_dir(path)) { fail op_error("invalid_path", "the directory of ${quoted(rel.as_str().to_owned())} does not exist") }
+    let root = canonical_root(st.config.workspace_root) catch { e => fail path_error(e) }
     let pre_hash = module_hash(st, path)?
-    let state_before = engine_hash(st)
-    let smoke = smoke_tick(st)
+    let edit = ModuleEdit { path: path.clone(), code: req.code.clone() }
 
-    let tx = author.ReloadTransaction.new(st.generation)
-    let cp = author.ReloadCheckpoint {
-        schema_version: RELOAD_SCHEMA_VERSION, generation: st.generation, tick: st.world.tick(), scene_revision: st.revision, state_hash: state_before
-        scene_path: if st.source.path.is_empty() { "none" } else { st.source.path.clone() }, payload_json: "{}"
-    }
-    let started = try begin_module_reload(mut tx, cp, smoke)
-    if started is .Err(e) { fail op_error("engine_error", "the reload could not start: ${author_detail(e)}") }
-
-    std.sys.Fs.write_atomic(path, req.code) catch { e => {
-        restore_module(path, original)?
-        fail op_error("invalid_path", io_detail(e))
-    } }
-    // From here every path either commits or restores the module before it returns.
-    let verdict = run_check(st)
-    if verdict.ok {
-        let session = try run_dev_session(st, !wants_commit)
-        match session {
-            .Ok(s) => {
-                let lines = verdict.lines.clone()
-                for line in s.lines { lines.push(line.clone()) }
-                verdict = ReloadVerdict { ok: s.ok, summary: if s.ok { verdict.summary.clone() } else { s.summary.clone() }, exit_code: if s.ok { 0 } else { 1 }, diagnostic: s.summary.clone(), lines }
-            }
-            .Err(e) => {
-                restore_module(path, original)?
-                fail e
-            }
-        }
-    }
-    author.record_build_result(mut tx, verdict.exit_code, verdict.diagnostic) catch {
-        e => verdict = ReloadVerdict { ok: false, summary: "the reload protocol refused the result: ${author_detail(e)}" }
-    }
-    let audit = ["[${a.level.label()}] ${a.phase}: ${codemode.sanitize_untrusted_field("", a.detail, 1000)}" for a in tx.audit()]
-    for line in verdict.lines { audit.push(line.clone()) }
-    if verdict.ok && smoke_tick(st) != smoke { verdict = ReloadVerdict { ok: false, summary: "the live world changed during the reload" } }
-
-    if verdict.ok && wants_commit {
-        st.writes.push(DiskWrite { seq: st.next_write, path: path.clone(), previous: original, written_hash: std.hash.fnv1a(req.code) })
-        st.next_write += 1
-        st.generation += 1
-        st.revision += 1
-        audit.push("[Observed] commit: wrote ${req.code.len()} bytes to ${rel.as_str()}")
+    if !wants_commit {
+        let v = reload_dry(st, root, edit)?
+        let audit = v.lines.clone()
+        audit.push("[Structural] staging: the checks ran in a copy, and ${rel.as_str()} was not written")
+        let note = if v.ok && !v.verified { ". Only a type check passed, so a commit would be refused" } else { "" }
         return codemode.BloodReloadReply {
-            ok: true, generation: st.generation, pre_hash, post_hash: module_hash(st, path)?, smoke_hash: smoke, committed: true, rolled_back: false
-            summary: "${rel.as_str()} is replaced: ${verdict.summary}", audit
+            ok: v.ok, generation: st.generation, pre_hash, post_hash: module_hash(st, path)?, smoke_hash: v.smoke_hash, committed: false, rolled_back: true
+            summary: "${rel.as_str()} is unchanged; ${if req.dry_run { "dry run" } else { "not committed" }}: ${v.summary}$note", audit
         }
     }
-    restore_module(path, original)?
-    let why = if !verdict.ok { verdict.summary.clone() } else if req.dry_run { "dry run: ${verdict.summary}" } else { "not committed: ${verdict.summary}" }
-    audit.push("[Observed] rollback: ${rel.as_str()} holds its original bytes again")
-    codemode.BloodReloadReply {
-        ok: verdict.ok, generation: st.generation, pre_hash, post_hash: module_hash(st, path)?, smoke_hash: smoke, committed: false, rolled_back: true
-        summary: "${rel.as_str()} is unchanged; $why", audit
-    }
-}
 
-priv fn begin_module_reload(mut tx: author.ReloadTransaction, cp: author.ReloadCheckpoint, smoke: u64) fails { author.Error } {
-    author.begin_reload(mut tx)?
-    author.record_checkpoint(mut tx, cp, smoke)?
+    let session_file = dev_session_file(root)?
+    let has_candidate = session_file.is_some() && st.options.reload_build.is_some() && st.options.reload_candidate.is_some()
+    if st.options.reload_verify.is_none() && !has_candidate {
+        fail hinted_error("verification_unavailable", "nothing here can prove the module beyond a type check, so it is not committed"
+            "Configure reload_verify, or open a dev session with reload_build and reload_candidate. dry_run = true still type checks it.")
+    }
+    let backup = ReloadBackup { path: path.clone(), module: .None, session: .None }
+    if file_exists(path) { backup.module = .Some(read_file(path, MAX_MODULE_BYTES) catch { e => fail path_error(e) }) }
+    if session_file is .Some(file) { backup.session = .Some((file.clone(), read_file(file, MAX_SCENE_BYTES) catch { e => fail path_error(e) })) }
+
+    // From here every way out either commits or puts both files back.
+    let attempt = try reload_in_place(st, root, edit)
+    let (verdict, post_hash) = match attempt {
+        .Ok(r) => r.clone()
+        .Err(e) => {
+            undo_reload(st, backup, e.message)?
+            fail e.clone()
+        }
+    }
+    let audit = verdict.lines.clone()
+    if !verdict.ok {
+        undo_reload(st, backup, verdict.summary)?
+        audit.push("[Observed] rollback: ${rel.as_str()} holds its original bytes again")
+        return codemode.BloodReloadReply {
+            ok: false, generation: st.generation, pre_hash, post_hash: module_hash(st, path)?, smoke_hash: verdict.smoke_hash, committed: false, rolled_back: true
+            summary: "${rel.as_str()} is unchanged; ${verdict.summary}", audit
+        }
+    }
+    st.writes.push(DiskWrite { seq: st.next_write, path: path.clone(), previous: backup.module.clone(), written_hash: std.hash.fnv1a(req.code) })
+    st.next_write += 1
+    st.generation += 1
+    st.revision += 1
+    audit.push("[Observed] commit: wrote ${req.code.len()} bytes to ${rel.as_str()}")
+    codemode.BloodReloadReply {
+        ok: true, generation: st.generation, pre_hash, post_hash, smoke_hash: verdict.smoke_hash, committed: true, rolled_back: false
+        summary: "${rel.as_str()} is replaced: ${verdict.summary}", audit
+    }
 }
 
 // The bridge
