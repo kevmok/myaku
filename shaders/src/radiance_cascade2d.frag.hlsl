@@ -14,6 +14,9 @@ SamplerState above_samp : register(s4, space2);
 
 static const float MIN_TRANSMITTANCE = 0.01;
 static const float NEAR_WALL = 1.5;
+// Axis-aligned and diagonal rays meet texel corners and segment ends exactly. As in light2d, this much
+// of a texel settles those ties instead of the last bit of u * t.
+static const float TIE = 0.00390625;
 
 // Clips t to the part of `a + u * t` inside [lo, hi).
 float2 slab(float a, float u, float lo, float hi, float2 t) {
@@ -34,6 +37,7 @@ float4 trace(int2 origin, float2 a, float2 b) {
     float2 lo = -float2(origin);
     float2 span = slab(a.x, u.x, lo.x, lo.x + window.x, float2(0, len));
     span = slab(a.y, u.y, lo.y, lo.y + window.y, span);
+    span.y -= TIE;
     if (span.x >= span.y) return acc;
     bool bounce = sky_bounce.w > 0.5;
     int2 size = int2(window.xy);
@@ -44,8 +48,8 @@ float4 trace(int2 origin, float2 a, float2 b) {
     int steps = int(window.z);
     for (int i = 0; i < steps; ++i) {
         if (t >= span.y) return acc;
-        // Rounding at the clip boundary can leave the window by a texel.
-        int2 p = clamp(origin + int2(floor(a + u * t)), 0, size - 1);
+        // A sample on the window's edge can leave it by a texel.
+        int2 p = clamp(origin + int2(floor(a + u * t + TIE)), 0, size - 1);
         // Unit steps can land twice in one source texel, on a diagonal or at the window's edge.
         if (all(p == last_source)) {
             t += 1.0;
