@@ -38,6 +38,7 @@ float4 trace(int2 origin, float2 a, float2 b) {
     bool bounce = sky_bounce.w > 0.5;
     int2 size = int2(window.xy);
     int2 last_free = int2(-1, -1);
+    int2 last_source = int2(-1, -1);
     float last_h = SDF_FAR;
     float t = span.x;
     int steps = int(window.z);
@@ -45,8 +46,14 @@ float4 trace(int2 origin, float2 a, float2 b) {
         if (t >= span.y) return acc;
         // Rounding at the clip boundary can leave the window by a texel.
         int2 p = clamp(origin + int2(floor(a + u * t)), 0, size - 1);
+        // Unit steps can land twice in one source texel, on a diagonal or at the window's edge.
+        if (all(p == last_source)) {
+            t += 1.0;
+            continue;
+        }
         float4 field = FETCH(sdf, p, inv_size);
         if (field.w > 0.5) {
+            last_source = p;
             float4 surface = FETCH(albedo, p, inv_size);
             float3 source = FETCH(emissive, p, inv_size).rgb;
             // Reflect what the previous bounce left on the free side of the hit.

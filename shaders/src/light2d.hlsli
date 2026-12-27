@@ -21,18 +21,22 @@ int floor_div(int a, int b) {
 
 // Unit vector at (j + 0.5) / n turns. The Metal fast-math sin and cos are too coarse for rays that
 // are thousands of pixels long, so fold the angle into an eighth turn and use a short series.
+// Integers pick the quadrant and the fold, which keeps axis-aligned and diagonal rays exact, as in
+// light2d.ray_direction. A stray last bit would push them across texel edges and corners.
 float2 direction(int j, float n) {
-    float turns = 4.0 * (float(j) + 0.5) / n;
-    float quadrant = floor(turns);
-    float f = turns - quadrant;
-    bool fold = f > 0.5;
-    float x = (fold ? 1.0 - f : f) * (0.5 * PI);
+    int count = int(n);
+    int turn = 4 * j + 2;
+    int quadrant = turn / count;
+    int rest = turn - quadrant * count;
+    bool fold = 2 * rest > count;
+    float x = float(fold ? count - rest : rest) / n * (0.5 * PI);
     float x2 = x * x;
     float s = x * (1.0 + x2 * (-1.0 / 6.0 + x2 * (1.0 / 120.0 + x2 * (-1.0 / 5040.0 + x2 / 362880.0))));
     float c = 1.0 + x2 * (-0.5 + x2 * (1.0 / 24.0 + x2 * (-1.0 / 720.0 + x2 / 40320.0)));
     float2 v = fold ? float2(s, c) : float2(c, s);
-    if (quadrant < 0.5) return v;
-    if (quadrant < 1.5) return float2(-v.y, v.x);
-    if (quadrant < 2.5) return -v;
+    if (2 * rest == count) v = 0.70710677;
+    if (quadrant == 0) return v;
+    if (quadrant == 1) return float2(-v.y, v.x);
+    if (quadrant == 2) return -v;
     return float2(v.y, -v.x);
 }
