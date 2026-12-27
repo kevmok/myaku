@@ -1,0 +1,484 @@
+// Radiance RGBE (`.hdr`) decoding and encoding, equirectangular sampling, and RGBA16F packing
+// for sky domes and image-based lighting. Pure Blood: zero FFI, zero SDL, zero capabilities.
+//
+// Equirectangular convention (shared with `draw`'s environment maps): rows run from +Y at the
+// top to -Y at the bottom, and columns follow `u = 0.5 + atan2(z, x) / 2pi`, so +X sits at the
+// centre of the image and the seam faces -X.
+namespace assets
+
+pub const HDR_MAX_DIMENSION: u32 = 8192
+/// Largest finite binary16 value; brighter channels clamp to it in `to_rgba16f_bytes`.
+pub const RGBA16F_MAX: f32 = 65504.0
+
+priv const HDR_FORMAT: str = "32-bit_rle_rgbe"
+/// Channel-split RLE stores the scanline width in 15 bits and needs at least 8 pixels.
+priv const RLE_MIN_WIDTH: u64 = 8
+priv const RLE_MAX_WIDTH: u64 = 32767
+/// Shorter runs cost as much as the literal bytes they would replace.
+priv const RLE_MIN_RUN: u64 = 4
+priv const RLE_MAX_RUN: u64 = 127
+priv const RLE_MAX_LITERAL: u64 = 128
+/// Old-style repeat counts are base-256 digits; four digits already exceed any legal width.
+priv const OLD_RLE_MAX_SHIFT: u64 = 24
+
+@derive(Copy, Eq, Show)
+pub enum HdrError {
+    /// Not a Radiance file, or a malformed header or resolution line.
+    InvalidHeader
+    /// A well-formed Radiance file whose pixel format or scan order is not supported.
+    UnsupportedFormat
+    /// A zero or oversized dimension, or a pixel count that does not match the dimensions.
+    InvalidDimensions
+    TruncatedData
+    /// A run or literal span that is empty, crosses its scanline, or has nothing to repeat.
+    CorruptRun
+    /// The encoder was given a pixel RGBE cannot store (NaN, infinite, negative, or too bright),
+    /// or dividing out `EXPOSURE` took a decoded pixel past `f32`.
+    NonFinitePixel
+}
+
+/// Linear HDR RGB, row-major from the top-left, exactly `width * height` pixels.
+@derive(Eq)
+pub struct HdrImage {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<[f32; 3]>
+}
+
+@derive(Copy)
+priv struct HdrHeader {
+    width: u32
+    height: u32
+    /// `+Y`: the file stores the bottom row first.
+    bottom_up: bool
+    /// `-X`: the file stores each row right to left.
+    right_to_left: bool
+    /// Product of every `EXPOSURE=` line; 1 when there are none.
+    exposure: f64
+    data_at: u64
+}
+
+/// Exact `2^n` for `n` in `-149..=127`, including subnormals.
+priv fn exp2_exact(n: i32) -> f32 {
+    if n >= -126 {
+        std.f32.from_bits((n + 127).to_u32() << 23)
+    } else {
+        std.f32.from_bits(1u32 << (n + 149).to_u32())
+    }
+}
+
+/// Exact `mantissa * 2^(e - 136)`: every RGBE value is representable in `f32`, so no rounding.
+priv fn rgbe_to_rgb(r: u8, g: u8, b: u8, e: u8) -> [f32; 3] {
+    if e == 0 {
+        return [0.0, 0.0, 0.0]
+    }
+    let scale = exp2_exact(e.to_i32() - 136)
+    [r.to_f32() * scale, g.to_f32() * scale, b.to_f32() * scale]
+}
+
+priv fn undo_exposure(px: [f32; 3], exposure: f64) -> [f32; 3] fails { HdrError } {
+    let out: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3 {
+        out[i] = (px[i].to_f64() / exposure).to_f32()
+        if !out[i].is_finite() {
+            fail .NonFinitePixel
+        }
+    }
+    out
+}
+
+priv fn rgb_to_rgbe(px: [f32; 3]) -> [u8; 4] fails { HdrError } {
+    let peak: f32 = 0.0
+    for c in px {
+        if !c.is_finite() || c < 0.0 {
+            fail .NonFinitePixel
+        }
+        if c > peak { peak = c }
+    }
+    if peak == 0.0 {
+        return [0, 0, 0, 0]
+    }
+    // peak = m * 2^exponent with m in [0.5, 1); every f32, subnormals included, is a normal f64.
+    let exponent = ((peak.to_f64().to_bits() >> 52) & 0x7FF).to_i64() - 1022
+    let quantized = quantize_rgbe(px, exponent)
+    if quantized[0] > 255 || quantized[1] > 255 || quantized[2] > 255 {
+        exponent += 1
+        quantized = quantize_rgbe(px, exponent)
+    }
+    if exponent + 128 > 255 {
+        fail .NonFinitePixel
+    }
+    if exponent + 128 < 1 {
+        return [0, 0, 0, 0]
+    }
+    [quantized[0].to_u8(), quantized[1].to_u8(), quantized[2].to_u8(), (exponent + 128).to_u8()]
+}
+
+priv fn quantize_rgbe(px: [f32; 3], exponent: i64) -> [u32; 3] {
+    let scale = std.f64.from_bits((8 - exponent + 1023).to_u64() << 52)
+    let out: [u32; 3] = [0, 0, 0]
+    for i in 0..3 {
+        out[i] = (px[i].to_f64() * scale + 0.5).to_u32()
+    }
+    out
+}
+
+/// The next header line without its `\n` or `\r\n`, advancing `at` past the terminator.
+priv fn header_line(bytes: [u8], mut at: u64) -> str fails { HdrError } {
+    let start = at
+    while at < bytes.len() && bytes[at] != '\n' {
+        at += 1
+    }
+    if at >= bytes.len() {
+        fail .InvalidHeader
+    }
+    let end = if at > start && bytes[at - 1] == '\r' { at - 1 } else { at }
+    at += 1
+    std.text.from_utf8_slice(bytes[start..end]) catch { _ => fail .InvalidHeader }
+}
+
+priv fn positive_number(text: str) -> f64 fails { HdrError } {
+    let v = std.num.parse_f64(text.trim()) catch { _ => fail .InvalidHeader }
+    if !v.is_finite() || v <= 0.0 {
+        fail .InvalidHeader
+    }
+    v
+}
+
+/// The text after `key` when `line` starts with it.
+priv fn header_value(line: str, key: str) -> Option<str> {
+    if line.starts_with(key) { .Some(line[key.len()..].clone()) } else { .None }
+}
+
+priv fn parse_dimension(text: str) -> u32 fails { HdrError } {
+    if text.is_empty() {
+        fail .InvalidHeader
+    }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            fail .InvalidHeader
+        }
+    }
+    let n = std.num.parse_u64(text) catch { _ => fail .InvalidDimensions }
+    if n == 0 || n > HDR_MAX_DIMENSION.to_u64() {
+        fail .InvalidDimensions
+    }
+    n.to_u32()
+}
+
+priv fn parse_hdr_header(bytes: [u8]) -> HdrHeader fails { HdrError } {
+    let at: u64 = 0
+    let magic = header_line(bytes, mut at)?
+    if magic.trim() != "#?RADIANCE" && magic.trim() != "#?RGBE" {
+        fail .InvalidHeader
+    }
+    let has_format = false
+    let exposure: f64 = 1.0
+    loop {
+        let line = header_line(bytes, mut at)?
+        if line.is_empty() {
+            break
+        }
+        if header_value(line, "FORMAT=") is .Some(format) {
+            if format.trim() != HDR_FORMAT {
+                fail .UnsupportedFormat
+            }
+            has_format = true
+        } else if header_value(line, "EXPOSURE=") is .Some(value) {
+            // Each program that rescaled the pixels appended its own line.
+            exposure *= positive_number(value)?
+            if !exposure.is_finite() || exposure <= 0.0 {
+                fail .InvalidHeader
+            }
+        } else if header_value(line, "GAMMA=") is .Some(value) {
+            // Display gamma of the monitor the file was made for; the pixels are linear.
+            let _ = positive_number(value)?
+        }
+    }
+    if !has_format {
+        fail .UnsupportedFormat
+    }
+    let parts: Vec<str> = []
+    for part in header_line(bytes, mut at)?.split(" ") {
+        if !part.is_empty() {
+            parts.push(part.clone())
+        }
+    }
+    if parts.len() != 4 {
+        fail .InvalidHeader
+    }
+    if (parts[0] is "-X" | "+X") && (parts[2] is "-Y" | "+Y") {
+        fail .UnsupportedFormat
+    }
+    if !(parts[0] is "-Y" | "+Y") || !(parts[2] is "-X" | "+X") {
+        fail .InvalidHeader
+    }
+    HdrHeader {
+        width: parse_dimension(parts[3])?
+        height: parse_dimension(parts[1])?
+        bottom_up: parts[0] == "+Y"
+        right_to_left: parts[2] == "-X"
+        exposure
+        data_at: at
+    }
+}
+
+/// Reads one channel-split RLE scanline into planar `row` (`width` bytes each of R, G, B, E).
+priv fn read_adaptive_scanline(bytes: [u8], mut at: u64, width: u64, mut row: Vec<u8>) fails { HdrError } {
+    for channel in 0..4 {
+        let x = channel * width
+        let end = x + width
+        while x < end {
+            if at >= bytes.len() {
+                fail .TruncatedData
+            }
+            let code = bytes[at].to_u64()
+            at += 1
+            let is_run = code > RLE_MAX_LITERAL
+            let count = if is_run { code - RLE_MAX_LITERAL } else { code }
+            if count == 0 || count > end - x {
+                fail .CorruptRun
+            }
+            let stored: u64 = if is_run { 1 } else { count }
+            if bytes.len() - at < stored {
+                fail .TruncatedData
+            }
+            for i in 0..count {
+                row[x + i] = if is_run { bytes[at] } else { bytes[at + i] }
+            }
+            at += stored
+            x += count
+        }
+    }
+}
+
+/// Reads one flat scanline into planar `row`, expanding old-style `(1, 1, 1, count)` repeats of
+/// the previous pixel. Consecutive repeat markers are successive base-256 digits of the count.
+priv fn read_flat_scanline(bytes: [u8], mut at: u64, width: u64, mut row: Vec<u8>) fails { HdrError } {
+    let x: u64 = 0
+    let shift: u64 = 0
+    while x < width {
+        if bytes.len() - at < 4 {
+            fail .TruncatedData
+        }
+        let r = bytes[at]
+        let g = bytes[at + 1]
+        let b = bytes[at + 2]
+        let e = bytes[at + 3]
+        at += 4
+        if r == 1 && g == 1 && b == 1 {
+            if x == 0 || shift > OLD_RLE_MAX_SHIFT {
+                fail .CorruptRun
+            }
+            let count = e.to_u64() << shift
+            if count > width - x {
+                fail .CorruptRun
+            }
+            for channel in 0..4 {
+                let base = channel * width + x
+                let value = row[base - 1]
+                for i in 0..count {
+                    row[base + i] = value
+                }
+            }
+            x += count
+            shift += 8
+        } else {
+            row[x] = r
+            row[width + x] = g
+            row[2 * width + x] = b
+            row[3 * width + x] = e
+            x += 1
+            shift = 0
+        }
+    }
+}
+
+/// Decodes a Radiance RGBE file: adaptive (channel-split) RLE, old-style RLE, and uncompressed
+/// scanlines, which may be mixed. Flipped files are returned top-to-bottom, left-to-right.
+/// `EXPOSURE=` lines record multipliers already applied to the pixels, so their product is
+/// divided back out to recover the original radiance.
+/// Column-major scan orders and XYZE pixels fail `UnsupportedFormat`; bytes after the last
+/// scanline are ignored.
+pub fn decode_rgbe_hdr(bytes: [u8]) -> HdrImage fails { HdrError } {
+    let header = parse_hdr_header(bytes)?
+    let width = header.width.to_u64()
+    let height = header.height.to_u64()
+    let at = header.data_at
+    // Rows are appended as they decode, so a forged size cannot reserve memory up front.
+    let pixels: Vec<[f32; 3]> = []
+    let row = Vec.filled<u8>(width * 4, 0)
+    for _ in 0..height {
+        let remaining = bytes.len() - at
+        let adaptive = width >= RLE_MIN_WIDTH && remaining >= 4 && bytes[at] == 2 && bytes[at + 1] == 2 && (bytes[at + 2] & 0x80) == 0
+        if adaptive {
+            if (bytes[at + 2].to_u64() << 8) + bytes[at + 3].to_u64() != width {
+                fail .CorruptRun
+            }
+            at += 4
+            read_adaptive_scanline(bytes, mut at, width, mut row)?
+        } else {
+            read_flat_scanline(bytes, mut at, width, mut row)?
+        }
+        for i in 0..width {
+            let x = if header.right_to_left { width - 1 - i } else { i }
+            let px = rgbe_to_rgb(row[x], row[width + x], row[2 * width + x], row[3 * width + x])
+            pixels.push(if header.exposure == 1.0 { px } else { undo_exposure(px, header.exposure)? })
+        }
+    }
+    if header.bottom_up {
+        for y in 0..height / 2 {
+            for x in 0..width {
+                let top = y * width + x
+                let bottom = (height - 1 - y) * width + x
+                let kept = pixels[top]
+                pixels[top] = pixels[bottom]
+                pixels[bottom] = kept
+            }
+        }
+    }
+    HdrImage { width: header.width, height: header.height, pixels }
+}
+
+/// Length of the run of equal bytes starting at `from`, capped at the longest encodable run.
+priv fn run_length(plane: [u8], from: u64) -> u64 {
+    let n: u64 = 1
+    while n < RLE_MAX_RUN && from + n < plane.len() && plane[from + n] == plane[from] {
+        n += 1
+    }
+    n
+}
+
+priv fn push_rle_plane(mut out: Vec<u8>, plane: [u8]) {
+    let x: u64 = 0
+    while x < plane.len() {
+        let run = run_length(plane, x)
+        if run >= RLE_MIN_RUN {
+            out.push((RLE_MAX_LITERAL + run).to_u8())
+            out.push(plane[x])
+            x += run
+            continue
+        }
+        let end = x + 1
+        while end < plane.len() && end - x < RLE_MAX_LITERAL && run_length(plane, end) < RLE_MIN_RUN {
+            end += 1
+        }
+        out.push((end - x).to_u8())
+        out.push_bytes(plane[x..end])
+        x = end
+    }
+}
+
+/// True when both dimensions are in range and `pixels` holds exactly one entry per pixel.
+pub fn HdrImage.is_consistent(img: HdrImage) -> bool {
+    img.width > 0 && img.height > 0 && img.width <= HDR_MAX_DIMENSION && img.height <= HDR_MAX_DIMENSION && img.pixels.len() == img.width.to_u64() * img.height.to_u64()
+}
+
+/// Encodes a Radiance RGBE file. The same image always yields the same bytes: adaptive RLE when
+/// the width allows it, uncompressed scanlines otherwise. Each pixel rounds to the nearest RGBE
+/// value, so decoding returns every channel within 1/256 of the pixel's brightest channel, and
+/// encoding that result again gives the same bytes. No `EXPOSURE` line is written.
+pub fn encode_rgbe_hdr(img: HdrImage) -> Vec<u8> fails { HdrError } {
+    if !img.is_consistent() {
+        fail .InvalidDimensions
+    }
+    let width = img.width.to_u64()
+    let out: Vec<u8> = std.bytes.of_str("#?RADIANCE\nFORMAT=$HDR_FORMAT\n\n-Y ${img.height} +X ${img.width}\n")
+    let compressed = width >= RLE_MIN_WIDTH && width <= RLE_MAX_WIDTH
+    let row = Vec.filled<u8>(width * 4, 0)
+    for y in 0..img.height.to_u64() {
+        for x in 0..width {
+            let px = rgb_to_rgbe(img.pixels[y * width + x])?
+            if compressed {
+                for channel in 0..4 {
+                    row[channel * width + x] = px[channel]
+                }
+            } else {
+                out.push_bytes(px)
+            }
+        }
+        if compressed {
+            out.push(2)
+            out.push(2)
+            out.push((width >> 8).to_u8())
+            out.push((width & 0xFF).to_u8())
+            for channel in 0..4 {
+                push_rle_plane(mut out, row.view_of()[channel * width..(channel + 1) * width])
+            }
+        }
+    }
+    out
+}
+
+priv fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+/// One row at fractional column `fx`, wrapping in azimuth.
+priv fn sample_row(img: HdrImage, y: u64, fx: f32) -> [f32; 3] {
+    let width = img.width.to_u64()
+    let base = std.f32.floor(fx)
+    let x0 = (base.to_i64() + width.to_i64()).to_u64() % width
+    let x1 = (x0 + 1) % width
+    mix3(img.pixels[y * width + x0], img.pixels[y * width + x1], fx - base)
+}
+
+priv fn row_average(img: HdrImage, y: u64) -> [f32; 3] {
+    let width = img.width.to_u64()
+    let sum: [f64; 3] = [0.0, 0.0, 0.0]
+    for x in 0..width {
+        for c in 0..3 {
+            sum[c] += img.pixels[y * width + x][c].to_f64()
+        }
+    }
+    let n = width.to_f64()
+    [(sum[0] / n).to_f32(), (sum[1] / n).to_f32(), (sum[2] / n).to_f32()]
+}
+
+/// Bilinear radiance along `dir` (Y up; any non-zero length). Azimuth wraps across the image
+/// seam. Inside the last half texel before a pole, where every column meets in one point, the
+/// edge row blends to its average, so the result does not depend on azimuth at the pole itself.
+/// A zero or non-finite direction samples straight up; an inconsistent image samples black.
+pub fn HdrImage.sample_equirect(img: HdrImage, dir: [f32; 3]) -> [f32; 3] {
+    if !img.is_consistent() {
+        return [0.0, 0.0, 0.0]
+    }
+    let valid = dir[0].is_finite() && dir[1].is_finite() && dir[2].is_finite() && (dir[0] != 0.0 || dir[1] != 0.0 || dir[2] != 0.0)
+    let x = if valid { dir[0].to_f64() } else { 0.0f64 }
+    let y = if valid { dir[1].to_f64() } else { 1.0f64 }
+    let z = if valid { dir[2].to_f64() } else { 0.0f64 }
+    let u = 0.5 + std.f64.atan2(z, x) / std.f64.TAU
+    let v = std.f64.atan2((x * x + z * z).sqrt(), y) / std.f64.PI
+    let fx = (u * img.width.to_f64() - 0.5).to_f32()
+    let fy = (v * img.height.to_f64() - 0.5).to_f32()
+    let last = img.height.to_u64() - 1
+    if fy < 0.0 {
+        return mix3(sample_row(img, 0, fx), row_average(img, 0), std.f32.min(-2.0 * fy, 1.0))
+    }
+    let beyond = fy - last.to_f32()
+    if beyond >= 0.0 {
+        return mix3(sample_row(img, last, fx), row_average(img, last), std.f32.min(2.0 * beyond, 1.0))
+    }
+    let y0 = fy.to_u64()
+    mix3(sample_row(img, y0, fx), sample_row(img, y0 + 1, fx), fy - y0.to_f32())
+}
+
+priv fn push_half(mut out: Vec<u8>, v: f32) {
+    let bits = if v.is_nan() { 0u16 } else { std.f32.clamp(v, -RGBA16F_MAX, RGBA16F_MAX).to_f16().to_bits() }
+    out.push((bits & 0xFF).to_u8())
+    out.push((bits >> 8).to_u8())
+}
+
+/// Little-endian binary16 RGBA, 8 bytes per pixel in pixel order with alpha 1.0, ready for a GPU
+/// texture upload. Channels round to nearest even, clamp to `RGBA16F_MAX`, and turn NaN into 0.
+pub fn HdrImage.to_rgba16f_bytes(img: HdrImage) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(img.pixels.len() * 8)
+    for px in img.pixels {
+        push_half(mut out, px[0])
+        push_half(mut out, px[1])
+        push_half(mut out, px[2])
+        push_half(mut out, 1.0)
+    }
+    out
+}

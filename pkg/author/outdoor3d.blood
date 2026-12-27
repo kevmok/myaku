@@ -1,0 +1,1550 @@
+// Outdoor scene data: scene-local surfaces, heightmap terrain with layered ground materials, a
+// liquid plane, an HDR sky, wind, scattered props, and ambient effects, plus the deterministic
+// terrain synthesis, splat weights, and prop placement they drive. Every look, place, and
+// climate comes from scene data; nothing here names one. Zero FFI, safe for myaku-player.
+//
+// Terrain space: vertex (col, row) sits at world `(origin_x + col * cell_size, origin_z + row *
+// cell_size)` and `heights[row * cols + col]`. Every quad splits along v00->v11, exactly as in
+// phys3's heightfield, so terrain, collision, and props agree bit for bit.
+//
+// Slope is `1 - normal.y` everywhere: 0 is flat, about 0.29 is 45 degrees, 1 is vertical.
+//
+// Heights, x, z, scale, and yaw use only IEEE-754 `+ - * / sqrt floor`.
+namespace author
+
+pub const MAX_TERRAIN_DIM: u32 = 1025
+pub const MAX_TERRAIN_LAYERS: u64 = 4
+pub const MAX_TERRAIN_OCTAVES: u32 = 10
+pub const MAX_TRAIL_POINTS: u64 = 256
+/// Authored heights, positions, and distances stay inside this many metres.
+pub const MAX_OUTDOOR_EXTENT: f32 = 100000.0
+/// Smallest terrain cell, in metres.
+pub const MIN_TERRAIN_CELL: f32 = 0.0001
+pub const MAX_SCATTER_COUNT: u32 = 65536
+/// Candidates tried per requested prop before a layer settles for fewer.
+pub const SCATTER_ATTEMPTS_PER_PROP: u64 = 64
+/// Live particles one emitter may sustain (`rate * lifetime`).
+pub const MAX_VFX_PARTICLES: f32 = 65536.0
+pub const AUDIO_MATERIALS: [str; 5] = ["wood", "metal", "glass", "felt", "stone"]
+pub const EXCLUSION_KINDS: [str; 2] = ["circle", "corridor"]
+pub const VFX_KINDS: [str; 4] = ["flame", "smoke", "sparks", "weather"]
+pub const TEXTURE_EXTENSIONS: [str; 4] = [".png", ".jpg", ".jpeg", ".ktx2"]
+
+/// Slope limits fade ten times faster than height limits at the same `blend_sharpness`, because
+/// slope spans 0..1 while heights span metres.
+priv const SLOPE_FADE: f32 = 0.1
+/// The plateau is level out to this share of its radius, then eases back to the terrain.
+priv const PLATEAU_CORE: f32 = 0.6
+priv const MAX_SPACING_BINS: u32 = 512
+/// Scales 2D gradient noise with unit gradients to roughly -1..1.
+priv const NOISE_GAIN: f32 = 1.4142135
+priv const DIAGONAL: f32 = 0.70710677
+
+/// A scene-local `surface.Surface`. Reusing a registry ID replaces that surface for this scene.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct SurfaceDef {
+    pub id: str
+    pub display_name: str
+    pub base_r: f32
+    pub base_g: f32
+    pub base_b: f32
+    pub metallic: f32 = 0.0
+    pub roughness: f32
+    pub opacity: f32 = 1.0
+    pub emissive_r: f32 = 0.0
+    pub emissive_g: f32 = 0.0
+    pub emissive_b: f32 = 0.0
+    pub alpha_cutoff: f32 = 0.0
+    pub double_sided: bool = false
+    pub clearcoat: f32 = 0.0
+    pub clearcoat_roughness: f32 = 0.1
+    pub ior: f32 = 1.5
+    pub transmission: f32 = 0.0
+    pub friction: f32
+    pub restitution: f32
+    pub density: f32
+    /// One of `AUDIO_MATERIALS`.
+    pub audio_material: str
+    pub impact_bank: str
+    pub scrape_bank: str
+    pub footstep_bank: str
+}
+
+/// Pure-math terrain shaping, applied in this order: fractal noise on a tilted plane, a bowl, a
+/// levelled plateau, then a flattened trail. Positions are world metres. A zero radius, an empty
+/// trail, or a zero weight leaves that step out.
+@derive(Eq)
+pub struct TerrainProceduralDef3D {
+    pub seed: u64
+    pub base_height: f32 = 0.0
+    /// Peak noise displacement in metres, up or down.
+    pub amplitude: f32
+    /// Cycles per metre of the first octave; each further octave doubles it at half strength.
+    pub frequency: f32
+    pub octaves: u32
+    /// 0 gives rolling noise, 1 gives sharp ridges.
+    pub ridge_weight: f32 = 0.0
+    /// Rise per metre along +X and +Z, zero at the world origin.
+    pub slope_x: f32 = 0.0
+    pub slope_z: f32 = 0.0
+    pub basin_center_x: f32 = 0.0
+    pub basin_center_z: f32 = 0.0
+    pub basin_radius: f32 = 0.0
+    pub basin_depth: f32 = 0.0
+    /// Polyline of `[x, z]` points.
+    pub trail_points: Vec<[f32; 2]> = []
+    /// Full width of the level tread; the shoulders ease out over half a width more per side.
+    pub trail_width: f32 = 0.0
+    /// 0 leaves the ground alone, 1 levels the trail across its width.
+    pub trail_flatten: f32 = 0.0
+    pub plateau_center_x: f32 = 0.0
+    pub plateau_center_z: f32 = 0.0
+    pub plateau_radius: f32 = 0.0
+    pub plateau_height: f32 = 0.0
+}
+
+/// One ground material. It covers terrain inside its height and slope limits and fades out past
+/// them, over `1 / blend_sharpness` metres of height and a tenth of that in slope.
+@derive(Eq, Show)
+pub struct TerrainLayerDef3D {
+    pub surface_id: str
+    /// Tileable maps; empty uses the surface's own colour and roughness.
+    pub albedo_tex: str = ""
+    pub normal_tex: str = ""
+    pub orm_tex: str = ""
+    /// Texture repeats per metre.
+    pub uv_scale: f32
+    pub min_height: f32
+    pub max_height: f32
+    pub min_slope: f32
+    pub max_slope: f32
+    pub blend_sharpness: f32
+    /// Confines the layer to the procedural trail, where it displaces the other layers.
+    pub trail_mask: bool = false
+    pub base_tint: [f32; 3] = [1.0, 1.0, 1.0]
+}
+
+/// A height grid from exactly one of `heights` or `procedural`. Index a layer in splat data by
+/// its position in `layers`.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct TerrainDef3D {
+    pub cols: u32
+    pub rows: u32
+    pub cell_size: f32
+    /// World position of vertex (0, 0), the grid's minimum corner.
+    pub origin_x: f32
+    pub origin_z: f32
+    /// Multiplies authored and synthesized heights alike.
+    pub height_scale: f32 = 1.0
+    @std.Json(omit_empty)
+    pub heights: Vec<f32> = []
+    @std.Json(omit_empty)
+    pub procedural: Option<TerrainProceduralDef3D> = .None
+    pub layers: Vec<TerrainLayerDef3D>
+    /// Layer projected triplanarly over steep ground. An index with no layer turns cliffs off.
+    pub cliff_layer: u32 = 3
+    pub cliff_slope_start: f32 = 0.55
+    pub cliff_slope_end: f32 = 0.78
+    /// Ground this far above the water line is darkened and smoothed as wet.
+    pub wet_band_height: f32 = 0.45
+    pub wet_roughness_scale: f32 = 0.35
+}
+
+/// A liquid plane at `level_y` over a world-space XZ rectangle.
+@derive(Eq, Show)
+pub struct WaterDef3D {
+    pub enabled: bool = true
+    pub level_y: f32
+    pub extent_min_x: f32
+    pub extent_min_z: f32
+    pub extent_max_x: f32
+    pub extent_max_z: f32
+    pub shallow_color: [f32; 3]
+    pub deep_color: [f32; 3]
+    /// Depth in metres at which the deep colour dominates.
+    pub clarity_depth: f32
+    pub foam_width: f32
+    pub foam_color: [f32; 3]
+    pub ripple_normal_tex: Option<str> = .None
+    pub ripple_scale: f32
+    pub ripple_speed: f32
+    pub emissive_factor: f32 = 0.0
+    pub specular_strength: f32 = 1.0
+    pub wave_amplitude: f32 = 0.04
+}
+
+/// An equirectangular `.hdr` sky, rotated about +Y.
+@derive(Eq, Show)
+pub struct SkyHdrDef3D {
+    pub hdr_path: str
+    pub exposure_scale: f32 = 1.0
+    pub rotation_deg: f32 = 0.0
+    pub sun_tint: [f32; 3] = [1.0, 1.0, 1.0]
+}
+
+/// Global wind. The direction need not be unit length.
+@derive(Copy, std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct WindDef3D {
+    pub dir_x: f32 = 1.0
+    pub dir_z: f32 = 0.3
+    pub strength: f32 = 0.25
+    /// Gusts per second.
+    pub gust_freq: f32 = 1.1
+    pub turbulence: f32 = 0.35
+}
+
+/// Keeps props out of a radius around each point (`circle`) or around the polyline through the
+/// points (`corridor`). Points are world `[x, z]`.
+@derive(Eq)
+pub struct ExclusionZone3D {
+    pub kind: str
+    pub points: Vec<[f32; 2]>
+    pub radius: f32
+}
+
+/// Copies of one mesh strewn over the terrain. `count` is a target: a layer whose limits leave
+/// too little room places fewer. Give layers different seeds, or they try the same spots.
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct ScatterLayerDef3D {
+    pub id: str
+    pub seed: u64
+    pub mesh_path: str
+    pub surface_id: str
+    pub count: u32
+    pub min_slope: f32
+    pub max_slope: f32
+    /// Limits on ground height in world metres.
+    pub min_altitude: f32
+    pub max_altitude: f32
+    /// Least ground height above an enabled water plane; negative allows submerged props.
+    pub water_clearance: f32
+    pub min_scale: f32
+    pub max_scale: f32
+    pub yaw_jitter: bool = true
+    /// 0 keeps props upright, 1 stands them along the ground normal.
+    pub align_to_normal: f32 = 0.0
+    /// Metres each prop is pushed below the ground.
+    pub sink_offset: f32 = 0.0
+    pub wind_sway: f32 = 0.0
+    pub cast_shadow: bool = true
+    pub collides: bool = false
+    /// Collision radius in metres at scale 1; required when `collides`.
+    pub collider_radius: f32 = 0.0
+    /// Least horizontal distance between props of this layer.
+    pub min_spacing: f32 = 0.5
+    @std.Json(omit_empty)
+    pub exclusions: Vec<ExclusionZone3D> = []
+}
+
+/// A looping particle source filling a cylinder above its position. Colours are linear RGBA.
+@derive(Eq, Show)
+pub struct VfxEmitterDef3D {
+    pub id: str
+    /// One of `VFX_KINDS`.
+    pub kind: str
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub area_radius: f32
+    pub area_height: f32
+    pub color_start: [f32; 4]
+    pub color_end: [f32; 4]
+    pub size_min: f32
+    pub size_max: f32
+    pub speed: f32
+    /// Particles per second.
+    pub rate: f32
+    /// Seconds.
+    pub lifetime: f32
+    /// Metres over which particles fade where they meet solid geometry.
+    pub soft_fade: f32
+    pub emissive: f32
+    pub additive: bool
+    pub seed: u64
+}
+
+/// The ground under one point: exact triangle height, unit face normal, and slope.
+@derive(Copy, Eq, Show)
+pub struct TerrainSample3D {
+    pub height: f32
+    pub normal: [f32; 3]
+    pub slope: f32
+}
+
+/// One placed prop. Angles are radians, applied roll (Z), then pitch (X), then yaw (Y); see
+/// `rotation`. `normal` is the ground normal, whatever the prop's own tilt, and `layer_index` is
+/// the prop's position in the scatter layer list.
+@derive(Copy, Eq, Show)
+pub struct ScatterPlacement3D {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub yaw: f32
+    pub pitch: f32
+    pub roll: f32
+    pub scale: f32
+    pub normal: [f32; 3]
+    pub layer_index: u32
+}
+
+// Scene-local surfaces
+
+priv fn audio_material_tag(name: str) -> Option<surface.AudioMaterialTag> {
+    match name {
+        "wood" => .Some(.Wood)
+        "metal" => .Some(.Metal)
+        "glass" => .Some(.Glass)
+        "felt" => .Some(.Felt)
+        "stone" => .Some(.Stone)
+        _ => .None
+    }
+}
+
+/// Converts to the runtime surface. Fails on an unknown `audio_material`; value ranges are
+/// checked by `surface.Registry.register`.
+pub fn SurfaceDef.to_surface(d: SurfaceDef) -> surface.Surface fails { Error } {
+    let .Some(material) = audio_material_tag(d.audio_material) else {
+        fail invalid("custom surface '${d.id}': audio_material '${d.audio_material}' must be wood, metal, glass, felt, or stone")
+    }
+    surface.Surface {
+        id: d.id.clone()
+        display_name: d.display_name.clone()
+        visual: surface.VisualMaterial {
+            slug: d.id.clone()
+            shading: .Lit
+            base_r: d.base_r
+            base_g: d.base_g
+            base_b: d.base_b
+            opacity: d.opacity
+            metallic: d.metallic
+            roughness: d.roughness
+            emissive_r: d.emissive_r
+            emissive_g: d.emissive_g
+            emissive_b: d.emissive_b
+            double_sided: d.double_sided
+            approximation_warnings: []
+            alpha_cutoff: d.alpha_cutoff
+            clearcoat: d.clearcoat
+            clearcoat_roughness: d.clearcoat_roughness
+            ior: d.ior
+            transmission: d.transmission
+        }
+        collision: surface.CollisionMaterial { friction: d.friction, restitution: d.restitution, density: d.density }
+        audio: surface.AudioSurface {
+            material
+            impact_bank: d.impact_bank.clone()
+            scrape_bank: d.scrape_bank.clone()
+            footstep_bank: d.footstep_bank.clone()
+        }
+    }
+}
+
+/// `base` with the scene's custom surfaces registered. `Scene3D.validate`, `resolve_all`,
+/// `explain_field`, and `EditSession3D` do this themselves; hosts pass the result to prefab
+/// loading and direct `resolve_entity` calls. Applying it twice changes nothing.
+pub fn Scene3D.effective_surfaces(s: Scene3D, base: surface.Registry) -> surface.Registry fails { Error } {
+    let reg = base.clone()
+    let seen: Set<str> = []
+    for d in s.custom_surfaces {
+        if d.id.trim().is_empty() {
+            fail invalid("custom surface id must not be empty")
+        }
+        if !seen.insert(d.id.clone()) {
+            fail invalid("duplicate custom surface id '${d.id}'")
+        }
+        validate_friction("custom surface ${d.id}", d.friction)?
+        if reg.register(d.to_surface()?) is .Err(why) {
+            fail invalid("custom surface $why")
+        }
+    }
+    reg
+}
+
+// Terrain
+
+priv fn length2(x: f32, z: f32) -> f32 {
+    std.f32.sqrt(x * x + z * z)
+}
+
+/// Distance from `(x, z)` to segment `a`-`b`, then the nearest point on it.
+priv fn nearest_on_segment(a: [f32; 2], b: [f32; 2], x: f32, z: f32) -> (f32, f32, f32) {
+    let dx = b[0] - a[0]
+    let dz = b[1] - a[1]
+    let len_sq = dx * dx + dz * dz
+    let t = if len_sq > 0.0 { std.f32.clamp(((x - a[0]) * dx + (z - a[1]) * dz) / len_sq, 0.0, 1.0) } else { 0.0 }
+    let px = a[0] + dx * t
+    let pz = a[1] + dz * t
+    (length2(x - px, z - pz), px, pz)
+}
+
+/// 1 on the tread, easing to 0 one full `width` from the centreline.
+priv fn trail_falloff(distance: f32, width: f32) -> f32 {
+    1.0 - std.f32.smoothstep(0.5 * width, width, distance)
+}
+
+priv fn trail_coverage(p: TerrainProceduralDef3D, x: f32, z: f32) -> f32 {
+    let best: f32 = 0.0
+    if p.trail_width > 0.0 {
+        for i in 1..p.trail_points.len() {
+            let (distance, _, _) = nearest_on_segment(p.trail_points[i - 1], p.trail_points[i], x, z)
+            best = std.f32.max(best, trail_falloff(distance, p.trail_width))
+        }
+    }
+    best
+}
+
+@overflow(wrap)
+priv fn lattice_hash(seed: u64, ix: i64, iz: i64) -> u64 {
+    let h = seed ^ (ix.to_u64() * 0x9E3779B97F4A7C15) ^ (iz.to_u64() * 0xC2B2AE3D27D4EB4F)
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EB
+    h ^ (h >> 31)
+}
+
+/// Dot product of `(dx, dz)` with one of eight unit gradients chosen by the lattice point.
+priv fn lattice_gradient(seed: u64, ix: i64, iz: i64, dx: f32, dz: f32) -> f32 {
+    match lattice_hash(seed, ix, iz) >> 61 {
+        0 => dx
+        1 => -dx
+        2 => dz
+        3 => -dz
+        4 => (dx + dz) * DIAGONAL
+        5 => (dx - dz) * DIAGONAL
+        6 => (dz - dx) * DIAGONAL
+        _ => -(dx + dz) * DIAGONAL
+    }
+}
+
+priv fn fade(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+priv fn gradient_noise(seed: u64, x: f32, z: f32) -> f32 {
+    let fx = std.f32.floor(x)
+    let fz = std.f32.floor(z)
+    let ix = fx.to_i64()
+    let iz = fz.to_i64()
+    let dx = x - fx
+    let dz = z - fz
+    let u = fade(dx)
+    let near = lattice_gradient(seed, ix, iz, dx, dz)
+    near += (lattice_gradient(seed, ix + 1, iz, dx - 1.0, dz) - near) * u
+    let far = lattice_gradient(seed, ix, iz + 1, dx, dz - 1.0)
+    far += (lattice_gradient(seed, ix + 1, iz + 1, dx - 1.0, dz - 1.0) - far) * u
+    (near + (far - near) * fade(dz)) * NOISE_GAIN
+}
+
+/// Everything but the trail.
+priv fn natural_height(p: TerrainProceduralDef3D, x: f32, z: f32) -> f32 {
+    let rng = core.SeededRng.from_seed(p.seed)
+    let frequency = p.frequency
+    let weight: f32 = 1.0
+    let total: f32 = 0.0
+    let noise: f32 = 0.0
+    for _ in 0..p.octaves {
+        let octave_seed = rng.next_u64()
+        // Gradient noise is zero on its lattice; offsets keep octaves from lining up there.
+        let ox = rng.next_f32_unit()
+        let oz = rng.next_f32_unit()
+        let n = gradient_noise(octave_seed, x * frequency + ox, z * frequency + oz)
+        let ridge = 1.0 - 2.0 * std.f32.abs(n)
+        noise += weight * (n + (ridge - n) * p.ridge_weight)
+        total += weight
+        frequency *= 2.0
+        weight *= 0.5
+    }
+    let h = p.base_height + p.slope_x * x + p.slope_z * z
+    if total > 0.0 {
+        h += p.amplitude * (noise / total)
+    }
+    if p.basin_radius > 0.0 {
+        let d = length2(x - p.basin_center_x, z - p.basin_center_z)
+        h -= p.basin_depth * (1.0 - std.f32.smoothstep(0.0, p.basin_radius, d))
+    }
+    if p.plateau_radius > 0.0 {
+        let d = length2(x - p.plateau_center_x, z - p.plateau_center_z)
+        h += (p.plateau_height - h) * (1.0 - std.f32.smoothstep(PLATEAU_CORE * p.plateau_radius, p.plateau_radius, d))
+    }
+    h
+}
+
+priv fn synthesize_height(p: TerrainProceduralDef3D, x: f32, z: f32) -> f32 {
+    let h = natural_height(p, x, z)
+    if p.trail_width <= 0.0 || p.trail_flatten <= 0.0 {
+        return h
+    }
+    // Every segment in reach contributes its centreline height, so bends stay continuous.
+    let coverage: f32 = 0.0
+    let weight: f32 = 0.0
+    let level: f32 = 0.0
+    for i in 1..p.trail_points.len() {
+        let (distance, px, pz) = nearest_on_segment(p.trail_points[i - 1], p.trail_points[i], x, z)
+        let c = trail_falloff(distance, p.trail_width)
+        if c > 0.0 {
+            coverage = std.f32.max(coverage, c)
+            weight += c
+            level += c * natural_height(p, px, pz)
+        }
+    }
+    if weight > 0.0 { h + (level / weight - h) * coverage * p.trail_flatten } else { h }
+}
+
+priv fn grid_len(t: TerrainDef3D) -> u64 {
+    t.cols.to_u64() * t.rows.to_u64()
+}
+
+/// World heights in metres for every vertex, row-major, always `cols * rows` long.
+/// `height_scale` is already applied: give physics and rendering these values with a scale of 1.
+/// A definition that would not validate reads missing heights as 0.
+pub fn resolve_terrain_heights(t: TerrainDef3D) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(grid_len(t))
+    if t.procedural is .Some(p) {
+        for row in 0..t.rows {
+            let z = t.origin_z + row.to_f32() * t.cell_size
+            for col in 0..t.cols {
+                out.push(synthesize_height(p, t.origin_x + col.to_f32() * t.cell_size, z) * t.height_scale)
+            }
+        }
+        return out
+    }
+    for i in 0..grid_len(t) {
+        out.push((t.heights.get_cloned(i) ?? 0.0) * t.height_scale)
+    }
+    out
+}
+
+priv fn rise_between(from: f32, to: f32) -> f64 {
+    to.to_f64() - from.to_f64()
+}
+
+/// Unit normal of a surface rising `rise_x` over `run_x` metres along X and `rise_z` over
+/// `run_z` along Z. In `f64` no finite `f32` heights and cell size can overflow, however steep;
+/// input with no gradient (a zero run or non-finite height) points straight up.
+priv fn gradient_normal(rise_x: f64, run_x: f64, rise_z: f64, run_z: f64) -> [f32; 3] {
+    let dx = rise_x / run_x
+    let dz = rise_z / run_z
+    let length = (dx * dx + dz * dz + 1.0).sqrt()
+    if !length.is_finite() {
+        return [0.0, 1.0, 0.0]
+    }
+    [(-dx / length).to_f32(), (1.0 / length).to_f32(), (-dz / length).to_f32()]
+}
+
+/// Smooth vertex normal from neighbouring heights (one-sided on the border), as used by the
+/// splat weights.
+pub fn terrain_vertex_normal(t: TerrainDef3D, heights: [f32], col: u32, row: u32) -> [f32; 3]
+    requires col < t.cols && row < t.rows && heights.len() == t.cols.to_u64() * t.rows.to_u64()
+{
+    let cols = t.cols.to_u64()
+    let at = row.to_u64() * cols + col.to_u64()
+    let west: u64 = if col > 0 { 1 } else { 0 }
+    let east: u64 = if col + 1 < t.cols { 1 } else { 0 }
+    let north: u64 = if row > 0 { 1 } else { 0 }
+    let south: u64 = if row + 1 < t.rows { 1 } else { 0 }
+    let cell = t.cell_size.to_f64()
+    // A single row or column has no neighbours along that axis: its rise is 0 over any run.
+    let run_x = std.num.max(west + east, 1).to_f64() * cell
+    let run_z = std.num.max(north + south, 1).to_f64() * cell
+    gradient_normal(rise_between(heights[at - west], heights[at + east]), run_x, rise_between(heights[at - north * cols], heights[at + south * cols]), run_z)
+}
+
+/// 1 inside `lo..=hi`, easing to 0 over `fade_width` outside it.
+priv fn band_weight(v: f32, lo: f32, hi: f32, fade_width: f32) -> f32 {
+    std.f32.smoothstep(lo - fade_width, lo, v) * (1.0 - std.f32.smoothstep(hi, hi + fade_width, v))
+}
+
+priv fn band_distance(v: f32, lo: f32, hi: f32) -> f32 {
+    std.f32.max(0.0, std.f32.max(lo - v, v - hi))
+}
+
+/// Ground nothing claims goes to the layer whose limits it misses by the least, measured in
+/// fade widths; a trail layer only when there is no other.
+priv fn nearest_layer(layers: [TerrainLayerDef3D], height: f32, slope: f32) -> u64 {
+    let best: u64 = 0
+    let best_miss: f32 = std.f32.INFINITY
+    for i in 0..std.num.min(layers.len(), MAX_TERRAIN_LAYERS) {
+        let l = layers[i]
+        let miss = band_distance(height, l.min_height, l.max_height) + band_distance(slope, l.min_slope, l.max_slope) / SLOPE_FADE
+        if !l.trail_mask && miss * l.blend_sharpness < best_miss {
+            best = i
+            best_miss = miss * l.blend_sharpness
+        }
+    }
+    best
+}
+
+priv fn splat_at(t: TerrainDef3D, height: f32, slope: f32, trail: f32) -> [f32; 4] {
+    let count = std.num.min(t.layers.len(), MAX_TERRAIN_LAYERS)
+    let has_trail_layer = false
+    for l in t.layers {
+        if l.trail_mask { has_trail_layer = true }
+    }
+    let w: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let total: f32 = 0.0
+    for i in 0..count {
+        let l = t.layers[i]
+        let fade_width = 1.0 / l.blend_sharpness
+        let share = band_weight(height, l.min_height, l.max_height, fade_width) * band_weight(slope, l.min_slope, l.max_slope, fade_width * SLOPE_FADE)
+        if has_trail_layer {
+            share *= if l.trail_mask { trail } else { 1.0 - trail }
+        }
+        w[i] = share
+        total += share
+    }
+    if total > 0.0 {
+        for i in 0..count {
+            w[i] /= total
+        }
+    } else {
+        w[nearest_layer(t.layers, height, slope)] = 1.0
+    }
+    let cliff = t.cliff_layer.to_u64()
+    if cliff < count {
+        let c = std.f32.smoothstep(t.cliff_slope_start, t.cliff_slope_end, slope)
+        for i in 0..count {
+            w[i] *= 1.0 - c
+        }
+        w[cliff] += c
+    }
+    w
+}
+
+/// Per-vertex blend weights over the four layer slots (each sums to 1) and the index of the
+/// heaviest layer, lowest index on ties. `heights` are the resolved world heights.
+pub fn evaluate_terrain_splat_weights(t: TerrainDef3D, heights: [f32]) -> (Vec<[f32; 4]>, Vec<u8>)
+    requires heights.len() == t.cols.to_u64() * t.rows.to_u64()
+{
+    let weights: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(heights.len())
+    let dominant: Vec<u8> = Vec.with_capacity_u8(heights.len())
+    for row in 0..t.rows {
+        let z = t.origin_z + row.to_f32() * t.cell_size
+        for col in 0..t.cols {
+            let x = t.origin_x + col.to_f32() * t.cell_size
+            let slope = 1.0 - terrain_vertex_normal(t, heights, col, row)[1]
+            let trail = if t.procedural is .Some(p) { trail_coverage(p, x, z) } else { 0.0 }
+            let w = splat_at(t, heights[row.to_u64() * t.cols.to_u64() + col.to_u64()], slope, trail)
+            let top: u8 = 0
+            for i in 1u8..4 {
+                if w[i.to_u64()] > w[top.to_u64()] { top = i }
+            }
+            weights.push(w)
+            dominant.push(top)
+        }
+    }
+    (weights, dominant)
+}
+
+/// Last cell whose first vertex is at or before `v`, by searching the rounded vertex positions
+/// as phys3 does: flooring a quotient can put an exact vertex in the cell before it.
+priv fn grid_cell(v: f32, origin: f32, size: f32, count: u32) -> u32 {
+    let lo: u32 = 0
+    let hi = count - 1
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if origin + mid.to_f32() * size <= v { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The ground at world `(x, z)`, or `.None` off the grid. The height matches phys3's heightfield
+/// built from the same resolved heights bit for bit; the border belongs to the grid.
+pub fn sample_terrain(t: TerrainDef3D, heights: [f32], x: f32, z: f32) -> Option<TerrainSample3D>
+    requires heights.len() == t.cols.to_u64() * t.rows.to_u64()
+{
+    if t.cols < 2 || t.rows < 2 {
+        return .None
+    }
+    let max_x = t.origin_x + (t.cols - 1).to_f32() * t.cell_size
+    let max_z = t.origin_z + (t.rows - 1).to_f32() * t.cell_size
+    if !(x >= t.origin_x && x <= max_x && z >= t.origin_z && z <= max_z) {
+        return .None
+    }
+    let col = grid_cell(x, t.origin_x, t.cell_size, t.cols)
+    let row = grid_cell(z, t.origin_z, t.cell_size, t.rows)
+    let u = if x == t.origin_x + (col + 1).to_f32() * t.cell_size { 1.0 } else { (x - (t.origin_x + col.to_f32() * t.cell_size)) / t.cell_size }
+    let v = if z == t.origin_z + (row + 1).to_f32() * t.cell_size { 1.0 } else { (z - (t.origin_z + row.to_f32() * t.cell_size)) / t.cell_size }
+    let cols = t.cols.to_u64()
+    let at = row.to_u64() * cols + col.to_u64()
+    let h00 = heights[at]
+    let h10 = heights[at + 1]
+    let h01 = heights[at + cols]
+    let h11 = heights[at + cols + 1]
+    let along_x = if u >= v { h10 - h00 } else { h11 - h01 }
+    let along_z = if u >= v { h11 - h10 } else { h01 - h00 }
+    let cell = t.cell_size.to_f64()
+    let rise_x = if u >= v { rise_between(h00, h10) } else { rise_between(h01, h11) }
+    let rise_z = if u >= v { rise_between(h10, h11) } else { rise_between(h00, h01) }
+    let normal = gradient_normal(rise_x, cell, rise_z, cell)
+    .Some(TerrainSample3D { height: h00 + along_x * u + along_z * v, normal, slope: 1.0 - normal[1] })
+}
+
+// Scatter
+
+priv fn ExclusionZone3D.contains(e: ExclusionZone3D, x: f32, z: f32) -> bool {
+    if e.kind == "circle" {
+        for p in e.points {
+            if length2(x - p[0], z - p[1]) <= e.radius {
+                return true
+            }
+        }
+        return false
+    }
+    for i in 1..e.points.len() {
+        let (distance, _, _) = nearest_on_segment(e.points[i - 1], e.points[i], x, z)
+        if distance <= e.radius {
+            return true
+        }
+    }
+    false
+}
+
+priv fn in_exclusion(l: ScatterLayerDef3D, x: f32, z: f32) -> bool {
+    for e in l.exclusions {
+        if e.contains(x, z) {
+            return true
+        }
+    }
+    false
+}
+
+/// Uniform bins at least `spacing` wide over the terrain, so neighbours within `spacing` always
+/// lie in the 3x3 bins around a point.
+priv struct SpacingGrid {
+    spacing: f32
+    origin_x: f32
+    origin_z: f32
+    bin_x: f32
+    bin_z: f32
+    cols: u32
+    rows: u32
+    bins: Vec<Vec<[f32; 2]>>
+}
+
+priv fn spacing_bins(extent: f32, spacing: f32) -> u32 {
+    if spacing > 0.0 { std.num.clamp((extent / spacing).to_u32(), 1, MAX_SPACING_BINS) } else { 1 }
+}
+
+priv fn SpacingGrid.new(t: TerrainDef3D, spacing: f32) -> SpacingGrid {
+    let extent_x = (t.cols - 1).to_f32() * t.cell_size
+    let extent_z = (t.rows - 1).to_f32() * t.cell_size
+    let cols = spacing_bins(extent_x, spacing)
+    let rows = spacing_bins(extent_z, spacing)
+    let bins: Vec<Vec<[f32; 2]>> = []
+    for _ in 0..cols * rows {
+        bins.push([])
+    }
+    SpacingGrid { spacing, origin_x: t.origin_x, origin_z: t.origin_z, bin_x: extent_x / cols.to_f32(), bin_z: extent_z / rows.to_f32(), cols, rows, bins }
+}
+
+/// Claims `(x, z)` unless an earlier point is closer than the spacing.
+priv fn SpacingGrid.try_claim(mut g: SpacingGrid, x: f32, z: f32) -> bool {
+    if g.spacing <= 0.0 {
+        return true
+    }
+    let col = std.num.min(((x - g.origin_x) / g.bin_x).to_u32(), g.cols - 1)
+    let row = std.num.min(((z - g.origin_z) / g.bin_z).to_u32(), g.rows - 1)
+    let first_col: u32 = if col > 0 { col - 1 } else { 0 }
+    let first_row: u32 = if row > 0 { row - 1 } else { 0 }
+    for r in first_row..std.num.min(row + 2, g.rows) {
+        for c in first_col..std.num.min(col + 2, g.cols) {
+            for p in g.bins[(r * g.cols + c).to_u64()] {
+                if length2(x - p[0], z - p[1]) < g.spacing {
+                    return false
+                }
+            }
+        }
+    }
+    g.bins[(row * g.cols + col).to_u64()].push([x, z])
+    true
+}
+
+/// The prop's rotation as an `[x, y, z, w]` quaternion.
+pub fn ScatterPlacement3D.rotation(p: ScatterPlacement3D) -> [f32; 4] {
+    let (sy, cy) = std.f32.sin_cos(0.5 * p.yaw)
+    let (sp, cp) = std.f32.sin_cos(0.5 * p.pitch)
+    let (sr, cr) = std.f32.sin_cos(0.5 * p.roll)
+    [
+        cy * sp * cr + sy * cp * sr
+        sy * cp * cr - cy * sp * sr
+        cy * cp * sr - sy * sp * cr
+        cy * cp * cr + sy * sp * sr
+    ]
+}
+
+/// Pitch and roll that, under `yaw`, point the prop's up axis from vertical toward `normal` by
+/// the share `align`.
+priv fn tilt_angles(normal: [f32; 3], align: f32, yaw: f32) -> (f32, f32) {
+    if align <= 0.0 {
+        return (0.0, 0.0)
+    }
+    let (s, c) = std.f32.sin_cos(yaw)
+    let nx = normal[0] * align
+    let nz = normal[2] * align
+    let up = 1.0 + (normal[1] - 1.0) * align
+    let side = nx * c - nz * s
+    let ahead = nx * s + nz * c
+    (std.f32.atan2(ahead, up), std.f32.atan2(-side, length2(up, ahead)))
+}
+
+priv fn scatter_layer(mut out: Vec<ScatterPlacement3D>, t: TerrainDef3D, heights: [f32], floor: f32, l: ScatterLayerDef3D, layer_index: u32) {
+    let rng = core.SeededRng.from_seed(l.seed)
+    let grid = SpacingGrid.new(t, l.min_spacing)
+    let max_x = t.origin_x + (t.cols - 1).to_f32() * t.cell_size
+    let max_z = t.origin_z + (t.rows - 1).to_f32() * t.cell_size
+    let placed: u32 = 0
+    for _ in 0..l.count.to_u64() * SCATTER_ATTEMPTS_PER_PROP {
+        if placed == l.count {
+            break
+        }
+        // Every candidate draws the same four numbers, so a rejection never shifts later ones.
+        let x = std.f32.min(t.origin_x + rng.next_f32_unit() * (max_x - t.origin_x), max_x)
+        let z = std.f32.min(t.origin_z + rng.next_f32_unit() * (max_z - t.origin_z), max_z)
+        let scale = l.min_scale + (l.max_scale - l.min_scale) * rng.next_f32_unit()
+        let turn = rng.next_f32_unit() * std.f32.TAU
+        let .Some(ground) = sample_terrain(t, heights, x, z) else { continue }
+        if ground.slope < l.min_slope || ground.slope > l.max_slope {
+            continue
+        }
+        if ground.height < l.min_altitude || ground.height > l.max_altitude || ground.height < floor {
+            continue
+        }
+        if in_exclusion(l, x, z) || !grid.try_claim(x, z) {
+            continue
+        }
+        let yaw = if l.yaw_jitter { turn } else { 0.0 }
+        let (pitch, roll) = tilt_angles(ground.normal, l.align_to_normal, yaw)
+        out.push(ScatterPlacement3D { x, y: ground.height - l.sink_offset, z, yaw, pitch, roll, scale, normal: ground.normal, layer_index })
+        placed += 1
+    }
+}
+
+/// Places every layer's props in layer order. The same data always gives the same placements,
+/// and one layer's settings never move another layer's props. `y` is the exact ground height
+/// minus `sink_offset`. The water clearance applies across the whole terrain, inside the water's
+/// extent or not.
+pub fn generate_scatter_placements(t: TerrainDef3D, heights: [f32], water: Option<WaterDef3D>, layers: [ScatterLayerDef3D]) -> Vec<ScatterPlacement3D>
+    requires t.cols >= 2 && t.rows >= 2 && heights.len() == t.cols.to_u64() * t.rows.to_u64()
+{
+    let out: Vec<ScatterPlacement3D> = []
+    for i in 0..layers.len() {
+        let floor = if water is .Some(w) && w.enabled { w.level_y + layers[i].water_clearance } else { std.f32.NEG_INFINITY }
+        scatter_layer(mut out, t, heights, floor, layers[i], i.to_u32())
+    }
+    out
+}
+
+/// `generate_scatter_placements` for a validated scene; empty without terrain.
+pub fn Scene3D.scatter_placements(s: Scene3D) -> Vec<ScatterPlacement3D> {
+    let .Some(t) = s.terrain else { return [] }
+    generate_scatter_placements(t, resolve_terrain_heights(t), s.water, s.scatter)
+}
+
+// Validation
+
+priv fn require(ok: bool, owner: str, rule: str) fails { Error } {
+    if !ok {
+        fail invalid("$owner: $rule")
+    }
+}
+
+priv fn nonneg(v: f32) -> bool {
+    finite(v) && v >= 0.0
+}
+
+priv fn positive(v: f32) -> bool {
+    finite(v) && v > 0.0
+}
+
+priv fn in_unit(v: f32) -> bool {
+    finite(v) && v >= 0.0 && v <= 1.0
+}
+
+priv fn in_extent(v: f32) -> bool {
+    finite(v) && std.f32.abs(v) <= MAX_OUTDOOR_EXTENT
+}
+
+priv fn colors_nonneg(channels: [f32]) -> bool {
+    for c in channels {
+        if !nonneg(c) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn points_in_extent(points: [[f32; 2]]) -> bool {
+    for p in points {
+        if !in_extent(p[0]) || !in_extent(p[1]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_asset_path(path: str, extension: str) -> bool {
+    path.starts_with("assets/") && path.ends_with(extension) && path.len() > 7 + extension.len() && !path.contains("..") && !path.contains("\\") && !path.contains("//")
+}
+
+priv fn is_texture_path(path: str) -> bool {
+    for extension in TEXTURE_EXTENSIONS {
+        if is_asset_path(path, extension) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_texture(owner: str, field: str, path: str) fails { Error } {
+    require(is_texture_path(path), owner, "$field '$path' must be a relative assets/ .png, .jpg, .jpeg, or .ktx2 path")?
+}
+
+priv fn validate_registered(owner: str, id: str, surfaces: surface.Registry) fails { Error } {
+    require(surfaces.find(id).is_some(), owner, "surface_id '$id' is not in the surface registry or custom_surfaces")?
+}
+
+priv fn validate_slope_band(owner: str, lo: f32, hi: f32) fails { Error } {
+    require(in_unit(lo) && in_unit(hi) && lo <= hi, owner, "slopes must satisfy 0 <= min_slope ($lo) <= max_slope ($hi) <= 1 (slope is 1 - normal.y)")?
+}
+
+priv fn validate_procedural(p: TerrainProceduralDef3D) fails { Error } {
+    let owner = "terrain procedural"
+    require(in_extent(p.base_height) && in_extent(p.basin_depth) && in_extent(p.plateau_height), owner, "heights and depths must be finite and within $MAX_OUTDOOR_EXTENT m")?
+    require(nonneg(p.amplitude) && in_extent(p.amplitude), owner, "amplitude must be in 0..=$MAX_OUTDOOR_EXTENT")?
+    require(positive(p.frequency) && p.frequency <= 100.0, owner, "frequency ${p.frequency} must be > 0 and <= 100 cycles per metre")?
+    require(p.octaves >= 1 && p.octaves <= MAX_TERRAIN_OCTAVES, owner, "octaves ${p.octaves} must be in 1..=$MAX_TERRAIN_OCTAVES")?
+    require(in_unit(p.ridge_weight) && in_unit(p.trail_flatten), owner, "ridge_weight and trail_flatten must be in 0..=1")?
+    require(finite(p.slope_x) && finite(p.slope_z) && std.f32.abs(p.slope_x) <= 10.0 && std.f32.abs(p.slope_z) <= 10.0, owner, "slope_x and slope_z must be in -10..=10")?
+    require(in_extent(p.basin_center_x) && in_extent(p.basin_center_z) && in_extent(p.plateau_center_x) && in_extent(p.plateau_center_z), owner, "centers must be finite and within $MAX_OUTDOOR_EXTENT m")?
+    require(nonneg(p.basin_radius) && nonneg(p.plateau_radius) && nonneg(p.trail_width), owner, "basin_radius, plateau_radius, and trail_width must be finite and >= 0")?
+    require(p.trail_points.len() != 1 && p.trail_points.len() <= MAX_TRAIL_POINTS, owner, "trail_points must be empty or hold 2..=$MAX_TRAIL_POINTS points")?
+    require(points_in_extent(p.trail_points), owner, "trail_points must be finite and within $MAX_OUTDOOR_EXTENT m")?
+    require(p.trail_points.is_empty() || p.trail_width > 0.0, owner, "a trail needs trail_width > 0")?
+}
+
+/// True when every vertex position is finite and strictly past the one before it.
+priv fn grid_axis_ok(origin: f32, size: f32, count: u32) -> bool {
+    let last = origin
+    for i in 1u32..count {
+        let v = origin + i.to_f32() * size
+        if v <= last {
+            return false
+        }
+        last = v
+    }
+    in_extent(origin) && in_extent(last)
+}
+
+priv fn validate_terrain_layer(owner: str, l: TerrainLayerDef3D, surfaces: surface.Registry) fails { Error } {
+    validate_registered(owner, l.surface_id, surfaces)?
+    if !l.albedo_tex.is_empty() { validate_texture(owner, "albedo_tex", l.albedo_tex)? }
+    if !l.normal_tex.is_empty() { validate_texture(owner, "normal_tex", l.normal_tex)? }
+    if !l.orm_tex.is_empty() { validate_texture(owner, "orm_tex", l.orm_tex)? }
+    require(positive(l.uv_scale), owner, "uv_scale must be finite and > 0")?
+    require(finite(l.min_height) && finite(l.max_height) && l.min_height <= l.max_height, owner, "heights must be finite with min_height <= max_height")?
+    validate_slope_band(owner, l.min_slope, l.max_slope)?
+    require(positive(l.blend_sharpness), owner, "blend_sharpness must be finite and > 0")?
+    require(colors_nonneg(l.base_tint), owner, "base_tint channels must be finite and >= 0")?
+}
+
+/// Farthest a coordinate read by `natural_height` can lie from the world origin along one axis:
+/// a vertex, or the trail point nearest one, which is within `trail_width` of it.
+priv fn procedural_reach(p: TerrainProceduralDef3D, origin: f32, size: f32, count: u32, axis: u64) -> f64 {
+    let grid = std.f32.max(std.f32.abs(origin), std.f32.abs(origin + (count - 1).to_f32() * size))
+    let trail = grid
+    for point in p.trail_points {
+        trail = std.f32.max(trail, std.f32.abs(point[axis]))
+    }
+    std.f32.min(trail, grid + p.trail_width).to_f64()
+}
+
+/// Upper bound on the magnitude of every height `synthesize_height` can produce on the grid,
+/// before `height_scale`. Noise stays within the amplitude, and the plateau and trail only blend
+/// between heights that are already bounded.
+priv fn procedural_bound(t: TerrainDef3D, p: TerrainProceduralDef3D) -> f64 {
+    let tilt = std.f32.abs(p.slope_x).to_f64() * procedural_reach(p, t.origin_x, t.cell_size, t.cols, 0) + std.f32.abs(p.slope_z).to_f64() * procedural_reach(p, t.origin_z, t.cell_size, t.rows, 1)
+    let natural = std.f32.abs(p.base_height).to_f64() + p.amplitude.to_f64() + tilt + (if p.basin_radius > 0.0 { std.f32.abs(p.basin_depth).to_f64() } else { 0.0 })
+    if p.plateau_radius > 0.0 { std.f64.max(natural, std.f32.abs(p.plateau_height).to_f64()) } else { natural }
+}
+
+/// Checks the grid, that exactly one height source is set, the shaping parameters, and the
+/// ground layers. `surfaces` includes the scene's custom surfaces.
+pub fn TerrainDef3D.validate(t: TerrainDef3D, surfaces: surface.Registry) fails { Error } {
+    let owner = "terrain"
+    require(t.cols >= 2 && t.rows >= 2 && t.cols <= MAX_TERRAIN_DIM && t.rows <= MAX_TERRAIN_DIM, owner, "grid ${t.cols}x${t.rows} must be 2..=$MAX_TERRAIN_DIM vertices per side")?
+    require(finite(t.cell_size) && t.cell_size >= MIN_TERRAIN_CELL, owner, "cell_size ${t.cell_size} must be finite and >= $MIN_TERRAIN_CELL m")?
+    require(positive(t.height_scale) && in_extent(t.height_scale), owner, "height_scale ${t.height_scale} must be > 0 and <= $MAX_OUTDOOR_EXTENT")?
+    require(grid_axis_ok(t.origin_x, t.cell_size, t.cols) && grid_axis_ok(t.origin_z, t.cell_size, t.rows), owner, "the grid must lie within $MAX_OUTDOOR_EXTENT m with cells large enough to tell apart")?
+    require(t.heights.is_empty() == t.procedural.is_some(), owner, "set exactly one of heights or procedural")?
+    if t.procedural is .Some(p) {
+        validate_procedural(p)?
+        let bound = procedural_bound(t, p) * t.height_scale.to_f64()
+        require(bound <= MAX_OUTDOOR_EXTENT.to_f64(), owner, "procedural heights times height_scale could reach $bound m; the limit is $MAX_OUTDOOR_EXTENT m")?
+    } else {
+        require(t.heights.len() == grid_len(t), owner, "heights has ${t.heights.len()} values; ${t.cols}x${t.rows} needs ${grid_len(t)}")?
+        for h in t.heights {
+            require(in_extent(h * t.height_scale), owner, "heights must be finite and within $MAX_OUTDOOR_EXTENT m")?
+        }
+    }
+    require(t.layers.len() >= 1 && t.layers.len() <= MAX_TERRAIN_LAYERS, owner, "${t.layers.len()} layers; 1..=$MAX_TERRAIN_LAYERS are supported")?
+    for i in 0..t.layers.len() {
+        validate_terrain_layer("terrain layer $i", t.layers[i], surfaces)?
+    }
+    require(t.cliff_layer.to_u64() < MAX_TERRAIN_LAYERS, owner, "cliff_layer ${t.cliff_layer} must be in 0..$MAX_TERRAIN_LAYERS")?
+    require(in_unit(t.cliff_slope_start) && in_unit(t.cliff_slope_end) && t.cliff_slope_start < t.cliff_slope_end, owner, "cliff slopes must satisfy 0 <= cliff_slope_start < cliff_slope_end <= 1")?
+    require(nonneg(t.wet_band_height) && in_unit(t.wet_roughness_scale), owner, "wet_band_height must be >= 0 and wet_roughness_scale in 0..=1")?
+}
+
+pub fn WaterDef3D.validate(w: WaterDef3D) fails { Error } {
+    let owner = "water"
+    require(in_extent(w.level_y) && in_extent(w.extent_min_x) && in_extent(w.extent_min_z) && in_extent(w.extent_max_x) && in_extent(w.extent_max_z), owner, "level and extents must be finite and within $MAX_OUTDOOR_EXTENT m")?
+    require(w.extent_min_x < w.extent_max_x && w.extent_min_z < w.extent_max_z, owner, "extent_min must be below extent_max on both axes")?
+    require(colors_nonneg(w.shallow_color) && colors_nonneg(w.deep_color) && colors_nonneg(w.foam_color), owner, "colour channels must be finite and >= 0")?
+    require(positive(w.clarity_depth) && positive(w.ripple_scale), owner, "clarity_depth and ripple_scale must be finite and > 0")?
+    require(nonneg(w.foam_width) && nonneg(w.emissive_factor) && nonneg(w.specular_strength) && nonneg(w.wave_amplitude), owner, "foam_width, emissive_factor, specular_strength, and wave_amplitude must be finite and >= 0")?
+    require(finite(w.ripple_speed), owner, "ripple_speed must be finite")?
+    if w.ripple_normal_tex is .Some(path) {
+        validate_texture(owner, "ripple_normal_tex", path)?
+    }
+}
+
+pub fn SkyHdrDef3D.validate(h: SkyHdrDef3D) fails { Error } {
+    let owner = "sky_hdr"
+    require(is_asset_path(h.hdr_path, ".hdr"), owner, "hdr_path '${h.hdr_path}' must be a relative assets/...hdr path")?
+    require(nonneg(h.exposure_scale) && finite(h.rotation_deg), owner, "exposure_scale must be finite and >= 0, and rotation_deg finite")?
+    require(colors_nonneg(h.sun_tint), owner, "sun_tint channels must be finite and >= 0")?
+}
+
+pub fn WindDef3D.validate(w: WindDef3D) fails { Error } {
+    let owner = "wind"
+    require(finite(w.dir_x) && finite(w.dir_z) && (w.dir_x != 0.0 || w.dir_z != 0.0), owner, "direction must be finite with non-zero length")?
+    require(nonneg(w.strength) && nonneg(w.gust_freq) && nonneg(w.turbulence), owner, "strength, gust_freq, and turbulence must be finite and >= 0")?
+}
+
+priv fn validate_exclusion(owner: str, e: ExclusionZone3D) fails { Error } {
+    require(is_one_of(e.kind, EXCLUSION_KINDS), owner, "exclusion kind '${e.kind}' must be circle or corridor")?
+    let least: u64 = if e.kind == "circle" { 1 } else { 2 }
+    require(e.points.len() >= least, owner, "a ${e.kind} exclusion needs at least $least point(s)")?
+    require(points_in_extent(e.points) && positive(e.radius), owner, "exclusion points must be finite and radius > 0")?
+}
+
+/// Checks one scatter layer. `surfaces` includes the scene's custom surfaces.
+pub fn ScatterLayerDef3D.validate(l: ScatterLayerDef3D, surfaces: surface.Registry) fails { Error } {
+    if l.id.trim().is_empty() {
+        fail invalid("scatter layer id must not be empty")
+    }
+    let owner = "scatter ${l.id}"
+    require(is_mesh_path(l.mesh_path), owner, "mesh_path '${l.mesh_path}' must be a relative assets/...glb path")?
+    validate_registered(owner, l.surface_id, surfaces)?
+    require(l.count <= MAX_SCATTER_COUNT, owner, "count ${l.count} must be at most $MAX_SCATTER_COUNT")?
+    validate_slope_band(owner, l.min_slope, l.max_slope)?
+    require(finite(l.min_altitude) && finite(l.max_altitude) && l.min_altitude <= l.max_altitude, owner, "altitudes must be finite with min_altitude <= max_altitude")?
+    require(finite(l.water_clearance) && finite(l.sink_offset), owner, "water_clearance and sink_offset must be finite")?
+    require(positive(l.min_scale) && finite(l.max_scale) && l.min_scale <= l.max_scale, owner, "scales must satisfy 0 < min_scale <= max_scale")?
+    require(in_unit(l.align_to_normal), owner, "align_to_normal must be in 0..=1")?
+    require(nonneg(l.wind_sway) && nonneg(l.min_spacing) && nonneg(l.collider_radius), owner, "wind_sway, min_spacing, and collider_radius must be finite and >= 0")?
+    require(!l.collides || l.collider_radius > 0.0, owner, "a colliding layer needs collider_radius > 0")?
+    for e in l.exclusions {
+        validate_exclusion(owner, e)?
+    }
+}
+
+pub fn VfxEmitterDef3D.validate(v: VfxEmitterDef3D) fails { Error } {
+    if v.id.trim().is_empty() {
+        fail invalid("vfx emitter id must not be empty")
+    }
+    let owner = "vfx ${v.id}"
+    require(is_one_of(v.kind, VFX_KINDS), owner, "kind '${v.kind}' must be flame, smoke, sparks, or weather")?
+    require(in_extent(v.x) && in_extent(v.y) && in_extent(v.z), owner, "position must be finite and within $MAX_OUTDOOR_EXTENT m")?
+    require(nonneg(v.area_radius) && nonneg(v.area_height), owner, "area_radius and area_height must be finite and >= 0")?
+    require(colors_nonneg(v.color_start) && colors_nonneg(v.color_end) && v.color_start[3] <= 1.0 && v.color_end[3] <= 1.0, owner, "colour channels must be finite and >= 0, with alpha <= 1")?
+    require(positive(v.size_min) && finite(v.size_max) && v.size_min <= v.size_max, owner, "sizes must satisfy 0 < size_min <= size_max")?
+    require(nonneg(v.speed) && nonneg(v.soft_fade) && nonneg(v.emissive), owner, "speed, soft_fade, and emissive must be finite and >= 0")?
+    require(nonneg(v.rate) && positive(v.lifetime) && v.rate * v.lifetime <= MAX_VFX_PARTICLES, owner, "rate must be >= 0 and lifetime > 0, sustaining at most $MAX_VFX_PARTICLES particles")?
+}
+
+/// Validates every outdoor field of `s`. `surfaces` includes the scene's custom surfaces.
+priv fn validate_outdoor(s: Scene3D, surfaces: surface.Registry) fails { Error } {
+    if s.terrain is .Some(t) { t.validate(surfaces)? }
+    if s.water is .Some(w) { w.validate()? }
+    if s.sky_hdr is .Some(h) { h.validate()? }
+    if s.wind is .Some(w) { w.validate()? }
+    if !s.scatter.is_empty() && s.terrain.is_none() {
+        fail invalid("scatter layers need a terrain to stand on")
+    }
+    let layers: Set<str> = []
+    for l in s.scatter {
+        l.validate(surfaces)?
+        if !layers.insert(l.id.clone()) {
+            fail invalid("duplicate scatter layer id '${l.id}'")
+        }
+    }
+    let emitters: Set<str> = []
+    for v in s.vfx {
+        v.validate()?
+        if !emitters.insert(v.id.clone()) {
+            fail invalid("duplicate vfx emitter id '${v.id}'")
+        }
+    }
+}
+
+// JSON for structs with fixed-size vector fields. `std.Json` has no arrays of fixed length and
+// the orphan rule keeps this package from adding one, so each such struct reads and writes
+// through a private twin whose vectors are `Vec`s. The wire format is the struct's own field
+// names with plain JSON arrays; a vector of the wrong length is a decode error.
+
+priv fn vector_error(at: u64, field: str, n: u64) -> std.json.Bad {
+    std.json.Bad { at, field: .Some(field.clone()), expected: "$n numbers", found: .OpenList }
+}
+
+priv fn vec2_of(v: [f32], at: u64, field: str) -> [f32; 2] fails { std.json.Bad } {
+    if v.len() != 2 { fail vector_error(at, field, 2) }
+    [v[0], v[1]]
+}
+
+priv fn vec3_of(v: [f32], at: u64, field: str) -> [f32; 3] fails { std.json.Bad } {
+    if v.len() != 3 { fail vector_error(at, field, 3) }
+    [v[0], v[1], v[2]]
+}
+
+priv fn vec4_of(v: [f32], at: u64, field: str) -> [f32; 4] fails { std.json.Bad } {
+    if v.len() != 4 { fail vector_error(at, field, 4) }
+    [v[0], v[1], v[2], v[3]]
+}
+
+priv fn points_of(rows: [Vec<f32>], at: u64, field: str) -> Vec<[f32; 2]> fails { std.json.Bad } {
+    let out: Vec<[f32; 2]> = []
+    for r in rows {
+        out.push(vec2_of(r, at, field)?)
+    }
+    out
+}
+
+priv fn list_of(v: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for x in v {
+        out.push(x)
+    }
+    out
+}
+
+priv fn rows_of(points: [[f32; 2]]) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    for p in points {
+        out.push([p[0], p[1]])
+    }
+    out
+}
+
+@derive(std.Json, Show)
+@std.Json(deny_unknown_fields)
+priv struct TerrainProceduralWire {
+    seed: u64
+    base_height: f32 = 0.0
+    amplitude: f32
+    frequency: f32
+    octaves: u32
+    ridge_weight: f32 = 0.0
+    slope_x: f32 = 0.0
+    slope_z: f32 = 0.0
+    basin_center_x: f32 = 0.0
+    basin_center_z: f32 = 0.0
+    basin_radius: f32 = 0.0
+    basin_depth: f32 = 0.0
+    @std.Json(omit_empty)
+    trail_points: Vec<Vec<f32>> = []
+    trail_width: f32 = 0.0
+    trail_flatten: f32 = 0.0
+    plateau_center_x: f32 = 0.0
+    plateau_center_z: f32 = 0.0
+    plateau_radius: f32 = 0.0
+    plateau_height: f32 = 0.0
+}
+
+priv fn TerrainProceduralWire.of(x: TerrainProceduralDef3D) -> TerrainProceduralWire {
+    TerrainProceduralWire {
+        seed: x.seed
+        base_height: x.base_height
+        amplitude: x.amplitude
+        frequency: x.frequency
+        octaves: x.octaves
+        ridge_weight: x.ridge_weight
+        slope_x: x.slope_x
+        slope_z: x.slope_z
+        basin_center_x: x.basin_center_x
+        basin_center_z: x.basin_center_z
+        basin_radius: x.basin_radius
+        basin_depth: x.basin_depth
+        trail_points: rows_of(x.trail_points)
+        trail_width: x.trail_width
+        trail_flatten: x.trail_flatten
+        plateau_center_x: x.plateau_center_x
+        plateau_center_z: x.plateau_center_z
+        plateau_radius: x.plateau_radius
+        plateau_height: x.plateau_height
+    }
+}
+
+impl std.Show for TerrainProceduralDef3D {
+    fn show(x: TerrainProceduralDef3D, mut s: str) {
+        s.push("${TerrainProceduralWire.of(x)}")
+    }
+}
+
+impl std.Json for TerrainProceduralDef3D {
+    fn to_json(x: TerrainProceduralDef3D, mut out: [u8], mut at: u64) {
+        std.Json.to_json(TerrainProceduralWire.of(x), mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> TerrainProceduralDef3D fails { std.json.Bad } {
+        TerrainProceduralDef3D.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> TerrainProceduralDef3D fails { std.json.Bad } {
+        let start = at
+        let w = TerrainProceduralWire.from_json_at(bytes, mut at, depth)?
+        TerrainProceduralDef3D {
+            seed: w.seed
+            base_height: w.base_height
+            amplitude: w.amplitude
+            frequency: w.frequency
+            octaves: w.octaves
+            ridge_weight: w.ridge_weight
+            slope_x: w.slope_x
+            slope_z: w.slope_z
+            basin_center_x: w.basin_center_x
+            basin_center_z: w.basin_center_z
+            basin_radius: w.basin_radius
+            basin_depth: w.basin_depth
+            trail_points: points_of(w.trail_points, start, "trail_points")?
+            trail_width: w.trail_width
+            trail_flatten: w.trail_flatten
+            plateau_center_x: w.plateau_center_x
+            plateau_center_z: w.plateau_center_z
+            plateau_radius: w.plateau_radius
+            plateau_height: w.plateau_height
+        }
+    }
+
+    fn absent() -> TerrainProceduralDef3D fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "TerrainProceduralDef3D", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TerrainLayerWire {
+    surface_id: str
+    @std.Json(omit_empty)
+    albedo_tex: str = ""
+    @std.Json(omit_empty)
+    normal_tex: str = ""
+    @std.Json(omit_empty)
+    orm_tex: str = ""
+    uv_scale: f32
+    min_height: f32
+    max_height: f32
+    min_slope: f32
+    max_slope: f32
+    blend_sharpness: f32
+    trail_mask: bool = false
+    base_tint: Vec<f32> = [1.0, 1.0, 1.0]
+}
+
+impl std.Json for TerrainLayerDef3D {
+    fn to_json(x: TerrainLayerDef3D, mut out: [u8], mut at: u64) {
+        let w = TerrainLayerWire {
+            surface_id: x.surface_id.clone()
+            albedo_tex: x.albedo_tex.clone()
+            normal_tex: x.normal_tex.clone()
+            orm_tex: x.orm_tex.clone()
+            uv_scale: x.uv_scale
+            min_height: x.min_height
+            max_height: x.max_height
+            min_slope: x.min_slope
+            max_slope: x.max_slope
+            blend_sharpness: x.blend_sharpness
+            trail_mask: x.trail_mask
+            base_tint: list_of(x.base_tint)
+        }
+        std.Json.to_json(w, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> TerrainLayerDef3D fails { std.json.Bad } {
+        TerrainLayerDef3D.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> TerrainLayerDef3D fails { std.json.Bad } {
+        let start = at
+        let w = TerrainLayerWire.from_json_at(bytes, mut at, depth)?
+        TerrainLayerDef3D {
+            surface_id: w.surface_id.clone()
+            albedo_tex: w.albedo_tex.clone()
+            normal_tex: w.normal_tex.clone()
+            orm_tex: w.orm_tex.clone()
+            uv_scale: w.uv_scale
+            min_height: w.min_height
+            max_height: w.max_height
+            min_slope: w.min_slope
+            max_slope: w.max_slope
+            blend_sharpness: w.blend_sharpness
+            trail_mask: w.trail_mask
+            base_tint: vec3_of(w.base_tint, start, "base_tint")?
+        }
+    }
+
+    fn absent() -> TerrainLayerDef3D fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "TerrainLayerDef3D", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WaterWire {
+    enabled: bool = true
+    level_y: f32
+    extent_min_x: f32
+    extent_min_z: f32
+    extent_max_x: f32
+    extent_max_z: f32
+    shallow_color: Vec<f32>
+    deep_color: Vec<f32>
+    clarity_depth: f32
+    foam_width: f32
+    foam_color: Vec<f32>
+    @std.Json(omit_empty)
+    ripple_normal_tex: Option<str> = .None
+    ripple_scale: f32
+    ripple_speed: f32
+    emissive_factor: f32 = 0.0
+    specular_strength: f32 = 1.0
+    wave_amplitude: f32 = 0.04
+}
+
+impl std.Json for WaterDef3D {
+    fn to_json(x: WaterDef3D, mut out: [u8], mut at: u64) {
+        let w = WaterWire {
+            enabled: x.enabled
+            level_y: x.level_y
+            extent_min_x: x.extent_min_x
+            extent_min_z: x.extent_min_z
+            extent_max_x: x.extent_max_x
+            extent_max_z: x.extent_max_z
+            shallow_color: list_of(x.shallow_color)
+            deep_color: list_of(x.deep_color)
+            clarity_depth: x.clarity_depth
+            foam_width: x.foam_width
+            foam_color: list_of(x.foam_color)
+            ripple_normal_tex: x.ripple_normal_tex.clone()
+            ripple_scale: x.ripple_scale
+            ripple_speed: x.ripple_speed
+            emissive_factor: x.emissive_factor
+            specular_strength: x.specular_strength
+            wave_amplitude: x.wave_amplitude
+        }
+        std.Json.to_json(w, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> WaterDef3D fails { std.json.Bad } {
+        WaterDef3D.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> WaterDef3D fails { std.json.Bad } {
+        let start = at
+        let w = WaterWire.from_json_at(bytes, mut at, depth)?
+        WaterDef3D {
+            enabled: w.enabled
+            level_y: w.level_y
+            extent_min_x: w.extent_min_x
+            extent_min_z: w.extent_min_z
+            extent_max_x: w.extent_max_x
+            extent_max_z: w.extent_max_z
+            shallow_color: vec3_of(w.shallow_color, start, "shallow_color")?
+            deep_color: vec3_of(w.deep_color, start, "deep_color")?
+            clarity_depth: w.clarity_depth
+            foam_width: w.foam_width
+            foam_color: vec3_of(w.foam_color, start, "foam_color")?
+            ripple_normal_tex: w.ripple_normal_tex.clone()
+            ripple_scale: w.ripple_scale
+            ripple_speed: w.ripple_speed
+            emissive_factor: w.emissive_factor
+            specular_strength: w.specular_strength
+            wave_amplitude: w.wave_amplitude
+        }
+    }
+
+    fn absent() -> WaterDef3D fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "WaterDef3D", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SkyHdrWire {
+    hdr_path: str
+    exposure_scale: f32 = 1.0
+    rotation_deg: f32 = 0.0
+    sun_tint: Vec<f32> = [1.0, 1.0, 1.0]
+}
+
+impl std.Json for SkyHdrDef3D {
+    fn to_json(x: SkyHdrDef3D, mut out: [u8], mut at: u64) {
+        let w = SkyHdrWire {
+            hdr_path: x.hdr_path.clone()
+            exposure_scale: x.exposure_scale
+            rotation_deg: x.rotation_deg
+            sun_tint: list_of(x.sun_tint)
+        }
+        std.Json.to_json(w, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> SkyHdrDef3D fails { std.json.Bad } {
+        SkyHdrDef3D.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> SkyHdrDef3D fails { std.json.Bad } {
+        let start = at
+        let w = SkyHdrWire.from_json_at(bytes, mut at, depth)?
+        SkyHdrDef3D {
+            hdr_path: w.hdr_path.clone()
+            exposure_scale: w.exposure_scale
+            rotation_deg: w.rotation_deg
+            sun_tint: vec3_of(w.sun_tint, start, "sun_tint")?
+        }
+    }
+
+    fn absent() -> SkyHdrDef3D fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "SkyHdrDef3D", found: .Missing }
+    }
+}
+
+@derive(std.Json, Show)
+@std.Json(deny_unknown_fields)
+priv struct ExclusionZoneWire {
+    kind: str
+    points: Vec<Vec<f32>>
+    radius: f32
+}
+
+priv fn ExclusionZoneWire.of(x: ExclusionZone3D) -> ExclusionZoneWire {
+    ExclusionZoneWire {
+        kind: x.kind.clone()
+        points: rows_of(x.points)
+        radius: x.radius
+    }
+}
+
+impl std.Show for ExclusionZone3D {
+    fn show(x: ExclusionZone3D, mut s: str) {
+        s.push("${ExclusionZoneWire.of(x)}")
+    }
+}
+
+impl std.Json for ExclusionZone3D {
+    fn to_json(x: ExclusionZone3D, mut out: [u8], mut at: u64) {
+        std.Json.to_json(ExclusionZoneWire.of(x), mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> ExclusionZone3D fails { std.json.Bad } {
+        ExclusionZone3D.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ExclusionZone3D fails { std.json.Bad } {
+        let start = at
+        let w = ExclusionZoneWire.from_json_at(bytes, mut at, depth)?
+        ExclusionZone3D {
+            kind: w.kind.clone()
+            points: points_of(w.points, start, "points")?
+            radius: w.radius
+        }
+    }
+
+    fn absent() -> ExclusionZone3D fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "ExclusionZone3D", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VfxEmitterWire {
+    id: str
+    kind: str
+    x: f32
+    y: f32
+    z: f32
+    area_radius: f32
+    area_height: f32
+    color_start: Vec<f32>
+    color_end: Vec<f32>
+    size_min: f32
+    size_max: f32
+    speed: f32
+    rate: f32
+    lifetime: f32
+    soft_fade: f32
+    emissive: f32
+    additive: bool
+    seed: u64
+}
+
+impl std.Json for VfxEmitterDef3D {
+    fn to_json(x: VfxEmitterDef3D, mut out: [u8], mut at: u64) {
+        let w = VfxEmitterWire {
+            id: x.id.clone()
+            kind: x.kind.clone()
+            x: x.x
+            y: x.y
+            z: x.z
+            area_radius: x.area_radius
+            area_height: x.area_height
+            color_start: list_of(x.color_start)
+            color_end: list_of(x.color_end)
+            size_min: x.size_min
+            size_max: x.size_max
+            speed: x.speed
+            rate: x.rate
+            lifetime: x.lifetime
+            soft_fade: x.soft_fade
+            emissive: x.emissive
+            additive: x.additive
+            seed: x.seed
+        }
+        std.Json.to_json(w, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> VfxEmitterDef3D fails { std.json.Bad } {
+        VfxEmitterDef3D.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> VfxEmitterDef3D fails { std.json.Bad } {
+        let start = at
+        let w = VfxEmitterWire.from_json_at(bytes, mut at, depth)?
+        VfxEmitterDef3D {
+            id: w.id.clone()
+            kind: w.kind.clone()
+            x: w.x
+            y: w.y
+            z: w.z
+            area_radius: w.area_radius
+            area_height: w.area_height
+            color_start: vec4_of(w.color_start, start, "color_start")?
+            color_end: vec4_of(w.color_end, start, "color_end")?
+            size_min: w.size_min
+            size_max: w.size_max
+            speed: w.speed
+            rate: w.rate
+            lifetime: w.lifetime
+            soft_fade: w.soft_fade
+            emissive: w.emissive
+            additive: w.additive
+            seed: w.seed
+        }
+    }
+
+    fn absent() -> VfxEmitterDef3D fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "VfxEmitterDef3D", found: .Missing }
+    }
+}
