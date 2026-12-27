@@ -1,0 +1,687 @@
+// `mcp` and `dev --mcp-http`: the engine served to an agent over stdio, over loopback HTTP, or from
+// inside the live window. Stdio mode owns stdout, so everything a person reads goes to stderr.
+namespace lab_app
+
+priv const LOOPBACK_HOST: str = "127.0.0.1"
+/// Requests the live window answers between two frames.
+priv const MCP_OPS_PER_FRAME: u64 = 8
+/// What `dev --mcp-http` opens when the directory names no scene.
+priv const LIVE_FALLBACK_SCENE: str = "scenes/physics_diorama3d.json"
+
+priv struct McpOptions {
+    stdio: bool = false
+    http: bool = false
+    /// `dev --mcp-http`.
+    live: bool = false
+    host: str = LOOPBACK_HOST
+    port: u16 = 0
+    allow_writes: bool = false
+    token_file: Option<str> = .None
+    /// The program and arguments of `--reload-verify`. No shell reads them.
+    reload_verify: Vec<str> = []
+    client: Option<str> = .None
+    scene: Option<str> = .None
+}
+
+/// The words of a command line. Quotes group and a backslash escapes, and nothing else is special:
+/// `;`, `|`, `$` and globs reach the program as they are.
+priv fn split_words(line: str) -> Vec<str> fails { UsageError } {
+    let words: Vec<str> = []
+    let word: Vec<u8> = []
+    let started = false
+    let quote: Option<u8> = .None
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        i += 1
+        if quote is .Some(q) {
+            if c == q {
+                quote = .None
+                continue
+            }
+            if c == '\\' && q == '"' && i < line.len() && (line.byte(i) == '"' || line.byte(i) == '\\') {
+                c = line.byte(i)
+                i += 1
+            }
+        } else if c == '"' || c == '\'' {
+            quote = .Some(c)
+            started = true
+            continue
+        } else if c == ' ' || c == '\t' || c == '\n' {
+            if started { words.push(std.bytes.to_str(word) ?? "") }
+            word.clear()
+            started = false
+            continue
+        } else if c == '\\' {
+            if i == line.len() { fail UsageError { detail: "the command ends in a backslash" } }
+            c = line.byte(i)
+            i += 1
+        }
+        word.push(c)
+        started = true
+    }
+    if quote.is_some() { fail UsageError { detail: "the command has an unclosed quote" } }
+    if started { words.push(std.bytes.to_str(word) ?? "") }
+    words
+}
+
+/// Takes a Slice 11 flag that has a value. False leaves it to the other slices.
+priv fn set_slice11_value(mut o: CommandOptions, flag: str, value: str) -> bool fails { UsageError } {
+    match flag {
+        "--host" => o.mcp.host = value.clone()
+        "--port" => o.mcp.port = parse_count(flag, value, 0, 65535)?.to_u16()
+        "--token-file" => o.mcp.token_file = .Some(value.clone())
+        "--print-client-config" => {
+            let name = std.text.lower(value)
+            if name != "claude" && name != "codex" && name != "cursor" && name != "vscode" {
+                fail UsageError { detail: "$flag wants claude, codex, cursor or vscode, got '$value'" }
+            }
+            o.mcp.client = .Some(name)
+        }
+        "--reload-verify" => {
+            o.mcp.reload_verify = split_words(value) catch { UsageError { detail } => fail UsageError { detail: "$flag: $detail" } }
+            if o.mcp.reload_verify.is_empty() || o.mcp.reload_verify[0].is_empty() { fail UsageError { detail: "$flag names no program" } }
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn check_slice11_options(c: Command, mut o: CommandOptions, seen: Set<str>) fails { UsageError } {
+    if c != .Mcp && c != .Dev { return }
+    if seen.contains("--scene") { o.mcp.scene = .Some(o.scene.clone()) }
+    if c == .Dev {
+        let live_only = ["--host", "--port", "--allow-writes", "--token-file", "--frames", "--hidden"]
+        if o.mcp.live {
+            reject_flags(seen, ["--reload-build", "--reload-candidate"], "dev --mcp-http")?
+        } else {
+            reject_flags(seen, live_only, "dev without --mcp-http")?
+        }
+        return
+    }
+    if o.mcp.stdio && o.mcp.http { fail UsageError { detail: "choose --stdio or --http, not both" } }
+    let http_only = ["--host", "--port", "--token-file"]
+    if o.mcp.client.is_some() {
+        // The printed command starts a stdio server with these flags alone; dropping others would mislead.
+        reject_flags(seen, ["--http", "--reload-verify"], "--print-client-config")?
+        reject_flags(seen, http_only, "--print-client-config")?
+    }
+    if !o.mcp.http { reject_flags(seen, http_only, "the stdio server; add --http")? }
+}
+
+priv fn transport_fail(what: str, e: myaku_mcp.McpTransportError) -> LabError {
+    let detail = match e {
+        .Protocol => "the client broke the protocol"
+        .Io => "reading, writing or binding failed"
+        .Config => "invalid configuration"
+        .NonLoopbackHost => "only $LOOPBACK_HOST may be served"
+        .InvalidClient => "unknown client"
+        .BridgeClosed => "the live window closed"
+        .Timeout => "timed out"
+    }
+    LabError { detail: "$what: $detail" }
+}
+
+priv fn artifact_fail(e: myaku_mcp.ArtifactError) -> LabError {
+    let detail = match e {
+        .NotFound { id } => "there is no artifact $id"
+        .InvalidId { detail } => detail
+        .PathViolation { detail } => detail
+        .TooLarge { size_bytes, max_bytes } => "$size_bytes bytes is over the limit of $max_bytes"
+        .Io { detail } => detail
+    }
+    LabError { detail: "artifacts: $detail" }
+}
+
+/// Refuses every address but the loopback one, before a socket or a token exists.
+priv fn require_loopback(host: str) fails { LabError } {
+    myaku_mcp.validate_loopback_host(host) catch {
+        _ => fail LabError { detail: "--host '$host' is refused: the MCP server runs scripts, so it listens on $LOOPBACK_HOST only" }
+    }
+}
+
+/// How a client should start this program: by its file, since a desktop client rarely has our PATH.
+priv fn own_program() -> str needs { std.sys.Process } { std.sys.Process.self_path() ?? "myaku-lab" }
+
+priv fn client_config(o: McpOptions, client: str, program: str) -> str fails { LabError } {
+    myaku_mcp.format_client_config(client, program, o.allow_writes, o.scene) catch { e => fail transport_fail("--print-client-config", e) }
+}
+
+priv fn mcp_server_config(o: McpOptions, root: str) -> myaku_mcp.ServerConfig needs { std.sys.Fs } fails { LabError } {
+    if o.scene is .Some(path) {
+        // Said now rather than by the first script that needs a world.
+        let (_, file) = myaku_mcp.canonicalize_within_root(root, path) catch { _ => fail LabError { detail: "--scene $path must be a file inside $root" } }
+        if !(std.sys.Fs.exists(file) ?? false) { fail LabError { detail: "there is no scene at $path" } }
+    }
+    myaku_mcp.ServerConfig { workspace_root: root.clone(), default_scene: o.scene.clone(), allow_writes: o.allow_writes }
+}
+
+priv fn mcp_engine_options(o: McpOptions, seed: u64) -> myaku_mcp.EngineOptions {
+    let options = myaku_mcp.EngineOptions { seed }
+    if !o.reload_verify.is_empty() {
+        let cmd = std.sys.command(o.reload_verify[0])
+        cmd.args = o.reload_verify.slice(1, o.reload_verify.len())
+        options.reload_verify = .Some(cmd)
+    }
+    options
+}
+
+priv fn http_config(o: McpOptions, server: myaku_mcp.ServerConfig) -> myaku_mcp.HttpServerConfig {
+    myaku_mcp.HttpServerConfig { host: o.host.clone(), port: o.port, token_file: o.token_file.clone(), server: server.clone() }
+}
+
+/// Binds the listener and says on stderr where it is. The listener prints the token there itself,
+/// unless it went to a file.
+priv fn open_listener(command: str, o: McpOptions, server: myaku_mcp.ServerConfig) -> myaku_mcp.LoopbackHttp
+    needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Random } fails { LabError } {
+    require_loopback(o.host)?
+    let listener = myaku_mcp.bind_loopback_http(http_config(o, server)) catch { e => fail transport_fail("cannot listen on $LOOPBACK_HOST:${o.port}", e) }
+    std.sys.Stdio.eprintln("myaku-lab $command: listening on http://$LOOPBACK_HOST:${listener.port}/mcp")
+    if o.token_file is .Some(path) { std.sys.Stdio.eprintln("myaku-lab $command: the Bearer token is in $path, readable by you alone") }
+    listener
+}
+
+priv fn close_listener(move listener: myaku_mcp.LoopbackHttp) needs { std.sys.Net, std.sys.Stdio } {
+    listener.close() catch { _ => std.sys.Stdio.eprintln("myaku-lab: the listener did not close cleanly") }
+}
+
+/// The signals that end a server. Open before SDL, which would otherwise install its own handlers.
+priv fn open_stop_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { LabError } {
+    std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch { _ => fail LabError { detail: "cannot watch for SIGINT and SIGTERM" } }
+}
+
+priv fn close_stop_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
+    std.sys.Signals.close(move w) catch { _ => std.sys.Stdio.eprintln("myaku-lab: the signal watcher did not close cleanly") }
+}
+
+priv fn stop_asked(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } { (std.sys.Signals.try_recv(w) ?? .None).is_some() }
+
+priv fn serve_mcp(o: CommandOptions) needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
+} fails { LabError } {
+    if o.mcp.http { require_loopback(o.mcp.host)? }
+    let config = mcp_server_config(o.mcp, ".")?
+    let session = myaku_mcp.EngineSession.with_options(config, mcp_engine_options(o.mcp, DEFAULT_SESSION_SEED))
+    defer session.close()
+    let served = provide { MetalRenderPort(BridgeHost {}), myaku_mcp.DiskArtifactStore(config) } {
+        provide { myaku_mcp.MyakuEngineHost(session) } { try serve_transport(o.mcp, config) }
+    } catch { e => fail artifact_fail(e) }
+    served?
+}
+
+priv fn serve_transport(o: McpOptions, config: myaku_mcp.ServerConfig) needs {
+    codemode.EngineBridge, myaku_mcp.ArtifactAccess, std.sys.Stdio, std.sys.Fs
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
+} fails { LabError } {
+    if !o.http {
+        // End of input and a reader that went away both end the server normally.
+        let _ = myaku_mcp.run_stdio_server(config) catch { e => fail transport_fail("mcp --stdio", e) }
+        return
+    }
+    let signals = open_stop_signals()?
+    defer close_stop_signals(move signals)
+    let listener = open_listener("mcp", o, config)?
+    defer close_listener(move listener)
+    myaku_mcp.serve_http_on_listener(listener, signals) catch { e => fail transport_fail("mcp --http", e) }
+}
+
+priv fn run_mcp(o: CommandOptions) -> u8 needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
+} {
+    if o.mcp.client is .Some(client) {
+        return finish_command(try { ("${client_config(o.mcp, client, own_program())?.trim_end()}\n", true) })
+    }
+    // Nothing but the protocol may reach stdout, so there is no closing report.
+    finish_quietly(try serve_mcp(o))
+}
+
+priv fn finish_quietly(outcome: Result<(), LabError>) -> u8 needs { std.sys.Stdio } {
+    if outcome is .Err(e) {
+        std.sys.Stdio.eprintln("myaku-lab: ${e.detail}")
+        return 1
+    }
+    0
+}
+
+// The live window
+
+/// The world the live session holds, as it would be handed to a renderer. A world a script changed
+/// arrives at tick 0, its bodies authored where they are now.
+priv struct LiveWorld {
+    path: str
+    json: str
+    is_3d: bool
+    tick: u64
+}
+
+priv struct WorldSlot { held: std.sync.Shared<std.sync.Mutex<Option<LiveWorld>>> }
+
+/// Draws nothing. It keeps the scene the engine describes, so the window shows the engine's own world
+/// rather than a second simulation of it.
+priv layer WorldTap(slot: WorldSlot): myaku_mcp.RenderPort {
+    fn render_visibility(req: myaku_mcp.VisibilityRequest) -> myaku_mcp.VisibilityResult fails { myaku_mcp.RenderError } {
+        slot.held.with_mutex { mut held =>
+            held = .Some(LiveWorld { path: req.scene_path.clone(), json: req.scene_json.clone(), is_3d: req.is_3d, tick: req.tick })
+        }
+        myaku_mcp.VisibilityResult { entries: [], width: 0, height: 0, has_nan_hdr: false, summary: "" }
+    }
+    fn render_shot(req: myaku_mcp.RenderShotRequest) -> myaku_mcp.RenderShotResult fails { myaku_mcp.RenderError } { fail tap_error(req.scene_path) }
+    fn render_contact_sheet(req: myaku_mcp.ContactSheetRequest) -> myaku_mcp.ContactSheetResult fails { myaku_mcp.RenderError } { fail tap_error(req.scene_path) }
+    fn compare_lighting(req: myaku_mcp.CompareLightingRequest) -> myaku_mcp.CompareLightingResult fails { myaku_mcp.RenderError } { fail tap_error(req.scene_path) }
+    fn record_clip(req: myaku_mcp.RecordClipRequest) -> myaku_mcp.RecordClipResult fails { myaku_mcp.RenderError } { fail tap_error(req.scene_path) }
+}
+
+priv fn tap_error(path: str) -> myaku_mcp.RenderError { render_error("render_failed", "the live view of $path draws no pictures") }
+
+priv fn engine_call(op: str, args: Vec<codemode.CodeValue>) -> codemode.CodeValue needs { codemode.EngineBridge } fails { LabError } {
+    let reply = codemode.EngineBridge.invoke(op, codemode.arr(args.clone())) catch { e => fail LabError { detail: "$op: ${e.message}" } }
+    move reply.value
+}
+
+priv fn tapped_world(session: myaku_mcp.EngineSession, slot: WorldSlot) -> LiveWorld
+    needs { std.sys.Fs, std.sys.Process, myaku_mcp.ArtifactAccess } fails { LabError } {
+    let asked = provide { WorldTap(slot) } {
+        provide { myaku_mcp.MyakuEngineHost(session) } { try engine_call("myaku.observe.visibility", []) }
+    }
+    // The world arrives before the engine reads the empty picture, so what it makes of that is moot.
+    let world = slot.held.with_mutex { mut held => std.mem.replace(mut held, .None) }
+    if world is .Some(w) { return w }
+    let _ = asked?
+    fail LabError { detail: "the engine holds no scene to show" }
+}
+
+/// `scene` without what the engine reports every frame or the picture reads afresh. Two scenes equal
+/// here can share every buffer on the GPU.
+priv fn solid_shape(scene: author.Scene3D) -> author.Scene3D {
+    let s = scene.clone()
+    for e in mut s.entities {
+        e.x = 0.0
+        e.y = 0.0
+        e.z = 0.0
+        e.qx = 0.0
+        e.qy = 0.0
+        e.qz = 0.0
+        e.qw = 1.0
+        e.mass = .None
+        e.friction = .None
+        e.restitution = .None
+    }
+    if s.presentation is .Some(p) {
+        let look = p.clone()
+        look.impulse_strikes = []
+        s.presentation = .Some(look)
+    }
+    s.camera_target_x = 0.0
+    s.camera_target_y = 0.0
+    s.camera_target_z = 0.0
+    s.camera_yaw = 0.0
+    s.camera_pitch = 0.0
+    s.camera_distance = 1.0
+    s
+}
+
+priv struct SolidView {
+    project: Project3D
+    set: ShowcaseSet
+    stage: Showcase10Stage
+    json: str
+    /// Whether the demo ran from the start of `project.scene`, instead of following the engine's poses.
+    from_start: bool = true
+}
+
+/// Brings the picture to `world` after `ran` ticks. False when it needs other buffers.
+priv fn SolidView.follow(mut v: SolidView, world: LiveWorld, ran: u32) -> bool needs { std.sys.Fs } fails { LabError } {
+    if world.json != v.json {
+        let scene = author.Scene3D.parse(world.json, v.project.prefabs, v.project.surfaces) catch { e => fail sandbox_fail(.Author(e)) }
+        if solid_shape(scene) != solid_shape(v.project.scene) { return false }
+        v.project.scene = scene
+        v.json = world.json.clone()
+        v.from_start = false
+    }
+    if world.tick > 0 {
+        if !v.from_start || world.tick < v.set.demo.tick {
+            v.set.demo = new_showcase_demo(v.project, hero_model(v.project)?)?
+            v.from_start = true
+        }
+        while v.set.demo.tick < world.tick { v.set.demo.step() }
+        return true
+    }
+    // The steps move cloth and particles. Bodies go where the engine has them.
+    for _ in 0..ran { v.set.demo.step() }
+    for e in v.project.scene.entities {
+        let .Some(id) = v.set.demo.bodies.lookup(e.id) else { continue }
+        let .Some(b) = v.set.demo.physics.body(id) else { continue }
+        if b.kind == .Static { continue }
+        let pose = phys3.Pose3D { position: math.Vec3.new(e.x, e.y, e.z), rotation: math.Quat { x: e.qx, y: e.qy, z: e.qz, w: e.qw } }
+        let _ = v.set.demo.physics.set_pose(id, pose)
+        let _ = v.set.demo.physics.set_velocity_quiet(id, math.Vec3.ZERO, math.Vec3.ZERO)
+    }
+    v.from_start = false
+    true
+}
+
+priv fn flat_shape(scene: author.Scene2D) -> author.Scene2D {
+    let s = scene.clone()
+    for e in mut s.entities {
+        e.x = 0.0
+        e.y = 0.0
+        e.angle = 0.0
+        e.vel_x = .None
+        e.vel_y = .None
+    }
+    s
+}
+
+priv struct FlatView {
+    world: FlatWorld
+    renderer: draw.Renderer2D
+    scene: author.Scene2D
+    json: str
+    from_start: bool = true
+}
+
+priv fn FlatView.follow(mut v: FlatView, world: LiveWorld, ran: u32) fails { LabError } {
+    if world.json != v.json {
+        let scene = author.Scene2D.parse(world.json) catch { e => fail sandbox_fail(.Author(e)) }
+        if flat_shape(scene) != flat_shape(v.scene) { v.world = FlatWorld.new(world.json)? }
+        v.scene = scene
+        v.json = world.json.clone()
+        v.from_start = false
+    }
+    if world.tick > 0 {
+        if !v.from_start || world.tick < v.world.demo.sandbox.physics.tick() {
+            v.world = FlatWorld.new(world.json)?
+            v.from_start = true
+        }
+        let heard: Vec<u64> = []
+        v.world.advance(world.tick, mut heard)?
+        return
+    }
+    for _ in 0..ran { v.world.step() }
+    for e in v.scene.entities {
+        let .Some(id) = v.world.demo.sandbox.entity_id(e.id) else { continue }
+        let .Some(b) = v.world.demo.sandbox.physics.body(id) else { continue }
+        if b.kind == .Static { continue }
+        let _ = v.world.demo.sandbox.physics.set_pose(id, phys2.Pose2D { x: e.x, y: e.y, angle: e.angle })
+        let _ = v.world.demo.sandbox.physics.set_velocity_quiet(id, e.vel_x ?? 0.0, e.vel_y ?? 0.0, 0.0)
+    }
+    v.from_start = false
+}
+
+/// The renderer for the live world: one of the two, or neither before the first frame.
+priv struct LiveStage {
+    solid: Vec<SolidView> = []
+    flat: Vec<FlatView> = []
+    /// Frames presented by renderers since replaced.
+    retired: u64 = 0
+}
+
+priv fn LiveStage.presented(s: LiveStage) -> u64 {
+    let n = s.retired
+    for v in s.solid { n += v.stage.renderer.presented_frames }
+    for v in s.flat { n += v.renderer.presented_frames }
+    n
+}
+
+priv fn LiveStage.close(mut s: LiveStage, g: Gpu6) needs { platform.Native, draw.Gpu, std.sys.Stdio } {
+    wait_idle(g.dev)
+    s.retired = s.presented()
+    for v in mut s.solid { v.stage.renderer.destroy() }
+    for v in mut s.flat { v.renderer.destroy() }
+    s.solid.clear()
+    s.flat.clear()
+}
+
+priv fn LiveStage.follow(mut s: LiveStage, host: BridgeHost, g: Gpu6, live: LiveWindow, world: LiveWorld, ran: u32)
+    needs { platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs } fails { LabError } {
+    let (w, h) = (live.metrics.pixel_width, live.metrics.pixel_height)
+    if world.is_3d && !s.solid.is_empty() && s.solid[0].follow(world, ran)? { return }
+    if !world.is_3d && !s.flat.is_empty() { return s.flat[0].follow(world, ran)? }
+    s.close(g)
+    if world.is_3d {
+        let project = scene_project(host.project(world.path), world.json)?
+        let set = stage_scene(project)?
+        s.solid.push(SolidView { stage: Showcase10Stage.new(g, w, h, set, live.overlay.upload())?, project, set, json: world.json.clone() })
+        let _ = s.solid[0].follow(world, 0)?
+    } else {
+        let scene = author.Scene2D.parse(world.json) catch { e => fail sandbox_fail(.Author(e)) }
+        let flat = FlatWorld.new(world.json)?
+        s.flat.push(FlatView { world: flat, renderer: new_flat_renderer(g, w, h, live.overlay.upload())?, scene, json: world.json.clone() })
+        s.flat[0].follow(world, 0)?
+    }
+}
+
+/// Replaces the renderer after the display scale changed the glyphs, and keeps the world it shows.
+priv fn LiveStage.rescale(mut s: LiveStage, g: Gpu6, live: LiveWindow) needs { platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs } fails { LabError } {
+    let (w, h) = (live.metrics.pixel_width, live.metrics.pixel_height)
+    for v in mut s.solid {
+        let next = Showcase10Stage.new(g, w, h, v.set, live.overlay.upload())?
+        wait_idle(g.dev)
+        s.retired += v.stage.renderer.presented_frames
+        v.stage.renderer.destroy()
+        v.stage = next
+    }
+    for v in mut s.flat {
+        let next = new_flat_renderer(g, w, h, live.overlay.upload())?
+        wait_idle(g.dev)
+        s.retired += v.renderer.presented_frames
+        v.renderer.destroy()
+        v.renderer = next
+    }
+}
+
+priv fn LiveStage.present(mut s: LiveStage, g: Gpu6, live: LiveWindow, view: Showcase6View)
+    needs { platform.Native, draw.Gpu } fails { LabError } {
+    let (w, h) = (live.metrics.pixel_width, live.metrics.pixel_height)
+    let (hud, quads) = still_overlay(view, live.overlay, w, h)
+    for v in mut s.solid {
+        let camera = cinematic_camera(film(authored_timeline(v.project.scene, 1)?, 0, []), w, h)
+        let f = v.stage.frame(v.set.demo, camera, .None)
+        v.stage.renderer.render_frame(g.win, f.desc, f.items, f.skinned, f.joints, f.additive, f.alpha, hud, quads) catch { e => fail gpu_fail("live 3D frame", e) }
+    }
+    for v in mut s.flat {
+        if v.world.glows { dock_neon(mut v.world.demo, h, live.overlay.scale) }
+        let f = v.world.draws(w, h)
+        v.renderer.render_hdr_frame(g.win, f.batch, f.clear, f.sparks, f.pass, v.world.settings(), hud, quads) catch { e => fail gpu_fail("live 2D frame", e) }
+    }
+}
+
+priv struct LiveJob {
+    host: BridgeHost
+    manifest: core.GameManifest
+    font: font.Font
+    config: myaku_mcp.ServerConfig
+    options: myaku_mcp.EngineOptions
+    frames: Option<u64> = .None
+    hidden: bool = false
+}
+
+/// The window's own state between frames. The picture follows the engine, so there is no camera here.
+priv struct LiveWindow {
+    input: platform.InputState
+    overlay: draw.TextOverlay
+    metrics: platform.WindowMetrics
+    clock: core.TickClock
+    last_ns: u64
+    /// The drawable changed, or there was none yet.
+    stale: bool
+    paused: bool = false
+}
+
+priv fn LiveWindow.open(g: Gpu6, job: LiveJob, tick_rate: u32) -> LiveWindow needs { platform.Native } fails { LabError } {
+    let clock = core.TickClock.new(tick_rate) catch { e => fail LabError { detail: "tick clock: $e" } }
+    let measured = platform.window_metrics(g.window)
+    let metrics = measured.or_requested(job.manifest.window_width, job.manifest.window_height)
+    let overlay = draw.TextOverlay.new(job.font.clone(), UI_FONT_PX, metrics.ui_scale()) catch { e => fail atlas_fail(e) }
+    LiveWindow { input: platform.InputState.new(), overlay: move overlay, metrics, clock, last_ns: platform.ticks_ns(), stale: !measured.has_drawable() }
+}
+
+/// Adopts a changed drawable. True when the glyphs changed size, which takes a new renderer.
+priv fn LiveWindow.refresh(mut w: LiveWindow, g: Gpu6) -> bool needs { platform.Native } fails { LabError } {
+    if !w.stale { return false }
+    let m = platform.window_metrics(g.window)
+    if !m.has_drawable() { return false }
+    w.stale = false
+    w.metrics = m
+    w.overlay.rescale(m.ui_scale()) catch { e => fail atlas_fail(e) }
+}
+
+/// Fixed steps due since the last frame. A paused window keeps its clock but runs none.
+priv fn LiveWindow.due(mut w: LiveWindow) -> u32 needs { platform.Native } {
+    let now = std.num.max(platform.ticks_ns(), w.last_ns)
+    let steps = w.clock.advance(now - w.last_ns)
+    w.last_ns = now
+    if w.paused { 0 } else { steps }
+}
+
+/// What a live session did, counted as it ran.
+@derive(Copy)
+priv struct LiveTally {
+    frames: u64 = 0
+    presented: u64 = 0
+    ticks: u64 = 0
+    /// Requests answered between a simulation step and the frame that followed it.
+    answered: u64 = 0
+}
+
+/// Runs the window until its frames are up, the user closes it, a signal asks it to stop, `keep`
+/// returns false or the server ends. The engine, the artifacts and Metal stay on this thread; `listener` is served on another.
+priv fn run_live(job: LiveJob, listener: myaku_mcp.LoopbackHttp, keep: () -> bool) -> LiveTally needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.tasks.Tasks
+} fails { LabError } {
+    let bridge = myaku_mcp.LiveMcpBridge.new()
+    defer bridge.release()
+    let session = myaku_mcp.EngineSession.with_options(job.config, job.options)
+    defer session.close()
+    let signals = open_stop_signals()?
+    defer close_stop_signals(move signals)
+    let tally = LiveTally {}
+    let window = Window6 { hidden: job.hidden, ..live_window("live", job.manifest) }
+    scope {
+        let server = fork {
+            // A server that fails must end the window rather than leave it deaf.
+            defer bridge.close()
+            try myaku_mcp.serve_live_http_on_listener(listener, bridge)
+        }
+        let shown = try {
+            defer bridge.close()
+            with_gpu_6(window, job.manifest) { g => tally = live_frames(job, g, session, bridge, signals, listener.port, keep)? }?
+        }
+        let served = server.join_ok()
+        shown?
+        if served is .Err(e) { fail transport_fail("dev --mcp-http", e) }
+    }
+    tally
+}
+
+priv fn live_frames(job: LiveJob, g: Gpu6, session: myaku_mcp.EngineSession, bridge: myaku_mcp.LiveMcpBridge, signals: std.sys.SignalWatcher, port: u16, keep: () -> bool) -> LiveTally needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals
+} fails { LabError } {
+    let host = BridgeHost { workspace_root: job.host.workspace_root.clone(), gpu: .Some(g) }
+    let ran = provide { MetalRenderPort(host), myaku_mcp.DiskArtifactStore(job.config) } {
+        provide { myaku_mcp.MyakuEngineHost(session) } { try live_loop(job, host, g, session, bridge, signals, port, keep) }
+    } catch { e => fail artifact_fail(e) }
+    ran?
+}
+
+priv fn live_loop(job: LiveJob, host: BridgeHost, g: Gpu6, session: myaku_mcp.EngineSession, bridge: myaku_mcp.LiveMcpBridge, signals: std.sys.SignalWatcher, port: u16, keep: () -> bool) -> LiveTally needs {
+    codemode.EngineBridge, myaku_mcp.ArtifactAccess, platform.Native, draw.Gpu
+    std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals
+} fails { LabError } {
+    let slot = WorldSlot { held: std.sync.Shared.new_mutex(Option<LiveWorld>.None) }
+    defer slot.close()
+    let meta = engine_call("myaku.sim.meta", [])?
+    let live = LiveWindow.open(g, job, (meta.get_u64("tick_rate") ?? 60).to_u32())?
+    defer live.input.close()
+    let stage = LiveStage {}
+    defer stage.close(g)
+    let tally = LiveTally {}
+    while more_frames(job.frames, tally.frames) && !bridge.is_closed() && !stop_asked(signals) && keep() {
+        let began = std.sys.Clock.now()
+        let polled = platform.poll_input(mut live.input, tally.ticks, core.SeatId.local(), (tally.frames & 0xFFFF_FFFF).to_u32())
+        if polled.close_requested || polled.frame.quit_requested { break }
+        live.stale = live.stale || polled.resized.is_some()
+        if live.refresh(g)? { stage.rescale(g, live)? }
+        if polled.frame.action_pause { live.paused = !live.paused }
+        if polled.frame.action_reset {
+            let _ = engine_call("myaku.scene.load", [.Str(meta.get_str("path") ?? "")])?
+        }
+        let due = live.due()
+        if due > 0 {
+            let _ = engine_call("myaku.sim.step", [.Int(due.to_i64())])?
+            tally.ticks += due.to_u64()
+        }
+        // The tick boundary: this frame's steps are done and nothing is drawn yet.
+        tally.answered += bridge.drain_tick_boundary(MCP_OPS_PER_FRAME, job.config)
+        meta = engine_call("myaku.sim.meta", [])?
+        stage.follow(host, g, live, tapped_world(session, slot)?, due)?
+        stage.present(g, live, live_mcp_view(meta, port, tally, live.paused))?
+        tally.frames += 1
+        tally.presented = stage.presented()
+        if job.hidden { rest_of_frame(began) }
+    }
+    tally
+}
+
+priv fn WorldSlot.close(move slot: WorldSlot) {
+    let WorldSlot { held } = move slot
+    std.sync.Shared.release_mutex(move held)
+}
+
+/// A hidden window has no display to wait for, so it is held to 60 frames a second.
+priv fn rest_of_frame(began: u64) needs { std.sys.Clock } {
+    let spent = std.sys.Clock.now() - began
+    if spent < 16_666_667 { std.sys.Clock.sleep(std.time.nanos(16_666_667 - spent)) }
+}
+
+priv fn live_mcp_view(meta: codemode.CodeValue, port: u16, tally: LiveTally, paused: bool) -> Showcase6View {
+    Showcase6View {
+        title: "Myaku Lab: ${meta.get_str("name") ?? ""}"
+        status: "tick ${meta.get_u64("tick") ?? 0}   MCP $LOOPBACK_HOST:$port   requests ${tally.answered}${if paused { "   paused" } else { "" }}"
+        hints: ["P: pause", "R: reset", "Esc: quit"]
+    }
+}
+
+priv fn dev_session(root: str) -> Option<author.DevSessionState> needs { std.sys.Fs } fails { LabError } {
+    if !(std.sys.Fs.exists(std.path.join(root, author.DEV_SESSION_PATH)) ?? false) { return .None }
+    .Some(saved_session(root)?)
+}
+
+/// The scene to open: the one asked for, the dev session's, the game's entry scene, or the diorama.
+priv fn live_scene(root: str, asked: Option<str>, manifest: core.GameManifest) -> str needs { std.sys.Fs } fails { LabError } {
+    if asked is .Some(path) { return path.clone() }
+    let choices: Vec<str> = [manifest.entry_scene.clone(), LIVE_FALLBACK_SCENE]
+    if dev_session(root)? is .Some(s) { choices = [s.checkpoint.scene_path.clone()] }
+    for path in choices {
+        if path.ends_with(".json") && (std.sys.Fs.exists(std.path.join(root, path)) ?? false) { return path.clone() }
+    }
+    fail LabError { detail: "dev --mcp-http: $root names no scene to open; pass --scene PATH" }
+}
+
+priv fn live_job(o: CommandOptions) -> LiveJob needs { std.sys.Fs } fails { LabError } {
+    let root = o.positional[0]
+    let (manifest, face) = game_assets(root)?
+    let asked = o.mcp
+    asked.scene = .Some(live_scene(root, o.mcp.scene, manifest)?)
+    let seed = DEFAULT_SESSION_SEED
+    if dev_session(root)? is .Some(s) { seed = s.seed }
+    LiveJob {
+        host: BridgeHost { workspace_root: root.clone() }, manifest, font: move face, config: mcp_server_config(asked, root)?
+        options: mcp_engine_options(o.mcp, o.seed ?? seed), frames: o.frames, hidden: o.hidden
+    }
+}
+
+priv fn cmd_dev_live(o: CommandOptions) -> (str, bool) needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.tasks.Tasks
+} fails { LabError } {
+    require_loopback(o.mcp.host)?
+    let job = live_job(o)?
+    let listener = open_listener("dev", o.mcp, job.config)?
+    defer close_listener(move listener)
+    let tally = run_live(job, listener) { true }?
+    ("myaku-lab dev --mcp-http: frames=${tally.frames} presented=${tally.presented} ticks=${tally.ticks} requests=${tally.answered}; exiting cleanly\n", true)
+}
