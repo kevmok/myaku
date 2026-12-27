@@ -35,8 +35,8 @@ function glowMat(name, strength, seed) {
     const heart = clamp01(1 - Math.hypot(u - 0.5, v - 0.45) * 1.3);
     const k = 0.72 + heart * 0.28 - fold * 0.06;
     return {
-      c: [0.98 * k, 0.66 * k, 0.24 * k], ao: 1, rough: 0.12 + g * 0.06, h: 0.5,
-      e: [1.0 * k, 0.5 * k, 0.1 * k],
+      c: [0.98 * k, 0.5 * k, 0.1 * k], ao: 1, rough: 0.12 + g * 0.06, h: 0.5,
+      e: [1.0 * k, 0.38 * k, 0.04 * k],
     };
   }, { emissiveStrength: strength, bump: 0.5 });
 }
@@ -60,7 +60,7 @@ function roofMat() {
 }
 
 const foliageMat = (name, top, bottom, seed) => paintMaterial(name, 64, 64,
-  foliageFn({ top, bottom, seed, clumps: 5 }), { bump: 2.2 });
+  foliageFn({ top, bottom, seed, clumps: 4 }), { bump: 1.5 });
 
 // ----------------------------------------------------------------------------------------------
 // Cottage
@@ -70,7 +70,7 @@ async function buildCottage() {
   const PLASTER = 0, TIMBER = 1, STONE = 2, ROOF = 3, GLOW = 4, ACC = 5, PLANK = 6;
   const mats = [
     paintMaterial('cozy_plaster', 48, 48, plasterFn({ base: [0.92, 0.8, 0.6], seed: 5 }), { bump: 2.4 }),
-    darkOak(48), stoneMat(0.18, 'cozy_stone', 48), roofMat(), glowMat('cozy_window_glow', 3.8, 61), atlasMaterial('cozy_accents'),
+    darkOak(48), stoneMat(0.18, 'cozy_stone', 48), roofMat(), glowMat('cozy_window_glow', 2.0, 61), atlasMaterial('cozy_accents'),
     plankOak(48),
   ];
   const g = new Geo();
@@ -98,12 +98,12 @@ async function buildCottage() {
     for (const sy of [-1, 1]) g.cbox(sx * W - 0.075, sx * W + 0.075, sy * D - 0.075, sy * D + 0.075, 0.34, 2.06, 0.02, TIMBER, 1.3);
   }
   for (const w of [wallFront(-1), wallFront(1)]) {
-    tbeam(w, -W, 0.42, W, 0.42, 0.055);
-    tbeam(w, -W, 1.98, W, 1.98, 0.06);
+    tbeam(w, -W + 0.005, 0.42, W - 0.005, 0.42, 0.055);
+    tbeam(w, -W + 0.005, 1.98, W - 0.005, 1.98, 0.06);
   }
   for (const w of [wallSide(-1), wallSide(1)]) {
-    tbeam(w, -D, 0.42, D, 0.42, 0.055);
-    tbeam(w, -D, 1.98, D, 1.98, 0.06);
+    tbeam(w, -D + 0.005, 0.42, D - 0.005, 0.42, 0.055);
+    tbeam(w, -D + 0.005, 1.98, D - 0.005, 1.98, 0.06);
   }
 
   // Window with glowing pane, timber frame, mullions, plank shutters and a flower box.
@@ -166,7 +166,7 @@ async function buildCottage() {
   }
   arch.push([-0.32, 1.28]);
   g.prismXZ(arch, -D - 0.035, -D + 0.02, PLANK, 1.4);
-  for (const s of [-1, 1]) g.pbeam([s * 0.38, -D - 0.04, 0.4], [s * 0.38, -D - 0.04, 1.3], [0, -1, 0], 0.04, 0.055, 0.014, TIMBER, 1.3);
+  for (const s of [-1, 1]) g.pbeam([s * 0.38, -D - 0.04, 0.4], [s * 0.38, -D - 0.04, 1.3], [0, -1, 0], 0.04, 0.052, 0.014, TIMBER, 1.3);
   for (let i = 0; i < 6; i++) {
     const t0 = (i / 6) * Math.PI, t1 = ((i + 1) / 6) * Math.PI;
     g.pbeam([0.38 * Math.cos(t0), -D - 0.04, 1.28 + 0.38 * Math.sin(t0)], [0.38 * Math.cos(t1), -D - 0.04, 1.28 + 0.38 * Math.sin(t1)],
@@ -179,10 +179,10 @@ async function buildCottage() {
   g.tag('hood');
   // Little gabled tile hood on timber brackets over the door.
   for (const s of [-1, 1]) {
-    g.prismXZ([[0, 2.02], [s * 0.6, 1.76], [s * 0.6, 1.69], [0, 1.95]], -D - 0.46, -D + 0.01, ROOF, 1.3);
+    g.prismXZ([[0, 2.02], [s * 0.6, 1.76], [s * 0.6, 1.69], [0, 1.95]], -D - 0.46, -D + 0.02, ROOF, 1.3);
     g.beam([s * 0.46, -D - 0.01, 1.42], [s * 0.46, -D - 0.38, 1.76], 0.025, 0.03, 0.008, TIMBER, 1.3);
   }
-  g.cbox(-0.06, 0.06, -D - 0.47, -D + 0.01, 1.96, 2.05, 0.02, ROOF, 1.3);
+  g.cbox(-0.06, 0.06, -D - 0.47, -D + 0.015, 1.96, 2.05, 0.02, ROOF, 1.3);
 
   g.tag('back');
   // Back facade (+Y): centered window with flower box, chevron braces and gable timbers.
@@ -209,7 +209,7 @@ async function buildCottage() {
 
   g.tag('chimney');
   // Cobblestone chimney stack climbing the east wall through the eave.
-  g.cbox(1.42, 1.86, -0.9, -0.12, 0, 1.92, 0.045, STONE, 1.2);
+  g.cbox(1.42, 1.86, -0.9, -0.12, 0, 1.93, 0.045, STONE, 1.2);
   g.cboxA([1.64, -0.51, 2.07], [[1, 0, 0], [0, 1, 0], [0, 0, 1]], [0.22, 0.39, 0.15], 0.03, STONE, 1.2, { taper: [0.72, 0.54] });
   g.cbox(1.48, 1.8, -0.72, -0.3, 2.22, 3.66, 0.035, STONE, 1.3);
   g.cbox(1.44, 1.84, -0.76, -0.26, 3.66, 3.76, 0.025, STONE, 1.3);
@@ -253,7 +253,7 @@ async function buildCottage() {
   for (const sy of [-1, 1]) {
     const y = sy * (YR + 0.045);
     for (const s of [-1, 1]) {
-      g.pbeam([s * (EAVE_X + 0.04), y, EAVE_Z - 0.06], [0, y, RIDGE_Z + 0.02], [0, sy, 0], 0.03, 0.085, 0.014, TIMBER, 1.3);
+      g.pbeam([s * (EAVE_X + 0.04), y, EAVE_Z - 0.06], [0, y, RIDGE_Z + 0.02], [0, sy, 0], s > 0 ? 0.025 : 0.03, 0.085, 0.014, TIMBER, 1.3);
     }
     g.cbox(-0.05, 0.05, y - 0.04, y + 0.04, RIDGE_Z - 0.32, RIDGE_Z + 0.2, 0.015, TIMBER, 1.3);
     g.region(atlasRect(A.brass), () => g.blob([0, y, RIDGE_Z + 0.25], [0.05, 0.05, 0.06], 12, 6, ACC));
@@ -391,7 +391,7 @@ async function buildGardenBed() {
   for (const s of [-1, 1]) {
     for (const [z0, z1] of [[0.005, 0.15], [0.155, 0.3]]) {
       g.cbox(-0.84, 0.84, Math.min(s * 0.49, s * 0.55), Math.max(s * 0.49, s * 0.55), z0, z1, 0.014, OAK, 1.5);
-      g.cbox(Math.min(s * 0.84, s * 0.9), Math.max(s * 0.84, s * 0.9), -0.49, 0.49, z0, z1, 0.014, OAK, 1.5);
+      g.cbox(Math.min(s * 0.84, s * 0.895), Math.max(s * 0.84, s * 0.895), -0.49, 0.49, z0, z1, 0.014, OAK, 1.5);
     }
   }
   for (const sx of [-1, 1]) {
@@ -543,7 +543,7 @@ async function buildBush() {
 
 async function buildLanternPost() {
   const OAK = 0, GLOW = 1, ACC = 2;
-  const mats = [warmOak(), glowMat('cozy_lantern_glass', 5.0, 301), atlasMaterial('cozy_accents')];
+  const mats = [warmOak(), glowMat('cozy_lantern_glass', 2.5, 301), atlasMaterial('cozy_accents')];
   const g = new Geo();
   g.region(atlasRect(A.stone), () => g.cbox(-0.2, 0.2, -0.2, 0.2, 0, 0.1, 0.03, ACC));
   g.region(atlasRect(A.stone), () => g.cboxA([0, 0, 0.14], [[1, 0, 0], [0, 1, 0], [0, 0, 1]], [0.15, 0.15, 0.04], 0.02, ACC, 1, { taper: [0.7, 0.7] }));

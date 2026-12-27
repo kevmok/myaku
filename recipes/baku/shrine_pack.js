@@ -192,7 +192,7 @@ async function buildBanner() {
 }
 
 async function buildBrazier() {
-  const STONE = 0, BRASS = 1, EMBER = 2;
+  const STONE = 0, BRASS = 1, EMBER = 2, COAL = 3;
   const mats = [
     granite('shrine_celadon_stone', [0.56, 0.68, 0.6], 431),
     paintMaterial('shrine_brass', 64, 64, brushedFn({ base: [0.86, 0.62, 0.3], rough: 0.3, seed: 433 }), { bump: 1.4 }),
@@ -200,13 +200,22 @@ async function buildBrazier() {
       const cl = cell2(u, v, 7, 435, 0.95);
       const crack = smoothstep(0.12, 0.0, cl.f2 - cl.f1);
       const g = fbm2(u, v, 6, 3, 437);
-      const heat = clamp01(crack * 1.2 + (g - 0.45) * 0.8);
-      const crust = mul([0.07, 0.05, 0.045], 0.7 + g * 0.6);
+      const heat = clamp01(crack * 1.1 + (g - 0.55) * 0.9);
+      const crust = mul([0.07, 0.025, 0.012], 0.6 + g * 0.6);
       return {
-        c: mix3(crust, [1.0, 0.5, 0.12], heat), ao: 0.7 + (1 - crack) * 0.3, rough: lerp(0.9, 0.5, heat), h: (1 - crack) * 0.7 + g * 0.3,
-        e: mix3([0.06, 0.015, 0.0], [1.0, 0.42, 0.06], heat),
+        c: mix3(crust, [0.9, 0.28, 0.03], heat), ao: 0.7 + (1 - crack) * 0.3, rough: lerp(0.9, 0.6, heat), h: (1 - crack) * 0.6 + g * 0.4,
+        e: mix3([0.25, 0.06, 0.0], [1.0, 0.3, 0.03], heat),
       };
-    }, { bump: 3.0, emissiveStrength: 6.5 }),
+    }, { bump: 2.5, emissiveStrength: 2.8 }),
+    // Matte charcoal lumps: dark soot with only a faint ember rim where they sit in the bed (v ~ 0).
+    paintMaterial('shrine_coal', 32, 32, (u, v) => {
+      const g = fbm2(u, v, 6, 3, 439);
+      const rim = smoothstep(0.22, 0.0, v);
+      return {
+        c: mix3(mul([0.05, 0.045, 0.045], 0.7 + g * 0.6), [0.5, 0.14, 0.02], rim * 0.6), ao: 0.8 + g * 0.2,
+        rough: 0.85 + g * 0.07, h: g, e: mul([1.0, 0.3, 0.03], rim * 0.5),
+      };
+    }, { bump: 2.0, emissiveStrength: 1.5 }),
   ];
   const g = new Geo();
   // Lotus plinth: stepped round base with two rings of carved upturned petals.
@@ -234,15 +243,22 @@ async function buildBrazier() {
     const a = (k / 16) * TAU;
     g.blob([Math.cos(a) * 0.475, Math.sin(a) * 0.475, 0.94], [0.022, 0.022, 0.022], 8, 5, BRASS);
   }
-  // Glowing ember coal bed and heaped coals.
-  g.blob([0, 0, 0.96], [0.45, 0.45, 0.17], 22, 8, EMBER, { noise: 0.12, freq: 5, seed: 470, zmin: 0.93, uv: [3, 1] });
-  for (let k = 0; k < 11; k++) {
+  // Recessed glowing ember bed with matte charcoal lumps heaped on top, so the fire shows
+  // from the crevices between them.
+  const bedStart = g.pos.length / 3;
+  g.blob([0, 0, 0.96], [0.42, 0.42, 0.12], 22, 8, EMBER, { noise: 0.1, freq: 5, seed: 470, zmin: 0.94 });
+  // Top-down planar UVs so the crack pattern doesn't pinch toward the blob's pole.
+  for (let i = bedStart; i < g.pos.length / 3; i++) {
+    g.uvs[i * 2] = g.pos[i * 3] * 1.6;
+    g.uvs[i * 2 + 1] = g.pos[i * 3 + 1] * 1.6;
+  }
+  for (let k = 0; k < 17; k++) {
     const a = hash2(k, 1, 480) * TAU;
-    const rr = k === 0 ? 0 : 0.1 + hash2(k, 2, 480) * 0.26;
-    const size = 0.07 + hash2(k, 3, 480) * 0.05;
+    const rr = k === 0 ? 0 : 0.08 + hash2(k, 2, 480) * 0.28;
+    const size = 0.06 + hash2(k, 3, 480) * 0.045;
     const base = 1.1 - rr * 0.35;
-    g.blob([Math.cos(a) * rr, Math.sin(a) * rr, base + (k === 0 ? 0.12 : 0.03)], [size * 1.2, size, size * (k === 0 ? 1.1 : 0.8)], 9, 6, EMBER, {
-      noise: 0.25, freq: 4, seed: 490 + k, basis: basisFromZ([Math.cos(a) * 0.3, Math.sin(a) * 0.3, 1]),
+    g.blob([Math.cos(a) * rr, Math.sin(a) * rr, base + (k === 0 ? 0.12 : 0.03)], [size * 1.2, size, size * (k === 0 ? 1.1 : 0.8)], 7, 5, COAL, {
+      noise: 0.3, freq: 4, seed: 490 + k, basis: basisFromZ([Math.cos(a) * 0.3, Math.sin(a) * 0.3, 1]),
     });
   }
   return exportAsset(g, 'ShrineBrazier', mats, OUT, 40);
@@ -251,7 +267,7 @@ async function buildBrazier() {
 async function buildPeak() {
   const ROCK = 0, GRASS = 1;
   const mats = [
-    paintMaterial('shrine_peak_strata', 64, 64, (u, v) => {
+    paintMaterial('shrine_peak_strata', 128, 128, (u, v) => {
       const warp = fbm2(u, v, 3, 3, 501);
       const band = Math.sin((v * 5 + warp * 0.8) * TAU) * 0.5 + 0.5;
       const band2 = Math.sin((v * 13 + warp * 1.5) * TAU) * 0.5 + 0.5;
