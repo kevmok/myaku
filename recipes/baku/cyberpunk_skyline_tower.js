@@ -1,6 +1,7 @@
 // Baku recipe: assets/showcase/cyberpunk/cyber_skyline_tower.glb
 // Distant stepped megastructure: four chamfer-cornered tiers with buttress fins, recessed light bands,
-// sky-bridge pods, a holographic mega-sign and a raked spire with a crimson beacon.
+// sky-bridge pods, a chevron light blade, stepped horizon bars and a raked spire with a crimson beacon.
+// No lettering: the alley's hero sign is the only kanji landmark in the scene.
 // 8.0 x 26.0 x 8.0 m, base at z = 0. Windows are baked into a facade tile, so it stays cheap at range.
 
 import {
@@ -25,9 +26,13 @@ const curtain = (name, x, seed, tint) => atlas.cell(name, x, 112, 120, 144, 20, 
 });
 curtain('windowsA', 0, 1201, [0.55, 0.85, 1]);
 curtain('windowsB', 124, 1301, [1, 0.62, 0.36]);
-const ad = atlas.cell('ad', 0, 12, 72, 96, 2.4, 3.2).fill((x, y) => mix3([0.10, 0.0, 0.14], [0.0, 0.10, 0.18], y / 3.2));
-ad.frame(0.10, 0.045, cyan, 0.2, { halo: 1.4 }).glyph('脈', 0.42, 1.02, 1.56, 1.80, 0.070, magenta, { halo: 1.6 });
-for (let i = 0; i < 3; i++) ad.rect(0.40, 0.32 + i * 0.18, 2.0 - i * 0.35, 0.41 + i * 0.18, i === 1 ? magenta : cyan);
+// Light blade: chevrons climbing out of a base bar, dimming from cyan to violet with height.
+const blade = atlas.cell('blade', 0, 12, 48, 96, 1.3, 4.0).fill((x, y) => mix3([0.030, 0.012, 0.060], [0.004, 0.030, 0.055], y / 4.0));
+for (let i = 0; i < 5; i++) {
+  const y = 0.62 + i * 0.62;
+  blade.neon([[0.24, y], [0.65, y + 0.36], [1.06, y]], 0.055, scale3(mix3(cyan, violet, i / 4), 1 - i * 0.10), { halo: 1.5, core: 0.12 });
+}
+blade.rect(0.24, 0.24, 1.06, 0.33, amber);
 
 const mass = concrete('tower_concrete', { tint: [0.33, 0.35, 0.42], ribs: 4, size: 64, seed: 1409 });
 const steel = metal('tower_steel', { base: [0.28, 0.30, 0.38], metallic: 0.6, rough: 0.40, rust: 0.1, seed: 1423 });
@@ -119,10 +124,19 @@ for (const [m, z, c] of [[SIDES[1], 11.2, 'cyan'], [SIDES[3], 5.4, 'magenta']]) 
     k.bar([0.6, -w - 0.05, z - 0.6], [0.6, -w - 0.5, z + 0.02], 0.12, 0.12, 0, STEEL);
   });
 }
-// Mega-sign on the front, framed and stood off the second tier.
-k.box(-1.32, 1.32, -3.12, -2.86, 9.62, 13.06, 0.06, STEEL, { uv: 0.3 });
-k.front(-1.2, 1.2, 9.74, 12.94, -3.125, R('ad'), GLOW);
-for (const x of [-0.9, 0.9]) for (const z of [10.0, 12.6]) k.box(x - 0.08, x + 0.08, -2.88, -2.60, z, z + 0.14, 0, STEEL, { skip: 'yY' });
+// Chevron blade on the front, framed and stood off the second tier.
+k.box(-0.74, 0.74, -3.10, -2.88, 9.44, 13.64, 0.06, STEEL, { uv: 0.3 });
+k.front(-0.65, 0.65, 9.54, 13.54, -3.105, R('blade'), GLOW);
+for (const z of [9.9, 13.0]) k.box(-0.5, 0.5, -2.90, -2.60, z, z + 0.14, 0, STEEL, { skip: 'yY' });
+// Horizon bars on the back: a stepped stack of light lines, widest at the bottom.
+k.at([0, 0, 0], SIDES[2], () => {
+  for (let i = 0; i < 6; i++) {
+    const w = 1.45 - i * 0.21;
+    const z = 9.9 + i * 0.58;
+    k.box(-w - 0.08, w + 0.08, -2.98, -2.60, z - 0.07, z + 0.17, 0, STEEL, { skip: 'Y', uv: 0.3 });
+    k.box(-w, w, -3.0, -2.98, z, z + 0.10, 0, GLOW, { rect: R(i % 3 === 2 ? 'violet' : 'cyan'), skip: 'Y' });
+  }
+});
 // Raked crown: wedge blades around a leaning spire.
 k.turn([[1.18, 21.7], [1.18, 22.0], [0.86, 22.2]], 8, STEEL, { facet: true, phase: 0.5, uv: 0.3 });
 k.prism([[-0.95, 22.0], [0.75, 22.0], [0.75, 24.7], [0.45, 24.7]], -0.62, 0.62, MASS, 0.25);

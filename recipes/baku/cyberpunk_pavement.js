@@ -2,8 +2,8 @@
 // 6 x 6 m alley street tile that repeats along glTF Z (Blender Y): wet asphalt road at y = 0 between two
 // 0.14 m kerbed pavements at x = +/-3 m, with painted markings, sunken drains, a manhole and puddles.
 //
-// The road and the puddles share one texture set. Puddles are separate contour-cut patches 2 mm above
-// the road so that they alone can carry the strong clearcoat (glTF clearcoat is a per-material factor).
+// Puddles live only in the road textures: roughness, normal and albedo all blend from damp tarmac into
+// still water, under one uniform clearcoat film, so no pool has a geometric edge.
 
 import {
   FRAME, Kit, NEON, bakeSurface, clamp01, exportAsset, fbm2, hash2, lerp, metal, mix3, resetEmptyScene,
@@ -19,10 +19,13 @@ const wrapY = (d) => d - 6 * Math.round(d / 6);
 const POOLS = [[-1.12, -1.45, 0.62, 0.95], [0.95, 0.55, 0.78, 1.10], [-0.55, 1.95, 0.80, 0.50], [1.45, -2.35, 0.42, 0.55], [0.15, -0.60, 0.42, 0.30], [-1.60, 0.62, 0.26, 0.60]];
 const depthIn = ([cx, cy, rx, ry], x, y) => 1 - Math.hypot((x - cx) / rx, wrapY(y - cy) / ry);
 function water(x, y) {
+  // Warp the plan first, so shorelines wander instead of following the ellipses.
+  const [u, v] = [(x + 3) / 6, (y + 3) / 6];
+  const wx = x + (fbm2(u, v, 5, 3, 907) - 0.5) * 1.3;
+  const wy = y + (fbm2(u, v, 5, 3, 991) - 0.5) * 1.3;
   let best = -1;
-  for (const pool of POOLS) best = Math.max(best, depthIn(pool, x, y));
-  const wobble = fbm2((x + 3) / 6, (y + 3) / 6, 7, 3, 907) - 0.5;
-  return best + wobble * 0.95;
+  for (const pool of POOLS) best = Math.max(best, depthIn(pool, wx, wy));
+  return best + (fbm2(u, v, 12, 3, 997) - 0.5) * 0.45;
 }
 
 const cracks = (u, v) => {
@@ -38,8 +41,8 @@ const asphaltSample = (u, v) => {
   const fine = fbm2(u, v, 48, 2, 937);
   const crack = cracks(u, v);
   const w = water(x, y);
-  const pool = smoothstep(-0.02, 0.05, w);
-  const damp = smoothstep(-0.42, 0.0, w);
+  const pool = smoothstep(-0.22, 0.34, w);
+  const damp = smoothstep(-0.70, 0.05, w);
   // Paint: cyan double edge lines, dashed amber centre line, cyan hatching beside one drain.
   const wear = smoothstep(0.34, 0.56, fbm2(u, v, 14, 3, 941) * 0.7 + grit * 0.3);
   const ax = Math.abs(x);
@@ -52,15 +55,15 @@ const asphaltSample = (u, v) => {
   const ink = dash ? mix3([0.50, 0.42, 0.30], amber, 0.45) : mix3([0.30, 0.42, 0.46], cyan, 0.30);
   const dry = mix3(base, scale3(ink, 0.80 + (grit - 0.5) * 0.2), paint * 0.80);
   // A film oil sheen tints the deepest water very slightly.
-  const wet = scale3(dry, lerp(1, 0.62, Math.max(damp * 0.6, pool)));
+  const wet = scale3(dry, lerp(1, 0.66, Math.max(damp * 0.6, pool)));
   const oil = pool * smoothstep(0.55, 0.75, fbm2(u, v, 6, 2, 953));
   // Rain rings on open water.
   let ripple = 0;
   for (const [rx, ry, rr] of [[-1.05, -1.2, 0.20], [1.0, 0.85, 0.26], [0.75, 0.15, 0.15], [-0.6, 1.95, 0.20], [-1.25, -1.85, 0.13]]) {
     const d = Math.hypot(x - rx, y - ry);
-    if (d < rr) ripple += Math.cos(d * 150) * (1 - d / rr) * 0.030;
+    if (d < rr) ripple += Math.cos(d * 150) * (1 - d / rr) * 0.022;
   }
-  const rough = lerp(lerp(0.50, 0.27, damp) + (fine - 0.5) * 0.24 + paint * 0.04, 0.075 + (macro - 0.5) * 0.05, pool);
+  const rough = lerp(lerp(0.48, 0.30, damp) + (fine - 0.5) * 0.20 + paint * 0.04, 0.08 + (macro - 0.5) * 0.04, pool);
   return {
     h: lerp(0.45 + (grit - 0.5) * 0.17 + (fine - 0.5) * 0.24 - crack * 0.22 + paint * 0.05, 0.40 + ripple, pool),
     rgb: mix3(wet, [wet[0] * 1.05, wet[1] * 0.95, wet[2] * 1.18], oil),
@@ -69,11 +72,7 @@ const asphaltSample = (u, v) => {
     metal: 0,
   };
 };
-const road = setCoat(bakeSurface('pavement_wet_asphalt', [192, 256], asphaltSample, { bump: 1.15 }), 0.35, 0.18);
-// Same images, stronger coat. Copying keeps one set of textures in the GLB.
-const puddle = road.copy();
-puddle.name = 'pavement_puddle';
-setCoat(puddle, 0.85, 0.06);
+const road = setCoat(bakeSurface('pavement_wet_asphalt', [192, 256], asphaltSample, { bump: 1.15 }), 0.65, 0.08);
 
 // Pavement texture covers 1 x 1 m: a tactile guide strip between two rows of dark slabs.
 const slabs = setCoat(bakeSurface('pavement_slabs', 128, (u, v) => {
@@ -104,7 +103,7 @@ const slabs = setCoat(bakeSurface('pavement_slabs', 128, (u, v) => {
   };
 }, { bump: 3.2 }), 0.25, 0.2);
 const iron = metal('pavement_iron', { base: [0.33, 0.34, 0.37], metallic: 0.85, rough: 0.36, rust: 0.55, seed: 983 });
-const [ROADM, PUD, SLAB, IRON] = [0, 1, 2, 3];
+const [ROADM, SLAB, IRON] = [0, 1, 2];
 
 const k = new Kit();
 const DEPTH = -0.18;
@@ -140,43 +139,6 @@ for (const [x0, x1, y0, y1] of DRAINS) {
     k.box(x0 + 0.02, x1 - 0.02, y - 0.013, y + 0.013, -0.045, -0.004, 0.005, IRON, { skip: 'xXz', uv: 1.5 });
   }
   k.box((x0 + x1) / 2 - 0.012, (x0 + x1) / 2 + 0.012, y0 + 0.02, y1 - 0.02, -0.055, -0.012, 0, IRON, { skip: 'yYz' });
-}
-
-// ---- Puddles: shoreline of the water field traced radially from each pool centre --------------------
-// Patches share one height, so each keeps to the area where its own pool is deepest and stays off the
-// drain pits. The painted water underneath still joins them up.
-{
-  const lift = 0.0018;
-  const N = 44;
-  const clear = 0.03;
-  const allowed = (pool, x, y) => (
-    Math.abs(x) <= ROAD - 0.01 && Math.abs(y) <= HALF
-    && !DRAINS.some((d) => x > d[0] - clear && x < d[1] + clear && y > d[2] - clear && y < d[3] + clear)
-    && POOLS.every((other) => other === pool || depthIn(pool, x, y) > depthIn(other, x, y) + 0.04));
-  for (const pool of POOLS) {
-    const [cx, cy, rx, ry] = pool;
-    const ray = (i, t) => {
-      const a = (i / N) * Math.PI * 2;
-      return [cx + Math.cos(a) * rx * t, cy + Math.sin(a) * ry * t];
-    };
-    const reach = (i, test) => {
-      let t = 0.01;
-      while (t < 1.7 && test(...ray(i, t))) t += 0.01;
-      return t - 0.01;
-    };
-    const shore = Array.from({ length: N }, (_, i) => reach(i, (x, y) => water(x, y) > 0));
-    const limit = Array.from({ length: N }, (_, i) => reach(i, (x, y) => allowed(pool, x, y)));
-    const hub = { i: k.vert([cx, cy, lift], [0, 0, 1]), t: ruv(cx, cy) };
-    const rim = shore.map((t, i) => {
-      const soft = t * 0.5 + (shore[(i + N - 1) % N] + shore[(i + 1) % N]) * 0.25;
-      const [x, y] = ray(i, Math.max(0.03, Math.min(soft, limit[i])));
-      return { i: k.vert([x, y, lift], [0, 0, 1]), t: ruv(x, y) };
-    });
-    for (let i = 0; i < N; i++) {
-      const b = rim[(i + 1) % N];
-      k.tri(hub.i, rim[i].i, b.i, hub.t, rim[i].t, b.t, PUD);
-    }
-  }
 }
 
 // ---- Manhole: ring, sunken lid, raised chequer bars ----------------------------------------------------
@@ -221,4 +183,4 @@ for (const s of [-1, 1]) {
 // Underside.
 k.addQuad([-HALF, HALF, DEPTH], [HALF, HALF, DEPTH], [HALF, -HALF, DEPTH], [-HALF, -HALF, DEPTH], [0, 0], [6, 0], [6, 6], [0, 6], SLAB);
 
-return exportAsset(k, 'CyberPavement', 'cyber_pavement', [road, puddle, slabs, iron], typeof params === 'undefined' ? null : params);
+return exportAsset(k, 'CyberPavement', 'cyber_pavement', [road, slabs, iron], typeof params === 'undefined' ? null : params);
