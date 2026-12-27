@@ -77,9 +77,9 @@ float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
     float roughness = sqrt(sqrt(saturate(alpha_ggx * alpha_ggx + min(2 * variance, 0.18))));
     float coat = saturate(ext_pbr.x);
     float coat_rough = clamp(ext_pbr.y, 0.045, 1.0);
-    // Keep the default index of 1.5 at exactly 0.04.
+    // Keep the default index of 1.5 at exactly 0.04. KHR_materials_ior reads 0 as an infinite index.
     float r0 = (ext_pbr.z - 1.0) / (ext_pbr.z + 1.0);
-    float dielectric = ext_pbr.z <= 0.0 ? 0.0 : (abs(ext_pbr.z - 1.5) < 1e-5 ? 0.04 : r0 * r0);
+    float dielectric = ext_pbr.z <= 0.0 ? 1.0 : (abs(ext_pbr.z - 1.5) < 1e-5 ? 0.04 : r0 * r0);
     // Glass carries its own opacity model, so transmission only thins the other shading modes.
     float transmission = glass ? 0.0 : saturate(ext_pbr.w);
     float through = transmission * (1.0 - metallic);
@@ -114,10 +114,10 @@ float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
         }
     }
 
-    // The depth pass contains only opaque and masked geometry.
+    // The depth pass contains only opaque and masked geometry. Metal lets nothing through.
     float ao = 1.0;
     float3 bent = n;
-    if (!glass && alpha_mode != 2 && transmission <= 0.0) {
+    if (!glass && alpha_mode != 2 && through <= 0.0) {
         ao = lerp(1.0, orm.r, saturate(occlusion_strength));
         if ((flags & 4u) != 0u) {
             float4 sample_ao = ao_tex.SampleLevel(ao_samp, v.sv_pos.xy * inv_screen, 0);

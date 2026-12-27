@@ -118,7 +118,7 @@ fragment fs_main_out fs_main(fs_main_in in [[stage_in]], constant PbrMaterialUni
     float _2630 = (_1272.ext_pbr.z - 1.0) / (_1272.ext_pbr.z + 1.0);
     float _2648 = _2588 ? 0.0 : fast::clamp(_1272.ext_pbr.w, 0.0, 1.0);
     float _2652 = _2648 * (1.0 - _2596);
-    float3 _2659 = mix(float3((_1272.ext_pbr.z <= 0.0) ? 0.0 : ((abs(_1272.ext_pbr.z - 1.5) < 9.9999997473787516355514526367188e-06) ? 0.039999999105930328369140625 : (_2630 * _2630))), _2468.xyz, float3(_2596));
+    float3 _2659 = mix(float3((_1272.ext_pbr.z <= 0.0) ? 1.0 : ((abs(_1272.ext_pbr.z - 1.5) < 9.9999997473787516355514526367188e-06) ? 0.039999999105930328369140625 : (_2630 * _2630))), _2468.xyz, float3(_2596));
     float3 _2670 = select((_2468.xyz * (1.0 - _2596)) * (1.0 - _2648), float3(0.0), bool3(_2588));
     float2 _2331 = float2(dfg_tex.sample(dfg_samp, float2(_2617, _2585), level(0.0)).xy);
     float _2686 = fast::clamp(_2331.x + _2331.y, 9.9999997473787516355514526367188e-05, 1.0);
@@ -614,7 +614,7 @@ fragment fs_main_out fs_main(fs_main_in in [[stage_in]], constant PbrMaterialUni
     }
     float _6402;
     float3 _6406;
-    if (((!_2588) && (_1272.alpha_mode != 2u)) && (_2648 <= 0.0))
+    if (((!_2588) && (_1272.alpha_mode != 2u)) && (_2652 <= 0.0))
     {
         float _2865 = mix(1.0, _2309.x, fast::clamp(_1272.occlusion_strength, 0.0, 1.0));
         float _6403;

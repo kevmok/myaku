@@ -358,7 +358,7 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
                 terrain3d.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 0 256 272 288 304 320 336 0 16 80 96 112 736 352 128" ;;
                 water3d.vert) layout="0 64 80 96 112" ;;
                 water3d.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 0 256 272 288 304 320 336 0 16 32 48 64 736 352 80" ;;
-                sky_hdr.frag) layout="0 64 80 96 112" ;;
+                sky_hdr.frag) layout="0 64 80 96" ;;
                 depth_cutout_instanced.vert) layout="0 64 128 192 0 0 64 0 80" ;;
                 pbr3d_wind_instanced.vert|depth_wind_instanced.vert|depth_cutout_wind_instanced.vert) layout="0 64 80 96 0 64 128 192 0 0 112" ;;
                 *) layout="0 16" ;;

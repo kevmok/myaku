@@ -32,16 +32,19 @@ float eye_distance(float z) {
 }
 
 float4 fs_main(float4 sv_pos : SV_Position, float3 world_pos : TEXCOORD0) : SV_Target0 {
-    float scene_eye_z = eye_distance(scene_depth.SampleLevel(scene_depth_samp, sv_pos.xy * inv_screen, 0).r);
+    float scene_z = scene_depth.SampleLevel(scene_depth_samp, sv_pos.xy * inv_screen, 0).r;
+    // Cleared depth means that nothing lies below, not that a floor lies at the far plane.
+    bool open_water = scene_z >= 0.999999;
+    float scene_eye_z = eye_distance(scene_z);
     float water_eye_z = eye_distance(sv_pos.z);
-    if (scene_eye_z < water_eye_z - 1e-4) discard;
+    if (!open_water && scene_eye_z < water_eye_z - 1e-4) discard;
 
     float3 eye = camera_pos.xyz - world_pos;
     float3 view = depth_wave.z > 0.5 ? -forward_falloff.xyz : normalize(eye);
     // The distance along the ray exaggerates shallow water at grazing angles, so shorelines use
     // the drop from the surface to whatever the ray hits.
     float along = max(scene_eye_z - water_eye_z, 0.0) / max(dot(-view, forward_falloff.xyz), 1e-3);
-    float water_depth = along * abs(view.y);
+    float water_depth = open_water ? 1e6 : along * abs(view.y);
     // Refraction bends the path toward the vertical.
     float optical = water_depth / sqrt(1.0 - (1.0 - view.y * view.y) / 1.7769);
 
