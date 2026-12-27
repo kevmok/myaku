@@ -1,0 +1,288 @@
+namespace codemode
+
+@derive(Copy, Eq, Show)
+pub enum ExecuteLanguage { Lua, Blood }
+
+pub const DEFAULT_MAX_STEPS: u64 = 250_000
+pub const MAX_ALLOWED_STEPS: u64 = 2_000_000
+pub const DEFAULT_MAX_HOST_CALLS: u64 = 64
+pub const DEFAULT_MAX_GPU_RENDERS: u64 = 8
+
+pub struct ExecuteRequest {
+    pub language: ExecuteLanguage = .Lua
+    pub code: str
+    pub target: Option<str> = .None
+    pub dry_run: bool = true
+    pub commit: bool = false
+    pub allow_writes: bool = false
+    pub base_revision: Option<u64> = .None
+    pub max_steps: u64 = DEFAULT_MAX_STEPS
+    pub max_host_calls: u64 = DEFAULT_MAX_HOST_CALLS
+    pub max_gpu_renders: u64 = DEFAULT_MAX_GPU_RENDERS
+    pub rng_seed: u64 = 1
+    pub hash_key: Option<std.crypto.SipKey> = .None
+}
+
+// Bind each operation name before untrusted code runs. Keep the sweep primitives
+// local too, so a candidate cannot replace the restore or checkpoint functions.
+priv const BOOTSTRAP: str = """
+    local dispatch = __myaku_dispatch
+    _G.__myaku_dispatch = nil
+    os, io, dofile, loadfile, require, debug, package = nil, nil, nil, nil, nil, nil, nil
+    local function bind(path)
+      return function(...) return dispatch(path, ...) end
+    end
+    local function group(name, methods)
+      local t = {}
+      for _, method in ipairs(methods) do
+        t[method] = bind("myaku." .. name .. "." .. method)
+      end
+      return t
+    end
+    myaku = {
+      scene = group("scene", {"load","entities","inspect","patch","set_light","set_presentation","validate","save","reload"}),
+      sim = group("sim", {"meta","step","checkpoint","restore","hash","replay","compare","expect"}),
+      physics = group("physics", {"why","why_collapse","impulses","raycast"}),
+      nav = group("nav", {"path","why","audit","obstacles"}),
+      observe = group("observe", {"visibility","temporal","luma_stats","diff_frames"}),
+      render = group("render", {"shot","contact_sheet","compare_lighting","record_clip"}),
+      net = group("net", {"tear_campaign","compare_peers","desync"}),
+      ui = group("ui", {"audit","locales"}),
+      assets = group("assets", {"validate","pack"})
+    }
+    myaku.sim.random = math.random
+    local checkpoint, restore, hash = myaku.sim.checkpoint, myaku.sim.restore, myaku.sim.hash
+    local pcall, type, error, tostring = pcall, type, error, tostring
+
+    local function trials(opts, base)
+      local pick = opts.pick or "first"
+      if pick ~= "first" and pick ~= "last" and pick ~= "min" and pick ~= "max" and type(pick) ~= "function" then
+        error("unknown sweep pick")
+      end
+      local best, winner
+      local results = {}
+      for i = 1, #opts.candidates do
+        restore(base)
+        local candidate = opts.candidates[i]
+        local ok, result = pcall(opts.each, candidate)
+        local t = {index=i, candidate=candidate, ok=ok, valid=false, hash=hash()}
+        if not ok then
+          t.error = tostring(result)
+        else
+          t.result = result
+          t.valid = not opts.valid or not not opts.valid(result)
+          if t.valid then
+            if opts.score then
+              t.score = opts.score(result)
+            elseif type(result) == "table" and result.score ~= nil then
+              t.score = result.score
+            else
+              t.score = candidate
+            end
+            if not best or pick == "last"
+                or (pick == "min" and t.score < best.score)
+                or (pick == "max" and t.score > best.score)
+                or (type(pick) == "function" and pick(result, best.result)) then
+              best = t
+              if opts.apply then winner = checkpoint() end
+            end
+          end
+        end
+        results[i] = t
+      end
+      local out = {found=best ~= nil, applied=winner ~= nil, trials=results}
+      if best then
+        out.winner_index, out.candidate, out.result, out.hash = best.index, best.candidate, best.result, best.hash
+      end
+      return out, winner
+    end
+
+    function myaku.sim.sweep(opts)
+      local base = checkpoint()
+      local ok, out, winner = pcall(trials, opts, base)
+      restore(winner or base)
+      if not ok then error(out) end
+      return out
+    end
+    """
+
+priv struct LuaRun {
+    pub value: CodeValue = .Null
+    pub logs: Vec<str> = []
+    pub artifacts: Vec<ArtifactRef> = []
+    pub mutated: bool = false
+    pub host_calls: u64 = 0
+    pub gpu_renders: u64 = 0
+    pub stills: u64 = 0
+    pub expect_failed: bool = false
+    pub nan_hdr: bool = false
+    pub checkpoints: Vec<CheckpointHandle> = []
+    pub error: Option<ExecuteErrorInfo> = .None
+    pub last_bridge_error: Option<BridgeError> = .None
+    pub last_error_trace: Option<str> = .None
+}
+
+// Preserve all 64 bits across Lua's binary64 number boundary.
+priv fn unsigned_value(n: u64) -> CodeValue {
+    if n <= 9_007_199_254_740_991 { .Int(n.to_i64()) } else { .Str("$n") }
+}
+
+priv fn checkpoint_value(cp: CheckpointHandle) -> CodeValue {
+    obj([
+        ("id", unsigned_value(cp.id)),
+        ("revision", unsigned_value(cp.revision)),
+        ("state_hash", .Str("${cp.state_hash}")),
+        ("tick", unsigned_value(cp.tick)),
+    ])
+}
+
+priv fn invoke_engine(mut run: LuaRun, op: str, args: CodeValue) -> BridgeReply needs { EngineBridge } fails { BridgeError } {
+    if op == "myaku.sim.checkpoint" {
+        let cp = EngineBridge.checkpoint()?
+        run.checkpoints.push(cp)
+        return BridgeReply { value: checkpoint_value(cp) }
+    }
+    if op == "myaku.sim.restore" {
+        if args is .Array(items) && items.len() == 1 {
+            for cp in run.checkpoints {
+                if checkpoint_value(cp) == items[0] {
+                    // A failed engine restore can leave a partially restored world.
+                    // Even a protected sweep must unwind to the outer transaction.
+                    let restored = EngineBridge.restore(cp) catch {
+                        e => {
+                            let fatal = e.clone()
+                            fatal.uncatchable = true
+                            fail move fatal
+                        }
+                    }
+                    if restored != cp.state_hash {
+                        fail BridgeError { code: "restore_mismatch", message: "checkpoint hash mismatch", uncatchable: true }
+                    }
+                    return BridgeReply { value: .Str("$restored"), mutated: true }
+                }
+            }
+        }
+        fail BridgeError { code: "invalid_checkpoint", message: "expected a checkpoint from this execution" }
+    }
+    if op == "myaku.sim.hash" {
+        let hash = EngineBridge.state_hash()?
+        return BridgeReply { value: .Str("$hash") }
+    }
+    EngineBridge.invoke(op, args)?
+}
+
+priv fn abort_run(mut run: LuaRun, code: str, message: str) -> lua.Error {
+    run.error = .Some(ExecuteErrorInfo { code: code.clone(), message: message.clone(), kind: "Limit", hint: "" })
+    lua.Error { kind: .Limit, message: message.clone() }
+}
+
+priv fn dispatch(mut run: LuaRun, req: ExecuteRequest, args: [lua.Value]) -> Vec<lua.Value> needs { EngineBridge } fails { lua.Error } {
+    // Re-entering the host means Lua handled any preceding catchable error.
+    run.last_bridge_error = .None
+    run.last_error_trace = .None
+    if run.host_calls >= req.max_host_calls {
+        fail abort_run(mut run, "host_call_limit_exceeded", "host call limit exceeded")
+    }
+    run.host_calls += 1
+    let .Some(op) = args[0].to_str() else { fail lua.Error.host("missing operation") }
+    if (op == "myaku.scene.save" || op == "myaku.assets.pack") && (!req.allow_writes || !req.commit || req.dry_run) {
+        fail abort_run(mut run, "writes_disabled", "$op requires allow_writes, commit and dry_run=false")
+    }
+    let items: Vec<CodeValue> = []
+    for i in 1..args.len() {
+        let item = lua_to_code_value(args[i]) catch { ValueError { message } => fail lua.Error.host(message) }
+        items.push(move item)
+    }
+    let reply = invoke_engine(mut run, op, arr(move items)) catch {
+        e => {
+            run.last_error_trace = e.causal_trace.clone()
+            if e.uncatchable {
+                run.error = .Some(bridge_info(e))
+                fail lua.Error { kind: .Limit, message: e.message.clone() }
+            }
+            run.last_bridge_error = .Some(e.clone())
+            fail lua.Error.host(e.message)
+        }
+    }
+    run.mutated = run.mutated || reply.mutated
+    for artifact in reply.artifacts { run.artifacts.push(artifact.clone()) }
+    run.gpu_renders = std.u64.saturating_add(run.gpu_renders, reply.gpu_renders)
+    run.nan_hdr = reply.has_nan_hdr
+    run.expect_failed = reply.expect_failed || (op == "myaku.sim.expect" && reply.value.get_bool("passed") == .Some(false))
+    if run.nan_hdr || run.expect_failed {
+        run.last_error_trace = .Some(reply.value.to_json())
+        if run.nan_hdr { fail abort_run(mut run, "nan_hdr_readback", "NaN HDR pixel readback detected") }
+        fail abort_run(mut run, "expect_failed", "simulation expectation failed")
+    }
+    if op != "myaku.render.record_clip" {
+        if reply.gpu_renders > req.max_gpu_renders - run.stills {
+            fail abort_run(mut run, "gpu_render_limit_exceeded", "GPU render limit exceeded")
+        }
+        run.stills += reply.gpu_renders
+    }
+    [code_value_to_lua(reply.value)]
+}
+
+priv layer Sandbox(req: view ExecuteRequest, state: view std.sync.Mutex<LuaRun>): lua.Host needs { EngineBridge } {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        if name != "__myaku_dispatch" || args.len() == 0 { fail lua.Error.host("unknown host function") }
+        let outcome = state.with { mut run => try dispatch(mut run, req, args) }
+        outcome?
+    }
+
+    // The VM buffers the exact same lines, including on error. Drain once in run_lua.
+    fn print(_line: str) {}
+}
+
+priv fn sandbox_vm(req: ExecuteRequest) -> lua.Vm fails { lua.Error } {
+    let limits = lua.Limits {
+        max_steps: std.num.min(req.max_steps, MAX_ALLOWED_STEPS),
+        max_depth: 128, max_tables: 16_384, max_mem_bytes: 16_777_216,
+    }
+    let vm = match req.hash_key {
+        .Some(key) => lua.Vm.with_hash_key(key, limits)?
+        .None => lua.Vm.with_limits(limits)?
+    }
+    vm.set_seed(req.rng_seed)
+    // The trusted bootstrap has a separate fixed budget, even for a one-step request.
+    let setup = limits
+    setup.max_steps = DEFAULT_MAX_STEPS
+    vm.set_limits(setup)
+    vm.register_fn("__myaku_dispatch")?
+    let _ = vm.eval(BOOTSTRAP)?
+    vm.set_limits(limits)
+    move vm
+}
+
+priv fn lua_failure(e: lua.Error) -> ExecuteErrorInfo {
+    let code = if e.kind == .Limit && e.message.contains("execution steps") { "step_limit_exceeded" } else { "lua_error" }
+    ExecuteErrorInfo { code, kind: "${e.kind}", message: e.message.clone(), hint: "" }
+}
+
+priv fn run_lua(req: ExecuteRequest) -> LuaRun needs { EngineBridge } {
+    let vm = sandbox_vm(req) catch { e => return LuaRun { error: .Some(lua_failure(e)) } }
+    let state = std.sync.Mutex.new(LuaRun {})
+    let outcome = provide { Sandbox(req, state) } { try vm.eval_with_host(req.code) }
+    let run = std.sync.Mutex.into_inner(move state)
+    run.logs = vm.take_output()
+    match outcome {
+        .Ok(value) => {
+            run.last_error_trace = .None
+            match try lua_to_code_value(value) {
+                .Ok(v) => run.value = move v
+                .Err(e) => run.error = .Some(ExecuteErrorInfo { code: "lua_error", kind: "Value", message: e.message.clone(), hint: "" })
+            }
+        }
+        .Err(e) => {
+            if run.error.is_none() {
+                if e.kind == .Host && run.last_bridge_error is .Some(b) && b.message == e.message {
+                    run.error = .Some(bridge_info(b))
+                } else {
+                    run.error = .Some(lua_failure(e))
+                    run.last_error_trace = .None
+                }
+            }
+        }
+    }
+    move run
+}
