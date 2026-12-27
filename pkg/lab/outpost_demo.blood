@@ -1,0 +1,752 @@
+// All I/O and GPU resource ownership stays with the host. This simulation consumes
+// scene data, a rig and fixed-tick inputs, and publishes observations and draw data.
+namespace lab
+
+pub const OUTDOOR_TERRAIN_LAYER: u32 = 2
+pub const OUTDOOR_HERO_PATH: str = "assets/models/hero_explorer.glb"
+priv const SCARF_PARTICLE_RADIUS: f32 = 0.012
+priv const OUTDOOR_WALK: f32 = 1.36
+priv const OUTDOOR_RUN: f32 = 2.25
+priv const OUTDOOR_SLIP_M: f32 = 0.0001
+
+@derive(Eq, Show)
+pub enum OutdoorError {
+    Author(author.Error)
+    Sandbox(SandboxError)
+    Character(CharacterDemoError)
+    Physics { reason: str }
+    InvalidTerrain
+    InvalidNavigation
+}
+
+pub struct OutdoorFootstepEvent {
+    pub tick: u64
+    pub foot_side: u8
+    pub world_pos: math.Vec3
+    pub surface_id: str
+    pub audio_tag: surface.AudioMaterialTag
+}
+
+pub fn OutdoorFootstepEvent.occurrence_id(e: OutdoorFootstepEvent) -> core.EventOccurrenceId {
+    core.EventOccurrenceId { tick: e.tick, seq: e.foot_side.to_u32() }
+}
+
+pub struct OutdoorScatterItem {
+    pub mesh_path: str
+    pub model_mat: math.Mat4
+    pub wind_sway: f32
+    pub cast_shadow: bool
+    pub layer_index: u32
+    pub ground_y: f32
+}
+
+pub struct OutdoorWorldDemo {
+    pub scene: author.Scene3D
+    pub surfaces: surface.Registry
+    pub resolved_entities: Map<str, author.ResolvedEntity3D>
+    pub physics: phys3.World3D
+    pub terrain_body: core.EntityId
+    pub terrain: author.TerrainDef3D
+    pub heights: Vec<f32>
+    pub splat_weights: Vec<[f32; 4]>
+    priv scatter: Vec<OutdoorScatterItem>
+    pub hero: myaku_char.CharacterController3D
+    pub hero_pos: math.Vec3
+    pub companion_pos: math.Vec3
+    pub nav: myaku_nav.NavQuery
+    pub nav_path: Vec<math.Vec3>
+    pub nav_index: u64 = 1
+    pub avoidance_error: Option<myaku_nav.NavFail> = .None
+    priv avoidance: myaku_nav.OrcaScratch
+    priv companion_velocity: math.Vec2 = math.Vec2.ZERO
+    priv companion_yaw: f32 = 0.0
+    priv trail: Vec<math.Vec3>
+    priv target: u64 = 1
+    priv reverse: bool = false
+    priv rig: ExplorerRig
+    priv player: ExplorerPose
+    priv partner: ExplorerPose
+    pub ledger: myaku_motion.MotionLedger
+    priv footsteps: Vec<OutdoorFootstepEvent> = []
+    pub scarf: phys3.XpbdWorld3D
+    pub scarf_config: myaku_motion.ScarfStripConfig
+    priv anchors: Vec<math.Vec3>
+    priv wind_acc: Vec<math.Vec3>
+    priv scarf_positions: Vec<math.Vec3>
+    priv previous_positions: Vec<math.Vec3>
+    pub vfx: world.VfxSystem3D
+    pub wind: author.WindDef3D
+    pub render_settings: core.RenderSettings
+    pub sky_hdr: Option<author.SkyHdrDef3D>
+    pub sun_dir: math.Vec3
+    pub sun_intensity: f32
+    pub tick_count: u64 = 0
+}
+
+// A prefab may itself name a surface that exists only in this scene.
+priv fn parse_scene_with_prefabs(json: str, prefab_jsons: [str], base: surface.Registry)
+    -> (author.Scene3D, author.PrefabLibrary) fails { author.Error } {
+    let scene = author.Scene3D.decode(json)?
+    let prefabs = author.PrefabLibrary.parse(prefab_jsons, scene.effective_surfaces(base)?)?
+    scene.validate(prefabs, base)?
+    (move scene, move prefabs)
+}
+
+priv fn outdoor_body(mut w: phys3.World3D, def: phys3.BodyDef3D) -> core.EntityId fails { OutdoorError } {
+    w.spawn_body(def) catch { phys3.InvalidBody3D { reason } => fail .Physics { reason } }
+}
+
+priv fn place_outdoor_props(mut w: phys3.World3D, scene: author.Scene3D, t: author.TerrainDef3D, heights: [f32])
+    -> Vec<OutdoorScatterItem> fails { OutdoorError } {
+    let items: Vec<OutdoorScatterItem> = []
+    for p in author.generate_scatter_placements(t, heights, scene.water, scene.scatter) {
+        let l = scene.scatter[p.layer_index.to_u64()]
+        let q = p.rotation()
+        let rot = math.Quat { x: q[0], y: q[1], z: q[2], w: q[3] }
+        let pos = math.Vec3.new(p.x, p.y, p.z)
+        if l.collides {
+            let r = l.collider_radius * p.scale
+            let _ = outdoor_body(mut w, phys3.BodyDef3D {
+                kind: .Static, shape: .Capsule { radius: r, half_height: r }
+                position: pos.add(math.Vec3.Y.scale(2.0 * r)), surface_id: l.surface_id.clone()
+            })?
+        }
+        items.push(OutdoorScatterItem {
+            mesh_path: l.mesh_path.clone()
+            model_mat: math.Mat4.from_scale_rotation_translation(math.Vec3.new(p.scale, p.scale, p.scale), rot, pos)
+            wind_sway: l.wind_sway, cast_shadow: l.cast_shadow, layer_index: p.layer_index, ground_y: p.y + l.sink_offset
+        })
+    }
+    items
+}
+
+priv fn patrol_route(t: author.TerrainDef3D, heights: [f32]) -> Vec<math.Vec3> {
+    let points: Vec<math.Vec3> = []
+    if t.procedural is .Some(p) {
+        for pt in p.trail_points {
+            if author.sample_terrain(t, heights, pt[0], pt[1]) is .Some(g) {
+                points.push(math.Vec3.new(pt[0], g.height, pt[1]))
+            }
+        }
+    }
+    if points.len() < 2 {
+        points.clear()
+        let x = t.origin_x + (t.cols - 1).to_f32() * t.cell_size * 0.5
+        for fraction in [0.25f32, 0.75f32] {
+            let z = t.origin_z + (t.rows - 1).to_f32() * t.cell_size * fraction
+            if author.sample_terrain(t, heights, x, z) is .Some(g) {
+                points.push(math.Vec3.new(x, g.height, z))
+            }
+        }
+    }
+    points
+}
+
+// Pin each leg of the funnel to the authored bends so A* cannot cut across
+// unmarked terrain between the two ends of a winding path.
+priv fn companion_route(nav: myaku_nav.NavQuery, trail: [math.Vec3], cell: f32) -> Vec<math.Vec3> {
+    let scratch = myaku_nav.NavSearchScratch.new(nav.node_count())
+    let dir = myaku_nav.xz(trail[1].sub(trail[0])).normalize_or_zero()
+    let start = trail[0].add(math.Vec3.new(-dir.y, 0.0, dir.x).scale(1.15))
+    let route: Vec<math.Vec3> = []
+    for i in 1..trail.len() {
+        let result = nav.find_path_between(mut scratch, start, trail[i], cell * 2.0, nav.node_count())
+        let .Found { path, .. } = result else { break }
+        let .Found(corners) = nav.corners(scratch, path) else { break }
+        for p in corners {
+            if route.is_empty() || route[route.len() - 1].distance(p) > 0.001 { route.push(p) }
+        }
+        start = trail[i]
+    }
+    route
+}
+
+pub fn OutdoorWorldDemo.new(scene_json: str, prefab_jsons: [str], hero_glb: [u8]) -> OutdoorWorldDemo fails { OutdoorError } {
+    let base = surface.Registry.default_catalog()
+    let (scene, prefabs) = parse_scene_with_prefabs(scene_json, prefab_jsons, base) catch { e => fail .Author(e) }
+    let surfaces = scene.effective_surfaces(base) catch { e => fail .Author(e) }
+    let .Some(t) = scene.terrain.clone() else { fail .InvalidTerrain }
+    let heights = author.resolve_terrain_heights(t)
+    let (splat_weights, indices) = author.evaluate_terrain_splat_weights(t, heights)
+    let ids: [str; 4] = ["", "", "", ""]
+    for i in 0..t.layers.len() { ids[i] = t.layers[i].surface_id.clone() }
+    let .Some(field) = phys3.HeightfieldData.new(t.cols, t.rows, t.cell_size, t.origin_x, t.origin_z, 1.0,
+        heights, indices, ids) else { fail .InvalidTerrain }
+    let hydrated = hydrate_physics_3d(scene, prefabs, surfaces, 9, false) catch { e => fail .Sandbox(e) }
+    let physics = move hydrated.physics
+    let handle = physics.register_heightfield(field)
+    let terrain_body = outdoor_body(mut physics, phys3.BodyDef3D {
+        kind: .Static, shape: .Heightfield { id: handle }, layer: OUTDOOR_TERRAIN_LAYER, surface_id: ids[0].clone()
+    })?
+    let scatter = place_outdoor_props(mut physics, scene, t, heights)?
+    let trail = patrol_route(t, heights)
+    if trail.len() < 2 { fail .InvalidTerrain }
+    // Only the patrol corridor needs navigation. Include four metres either
+    // side for avoidance, while the physics world retains the entire grid.
+    let lo = trail[0]
+    let hi = lo
+    for p in trail {
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    let cell = t.cell_size
+    let x0 = std.f32.max(t.origin_x, lo.x - 4.0)
+    let z0 = std.f32.max(t.origin_z, lo.z - 4.0)
+    let x1 = std.f32.min(t.origin_x + (t.cols - 1).to_f32() * cell, hi.x + 4.0)
+    let z1 = std.f32.min(t.origin_z + (t.rows - 1).to_f32() * cell, hi.z + 4.0)
+    let nav = myaku_nav.NavQuery.bake(physics, myaku_nav.BakeConfig {
+        width: std.num.max(1, std.f32.ceil((x1 - x0) / cell).to_u64())
+        depth: std.num.max(1, std.f32.ceil((z1 - z0) / cell).to_u64())
+        cell_size: cell, origin_x: x0, origin_z: z0
+    }) catch { _ => fail .InvalidNavigation }
+    let nav_path = companion_route(nav, trail, t.cell_size)
+    let companion_pos = nav_path.get_cloned(0) ?? trail[0]
+    let config = myaku_char.CharacterConfig3D { move_speed: OUTDOOR_RUN, radius: 0.20, half_height: 0.67, skin: 0.001 }
+    let hero_pos = trail[0]
+    let center = hero_pos.add(math.Vec3.Y.scale(config.radius + config.half_height + 0.05))
+    let id = outdoor_body(mut physics, phys3.BodyDef3D {
+        kind: .Kinematic, shape: .Capsule { radius: config.radius, half_height: config.half_height }, position: center, layer: 4
+    })?
+    let hero = myaku_char.CharacterController3D.new(id, center, config)
+    let rig = ExplorerRig.load(hero_glb) catch { e => fail .Character(e) }
+    let player = ExplorerPose.new(rig)
+    let partner = ExplorerPose.new(rig)
+    let scarf_config = explorer_scarf(rig.spine, player.palette, config.radius)
+    let collar = math.Mat4.from_translation(hero_pos).mul(player.palette.world_matrices[rig.spine.to_u64()])
+    let topo = myaku_motion.ScarfStrip.build_topology(scarf_config, collar)
+    let scarf = build_scarf(topo, scene.tick_rate)
+    let wind = scene.wind ?? author.WindDef3D { strength: 0.0 }
+    OutdoorWorldDemo {
+        render_settings: build_render_settings_3d(scene), sky_hdr: scene.sky_hdr.clone()
+        sun_dir: math.Vec3.new(-scene.sun_dir_x, -scene.sun_dir_y, -scene.sun_dir_z).normalize_or_zero()
+        sun_intensity: scene.sun_intensity, vfx: outdoor_emitters(scene), wind
+        scene, surfaces, resolved_entities: move hydrated.resolved_entities
+        physics, terrain_body, terrain: t, heights, splat_weights, scatter
+        hero, hero_pos, companion_pos, nav, nav_path, avoidance: myaku_nav.OrcaScratch.new(1, 0), trail
+        rig, player, partner, ledger: myaku_motion.MotionLedger.new(4096)
+        scarf, scarf_config, anchors: Vec.filled(topo.cols.to_u64(), math.Vec3.ZERO)
+        wind_acc: Vec.filled(topo.rest_positions.len(), math.Vec3.ZERO)
+        previous_positions: topo.rest_positions.clone(), scarf_positions: move topo.rest_positions
+    }
+}
+
+priv struct ExplorerRig {
+    skeleton: myaku_motion.Skeleton
+    clips: Vec<myaku_motion.AnimClip>
+    legs: myaku_motion.SlopeIkConfig
+    spine: u16
+}
+
+priv fn explorer_leg(s: myaku_motion.Skeleton, side: str) -> myaku_motion.TwoBoneChain fails { CharacterDemoError } {
+    myaku_motion.TwoBoneChain {
+        root: find_foot(s, "Thigh$side")?.to_u16()
+        mid: find_foot(s, "Shin$side")?.to_u16()
+        tip: find_foot(s, "Foot$side")?.to_u16()
+    }
+}
+
+priv fn ExplorerRig.load(bytes: [u8]) -> ExplorerRig fails { CharacterDemoError } {
+    let glb = gltf.parse(bytes) catch { _ => fail .BadGlb }
+    let .Some(bin) = glb.blob else { fail .BadGlb }
+    let buffers = [move bin]
+    let s = myaku_motion.Skeleton.from_gltf(glb.document, buffers, 0) catch { e => fail .BadMotion { error: e } }
+    let legs = myaku_motion.SlopeIkConfig {
+        foot_lock_blend_s: 0.24
+        left_leg: explorer_leg(s, "L")?, right_leg: explorer_leg(s, "R")?, pelvis_joint: find_foot(s, "Pelvis")?.to_u16()
+    }
+    let clips: Vec<myaku_motion.AnimClip> = [load_clip(glb.document, buffers, "Idle", s)?]
+    for name in ["Walk", "Run"] {
+        let clip = load_clip(glb.document, buffers, name, s)?
+        let stance: f32 = if name == "Walk" { 0.45 } else { 0.31 }
+        for side in 0u8..2 {
+            let joint = if side == 0 { legs.left_leg.tip } else { legs.right_leg.tip }
+            let phase = side.to_f32() * 0.5
+            clip.markers.push(planted_marker(phase, side, joint.to_u64()))
+            clip.markers.push(lifted_marker(phase + stance, side, joint.to_u64()))
+        }
+        clips.push(move clip)
+    }
+    ExplorerRig { spine: find_foot(s, "Spine")?.to_u16(), skeleton: s, clips, legs }
+}
+
+priv struct ExplorerPose {
+    machine: myaku_motion.MotionMachine
+    previous: myaku_motion.LocalPose
+    current: myaku_motion.LocalPose
+    scratch_a: myaku_motion.LocalPose
+    scratch_b: myaku_motion.LocalPose
+    solved: myaku_motion.LocalPose
+    palette: myaku_motion.JointPalette
+    ik: myaku_motion.SlopeFootIkState
+    release_l: math.Vec3 = math.Vec3.ZERO
+    release_r: math.Vec3 = math.Vec3.ZERO
+    quats: Vec<myaku_motion.DualQuat>
+}
+
+priv fn ExplorerPose.new(rig: ExplorerRig) -> ExplorerPose {
+    let s = rig.skeleton
+    let machine = myaku_motion.MotionMachine.new(.Idle, [
+        myaku_motion.MotionStateBinding { state: .Idle, clip_index: 0, looping: true, default_speed: 1.0 }
+        myaku_motion.MotionStateBinding { state: .Walk, clip_index: 1, looping: true, default_speed: 1.0 }
+        myaku_motion.MotionStateBinding { state: .Run, clip_index: 2, looping: true, default_speed: 1.0 }
+    ])
+    let pose = myaku_motion.LocalPose.from_skeleton(s)
+    rig.clips[0].sample_from_rest(s, 0.0, true, mut pose)
+    let palette = myaku_motion.JointPalette.from_skeleton(s)
+    myaku_motion.compute_palette(s, pose, math.Mat4.IDENTITY, mut palette)
+    let quats = Vec.filled(s.joint_count(), myaku_motion.DualQuat.IDENTITY)
+    let _ = myaku_motion.compute_dual_quats(palette, mut quats)
+    ExplorerPose {
+        machine, palette, quats, ik: myaku_motion.SlopeFootIkState.new(s)
+        previous: pose.clone_pose(), scratch_a: pose.clone_pose(), scratch_b: pose.clone_pose()
+        solved: pose.clone_pose(), current: pose
+    }
+}
+
+// The terrain query must follow the same cubic release as SlopeFootIkState.
+// At lift the eased XZ is still the anchor, then moves to the animated ankle.
+// Replants use the animated position for the solver's tangent-plane correction.
+priv fn foot_ground(w: phys3.World3D, lock: myaku_motion.SlopeFootLock, animated: math.Vec3,
+    plant: bool, blend_s: f32, offset: math.Vec3) -> myaku_motion.FootGroundSample {
+    let p = animated
+    if lock.locked && plant {
+        p = lock.anchor_world
+    } else if !plant && lock.blend_t < 1.0 {
+        let t = if lock.locked { 0.0 } else { std.f32.min(1.0, lock.blend_t + w.dt() / blend_s) }
+        p = animated.add(offset.scale((1.0 - t) * (1.0 - t) * (1.0 + 2.0 * t)))
+    }
+    if w.raycast3d(p.add(math.Vec3.Y), math.Vec3.NEG_Y, 2.0, 1 | OUTDOOR_TERRAIN_LAYER) is .Some(hit) {
+        return myaku_motion.FootGroundSample { hit: true, ground_y: hit.point.y, normal: hit.normal }
+    }
+    myaku_motion.FootGroundSample {}
+}
+
+// Dead blending uses the *pre-IK* pose history. Solving into a separate buffer
+// keeps last tick's compensation out of the next transition's joint velocities.
+priv fn ExplorerPose.advance(mut a: ExplorerPose, rig: ExplorerRig, w: phys3.World3D,
+    pos: math.Vec3, yaw: f32, speed: f32, ascent: f32, grounded: bool) -> myaku_motion.SlopeIkReport {
+    let dt = w.dt()
+    let gait: myaku_motion.MotionStateKind = if speed < 0.08 { .Idle } else if speed < 2.05 { .Walk } else { .Run }
+    if gait != a.machine.current_state {
+        let phase = a.machine.phase
+        let _ = a.machine.transition_with(gait, 0.18, .DeadBlend, rig.skeleton, rig.clips, a.previous, a.current, dt)
+        if gait != .Idle && a.machine.prev_state != .Idle {
+            a.machine.active_layer.time_s = phase * rig.clips[a.machine.active_layer.clip_index].duration_s
+        }
+    }
+    let rate = match gait { .Idle => 1.0, .Walk => speed / OUTDOOR_WALK, _ => speed / OUTDOOR_RUN }
+    // Shorten the stride on climbs so a trailing ankle stays within reach.
+    a.machine.set_speed(rate * (1.0 + std.f32.clamp(ascent / std.f32.max(speed, 0.1), 0.0, 0.18)))
+    myaku_motion.copy_pose(a.current, mut a.previous)
+    a.machine.advance(rig.clips, dt)
+    a.machine.evaluate(rig.skeleton, rig.clips, mut a.scratch_a, mut a.scratch_b, mut a.current)
+    myaku_motion.copy_pose(a.current, mut a.solved)
+    let rot = math.Quat.from_rotation_y(yaw)
+    // Retarget the long, flat-ground strides to a shorter uphill gait.
+    // Only the pre-IK leg rotations change. Keep the clip's upper-body motion.
+    for leg in [rig.legs.left_leg, rig.legs.right_leg] {
+        for joint in [leg.root, leg.mid, leg.tip] {
+            let j = joint.to_u64()
+            let (_, rest, _) = rig.skeleton.rest_trs(j)
+            a.solved.set_rotation(j, rest.nlerp(a.current.get_rotation(j), 0.38))
+        }
+    }
+    myaku_motion.compute_palette(rig.skeleton, a.solved, math.Mat4.from_rotation_translation(rot, pos), mut a.palette)
+    let clip = rig.clips[a.machine.active_layer.clip_index]
+    let intent = myaku_motion.FootPlantIntent {
+        left: gait == .Idle || myaku_motion.foot_planted_at_phase(clip, 0, a.machine.phase)
+        right: gait == .Idle || myaku_motion.foot_planted_at_phase(clip, 1, a.machine.phase)
+        use_intent_only: true
+    }
+    let left = a.palette.joint_position(rig.legs.left_leg.tip.to_u64())
+    let right = a.palette.joint_position(rig.legs.right_leg.tip.to_u64())
+    let l = myaku_motion.FootGroundSample {}
+    let r = myaku_motion.FootGroundSample {}
+    // A lift can also start when the controller loses contact mid-stance.
+    if a.ik.left.locked { a.release_l = a.ik.left.anchor_world.sub(left) }
+    if a.ik.right.locked { a.release_r = a.ik.right.anchor_world.sub(right) }
+    if grounded {
+        let blend_s = rig.legs.foot_lock_blend_s
+        l = foot_ground(w, a.ik.left, left, intent.left, blend_s, a.release_l)
+        r = foot_ground(w, a.ik.right, right, intent.right, blend_s, a.release_r)
+    }
+    let report = a.ik.apply(rig.legs, rig.skeleton, pos, rot, mut a.solved, l, r, intent, dt)
+    // GPU model matrices carry the world transform exactly once.
+    myaku_motion.compute_palette(rig.skeleton, a.solved, math.Mat4.IDENTITY, mut a.palette)
+    let _ = myaku_motion.compute_dual_quats(a.palette, mut a.quats)
+    report
+}
+
+priv fn record_motion(mut d: OutdoorWorldDemo, delta: math.Vec3, report: myaku_motion.SlopeIkReport,
+    planted: [bool; 2], previous: [math.Vec3; 2]) {
+    let dt = d.physics.dt()
+    let feet: Vec<myaku_motion.FootState> = []
+    let m = d.player.machine
+    for side in 0u8..2 {
+        let p = if side == 0 { report.left_foot_world } else { report.right_foot_world }
+        let locked = if side == 0 { report.left_planted } else { report.right_planted }
+        let joint = if side == 0 { d.rig.legs.left_leg.tip } else { d.rig.legs.right_leg.tip }
+        feet.push(myaku_motion.FootState {
+            foot_id: side, joint_index: joint, planted: locked, world_pos: p
+            speed: if d.tick_count == 0 { 0.0 } else { p.distance(previous[side.to_u64()]) / dt }
+            support_entity: d.hero.state.ground
+        })
+        if locked && !planted[side.to_u64()] && m.current_state != .Idle {
+            let surface_id = d.hero.ground_surface_id(d.physics)
+            if d.surfaces.find(surface_id) is .Some(s) {
+                d.footsteps.push(OutdoorFootstepEvent {
+                    tick: d.tick_count, foot_side: side, world_pos: p, surface_id, audio_tag: s.audio.material
+                })
+            }
+        }
+    }
+    let db = m.dead_blend
+    let t = if db.active { std.f32.clamp(db.elapsed_s / db.duration_s, 0.0, 1.0) } else { 1.0 }
+    d.ledger.record(myaku_motion.LedgerRecord {
+        tick: d.tick_count, dt_s: dt, entity: d.hero.body, clip_index: m.active_layer.clip_index, phase: m.phase
+        outgoing_clip_index: m.outgoing_layer.clip_index
+        blend_weight: t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+        target_root_vel: d.hero.state.velocity, active_hit_windows: [], root_pos: d.hero_pos, root_displacement: delta, feet
+    })
+}
+
+// XPBD contacts include the controller capsule. In model space, move the
+// collar back along the spine's local Z just far enough to keep the whole
+// pinned row behind the capsule, including during forward lean and twist.
+priv fn explorer_scarf(spine: u16, palette: myaku_motion.JointPalette, radius: f32) -> myaku_motion.ScarfStripConfig {
+    let cfg = myaku_motion.ScarfStripConfig { attach_joint: spine }
+    let m = palette.world_matrices[spine.to_u64()]
+    let nearest_z = m.w_axis.z + m.y_axis.z * cfg.local_offset.y + m.x_axis.z.abs() * cfg.width * 0.5
+    let clearance = radius + SCARF_PARTICLE_RADIUS + 0.01
+    if m.z_axis.z > 0.5 {
+        cfg.local_offset.z = std.f32.min(cfg.local_offset.z, (-clearance - nearest_z) / m.z_axis.z)
+    }
+    cfg
+}
+
+priv fn build_scarf(topo: myaku_motion.ScarfTopology, rate: u32) -> phys3.XpbdWorld3D {
+    let cloth = phys3.XpbdWorld3D.new(phys3.XpbdConfig3D { tick_rate_hz: rate, substeps: 5, iterations: 2 })
+    for i in 0..topo.rest_positions.len() {
+        let _ = cloth.add_particle(topo.rest_positions[i], topo.inv_masses[i], SCARF_PARTICLE_RADIUS)
+    }
+    for id in topo.pinned_indices {
+        cloth.add_constraint(phys3.SoftConstraint3D { kind: .Pin, a: id, anchor: topo.rest_positions[id.to_u64()] })
+    }
+    for c in topo.constraints {
+        cloth.add_constraint(phys3.SoftConstraint3D { kind: .Distance, a: c.a, b: c.b, rest: c.rest_len, compliance: c.compliance })
+    }
+    cloth
+}
+
+pub fn OutdoorWorldDemo.hero_world_transform(d: OutdoorWorldDemo) -> math.Mat4 {
+    math.Mat4.from_rotation_translation(math.Quat.from_rotation_y(d.hero.state.yaw), d.hero_pos)
+}
+
+pub fn OutdoorWorldDemo.companion_world_transform(d: OutdoorWorldDemo) -> math.Mat4 {
+    math.Mat4.from_rotation_translation(math.Quat.from_rotation_y(d.companion_yaw), d.companion_pos)
+}
+
+pub fn OutdoorWorldDemo.collar_transform(d: OutdoorWorldDemo) -> math.Mat4 {
+    d.hero_world_transform().mul(d.player.palette.world_matrices[d.rig.spine.to_u64()])
+}
+
+priv fn step_scarf(mut d: OutdoorWorldDemo) {
+    let dt = d.physics.dt()
+    d.scarf_config = explorer_scarf(d.rig.spine, d.player.palette, d.hero.config.radius)
+    let collar = d.collar_transform()
+    myaku_motion.ScarfStrip.compute_anchors_into(d.scarf_config, collar, mut d.anchors)
+    for i in 0..d.anchors.len() { d.scarf.constraints[i].anchor = d.anchors[i] }
+    let wind = d.wind
+    myaku_motion.ScarfStrip.compute_wind_accelerations(d.scarf_positions, d.previous_positions, dt,
+        math.Vec3.new(wind.dir_x, 0.0, wind.dir_z), wind.strength, wind.turbulence, d.tick_count, mut d.wind_acc)
+    let v = d.scarf.particles.view_of_mut()
+    for i in d.anchors.len()..d.wind_acc.len() {
+        v.vel_x[i] += dt * d.wind_acc[i].x
+        v.vel_y[i] += dt * d.wind_acc[i].y
+        v.vel_z[i] += dt * d.wind_acc[i].z
+    }
+    d.scarf.step_coupled(d.physics)
+    for i in 0..d.scarf_positions.len() {
+        d.previous_positions[i] = d.scarf_positions[i]
+        d.scarf_positions[i] = d.scarf.particle_pos(i)
+    }
+}
+
+pub fn OutdoorWorldDemo.scarf_mesh_data(d: OutdoorWorldDemo) -> draw.MeshData3D {
+    let mesh = myaku_motion.ScarfStrip.build_vertices(d.scarf_config.cols, d.scarf_config.rows, d.scarf_positions)
+    let out = draw.MeshData3D { name: "scarf", indices: move mesh.indices, double_sided: true }
+    let lo = mesh.positions[0]
+    let hi = lo
+    for i in 0..mesh.positions.len() {
+        let p = mesh.positions[i]
+        let n = mesh.normals[i]
+        let t = mesh.tangents[i]
+        lo = lo.min(p)
+        hi = hi.max(p)
+        out.vertices.push(draw.Vertex3D {
+            px: p.x, py: p.y, pz: p.z, nx: n.x, ny: n.y, nz: n.z, u: mesh.uvs[i][0], v: mesh.uvs[i][1]
+            tx: t[0], ty: t[1], tz: t[2], tw: t[3]
+        })
+    }
+    out.aabb_min = [lo.x, lo.y, lo.z]
+    out.aabb_max = [hi.x, hi.y, hi.z]
+    out
+}
+
+priv fn outdoor_emitters(scene: author.Scene3D) -> world.VfxSystem3D {
+    let sys = world.VfxSystem3D.new()
+    for v in scene.vfx {
+        let kind: world.VfxEmitterKind = match v.kind {
+            "flame" => .Flame, "smoke" => .Smoke, "sparks" => .Sparks, _ => .Weather
+        }
+        let _ = sys.add_emitter(world.VfxEmitterSpec3D {
+            kind, origin_x: v.x, origin_y: v.y, origin_z: v.z, area_radius: v.area_radius, area_height: v.area_height
+            color_start: v.color_start, color_end: v.color_end, size_min: v.size_min, size_max: v.size_max
+            speed: v.speed, rate: v.rate, lifetime: v.lifetime, soft_fade: v.soft_fade, emissive: v.emissive
+            additive: v.additive, seed: v.seed, shape: if kind == .Sparks { 1 } else { 0 }
+        }, std.f32.ceil(v.rate * v.lifetime).to_u64() + 2)
+    }
+    sys
+}
+
+priv fn patrol_input(mut d: OutdoorWorldDemo) -> myaku_char.CharacterInput3D {
+    let pos = myaku_nav.xz(d.hero_pos)
+    if myaku_nav.xz(d.trail[d.target]).distance(pos) < 0.18 {
+        if d.target + 1 == d.trail.len() { d.reverse = true }
+        if d.target == 0 { d.reverse = false }
+        if d.reverse { d.target -= 1 } else { d.target += 1 }
+    }
+    let dir = myaku_nav.xz(d.trail[d.target]).sub(pos).normalize_or_zero()
+    let speed = if d.target <= 1 || d.target + 1 == d.trail.len() { OUTDOOR_WALK } else { OUTDOOR_RUN }
+    let delta = std.f32.atan2(dir.x, dir.y) - d.hero.state.yaw
+    let turn = std.f32.atan2(std.f32.sin(delta), std.f32.cos(delta))
+    let gain = speed / d.hero.config.move_speed
+    myaku_char.CharacterInput3D { move_x: dir.x * gain, move_z: dir.y * gain, yaw: std.f32.clamp(turn, -0.09, 0.09) }
+}
+
+priv fn step_companion(mut d: OutdoorWorldDemo) {
+    let dt = d.physics.dt()
+    let here = myaku_nav.xz(d.companion_pos)
+    while d.nav_index < d.nav_path.len() && here.distance(myaku_nav.xz(d.nav_path[d.nav_index])) < 0.11 {
+        d.nav_index += 1
+    }
+    let hero = myaku_nav.Agent {
+        id: core.NetId { raw: 1 }, position: myaku_nav.xz(d.hero_pos), velocity: myaku_nav.xz(d.hero.state.velocity)
+        max_speed: OUTDOOR_RUN, compliance: 0.0
+    }
+    let agent = myaku_nav.Agent {
+        id: core.NetId { raw: 2 }, position: here, velocity: d.companion_velocity, max_speed: OUTDOOR_RUN
+    }
+    let preferred = math.Vec2.ZERO
+    if d.nav_index < d.nav_path.len() {
+        let direction = myaku_nav.xz(d.nav_path[d.nav_index]).sub(here).normalize_or_zero()
+        let pace = std.f32.clamp(hero.velocity.length() + (hero.position.distance(here) - 1.25) * 1.6, 0.0, agent.max_speed)
+        preferred = direction.scale(pace)
+    }
+    d.avoidance_error = .None
+    let result = myaku_nav.orca_velocity(mut d.avoidance, agent, [hero], [], preferred, std.f32.max(dt, 0.5), dt) catch {
+        reason => {
+            d.avoidance_error = .Some(reason)
+            myaku_nav.Avoidance { velocity: math.Vec2.ZERO, relaxed: true }
+        }
+    }
+    let next = here.add(result.velocity.scale(dt))
+    let origin = math.Vec3.new(next.x, d.companion_pos.y + 0.65, next.y)
+    d.companion_velocity = math.Vec2.ZERO
+    if d.physics.raycast3d(origin, math.Vec3.NEG_Y, 1.3, 1 | OUTDOOR_TERRAIN_LAYER) is .Some(hit) {
+        d.companion_pos = hit.point
+        d.companion_velocity = result.velocity
+        if result.velocity.length() > 0.08 {
+            d.companion_yaw = std.f32.atan2(result.velocity.x, result.velocity.y)
+        }
+    }
+    let _ = d.partner.advance(d.rig, d.physics, d.companion_pos, d.companion_yaw, d.companion_velocity.length(), 0.0, true)
+}
+
+pub fn OutdoorWorldDemo.step(mut d: OutdoorWorldDemo) {
+    let input = patrol_input(mut d)
+    d.step_input(input)
+}
+
+pub fn OutdoorWorldDemo.step_input(mut d: OutdoorWorldDemo, input: myaku_char.CharacterInput3D) {
+    let dt = d.physics.dt()
+    let old = d.hero_pos
+    d.hero.step(mut d.physics, input, dt)
+    d.physics.step()
+    let center = d.hero.state.position
+    let root = center.sub(math.Vec3.Y.scale(d.hero.config.radius + d.hero.config.half_height))
+    if d.hero.state.grounded && d.physics.raycast3d(center, math.Vec3.NEG_Y, 1.5, 1 | OUTDOOR_TERRAIN_LAYER) is .Some(hit) {
+        root = hit.point
+    }
+    d.hero_pos = root
+    let delta = root.sub(old)
+    let planted = [d.player.ik.left_planted, d.player.ik.right_planted]
+    let prev = [d.player.ik.left.prev_foot_world, d.player.ik.right.prev_foot_world]
+    let wish = math.Vec2.new(input.move_x, input.move_z).length() * d.hero.config.move_speed
+    let speed = if myaku_nav.xz(delta).length() < 0.0001 { 0.0 } else { std.f32.min(wish, d.hero.config.move_speed) }
+    let report = d.player.advance(d.rig, d.physics, root, d.hero.state.yaw, speed, delta.y / dt, d.hero.state.grounded)
+    record_motion(mut d, delta, report, planted, prev)
+    step_scarf(mut d)
+    step_companion(mut d)
+    let wind = math.Vec2.new(d.wind.dir_x, d.wind.dir_z).normalize_or_zero().scale(d.wind.strength)
+    d.vfx.step(dt, wind.x, wind.y, root.x, root.y, root.z)
+    d.tick_count += 1
+}
+
+pub fn OutdoorWorldDemo.footstep_events(d: OutdoorWorldDemo) -> [OutdoorFootstepEvent] { d.footsteps.view_of() }
+pub fn OutdoorWorldDemo.foot_slip_report(d: OutdoorWorldDemo) -> Vec<observe.TemporalFinding> {
+    observe.analyze_motion_ledger_slip(d.ledger, OUTDOOR_SLIP_M)
+}
+pub fn OutdoorWorldDemo.scatter_placements(d: OutdoorWorldDemo) -> [OutdoorScatterItem] { d.scatter.view_of() }
+pub fn OutdoorWorldDemo.hero_dual_quats(d: OutdoorWorldDemo) -> [myaku_motion.DualQuat] { d.player.quats.view_of() }
+pub fn OutdoorWorldDemo.companion_dual_quats(d: OutdoorWorldDemo) -> [myaku_motion.DualQuat] { d.partner.quats.view_of() }
+pub fn OutdoorWorldDemo.terrain_build_input(d: OutdoorWorldDemo) -> draw.TerrainGrid3D {
+    let t = d.terrain
+    draw.TerrainGrid3D {
+        cols: t.cols, rows: t.rows, cell_size: t.cell_size, origin_x: t.origin_x, origin_z: t.origin_z
+        heights: d.heights.clone(), splat: d.splat_weights.clone()
+    }
+}
+
+pub fn OutdoorWorldDemo.terrain_look(d: OutdoorWorldDemo) -> draw.TerrainLook3D {
+    let t = d.terrain
+    let look = draw.TerrainLook3D {
+        cliff_layer: t.cliff_layer, cliff_slope_start: t.cliff_slope_start, cliff_slope_end: t.cliff_slope_end
+        wet_band_height: t.wet_band_height, wet_roughness_scale: t.wet_roughness_scale
+    }
+    for i in 0..t.layers.len() {
+        look.uv_scales[i] = t.layers[i].uv_scale
+        look.tints[i] = t.layers[i].base_tint
+    }
+    look.triplanar_scale = look.uv_scales[t.cliff_layer.to_u64()]
+    look
+}
+
+pub fn OutdoorWorldDemo.apply_effect_command(mut d: OutdoorWorldDemo, cmd: gameui.EffectSwitchboardCommand) {
+    d.render_settings = gameui.apply_effect_command(d.render_settings, cmd)
+}
+
+/// The host rebinds the HDR texture from sky_hdr after a successful switch.
+pub fn OutdoorWorldDemo.set_mood(mut d: OutdoorWorldDemo, mood: str) -> bool {
+    let s = d.scene
+    if mood == "scene" {
+        d.sky_hdr = s.sky_hdr.clone()
+        d.sun_dir = math.Vec3.new(-s.sun_dir_x, -s.sun_dir_y, -s.sun_dir_z).normalize_or_zero()
+        d.sun_intensity = s.sun_intensity
+        d.render_settings = build_render_settings_3d(s)
+        return true
+    }
+    let (elevation, intensity, fog, exposure): (f32, f32, f32, f32) = match mood {
+        "daylight" => (1.28, 4.4, 0.014, 0.95)
+        "golden_hour" => (0.48, 3.15, 0.026, 1.0)
+        "twilight" => (0.24, 1.85, 0.032, 1.1)
+        _ => return false
+    }
+    let hdr = s.sky_hdr.clone() ?? author.SkyHdrDef3D { hdr_path: "" }
+    hdr.hdr_path = "assets/outdoor/sky_$mood.hdr"
+    hdr.exposure_scale = exposure
+    hdr.sun_tint = [1.0, 1.0, 1.0]
+    d.sky_hdr = .Some(move hdr)
+    let axis = math.Vec2.new(-s.sun_dir_x, -s.sun_dir_z).normalize_or_zero()
+    d.sun_dir = math.Vec3.new(axis.x, elevation, axis.y).normalize_or_zero()
+    d.sun_intensity = intensity
+    d.render_settings.fog_density = fog
+    true
+}
+
+pub fn OutdoorWorldDemo.soft_particle_batches(d: OutdoorWorldDemo) -> Vec<draw.SoftParticleBatch> {
+    let batches: Vec<draw.SoftParticleBatch> = []
+    for i in 0..d.scene.vfx.len() {
+        let v = d.scene.vfx[i]
+        let bytes = Vec.filled<u8>(d.vfx.required_batch_bytes(i), 0)
+        let count = d.vfx.write_batch_48(i, mut bytes)
+        if count == 0 { continue }
+        batches.push(draw.SoftParticleBatch {
+            instances: bytes.slice(0, count.to_u64() * 48), emissive: v.emissive
+            additive: if v.additive { 1.0 } else { 0.0 }, shape: if v.kind == "sparks" { 1.0 } else { 0.0 }
+        })
+    }
+    batches
+}
+
+pub fn OutdoorWorldDemo.local_lights(d: OutdoorWorldDemo) -> Vec<draw.LocalLight3D> {
+    let lights: Vec<draw.LocalLight3D> = []
+    for l in d.scene.lights {
+        let pos = math.Vec3.new(l.x, l.y, l.z)
+        let intensity = l.intensity
+        for v in d.scene.vfx {
+            if v.kind == "flame" && pos.distance(math.Vec3.new(v.x, v.y, v.z)) < 1.0 + v.area_radius {
+                intensity *= world.VfxSystem3D.flicker_factor(v.seed, d.tick_count)
+                break
+            }
+        }
+        lights.push(draw.LocalLight3D {
+            kind_spot: l.kind == "spot", pos, dir: math.Vec3.new(l.dir_x, l.dir_y, l.dir_z)
+            color: [l.color_r, l.color_g, l.color_b], intensity, range: l.range
+            inner_cone_deg: l.inner_cone_deg, outer_cone_deg: l.outer_cone_deg, casts_shadow: l.casts_shadow
+        })
+    }
+    lights
+}
+
+/// Palette offsets are 0 and hero_dual_quats().len(). The host sets the
+/// uploaded ripple texture index on desc.water before submitting the frame.
+pub fn OutdoorWorldDemo.build_scene_desc(d: OutdoorWorldDemo, camera: draw.Camera3D) -> draw.PbrSceneDesc {
+    let time_s = d.tick_count.to_f32() * d.physics.dt()
+    let water = draw.WaterParams3D {}
+    if d.scene.water is .Some(w) {
+        water = draw.WaterParams3D {
+            enabled: w.enabled, level_y: w.level_y, extent_min_x: w.extent_min_x, extent_min_z: w.extent_min_z
+            extent_max_x: w.extent_max_x, extent_max_z: w.extent_max_z, shallow_color: w.shallow_color
+            deep_color: w.deep_color, clarity_depth: w.clarity_depth, foam_width: w.foam_width, foam_color: w.foam_color
+            ripple_scale: w.ripple_scale, ripple_speed: w.ripple_speed, emissive_factor: w.emissive_factor
+            specular_strength: w.specular_strength, wave_amplitude: w.wave_amplitude, time_s
+        }
+    }
+    let wind = draw.WindParams3D {
+        dir_x: d.wind.dir_x, dir_z: d.wind.dir_z, strength: d.wind.strength
+        gust_freq: d.wind.gust_freq, turbulence: d.wind.turbulence, time_s
+    }
+    let dual_quats: Vec<draw.DualQuatGpu> = []
+    draw.append_dual_quats(mut dual_quats, d.hero_dual_quats())
+    draw.append_dual_quats(mut dual_quats, d.companion_dual_quats())
+    let sky = draw.SkyParams.default_courtyard()
+    sky.sun_dir = d.sun_dir
+    sky.sun_intensity = d.sun_intensity
+    if d.sky_hdr is .Some(h) {
+        sky.sun_color = h.sun_tint
+        sky.horizon_color = h.sun_tint
+    }
+    draw.PbrSceneDesc {
+        camera, sun_intensity: d.sun_intensity, sun_color: sky.sun_color, fog_color: sky.horizon_color, sky
+        local_lights: d.local_lights(), settings: d.render_settings, soft_particle_batches: d.soft_particle_batches()
+        dual_quats, water, wind, sota: draw.Sota3DConfig { pcss: true }
+    }
+}
+
+priv fn outdoor_hash_point(h: u64, p: math.Vec3) -> u64 {
+    cd_hash_f32(cd_hash_f32(cd_hash_f32(h, p.x), p.y), p.z)
+}
+
+pub fn OutdoorWorldDemo.state_hash(d: OutdoorWorldDemo) -> u64 {
+    let h = cd_hash_u64(d.physics.state_hash(), d.hero.state_hash())
+    h = cd_hash_u64(cd_hash_bool(h, d.reverse), d.target)
+    h = outdoor_hash_point(h, d.hero_pos)
+    h = outdoor_hash_point(h, d.companion_pos)
+    h = cd_hash_f32(cd_hash_f32(cd_hash_f32(h, d.companion_yaw), d.companion_velocity.x), d.companion_velocity.y)
+    h = cd_hash_u64(h, d.nav_index)
+    h = cd_hash_u64(h, d.player.machine.state_hash())
+    h = cd_hash_u64(h, d.player.ik.state_hash())
+    h = cd_hash_u64(h, d.partner.machine.state_hash())
+    h = cd_hash_u64(h, d.partner.ik.state_hash())
+    h = outdoor_hash_point(outdoor_hash_point(h, d.player.release_l), d.player.release_r)
+    h = outdoor_hash_point(outdoor_hash_point(h, d.partner.release_l), d.partner.release_r)
+    h = cd_hash_u64(h, d.scarf.state_hash())
+    for p in d.previous_positions { h = outdoor_hash_point(h, p) }
+    for e in d.footsteps {
+        h = cd_hash_u64(cd_hash_u64(h, e.tick), e.foot_side.to_u64())
+        h = outdoor_hash_point(cd_hash_str(h, e.surface_id), e.world_pos)
+        h = cd_hash_str(h, "${e.audio_tag}")
+    }
+    cd_hash_u64(h, d.vfx.state_hash())
+}

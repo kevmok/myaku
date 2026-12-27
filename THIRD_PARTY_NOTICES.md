@@ -37,7 +37,9 @@ Copyright (c) 2026 Stephen Pryde. Licensed under MIT OR Apache-2.0.
 The license texts are in [LICENSE-MIT](pkg/gltf/LICENSE-MIT) and
 [LICENSE-APACHE](pkg/gltf/LICENSE-APACHE).
 
-The upstream sources, tests, README, and `package.blood` are included verbatim.
+Slice 9 extends the vendored loader with `KHR_materials_clearcoat`, `KHR_materials_ior`,
+and `KHR_materials_transmission`. [Provenance](pkg/gltf/PROVENANCE.md) lists the
+changes and tests.
 
 ## SGL for Blood mikktspace package
 
