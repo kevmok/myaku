@@ -9,7 +9,7 @@ session=myaku-s10-outdoor-v2
 trap 'ba --session "$session" session.shutdown >/dev/null' EXIT
 if (( $# == 0 )); then
   set -- pier_planks hearth_stones tree_pine_full tree_acacia_full \
-    boulder_coastal_v2 boulder_redrock_v2 hoodoo_redrock_v2 ground_tuft_coastal ground_tuft_arid
+    boulder_coastal_v2 boulder_redrock_v2 hoodoo_redrock_v2 butte_redrock_v2 ground_tuft_coastal ground_tuft_arid
 fi
 for asset in "$@"; do
   ba --session "$session" script recipes/baku/outdoor_v2_pack.js --root "$PWD" --params "{\"asset\":\"$asset\"}"

@@ -161,7 +161,9 @@ function crag(c, rx, ry, height, angle, seed, levels, sides = 9) {
   const contour = [];
   for (let i = 0; i < sides; ++i) {
     const a = (TAU * (i + 0.35 * rnd(seed, i))) / sides;
-    contour.push(radial(a, 0.8 + 0.32 * rnd(i, seed), 0));
+    // Carry narrow erosion cuts through the outcrop, across successive beds.
+    const seam = sides >= 12 && i % 6 === 2 ? 0.78 : 1;
+    contour.push(radial(a, (0.8 + 0.32 * rnd(i, seed)) * seam, 0));
   }
   let prev;
   for (let k = 0; k < levels.length; ++k) {
@@ -184,7 +186,14 @@ function crag(c, rx, ry, height, angle, seed, levels, sides = 9) {
       }
     prev = rim;
   }
-  g.poly(prev);
+  if (sides < 12) g.poly(prev);
+  else
+    g.poly(
+      prev,
+      0,
+      1,
+      contour.map(([x, y]) => [0.5 + 0.42 * x, 0.88 + 0.1 * y]),
+    );
 }
 const scree = [
   [0, 0.85],
@@ -193,12 +202,13 @@ const scree = [
   [1, 0.5, 0.13],
 ];
 
-function strata(red) {
+function strata(red, detail = false) {
   return (u, v) => {
     const grain = fbm2(u, v, 8, 3, 87);
     const y = v + 0.027 * fbm2(u, v, 3, 3, 37);
     const rock = fbm2(u, y * 7, 3, 3, 112);
-    const t = 0.42 * grain + 0.53 * rock + 0.06 * sin(y * TAU * 9);
+    const lamina = detail ? 0.07 * sin(y * TAU * 39 + rock * 4) + 0.16 * (fbm2(u, y, 51, 2, 14) - 0.5) : 0;
+    const t = 0.42 * grain + 0.53 * rock + 0.06 * sin(y * TAU * 9) + lamina;
     const stone = red
       ? mix3([0.26, 0.069, 0.034], [0.83, 0.316, 0.115], t)
       : mix3([0.067, 0.079, 0.093], [0.33, 0.325, 0.284], t);
@@ -207,50 +217,60 @@ function strata(red) {
   };
 }
 
-function geology(red, spire = false) {
-  if (spire) {
-    crag(
-      [0, 0, 0],
-      0.77,
-      0.62,
-      2.44,
-      0,
-      13,
-      [
-        [0, 1.13],
-        [0.17, 1],
-        [0.32, 0.71, 0.03],
-        [0.37, 0.81, 0.04],
-        [0.41, 0.73, 0.05],
-        [0.63, 0.62, 0.15],
-        [0.73, 0.53, 0.12],
-        [0.77, 0.82, 0.18],
-        [0.91, 0.87, 0.16],
-        [1, 0.63, 0.09],
-      ],
-      12,
-    );
-    crag([-0.51, 0.11, 0], 0.49, 0.46, 1.42, 0.23, 37, [
-      [0, 1],
-      [0.32, 0.9],
-      [0.77, 0.71],
-      [0.91, 0.81],
-      [1, 0.53],
-    ]);
-    crag([0.32, -0.48, 0], 0.57, 0.37, 0.48, -0.3, 31, scree);
+// A hard cap steps out over soft sandstone. The much broader mesa shares
+// the bedding pattern but has offset buttresses and a split summit.
+const beds = [
+  [0, 1.19],
+  [0.09, 1.1],
+  [0.18, 0.91],
+  [0.21, 0.88],
+  [0.23, 0.97],
+  [0.28, 0.93],
+  [0.32, 0.77, 0.03],
+  [0.51, 0.72, 0.07],
+  [0.54, 0.65, 0.08],
+  [0.57, 0.78, 0.08],
+  [0.63, 0.75, 0.07],
+  [0.67, 0.63, 0.09],
+  [0.79, 0.58, 0.12],
+  [0.82, 0.72, 0.1],
+  [0.88, 0.73, 0.08],
+  [0.92, 0.65, 0.08],
+  [0.95, 0.72, 0.07],
+  [1, 0.57, 0.08],
+];
+const slab = [
+  [0, 1],
+  [0.17, 1.06],
+  [0.28, 0.88, 0.02],
+  [0.35, 0.94, 0.03],
+  [0.54, 0.88, 0.08],
+  [0.59, 0.71, 0.11],
+  [0.64, 0.77, 0.11],
+  [0.83, 0.72, 0.14],
+  [0.93, 0.67, 0.16],
+  [1, 0.46, 0.19],
+];
+function geology(red, form = 'boulder') {
+  if (form === 'butte') {
+    crag([0, 0, 0], 3.39, 2.67, 6.2, -0.19, 43, slab, 24);
+    crag([-1.88, 0.46, 0], 1.67, 2.1, 5.56, 0.51, 51, beds, 16);
+    crag([1.77, 1.05, 0], 1.47, 1.25, 4.72, 0.44, 63, slab, 14);
+    crag([-0.33, 1.94, 0], 1.18, 1.12, 3.44, -0.14, 67, slab, 12);
+    crag([2.21, -1.31, 0], 1.37, 1.58, 2.61, -0.3, 39, slab, 12);
+  } else if (form === 'spire') {
+    crag([0, 0, 0], 0.77, 0.62, 2.44, 0, 13, beds, 20);
+    crag([-0.51, 0.11, 0], 0.49, 0.46, 1.55, 0.23, 37, slab, 14);
+    crag([0.32, -0.48, 0], 0.57, 0.37, 0.61, -0.3, 31, slab, 12);
+    crag([0.28, 0.4, 0], 0.29, 0.27, 1.03, -0.2, 27, slab, 12);
   } else {
-    crag([0, 0, 0], 0.92, 0.71, 1.12, 0.22, 33, [
-      [0, 1],
-      [0.36, 1.03],
-      [0.51, 0.85],
-      [0.59, 0.92],
-      [0.87, 0.76, 0.14],
-      [1, 0.48, 0.18],
-    ]);
-    crag([-0.63, -0.25, 0], 0.49, 0.38, 0.73, 0.48, 71, scree);
-    crag([0.57, -0.47, 0], 0.39, 0.29, 0.34, -0.54, 6, scree);
+    crag([0, 0, 0], 0.92, 0.71, 1.12, 0.22, 33, slab, 20);
+    crag([-0.63, -0.25, 0], 0.49, 0.38, 0.73, 0.48, 71, slab, 14);
+    crag([0.57, -0.47, 0], 0.39, 0.29, 0.34, -0.54, 6, slab, 12);
+    crag([-0.25, 0.46, 0], 0.47, 0.31, 0.68, -0.18, 25, slab, 12);
+    crag([0.59, 0.38, 0], 0.32, 0.25, 0.22, 0.54, 7, scree, 9);
   }
-  return [paintMaterial(red ? 'Ochre bluffs' : 'Lichen schist', 128, 128, strata(red), { bump: 2.2 })];
+  return [paintMaterial(red ? 'Ochre bluffs' : 'Lichen schist', 256, 256, strata(red, true), { bump: 1.56 })];
 }
 
 function hearth() {
@@ -277,7 +297,7 @@ function hearth() {
 
 function treePaint(arid) {
   const bark = arid
-    ? grain([0.032, 0.015, 0.008], [0.18, 0.082, 0.031], 91, true)
+    ? grain([0.144, 0.068, 0.022], [0.55, 0.319, 0.131], 91, true)
     : grain([0.078, 0.024, 0.013], [0.356, 0.127, 0.039], 17, true);
   const low = arid ? [0.046, 0.082, 0.018] : [0.009, 0.051, 0.045];
   const high = arid ? [0.49, 0.52, 0.084] : [0.124, 0.355, 0.158];
@@ -357,54 +377,82 @@ function pine() {
 
 function acacia() {
   const crotch = [-0.16, 0.09, 1.46];
-  zone(0, () =>
+  const fork = [0.27, 0, 1.99];
+  zone(0, () => {
     g.tube(
       [
         [0, 0, 0],
-        [0, 0, 0.31],
-        [-0.24, 0.04, 0.89],
+        [0, 0, 0.24],
+        [-0.15, 0.06, 0.55],
+        [-0.34, 0.08, 0.81],
+        [-0.39, -0.03, 1.17],
         crotch,
-        [0.27, 0, 1.99],
+        [0.18, 0.16, 1.7],
+        fork,
+        [0.52, 0.21, 2.31],
         [0.38, 0.21, 2.59],
         [0.06, 0.43, 3.38],
       ],
-      [0.39, 0.29, 0.237, 0.222, 0.184, 0.126, 0.05],
+      [0.44, 0.31, 0.23, 0.26, 0.21, 0.255, 0.19, 0.21, 0.138, 0.112, 0.05],
       11,
-    ),
-  );
-  for (let i = 0; i < 7; ++i) {
+    );
+    g.blob([-0.49, 0.03, 0.94], [0.17, 0.23, 0.19], 8, 5, 0, { noise: 0.3 });
+    g.blob([-0.13, 0.24, 1.5], [0.21, 0.16, 0.17], 8, 5, 0, { noise: 0.36 });
+    for (let i = 0; i < 5; i++) {
+      const a = (i * TAU) / 5;
+      g.tube([[0, 0, 0.4], radial(a, 0.36, 0.19), radial(a + 0.18, 0.72, 0.046)], [0.15, 0.115, 0.035], 7);
+    }
+  });
+  for (let i = 0; i < 8; ++i) {
     const a = i * 2.4,
-      r = 1.4 + 0.66 * rnd(i, 4),
-      z = 2.86 + 0.56 * rnd(i, 5);
+      r = 1.35 + 0.83 * rnd(i, 4),
+      z = 2.74 + 0.74 * rnd(i, 5);
     const joint = radial(a + 0.23, 0.61 * r, z - 0.66);
     const crown = radial(a, r, z);
     zone(0, () => {
       g.tube(
-        [i % 2 ? crotch : [0.27, 0, 1.99], radial(a, 0.73, 2.17), joint, crown],
-        [0.15, 0.126, 0.107, 0.048],
+        [
+          i % 2 ? crotch : fork,
+          radial(a + 0.1, 0.65, i % 2 ? 1.75 : 2.12),
+          joint,
+          radial(a + 0.07, r * 0.72, z - 0.38),
+          radial(a + 0.1, r * 0.91, z - 0.29),
+          crown,
+        ],
+        [0.15, 0.118, 0.126, 0.083, 0.069, 0.038],
         8,
       );
       g.tube(
-        [joint, radial(a - 0.24, r * 0.79, z - 0.44), radial(a - 0.42, r, z + 0.03)],
-        [0.08, 0.057, 0.029],
+        [
+          joint,
+          radial(a - 0.06, r * 0.79, z - 0.44),
+          radial(a - 0.28, r * 0.82, z - 0.37),
+          radial(a - 0.34, r, z),
+        ],
+        [0.08, 0.057, 0.043, 0.024],
         6,
       );
     });
-    for (let k = 0; k < 5; ++k) {
-      const center = add(crown, radial(k * 2.4, k === 0 ? 0 : 0.69, z * 0.04 - 0.28 * rnd(i, k)));
+    // Each umbrella has one dense centre, then increasingly small sprays.
+    for (let k = 0; k < 9; ++k) {
+      const h = rnd(i, k + 21);
+      const size = k === 0 ? 1.14 : 0.38 + 0.41 * h;
+      const center = add(crown, radial(k * 2.4 + a, k === 0 ? 0 : 0.54 + 0.52 * rnd(i, k + 15), 0.37 * h - 0.24));
       zone(1 + (k % 3), () =>
-        g.blob(center, [1.08, 0.88, 0.49], 9, 5, 0, {
-          basis: yawAxes(a + 0.33 * k),
-          noise: 0.36,
+        g.blob(center, [size, size * (0.61 + 0.29 * rnd(k, i)), 0.2 + size * 0.32], 8, 5, 0, {
+          basis: yawAxes(a + 0.73 * k),
+          noise: 0.56,
           seed: i * 11 + k,
-          zmax: z + 0.45,
         }),
       );
     }
   }
-  for (let i = 0; i < 6; ++i)
-    zone(3, () =>
-      g.blob(radial(2.4 * i, 0.78, 3.52), [1.23, 1.06, 0.49], 10, 5, 0, { noise: 0.37, seed: i, zmax: 3.97 }),
+  for (let i = 0; i < 9; ++i)
+    zone(2 + (i % 2), () =>
+      g.blob(radial(2.4 * i, 0.39 + 0.72 * rnd(i, 71), 3.42 + 0.19 * rnd(i, 9)), [0.78, 0.73, 0.39], 8, 5, 0, {
+        noise: 0.53,
+        seed: i,
+      }),
     );
   return treePaint(true);
 }
@@ -456,7 +504,8 @@ const builders = {
   pier_planks: pier,
   hearth_stones: hearth,
   boulder_coastal_v2: () => geology(false),
-  hoodoo_redrock_v2: () => geology(true, true),
+  hoodoo_redrock_v2: () => geology(true, 'spire'),
+  butte_redrock_v2: () => geology(true, 'butte'),
   boulder_redrock_v2: () => geology(true),
   tree_pine_full: pine,
   tree_acacia_full: acacia,
