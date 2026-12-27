@@ -1,0 +1,1231 @@
+// The static `myaku.*` operation catalog: what `search` and `describe` answer from, and the three
+// tools every MCP client loads up front.
+//
+// Conventions shared by every entry:
+// - A plain parameter is positional. A dotted one (`opts.slop`) is a key of that table argument.
+// - A return field with `required: false` can be nil. `trials[].score` is a key of each row in `trials`.
+// - 64-bit hashes are decimal strings, because a Lua number holds only 53 exact bits. Ticks, revisions
+//   and checkpoint ids go through `unsigned_value`, so they are integers up to 2^53 - 1 and decimal
+//   strings above it.
+// - `execute` returns one Lua value, so an example returns several facts as one named table.
+namespace codemode
+
+@derive(std.Json, Eq, Show)
+pub struct FieldSpec {
+    pub name: str
+    pub type_name: str
+    pub required: bool
+    pub default_val: Option<str>
+    pub description: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReturnShape {
+    pub type_name: str
+    pub fields: Vec<FieldSpec>
+    pub summary: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ErrorHint {
+    pub code: str
+    pub when: str
+    pub recovery: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OpSpec {
+    pub path: str
+    pub ns: str
+    pub name: str
+    pub summary: str
+    pub params: Vec<FieldSpec>
+    pub return_shape: ReturnShape
+    pub mutates_world: bool
+    pub requires_write: bool
+    /// Renders charged against the per-`execute` GPU budget. `record_clip` has its own cap.
+    pub gpu_render_cost: u64
+    /// `structural`, `observed` or `causal`.
+    pub evidence_level: str
+    pub tags: Vec<str>
+    pub error_hints: Vec<ErrorHint>
+    pub examples: Vec<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SearchMatch {
+    pub path: str
+    pub ns: str
+    pub summary: str
+    pub score: u64
+    pub mutates_world: bool
+    pub requires_write: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SearchResult {
+    pub query: str
+    /// Size of the whole catalog, whatever the filter and limit.
+    pub total_ops: u64
+    pub matches: Vec<SearchMatch>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DescribeResult {
+    pub ops: Vec<OpSpec>
+    pub not_found: Vec<str>
+    pub suggestions: Vec<str>
+    /// Paths past `MAX_DESCRIBE_PATHS`, which were not looked up.
+    pub ignored_paths: u64 = 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct McpToolSpec {
+    pub name: str
+    pub title: str
+    pub description: str
+    pub input_schema_json: str
+    pub read_only: bool
+    pub destructive: bool
+    pub idempotent: bool
+}
+
+/// What an operation may change. World edits are undone by the transaction; disk writes are gated.
+@derive(Copy, Eq)
+priv enum OpEffect { Read, World, Disk }
+
+priv fn spec_req(name: str, type_name: str, description: str) -> FieldSpec {
+    FieldSpec { name: name.clone(), type_name: type_name.clone(), required: true, default_val: .None, description: description.clone() }
+}
+
+/// An optional argument with no fixed default, or a return field that can be nil.
+priv fn spec_maybe(name: str, type_name: str, description: str) -> FieldSpec {
+    FieldSpec { required: false, ..spec_req(name, type_name, description) }
+}
+
+/// A tick, revision or id as `unsigned_value` writes it.
+priv fn spec_u64(name: str, description: str) -> FieldSpec { spec_req(name, "integer|string", description) }
+
+priv fn FieldSpec.with_default(move f: FieldSpec, value: str) -> FieldSpec {
+    FieldSpec { default_val: .Some(value.clone()), ..f }
+}
+
+priv fn spec_returns(type_name: str, summary: str, move fields: Vec<FieldSpec>) -> ReturnShape {
+    ReturnShape { type_name: type_name.clone(), fields, summary: summary.clone() }
+}
+
+priv fn spec_hint(code: str, when: str, recovery: str) -> ErrorHint {
+    ErrorHint { code: code.clone(), when: when.clone(), recovery: recovery.clone() }
+}
+
+priv fn spec_op(
+    path: str
+    effect: OpEffect
+    evidence: core.EvidenceLevel
+    gpu: u64
+    summary: str
+    tags: str
+    move params: Vec<FieldSpec>
+    move returns: ReturnShape
+    move errors: Vec<ErrorHint>
+    move examples: Vec<str>
+) -> OpSpec {
+    let parts = path.split(".")
+    OpSpec {
+        path: "myaku.$path", ns: "myaku.${parts[0]}", name: parts[1].clone(), summary: summary.clone()
+        params, return_shape: returns
+        mutates_world: effect == .World, requires_write: effect == .Disk, gpu_render_cost: gpu
+        evidence_level: std.text.lower(evidence.label()), tags: tags.split(" ")
+        error_hints: errors, examples
+    }
+}
+
+/// What Lua can return from a callback and JSON can hold.
+priv const ANY_JSON_TYPE: str = "object|array|string|number|boolean|null"
+
+priv fn unknown_entity_hint() -> ErrorHint {
+    spec_hint("unknown_entity", "No entity has that id.", "List ids with myaku.scene.entities() and retry with an exact match.")
+}
+
+priv fn revision_hint() -> ErrorHint {
+    spec_hint("revision_conflict", "The scene moved past the execute call's base_revision.", "Read myaku.sim.meta().revision, review the new state, then run again with that base_revision.")
+}
+
+priv fn writes_hint() -> ErrorHint {
+    spec_hint("writes_disabled", "The server lacks --allow-writes, or the call did not pass commit = true and dry_run = false.", "Review the staged result, then rerun with commit = true and dry_run = false on a server started with --allow-writes.")
+}
+
+priv fn checkpoint_hint() -> ErrorHint {
+    spec_hint("invalid_checkpoint", "The value is not a checkpoint taken during this execute call.", "Call myaku.sim.checkpoint() in the same script and pass its result unchanged.")
+}
+
+priv fn restore_mismatch_hint() -> ErrorHint {
+    spec_hint("restore_mismatch", "The restored world does not hash to the checkpoint's state_hash. pcall cannot catch this; the whole call ends.", "Check rollback_verified in the result. If it is false, stop editing and load the scene again; otherwise retry from a new checkpoint.")
+}
+
+priv fn gpu_hint() -> ErrorHint {
+    spec_hint("gpu_render_limit_exceeded", "This execute call already spent its 8 renders.", "Measure with CPU operations first, then render only the winning setup.")
+}
+
+priv fn nan_hint() -> ErrorHint {
+    spec_hint("nan_hdr_readback", "The HDR frame holds NaN pixels, so the call was rolled back.", "Undo the last light or presentation edit, or restore a checkpoint, then render again.")
+}
+
+priv fn path_hint() -> ErrorHint {
+    spec_hint("invalid_path", "The path is absolute, contains .., or leaves the workspace.", "Pass a workspace-relative path with forward slashes, such as scenes/sandbox3d.json.")
+}
+
+priv fn shot_hint() -> ErrorHint {
+    spec_hint("unknown_artifact", "The value is not a shot from this session, or the artifact was evicted.", "Take the image again with myaku.render.shot() and pass its result.")
+}
+
+priv fn edit_receipt(summary: str) -> ReturnShape {
+    spec_returns("object", summary, [
+        spec_req("applied", "boolean", "Whether the live world changed.")
+        spec_u64("base_revision", "Revision the edit started from.")
+        spec_u64("new_revision", "Revision after the edit.")
+        spec_req("changes", "array<object>", "One { path, before, after } per changed field, all strings.")
+        spec_req("summary", "string", "One-line account of the edit.")
+    ])
+}
+
+priv fn check_fields() -> Vec<FieldSpec> {
+    [
+        spec_req("passed", "boolean", "True when no check failed.")
+        spec_req("checks", "array<object>", "Each { level, status, subject, detail }; status is PASS, WARN or FAIL.")
+    ]
+}
+
+priv fn shot_fields() -> Vec<FieldSpec> {
+    [
+        spec_req("uri", "string", "myaku://artifacts/... of the PNG, also returned as a ResourceLink.")
+        spec_req("width", "integer", "Pixels.")
+        spec_req("height", "integer", "Pixels.")
+        spec_u64("tick", "Simulation tick shown.")
+    ]
+}
+
+priv fn push_scene_ops(mut out: Vec<OpSpec>) {
+    out.push(spec_op("scene.load", .World, .Structural, 0
+        "Replace the world with a scene file, at tick 0."
+        "open file json level map start"
+        [
+            spec_req("path", "string", "Workspace-relative scene JSON.")
+        ]
+        spec_returns("object", "The loaded scene.", [
+            spec_req("name", "string", "Authored scene name.")
+            spec_req("dimension", "string", "2d or 3d.")
+            spec_req("entity_count", "integer", "Entities spawned.")
+            spec_u64("revision", "Scene revision.")
+            spec_req("state_hash", "string", "World hash at tick 0.")
+        ])
+        [path_hint(), spec_hint("scene_invalid", "The JSON does not parse or breaks a scene rule.", "Fix the field named in the message, then load again.")]
+        ["local s = myaku.scene.load('scenes/physics_diorama3d.json')\nreturn { name = s.name, entities = s.entity_count }"]
+    ))
+    out.push(spec_op("scene.entities", .Read, .Observed, 0
+        "List every entity with its kind, shape and current position."
+        "list ids objects bodies find all"
+        []
+        spec_returns("array<object>", "One row per entity, in scene order.", [
+            spec_req("id", "string", "Authored id, the key other operations take.")
+            spec_req("kind", "string", "dynamic, static or kinematic.")
+            spec_req("shape", "string", "Collider shape, such as box or sphere.")
+            spec_req("surface_id", "string", "Unified surface.")
+            spec_req("x", "number", "World metres.")
+            spec_req("y", "number", "World metres.")
+            spec_req("z", "number", "World metres; 0 in 2D.")
+        ])
+        [spec_hint("no_scene", "No scene is loaded.", "Call myaku.scene.load(path) first.")]
+        ["local ids = {}\nfor _, e in ipairs(myaku.scene.entities()) do\n  if e.kind == 'dynamic' then ids[#ids + 1] = e.id end\nend\nreturn ids"]
+    ))
+    out.push(spec_op("scene.inspect", .Read, .Observed, 0
+        "Read one entity's live state and where each authored field came from."
+        "get state entity transform velocity mass provenance prefab properties"
+        [
+            spec_req("id", "string", "Entity id.")
+        ]
+        spec_returns("object", "Live pose, velocity and field provenance.", [
+            spec_req("id", "string", "Entity id.")
+            spec_req("kind", "string", "dynamic, static or kinematic.")
+            spec_req("position", "object", "{ x, y, z } in metres.")
+            spec_req("rotation", "object", "Quaternion { x, y, z, w }.")
+            spec_req("velocity", "object", "{ x, y, z } in m/s.")
+            spec_req("mass", "number", "Kilograms; 0 when static.")
+            spec_req("awake", "boolean", "False once the body sleeps.")
+            spec_req("fields", "array<object>", "Each { field, value, source, prefab_default }.")
+        ])
+        [unknown_entity_hint()]
+        ["local e = myaku.scene.inspect('crate_baku_1')\nreturn { y = e.position.y, awake = e.awake }"]
+    ))
+    out.push(spec_op("scene.patch", .World, .Structural, 0
+        "Edit selected fields of one entity or spring and return the diff."
+        "edit modify update change set property"
+        [
+            spec_req("id", "string", "Entity or spring id.")
+            spec_req("fields", "object", "Only the fields to change. 3D: x, y, z, mass, friction, restitution, surface_id, mesh_path. 2D: x, y, angle, mass, friction, restitution, surface, color_hex. Spring: spring_stiffness, spring_damping, rest_length.")
+        ]
+        edit_receipt("What changed.")
+        [unknown_entity_hint(), spec_hint("invalid_patch", "A field is not patchable, or its value is out of range.", "Use only the listed fields, with finite numbers and mass > 0 on a dynamic body."), revision_hint()]
+        ["local r = myaku.scene.patch('crate_baku_1', { mass = 2, friction = 0.8 })\nreturn r.summary"]
+    ))
+    out.push(spec_op("scene.set_light", .World, .Structural, 0
+        "Change the sun, or one authored light."
+        "sun lighting exposure shadow lamp intensity direction color"
+        [
+            spec_maybe("opts.id", "string", "Authored light id, or sun.").with_default("sun")
+            spec_maybe("opts.direction", "object", "{ x, y, z } from the light toward the scene; not all zero.")
+            spec_maybe("opts.color", "array<number>", "Linear r, g, b.")
+            spec_maybe("opts.intensity", "number", "At least 0.")
+        ]
+        edit_receipt("What changed.")
+        [spec_hint("unknown_light", "No authored light has that id.", "Omit id to edit the sun, or use an id from the scene's lights list."), spec_hint("invalid_light", "The direction is zero, or a value is negative or not finite.", "Pass a nonzero direction and an intensity of at least 0.")]
+        ["myaku.scene.set_light({ direction = { x = 0.4, y = -0.8, z = -0.4 }, intensity = 3.2 })\nreturn myaku.render.shot({ width = 640, height = 360 })"]
+    ))
+    out.push(spec_op("scene.set_presentation", .World, .Structural, 0
+        "Change tone mapping, fog, outlines, sky or camera lens."
+        "tone tonemap lut exposure bloom fog sky camera fov style look outline"
+        [
+            spec_maybe("opts.tone_map", "string", "agx, khronos_neutral or filmic.")
+            spec_maybe("opts.outlines", "boolean", "Ink outlines.")
+            spec_maybe("opts.pcss", "boolean", "Contact-hardening shadows.")
+            spec_maybe("opts.ibl_strength", "number", "Sky light multiplier.")
+            spec_maybe("opts.fog_color", "array<number>", "Linear r, g, b.")
+            spec_maybe("opts.fog_height_falloff", "number", "Per metre.")
+            spec_maybe("opts.camera_fov_deg", "number", "Vertical field of view.")
+        ]
+        edit_receipt("What changed.")
+        [spec_hint("invalid_presentation", "A key is unsupported, tone_map is not one of the three names, or a value is out of range.", "Pass only the listed keys. The message names the rejected one.")]
+        ["local r = myaku.scene.set_presentation({ tone_map = 'khronos_neutral', ibl_strength = 0.6 })\nreturn r.changes"]
+    ))
+    out.push(spec_op("scene.validate", .Read, .Structural, 0
+        "Check the current scene for broken references and illegal values."
+        "check lint verify errors schema"
+        []
+        spec_returns("object", "Every rule checked.", check_fields())
+        [spec_hint("no_scene", "No scene is loaded.", "Call myaku.scene.load(path) first.")]
+        ["local r = myaku.scene.validate()\nif not r.passed then return r.checks end\nreturn 'ok'"]
+    ))
+    out.push(spec_op("scene.save", .Disk, .Structural, 0
+        "Write the authored scene, with its patches, to a file."
+        "write export persist file store commit"
+        [
+            spec_req("path", "string", "Workspace-relative scene JSON. Settled physics state is not saved.")
+        ]
+        spec_returns("object", "The file written.", [
+            spec_req("path", "string", "Path written.")
+            spec_req("bytes", "integer", "File size.")
+            spec_u64("revision", "Revision saved.")
+            spec_req("replaced", "boolean", "Whether a file was overwritten.")
+        ])
+        [writes_hint(), path_hint(), revision_hint()]
+        ["myaku.scene.patch('spring_bob', { mass = 1.5 })\nassert(myaku.scene.validate().passed, 'scene is invalid')\nreturn myaku.scene.save('scenes/sandbox3d_tuned.json')"]
+    ))
+    out.push(spec_op("scene.reload", .World, .Structural, 0
+        "Read the current scene file again, dropping unsaved patches."
+        "refresh revert reset discard reopen"
+        []
+        spec_returns("object", "The reloaded scene.", [
+            spec_req("changed", "boolean", "Whether the file or the live scene differed.")
+            spec_u64("revision", "Scene revision after the reload.")
+            spec_req("state_hash", "string", "World hash at tick 0.")
+            spec_req("changes", "array<object>", "One { path, before, after } per field, all strings.")
+        ])
+        [spec_hint("scene_invalid", "The file on disk no longer parses or breaks a scene rule.", "Fix the field named in the message. The previous world is kept.")]
+        ["local r = myaku.scene.reload()\nreturn { changed = r.changed, changes = r.changes }"]
+    ))
+}
+
+priv fn push_sim_ops(mut out: Vec<OpSpec>) {
+    out.push(spec_op("sim.meta", .Read, .Observed, 0
+        "Read the tick, tick rate, seed, revision and entity count."
+        "status info time tick version seed"
+        []
+        spec_returns("object", "Session identity.", [
+            spec_req("scene", "string", "Workspace-relative scene path.")
+            spec_req("dimension", "string", "2d or 3d.")
+            spec_u64("tick", "Current tick.")
+            spec_req("tick_rate", "integer", "Ticks per second.")
+            spec_req("seed", "string", "World seed, in decimal.")
+            spec_u64("revision", "Scene revision, the value for base_revision.")
+            spec_req("entity_count", "integer", "Live entities.")
+        ])
+        [spec_hint("no_scene", "No scene is loaded.", "Call myaku.scene.load(path) first.")]
+        ["local m = myaku.sim.meta()\nreturn { seconds = m.tick / m.tick_rate, revision = m.revision }"]
+    ))
+    out.push(spec_op("sim.step", .World, .Observed, 0
+        "Advance the simulation by fixed ticks."
+        "advance run simulate tick play forward time settle"
+        [
+            spec_maybe("ticks", "integer", "Fixed ticks, 1 to 100000.").with_default("1")
+        ]
+        spec_returns("object", "Where the world ended up.", [
+            spec_u64("tick", "Tick after stepping.")
+            spec_req("state_hash", "string", "World hash after stepping.")
+            spec_req("awake", "integer", "Bodies still moving.")
+            spec_req("events", "integer", "Typed events emitted.")
+        ])
+        [spec_hint("invalid_ticks", "ticks is not a whole number from 1 to 100000.", "Convert seconds with seconds * myaku.sim.meta().tick_rate, and split longer runs.")]
+        ["local s = myaku.sim.step(240)\nreturn s.awake == 0 and 'settled' or 'still moving'"]
+    ))
+    out.push(spec_op("sim.checkpoint", .Read, .Observed, 0
+        "Capture the whole world so restore can return to it exactly."
+        "snapshot rollback undo save fork branch"
+        []
+        spec_returns("object", "A handle valid until this execute call ends.", [
+            spec_u64("id", "Handle id.")
+            spec_u64("tick", "Tick captured.")
+            spec_u64("revision", "Scene revision captured.")
+            spec_req("state_hash", "string", "World hash captured.")
+        ])
+        [spec_hint("host_call_limit_exceeded", "The execute call made more than 64 host calls.", "Take one checkpoint before a loop and reuse it, or let myaku.sim.sweep manage it.")]
+        ["local base = myaku.sim.checkpoint()\nmyaku.sim.step(60)\nmyaku.sim.restore(base)\nreturn myaku.sim.hash() == base.state_hash"]
+    ))
+    out.push(spec_op("sim.restore", .World, .Observed, 0
+        "Return the world, bit for bit, to a checkpoint."
+        "rollback undo revert reset back"
+        [
+            spec_req("cp", "object", "Handle from myaku.sim.checkpoint().")
+        ]
+        spec_returns("string", "The restored world's hash.", [
+            spec_req("state_hash", "string", "The returned string itself; equals cp.state_hash.")
+        ])
+        [checkpoint_hint(), restore_mismatch_hint()]
+        ["local base = myaku.sim.checkpoint()\nmyaku.scene.patch('crate_baku_1', { mass = 50 })\nmyaku.sim.step(120)\nlocal y = myaku.scene.inspect('crate_baku_1').position.y\nmyaku.sim.restore(base)\nreturn y"]
+    ))
+    out.push(spec_op("sim.hash", .Read, .Observed, 0
+        "Hash the full simulation state."
+        "fingerprint determinism digest equal identical"
+        []
+        spec_returns("string", "64-bit state hash in decimal.", [
+            spec_req("state_hash", "string", "The returned string itself. Compare with ==; do not call tonumber on it.")
+        ])
+        [spec_hint("no_scene", "No scene is loaded.", "Call myaku.scene.load(path) first.")]
+        ["local before = myaku.sim.hash()\nmyaku.sim.step(1)\nreturn before ~= myaku.sim.hash()"]
+    ))
+    out.push(spec_op("sim.replay", .World, .Observed, 0
+        "Restart the scene and play a recorded input tape to its end."
+        "tape input record playback reproduce determinism"
+        [
+            spec_req("tape", "object", "{ seed, total_ticks, actions }; each action is { tick, kind } plus that kind's fields.")
+        ]
+        spec_returns("object", "The replayed run.", [
+            spec_u64("ticks_run", "Ticks played.")
+            spec_req("state_hash", "string", "World hash at the end.")
+            spec_req("deterministic", "boolean", "Whether a second run hashed the same.")
+        ])
+        [spec_hint("invalid_tape", "The tape is malformed, or an action is past total_ticks.", "Sort actions by tick and keep every tick below total_ticks.")]
+        ["local r = myaku.sim.replay({ seed = 7, total_ticks = 120, actions = {} })\nassert(r.deterministic, 'replay diverged')\nreturn r.state_hash"]
+    ))
+    out.push(spec_op("sim.compare", .Read, .Observed, 0
+        "Diff two checkpoints: authored fields, state hashes and entity motion."
+        "diff ab difference delta before after"
+        [
+            spec_req("a", "object", "Baseline checkpoint.")
+            spec_req("b", "object", "Checkpoint to compare.")
+        ]
+        spec_returns("object", "Only what differs.", [
+            spec_req("identical", "boolean", "Whether the hashes match.")
+            spec_req("authored_diff", "array<object>", "One { path, before, after } per field, all strings.")
+            spec_req("entity_deltas", "array<object>", "Each { id, distance, speed_delta } in metres and m/s, furthest first.")
+            spec_req("hash_a", "string", "State hash of a.")
+            spec_req("hash_b", "string", "State hash of b.")
+        ])
+        [checkpoint_hint()]
+        ["local a = myaku.sim.checkpoint()\nmyaku.sim.step(120)\nlocal d = myaku.sim.compare(a, myaku.sim.checkpoint())\nreturn { identical = d.identical, furthest = d.entity_deltas[1] }"]
+    ))
+    out.push(spec_op("sim.expect", .Read, .Observed, 0
+        "Assert facts about the current tick. A failed one rolls back the whole execute call."
+        "assert test check verify require"
+        [
+            spec_req("assertions", "array<string>", "Rules: 'tick N', 'exists ID', 'min-count N', 'hash N', 'pos-within ID X Y Z RADIUS', 'speed-below ID MPS', 'no-temporal-defects'.")
+        ]
+        spec_returns("object", "Returned only when every rule holds.", [
+            spec_req("passed", "boolean", "Always true here.")
+            spec_u64("tick", "Tick checked.")
+            spec_req("results", "array<object>", "Each { rule, status, expected, actual }.")
+        ])
+        [spec_hint("expect_failed", "A rule did not hold, so the world was rolled back.", "Compare expected with actual in the trace. To test without aborting, read myaku.scene.inspect instead."), spec_hint("invalid_rule", "A rule does not parse.", "Use one listed rule per string, with units in metres and m/s.")]
+        ["myaku.sim.step(300)\nmyaku.sim.expect({ 'exists crate_baku_1', 'speed-below crate_baku_1 0.1' })\nreturn 'settled'"]
+    ))
+    out.push(spec_op("sim.sweep", .World, .Causal, 0
+        "Try candidates from one checkpoint, then keep the winner. Tunes physics or lighting in one call."
+        "tune grid ab optimize search trial experiment parameter best speculative"
+        [
+            spec_req("opts.candidates", "array<number|string|object>", "Values to try, in order. At least one, and none nil.")
+            spec_req("opts.each", "function", "function(candidate) that edits, steps and returns a measurement. The world is restored before each trial.")
+            spec_maybe("opts.valid", "function", "function(result) returning true to accept a trial. Default accepts all.")
+            spec_maybe("opts.pick", "string|function", "first, last, min, max, or function(result, best) returning true when result wins.").with_default("first")
+            spec_maybe("opts.score", "function", "function(result) returning the number min and max rank by. Default is result.score, else the candidate. A trial whose score is NaN or not a number cannot win.")
+            spec_maybe("opts.apply", "boolean", "Leave the world in the winner's end state. Otherwise restore the start.").with_default("false")
+        ]
+        spec_returns("object", "The winner and every trial.", [
+            spec_req("found", "boolean", "Whether a trial was accepted.")
+            spec_req("applied", "boolean", "Whether the winner is now live.")
+            spec_maybe("candidate", "number|string|object", "Winning candidate, when found.")
+            spec_maybe("result", ANY_JSON_TYPE, "What each returned for the winner. Absent if that was nil.")
+            spec_maybe("winner_index", "integer", "The winner's position in candidates, from 1.")
+            spec_maybe("hash", "string", "World hash after the winning trial.")
+            spec_req("trials", "array<object>", "One row per candidate, in order. Never empty.")
+            spec_req("trials[].index", "integer", "Position in candidates, from 1.")
+            spec_req("trials[].candidate", "number|string|object", "Value tried.")
+            spec_req("trials[].ok", "boolean", "False when each raised an error.")
+            spec_req("trials[].valid", "boolean", "Whether the trial was accepted.")
+            spec_req("trials[].hash", "string", "World hash after the trial.")
+            spec_maybe("trials[].score", "number", "Finite number used to rank an accepted trial.")
+            spec_maybe("trials[].result", ANY_JSON_TYPE, "What each returned. Absent if that was nil or each failed.")
+            spec_maybe("trials[].error", "string", "Why each failed, or why the score could not be ranked.")
+        ])
+        [
+            spec_hint("lua_error", "candidates is empty, each is not a function, or another option has the wrong type.", "Pass a non-empty candidates array and a function for each. The message names the bad option.")
+            spec_hint("host_call_limit_exceeded", "The trials made more than 64 host calls in total.", "Try fewer candidates, or make fewer calls inside each.")
+            spec_hint("step_limit_exceeded", "The script ran out of Lua steps.", "Raise max_steps, up to 2000000, or simplify each.")
+            restore_mismatch_hint()
+        ]
+        [
+            "local best = myaku.sim.sweep({\n  candidates = { 0.2, 0.4, 0.6, 0.8 },\n  each = function(friction)\n    myaku.scene.patch('block_t0_1', { friction = friction })\n    myaku.sim.step(240)\n    return myaku.physics.why_collapse()\n  end,\n  valid = function(r) return not r.found_anomaly end,\n  apply = true,\n})\nreturn { found = best.found, friction = best.candidate, hash = best.hash }"
+            "local best = myaku.sim.sweep({\n  candidates = { 1.5, 2.5, 3.5 },\n  each = function(sun)\n    myaku.scene.set_light({ intensity = sun })\n    local s = myaku.observe.luma_stats(myaku.render.shot({ width = 320, height = 180 }))\n    return { score = math.abs(s.p50 - 0.18) }\n  end,\n  pick = 'min',\n})\nreturn { intensity = best.candidate, error = best.result.score }"
+        ]
+    ))
+    out.push(spec_op("sim.random", .Read, .Structural, 0
+        "Draw a repeatable pseudo-random number, or an integer from a range."
+        "rng seed noise jitter sample integer range pick"
+        [
+            spec_maybe("m", "integer", "Alone, the upper bound of 1 to m. With n, the lower bound. Omit both for a fraction.")
+            spec_maybe("n", "integer", "Upper bound, included.")
+        ]
+        spec_returns("number", "Uniform in [0, 1), or a whole number from the range. The same seed gives the same sequence.", [
+            spec_req("value", "number", "The returned number itself.")
+        ])
+        [spec_hint("lua_error", "The range is empty, as in random(0) or random(5, 1), or there were more than two arguments.", "Pass m of at least 1, or m <= n. To pick from a list use list[myaku.sim.random(#list)]; a fractional key such as list[1.5] is not an error, it just reads nil.")]
+        ["local jitter = (myaku.sim.random() - 0.5) * 0.02\nreturn myaku.scene.patch('ball_steel_1', { x = jitter }).summary"]
+    ))
+}
+
+priv fn push_physics_ops(mut out: Vec<OpSpec>) {
+    out.push(spec_op("physics.why", .Read, .Causal, 0
+        "Explain which forces or contacts gave a body its current motion."
+        "cause explain reason force blame motion velocity"
+        [
+            spec_req("entity", "string", "Entity id.")
+            spec_maybe("field", "string", "velocity, position, angular_velocity or sleep.").with_default("velocity")
+            spec_maybe("opts.ticks", "integer", "Recent ticks to attribute.").with_default("60")
+        ]
+        spec_returns("object", "Causes, largest first.", [
+            spec_req("entity", "string", "Entity id.")
+            spec_req("field", "string", "Field explained.")
+            spec_req("causes", "array<object>", "Each { source, share, dv_x, dv_y, dv_z, first_tick, last_tick }; source is a label such as gravity or contact(3:1).")
+            spec_req("summary", "string", "One-line answer.")
+        ])
+        [unknown_entity_hint(), spec_hint("no_history", "No ticks have run since the scene loaded or was restored.", "Call myaku.sim.step(n) first, then ask again.")]
+        ["myaku.sim.step(90)\nlocal w = myaku.physics.why('crate_baku_1', 'velocity', { ticks = 30 })\nreturn { summary = w.summary, main_cause = w.causes[1] }"]
+    ))
+    out.push(spec_op("physics.why_collapse", .Read, .Causal, 0
+        "Find the first tick, body and contact that made a stack or tower fail."
+        "collapse topple fall unstable stack tower stability tip"
+        [
+            spec_maybe("opts.baseline", "object", "Checkpoint of a stable run to compare against. Default judges this run alone.")
+            spec_maybe("opts.slop", "number", "Penetration, in metres, that counts as normal.").with_default("0.02")
+        ]
+        spec_returns("object", "The collapse diagnosis.", [
+            spec_req("found_anomaly", "boolean", "False when the stack held.")
+            spec_u64("divergence_tick", "First bad tick, 0 when none.")
+            spec_maybe("first_falling_body", "string", "Entity id.")
+            spec_maybe("first_woken_body", "string", "Entity id.")
+            spec_maybe("first_feature_flip_pair", "array<string>", "Two entity ids whose contact changed feature.")
+            spec_req("dropped_impulse", "number", "Support impulse lost at that tick, in N s.")
+            spec_req("spike_penetration", "number", "Metres.")
+            spec_req("summary", "string", "One-line cause.")
+        ])
+        [spec_hint("no_history", "No ticks have run since the scene loaded or was restored.", "Step past the collapse with myaku.sim.step(240), then ask again."), checkpoint_hint()]
+        ["myaku.sim.step(240)\nlocal r = myaku.physics.why_collapse({ slop = 0.02 })\nreturn { stable = not r.found_anomaly, body = r.first_falling_body, tick = r.divergence_tick, summary = r.summary }"]
+    ))
+    out.push(spec_op("physics.impulses", .Read, .Observed, 0
+        "List the velocity changes the solver gave each body, by source."
+        "contact force ledger collision joint hit solver"
+        [
+            spec_maybe("opts.entity", "string", "Entity id. Default covers every body.")
+            spec_maybe("opts.ticks", "integer", "Recent ticks to read.").with_default("1")
+            spec_maybe("opts.limit", "integer", "Rows returned, 1 to 200.").with_default("20")
+        ]
+        spec_returns("array<object>", "Newest tick first, then largest change.", [
+            spec_u64("tick", "Tick applied.")
+            spec_req("entity", "string", "Body that changed.")
+            spec_req("source", "string", "Label such as gravity, contact(3:1) or spring(0:1).")
+            spec_req("dv", "object", "{ x, y, z } in m/s.")
+            spec_req("dw", "object", "{ x, y, z } in rad/s.")
+        ])
+        [unknown_entity_hint(), spec_hint("no_history", "No ticks have run since the scene loaded or was restored.", "Call myaku.sim.step(1) first, then ask again.")]
+        ["myaku.sim.step(30)\nlocal lift = {}\nfor n, i in ipairs(myaku.physics.impulses({ entity = 'spring_bob', ticks = 5 })) do\n  lift[n] = { tick = i.tick, source = i.source, dv_y = i.dv.y }\nend\nreturn lift"]
+    ))
+    out.push(spec_op("physics.raycast", .Read, .Observed, 0
+        "Find the first body a ray hits."
+        "ray pick line sight query distance ground"
+        [
+            spec_req("opts.origin", "object", "{ x, y, z } in metres.")
+            spec_req("opts.direction", "object", "{ x, y, z } of nonzero length.")
+            spec_maybe("opts.max_distance", "number", "Metres.").with_default("100")
+        ]
+        spec_returns("object", "The nearest hit. Sensors and bodies around the origin are ignored.", [
+            spec_req("hit", "boolean", "Whether the ray reached a body.")
+            spec_maybe("entity", "string", "Entity id.")
+            spec_maybe("distance", "number", "Metres.")
+            spec_maybe("point", "object", "{ x, y, z } in metres.")
+            spec_maybe("normal", "object", "Outward unit { x, y, z }.")
+        ])
+        [spec_hint("invalid_ray", "The direction is zero, or a number is not finite.", "Subtract two different points to get a direction.")]
+        ["local r = myaku.physics.raycast({ origin = { x = 0, y = 5, z = 0 }, direction = { x = 0, y = -1, z = 0 } })\nreturn r.hit and r.entity or 'nothing below'"]
+    ))
+}
+
+priv fn push_nav_ops(mut out: Vec<OpSpec>) {
+    out.push(spec_op("nav.path", .Read, .Structural, 0
+        "Find the cheapest walkable route between two points."
+        "route pathfind navigate walk astar waypoint navmesh"
+        [
+            spec_req("from", "object", "{ x, y, z } in metres.")
+            spec_req("to", "object", "{ x, y, z } in metres.")
+            spec_maybe("opts.agent_radius", "number", "Metres.").with_default("0.35")
+        ]
+        spec_returns("object", "The route, or why there is none.", [
+            spec_req("found", "boolean", "Whether a route exists.")
+            spec_req("points", "array<object>", "{ x, y, z } corners; empty when not found.")
+            spec_req("cost", "number", "Metres weighted by terrain; 0 when not found.")
+            spec_req("expanded_nodes", "integer", "Search effort.")
+            spec_maybe("reason", "string", "NavFail name, such as DoorLocked.")
+            spec_maybe("howto", "string", "Suggested fix.")
+        ])
+        [spec_hint("invalid_agent", "agent_radius is not a positive finite number.", "Use a radius from 0.2 to 2 metres."), spec_hint("no_navmesh", "The scene has no walkable static geometry.", "Load a scene with a floor, then check it with myaku.nav.audit().")]
+        ["local p = myaku.nav.path({ x = 0, y = 0, z = 0 }, { x = 6, y = 0, z = 3 }, { agent_radius = 0.35 })\nif not p.found then return { found = false, reason = p.reason, howto = p.howto } end\nreturn { found = true, corners = #p.points, cost = p.cost }"]
+    ))
+    out.push(spec_op("nav.why", .Read, .Observed, 0
+        "Explain why a route costs what it does, or where it is blocked."
+        "blocked unreachable door locked reason explain route stuck"
+        [
+            spec_req("route_or_target", "object", "A result of myaku.nav.path, or { from, to } with two { x, y, z } points.")
+        ]
+        spec_returns("object", "The route explained.", [
+            spec_req("found", "boolean", "Whether a route exists.")
+            spec_maybe("reason", "string", "NavFail name, such as ClearanceTooNarrow.")
+            spec_maybe("cell", "object", "{ x, row, layer } where the search stopped.")
+            spec_req("distance_cost", "number", "Cost from distance.")
+            spec_req("terrain_cost", "number", "Extra cost from terrain.")
+            spec_req("link_cost", "number", "Cost from jumps and other links.")
+            spec_maybe("howto", "string", "Suggested fix.")
+        ])
+        [spec_hint("invalid_route", "The table is neither a path result nor { from, to }.", "Pass the whole result of myaku.nav.path, not its points.")]
+        ["local w = myaku.nav.why({ from = { x = 0, y = 0, z = 0 }, to = { x = 6, y = 0, z = 3 } })\nreturn { found = w.found, reason = w.reason, howto = w.howto }"]
+    ))
+    out.push(spec_op("nav.audit", .Read, .Observed, 0
+        "Check that the walkable area is connected and up to date."
+        "navmesh reachability island check walkable coverage"
+        [
+            spec_maybe("opts.spawn", "object", "{ x, y, z } agents start from. Default is the scene's spawn.")
+            spec_maybe("opts.agent_radius", "number", "Metres.").with_default("0.35")
+        ]
+        spec_returns("object", "Reachability, dirty tiles, seams and links.", check_fields())
+        [spec_hint("off_nav_start", "The spawn is not on walkable ground.", "Find the floor below it with myaku.physics.raycast and pass that point.")]
+        ["local a = myaku.nav.audit({ spawn = { x = 0, y = 0, z = 0 } })\nreturn { passed = a.passed, checks = a.checks }"]
+    ))
+    out.push(spec_op("nav.obstacles", .Read, .Observed, 0
+        "List the doors and moving bodies that currently block navigation."
+        "obstacle door blocked dynamic gate barrier"
+        [
+            spec_maybe("opts.near", "object", "{ x, y, z } to sort by distance from.")
+            spec_maybe("opts.limit", "integer", "Rows returned, 1 to 200.").with_default("50")
+        ]
+        spec_returns("array<object>", "One row per obstacle.", [
+            spec_req("id", "string", "Entity id.")
+            spec_req("kind", "string", "door, body or blocked.")
+            spec_req("locked", "boolean", "True for a locked door.")
+            spec_req("position", "object", "{ x, y, z } in metres.")
+            spec_req("radius", "number", "Blocked radius in metres.")
+        ])
+        [spec_hint("no_navmesh", "The scene has no walkable static geometry.", "Load a scene with a floor, then check it with myaku.nav.audit().")]
+        ["for _, o in ipairs(myaku.nav.obstacles()) do\n  if o.locked then return { id = o.id, position = o.position } end\nend\nreturn 'no locked doors'"]
+    ))
+}
+
+priv fn push_observe_ops(mut out: Vec<OpSpec>) {
+    out.push(spec_op("observe.visibility", .Read, .Observed, 1
+        "Report which entities the camera sees, from a 128x72 object-id pass."
+        "visible hidden occluded offscreen framing camera seen coverage"
+        [
+            spec_maybe("opts.expect", "array<string>", "Entity ids that must be visible.")
+        ]
+        spec_returns("object", "On-screen coverage. No image is returned.", [
+            spec_req("passed", "boolean", "Whether every expected entity is visible.")
+            spec_req("entities", "array<object>", "Each { id, coverage_pct, clipped_edge, occluded, occluder }.")
+            spec_req("missing", "array<string>", "Expected ids not on screen.")
+            spec_req("background_pct", "number", "Share of the frame showing no entity.")
+        ])
+        [unknown_entity_hint(), gpu_hint()]
+        ["local v = myaku.observe.visibility({ expect = { 'block_t4_2', 'marble_chute' } })\nreturn { passed = v.passed, missing = v.missing }"]
+    ))
+    out.push(spec_op("observe.temporal", .Read, .Observed, 0
+        "Run ahead and report foot slip, pops, teleports and jitter."
+        "slip foot motion pop flicker jitter animation glitch teleport"
+        [
+            spec_maybe("opts.ticks", "integer", "Ticks to run and watch. The world is restored afterwards.").with_default("120")
+            spec_maybe("opts.entity", "string", "Entity id. Default watches every entity.")
+            spec_maybe("opts.slip_threshold", "number", "Metres a planted foot may drift per tick.").with_default("0.02")
+        ]
+        spec_returns("object", "Motion defects found.", [
+            spec_req("passed", "boolean", "True when no defect was found.")
+            spec_req("ticks", "integer", "Ticks watched.")
+            spec_req("findings", "array<object>", "Each { kind, entity, tick, magnitude, evidence, detail }; kind is a label such as foot-slip.")
+            spec_req("max_slip", "number", "Largest planted-foot drift, in metres.")
+        ])
+        [unknown_entity_hint(), spec_hint("invalid_ticks", "ticks is not a whole number from 1 to 100000.", "Use a short window, such as two gait cycles.")]
+        ["local t = myaku.observe.temporal({ ticks = 180 })\nreturn { passed = t.passed, max_slip = t.max_slip, worst = t.findings[1] }"]
+    ))
+    out.push(spec_op("observe.luma_stats", .Read, .Observed, 0
+        "Measure a shot's brightness, contrast and clipping."
+        "brightness exposure histogram contrast dark bright luminance"
+        [
+            spec_req("shot", "object|string", "Result of myaku.render.shot, or its uri.")
+        ]
+        spec_returns("object", "Linear luminance, 0 to 1.", [
+            spec_req("p05", "number", "5th percentile.")
+            spec_req("p50", "number", "Median.")
+            spec_req("p95", "number", "95th percentile.")
+            spec_req("mean", "number", "Mean.")
+            spec_req("crushed_black_pct", "number", "Percent of pixels at black.")
+            spec_req("clipped_white_pct", "number", "Percent of pixels at white.")
+            spec_req("dynamic_range_stops", "number", "log2 of p95 over p05.")
+        ])
+        [shot_hint()]
+        ["local s = myaku.observe.luma_stats(myaku.render.shot())\nreturn { median = s.p50, clipped = s.clipped_white_pct }"]
+    ))
+    out.push(spec_op("observe.diff_frames", .Read, .Observed, 0
+        "Compare two shots pixel by pixel."
+        "compare image regression difference rmse pixel"
+        [
+            spec_req("a", "object|string", "Baseline shot, or its uri.")
+            spec_req("b", "object|string", "Shot to compare, or its uri.")
+        ]
+        spec_returns("object", "Pixel difference.", [
+            spec_req("identical", "boolean", "Whether every pixel matches.")
+            spec_req("passed", "boolean", "Whether the change is within look tolerances.")
+            spec_req("rmse", "number", "Per-channel error in 8-bit steps.")
+            spec_req("max_channel_diff", "integer", "0 to 255.")
+            spec_req("differing_pixels", "integer", "Pixels that changed.")
+            spec_req("mean_luma_delta", "number", "Mean of b minus mean of a.")
+        ])
+        [shot_hint(), spec_hint("size_mismatch", "The shots differ in width or height.", "Render both with the same width and height.")]
+        ["local a = myaku.render.shot()\nmyaku.scene.set_light({ intensity = 4 })\nlocal d = myaku.observe.diff_frames(a, myaku.render.shot())\nreturn { rmse = d.rmse, luma_delta = d.mean_luma_delta }"]
+    ))
+}
+
+priv fn push_render_ops(mut out: Vec<OpSpec>) {
+    let shot = shot_fields()
+    shot.append_move([
+        spec_req("mean_luma", "number", "Mean linear luminance.")
+        spec_req("clipped_white_pct", "number", "Percent of pixels at white.")
+    ])
+    out.push(spec_op("render.shot", .Read, .Observed, 1
+        "Render the current tick to a PNG and return a link with its metrics."
+        "screenshot image png frame picture capture see view photo"
+        [
+            spec_maybe("opts.width", "integer", "Pixels, 64 to 3840.").with_default("1280")
+            spec_maybe("opts.height", "integer", "Pixels, 64 to 2160.").with_default("720")
+            spec_maybe("opts.inline", "boolean", "Also attach the PNG, if small enough. Costs image tokens.").with_default("false")
+        ]
+        spec_returns("object", "Artifact link and compact metrics.", move shot)
+        [gpu_hint(), nan_hint(), spec_hint("invalid_size", "width or height is out of range.", "Use 1280x720, or 640x360 for a quick look.")]
+        ["myaku.sim.step(120)\nlocal s = myaku.render.shot({ width = 640, height = 360 })\nreturn { uri = s.uri, luma = s.mean_luma }"]
+    ))
+    let sheet = shot_fields()
+    sheet[3] = spec_req("ticks", "array<integer|string>", "Tick of each frame, left to right.")
+    out.push(spec_op("render.contact_sheet", .Read, .Observed, 6
+        "Render 6 evenly spaced ticks side by side in one PNG."
+        "sheet storyboard frames sequence timeline image png motion"
+        [
+            spec_maybe("opts.ticks", "integer", "Ticks covered, from the current one. The world is restored afterwards.").with_default("120")
+            spec_maybe("opts.width", "integer", "Pixels per frame, 64 to 640.").with_default("320")
+            spec_maybe("opts.height", "integer", "Pixels per frame, 64 to 360.").with_default("180")
+        ]
+        spec_returns("object", "Artifact link and frame ticks.", move sheet)
+        [gpu_hint(), nan_hint()]
+        ["local s = myaku.render.contact_sheet({ ticks = 240 })\nreturn { uri = s.uri, ticks = s.ticks }"]
+    ))
+    out.push(spec_op("render.compare_lighting", .Read, .Observed, 1
+        "Render the scene split between its lighting and a proposed one."
+        "light ab sun exposure look before after split image"
+        [
+            spec_maybe("opts.light", "object", "Proposed sun, with the keys of myaku.scene.set_light.")
+            spec_maybe("opts.presentation", "object", "Proposed look, with the keys of myaku.scene.set_presentation.")
+            spec_maybe("opts.width", "integer", "Pixels, 64 to 3840.").with_default("1280")
+            spec_maybe("opts.height", "integer", "Pixels, 64 to 2160.").with_default("720")
+        ]
+        spec_returns("object", "One split image and both sides' metrics. The scene keeps its lighting.", [
+            spec_req("uri", "string", "myaku://artifacts/... of the PNG, also returned as a ResourceLink.")
+            spec_req("current", "object", "{ p05, p50, p95, clipped_white_pct } of the left half.")
+            spec_req("proposed", "object", "{ p05, p50, p95, clipped_white_pct } of the right half.")
+            spec_req("mean_luma_delta", "number", "Proposed mean minus current mean.")
+        ])
+        [spec_hint("nothing_to_compare", "Neither light nor presentation was given.", "Pass at least one proposed change."), gpu_hint(), nan_hint()]
+        ["local c = myaku.render.compare_lighting({ light = { intensity = 4 }, presentation = { tone_map = 'filmic' } })\nreturn { uri = c.uri, luma_delta = c.mean_luma_delta }"]
+    ))
+    out.push(spec_op("render.record_clip", .Read, .Observed, 0
+        "Record a short MP4 of the simulation from the current tick."
+        "video mp4 movie animation capture film gif clip"
+        [
+            spec_maybe("opts.ticks", "integer", "Ticks to film, 1 to 600. The world is restored afterwards.").with_default("180")
+            spec_maybe("opts.width", "integer", "Pixels, even, 64 to 1920.").with_default("1280")
+            spec_maybe("opts.height", "integer", "Pixels, even, 64 to 1080.").with_default("720")
+        ]
+        spec_returns("object", "Artifact link and timing.", [
+            spec_req("uri", "string", "myaku://artifacts/... of the MP4, also returned as a ResourceLink.")
+            spec_req("frames", "integer", "Frames encoded.")
+            spec_req("duration_s", "number", "Seconds.")
+            spec_req("bytes", "integer", "File size.")
+        ])
+        [spec_hint("clip_limit_exceeded", "This execute call already recorded a clip, or ticks is above 600.", "Record one clip per call, and review the shortest useful interval."), spec_hint("encoder_unavailable", "No video encoder was found.", "Use myaku.render.contact_sheet instead.")]
+        ["local c = myaku.render.record_clip({ ticks = 120, width = 960, height = 540 })\nreturn { uri = c.uri, seconds = c.duration_s }"]
+    ))
+}
+
+priv fn push_net_ops(mut out: Vec<OpSpec>) {
+    out.push(spec_op("net.tear_campaign", .Read, .Observed, 0
+        "Fuzz multiplayer sessions with drops, reorders and disconnects."
+        "multiplayer fault tear fuzz packet loss chaos network"
+        [
+            spec_maybe("opts.seed", "integer", "Campaign seed.").with_default("1")
+            spec_maybe("opts.runs", "integer", "Trials, 1 to 1000.").with_default("50")
+            spec_maybe("opts.max_steps", "integer", "Operations per trial, 1 to 1000.").with_default("100")
+        ]
+        spec_returns("object", "Fault coverage and the first violated invariant.", [
+            spec_req("passed", "boolean", "True when every invariant held.")
+            spec_req("runs", "integer", "Trials completed.")
+            spec_req("coverage", "object", "{ drops, duplicates, reorders, disconnects, reconnects, revisions }.")
+            spec_maybe("violation", "object", "{ name, evidence, tick }.")
+            spec_req("minimized", "array<string>", "Shortest failing schedule; empty when passed.")
+            spec_req("trial_seed", "string", "Seed that reproduces the last trial, in decimal.")
+        ])
+        [spec_hint("campaign_too_large", "runs or max_steps is above 1000.", "Split the campaign across seeds.")]
+        ["local t = myaku.net.tear_campaign({ seed = 7, runs = 100 })\nreturn { passed = t.passed, coverage = t.coverage, violation = t.violation, schedule = t.minimized }"]
+    ))
+    out.push(spec_op("net.compare_peers", .Read, .Observed, 0
+        "Compare what two peers predict and hold at the same tick."
+        "peer client server replication prediction latency lag"
+        [
+            spec_req("a", "string", "Peer label, such as server or client_1.")
+            spec_req("b", "string", "Peer label to compare.")
+            spec_maybe("opts.tick", "integer", "Tick both peers still hold. Default is the newest shared tick.")
+        ]
+        spec_returns("object", "State and link differences.", [
+            spec_req("identical", "boolean", "Whether both digests match.")
+            spec_req("tick", "integer", "Tick compared.")
+            spec_req("hash_a", "string", "World digest of a.")
+            spec_req("hash_b", "string", "World digest of b.")
+            spec_req("stats_a", "object", "{ rtt_ticks, loss_ppm_est, queue_depth, correction_count }.")
+            spec_req("stats_b", "object", "{ rtt_ticks, loss_ppm_est, queue_depth, correction_count }.")
+        ])
+        [spec_hint("unknown_peer", "No connected peer has that label.", "Use server, or client_1 upward for clients in join order."), spec_hint("tick_unavailable", "One peer no longer holds that tick.", "Omit tick to use the newest shared one.")]
+        ["local c = myaku.net.compare_peers('server', 'client_1')\nreturn { identical = c.identical, client_rtt = c.stats_b.rtt_ticks }"]
+    ))
+    out.push(spec_op("net.desync", .Read, .Observed, 0
+        "Pinpoint the first field where two peers disagree."
+        "desync diverge mismatch peer multiplayer rollback field"
+        [
+            spec_req("a", "string", "Peer label, such as server or client_1.")
+            spec_req("b", "string", "Peer label to compare.")
+            spec_maybe("opts.tick", "integer", "Tick both peers still hold. Default is the newest shared tick.")
+        ]
+        spec_returns("object", "The first mismatch, by system, pool, entity and field.", [
+            spec_req("desynced", "boolean", "Whether a mismatch was found.")
+            spec_req("tick", "integer", "Tick compared.")
+            spec_maybe("system", "string", "Simulation system.")
+            spec_maybe("pool", "string", "Component pool.")
+            spec_maybe("net_id", "integer", "Replicated entity.")
+            spec_maybe("field", "string", "Field name, such as pos_x.")
+            spec_maybe("value_a", "integer", "Quantized value on a.")
+            spec_maybe("value_b", "integer", "Quantized value on b.")
+        ])
+        [spec_hint("unknown_peer", "No connected peer has that label.", "Use server, or client_1 upward for clients in join order."), spec_hint("tick_unavailable", "One peer no longer holds that tick.", "Omit tick to use the newest shared one.")]
+        ["local d = myaku.net.desync('server', 'client_1')\nif not d.desynced then return 'in sync' end\nreturn { system = d.system, field = d.field, server = d.value_a, client = d.value_b }"]
+    ))
+}
+
+priv fn push_ui_ops(mut out: Vec<OpSpec>) {
+    out.push(spec_op("ui.audit", .Read, .Observed, 0
+        "Check the HUD for overlap, clipping, contrast and small targets."
+        "layout hud contrast accessibility overflow overlap text widget"
+        [
+            spec_maybe("opts.width", "integer", "Viewport pixels.").with_default("1280")
+            spec_maybe("opts.height", "integer", "Viewport pixels.").with_default("720")
+            spec_maybe("opts.pseudo_loc", "boolean", "Also audit with text lengthened as a translation would be.").with_default("false")
+        ]
+        spec_returns("object", "Layout findings.", [
+            spec_req("passed", "boolean", "True when no finding failed.")
+            spec_req("findings", "array<object>", "Each { kind, tag, status, evidence, detail }.")
+        ])
+        [spec_hint("no_ui", "The scene draws no HUD.", "Load a scene with a HUD, such as scenes/sandbox2d.json.")]
+        ["local a = myaku.ui.audit({ width = 1280, height = 800, pseudo_loc = true })\nreturn { passed = a.passed, findings = a.findings }"]
+    ))
+    out.push(spec_op("ui.locales", .Read, .Structural, 0
+        "Find missing, extra or malformed translations in each locale."
+        "locale i18n translation language localization text missing"
+        [
+            spec_maybe("opts.reference", "string", "Locale the others are checked against.").with_default("en")
+        ]
+        spec_returns("object", "Coverage by locale.", [
+            spec_req("passed", "boolean", "True when no key is missing or malformed.")
+            spec_req("locales", "array<object>", "Each { tag, keys, missing, extra, malformed }, all counts.")
+            spec_req("checks", "array<object>", "Each { level, status, subject, detail }; subject is locale.key.")
+        ])
+        [spec_hint("unknown_locale", "There is no table for the reference locale.", "Use a tag with a file in locales/, such as en.")]
+        ["local l = myaku.ui.locales()\nlocal missing = {}\nfor _, t in ipairs(l.locales) do missing[t.tag] = t.missing end\nreturn { passed = l.passed, missing = missing }"]
+    ))
+}
+
+priv fn push_assets_ops(mut out: Vec<OpSpec>) {
+    out.push(spec_op("assets.validate", .Read, .Structural, 0
+        "Check a model, image, sky or pack before using it."
+        "check glb gltf texture hdr mpak mesh import verify"
+        [
+            spec_req("path", "string", "Workspace-relative .glb, .png, .hdr or .mpak.")
+        ]
+        spec_returns("object", "Format, size and every check.", [
+            spec_req("passed", "boolean", "True when no check failed.")
+            spec_req("format", "string", "glb, png, hdr or mpak.")
+            spec_req("bytes", "integer", "File size.")
+            spec_req("checks", "array<object>", "Each { level, status, subject, detail }; status is PASS, WARN or FAIL.")
+        ])
+        [path_hint(), spec_hint("asset_not_found", "No file is at that path.", "Check the path against a mesh_path from myaku.scene.inspect."), spec_hint("unsupported_format", "The file is not a supported format.", "Export models as .glb and images as .png or .hdr.")]
+        ["local a = myaku.assets.validate('assets/models/crate_beveled.glb')\nreturn { passed = a.passed, checks = a.checks }"]
+    ))
+    out.push(spec_op("assets.pack", .Disk, .Structural, 0
+        "Bundle files into one verified .mpak."
+        "bundle archive mpak ship build package release"
+        [
+            spec_req("paths", "array<string>", "Workspace-relative files, without duplicates.")
+            spec_req("out", "string", "Workspace-relative .mpak that is not one of the inputs.")
+        ]
+        spec_returns("object", "The pack written.", [
+            spec_req("path", "string", "Path written.")
+            spec_req("entries", "integer", "Files packed.")
+            spec_req("bytes", "integer", "Pack size.")
+            spec_req("manifest_blake3", "string", "Manifest hash, in hex.")
+        ])
+        [writes_hint(), path_hint(), spec_hint("input_collision", "out is one of the inputs.", "Choose a new output path, such as build/game.mpak.")]
+        ["local files = { 'assets/models/crate_beveled.glb', 'assets/models/pedestal.glb' }\nfor _, f in ipairs(files) do assert(myaku.assets.validate(f).passed, f) end\nreturn myaku.assets.pack(files, 'build/props.mpak')"]
+    ))
+}
+
+/// Every operation, grouped by namespace in plan order.
+pub fn all_ops() -> Vec<OpSpec> {
+    let out: Vec<OpSpec> = []
+    push_scene_ops(mut out)
+    push_sim_ops(mut out)
+    push_physics_ops(mut out)
+    push_nav_ops(mut out)
+    push_observe_ops(mut out)
+    push_render_ops(mut out)
+    push_net_ops(mut out)
+    push_ui_ops(mut out)
+    push_assets_ops(mut out)
+    out
+}
+
+pub const MAX_SEARCH_LIMIT: u64 = 50
+priv const MAX_SEARCH_TERMS: u64 = 16
+/// Longest query searched for and echoed back.
+priv const MAX_ECHO_BYTES: u64 = 256
+/// Paths one `describe` looks up, and the longest one it reads. The tool schema states both.
+pub const MAX_DESCRIBE_PATHS: u64 = 16
+pub const MAX_DESCRIBE_PATH_LEN: u64 = 128
+
+/// Words that should find each other. A word matched through its group scores half of a direct hit.
+priv const SYNONYM_GROUPS: [str; 11] = [
+    "collapse topple fall unstable"
+    "shot screenshot image png render frame picture"
+    "sweep tune grid ab optimize search"
+    "nav path route pathfind door obstacle"
+    "net multiplayer peer desync tear fault network"
+    "light sun exposure bloom tone lut lighting"
+    "patch edit modify update change"
+    "rollback checkpoint undo restore"
+    "ui layout locale i18n audit"
+    "slip foot temporal motion pop"
+    "clip video record movie"
+]
+
+priv const SEARCH_STOP_WORDS: str = " a an the i my me it is are do does did to of in on for and or with how what can please "
+
+priv const WEIGHT_NAME: u64 = 12
+priv const WEIGHT_TAG: u64 = 8
+/// Above half of a name, so `ui` means the namespace before its synonym `audit`.
+priv const WEIGHT_NS: u64 = 8
+priv const WEIGHT_SUMMARY: u64 = 4
+
+/// A crude stemmer. It only has to send the catalog's words and the query's to the same place, so
+/// `toppled`, `topples` and `toppling` all meet `topple`.
+priv fn search_stem(word: str) -> str {
+    let n = word.len()
+    if n > 4 && word.ends_with("ies") { return "${word[..n - 3]}y" }
+    let end = n
+    if n > 5 && word.ends_with("ing") {
+        end = n - 3
+    } else if n > 4 && word.ends_with("ed") {
+        end = n - 2
+    } else if n > 3 && word.ends_with("s") && !word.ends_with("ss") {
+        end = n - 1
+    }
+    if end + 1 < n {
+        let last = word.byte(end - 1)
+        if last == word.byte(end - 2) && last < 128 && last != 'l' && last != 's' { end -= 1 }
+    }
+    if end > 3 && word.byte(end - 1) == 'e' { end -= 1 }
+    word[..end].clone()
+}
+
+/// Lowercase stems of the letter and digit runs in `text`, without repeats.
+priv fn search_stems(text: str) -> Vec<str> {
+    let low = std.text.lower(text).replace("a/b", "ab")
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=low.len() {
+        // Every separator is ASCII, so both ends of a run are character boundaries.
+        if i < low.len() && (low.byte(i) >= 128 || std.text.is_ascii_alnum(low.byte(i))) { continue }
+        if i > start {
+            let stem = search_stem(low[start..i])
+            if !out.contains(stem) { out.push(move stem) }
+        }
+        start = i + 1
+    }
+    out
+}
+
+/// The searchable words of one operation, stemmed.
+priv struct SearchDoc {
+    name: Vec<str>
+    tags: Vec<str>
+    ns: Vec<str>
+    summary: Vec<str>
+}
+
+priv fn search_doc(op: OpSpec) -> SearchDoc {
+    SearchDoc {
+        name: search_stems(op.name), tags: search_stems(std.text.join(op.tags, " "))
+        ns: search_stems(short_path(op.ns)), summary: search_stems(op.summary)
+    }
+}
+
+/// Full weight for the word itself and, when `partial`, half when one is a prefix of the other.
+priv fn word_weight(words: [str], stem: str, weight: u64, partial: bool) -> u64 {
+    let best: u64 = 0
+    for w in words {
+        if w == stem { return weight }
+        if partial && ((stem.len() >= 3 && w.starts_with(stem)) || (w.len() >= 4 && stem.starts_with(w))) { best = weight / 2 }
+    }
+    best
+}
+
+priv fn stem_score(doc: SearchDoc, stem: str, partial: bool) -> u64 {
+    let best = word_weight(doc.name, stem, WEIGHT_NAME, partial)
+    best = std.num.max(best, word_weight(doc.tags, stem, WEIGHT_TAG, partial))
+    best = std.num.max(best, word_weight(doc.ns, stem, WEIGHT_NS, partial))
+    std.num.max(best, word_weight(doc.summary, stem, WEIGHT_SUMMARY, partial))
+}
+
+/// The other members of every group that holds `stem`.
+priv fn synonyms_of(stem: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for group in SYNONYM_GROUPS {
+        let stems = search_stems(group)
+        if !stems.contains(stem) { continue }
+        for s in stems {
+            if s != stem && !out.contains(s) { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+priv struct SearchTerm {
+    stem: str
+    synonyms: Vec<str>
+}
+
+/// The query's words, minus stop words. A query made only of stop words keeps them.
+priv fn search_terms(query: str) -> Vec<SearchTerm> {
+    let stems = search_stems(query)
+    let kept = [s.clone() for s in stems if !SEARCH_STOP_WORDS.contains(" $s ")]
+    if kept.is_empty() { kept = move stems }
+    kept.truncate(MAX_SEARCH_TERMS)
+    [SearchTerm { stem: s.clone(), synonyms: synonyms_of(s) } for s in kept]
+}
+
+priv fn op_score(doc: SearchDoc, terms: [SearchTerm]) -> u64 {
+    let score: u64 = 0
+    for t in terms {
+        let best = stem_score(doc, t.stem, true)
+        for s in t.synonyms { best = std.num.max(best, stem_score(doc, s, false) / 2) }
+        score += best
+    }
+    if score == 0 { return 0 }
+    // Typing a whole name is the clearest request there is: `why` should beat `why_collapse`.
+    for word in doc.name {
+        let typed = false
+        for t in terms { typed = typed || t.stem == word }
+        if !typed { return score }
+    }
+    score + WEIGHT_NAME / 2
+}
+
+/// `myaku.sim.sweep` as `sim.sweep`, in lower case and without surrounding space.
+priv fn short_path(path: str) -> str {
+    let low = std.text.lower(path.trim())
+    std.text.strip_prefix(low, "myaku.") catch { NotFound => low }
+}
+
+/// The namespace a filter such as `sim`, `myaku.sim` or `sim.*` names. `.None` keeps everything.
+priv fn ns_from_filter(filter: Option<str>) -> Option<str> {
+    let .Some(raw) = filter else { return .None }
+    let short = short_path(raw)
+    let name = std.text.strip_suffix(short, ".*") catch { NotFound => short }
+    if name.is_empty() || name == "*" || name == "myaku" { .None } else { .Some("myaku.$name") }
+}
+
+/// Ranks operations by how well their name, tags, namespace and summary match `query`. Ties go to the
+/// lower path, so equal queries always answer alike. A query without words lists operations by path.
+pub fn search_catalog(query: str, ns_filter: Option<str> = .None, limit: u64 = 10) -> SearchResult {
+    let ops = all_ops()
+    let echo = sanitize_untrusted_field("", query, MAX_ECHO_BYTES)
+    let matches = rank_ops(ops, echo, ns_from_filter(ns_filter), limit)
+    SearchResult { query: echo, total_ops: ops.len(), matches }
+}
+
+priv fn rank_ops(ops: [OpSpec], query: str, wanted: Option<str>, limit: u64) -> Vec<SearchMatch> {
+    let terms = search_terms(query)
+    let matches: Vec<SearchMatch> = []
+    for op in ops {
+        if wanted is .Some(ns) && ns != op.ns { continue }
+        let score = op_score(search_doc(op), terms)
+        if score == 0 && !terms.is_empty() { continue }
+        matches.push(SearchMatch {
+            path: op.path.clone(), ns: op.ns.clone(), summary: op.summary.clone(), score
+            mutates_world: op.mutates_world, requires_write: op.requires_write
+        })
+    }
+    matches.sort_by { a, b => if a.score == b.score { a.path.cmp(b.path) } else { b.score.cmp(a.score) } }
+    matches.truncate(std.num.clamp(limit, 1, MAX_SEARCH_LIMIT))
+    matches
+}
+
+priv const SUGGESTIONS_PER_PATH: u64 = 3
+priv const MAX_TYPO_EDITS: u64 = 2
+
+/// Slips of the keyboard first, then whatever a search for the same words finds.
+priv fn suggest_paths(ops: [OpSpec], asked: str, mut out: Vec<str>) {
+    let short = short_path(asked)
+    let close: Vec<(u64, str)> = []
+    for op in ops {
+        if std.text.damerau_levenshtein(short, short_path(op.path), MAX_TYPO_EDITS) is .Some(edits) {
+            close.push((edits, op.path.clone()))
+        }
+    }
+    close.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let found = [c.1.clone() for c in close]
+    if !search_stems(short).is_empty() {
+        for m in rank_ops(ops, short, .None, SUGGESTIONS_PER_PATH) {
+            if !found.contains(m.path) { found.push(m.path.clone()) }
+        }
+    }
+    found.truncate(SUGGESTIONS_PER_PATH)
+    for path in found {
+        if !out.contains(path) { out.push(path.clone()) }
+    }
+}
+
+/// Full specs for exact (`myaku.sim.sweep`), short (`sim.sweep`) and wildcard (`physics.*`) paths.
+/// Each operation appears once, where it was first asked for. Unknown paths come back in `not_found`,
+/// cleaned for display, with the nearest real ones in `suggestions`. Only the first
+/// `MAX_DESCRIBE_PATHS` are looked up, and a path over `MAX_DESCRIBE_PATH_LEN` bytes is never known.
+pub fn describe_ops(paths: [str]) -> DescribeResult {
+    let ops = all_ops()
+    let result = DescribeResult { ops: [], not_found: [], suggestions: [], ignored_paths: std.u64.saturating_sub(paths.len(), MAX_DESCRIBE_PATHS) }
+    let taken = Vec.filled<bool>(ops.len(), false)
+    for p in 0..std.num.min(paths.len(), MAX_DESCRIBE_PATHS) {
+        let fits = paths[p].len() <= MAX_DESCRIBE_PATH_LEN
+        let want = if fits { "myaku.${short_path(paths[p])}" } else { "" }
+        let known = false
+        for i in 0..ops.len() {
+            if ops[i].path != want && "${ops[i].ns}.*" != want { continue }
+            known = true
+            if taken[i] { continue }
+            taken[i] = true
+            result.ops.push(ops[i].clone())
+        }
+        if known { continue }
+        let echo = sanitize_untrusted_field("", paths[p], MAX_DESCRIBE_PATH_LEN)
+        if result.not_found.contains(echo) { continue }
+        if fits { suggest_paths(ops, echo, mut result.suggestions) }
+        result.not_found.push(move echo)
+    }
+    result
+}
+
+/// Sent once per connection, so it stays short.
+pub const MCP_INSTRUCTIONS: str = "Myaku is a deterministic game engine. Work in order: search for operations, describe the ones you need, then execute one script that does the whole job.\nScripts are Lua 5.1 with a global `myaku` and no io, os or require. Each execute call is a transaction: an error or failed myaku.sim.expect rolls the world back exactly. To tune values, use myaku.sim.sweep instead of repeated calls.\nCalls are dry runs unless commit is true and dry_run is false; saving files also needs a server started with --allow-writes. language \"blood\" replaces one module under src/ and hot-reloads it.\nScreenshots come back as ResourceLinks. A script returns one value: put several in one table, and only what you need."
+
+priv const SEARCH_SCHEMA: str = r#"{"type":"object","properties":{"query":{"type":"string"},"namespace":{"type":"string","enum":["scene","sim","physics","nav","observe","render","net","ui","assets"]},"limit":{"type":"integer","minimum":1,"maximum":50,"default":10}},"required":["query"],"additionalProperties":false}"#
+
+priv const DESCRIBE_SCHEMA: str = r#"{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string","maxLength":128},"minItems":1,"maxItems":16}},"required":["paths"],"additionalProperties":false}"#
+
+priv const EXECUTE_SCHEMA: str = r#"{"type":"object","properties":{"code":{"type":"string"},"language":{"type":"string","enum":["lua","blood"],"default":"lua"},"target":{"type":"string","minLength":1,"description":"Required when language is blood: the module to replace, e.g. src/agent_rules.blood"},"dry_run":{"type":"boolean","default":true},"commit":{"type":"boolean","default":false},"base_revision":{"type":"integer","minimum":0,"description":"Fail if the scene has moved past this revision"},"max_steps":{"type":"integer","minimum":1,"maximum":2000000,"default":250000}},"required":["code"],"additionalProperties":false}"#
+
+/// The only tools a client sees. Everything else is found through `search`.
+pub fn mcp_tool_specs() -> Vec<McpToolSpec> {
+    [
+        McpToolSpec {
+            name: "search", title: "Search operations"
+            description: "Find myaku.* operations by keyword, such as \"tower collapse\" or \"screenshot\"."
+            input_schema_json: SEARCH_SCHEMA.clone(), read_only: true, destructive: false, idempotent: true
+        }
+        McpToolSpec {
+            name: "describe", title: "Describe operations"
+            description: "Get parameters, return fields, error recovery and Lua examples for paths such as sim.sweep or physics.*."
+            input_schema_json: DESCRIBE_SCHEMA.clone(), read_only: true, destructive: false, idempotent: true
+        }
+        McpToolSpec {
+            name: "execute", title: "Run a script"
+            description: "Run Lua 5.1 against the live world in one transaction and return its first value."
+            input_schema_json: EXECUTE_SCHEMA.clone(), read_only: false, destructive: true, idempotent: false
+        }
+    ]
+}
+
+/// A deliberately high token count for budget checks: one per 4 letters of each word and one per other
+/// byte that is not a space, or a third of all bytes if that is more. Prose, code and JSON measured
+/// with two public tokenizers stay below it. Long runs of random letters can exceed it.
+pub fn estimate_tokens(text: str) -> u64 {
+    let tokens: u64 = 0
+    let letters: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if std.text.is_ascii_alpha(c) {
+            if letters % 4 == 0 { tokens += 1 }
+            letters += 1
+            continue
+        }
+        letters = 0
+        if c != ' ' && c != '\t' && c != '\r' { tokens += 1 }
+    }
+    std.num.max(tokens, (text.len() + 2) / 3)
+}
+
+/// The instructions and the `tools/list` payload a client loads before its first call.
+pub fn upfront_surface_json() -> str {
+    let out = "{\"instructions\":${std.json.encode(MCP_INSTRUCTIONS)},\"tools\":["
+    let first = true
+    for t in mcp_tool_specs() {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"name\":${std.json.encode(t.name)},\"title\":${std.json.encode(t.title)},\"description\":${std.json.encode(t.description)},\"inputSchema\":${t.input_schema_json},\"annotations\":{\"readOnlyHint\":${t.read_only},\"destructiveHint\":${t.destructive},\"idempotentHint\":${t.idempotent}}}")
+    }
+    out.push("]}")
+    out
+}
+
+pub fn upfront_surface_token_estimate() -> u64 { estimate_tokens(upfront_surface_json()) }
