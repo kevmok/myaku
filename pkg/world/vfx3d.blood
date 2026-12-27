@@ -1,0 +1,522 @@
+// Biome-agnostic deterministic 3D outdoor VFX system built on `ParticleSystem3D` and
+// 48-byte `ParticleInstance48` records.
+//
+// Zero hardcoded biomes or color palettes: every visual parameter comes purely from
+// `VfxEmitterSpec3D`. All math uses strict IEEE-754 `+ - * /` and `sqrt` (zero trig, exp,
+// log, pow, or fma), zero `Map`/`Set`, and zero heap allocations inside warmed `step` and
+// `write_batch_48`.
+namespace world
+
+/// Motion and spawn behavior for one `VfxEmitter3D` lane.
+@derive(Copy, Eq, Show)
+pub enum VfxEmitterKind {
+    /// Buoyant flickering upward plume from a base disc with tight turbulence.
+    Flame
+    /// Slow rising puffs that expand in size and drift with wind.
+    Smoke
+    /// Fast rising embers with lateral wind drift and curl jitter.
+    Sparks
+    /// Volume-wrapped ambient motes centred around the caller's focus point.
+    Weather
+}
+
+/// Purely data-driven specification for one 3D VFX emitter lane.
+/// Defaults are neutral white so engine code never embeds biome palettes.
+@derive(Eq, Show)
+pub struct VfxEmitterSpec3D {
+    pub kind: VfxEmitterKind = .Flame
+    pub origin_x: f32 = 0.0
+    pub origin_y: f32 = 0.0
+    pub origin_z: f32 = 0.0
+    pub area_radius: f32 = 0.25
+    pub area_height: f32 = 0.5
+    pub color_start: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    pub color_end: [f32; 4] = [1.0, 1.0, 1.0, 0.0]
+    pub size_min: f32 = 0.08
+    pub size_max: f32 = 0.24
+    pub speed: f32 = 1.0
+    pub rate: f32 = 12.0
+    pub lifetime: f32 = 1.0
+    pub soft_fade: f32 = 0.25
+    pub emissive: f32 = 1.0
+    pub additive: bool = false
+    pub shape: u8 = 0
+    pub seed: u64 = 1
+}
+
+/// One pre-allocated 3D VFX emitter lane owning a `ParticleSystem3D` ring buffer.
+pub struct VfxEmitter3D {
+    pub spec: VfxEmitterSpec3D
+    pub pool: ParticleSystem3D
+    pub rng: core.SeededRng
+    priv spawn_accum: f32
+    priv tick: u64
+}
+
+priv fn clone_vfx_spec(s: VfxEmitterSpec3D) -> VfxEmitterSpec3D {
+    VfxEmitterSpec3D {
+        kind: s.kind
+        origin_x: s.origin_x
+        origin_y: s.origin_y
+        origin_z: s.origin_z
+        area_radius: s.area_radius
+        area_height: s.area_height
+        color_start: s.color_start
+        color_end: s.color_end
+        size_min: s.size_min
+        size_max: s.size_max
+        speed: s.speed
+        rate: s.rate
+        lifetime: s.lifetime
+        soft_fade: s.soft_fade
+        emissive: s.emissive
+        additive: s.additive
+        shape: s.shape
+        seed: s.seed
+    }
+}
+
+pub fn VfxEmitter3D.new(spec: VfxEmitterSpec3D, capacity: u64) -> VfxEmitter3D {
+    VfxEmitter3D {
+        spec: clone_vfx_spec(spec)
+        pool: ParticleSystem3D.new(capacity, spec.seed)
+        rng: core.SeededRng.from_seed(spec.seed)
+        spawn_accum: 0.0
+        tick: 0
+    }
+}
+
+pub fn VfxEmitter3D.live_count(e: VfxEmitter3D) -> u64 {
+    e.pool.live_count()
+}
+
+pub fn VfxEmitter3D.capacity(e: VfxEmitter3D) -> u64 {
+    e.pool.capacity()
+}
+
+/// Multi-lane outdoor 3D VFX controller with pre-allocated particle pools.
+pub struct VfxSystem3D {
+    pub emitters: Vec<VfxEmitter3D>
+    priv tick: u64
+}
+
+pub fn VfxSystem3D.new() -> VfxSystem3D {
+    VfxSystem3D { emitters: [], tick: 0 }
+}
+
+/// Appends one pre-allocated emitter lane and returns its stable emitter index.
+pub fn VfxSystem3D.add_emitter(mut sys: VfxSystem3D, spec: VfxEmitterSpec3D, capacity: u64) -> u64 {
+    let idx = sys.emitters.len()
+    sys.emitters.push(VfxEmitter3D.new(spec, capacity))
+    idx
+}
+
+/// Returns a copy of `emitter_index`'s spec (`emissive`, `additive`, `shape`, `soft_fade`, etc.)
+/// for building `draw.SoftParticleBatch` metadata.
+pub fn VfxSystem3D.emitter_spec(sys: VfxSystem3D, emitter_index: u64) -> Option<VfxEmitterSpec3D> {
+    if emitter_index >= sys.emitters.len() {
+        return .None
+    }
+    .Some(clone_vfx_spec(sys.emitters[emitter_index].spec))
+}
+
+pub fn VfxSystem3D.emitter_count(sys: VfxSystem3D) -> u64 {
+    sys.emitters.len()
+}
+
+pub fn VfxSystem3D.tick_count(sys: VfxSystem3D) -> u64 {
+    sys.tick
+}
+
+/// Byte size needed to hold every possible live instance of `emitter_index`.
+pub fn VfxSystem3D.required_batch_bytes(sys: VfxSystem3D, emitter_index: u64) -> u64 {
+    if emitter_index >= sys.emitters.len() {
+        return 0
+    }
+    sys.emitters[emitter_index].pool.capacity() * PARTICLE_INSTANCE_BYTES
+}
+
+priv fn safe_f32(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+priv fn safe_nonneg_f32(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() && v >= 0.0 { v } else { fallback }
+}
+
+priv fn safe_pos_f32(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { fallback }
+}
+
+/// C1-smooth periodic wave in `[-1.0, 1.0]` with period `1.0`, pure IEEE-754 (zero trig).
+priv fn vfx_wave(phase: f32) -> f32 {
+    if !phase.is_finite() {
+        return 0.0
+    }
+    let wrapped = phase - phase.floor()
+    let tri = if wrapped < 0.5 { wrapped * 2.0 } else { (1.0 - wrapped) * 2.0 }
+    let s = tri * tri * (3.0 - 2.0 * tri)
+    s * 2.0 - 1.0
+}
+
+/// Wraps `val` into `[center - half, center + half]` using pure IEEE arithmetic.
+priv fn wrap_coord(val: f32, center: f32, half: f32) -> f32 {
+    let span = half * 2.0
+    if !(span > 0.0) || !val.is_finite() || !center.is_finite() {
+        return center
+    }
+    let rel = (val - (center - half)) / span
+    let wrapped = rel - rel.floor()
+    (center - half) + wrapped * span
+}
+
+/// Uniform horizontal disc sample inside radius `r` by rejection sampling (zero trig).
+priv fn disc_offset(mut rng: core.SeededRng, r: f32) -> (f32, f32) {
+    let rad = safe_nonneg_f32(r, 0.0)
+    if rad <= 0.0 {
+        return (0.0, 0.0)
+    }
+    for _ in 0..DIRECTION_ATTEMPTS {
+        let x = signed_unit(mut rng)
+        let z = signed_unit(mut rng)
+        if x * x + z * z <= 1.0 {
+            return (x * rad, z * rad)
+        }
+    }
+    (0.0, 0.0)
+}
+
+priv fn spawn_one(mut e: VfxEmitter3D, wind_x: f32, wind_z: f32, focus_x: f32, focus_y: f32, focus_z: f32) {
+    let s = e.spec
+    let s_lo = safe_nonneg_f32(std.f32.min(s.size_min, s.size_max), 0.05)
+    let s_hi = safe_nonneg_f32(std.f32.max(s.size_min, s.size_max), s_lo)
+    let life_base = safe_pos_f32(s.lifetime, 1.0)
+    let life = range(mut e.rng, life_base * 0.8, life_base * 1.2)
+    let radius = safe_nonneg_f32(s.area_radius, 0.0)
+    let height = safe_nonneg_f32(s.area_height, 0.0)
+    let speed = safe_f32(s.speed, 1.0)
+    let a0 = std.num.clamp(safe_f32(s.color_start[3], 1.0), 0.0, 1.0)
+    let a1 = std.num.clamp(safe_f32(s.color_end[3], 0.0), 0.0, 1.0)
+    let cr = safe_nonneg_f32(s.color_start[0], 1.0)
+    let cg = safe_nonneg_f32(s.color_start[1], 1.0)
+    let cb = safe_nonneg_f32(s.color_start[2], 1.0)
+
+    match s.kind {
+        .Flame => {
+            let (ox, oz) = disc_offset(mut e.rng, radius)
+            let oy = e.rng.next_f32_unit() * height * 0.25
+            let jx = signed_unit(mut e.rng) * 0.25 * speed.abs()
+            let jz = signed_unit(mut e.rng) * 0.25 * speed.abs()
+            let vy = safe_pos_f32(speed.abs(), 0.5) * (0.75 + 0.5 * e.rng.next_f32_unit())
+            let sz = range(mut e.rng, s_lo, s_hi)
+            e.pool.spawn(Particle3D {
+                alive: true
+                x: s.origin_x + ox
+                y: s.origin_y + oy
+                z: s.origin_z + oz
+                vx: jx + wind_x * 0.15
+                vy
+                vz: jz + wind_z * 0.15
+                age: 0.0
+                life
+                size_start: sz
+                size_end: sz * 0.25
+                r: cr
+                g: cg
+                b: cb
+                alpha_start: a0
+                alpha_end: a1
+                drag: 0.8
+                gravity_scale: 0.0
+            })
+        }
+        .Smoke => {
+            let (ox, oz) = disc_offset(mut e.rng, radius)
+            let oy = e.rng.next_f32_unit() * height * 0.2
+            let jx = signed_unit(mut e.rng) * 0.18
+            let jz = signed_unit(mut e.rng) * 0.18
+            let vy = safe_pos_f32(speed.abs(), 0.3) * (0.7 + 0.6 * e.rng.next_f32_unit())
+            e.pool.spawn(Particle3D {
+                alive: true
+                x: s.origin_x + ox
+                y: s.origin_y + oy
+                z: s.origin_z + oz
+                vx: jx + wind_x * 0.25
+                vy
+                vz: jz + wind_z * 0.25
+                age: 0.0
+                life
+                size_start: s_lo
+                size_end: s_hi
+                r: cr
+                g: cg
+                b: cb
+                alpha_start: a0
+                alpha_end: a1
+                drag: 0.45
+                gravity_scale: 0.0
+            })
+        }
+        .Sparks => {
+            let (ox, oz) = disc_offset(mut e.rng, radius * 0.7)
+            let oy = e.rng.next_f32_unit() * height * 0.2
+            let sp = safe_pos_f32(speed.abs(), 1.0)
+            let jx = signed_unit(mut e.rng) * 0.45 * sp
+            let jz = signed_unit(mut e.rng) * 0.45 * sp
+            let vy = sp * (0.9 + 0.6 * e.rng.next_f32_unit())
+            e.pool.spawn(Particle3D {
+                alive: true
+                x: s.origin_x + ox
+                y: s.origin_y + oy
+                z: s.origin_z + oz
+                vx: jx + wind_x * 0.3
+                vy
+                vz: jz + wind_z * 0.3
+                age: 0.0
+                life
+                size_start: s_hi
+                size_end: s_lo * 0.35
+                r: cr
+                g: cg
+                b: cb
+                alpha_start: a0
+                alpha_end: a1
+                drag: 0.6
+                gravity_scale: 0.0
+            })
+        }
+        .Weather => {
+            let rx = std.num.max(radius, 0.1)
+            let ry = std.num.max(height * 0.5, 0.1)
+            let px = focus_x + signed_unit(mut e.rng) * rx
+            let py = focus_y + signed_unit(mut e.rng) * ry
+            let pz = focus_z + signed_unit(mut e.rng) * rx
+            let sz = range(mut e.rng, s_lo, s_hi)
+            let jx = signed_unit(mut e.rng) * 0.15
+            let jz = signed_unit(mut e.rng) * 0.15
+            e.pool.spawn(Particle3D {
+                alive: true
+                x: px
+                y: py
+                z: pz
+                vx: wind_x + jx
+                vy: speed
+                vz: wind_z + jz
+                age: 0.0
+                life
+                size_start: sz
+                size_end: sz
+                r: cr
+                g: cg
+                b: cb
+                alpha_start: a0
+                alpha_end: a1
+                drag: 0.1
+                gravity_scale: 0.0
+            })
+        }
+    }
+}
+
+priv fn step_emitter(mut e: VfxEmitter3D, dt: f32, wind_x: f32, wind_z: f32, focus_x: f32, focus_y: f32, focus_z: f32) {
+    let s = e.spec
+    let rate = safe_nonneg_f32(s.rate, 0.0)
+    let cap = e.pool.capacity()
+    if dt > 0.0 && rate > 0.0 {
+        e.spawn_accum += rate * dt
+        let spawned: u64 = 0
+        while e.spawn_accum >= 1.0 && spawned < cap {
+            spawn_one(mut e, wind_x, wind_z, focus_x, focus_y, focus_z)
+            e.spawn_accum -= 1.0
+            spawned += 1
+        }
+        // Cap leftover fractional debt after huge dt spikes.
+        if e.spawn_accum > cap.to_f32() {
+            e.spawn_accum = 0.0
+        }
+    }
+
+    let seed_phase = ((s.seed % 997) + 1).to_f32() * 0.173
+    let t_phase = (e.tick % 1000000).to_f32() * 0.035 + seed_phase
+    let rx = std.num.max(safe_nonneg_f32(s.area_radius, 0.1), 0.1)
+    let ry = std.num.max(safe_nonneg_f32(s.area_height, 0.2) * 0.5, 0.1)
+    let died: u64 = 0
+    let n = e.pool.rows.len()
+    let v = e.pool.rows.view_of_mut()
+
+    for i in 0..n {
+        if !v.alive[i] {
+            continue
+        }
+        let age = v.age[i] + dt
+        if age >= v.life[i] {
+            v.alive[i] = false
+            v.age[i] = v.life[i]
+            died += 1
+            continue
+        }
+        v.age[i] = age
+        let fi = i.to_f32()
+        let wave_x = vfx_wave(t_phase + fi * 0.19 + v.y[i] * 0.45)
+        let wave_z = vfx_wave(t_phase * 0.83 + fi * 0.29 + v.y[i] * 0.37)
+
+        let vx = v.vx[i]
+        let vy = v.vy[i]
+        let vz = v.vz[i]
+
+        match s.kind {
+            .Flame => {
+                // Tight flickering upward plume with mild wind sway.
+                let k = damping(v.drag[i], dt)
+                vx = (vx + (wind_x * 0.65 + wave_x * 1.45) * dt) * k
+                vy = (vy + 1.2 * dt) * k
+                vz = (vz + (wind_z * 0.65 + wave_z * 1.45) * dt) * k
+            }
+            .Smoke => {
+                // Buoyant expanding drift carried strongly by wind.
+                let k = damping(v.drag[i], dt)
+                vx = (vx + (wind_x * 1.6 + wave_x * 0.45) * dt) * k
+                vy = (vy + 0.35 * dt) * k
+                vz = (vz + (wind_z * 1.6 + wave_z * 0.45) * dt) * k
+            }
+            .Sparks => {
+                // Rising embers with wind advection and lively lateral curl.
+                let k = damping(v.drag[i], dt)
+                vx = (vx + (wind_x * 1.8 + wave_x * 2.2) * dt) * k
+                vy = (vy + 0.55 * dt) * k
+                vz = (vz + (wind_z * 1.8 + wave_z * 2.2) * dt) * k
+            }
+            .Weather => {
+                // Steer smoothly toward wind + configured vertical speed (negative = falling).
+                let blend = std.num.clamp(dt * 3.0, 0.0, 1.0)
+                let target_vx = wind_x + wave_x * 0.25
+                let target_vz = wind_z + wave_z * 0.25
+                vx = vx + (target_vx - vx) * blend
+                vy = vy + (safe_f32(s.speed, 0.0) - vy) * blend
+                vz = vz + (target_vz - vz) * blend
+            }
+        }
+
+        let nx = v.x[i] + vx * dt
+        let ny = v.y[i] + vy * dt
+        let nz = v.z[i] + vz * dt
+        if s.kind == .Weather {
+            nx = wrap_coord(nx, focus_x, rx)
+            ny = wrap_coord(ny, focus_y, ry)
+            nz = wrap_coord(nz, focus_z, rx)
+        }
+
+        v.vx[i] = if vx.is_finite() { vx } else { 0.0 }
+        v.vy[i] = if vy.is_finite() { vy } else { 0.0 }
+        v.vz[i] = if vz.is_finite() { vz } else { 0.0 }
+        v.x[i] = if nx.is_finite() { nx } else { 0.0 }
+        v.y[i] = if ny.is_finite() { ny } else { 0.0 }
+        v.z[i] = if nz.is_finite() { nz } else { 0.0 }
+    }
+    e.pool.live -= died
+    e.tick += 1
+}
+
+/// Advances every emitter lane by `dt` seconds. Warmed calls perform zero heap allocations
+/// and use strictly pure IEEE-754 arithmetic.
+@budget(max_heap_allocs: 0)
+pub fn VfxSystem3D.step(
+    mut sys: VfxSystem3D,
+    dt: f32,
+    wind_x: f32,
+    wind_z: f32,
+    focus_x: f32,
+    focus_y: f32,
+    focus_z: f32
+) {
+    let step_dt = safe_nonneg_f32(dt, 0.0)
+    let wx = safe_f32(wind_x, 0.0)
+    let wz = safe_f32(wind_z, 0.0)
+    let fx = safe_f32(focus_x, 0.0)
+    let fy = safe_f32(focus_y, 0.0)
+    let fz = safe_f32(focus_z, 0.0)
+    for emitter in mut sys.emitters {
+        step_emitter(mut emitter, step_dt, wx, wz, fx, fy, fz)
+    }
+    sys.tick += 1
+}
+
+/// Packs live particles of `emitter_index` into 48-byte `ParticleInstance48` records in caller-
+/// owned pre-sized `out`, returning the number of instances written. Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn VfxSystem3D.write_batch_48(sys: VfxSystem3D, emitter_index: u64, mut out: Vec<u8>) -> u32 {
+    if emitter_index >= sys.emitters.len() {
+        return 0
+    }
+    let e = sys.emitters[emitter_index]
+    let s = e.spec
+    let soft_fade = safe_nonneg_f32(s.soft_fade, 0.0)
+    let max_out = out.len() / PARTICLE_INSTANCE_BYTES
+    let n = e.pool.rows.len()
+    let v = e.pool.rows.view_of()
+    let written: u64 = 0
+
+    for i in 0..n {
+        if written >= max_out {
+            break
+        }
+        if !v.alive[i] {
+            continue
+        }
+        let t = particle_progress(v.age[i], v.life[i])
+        let size = v.size_start[i] + (v.size_end[i] - v.size_start[i]) * t
+        let r = lerp_f32(s.color_start[0], s.color_end[0], t)
+        let g = lerp_f32(s.color_start[1], s.color_end[1], t)
+        let b = lerp_f32(s.color_start[2], s.color_end[2], t)
+        let a = lerp_f32(s.color_start[3], s.color_end[3], t)
+        let x = v.x[i]
+        let y = v.y[i]
+        let z = v.z[i]
+        let ok = visible(size, a) && x.is_finite() && y.is_finite() && z.is_finite() &&
+            r.is_finite() && g.is_finite() && b.is_finite()
+        if !ok {
+            continue
+        }
+        let inst = ParticleInstance48 {
+            pos_size: [x, y, z, size]
+            color_alpha: [r, g, b, a]
+            motion_rot_fade: [0.0, 0.0, 0.0, soft_fade]
+        }
+        let at = written * PARTICLE_INSTANCE_BYTES
+        store_f32s_le(mut out, at, inst.pos_size)
+        store_f32s_le(mut out, at + 16, inst.color_alpha)
+        store_f32s_le(mut out, at + 32, inst.motion_rot_fade)
+        written += 1
+    }
+    written.to_u32()
+}
+
+/// Deterministic smooth flicker multiplier strictly in `[0.82, 1.18]` for local light modulation.
+/// Pure IEEE-754 arithmetic (zero trig).
+@budget(max_heap_allocs: 0)
+pub fn VfxSystem3D.flicker_factor(seed: u64, tick: u64) -> f32 {
+    let rng = core.SeededRng.from_seed(seed)
+    let p0 = (rng.next_u32() % 1000).to_f32() * 0.001
+    let p1 = (rng.next_u32() % 1000).to_f32() * 0.001
+    let p2 = (rng.next_u32() % 1000).to_f32() * 0.001
+    let tf = (tick % 1000000).to_f32()
+    let w1 = vfx_wave(p0 + tf * 0.053)
+    let w2 = vfx_wave(p1 + tf * 0.032)
+    let w3 = vfx_wave(p2 + tf * 0.141)
+    let combined = std.num.clamp(w1 * 0.55 + w2 * 0.30 + w3 * 0.15, -1.0, 1.0)
+    std.num.clamp(1.0 + combined * 0.18, 0.82, 1.18)
+}
+
+/// Bit-exact FNV-1a hash across every emitter lane and RNG state for determinism checks.
+pub fn VfxSystem3D.state_hash(sys: VfxSystem3D) -> u64 {
+    let h = fnv_mix_u64(FNV_OFFSET_BASIS, sys.tick)
+    h = fnv_mix_u64(h, sys.emitters.len())
+    for i in 0..sys.emitters.len() {
+        let e = sys.emitters[i]
+        h = fnv_mix_u64(h, e.pool.state_hash())
+        h = fnv_mix_u64(h, e.rng.state)
+        h = hash_f32(h, e.spawn_accum)
+        h = fnv_mix_u64(h, e.tick)
+    }
+    h
+}

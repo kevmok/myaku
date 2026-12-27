@@ -1,0 +1,641 @@
+// Pure IEEE-754 sloped-terrain two-bone foot IK with zero-slip world/support foot locking,
+// bounded pelvis drop, cubic lock release, and clamped ground-normal foot alignment.
+//
+// Strictly deterministic: uses only IEEE-754 `+ - * /` and `sqrt` (zero trig, exp, log, pow,
+// or fma), zero `Map`/`Set`, and zero heap allocations inside warmed `SlopeFootIkState.apply`.
+namespace myaku_motion
+
+/// Ground query result beneath one foot in world space (Y-up metres).
+/// `support_vel` is the linear velocity of a moving supporting platform (zero on static terrain).
+@derive(Copy, Eq)
+pub struct FootGroundSample {
+    pub hit: bool = false
+    pub ground_y: f32 = 0.0
+    pub normal: math.Vec3 = math.Vec3.Y
+    pub support_vel: math.Vec3 = math.Vec3.ZERO
+}
+
+/// Configuration for `SlopeFootIkState.apply`.
+/// Defaults match `assets/models/hero_explorer.glb` (`FootL`/`FootR` head at `y = 0.08`, sole at `y = 0.0`,
+/// facing `+Z`).
+@derive(Copy, Eq)
+pub struct SlopeIkConfig {
+    pub left_leg: TwoBoneChain
+    pub right_leg: TwoBoneChain
+    pub pelvis_joint: u16
+    /// Vertical offset from the ground surface up to the ankle joint centre.
+    pub sole_height_offset: f32 = 0.08
+    /// Maximum downward pelvis shift along world `-Y` to keep downhill feet reachable.
+    pub max_pelvis_drop: f32 = 0.35
+    /// Critically damped spring natural frequency (rad/s) for pelvis recovery.
+    pub pelvis_smooth_rate: f32 = 14.0
+    /// Duration (seconds) over which a lifted foot releases from its locked world anchor back to
+    /// the animated pose along a C1 cubic ease curve.
+    pub foot_lock_blend_s: f32 = 0.08
+    /// Minimum allowed `normal.y` cosine for foot alignment (clamps extreme cliff tilts smoothly).
+    pub max_foot_tilt_cos: f32 = 0.65
+    /// Forward knee bend pole in character local space.
+    pub knee_pole_local: math.Vec3 = math.Vec3.Z
+    /// Locks a foot onto ground hit when its animated sole height above `root_pos.y` is within
+    /// this threshold, even if no explicit plant marker is active.
+    pub plant_height_threshold: f32 = 0.045
+}
+
+/// Authored plant phase intent for both feet (`FootPlant`..`FootLift`).
+@derive(Copy, Eq)
+pub struct FootPlantIntent {
+    pub left: bool = false
+    pub right: bool = false
+    /// When true, height-threshold auto-planting is bypassed so authored `FootPlant`/`FootLift`
+    /// markers solely control stance vs swing. Marker-driven gait clips (`Walk`/`Run`) should set
+    /// `use_intent_only: true` for exact authored plant/lift phases.
+    pub use_intent_only: bool = false
+}
+
+/// Extra sole height (metres) above `plant_height_threshold` required before height-based
+/// auto-plant may re-engage after a lift.
+priv const LIFT_HYSTERESIS_M: f32 = 0.02
+/// Maximum single-step delta (seconds) applied when carrying locked anchors on moving supports.
+priv const MAX_CARRY_DT_S: f32 = 0.25
+/// Clamp on tangent-plane vertical projection when re-planting mid-release on steep terrain.
+priv const MAX_REPLANT_SLOPE_DY_M: f32 = 0.35
+
+/// Per-foot world-space lock and smooth release state.
+@derive(Eq)
+pub struct SlopeFootLock {
+    pub locked: bool = false
+    pub anchor_world: math.Vec3 = math.Vec3.ZERO
+    pub anchor_normal: math.Vec3 = math.Vec3.Y
+    /// Normalized release progress in `[0.0, 1.0]` (`0.0` at lift, `1.0` once fully released).
+    pub blend_t: f32 = 1.0
+    pub prev_foot_world: math.Vec3 = math.Vec3.ZERO
+    priv release_offset: math.Vec3 = math.Vec3.ZERO
+    priv release_normal: math.Vec3 = math.Vec3.Y
+    priv started: bool = false
+    priv wait_for_lift: bool = false
+    priv prev_intent: bool = false
+}
+
+pub fn SlopeFootLock.new() -> SlopeFootLock {
+    SlopeFootLock {}
+}
+
+pub fn SlopeFootLock.reset(mut lock: SlopeFootLock) {
+    lock = SlopeFootLock {}
+}
+
+priv fn SlopeFootLock.state_hash(lock: SlopeFootLock, h: u64) -> u64 {
+    let out = hash_bool(hash_bool(h, lock.locked), lock.started)
+    out = hash_bool(out, lock.wait_for_lift)
+    out = hash_bool(out, lock.prev_intent)
+    out = hash_vec3(hash_vec3(out, lock.anchor_world), lock.anchor_normal)
+    out = hash_f32(out, lock.blend_t)
+    out = hash_vec3(out, lock.prev_foot_world)
+    out = hash_vec3(hash_vec3(out, lock.release_offset), lock.release_normal)
+    out
+}
+
+/// Persistent state and pre-allocated palette scratch buffer for zero-allocation sloped foot IK.
+pub struct SlopeFootIkState {
+    pub pelvis_offset_y: f32
+    pub left: SlopeFootLock
+    pub right: SlopeFootLock
+    pub left_miss_m: f32
+    pub right_miss_m: f32
+    pub left_planted: bool
+    pub right_planted: bool
+    pub pelvis_drop_applied: f32
+    pub cumulative_slip_l: f32
+    pub cumulative_slip_r: f32
+    priv pelvis_smoother: PelvisDropSmoother
+    priv palette: JointPalette
+}
+
+/// Post-IK world telemetry returned by `SlopeFootIkState.apply`.
+@derive(Eq)
+pub struct SlopeIkReport {
+    pub left_foot_world: math.Vec3
+    pub right_foot_world: math.Vec3
+    pub left_normal: math.Vec3
+    pub right_normal: math.Vec3
+    pub left_miss_m: f32
+    pub right_miss_m: f32
+    pub left_planted: bool
+    pub right_planted: bool
+    pub pelvis_drop_applied: f32
+    pub left_slip_delta_m: f32
+    pub right_slip_delta_m: f32
+    pub cumulative_slip_l: f32
+    pub cumulative_slip_r: f32
+}
+
+/// Allocates the reusable joint palette once so every subsequent `apply` runs allocation-free.
+pub fn SlopeFootIkState.new(skel: Skeleton) -> SlopeFootIkState {
+    SlopeFootIkState {
+        pelvis_offset_y: 0.0
+        left: SlopeFootLock.new()
+        right: SlopeFootLock.new()
+        left_miss_m: 0.0
+        right_miss_m: 0.0
+        left_planted: false
+        right_planted: false
+        pelvis_drop_applied: 0.0
+        cumulative_slip_l: 0.0
+        cumulative_slip_r: 0.0
+        pelvis_smoother: PelvisDropSmoother.new()
+        palette: JointPalette.from_skeleton(skel)
+    }
+}
+
+/// Clears foot locks, pelvis drop smoothing, and slip counters (call on teleport or respawn).
+@budget(max_heap_allocs: 0)
+pub fn SlopeFootIkState.reset(mut state: SlopeFootIkState) {
+    state.pelvis_offset_y = 0.0
+    state.left.reset()
+    state.right.reset()
+    state.left_miss_m = 0.0
+    state.right_miss_m = 0.0
+    state.left_planted = false
+    state.right_planted = false
+    state.pelvis_drop_applied = 0.0
+    state.cumulative_slip_l = 0.0
+    state.cumulative_slip_r = 0.0
+    state.pelvis_smoother = PelvisDropSmoother.new()
+}
+
+/// World-space position of `joint_index` from the most recent `apply`.
+pub fn SlopeFootIkState.joint_world_position(state: SlopeFootIkState, joint_index: u64) -> math.Vec3 {
+    if joint_index < state.palette.joint_count() {
+        state.palette.joint_position(joint_index)
+    } else {
+        math.Vec3.ZERO
+    }
+}
+
+/// World-space transform matrix of `joint_index` from the most recent `apply`.
+pub fn SlopeFootIkState.joint_world_matrix(state: SlopeFootIkState, joint_index: u64) -> math.Mat4 {
+    if joint_index < state.palette.joint_count() {
+        state.palette.world_matrices[joint_index]
+    } else {
+        math.Mat4.IDENTITY
+    }
+}
+
+/// Deterministic FNV-1a hash of the IK solver state and diagnostics.
+pub fn SlopeFootIkState.state_hash(state: SlopeFootIkState) -> u64 {
+    let h = hash_f32(FNV_OFFSET_BASIS, state.pelvis_offset_y)
+    h = state.left.state_hash(h)
+    h = state.right.state_hash(h)
+    h = hash_f32(hash_f32(h, state.left_miss_m), state.right_miss_m)
+    h = hash_bool(hash_bool(h, state.left_planted), state.right_planted)
+    h = hash_f32(h, state.pelvis_drop_applied)
+    h = hash_f32(hash_f32(h, state.cumulative_slip_l), state.cumulative_slip_r)
+    h = hash_f32(hash_f32(h, state.pelvis_smoother.drop_m), state.pelvis_smoother.velocity)
+    h
+}
+
+priv fn safe_vec3(v: math.Vec3) -> math.Vec3 {
+    if v.is_finite() { v } else { math.Vec3.ZERO }
+}
+
+priv fn safe_dt(dt: f32) -> f32 {
+    if dt.is_finite() && dt > 0.0 { dt } else { 0.0 }
+}
+
+/// Cubic Hermite ease from `1.0` at `t = 0` down to `0.0` at `t = 1`, zero slope at both ends.
+priv fn cubic_release_weight(t: f32) -> f32 {
+    let s = clamp01(t)
+    let r = 1.0 - s
+    r * r * (1.0 + 2.0 * s)
+}
+
+/// Clamps a surface normal into the upper hemisphere with `normal.y >= min_cos`.
+/// Pure IEEE-754 `+ - * /` and `sqrt`.
+priv fn clamp_ground_normal(raw: math.Vec3, max_foot_tilt_cos: f32) -> math.Vec3 {
+    let n = raw.try_normalize() ?? math.Vec3.Y
+    if n.y < 0.0 {
+        n = n.neg()
+    }
+    let min_cos = clamp_f32(max_foot_tilt_cos, 0.01, 1.0)
+    if n.y >= min_cos {
+        return n
+    }
+    let h_sq = n.x * n.x + n.z * n.z
+    if h_sq <= 1.0e-12 {
+        return math.Vec3.Y
+    }
+    let h_len = std.f32.sqrt(h_sq)
+    let target_h = std.f32.sqrt(std.f32.max(0.0, 1.0 - min_cos * min_cos))
+    let scale = target_h / h_len
+    math.Vec3 { x: n.x * scale, y: min_cos, z: n.z * scale }.try_normalize() ?? math.Vec3.Y
+}
+
+priv fn blend_unit_normal(from: math.Vec3, to: math.Vec3, alpha: f32) -> math.Vec3 {
+    let a = clamp01(alpha)
+    let mixed = from.scale(1.0 - a).add(to.scale(a))
+    mixed.try_normalize() ?? math.Vec3.Y
+}
+
+priv fn raise_above_ground(pos: math.Vec3, ground: FootGroundSample, sole_offset: f32) -> math.Vec3 {
+    if ground.hit && ground.ground_y.is_finite() {
+        let floor_y = ground.ground_y + sole_offset
+        if pos.y < floor_y {
+            return math.Vec3 { x: pos.x, y: floor_y, z: pos.z }
+        }
+    }
+    pos
+}
+
+/// Result of updating one foot's lock state for the current tick.
+@derive(Copy, Eq)
+priv struct FootTargetUpdate {
+    priv target: math.Vec3
+    priv normal: math.Vec3
+    priv planted: bool
+    priv was_locked: bool
+    priv fresh_plant: bool
+    priv support_shift: math.Vec3
+}
+
+/// Projects vertical ground offset from `anim_pos` to `cur_xz` along the local tangent plane
+/// of `raw_normal` so mid-release re-plants sit flush on sloped terrain without popping.
+priv fn tangent_plane_dy(raw_normal: math.Vec3, dx: f32, dz: f32) -> f32 {
+    let n = raw_normal.try_normalize() ?? math.Vec3.Y
+    if n.y < 0.0 {
+        n = n.neg()
+    }
+    let denom = std.f32.max(n.y, 0.35)
+    let dy = -(n.x * dx + n.z * dz) / denom
+    clamp_f32(dy, -MAX_REPLANT_SLOPE_DY_M, MAX_REPLANT_SLOPE_DY_M)
+}
+
+/// Shifts an unlocked foot vertically by the local terrain elevation delta relative to `root_y`
+/// (bounded by `max_drop`) so swinging feet follow uphill and downhill slopes without early
+/// slams or floating heel strikes.
+priv fn slope_adjusted_swing(anim_pos: math.Vec3, root_y: f32, ground: FootGroundSample, max_drop: f32) -> math.Vec3 {
+    if !ground.hit || !ground.ground_y.is_finite() || !root_y.is_finite() {
+        return anim_pos
+    }
+    let limit = if max_drop.is_finite() && max_drop > 0.0 { max_drop } else { 0.35 }
+    let delta_y = clamp_f32(ground.ground_y - root_y, -limit, limit)
+    math.Vec3 { x: anim_pos.x, y: anim_pos.y + delta_y, z: anim_pos.z }
+}
+
+priv fn update_foot_target(
+    mut lock: SlopeFootLock,
+    anim_pos: math.Vec3,
+    root_y: f32,
+    ground: FootGroundSample,
+    plant_intent: bool,
+    use_intent_only: bool,
+    cfg: SlopeIkConfig,
+    dt: f32
+) -> FootTargetUpdate {
+    let sole_offset = if cfg.sole_height_offset.is_finite() { cfg.sole_height_offset } else { 0.0 }
+    let blend_s = if cfg.foot_lock_blend_s.is_finite() && cfg.foot_lock_blend_s > 0.0 { cfg.foot_lock_blend_s } else { 0.0 }
+    let max_drop = if cfg.max_pelvis_drop.is_finite() && cfg.max_pelvis_drop > 0.0 { cfg.max_pelvis_drop } else { 0.35 }
+    let ground_ok = ground.hit && ground.ground_y.is_finite()
+    // Compare sole clearance relative to the clip's own root plane; `slope_adjusted_swing` keeps
+    // the foot tracking the sloped surface underneath so uphill/downhill strides neither trigger
+    // early auto-plants nor slam downward on heel strike.
+    let anim_sole_h = anim_pos.y - root_y - sole_offset
+    let swing_base = slope_adjusted_swing(anim_pos, root_y, ground, max_drop)
+    // Explicit authored FootLift (falling edge on `plant_intent`) must override height auto-plant.
+    if lock.prev_intent && !plant_intent {
+        lock.wait_for_lift = true
+    } else if lock.wait_for_lift && (plant_intent || anim_sole_h > cfg.plant_height_threshold + LIFT_HYSTERESIS_M) {
+        lock.wait_for_lift = false
+    }
+    lock.prev_intent = plant_intent
+    let height_plant = !use_intent_only && !lock.wait_for_lift && anim_sole_h <= cfg.plant_height_threshold
+    let want_plant = ground_ok && (plant_intent || height_plant)
+    let carry_dt = clamp_f32(dt, 0.0, MAX_CARRY_DT_S)
+    let support_shift = safe_vec3(ground.support_vel).scale(carry_dt)
+    let was_locked = lock.locked
+    if !lock.started {
+        lock.started = true
+        lock.prev_foot_world = anim_pos
+    }
+    if want_plant && was_locked {
+        // Carry the planted anchor strictly with the supporting surface velocity (zero on static ground).
+        lock.anchor_world = lock.anchor_world.add(support_shift)
+        return FootTargetUpdate {
+            target: lock.anchor_world
+            normal: lock.anchor_normal
+            planted: true
+            was_locked: true
+            fresh_plant: false
+            support_shift
+        }
+    }
+    if want_plant && !was_locked {
+        // When re-planting during an active release ease, keep the eased horizontal position and
+        // project its height onto the local ground tangent plane to avoid single-tick teleports.
+        let (anchor_x, anchor_z, slope_dy): (f32, f32, f32) = if lock.blend_t < 1.0 {
+            let ease = cubic_release_weight(lock.blend_t)
+            let eased = swing_base.add(lock.release_offset.scale(ease))
+            (eased.x, eased.z, tangent_plane_dy(ground.normal, eased.x - anim_pos.x, eased.z - anim_pos.z))
+        } else {
+            (anim_pos.x, anim_pos.z, 0.0)
+        }
+        let anchor = math.Vec3 { x: anchor_x, y: ground.ground_y + slope_dy + sole_offset, z: anchor_z }
+        let n = clamp_ground_normal(ground.normal, cfg.max_foot_tilt_cos)
+        lock.locked = true
+        lock.anchor_world = anchor
+        lock.anchor_normal = n
+        lock.blend_t = 0.0
+        lock.release_offset = math.Vec3.ZERO
+        lock.release_normal = n
+        return FootTargetUpdate {
+            target: anchor
+            normal: n
+            planted: true
+            was_locked: false
+            fresh_plant: true
+            support_shift: math.Vec3.ZERO
+        }
+    }
+    if !want_plant && was_locked {
+        // Begin cubic release from the carried anchor back toward the animated foot.
+        // Suppress height-based re-plant until the foot clears hysteresis (or intent goes true),
+        // but never latch `wait_for_lift` on a ground-hit dropout where the foot never lifted.
+        if !plant_intent && ground_ok {
+            lock.wait_for_lift = true
+        }
+        let carried = lock.anchor_world.add(support_shift)
+        lock.locked = false
+        lock.release_offset = carried.sub(swing_base)
+        lock.release_normal = lock.anchor_normal
+        if blend_s <= 0.0 {
+            lock.blend_t = 1.0
+            let pos = raise_above_ground(swing_base, ground, sole_offset)
+            return FootTargetUpdate {
+                target: pos
+                normal: math.Vec3.Y
+                planted: false
+                was_locked: true
+                fresh_plant: false
+                support_shift
+            }
+        }
+        lock.blend_t = 0.0
+        let pos = raise_above_ground(carried, ground, sole_offset)
+        return FootTargetUpdate {
+            target: pos
+            normal: lock.release_normal
+            planted: false
+            was_locked: true
+            fresh_plant: false
+            support_shift
+        }
+    }
+    // Unlocked swing phase (with optional ongoing cubic release decay).
+    if lock.blend_t < 1.0 {
+        lock.blend_t = if blend_s > 0.0 { clamp01(lock.blend_t + dt / blend_s) } else { 1.0 }
+        let ease = cubic_release_weight(lock.blend_t)
+        let pos = raise_above_ground(swing_base.add(lock.release_offset.scale(ease)), ground, sole_offset)
+        let n = blend_unit_normal(lock.release_normal, math.Vec3.Y, 1.0 - ease)
+        return FootTargetUpdate {
+            target: pos
+            normal: n
+            planted: false
+            was_locked: false
+            fresh_plant: false
+            support_shift: math.Vec3.ZERO
+        }
+    }
+    FootTargetUpdate {
+        target: raise_above_ground(swing_base, ground, sole_offset)
+        normal: math.Vec3.Y
+        planted: false
+        was_locked: false
+        fresh_plant: false
+        support_shift: math.Vec3.ZERO
+    }
+}
+
+priv fn chain_exact_reach(palette: JointPalette, chain: TwoBoneChain) -> f32 {
+    let r = chain.root.to_u64()
+    let m = chain.mid.to_u64()
+    let t = chain.tip.to_u64()
+    let n = palette.joint_count()
+    if r >= n || m >= n || t >= n {
+        return 0.0
+    }
+    let upper = palette.joint_position(m).distance(palette.joint_position(r))
+    let lower = palette.joint_position(t).distance(palette.joint_position(m))
+    let soft = clamp_f32(chain.softness, 0.0, 0.5)
+    (upper + lower) * MAX_REACH * (1.0 - soft)
+}
+
+priv fn chain_valid(chain: TwoBoneChain, joint_count: u64) -> bool {
+    chain.root.to_u64() < joint_count && chain.mid.to_u64() < joint_count && chain.tip.to_u64() < joint_count
+}
+
+priv fn apply_pelvis_drop(
+    skel: Skeleton,
+    palette: JointPalette,
+    root_world: math.Mat4,
+    pelvis_joint: u16,
+    drop_m: f32,
+    mut pose: LocalPose
+) {
+    let pi = pelvis_joint.to_u64()
+    if pi >= pose.joint_count() || pi >= skel.joint_count() || !(drop_m > 0.0) {
+        return
+    }
+    let parent = skel.parent_of(pi)
+    let parent_world = if parent >= 0 && parent.to_u64() < palette.joint_count() {
+        palette.world_matrices[parent.to_u64()].mul(skel.parent_offsets[pi])
+    } else {
+        root_world.mul(skel.parent_offsets[pi])
+    }
+    let scale_x = column3(parent_world.x_axis).length()
+    let inv_scale = if scale_x > EPS_LENGTH && scale_x.is_finite() { 1.0 / scale_x } else { 1.0 }
+    let parent_rot = quat_from_mat4(parent_world)
+    let world_shift = math.Vec3 { x: 0.0, y: -drop_m, z: 0.0 }
+    let local_shift = parent_rot.conjugate().mul_vec3(world_shift).scale(inv_scale)
+    pose.set_translation(pi, pose.get_translation(pi).add(local_shift))
+}
+
+priv fn align_foot_to_normal(
+    skel: Skeleton,
+    palette: JointPalette,
+    root_world: math.Mat4,
+    tip_joint: u16,
+    anim_world_rot: math.Quat,
+    target_normal: math.Vec3,
+    mut pose: LocalPose
+) {
+    let ti = tip_joint.to_u64()
+    if ti >= pose.joint_count() || ti >= skel.joint_count() || ti >= palette.joint_count() {
+        return
+    }
+    let tilt = quat_between(math.Vec3.Y, target_normal)
+    let desired_world = tilt.mul(anim_world_rot).normalize_or_identity()
+    let parent = skel.parent_of(ti)
+    let parent_world = if parent >= 0 && parent.to_u64() < palette.joint_count() {
+        palette.world_matrices[parent.to_u64()].mul(skel.parent_offsets[ti])
+    } else {
+        root_world.mul(skel.parent_offsets[ti])
+    }
+    let parent_rot = quat_from_mat4(parent_world)
+    pose.set_rotation(ti, parent_rot.conjugate().mul(desired_world).normalize_or_identity())
+}
+
+priv fn refused_report(state: SlopeFootIkState) -> SlopeIkReport {
+    SlopeIkReport {
+        left_foot_world: state.left.prev_foot_world
+        right_foot_world: state.right.prev_foot_world
+        left_normal: math.Vec3.Y
+        right_normal: math.Vec3.Y
+        left_miss_m: std.f32.INFINITY
+        right_miss_m: std.f32.INFINITY
+        left_planted: false
+        right_planted: false
+        pelvis_drop_applied: 0.0
+        left_slip_delta_m: 0.0
+        right_slip_delta_m: 0.0
+        cumulative_slip_l: state.cumulative_slip_l
+        cumulative_slip_r: state.cumulative_slip_r
+    }
+}
+
+/// Applies sloped-terrain two-bone foot IK, zero-slip foot lock, bounded pelvis drop, and
+/// clamped ground-normal foot alignment in place on `local_pose`. Zero heap allocations when
+/// `state` was constructed via `SlopeFootIkState.new(skel)`.
+@budget(max_heap_allocs: 0)
+pub fn SlopeFootIkState.apply(
+    mut state: SlopeFootIkState,
+    config: SlopeIkConfig,
+    skel: Skeleton,
+    root_pos: math.Vec3,
+    root_rot: math.Quat,
+    mut local_pose: LocalPose,
+    left_ground: FootGroundSample,
+    right_ground: FootGroundSample,
+    plant_intent: FootPlantIntent,
+    dt: f32
+) -> SlopeIkReport {
+    let n = std.num.min(skel.joint_count(), std.num.min(local_pose.joint_count(), state.palette.joint_count()))
+    if !root_pos.is_finite() || !root_rot.is_finite() ||
+       !chain_valid(config.left_leg, n) || !chain_valid(config.right_leg, n) {
+        return refused_report(state)
+    }
+    let step_dt = safe_dt(dt)
+    let root_q = root_rot.normalize_or_identity()
+    let root_world = math.Mat4.from_rotation_translation(root_q, root_pos)
+
+    // 1. Evaluate animated world-space joint transforms before IK.
+    compute_palette(skel, local_pose, root_world, mut state.palette)
+    let lt = config.left_leg.tip.to_u64()
+    let rt = config.right_leg.tip.to_u64()
+    let anim_l = state.palette.joint_position(lt)
+    let anim_r = state.palette.joint_position(rt)
+    let anim_l_rot = quat_from_mat4(state.palette.world_matrices[lt])
+    let anim_r_rot = quat_from_mat4(state.palette.world_matrices[rt])
+
+    // 2. Update world-space foot locks and cubic release curves.
+    let ul = update_foot_target(mut state.left, anim_l, root_pos.y, left_ground, plant_intent.left, plant_intent.use_intent_only, config, step_dt)
+    let ur = update_foot_target(mut state.right, anim_r, root_pos.y, right_ground, plant_intent.right, plant_intent.use_intent_only, config, step_dt)
+
+    // 3. Compute bounded pelvis drop so both hips reach their targets without over-extension.
+    let pelvis_valid = config.pelvis_joint.to_u64() < n
+    let drop_m: f32 = 0.0
+    if pelvis_valid {
+        let max_drop = if config.max_pelvis_drop.is_finite() && config.max_pelvis_drop > 0.0 { config.max_pelvis_drop } else { 0.0 }
+        let legs: [LegReach; 2] = [
+            LegReach {
+                hip: state.palette.joint_position(config.left_leg.root.to_u64())
+                target: ul.target
+                max_reach_m: chain_exact_reach(state.palette, config.left_leg)
+            }
+            LegReach {
+                hip: state.palette.joint_position(config.right_leg.root.to_u64())
+                target: ur.target
+                max_reach_m: chain_exact_reach(state.palette, config.right_leg)
+            }
+        ]
+        let req = solve_pelvis_drop(legs, math.Vec3.Y, 0.0, max_drop)
+        let smoothed = state.pelvis_smoother.step(req.drop_m, config.pelvis_smooth_rate, step_dt)
+        // Track required drop immediately on descent so locked feet never drag off the slope,
+        // while rising back up smoothly via the critically damped spring.
+        drop_m = clamp_f32(std.f32.max(smoothed, req.drop_m), 0.0, max_drop)
+        if drop_m > smoothed {
+            state.pelvis_smoother.drop_m = drop_m
+            if state.pelvis_smoother.velocity < 0.0 {
+                state.pelvis_smoother.velocity = 0.0
+            }
+        }
+    } else {
+        state.pelvis_smoother = PelvisDropSmoother.new()
+    }
+    state.pelvis_offset_y = -drop_m
+    state.pelvis_drop_applied = drop_m
+
+    if drop_m > 0.0 {
+        apply_pelvis_drop(skel, state.palette, root_world, config.pelvis_joint, drop_m, mut local_pose)
+        compute_palette(skel, local_pose, root_world, mut state.palette)
+    }
+
+    // 4. Solve both legs with character-space forward knee pole.
+    let pole_world = root_q.mul_vec3(config.knee_pole_local)
+    let res_l = solve_two_bone_ik(mut local_pose, state.palette, config.left_leg, TwoBoneGoal { target: ul.target, pole: pole_world, weight: 1.0 })
+    compute_palette(skel, local_pose, root_world, mut state.palette)
+    let res_r = solve_two_bone_ik(mut local_pose, state.palette, config.right_leg, TwoBoneGoal { target: ur.target, pole: pole_world, weight: 1.0 })
+    compute_palette(skel, local_pose, root_world, mut state.palette)
+
+    // 5. Align each foot cleanly to its clamped ground normal (or smooth release normal).
+    align_foot_to_normal(skel, state.palette, root_world, config.left_leg.tip, anim_l_rot, ul.normal, mut local_pose)
+    align_foot_to_normal(skel, state.palette, root_world, config.right_leg.tip, anim_r_rot, ur.normal, mut local_pose)
+    compute_palette(skel, local_pose, root_world, mut state.palette)
+
+    let post_l = state.palette.joint_position(lt)
+    let post_r = state.palette.joint_position(rt)
+
+    // 6. Track per-tick and cumulative support-relative planted slip.
+    let slip_l: f32 = 0.0
+    if ul.fresh_plant {
+        state.cumulative_slip_l = 0.0
+    } else if ul.planted && ul.was_locked {
+        let expected_l = state.left.prev_foot_world.add(ul.support_shift)
+        slip_l = post_l.sub(expected_l).length()
+        state.cumulative_slip_l += slip_l
+    } else if !ul.planted {
+        state.cumulative_slip_l = 0.0
+    }
+
+    let slip_r: f32 = 0.0
+    if ur.fresh_plant {
+        state.cumulative_slip_r = 0.0
+    } else if ur.planted && ur.was_locked {
+        let expected_r = state.right.prev_foot_world.add(ur.support_shift)
+        slip_r = post_r.sub(expected_r).length()
+        state.cumulative_slip_r += slip_r
+    } else if !ur.planted {
+        state.cumulative_slip_r = 0.0
+    }
+
+    state.left.prev_foot_world = post_l
+    state.right.prev_foot_world = post_r
+    state.left_miss_m = res_l.miss_m
+    state.right_miss_m = res_r.miss_m
+    state.left_planted = ul.planted
+    state.right_planted = ur.planted
+
+    SlopeIkReport {
+        left_foot_world: post_l
+        right_foot_world: post_r
+        left_normal: ul.normal
+        right_normal: ur.normal
+        left_miss_m: res_l.miss_m
+        right_miss_m: res_r.miss_m
+        left_planted: ul.planted
+        right_planted: ur.planted
+        pelvis_drop_applied: drop_m
+        left_slip_delta_m: slip_l
+        right_slip_delta_m: slip_r
+        cumulative_slip_l: state.cumulative_slip_l
+        cumulative_slip_r: state.cumulative_slip_r
+    }
+}
