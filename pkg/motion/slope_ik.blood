@@ -46,7 +46,18 @@ pub struct SlopeIkConfig {
 pub struct FootPlantIntent {
     pub left: bool = false
     pub right: bool = false
+    /// When true, height-threshold auto-planting is bypassed so authored `FootPlant`/`FootLift`
+    /// markers solely control stance vs swing.
+    pub use_intent_only: bool = false
 }
+
+/// Extra sole height (metres) above `plant_height_threshold` required before height-based
+/// auto-plant may re-engage after a lift.
+priv const LIFT_HYSTERESIS_M: f32 = 0.02
+/// Maximum single-step delta (seconds) applied when carrying locked anchors on moving supports.
+priv const MAX_CARRY_DT_S: f32 = 0.25
+/// Clamp on tangent-plane vertical projection when re-planting mid-release on steep terrain.
+priv const MAX_REPLANT_SLOPE_DY_M: f32 = 0.35
 
 /// Per-foot world-space lock and smooth release state.
 @derive(Eq)
@@ -60,6 +71,8 @@ pub struct SlopeFootLock {
     priv release_offset: math.Vec3 = math.Vec3.ZERO
     priv release_normal: math.Vec3 = math.Vec3.Y
     priv started: bool = false
+    priv wait_for_lift: bool = false
+    priv prev_intent: bool = false
 }
 
 pub fn SlopeFootLock.new() -> SlopeFootLock {
@@ -72,6 +85,8 @@ pub fn SlopeFootLock.reset(mut lock: SlopeFootLock) {
 
 priv fn SlopeFootLock.state_hash(lock: SlopeFootLock, h: u64) -> u64 {
     let out = hash_bool(hash_bool(h, lock.locked), lock.started)
+    out = hash_bool(out, lock.wait_for_lift)
+    out = hash_bool(out, lock.prev_intent)
     out = hash_vec3(hash_vec3(out, lock.anchor_world), lock.anchor_normal)
     out = hash_f32(out, lock.blend_t)
     out = hash_vec3(out, lock.prev_foot_world)
@@ -241,21 +256,60 @@ priv struct FootTargetUpdate {
     priv support_shift: math.Vec3
 }
 
+/// Projects vertical ground offset from `anim_pos` to `cur_xz` along the local tangent plane
+/// of `raw_normal` so mid-release re-plants sit flush on sloped terrain without popping.
+priv fn tangent_plane_dy(raw_normal: math.Vec3, dx: f32, dz: f32) -> f32 {
+    let n = raw_normal.try_normalize() ?? math.Vec3.Y
+    if n.y < 0.0 {
+        n = n.neg()
+    }
+    let denom = std.f32.max(n.y, 0.35)
+    let dy = -(n.x * dx + n.z * dz) / denom
+    clamp_f32(dy, -MAX_REPLANT_SLOPE_DY_M, MAX_REPLANT_SLOPE_DY_M)
+}
+
+/// Shifts an unlocked foot vertically by the local terrain elevation delta relative to `root_y`
+/// (bounded by `max_drop`) so swinging feet follow uphill and downhill slopes without early
+/// slams or floating heel strikes.
+priv fn slope_adjusted_swing(anim_pos: math.Vec3, root_y: f32, ground: FootGroundSample, max_drop: f32) -> math.Vec3 {
+    if !ground.hit || !ground.ground_y.is_finite() || !root_y.is_finite() {
+        return anim_pos
+    }
+    let limit = if max_drop.is_finite() && max_drop > 0.0 { max_drop } else { 0.35 }
+    let delta_y = clamp_f32(ground.ground_y - root_y, -limit, limit)
+    math.Vec3 { x: anim_pos.x, y: anim_pos.y + delta_y, z: anim_pos.z }
+}
+
 priv fn update_foot_target(
     mut lock: SlopeFootLock,
     anim_pos: math.Vec3,
     root_y: f32,
     ground: FootGroundSample,
     plant_intent: bool,
+    use_intent_only: bool,
     cfg: SlopeIkConfig,
     dt: f32
 ) -> FootTargetUpdate {
     let sole_offset = if cfg.sole_height_offset.is_finite() { cfg.sole_height_offset } else { 0.0 }
     let blend_s = if cfg.foot_lock_blend_s.is_finite() && cfg.foot_lock_blend_s > 0.0 { cfg.foot_lock_blend_s } else { 0.0 }
+    let max_drop = if cfg.max_pelvis_drop.is_finite() && cfg.max_pelvis_drop > 0.0 { cfg.max_pelvis_drop } else { 0.35 }
     let ground_ok = ground.hit && ground.ground_y.is_finite()
+    // Compare sole clearance relative to the clip's own root plane; `slope_adjusted_swing` keeps
+    // the foot tracking the sloped surface underneath so uphill/downhill strides neither trigger
+    // early auto-plants nor slam downward on heel strike.
     let anim_sole_h = anim_pos.y - root_y - sole_offset
-    let want_plant = ground_ok && (plant_intent || anim_sole_h <= cfg.plant_height_threshold)
-    let support_shift = safe_vec3(ground.support_vel).scale(dt)
+    let swing_base = slope_adjusted_swing(anim_pos, root_y, ground, max_drop)
+    // Explicit authored FootLift (falling edge on `plant_intent`) must override height auto-plant.
+    if lock.prev_intent && !plant_intent {
+        lock.wait_for_lift = true
+    } else if lock.wait_for_lift && (plant_intent || anim_sole_h > cfg.plant_height_threshold + LIFT_HYSTERESIS_M) {
+        lock.wait_for_lift = false
+    }
+    lock.prev_intent = plant_intent
+    let height_plant = !use_intent_only && !lock.wait_for_lift && anim_sole_h <= cfg.plant_height_threshold
+    let want_plant = ground_ok && (plant_intent || height_plant)
+    let carry_dt = clamp_f32(dt, 0.0, MAX_CARRY_DT_S)
+    let support_shift = safe_vec3(ground.support_vel).scale(carry_dt)
     let was_locked = lock.locked
     if !lock.started {
         lock.started = true
@@ -274,8 +328,16 @@ priv fn update_foot_target(
         }
     }
     if want_plant && !was_locked {
-        // Anchor at the exact XZ where `ground.ground_y` was sampled so sloped heights match 1:1.
-        let anchor = math.Vec3 { x: anim_pos.x, y: ground.ground_y + sole_offset, z: anim_pos.z }
+        // When re-planting during an active release ease, keep the eased horizontal position and
+        // project its height onto the local ground tangent plane to avoid single-tick teleports.
+        let (anchor_x, anchor_z, slope_dy): (f32, f32, f32) = if lock.blend_t < 1.0 {
+            let ease = cubic_release_weight(lock.blend_t)
+            let eased = swing_base.add(lock.release_offset.scale(ease))
+            (eased.x, eased.z, tangent_plane_dy(ground.normal, eased.x - anim_pos.x, eased.z - anim_pos.z))
+        } else {
+            (anim_pos.x, anim_pos.z, 0.0)
+        }
+        let anchor = math.Vec3 { x: anchor_x, y: ground.ground_y + slope_dy + sole_offset, z: anchor_z }
         let n = clamp_ground_normal(ground.normal, cfg.max_foot_tilt_cos)
         lock.locked = true
         lock.anchor_world = anchor
@@ -294,13 +356,17 @@ priv fn update_foot_target(
     }
     if !want_plant && was_locked {
         // Begin cubic release from the carried anchor back toward the animated foot.
+        // Suppress height-based re-plant until the foot clears hysteresis (or intent goes true).
+        if !plant_intent {
+            lock.wait_for_lift = true
+        }
         let carried = lock.anchor_world.add(support_shift)
         lock.locked = false
-        lock.release_offset = carried.sub(anim_pos)
+        lock.release_offset = carried.sub(swing_base)
         lock.release_normal = lock.anchor_normal
         if blend_s <= 0.0 {
             lock.blend_t = 1.0
-            let pos = raise_above_ground(anim_pos, ground, sole_offset)
+            let pos = raise_above_ground(swing_base, ground, sole_offset)
             return FootTargetUpdate {
                 target: pos
                 normal: math.Vec3.Y
@@ -325,7 +391,7 @@ priv fn update_foot_target(
     if lock.blend_t < 1.0 {
         lock.blend_t = if blend_s > 0.0 { clamp01(lock.blend_t + dt / blend_s) } else { 1.0 }
         let ease = cubic_release_weight(lock.blend_t)
-        let pos = raise_above_ground(anim_pos.add(lock.release_offset.scale(ease)), ground, sole_offset)
+        let pos = raise_above_ground(swing_base.add(lock.release_offset.scale(ease)), ground, sole_offset)
         let n = blend_unit_normal(lock.release_normal, math.Vec3.Y, 1.0 - ease)
         return FootTargetUpdate {
             target: pos
@@ -337,7 +403,7 @@ priv fn update_foot_target(
         }
     }
     FootTargetUpdate {
-        target: raise_above_ground(anim_pos, ground, sole_offset)
+        target: raise_above_ground(swing_base, ground, sole_offset)
         normal: math.Vec3.Y
         planted: false
         was_locked: false
@@ -468,33 +534,39 @@ pub fn SlopeFootIkState.apply(
     let anim_r_rot = quat_from_mat4(state.palette.world_matrices[rt])
 
     // 2. Update world-space foot locks and cubic release curves.
-    let ul = update_foot_target(mut state.left, anim_l, root_pos.y, left_ground, plant_intent.left, config, step_dt)
-    let ur = update_foot_target(mut state.right, anim_r, root_pos.y, right_ground, plant_intent.right, config, step_dt)
+    let ul = update_foot_target(mut state.left, anim_l, root_pos.y, left_ground, plant_intent.left, plant_intent.use_intent_only, config, step_dt)
+    let ur = update_foot_target(mut state.right, anim_r, root_pos.y, right_ground, plant_intent.right, plant_intent.use_intent_only, config, step_dt)
 
     // 3. Compute bounded pelvis drop so both hips reach their targets without over-extension.
-    let max_drop = if config.max_pelvis_drop.is_finite() && config.max_pelvis_drop > 0.0 { config.max_pelvis_drop } else { 0.0 }
-    let legs: [LegReach; 2] = [
-        LegReach {
-            hip: state.palette.joint_position(config.left_leg.root.to_u64())
-            target: ul.target
-            max_reach_m: chain_exact_reach(state.palette, config.left_leg)
+    let pelvis_valid = config.pelvis_joint.to_u64() < n
+    let drop_m: f32 = 0.0
+    if pelvis_valid {
+        let max_drop = if config.max_pelvis_drop.is_finite() && config.max_pelvis_drop > 0.0 { config.max_pelvis_drop } else { 0.0 }
+        let legs: [LegReach; 2] = [
+            LegReach {
+                hip: state.palette.joint_position(config.left_leg.root.to_u64())
+                target: ul.target
+                max_reach_m: chain_exact_reach(state.palette, config.left_leg)
+            }
+            LegReach {
+                hip: state.palette.joint_position(config.right_leg.root.to_u64())
+                target: ur.target
+                max_reach_m: chain_exact_reach(state.palette, config.right_leg)
+            }
+        ]
+        let req = solve_pelvis_drop(legs, math.Vec3.Y, 0.0, max_drop)
+        let smoothed = state.pelvis_smoother.step(req.drop_m, config.pelvis_smooth_rate, step_dt)
+        // Track required drop immediately on descent so locked feet never drag off the slope,
+        // while rising back up smoothly via the critically damped spring.
+        drop_m = clamp_f32(std.f32.max(smoothed, req.drop_m), 0.0, max_drop)
+        if drop_m > smoothed {
+            state.pelvis_smoother.drop_m = drop_m
+            if state.pelvis_smoother.velocity < 0.0 {
+                state.pelvis_smoother.velocity = 0.0
+            }
         }
-        LegReach {
-            hip: state.palette.joint_position(config.right_leg.root.to_u64())
-            target: ur.target
-            max_reach_m: chain_exact_reach(state.palette, config.right_leg)
-        }
-    ]
-    let req = solve_pelvis_drop(legs, math.Vec3.Y, 0.0, max_drop)
-    let smoothed = state.pelvis_smoother.step(req.drop_m, config.pelvis_smooth_rate, step_dt)
-    // Track required drop immediately on descent so locked feet never drag off the slope,
-    // while rising back up smoothly via the critically damped spring.
-    let drop_m = clamp_f32(std.f32.max(smoothed, req.drop_m), 0.0, max_drop)
-    if drop_m > smoothed {
-        state.pelvis_smoother.drop_m = drop_m
-        if state.pelvis_smoother.velocity < 0.0 {
-            state.pelvis_smoother.velocity = 0.0
-        }
+    } else {
+        state.pelvis_smoother = PelvisDropSmoother.new()
     }
     state.pelvis_offset_y = -drop_m
     state.pelvis_drop_applied = drop_m
