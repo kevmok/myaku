@@ -1,0 +1,460 @@
+// Heightfield ground: one world-space vertex per height sample, drawn in chunks that share it.
+namespace draw
+
+priv const TERRAIN_VS: u64 = 63
+priv const TERRAIN_VERTEX_BYTES: u64 = 48
+pub const TERRAIN_LAYERS: u64 = 4
+
+/// A height grid with the vertex positions and the v00 to v11 diagonal of phys3's heightfield, so
+/// drawn and collided ground agree. Vertex (ix, iz) lies at
+/// (origin_x + ix * cell_size, heights[iz * cols + ix], origin_z + iz * cell_size).
+pub struct TerrainGrid3D {
+    pub cols: u32
+    pub rows: u32
+    pub cell_size: f32
+    pub origin_x: f32 = 0.0
+    pub origin_z: f32 = 0.0
+    /// World heights, with any height scale already applied.
+    pub heights: Vec<f32>
+    /// Layer weights per vertex, normalized on upload. Empty covers the ground with layer 0.
+    pub splat: Vec<[f32; 4]> = []
+    /// Cells along each side of a chunk, the unit of culling.
+    pub chunk_cells: u32 = 32
+}
+
+/// One layer's tileable maps. A missing map reads as white, flat, or fully rough and nonmetallic.
+/// Maps of one kind may differ in size if their mip chains reach a common one.
+pub struct TerrainLayerMaps {
+    pub albedo: Option<CpuTexture> = .None
+    pub normal: Option<CpuTexture> = .None
+    pub orm: Option<CpuTexture> = .None
+}
+
+/// How uploaded ground looks. Slope is 1 - normal.y.
+pub struct TerrainLook3D {
+    /// Texture repeats per metre.
+    pub uv_scales: [f32; 4] = [0.25; 4]
+    pub tints: [[f32; 3]; 4] = [[1.0; 3]; 4]
+    /// The layer projected from three sides over steep ground. 4 or more turns cliffs off.
+    pub cliff_layer: u32 = 3
+    pub cliff_slope_start: f32 = 0.55
+    pub cliff_slope_end: f32 = 0.78
+    pub triplanar_scale: f32 = 0.25
+    /// Metres above an enabled water plane that stay dark and smooth.
+    pub wet_band_height: f32 = 0.45
+    pub wet_roughness_scale: f32 = 0.35
+    pub normal_scale: f32 = 1.0
+    pub occlusion_strength: f32 = 1.0
+    pub object_id: u32 = 0
+    pub cast_shadow: bool = true
+}
+
+@repr(C)
+@derive(Copy)
+pub struct TerrainVertex3D {
+    pub pos: [f32; 3]
+    pub normal: [f32; 3]
+    pub uv: [f32; 2]
+    pub splat: [f32; 4]
+}
+
+/// A range of the shared index buffer, with exact bounds.
+@derive(Copy)
+pub struct TerrainChunkGpu {
+    pub first_index: u32
+    pub index_count: u32
+    pub aabb_min: [f32; 3]
+    pub aabb_max: [f32; 3]
+}
+
+pub struct TerrainMesh3D {
+    /// Row-major, one per height sample.
+    pub vertices: Vec<TerrainVertex3D>
+    pub indices: Vec<u32>
+    /// Row-major. Consecutive chunks are consecutive index ranges.
+    pub chunks: Vec<TerrainChunkGpu>
+}
+
+@derive(Copy, Eq, Show)
+pub struct TerrainGpuHandle {
+    pub id: u64
+}
+
+priv struct TerrainGpu {
+    id: u64
+    buffers: Mesh
+    chunks: Vec<TerrainChunkGpu>
+    albedo: GpuTextureSlot
+    normal: GpuTextureSlot
+    orm: GpuTextureSlot
+}
+
+priv struct ActiveTerrain {
+    index: u64
+    look: TerrainLook3D
+}
+
+priv fn rising_axis(origin: f32, size: f32, count: u32) -> bool {
+    let last = origin
+    for i in 1u32..count {
+        let v = origin + i.to_f32() * size
+        if !v.is_finite() || v <= last { return false }
+        last = v
+    }
+    origin.is_finite()
+}
+
+priv fn check_terrain(g: TerrainGrid3D) fails { GpuError } {
+    let count = g.cols.to_u64() * g.rows.to_u64()
+    let limit = std.u32.MAX.to_u64()
+    if g.cols < 2 || g.rows < 2 || g.chunk_cells == 0 || count > limit / TERRAIN_VERTEX_BYTES
+        || (g.cols - 1).to_u64() * (g.rows - 1).to_u64() > limit / 24
+        || g.heights.len() != count || (!g.splat.is_empty() && g.splat.len() != count)
+        || !(g.cell_size > 0.0) || !rising_axis(g.origin_x, g.cell_size, g.cols)
+        || !rising_axis(g.origin_z, g.cell_size, g.rows) {
+        fail .BufferCreationFailed
+    }
+    for h in g.heights {
+        if !h.is_finite() { fail .BufferCreationFailed }
+    }
+}
+
+priv fn unit_splat(w: [f32; 4]) -> [f32; 4] {
+    let kept: [f32; 4] = [0.0; 4]
+    let sum: f32 = 0.0
+    for i in 0..4 {
+        if w[i].is_finite() && w[i] > 0.0 { kept[i] = w[i] }
+        sum += kept[i]
+    }
+    if !(sum > 0.0) || !sum.is_finite() { return [1.0, 0.0, 0.0, 0.0] }
+    [kept[0] / sum, kept[1] / sum, kept[2] / sum, kept[3] / sum]
+}
+
+/// Central differences inside the grid, one-sided on its border.
+priv fn terrain_normal(g: TerrainGrid3D, ix: u32, iz: u32) -> [f32; 3] {
+    let x0 = if ix > 0 { ix - 1 } else { ix }
+    let x1 = std.num.min(ix + 1, g.cols - 1)
+    let z0 = if iz > 0 { iz - 1 } else { iz }
+    let z1 = std.num.min(iz + 1, g.rows - 1)
+    let cell = g.cell_size.to_f64()
+    let cols = g.cols.to_u64()
+    let (row, col) = (iz.to_u64() * cols, ix.to_u64())
+    let nx = (g.heights[row + x0.to_u64()].to_f64() - g.heights[row + x1.to_u64()].to_f64()) / ((x1 - x0).to_f64() * cell)
+    let nz = (g.heights[z0.to_u64() * cols + col].to_f64() - g.heights[z1.to_u64() * cols + col].to_f64()) / ((z1 - z0).to_f64() * cell)
+    let len = (nx * nx + nz * nz + 1.0).sqrt()
+    [(nx / len).to_f32(), (1.0 / len).to_f32(), (nz / len).to_f32()]
+}
+
+/// The exact geometry `upload_terrain` sends.
+pub fn build_terrain_mesh(g: TerrainGrid3D) -> TerrainMesh3D fails { GpuError } {
+    check_terrain(g)?
+    let cols = g.cols.to_u64()
+    let vertices = Vec.with_capacity<TerrainVertex3D>(g.heights.len())
+    for iz in 0..g.rows {
+        let z = g.origin_z + iz.to_f32() * g.cell_size
+        for ix in 0..g.cols {
+            let x = g.origin_x + ix.to_f32() * g.cell_size
+            let at = iz.to_u64() * cols + ix.to_u64()
+            vertices.push(TerrainVertex3D {
+                pos: [x, g.heights[at], z], normal: terrain_normal(g, ix, iz), uv: [x, z]
+                splat: if g.splat.is_empty() { [1.0, 0.0, 0.0, 0.0] } else { unit_splat(g.splat[at]) }
+            })
+        }
+    }
+    let indices = Vec.with_capacity<u32>((cols - 1) * (g.rows - 1).to_u64() * 6)
+    let chunks: Vec<TerrainChunkGpu> = []
+    let z0: u32 = 0
+    while z0 < g.rows - 1 {
+        let z1 = z0 + std.num.min(g.chunk_cells, g.rows - 1 - z0)
+        let x0: u32 = 0
+        while x0 < g.cols - 1 {
+            let x1 = x0 + std.num.min(g.chunk_cells, g.cols - 1 - x0)
+            let first = indices.len()
+            for iz in z0..z1 {
+                for ix in x0..x1 {
+                    let v00 = iz * g.cols + ix
+                    let v01 = v00 + g.cols
+                    for i in [v00, v01 + 1, v00 + 1, v00, v01, v01 + 1] { indices.push(i) }
+                }
+            }
+            let lo = vertices[z0.to_u64() * cols + x0.to_u64()].pos
+            let hi = vertices[z1.to_u64() * cols + x1.to_u64()].pos
+            for iz in z0..=z1 {
+                for ix in x0..=x1 {
+                    let y = g.heights[iz.to_u64() * cols + ix.to_u64()]
+                    lo[1] = std.num.min(lo[1], y)
+                    hi[1] = std.num.max(hi[1], y)
+                }
+            }
+            chunks.push(TerrainChunkGpu {
+                first_index: first.to_u32(), index_count: (indices.len() - first).to_u32(), aabb_min: lo, aabb_max: hi
+            })
+            x0 = x1
+        }
+        z0 = z1
+    }
+    TerrainMesh3D { vertices: move vertices, indices: move indices, chunks: move chunks }
+}
+
+pub fn TerrainMesh3D.pack_vertex_bytes(m: TerrainMesh3D) -> Vec<u8> {
+    let bytes = Vec.with_capacity<u8>(m.vertices.len() * TERRAIN_VERTEX_BYTES)
+    for v in m.vertices {
+        push_floats(mut bytes, v.pos)
+        push_floats(mut bytes, v.normal)
+        push_floats(mut bytes, v.uv)
+        push_floats(mut bytes, v.splat)
+    }
+    bytes
+}
+
+/// The largest value over a box of the plane a*x + b*y + c*z + d.
+@budget(max_heap_allocs: 0)
+priv fn box_peak(lo: [f32; 3], hi: [f32; 3], plane: [f32; 4]) -> f32 {
+    let sum = plane[3]
+    for i in 0..3 { sum += std.num.max(plane[i] * lo[i], plane[i] * hi[i]) }
+    sum
+}
+
+/// False only when the whole box lies outside one side of the clip volume. Shadow maps leave the near
+/// side open, because their range already reaches the tallest caster.
+@budget(max_heap_allocs: 0)
+priv fn box_in_view(vp: [f32; 16], lo: [f32; 3], hi: [f32; 3], near: bool) -> bool {
+    for axis in 0..3 {
+        let up: [f32; 4] = [0.0; 4]
+        let down: [f32; 4] = [0.0; 4]
+        for c in 0..4 {
+            let w = vp[c * 4 + 3]
+            let v = vp[c * 4 + axis]
+            down[c] = w - v
+            up[c] = if axis == 2 { v } else { w + v }
+        }
+        if box_peak(lo, hi, down) < 0.0 { return false }
+        if (axis != 2 || near) && box_peak(lo, hi, up) < 0.0 { return false }
+    }
+    true
+}
+
+/// Draws the visible chunks. Neighbouring ones share a draw.
+priv fn draw_terrain_chunks(pass: RenderPassHandle, t: TerrainGpu, vp: [f32; 16], near: bool, mut count: PassCount) needs { Gpu } {
+    Gpu.bind_vertex_buffer(pass, 0, t.buffers.vertices, 0)
+    Gpu.bind_index_buffer(pass, t.buffers.indices, 0, .U32)
+    let first: u32 = 0
+    let pending: u32 = 0
+    for c in t.chunks {
+        let seen = box_in_view(vp, c.aabb_min, c.aabb_max, near)
+        if seen && pending > 0 {
+            pending += c.index_count
+            continue
+        }
+        if seen {
+            first = c.first_index
+            pending = c.index_count
+        } else if pending > 0 {
+            Gpu.draw_indexed_primitives(pass, pending, 1, first, 0, 0)
+            count_draw(mut count, pending)
+            pending = 0
+        }
+    }
+    if pending > 0 {
+        Gpu.draw_indexed_primitives(pass, pending, 1, first, 0, 0)
+        count_draw(mut count, pending)
+    }
+}
+
+priv fn terrain_position_draws(mut r: PbrRenderer3D, cmd: CmdHandle, pass: RenderPassHandle,
+    light: Option<math.Mat4>, ids: bool, plain: PbrVariants, mut count: PassCount) needs { Gpu } {
+    let .Some(active) = r.terrain else { return }
+    if light.is_some() && !active.look.cast_shadow { return }
+    let vp = columns(light ?? r.camera_vp)
+    bind_pbr(mut r.pso_tracker, pass, plain.rigid.single)
+    Gpu.push_vertex_uniform(cmd, 0, ObjectIdVertUniform { mvp: vp }.to_bytes())
+    if ids {
+        Gpu.push_fragment_uniform(cmd, 0, ObjectIdFragUniform { object_id: [active.look.object_id, 0, 0, 0] }.to_bytes())
+    }
+    draw_terrain_chunks(pass, r.terrains[active.index], vp, light.is_none(), mut count)
+}
+
+priv fn terrain_uniform(look: TerrainLook3D, water: WaterParams3D) -> TerrainFragUniform {
+    let tints: [f32; 16] = [0.0; 16]
+    for i in 0..4 { for j in 0..3 { tints[i * 4 + j] = look.tints[i][j] } }
+    TerrainFragUniform {
+        uv_scales: look.uv_scales, tints
+        cliff_params: [std.num.min(look.cliff_layer, 4).to_f32(), look.cliff_slope_start,
+            std.num.max(look.cliff_slope_end, look.cliff_slope_start + 0.0001), look.triplanar_scale]
+        wet_params: [water.level_y, look.wet_band_height, look.wet_roughness_scale, if water_drawn(water) { 1.0 } else { 0.0 }]
+        detail: [look.normal_scale, look.occlusion_strength, 0.0, 0.0]
+    }
+}
+
+/// Expects the scene and cascade fragment blocks in slots 1 and 2.
+priv fn terrain_lit_draws(mut r: PbrRenderer3D, cmd: CmdHandle, pass: RenderPassHandle, scene: PbrSceneUniform,
+    water: WaterParams3D, mut count: PassCount) needs { Gpu } {
+    let .Some(active) = r.terrain else { return }
+    let t = r.terrains[active.index]
+    let vp = columns(r.camera_vp)
+    bind_pbr(mut r.pso_tracker, pass, r.programs.terrain)
+    Gpu.push_vertex_uniform(cmd, 0, ObjectIdVertUniform { mvp: vp }.to_bytes())
+    Gpu.push_fragment_uniform(cmd, 0, terrain_uniform(active.look, water).to_bytes())
+    bind_slot(t.albedo, pass, 0)
+    bind_slot(t.normal, pass, 1)
+    bind_slot(t.orm, pass, 2)
+    Gpu.bind_fragment_sampler(pass, 3, r.shadow_sun, r.overlay.nearest)
+    Gpu.bind_fragment_sampler(pass, 4, r.shadow_spot, r.overlay.nearest)
+    bind_slot(r.ibl.env, pass, 5)
+    bind_ao(r, pass, 6, scene.flags)
+    bind_slot(r.dfg, pass, 7)
+    draw_terrain_chunks(pass, t, vp, true, mut count)
+}
+
+priv fn terrain_pipeline(dev: DeviceHandle, mut tracker: PsoCacheTracker, set: CookedShaderSet)
+    -> PipelineHandle needs { Gpu } fails { GpuError } {
+    let vs = stage_from(dev, set, TERRAIN_VS)?
+    defer Gpu.release_shader(dev, vs)
+    let fs = stage_from(dev, set, TERRAIN_VS + 1)?
+    defer Gpu.release_shader(dev, fs)
+    create_tracked_pipeline(dev, mut tracker, GraphicsPipelineDesc {
+        vertex_shader: vs, fragment_shader: fs
+        vertex_buffers: [VertexBufferLayout { slot: 0, pitch: TERRAIN_VERTEX_BYTES.to_u32() }]
+        vertex_attrs: [attr(0, .Float3, 0), attr(1, .Float3, 12), attr(2, .Float2, 24), attr(3, .Float4, 32)]
+        primitive: .TriangleList, cull_mode: .Back, front_face: .CounterClockwise
+        color_format: .Rgba16Float, blend_mode: .None
+        has_depth: true, depth_format: .D32Float, depth_test: true, depth_write: false, depth_compare: .LessOrEqual
+    }, TERRAIN_VS)?
+}
+
+// The first level of `tex` with the given size, or none.
+priv fn level_of_size(tex: CpuTexture, w: u32, h: u32) -> Option<u64> {
+    for i in 0..tex.levels.len() {
+        if tex.levels[i].width == w && tex.levels[i].height == h { return .Some(i) }
+    }
+    .None
+}
+
+/// Four slices, one per layer. `fill` stands in for missing maps.
+priv fn upload_layer_array(dev: DeviceHandle, format: TextureFormat, layers: [TerrainLayerMaps], kind: LayerMap, fill: [u8; 4])
+    -> GpuTextureSlot needs { Gpu } fails { GpuError } {
+    let (width, height) = (0u32, 0u32)
+    for i in 0..TERRAIN_LAYERS {
+        if layer_map(layers, i, kind) is .Some(t) {
+            if t.levels.is_empty() { fail .TextureCreationFailed }
+            if width == 0 || t.levels[0].width < width {
+                width = t.levels[0].width
+                height = t.levels[0].height
+            }
+        }
+    }
+    width = std.num.max(width, 1)
+    height = std.num.max(height, 1)
+    let starts: [u64; 4] = [0; 4]
+    let count: u64 = 32
+    let any = false
+    for i in 0..TERRAIN_LAYERS {
+        if layer_map(layers, i, kind) is .Some(t) {
+            let .Some(at) = level_of_size(t, width, height) else { fail .TextureCreationFailed }
+            starts[i] = at
+            count = std.num.min(count, t.levels.len() - at)
+            any = true
+        }
+    }
+    let num_levels: u32 = if any { count.to_u32() } else { 1 }
+    let desc = TextureDesc {
+        texture_type: .Tex2DArray, layer_count: 4, format, width, height, num_levels
+        usage_sampler: true, usage_color_target: false, usage_depth_target: false
+    }
+    let texture = Gpu.create_texture(dev, desc)?
+    errdefer Gpu.release_texture(dev, texture)
+    let sampler = Gpu.create_sampler(dev, SamplerDesc {
+        min_filter: .Linear, mag_filter: .Linear, mipmap: .Linear, max_lod: (num_levels - 1).to_f32()
+        address_u: .Repeat, address_v: .Repeat
+    })?
+    errdefer Gpu.release_sampler(dev, sampler)
+    let cmd = Gpu.acquire_command_buffer(dev)?
+    try {
+        let pass = Gpu.begin_copy_pass(cmd)?
+        defer Gpu.end_copy_pass(pass)
+        for level in 0..num_levels {
+            let w = std.num.max(1, width >> level)
+            let h = std.num.max(1, height >> level)
+            for i in 0..TERRAIN_LAYERS {
+                if layer_map(layers, i, kind) is .Some(t) {
+                    let m = t.levels[starts[i] + level.to_u64()]
+                    upload_level(dev, pass, desc, texture, i.to_u32(), level, m.width, m.height, m.rgba)?
+                } else {
+                    let flat: Vec<u8> = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4)
+                    for _ in 0..w.to_u64() * h.to_u64() { flat.push_bytes(fill) }
+                    upload_level(dev, pass, desc, texture, i.to_u32(), level, w, h, flat)?
+                }
+            }
+        }
+    } catch {
+        e => {
+            Gpu.cancel_command_buffer(cmd)?
+            fail e
+        }
+    }
+    Gpu.submit(cmd)?
+    GpuTextureSlot { texture, sampler, num_levels }
+}
+
+priv fn release_terrain_gpu(t: TerrainGpu, dev: DeviceHandle) needs { Gpu } {
+    release_mesh(t.buffers, dev)
+    release_slots(dev, [t.albedo, t.normal, t.orm])
+}
+
+@derive(Copy)
+priv enum LayerMap { Albedo, Normal, Orm }
+
+priv fn layer_map(layers: [TerrainLayerMaps], i: u64, kind: LayerMap) -> Option<view CpuTexture> {
+    if i >= layers.len() { return .None }
+    match kind {
+        .Albedo => if layers[i].albedo is .Some(t) { .Some(t) } else { .None }
+        .Normal => if layers[i].normal is .Some(t) { .Some(t) } else { .None }
+        .Orm => if layers[i].orm is .Some(t) { .Some(t) } else { .None }
+    }
+}
+
+/// Uploads ground without drawing it: pass the handle to `set_terrain`. `layers` holds up to four
+/// materials in splat order. Fails on a malformed grid or maps with no common size.
+pub fn PbrRenderer3D.upload_terrain(mut r: PbrRenderer3D, grid: TerrainGrid3D, layers: [TerrainLayerMaps])
+    -> TerrainGpuHandle needs { Gpu } fails { GpuError } {
+    if layers.len() > TERRAIN_LAYERS { fail .TextureCreationFailed }
+    let mesh = build_terrain_mesh(grid)?
+    let dev = r.dev
+    let buffers = upload_geometry(dev, mesh.pack_vertex_bytes(), pack_indices(mesh.indices))?
+    errdefer release_mesh(buffers, dev)
+    let albedo = upload_layer_array(dev, .Rgba8UnormSrgb, layers, .Albedo, [255, 255, 255, 255])?
+    errdefer release_slots(dev, [albedo])
+    let normal = upload_layer_array(dev, .Rgba8Unorm, layers, .Normal, [128, 128, 255, 255])?
+    errdefer release_slots(dev, [normal])
+    let orm = upload_layer_array(dev, .Rgba8Unorm, layers, .Orm, [255, 255, 0, 255])?
+    r.next_terrain += 1
+    let id = r.next_terrain
+    r.terrains.push(TerrainGpu { id, buffers, chunks: std.mem.take(mut mesh.chunks), albedo, normal, orm })
+    TerrainGpuHandle { id }
+}
+
+priv fn terrain_index(r: PbrRenderer3D, handle: TerrainGpuHandle) -> Option<u64> {
+    for i in 0..r.terrains.len() {
+        if r.terrains[i].id == handle.id { return .Some(i) }
+    }
+    .None
+}
+
+/// Draws the uploaded ground in every following frame, in place of any other. Call it again to
+/// change the look without uploading. Fails on a released handle.
+pub fn PbrRenderer3D.set_terrain(mut r: PbrRenderer3D, handle: TerrainGpuHandle, look: TerrainLook3D) fails { GpuError } {
+    let .Some(index) = terrain_index(r, handle) else { fail .BufferCreationFailed }
+    r.terrain = .Some(ActiveTerrain { index, look: look.clone() })
+}
+
+/// Stops drawing ground. Uploads stay ready for `set_terrain` until `release_terrain` or `destroy`.
+pub fn PbrRenderer3D.clear_terrain(mut r: PbrRenderer3D) { r.terrain = .None }
+
+/// Frees one upload, and stops drawing it. Does nothing for a handle already released.
+pub fn PbrRenderer3D.release_terrain(mut r: PbrRenderer3D, handle: TerrainGpuHandle) needs { Gpu } {
+    let .Some(index) = terrain_index(r, handle) else { return }
+    let old = r.terrains.remove(index) catch { NotFound {} => return }
+    release_terrain_gpu(old, r.dev)
+    if r.terrain is .Some(t) && t.index == index { r.terrain = .None }
+    if r.terrain is .Some(t) && t.index > index { r.terrain = .Some(ActiveTerrain { index: t.index - 1, ..t.clone() }) }
+}
