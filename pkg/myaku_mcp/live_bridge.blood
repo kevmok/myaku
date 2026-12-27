@@ -1,0 +1,138 @@
+namespace myaku_mcp
+
+pub const DEFAULT_LIVE_TIMEOUT_MS: u64 = 30_000
+
+pub enum LiveOp {
+    CallTool { name: str, arguments_raw: str }
+    ListResources
+    ReadResource { uri: str }
+}
+
+pub enum LiveOutcome {
+    Tool { result: mcp.Tool.Result }
+    Resources { resources: Vec<mcp.Resource> }
+    ResourceContents { contents: Vec<mcp.Resource.Contents> }
+    RpcError { error: jsonrpc.RpcError }
+    Closed
+}
+
+priv linear struct PendingOp {
+    id: u64
+    op: LiveOp
+    reply: std.sync.Sink<LiveOutcome>
+}
+
+priv linear struct LiveQueue {
+    pending: Vec<PendingOp>
+    limit: u64
+    next_id: u64 = 0
+    closed: bool = false
+}
+
+/// The HTTP worker shares this handle. Only the tick thread needs engine or artifact services.
+pub struct LiveMcpBridge {
+    priv queue: std.sync.Shared<std.sync.Mutex<LiveQueue>>
+    priv timeout_ns: u64
+}
+
+pub fn LiveMcpBridge.new(max_pending: u64 = 16, timeout_ms: u64 = DEFAULT_LIVE_TIMEOUT_MS) -> LiveMcpBridge {
+    LiveMcpBridge {
+        queue: std.sync.Shared.new_mutex(LiveQueue {
+            pending: Vec.new_linear<PendingOp>(), limit: std.num.max(max_pending, 1)
+        })
+        timeout_ns: std.u64.saturating_mul(timeout_ms, 1_000_000)
+    }
+}
+
+pub fn LiveMcpBridge.share(bridge: LiveMcpBridge) -> LiveMcpBridge {
+    LiveMcpBridge { queue: bridge.queue.share(), timeout_ns: bridge.timeout_ns }
+}
+
+priv fn PendingOp.finish(move item: PendingOp, move outcome: LiveOutcome) {
+    let _ = item.reply.try_send(move outcome)
+    let PendingOp { reply, .. } = move item
+    reply.release()
+}
+
+priv fn enqueue(bridge: LiveMcpBridge, op: LiveOp, reply: std.sync.Channel<LiveOutcome>) -> u64
+    fails { McpTransportError } {
+    let queued: Result<u64, McpTransportError> = bridge.queue.with_mutex { mut q =>
+        if q.closed { return .Err(.BridgeClosed) }
+        if q.pending.len_linear() >= q.limit { return .Err(.Timeout) }
+        let id = q.next_id
+        q.next_id += 1
+        q.pending.push_linear(PendingOp { id, op: op.clone(), reply: reply.sink() })
+        .Ok(id)
+    }
+    queued?
+}
+
+// A tick may already own the operation. In that case releasing the channel discards any late reply.
+priv fn cancel_pending(bridge: LiveMcpBridge, id: u64) {
+    bridge.queue.with_mutex { mut q =>
+        for i in 0..q.pending.len_linear() {
+            if q.pending.view_linear()[i].id != id { continue }
+            if q.pending.try_remove(i) is .Some(item) {
+                let PendingOp { reply, .. } = move item
+                reply.release()
+            }
+            break
+        }
+    }
+}
+
+pub fn LiveMcpBridge.submit(bridge: LiveMcpBridge, op: LiveOp) -> LiveOutcome fails { McpTransportError } {
+    let reply = std.sync.Channel.new<LiveOutcome>(1)
+    defer reply.release()
+    let id = enqueue(bridge, op, reply)?
+    let received = reply.recv_timeout(bridge.timeout_ns)
+    if received is .Err(.Timeout) {
+        cancel_pending(bridge, id)
+        fail .Timeout
+    }
+    received.ok() ?? fail .BridgeClosed
+}
+
+/// Pop under lock, then release it before calling the engine or sending the response.
+pub fn LiveMcpBridge.drain_tick_boundary(bridge: LiveMcpBridge, max_ops: u64, config: ServerConfig) -> u64
+    needs { codemode.EngineBridge, ArtifactAccess } {
+    for i in 0..max_ops {
+        let next = bridge.queue.with_mutex { mut q => q.pending.try_remove(0) }
+        let .Some(item) = move next else { return i }
+        let outcome = dispatch_op(item.op, config)
+        item.finish(move outcome)
+    }
+    max_ops
+}
+
+pub fn LiveMcpBridge.close(bridge: LiveMcpBridge) {
+    bridge.queue.with_mutex { mut q =>
+        q.closed = true
+        while q.pending.try_remove(0) is .Some(item) { item.finish(.Closed) }
+    }
+}
+
+pub fn LiveMcpBridge.is_closed(bridge: LiveMcpBridge) -> bool {
+    bridge.queue.with_mutex { q => q.closed }
+}
+
+pub fn LiveMcpBridge.release(move bridge: LiveMcpBridge) {
+    let LiveMcpBridge { queue } = move bridge
+    queue.release_mutex_with { move q =>
+        let LiveQueue { pending, .. } = move q
+        pending.drain_with { move item => item.finish(.Closed) }
+    }
+}
+
+priv layer TickDispatch(bridge: LiveMcpBridge): McpDispatch {
+    fn run(op: LiveOp) -> LiveOutcome {
+        bridge.submit(op) catch {
+            McpTransportError.BridgeClosed => .Closed
+            McpTransportError.Timeout => .RpcError(jsonrpc.RpcError.internal_error("Live bridge queue full or request timed out"))
+            McpTransportError.Config | McpTransportError.Io | McpTransportError.Protocol |
+                McpTransportError.InvalidClient | McpTransportError.NonLoopbackHost => {
+                .RpcError(jsonrpc.RpcError.internal_error("Live bridge unavailable"))
+            }
+        }
+    }
+}

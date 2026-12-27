@@ -1,0 +1,304 @@
+namespace myaku_mcp
+
+pub struct HttpServerConfig {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 0
+    pub token_override: Option<str> = .None
+    pub token_file: Option<str> = .None
+    pub max_sessions: u64 = 32
+    pub server: ServerConfig = ServerConfig {}
+}
+
+pub fn validate_loopback_host(host: str) fails { McpTransportError } {
+    if host != "127.0.0.1" { fail .NonLoopbackHost }
+}
+
+/// An empty result indicates OS entropy failure. Server startup refuses it.
+pub fn generate_bearer_token() -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => return "" }
+    if bytes.len() != 32 { return "" }
+    std.enc.hex_str(bytes)
+}
+
+pub fn constant_time_eq(a: str, b: str) -> bool { std.crypto.ct_eq(a, b) }
+
+pub fn write_token_file(path: str, token: str) needs { std.sys.Fs } fails { McpTransportError } {
+    if path.is_empty() || token.is_empty() { fail .Config }
+    if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch { _ => fail .Io }
+    }
+    let stage = std.sys.AtomicFile.create(path, 0o600) catch { _ => fail .Io }
+    stage.write_all(token) catch {
+        _ => {
+            stage.abort()
+            fail .Io
+        }
+    }
+    stage.commit() catch { _ => fail .Io }
+}
+
+priv linear struct LegacySession {
+    id: str
+    session: std.sync.Shared<std.sync.Mutex<mcp.Session>>
+}
+
+priv fn LegacySession.release(move entry: LegacySession) {
+    let LegacySession { session, .. } = move entry
+    session.release_mutex()
+}
+
+pub struct HttpMcpState {
+    priv token: str
+    priv server: ServerConfig
+    priv max_sessions: u64
+    priv sessions: std.sync.Shared<std.sync.Mutex<Vec<LegacySession>>>
+}
+
+pub fn HttpMcpState.new(config: HttpServerConfig) -> HttpMcpState
+    needs { std.sys.Random, std.sys.Fs } fails { McpTransportError } {
+    validate_loopback_host(config.host)?
+    if config.max_sessions == 0 { fail .Config }
+    let _ = create_session(config.server) catch { _ => fail .Config }
+    let token = config.token_override.clone() ?? generate_bearer_token()
+    if token.is_empty() { fail .Config }
+    for i in 0..token.len() {
+        if token.byte(i) <= 32 || token.byte(i) >= 127 { fail .Config }
+    }
+    if config.token_file is .Some(path) { write_token_file(path, token)? }
+    HttpMcpState {
+        token, server: config.server.clone(), max_sessions: config.max_sessions
+        sessions: std.sync.Shared.new_mutex(Vec.new_linear<LegacySession>())
+    }
+}
+
+pub fn HttpMcpState.release(move state: HttpMcpState) {
+    let HttpMcpState { sessions, token, .. } = move state
+    std.text.zeroize(mut token)
+    sessions.release_mutex_with { move table =>
+        table.drain_with { move entry => entry.release() }
+    }
+}
+
+priv fn http_empty(status: u16) -> http.Response {
+    http.Response.empty(status).with_header("Cache-Control", "no-store")
+}
+
+priv fn http_json(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body).with_header("Content-Type", "application/json")
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn http_error(status: u16, code: str) -> http.Response {
+    http_json(status, "{\"error\":\"${code}\"}")
+}
+
+// Header lookup normally returns just the first value. Check the remaining lines too,
+// even if a value is empty or cannot be decoded as UTF-8.
+priv fn single_header(req: http.Request, name: str) -> Option<str> fails { McpTransportError } {
+    let rx = req.rx.view_of()
+    let span = http.header(rx, req.head, name) catch { NotFound => return .None }
+    let end = req.head.headers.off.to_u64() + req.head.headers.len.to_u64()
+    let pos = span.off.to_u64() + span.len.to_u64()
+    while pos < end && rx[pos] != '\n' { pos += 1 }
+    if pos < end {
+        let rest = std.bytes.Span { off: (pos + 1).to_u32(), len: (end - pos - 1).to_u32() }
+        if (try http.header_in(rx, rest, name)).is_ok() { fail .Protocol }
+    }
+    let .Some(value) = req.header(name) else { fail .Protocol }
+    .Some(move value)
+}
+
+priv fn authenticated(req: http.Request, token: str) -> bool {
+    let .Ok(.Some(value)) = try single_header(req, "Authorization") else { return false }
+    value.starts_with("Bearer ") && value.len() > 7 && constant_time_eq(value[7..], token)
+}
+
+priv fn loopback_host_header(req: http.Request) -> bool {
+    let .Ok(value) = try single_header(req, "Host") else { return false }
+    let .Some(host) = value else { return true }
+    if host == "127.0.0.1" { return true }
+    if !host.starts_with("127.0.0.1:") { return false }
+    let port = host["127.0.0.1:".len()..]
+    if port.is_empty() || port.len() > 5 { return false }
+    for c in port.chars() {
+        if c < '0' || c > '9' { return false }
+    }
+    let number = std.num.parse_u64(port) ?? 0
+    number > 0 && number <= 65535
+}
+
+priv fn is_json_request(req: http.Request) -> bool {
+    let .Ok(.Some(value)) = try single_header(req, "Content-Type") else { return false }
+    value.split(";")[0].trim_view().eq_ignore_ascii_case("application/json")
+}
+
+priv fn feed_http(mut session: mcp.Session, body: [u8]) -> http.Response needs { McpDispatch } {
+    if session.feed(body) is .Some(event) { dispatch_event(mut session, move event) }
+    let frames = session.take_outbound()
+    if frames.is_empty() { return http_empty(202) }
+    http_json(200, frames[0].bytes.to_str() ?? "")
+}
+
+priv fn is_modern_request(root: std.json.DocNode) -> bool {
+    let .Some(params) = root.get("params") else { return false }
+    let .Some(meta) = params.get("_meta") else { return false }
+    meta.get("io.modelcontextprotocol/protocolVersion").is_some()
+}
+
+priv fn session_index(table: [LegacySession], id: str) -> Option<u64> {
+    for i in 0..table.len() {
+        if constant_time_eq(table[i].id, id) { return .Some(i) }
+    }
+    .None
+}
+
+// Keep sessions in least-recently-used order. A failed handshake never displaces a client.
+priv fn start_session(state: HttpMcpState, body: [u8]) -> http.Response needs { std.sys.Random, McpDispatch } {
+    let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return http_error(400, "bad_request") }
+    let modern = is_modern_request(doc.root())
+    if !modern {
+        let .Some(method) = doc.root().get("method") else { return http_error(400, "bad_request") }
+        if method.as_str() != .Some("initialize") { return http_error(400, "missing_session") }
+    }
+    let session = create_session(state.server) catch { mcp.Error { .. } => return http_error(500, "session_config") }
+    let response = feed_http(mut session, body)
+    if modern || !(session.phase() is .Initializing) { return response }
+    let bytes = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return http_error(500, "session_id") }
+    if bytes.len() != 16 { return http_error(500, "session_id") }
+    let id = std.enc.hex_str(bytes)
+    state.sessions.with_mutex { mut table =>
+        if session_index(table.view_linear(), id).is_some() { return http_error(500, "session_id") }
+        if table.len_linear() >= state.max_sessions && table.try_remove(0) is .Some(oldest) {
+            oldest.release()
+        }
+        table.push_linear(LegacySession { id: id.clone(), session: std.sync.Shared.new_mutex(move session) })
+        response.with_header("Mcp-Session-Id", id)
+    }
+}
+
+priv fn route_http(state: HttpMcpState, req: http.Request) -> http.Response needs { std.sys.Random, McpDispatch } {
+    if (try http.header(req.rx.view_of(), req.head, "Origin")).is_ok() {
+        return http_error(403, "forbidden_origin")
+    }
+    if !loopback_host_header(req) { return http_error(403, "forbidden_host") }
+    if !authenticated(req, state.token) {
+        return http_error(401, "unauthorized").with_header("WWW-Authenticate", "Bearer")
+    }
+    if (std.bytes.to_str(req.path()) ?? "") != "/mcp" { return http_error(404, "not_found") }
+    let delete = req.method() is .Delete
+    if !delete && !(req.method() is .Post) {
+        return http_error(405, "method_not_allowed").with_header("Allow", "POST, DELETE")
+    }
+    if !delete {
+        if !is_json_request(req) { return http_error(415, "unsupported_media_type") }
+        if req.body_bytes().len() > state.server.max_message_bytes { return http_error(413, "payload_too_large") }
+    }
+    let .Ok(sid) = try single_header(req, "Mcp-Session-Id") else { return http_error(400, "invalid_session") }
+    let .Some(id) = sid else {
+        if delete { return http_error(400, "missing_session") }
+        return start_session(state, req.body_bytes())
+    }
+    // A request keeps its own reference. DELETE and eviction can unlink a busy
+    // session immediately, and finishing a request can never resurrect it.
+    let found: Option<std.sync.Shared<std.sync.Mutex<mcp.Session>>> = state.sessions.with_mutex { mut table =>
+        let .Some(i) = session_index(table.view_linear(), id) else { return .None }
+        let .Some(entry) = table.try_remove(i) else { return .None }
+        if delete {
+            let LegacySession { session, .. } = move entry
+            return .Some(move session)
+        }
+        let session = entry.session.share()
+        table.push_linear(move entry)
+        .Some(move session)
+    }
+    let .Some(session) = move found else { return http_error(404, "unknown_session") }
+    defer session.release_mutex()
+    if delete { return http_empty(204) }
+    session.try_with_mutex { mut current => feed_http(mut current, req.body_bytes()) } ?? http_error(409, "session_busy")
+}
+
+pub fn handle_http_request(state: HttpMcpState, req: http.Request) -> http.Response
+    needs { std.sys.Random, codemode.EngineBridge, ArtifactAccess } {
+    provide { DirectDispatch(state.server) } { route_http(state, req) }
+}
+
+pub fn handle_http_request_via_bridge(state: HttpMcpState, bridge: LiveMcpBridge, req: http.Request) -> http.Response
+    needs { std.sys.Random } {
+    provide { TickDispatch(bridge) } { route_http(state, req) }
+}
+
+priv fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Post, "/mcp", 1)?
+    b.add(.Delete, "/mcp", 2)?
+}
+
+pub layer HttpMcpApp(state: HttpMcpState): http.App needs { std.sys.Random, codemode.EngineBridge, ArtifactAccess } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { handle_http_request(state, req) }
+}
+
+pub layer LiveHttpMcpApp(state: HttpMcpState, bridge: LiveMcpBridge): http.App needs { std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { register_routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { handle_http_request_via_bridge(state, bridge, req) }
+}
+
+/// Only bind_loopback_http can construct a listener. Both serving modes borrow it.
+pub struct LoopbackHttp {
+    pub port: u16
+    priv fd: std.os.Fd
+    priv state: HttpMcpState
+}
+
+pub fn bind_loopback_http(config: HttpServerConfig) -> LoopbackHttp
+    needs { std.sys.Net, std.sys.Stdio, std.sys.Fs, std.sys.Random } fails { McpTransportError } {
+    // Validate first, but publish the token only after the bind succeeds.
+    let options = config.clone()
+    let token_file = options.token_file.take()
+    if token_file is .Some(path) && path.is_empty() { fail .Config }
+    let state = HttpMcpState.new(options)?
+    errdefer state.release()
+    let fd = http.listen(config.port) catch { _ => fail .Io }
+    errdefer { let _ = try std.sys.Net.close(move fd) }
+    let port = std.sys.Net.local_port(fd) catch { _ => fail .Io }
+    if token_file is .Some(path) { write_token_file(path, state.token)? }
+    std.sys.Stdio.eprintln("Myaku MCP http://127.0.0.1:$port/mcp")
+    if config.token_file.is_none() && config.token_override.is_none() {
+        std.sys.Stdio.eprintln("Bearer ${state.token}")
+    }
+    LoopbackHttp { port, fd, state }
+}
+
+pub fn LoopbackHttp.close(move server: LoopbackHttp) needs { std.sys.Net } fails { McpTransportError } {
+    let LoopbackHttp { fd, state, .. } = move server
+    state.release()
+    std.sys.Net.close(move fd) catch { _ => fail .Io }
+}
+
+priv fn serve_options(server: LoopbackHttp) -> http.ServeOptions {
+    http.ServeOptions {
+        config: http.Config { max_body: server.state.server.max_message_bytes }
+        max_conns: 32, tick_ms: .Some(25)
+    }
+}
+
+pub fn serve_http_on_listener(server: LoopbackHttp, signals: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, codemode.EngineBridge, ArtifactAccess }
+    fails { McpTransportError } {
+    provide { HttpMcpApp(server.state) } {
+        http.serve_on_signals(server.fd, signals, serve_options(server), { _ => .Continue }) catch {
+            std.sys.IoError { .. } => fail .Io
+            _ => fail .Config
+        }
+    }
+}
+
+/// Run on the HTTP worker. Closing the bridge wakes outstanding calls and stops the listener.
+pub fn serve_live_http_on_listener(server: LoopbackHttp, bridge: LiveMcpBridge)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { McpTransportError } {
+    provide { LiveHttpMcpApp(server.state, bridge) } {
+        http.serve_on(server.fd, serve_options(server), { _ => if bridge.is_closed() { .Stop } else { .Continue } }) catch {
+            std.sys.IoError { .. } => fail .Io
+            _ => fail .Config
+        }
+    }
+}
