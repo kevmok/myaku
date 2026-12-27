@@ -33,7 +33,7 @@ const emberMat = buildPbrMaterial({
   normalImg: emberTex.normalImg,
   normalStrength: 1.25,
   emissiveImg: emberTex.emissiveImg,
-  emissiveStrength: 7.5,
+  emissiveStrength: 5.8,
 });
 
 const mb = new MeshBuilder();
@@ -136,22 +136,32 @@ for (let k = 0; k < 3; k++) {
     0.22, 5, 0.044, 0.011, 0);
 }
 
-// 5. Mounded sculpted incandescent ember coal bed (Material 1, emissiveStrength: 7.5)
-addSculptedBlob(mb, 0, 0, 1.17, 0.38, 0.38, 0.19, 5, 9, 1,
-  (dx, dy, dz) => (dz < 0 ? 0.85 : 0.92 + hash2(Math.round((dx + 2) * 8), Math.round((dy + 2) * 8), 701) * 0.18), 1.8);
+// 5. Angular multi-chunk charred coal & glowing ember bed (Material 1, emissiveStrength: 5.8)
+// Deep recessed glowing ember bed bowl liner sitting just below chunky angular coal rocks
+addSculptedBlob(mb, 0, 0, 1.15, 0.36, 0.36, 0.14, 4, 8, 1,
+  (dx, dy, dz) => (dz < 0 ? 0.85 : 0.90 + hash2(Math.round((dx + 2) * 8), Math.round((dy + 2) * 8), 701) * 0.12), 2.2);
 
+// 11 sculpted angular faceted charcoal chunks heaped in a rugged pile;
+// black soot crusts stay dark on top while molten orange-red embers glow in the crevices between!
 const coals = [
-  [0.00, 0.00, 1.30, 0.13, 0.11, 0.09, 1],
-  [0.14, 0.10, 1.26, 0.11, 0.09, 0.08, 2],
-  [-0.14, 0.11, 1.27, 0.10, 0.11, 0.07, 3],
-  [-0.10, -0.15, 1.25, 0.12, 0.09, 0.07, 4],
-  [0.16, -0.12, 1.25, 0.10, 0.10, 0.08, 5],
+  [0.00, 0.00, 1.29, 0.115, 0.095, 0.082, 1],
+  [0.13, 0.09, 1.25, 0.095, 0.082, 0.070, 2],
+  [-0.12, 0.10, 1.26, 0.090, 0.095, 0.068, 3],
+  [-0.11, -0.13, 1.24, 0.105, 0.080, 0.064, 4],
+  [0.14, -0.11, 1.24, 0.088, 0.092, 0.066, 5],
+  [0.23, 0.01, 1.21, 0.082, 0.070, 0.056, 6],
+  [-0.22, -0.01, 1.21, 0.078, 0.074, 0.055, 7],
+  [0.02, 0.21, 1.21, 0.080, 0.072, 0.054, 8],
+  [-0.01, -0.22, 1.20, 0.082, 0.068, 0.052, 9],
+  [0.08, -0.04, 1.32, 0.068, 0.062, 0.050, 10],
+  [-0.07, 0.03, 1.31, 0.064, 0.058, 0.048, 11],
 ];
 for (const [cx, cy, cz, rx, ry, rz, s] of coals) {
   addSculptedBlob(mb, cx, cy, cz, rx, ry, rz, 3, 5, 1,
-    (dx, dy, dz) => 0.80 + hash2(Math.round((dx + 3) * 7), Math.round((dy + dz + 4) * 7), s * 101) * 0.32, 1.2);
+    (dx, dy, dz) => 0.72 + hash2(Math.round((dx + 3) * 9), Math.round((dy + dz + 4) * 9), s * 113) * 0.44, 1.3);
 }
 
 const outPath = (typeof params !== 'undefined' && params?.out) ? params.out : OUT;
-// Smooth shading welds curved tubes, rings, bowl & chains cleanly (huge size drop + lush highlights!)
-return await finalizeDungeonAsset(NAME, mb, [ironMat, emberMat], outPath, true);
+// Weld coincident vertices + angle-based Edge Split (48 deg): curved iron bowl/legs/chains shade
+// smoothly while angular coal chunks and spiked crown keep crisp rocky/forged facets!
+return await finalizeDungeonAsset(NAME, mb, [ironMat, emberMat], outPath, true, 48);

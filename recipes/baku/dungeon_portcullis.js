@@ -5,7 +5,7 @@
 // 7 vertical x 4 horizontal riveted iron portcullis bars with forged spike bottom teeth.
 
 import {
-  MeshBuilder, addBeveledBox, addCylinder, addPointedArchVoussoirs,
+  MeshBuilder, addBeveledBox, addCylinder, addOutwardQuad, addPointedArchVoussoirs,
   addRivet, addSolidBox, addSpike, buildPbrMaterial, finalizeDungeonAsset,
   makeDarkAshlarTextures, makeDarkCarvedStoneTextures, makeForgedBlackIronTextures,
   pointedArchZ, resetEmptyScene,
@@ -55,18 +55,18 @@ const archRise = 1.18;
 for (const side of [-1, 1]) {
   const x0 = side === -1 ? -1.80 : openHalf;
   const x1 = side === -1 ? -openHalf : 1.80;
-  // Stepped chamfered plinth base at z = 0.0
+  // Stepped chamfered plinth base at z = 0.0 (depth strictly [-0.45, 0.45])
   addBeveledBox(mb, x0, x1, -0.45, 0.45, 0.00, 0.34, 0.03, 1, 0.55);
   // Main ashlar jamb body
-  addBeveledBox(mb, side === -1 ? -1.72 : openHalf, side === -1 ? -openHalf : 1.72, -0.38, 0.38, 0.34, zSpring, 0.024, 0, 0.48);
-  // Protruding alternating carved quoin blocks on outer corners
+  addBeveledBox(mb, side === -1 ? -1.72 : openHalf, side === -1 ? -openHalf : 1.72, -0.38, 0.38, 0.34, zSpring - 0.14, 0.024, 0, 0.48);
+  // Protruding alternating carved quoin blocks strictly below impost (z in [0.36, 2.33], zero overlap!)
   for (let k = 0; k < 5; k++) {
-    const qz0 = 0.36 + k * 0.42;
-    const qz1 = qz0 + 0.38;
+    const qz0 = 0.36 + k * 0.396;
+    const qz1 = qz0 + 0.355; // top quoin ends at 2.30 < impost bottom 2.34!
     const qW = (k % 2 === 0 ? 0.34 : 0.24);
     const qx0 = side === -1 ? -1.78 : 1.78 - qW;
     const qx1 = side === -1 ? -1.78 + qW : 1.78;
-    addSolidBox(mb, qx0, qx1, -0.42, 0.42, qz0, qz1, 1, 0.62);
+    addSolidBox(mb, qx0, qx1, -0.415, 0.415, qz0, qz1, 1, 0.62);
   }
   // Carved impost springing capital ledge
   addBeveledBox(mb, side === -1 ? -1.78 : openHalf - 0.04, side === -1 ? -openHalf + 0.04 : 1.78, -0.44, 0.44, zSpring - 0.14, zSpring + 0.08, 0.022, 1, 0.60);
@@ -74,7 +74,7 @@ for (const side of [-1, 1]) {
   addBeveledBox(mb, side === -1 ? -1.74 : openHalf, side === -1 ? -openHalf : 1.74, -0.38, 0.38, zSpring + 0.08, 4.02, 0.024, 0, 0.48);
 }
 
-// 2. Solid spandrel infill above the pointed gothic arch up to z = 4.02 m
+// 2. Solid spandrel infill above the pointed gothic arch with GUARANTEED downward-facing soffit!
 const segs = 10;
 for (let i = 0; i < segs; i++) {
   const x0 = -openHalf + (i / segs) * (2 * openHalf);
@@ -82,16 +82,18 @@ for (let i = 0; i < segs; i++) {
   const z0 = pointedArchZ(x0, openHalf, archRise, zSpring);
   const z1 = pointedArchZ(x1, openHalf, archRise, zSpring);
   const zTop = 4.02;
-  mb.addQuad([x0, -0.36, z0], [x1, -0.36, z1], [x1, -0.36, zTop], [x0, -0.36, zTop],
-    [x0 * 0.45, z0 * 0.45], [x1 * 0.45, z1 * 0.45], [x1 * 0.45, zTop * 0.45], [x0 * 0.45, zTop * 0.45], 0);
-  mb.addQuad([x1, 0.36, z1], [x0, 0.36, z0], [x0, 0.36, zTop], [x1, 0.36, zTop],
-    [x1 * 0.45, z1 * 0.45], [x0 * 0.45, z0 * 0.45], [x0 * 0.45, zTop * 0.45], [x1 * 0.45, zTop * 0.45], 0);
-  mb.addQuad([x1, 0.36, z1], [x0, 0.36, z0], [x0, -0.36, z0], [x1, -0.36, z1],
-    [0, 0], [0.5, 0], [0.5, 0.6], [0, 0.6], 0);
+  const cx = (x0 + x1) * 0.5;
+  addOutwardQuad(mb, [x0, -0.36, z0], [x1, -0.36, z1], [x1, -0.36, zTop], [x0, -0.36, zTop],
+    [x0 * 0.45, z0 * 0.45], [x1 * 0.45, z1 * 0.45], [x1 * 0.45, zTop * 0.45], [x0 * 0.45, zTop * 0.45], 0, [cx, 0.5, (z0 + zTop) * 0.5]);
+  addOutwardQuad(mb, [x1, 0.36, z1], [x0, 0.36, z0], [x0, 0.36, zTop], [x1, 0.36, zTop],
+    [x1 * 0.45, z1 * 0.45], [x0 * 0.45, z0 * 0.45], [x0 * 0.45, zTop * 0.45], [x1 * 0.45, zTop * 0.45], 0, [cx, -0.5, (z0 + zTop) * 0.5]);
+  // Arch soffit underside (faces strictly DOWNWARD into the gateway opening!)
+  addOutwardQuad(mb, [x0, 0.36, z0], [x1, 0.36, z1], [x1, -0.36, z1], [x0, -0.36, z0],
+    [0, 0], [0.5, 0], [0.5, 0.6], [0, 0.6], 0, [cx, 0.0, zSpring + archRise + 1.0]);
 }
 
-// 3. Heavy pointed gothic arch voussoirs + raised keystone crowning the portal
-const buildArch = addPointedArchVoussoirs(mb, openHalf, archRise, -0.42, 0.42, 0.24, 8, 1, 0.62);
+// 3. Heavy pointed gothic arch voussoirs + raised keystone cleanly inside y in [-0.45, 0.45]
+const buildArch = addPointedArchVoussoirs(mb, openHalf, archRise, -0.39, 0.39, 0.24, 8, 1, 0.62);
 buildArch(zSpring);
 
 // 4. Heavy molded upper parapet lintel strictly topping at z = 4.40 m
@@ -129,10 +131,10 @@ for (const hz of crossHeights) {
   }
 }
 
-// Twin forged chain-hoist pulley mounts mounted inside the upper arch front face
+// Twin forged chain-hoist pulley mounts mounted inside the upper arch front face (strictly <= 0.45 m)
 for (const sx of [-0.52, 0.52]) {
-  addSolidBox(mb, sx - 0.09, sx + 0.09, -0.46, -0.34, 3.80, 4.00, 2, 1.4);
-  addCylinder(mb, sx, -0.45, 3.84, 3.92, 0.05, 0.05, 6, 2, 1.0, 1.0);
+  addSolidBox(mb, sx - 0.09, sx + 0.09, -0.44, -0.34, 3.80, 4.00, 2, 1.4);
+  addCylinder(mb, sx, -0.42, 3.84, 3.92, 0.04, 0.04, 6, 2, 1.0, 1.0);
 }
 
 const outPath = (typeof params !== 'undefined' && params?.out) ? params.out : OUT;

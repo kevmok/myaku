@@ -72,39 +72,42 @@ for (const [cx, cy, rx, ry, rz, seed] of stones) {
     }, 1.3);
 }
 
-// 2. Sculpted gothic skull resting atop the bone mound facing front-right (-Y = glTF +Z)
+// 2. Sculpted organic gothic skull resting atop the bone mound facing front-right (-Y = glTF +Z)
 const skX = -0.02, skY = -0.02, skZ = 0.185;
-// Smooth full cranium vault (slightly taller & broader for iconic readable silhouette)
-addSculptedBlob(mb, skX, skY + 0.02, skZ + 0.032, 0.112, 0.132, 0.118, 9, 12, 0,
+// Smooth full cranium vault with sculpted forehead, narrower temples & rounded occiput
+addSculptedBlob(mb, skX, skY + 0.02, skZ + 0.032, 0.112, 0.132, 0.118, 10, 14, 0,
   (dx, dy, dz) => {
-    const temple = (dy < -0.2 && Math.abs(dx) > 0.6 && dz < 0.25) ? 0.93 : 1.0;
-    const crown = dz > 0.4 ? 1.04 : 1.0;
-    return temple * crown;
+    const temple = (dy < -0.25 && Math.abs(dx) > 0.55 && dz < 0.30) ? 0.90 : 1.0;
+    const crown = dz > 0.35 ? 1.04 : 1.0;
+    const occiput = (dy > 0.45 && dz < 0.10) ? 1.05 : 1.0;
+    const baseTaper = dz < -0.45 ? 0.88 : 1.0;
+    return temple * crown * occiput * baseTaper;
   }, 1.2);
 
-// Brow ridge & upper maxilla / face block
-addSculptedBlob(mb, skX, skY - 0.072, skZ + 0.020, 0.088, 0.044, 0.028, 5, 8, 0, null, 1.0);
-addSculptedBlob(mb, skX, skY - 0.074, skZ - 0.056, 0.070, 0.058, 0.052, 6, 9, 0, null, 1.0);
+// Sculpted brow ridge & contoured upper maxilla / face block
+addSculptedBlob(mb, skX, skY - 0.072, skZ + 0.020, 0.088, 0.044, 0.026, 6, 10, 0, null, 1.0);
+addSculptedBlob(mb, skX, skY - 0.074, skZ - 0.056, 0.068, 0.056, 0.050, 7, 10, 0, null, 1.0);
 for (const sx of [-1, 1]) {
-  addSculptedBlob(mb, skX + sx * 0.070, skY - 0.066, skZ - 0.032, 0.038, 0.038, 0.032, 5, 7, 0, null, 1.0);
+  addSculptedBlob(mb, skX + sx * 0.068, skY - 0.064, skZ - 0.030, 0.036, 0.038, 0.030, 6, 8, 0, null, 1.0);
 }
 // Bold recessed dark eye sockets & nasal aperture
 for (const sx of [-1, 1]) {
-  addSculptedBlob(mb, skX + sx * 0.040, skY - 0.105, skZ - 0.004, 0.028, 0.018, 0.025, 5, 7, 2, null, 1.0);
+  addSculptedBlob(mb, skX + sx * 0.040, skY - 0.105, skZ - 0.004, 0.028, 0.018, 0.025, 5, 8, 2, null, 1.0);
 }
-addSculptedBlob(mb, skX, skY - 0.115, skZ - 0.040, 0.017, 0.014, 0.022, 4, 6, 2, null, 1.0);
+addSculptedBlob(mb, skX, skY - 0.115, skZ - 0.040, 0.016, 0.014, 0.022, 4, 6, 2, null, 1.0);
 for (let t = -2; t <= 2; t++) {
-  addSculptedBlob(mb, skX + t * 0.018, skY - 0.118, skZ - 0.092, 0.009, 0.010, 0.016, 4, 5, 0, null, 1.0);
+  addSculptedBlob(mb, skX + t * 0.018, skY - 0.117, skZ - 0.092, 0.009, 0.010, 0.016, 4, 6, 0, null, 1.0);
 }
 
-// Detached jaw resting organically beside the skull
+// Detached organic mandible jaw resting beside the skull
 addTubePath(mb, [
-  [skX + 0.09, skY - 0.14, 0.050],
-  [skX + 0.14, skY - 0.21, 0.028],
-  [skX + 0.20, skY - 0.22, 0.028],
-  [skX + 0.26, skY - 0.17, 0.030],
-  [skX + 0.27, skY - 0.10, 0.054],
-], [0.020, 0.024, 0.026, 0.024, 0.020], 6, 0, 1.5, false, true);
+  [skX + 0.085, skY - 0.135, 0.056],
+  [skX + 0.115, skY - 0.185, 0.036],
+  [skX + 0.155, skY - 0.215, 0.028],
+  [skX + 0.205, skY - 0.222, 0.028],
+  [skX + 0.252, skY - 0.185, 0.032],
+  [skX + 0.275, skY - 0.125, 0.056],
+], [0.018, 0.022, 0.025, 0.026, 0.023, 0.018], 6, 0, 1.5, false, true);
 
 // 3. Thicker tightly-clustered crossed femurs framing the skull
 addFemur([-0.34, -0.18, 0.034], [0.32, 0.12, 0.044], 0.026, 0.014);
@@ -113,17 +116,21 @@ addFemur([-0.14, 0.28, 0.034], [0.35, -0.02, 0.052], 0.023, 0.014);
 addFemur([-0.36, 0.06, 0.034], [0.16, 0.28, 0.040], 0.022, 0.010);
 addFemur([-0.22, -0.28, 0.032], [0.22, -0.24, 0.032], 0.021, 0.008);
 
-// 4. Three thicker curved ribcage arcs curling behind the skull
+// 4. Three smoothly sweeping curved ribcage arcs curling organically behind the skull
 for (let r = 0; r < 3; r++) {
   const ox = -0.16 + r * 0.095;
   const oy = 0.08 + r * 0.055;
-  addTubePath(mb, [
-    [ox, oy, 0.024],
-    [ox - 0.03, oy + 0.05, 0.105],
-    [ox + 0.04, oy + 0.10, 0.162],
-    [ox + 0.13, oy + 0.09, 0.122],
-    [ox + 0.17, oy + 0.03, 0.038],
-  ], [0.016, 0.018, 0.017, 0.015, 0.012], 5, 0, 1.6, false, true);
+  const ribPts = [];
+  for (let k = 0; k <= 7; k++) {
+    const t = k / 7;
+    const ang = t * Math.PI * 0.96;
+    const rx = ox + (1.0 - Math.cos(ang)) * 0.088 + Math.sin(ang) * 0.015;
+    const ry = oy + Math.sin(ang) * 0.095;
+    const rz = 0.022 + Math.sin(ang) * (0.142 - r * 0.008);
+    ribPts.push([rx, ry, rz]);
+  }
+  const ribR = [0.015, 0.017, 0.018, 0.017, 0.016, 0.014, 0.012, 0.009];
+  addTubePath(mb, ribPts, ribR, 6, 0, 1.6, false, true);
 }
 
 // Shift entire pile down slightly only if needed; clamp lowest vertex cleanly to z = 0.0
@@ -136,4 +143,4 @@ if (isFinite(minZ) && Math.abs(minZ) > 1e-4) {
 }
 
 const outPath = (typeof params !== 'undefined' && params?.out) ? params.out : OUT;
-return await finalizeDungeonAsset(NAME, mb, [boneMat, stoneMat, socketMat], outPath, true);
+return await finalizeDungeonAsset(NAME, mb, [boneMat, stoneMat, socketMat], outPath, true, 58);

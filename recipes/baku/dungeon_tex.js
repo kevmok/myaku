@@ -112,37 +112,38 @@ export function makeDarkAshlarTextures(tex = 128, prefix = 'dungeon_ashlar', opt
       const micro = fbm2(u, v, 32, 2, seed + 257);
       const pit = smoothstep(0.30, 0.12, micro) * 0.30;
 
-      // Sparse angular surface cracks inside blocks
+      // Subtle natural weathered cracks inside ashlar blocks (no heavy cartoon ink lines)
       const crk = voronoiCrack2(u + macro * 0.08, v + grain * 0.05, 5, seed + 379);
-      const crackMask = smoothstep(0.018, 0.062, crk.edge);
+      const crackMask = smoothstep(0.010, 0.050, crk.edge);
 
-      const h = clamp01(lerp(0.10, (0.68 + (macro - 0.5) * 0.24 + (grain - 0.5) * 0.14 - pit) * lerp(0.45, 1.0, crackMask), bevel));
+      const h = clamp01(lerp(0.14, (0.68 + (macro - 0.5) * 0.22 + (grain - 0.5) * 0.13 - pit) * lerp(0.72, 1.0, crackMask), bevel));
       height[y * tex + x] = h;
 
       // Deep gothic slate-basalt (cool blue-grey undertones catching warm orange light)
-      let sr = (0.19 + coolShift * 0.3 + (macro - 0.5) * 0.10 + (grain - 0.5) * 0.06 - pit * 0.09) * blockTint;
-      let sg = (0.20 + coolShift * 0.5 + (macro - 0.5) * 0.10 + (grain - 0.5) * 0.06 - pit * 0.09) * blockTint;
-      let sb = (0.23 + coolShift * 0.9 + (macro - 0.5) * 0.11 + (grain - 0.5) * 0.07 - pit * 0.08) * blockTint;
+      let sr = (0.20 + coolShift * 0.3 + (macro - 0.5) * 0.10 + (grain - 0.5) * 0.05 - pit * 0.08) * blockTint;
+      let sg = (0.21 + coolShift * 0.5 + (macro - 0.5) * 0.10 + (grain - 0.5) * 0.05 - pit * 0.08) * blockTint;
+      let sb = (0.24 + coolShift * 0.9 + (macro - 0.5) * 0.11 + (grain - 0.5) * 0.06 - pit * 0.07) * blockTint;
 
       // Slightly paler dusty highlight on chipped beveled edges
       const edgeHighlight = smoothstep(0.05, 0.11, edgeDist) * (1.0 - smoothstep(0.11, 0.22, edgeDist));
-      sr += edgeHighlight * 0.045;
-      sg += edgeHighlight * 0.044;
-      sb += edgeHighlight * 0.042;
+      sr += edgeHighlight * 0.042;
+      sg += edgeHighlight * 0.041;
+      sb += edgeHighlight * 0.040;
 
-      const mr = 0.06 + micro * 0.03;
-      const mg = 0.065 + micro * 0.03;
-      const mb = 0.07 + micro * 0.03;
+      const mr = 0.08 + micro * 0.03;
+      const mg = 0.085 + micro * 0.03;
+      const mb = 0.092 + micro * 0.03;
 
       const mossNoise = smoothstep(0.48, 0.78, fbm2(u, v, 7, 3, seed + 509));
       const moss = (1.0 - mortar) * mossNoise * mossAmount;
 
-      const r = lerp(lerp(mr, 0.08, moss), sr * lerp(0.45, 1.0, crackMask), mortar);
-      const g = lerp(lerp(mg, 0.14, moss), sg * lerp(0.45, 1.0, crackMask), mortar);
-      const b = lerp(lerp(mb, 0.07, moss), sb * lerp(0.45, 1.0, crackMask), mortar);
+      const cTone = lerp(0.72, 1.0, crackMask);
+      const r = lerp(lerp(mr, 0.09, moss), sr * cTone, mortar);
+      const g = lerp(lerp(mg, 0.15, moss), sg * cTone, mortar);
+      const b = lerp(lerp(mb, 0.08, moss), sb * cTone, mortar);
       setPixel(albedo, tex, x, y, r, g, b, 1.0);
 
-      const ao = clamp01(lerp(0.28, 0.95 - pit * 0.32 - (1.0 - crackMask) * 0.42, bevel));
+      const ao = clamp01(lerp(0.44, 0.95 - pit * 0.24 - (1.0 - crackMask) * 0.20, bevel));
       // Keep dry dusty gothic stone in 0.78-0.92 with subtle damp sheen in micro depressions
       const rough = clamp01(lerp(0.94, 0.80 + (grain - 0.5) * 0.14 + pit * 0.08 - (1.0 - moss) * 0.02, mortar));
       setPixel(orm, tex, x, y, ao, rough, 0.0, 1.0);
@@ -152,7 +153,7 @@ export function makeDarkAshlarTextures(tex = 128, prefix = 'dungeon_ashlar', opt
   return {
     albedoImg: makePackedImage(`${prefix}_albedo`, tex, tex, albedo, 'sRGB'),
     ormImg: makePackedImage(`${prefix}_orm`, tex, tex, orm, 'Non-Color'),
-    normalImg: makePackedImage(`${prefix}_normal`, tex, tex, heightToNormal(height, tex, tex, 7.0, true), 'Non-Color'),
+    normalImg: makePackedImage(`${prefix}_normal`, tex, tex, heightToNormal(height, tex, tex, 5.2, true), 'Non-Color'),
   };
 }
 
@@ -171,26 +172,27 @@ export function makeDarkCarvedStoneTextures(tex = 128, prefix = 'dungeon_carved'
       const band = (v * 4.0) % 1.0;
       const seam = smoothstep(0.015, 0.06, Math.min(band, 1.0 - band));
       const fluteWave = Math.sin(u * flutes * Math.PI * 2.0) * 0.5 + 0.5;
-      const flute = smoothstep(0.15, 0.85, fluteWave);
+      const flute = smoothstep(0.12, 0.88, fluteWave);
       const macro = fbm2(u, v, 5, 4, seed + 17);
       const chisel = fbm2(u * 2.0, v * 0.5, 14, 2, seed + 97);
       const micro = fbm2(u, v, 28, 2, seed + 173);
-      const pit = smoothstep(0.28, 0.11, micro) * 0.25;
-      const crk = voronoiCrack2(u + macro * 0.06, v + macro * 0.05, 6, seed + 293);
-      const crackMask = smoothstep(0.014, 0.052, crk.edge);
+      const pit = smoothstep(0.28, 0.12, micro) * 0.20;
+      // Soft natural hairlines instead of harsh inky Voronoi cracks
+      const crk = voronoiCrack2(u + macro * 0.06, v + macro * 0.05, 5, seed + 293);
+      const crackMask = smoothstep(0.008, 0.048, crk.edge);
 
-      const carving = lerp(0.25, 0.62 + flute * 0.24, seam);
-      const h = clamp01((carving + (macro - 0.5) * 0.16 + (chisel - 0.5) * 0.10 - pit) * lerp(0.45, 1.0, crackMask));
+      const carving = lerp(0.32, 0.52 + flute * 0.36, seam);
+      const h = clamp01((carving + (macro - 0.5) * 0.14 + (chisel - 0.5) * 0.08 - pit) * lerp(0.76, 1.0, crackMask));
       height[y * tex + x] = h;
 
-      const wear = smoothstep(0.60, 0.90, flute) * seam;
-      const shade = lerp(0.42, 1.0, seam) * lerp(0.48, 1.0, crackMask);
-      const tone = (0.21 + (macro - 0.5) * 0.09 + (chisel - 0.5) * 0.05 - pit * 0.10 + wear * 0.05) * shade;
+      const wear = smoothstep(0.55, 0.90, flute) * seam;
+      const shade = lerp(0.62, 1.0, seam) * lerp(0.78, 1.0, crackMask);
+      const tone = (0.22 + (macro - 0.5) * 0.08 + (chisel - 0.5) * 0.04 - pit * 0.08 + wear * 0.065) * shade;
       setPixel(albedo, tex, x, y, tone * 0.96, tone * 0.99, tone * 1.12, 1.0);
 
-      const ao = clamp01(lerp(0.32, 0.94 - (1.0 - flute) * 0.22 - pit * 0.28 - (1.0 - crackMask) * 0.38, seam));
+      const ao = clamp01(lerp(0.50, 0.96 - (1.0 - flute) * 0.20 - pit * 0.20 - (1.0 - crackMask) * 0.16, seam));
       // Dry dusty carved stone 0.78-0.92, slightly burnished on flute crests
-      const rough = clamp01(lerp(0.93, 0.86 - wear * 0.09 + (micro - 0.5) * 0.10, seam));
+      const rough = clamp01(lerp(0.92, 0.87 - wear * 0.11 + (micro - 0.5) * 0.09, seam));
       setPixel(orm, tex, x, y, ao, rough, 0.0, 1.0);
     }
   }
@@ -198,7 +200,7 @@ export function makeDarkCarvedStoneTextures(tex = 128, prefix = 'dungeon_carved'
   return {
     albedoImg: makePackedImage(`${prefix}_albedo`, tex, tex, albedo, 'sRGB'),
     ormImg: makePackedImage(`${prefix}_orm`, tex, tex, orm, 'Non-Color'),
-    normalImg: makePackedImage(`${prefix}_normal`, tex, tex, heightToNormal(height, tex, tex, 6.2, true), 'Non-Color'),
+    normalImg: makePackedImage(`${prefix}_normal`, tex, tex, heightToNormal(height, tex, tex, 4.6, true), 'Non-Color'),
   };
 }
 
@@ -233,23 +235,23 @@ export function makeFlagstoneTextures(tex = 256, prefix = 'dungeon_flagstone') {
       const fine = fbm2(u, v, 20, 3, seed + 227);
       const pit = smoothstep(0.28, 0.11, fine) * 0.28;
 
-      // Cracked flagstones
+      // Soft natural flagstone weathering cracks
       const crk = voronoiCrack2(u + macro * 0.05, v + macro * 0.05, 6, seed + 317);
-      const crack = smoothstep(0.015, 0.055, crk.edge);
+      const crack = smoothstep(0.010, 0.050, crk.edge);
 
       // Damp sheen patches right inside the stone (separate wet puddles sit on top in basin)
       const damp = smoothstep(0.45, 0.72, fbm2(u, v, 3, 3, seed + 443));
       const worn = smoothstep(0.55, 0.85, macro) * 0.14;
 
-      const h = clamp01(lerp(0.08, (0.72 + (macro - 0.5) * 0.18 + (fine - 0.5) * 0.12 - pit) * lerp(0.38, 1.0, crack), bevel));
+      const h = clamp01(lerp(0.10, (0.72 + (macro - 0.5) * 0.16 + (fine - 0.5) * 0.10 - pit) * lerp(0.65, 1.0, crack), bevel));
       height[y * tex + x] = h;
 
-      let sr = (0.165 + tiltTint * 0.3 + (macro - 0.5) * 0.08 + (fine - 0.5) * 0.05 - pit * 0.08) * tileTone;
-      let sg = (0.175 + tiltTint * 0.4 + (macro - 0.5) * 0.08 + (fine - 0.5) * 0.05 - pit * 0.08) * tileTone;
-      let sb = (0.205 + tiltTint * 0.9 + (macro - 0.5) * 0.09 + (fine - 0.5) * 0.06 - pit * 0.07) * tileTone;
+      let sr = (0.175 + tiltTint * 0.3 + (macro - 0.5) * 0.08 + (fine - 0.5) * 0.05 - pit * 0.07) * tileTone;
+      let sg = (0.185 + tiltTint * 0.4 + (macro - 0.5) * 0.08 + (fine - 0.5) * 0.05 - pit * 0.07) * tileTone;
+      let sb = (0.215 + tiltTint * 0.9 + (macro - 0.5) * 0.09 + (fine - 0.5) * 0.06 - pit * 0.06) * tileTone;
 
       // Damp darkens stone slightly while giving low specular roughness
-      const wetDark = lerp(1.0, 0.62, damp);
+      const wetDark = lerp(1.0, 0.64, damp);
       sr *= wetDark;
       sg *= wetDark;
       sb *= wetDark * lerp(1.0, 1.06, damp);
@@ -261,16 +263,17 @@ export function makeFlagstoneTextures(tex = 256, prefix = 'dungeon_flagstone') {
       sb += chip * 0.042;
 
       const moss = (1.0 - mortar) * smoothstep(0.50, 0.78, fbm2(u, v, 9, 3, seed + 599)) * 0.55;
-      const mr = lerp(0.055, 0.065, moss);
-      const mg = lerp(0.060, 0.125, moss);
-      const mb = lerp(0.065, 0.058, moss);
+      const mr = lerp(0.065, 0.075, moss);
+      const mg = lerp(0.070, 0.135, moss);
+      const mb = lerp(0.075, 0.065, moss);
 
-      const r = lerp(mr, sr * lerp(0.35, 1.0, crack), mortar);
-      const g = lerp(mg, sg * lerp(0.35, 1.0, crack), mortar);
-      const b = lerp(mb, sb * lerp(0.35, 1.0, crack), mortar);
+      const cTone = lerp(0.62, 1.0, crack);
+      const r = lerp(mr, sr * cTone, mortar);
+      const g = lerp(mg, sg * cTone, mortar);
+      const b = lerp(mb, sb * cTone, mortar);
       setPixel(albedo, tex, x, y, r, g, b, 1.0);
 
-      const ao = clamp01(lerp(0.24, 0.96 - pit * 0.30 - (1.0 - crack) * 0.48, bevel));
+      const ao = clamp01(lerp(0.36, 0.96 - pit * 0.24 - (1.0 - crack) * 0.28, bevel));
       // Dry dusty flagstones 0.78-0.92; damp worn patches drop cleanly to 0.22-0.42
       const dryRough = 0.84 + (fine - 0.5) * 0.12 - worn;
       const dampRough = 0.20 + (fine - 0.5) * 0.08;
@@ -312,36 +315,34 @@ export function makeWetPuddleTextures(tex = 96, prefix = 'dungeon_puddle') {
 
 export function makeForgedBlackIronTextures(tex = 96, prefix = 'dungeon_iron', seed = 607) {
   const albedo = allocPixels(tex, tex, 0, 0, 0, 1);
-  const orm = allocPixels(tex, tex, 1, 0.38, 0.94, 1);
+  const orm = allocPixels(tex, tex, 1, 0.36, 0.94, 1);
   const height = new Float32Array(tex * tex);
   for (let y = 0; y < tex; y++) {
     for (let x = 0; x < tex; x++) {
       const u = (x + 0.5) / tex;
       const v = (y + 0.5) / tex;
-      const hammer = fbm2(u, v, 8, 3, seed);
-      const peen = voronoiCrack2(u, v, 7, seed + 41);
-      const micro = fbm2(u, v, 24, 2, seed + 109);
-      const dimple = smoothstep(0.15, 0.62, peen.d1);
-      height[y * tex + x] = clamp01(0.28 + dimple * 0.42 + hammer * 0.18 + (micro - 0.5) * 0.12);
+      // Sleek forged gunmetal with subtle low-contrast hammer peening so thin spikes/chains read cleanly
+      const hammer = fbm2(u, v, 6, 3, seed);
+      const micro = fbm2(u, v, 14, 2, seed + 109);
+      height[y * tex + x] = clamp01(0.45 + (hammer - 0.5) * 0.24 + (micro - 0.5) * 0.10);
 
-      // Subtle warm oxide rust in hammered pits, cool gunmetal highlights on ridges
-      const rust = smoothstep(0.62, 0.88, fbm2(u, v, 5, 3, seed + 229)) * (1.0 - dimple * 0.5) * 0.45;
-      const base = 0.08 + hammer * 0.075 + dimple * 0.045;
-      const r = lerp(base * 1.00, 0.24, rust);
-      const g = lerp(base * 1.02, 0.12, rust);
-      const b = lerp(base * 1.10, 0.07, rust);
+      const rust = smoothstep(0.68, 0.92, fbm2(u, v, 4, 3, seed + 229)) * 0.28;
+      const base = 0.105 + hammer * 0.05 + (micro - 0.5) * 0.015;
+      const r = lerp(base * 1.00, 0.22, rust);
+      const g = lerp(base * 1.03, 0.13, rust);
+      const b = lerp(base * 1.12, 0.09, rust);
       setPixel(albedo, tex, x, y, r, g, b, 1.0);
 
-      const ao = clamp01(0.70 + dimple * 0.24 + (hammer - 0.5) * 0.08);
-      const rough = clamp01(lerp(0.32 + (1.0 - dimple) * 0.18 + (micro - 0.5) * 0.08, 0.78, rust));
-      const metal = clamp01(lerp(0.95, 0.25, rust));
+      const ao = clamp01(0.84 + (hammer - 0.5) * 0.12);
+      const rough = clamp01(lerp(0.32 + (1.0 - hammer) * 0.14 + (micro - 0.5) * 0.05, 0.70, rust));
+      const metal = clamp01(lerp(0.95, 0.45, rust));
       setPixel(orm, tex, x, y, ao, rough, metal, 1.0);
     }
   }
   return {
     albedoImg: makePackedImage(`${prefix}_albedo`, tex, tex, albedo, 'sRGB'),
     ormImg: makePackedImage(`${prefix}_orm`, tex, tex, orm, 'Non-Color'),
-    normalImg: makePackedImage(`${prefix}_normal`, tex, tex, heightToNormal(height, tex, tex, 4.6, true), 'Non-Color'),
+    normalImg: makePackedImage(`${prefix}_normal`, tex, tex, heightToNormal(height, tex, tex, 2.2, true), 'Non-Color'),
   };
 }
 
@@ -403,25 +404,28 @@ export function makeEmberBedTextures(tex = 128, prefix = 'dungeon_ember', opts =
       const fissure = 1.0 - smoothstep(0.01, isFlame ? 0.45 : 0.22, crk.edge);
 
       if (isFlame) {
-        // Sconce torch flame core: deep fiery orange-red edge fading into glowing amber-gold heart
-        const glow = clamp01(0.28 + (1.0 - v) * 0.62 + (noise - 0.5) * 0.28);
-        height[y * tex + x] = clamp01(0.4 + noise * 0.35);
-        setPixel(albedo, tex, x, y, lerp(0.86, 1.0, glow), lerp(0.18, 0.72, glow), lerp(0.02, 0.14, glow * glow), 1.0);
+        // Sconce torch flame core: deep crimson-orange edge -> fiery orange -> bright amber-gold heart
+        // (avoids washed-out flat salmon-pink!)
+        const edge = clamp01((v * 0.72) + (noise - 0.5) * 0.24);
+        const core = clamp01(1.0 - edge * 1.15);
+        height[y * tex + x] = clamp01(0.45 + noise * 0.28);
+        setPixel(albedo, tex, x, y, lerp(0.88, 1.0, core), lerp(0.16, 0.74, core * core), lerp(0.01, 0.10, core * core * core), 1.0);
         setPixel(orm, tex, x, y, 1.0, 0.55, 0.0, 1.0);
-        setPixel(emissive, tex, x, y, lerp(0.92, 1.0, glow), lerp(0.16, 0.68, glow * glow), lerp(0.01, 0.12, glow * glow * glow), 1.0);
+        setPixel(emissive, tex, x, y, lerp(0.82, 1.0, core), lerp(0.12, 0.62, core), lerp(0.01, 0.06, core * core), 1.0);
       } else {
-        // Charred black coal crust glowing intensely in molten orange-red cracks
-        const heat = clamp01(fissure * (0.78 + noise * 0.45) + smoothstep(0.50, 0.90, noise) * 0.36);
-        height[y * tex + x] = clamp01(lerp(0.85, 0.20, fissure) + (noise - 0.5) * 0.14);
+        // Charred dark matte coal crust with sharp incandescent orange-red heat glowing between crevices
+        const fine = fbm2(u, v, 14, 2, seed + 137);
+        const seamHeat = 1.0 - smoothstep(0.0, 0.16, crk.edge);
+        const heat = clamp01(seamHeat * (0.78 + noise * 0.35) * 1.15);
+        height[y * tex + x] = clamp01(lerp(0.88, 0.18, seamHeat) + (fine - 0.5) * 0.14);
 
-        const coal = 0.045 + noise * 0.055;
-        setPixel(albedo, tex, x, y, lerp(coal, 1.0, heat), lerp(coal * 0.9, 0.34, heat), lerp(coal * 0.85, 0.03, heat * heat), 1.0);
-        setPixel(orm, tex, x, y, clamp01(lerp(0.45, 1.0, heat)), clamp01(lerp(0.92, 0.50, heat)), 0.0, 1.0);
+        const coal = 0.032 + fine * 0.042;
+        setPixel(albedo, tex, x, y, lerp(coal, 0.96, heat), lerp(coal * 0.92, 0.26, heat), lerp(coal * 0.95, 0.02, heat), 1.0);
+        setPixel(orm, tex, x, y, clamp01(lerp(0.85, 1.0, heat)), clamp01(lerp(0.94, 0.52, heat)), 0.0, 1.0);
 
-        const er = Math.pow(heat, 0.68);
-        const eg = Math.pow(heat, 1.38) * 0.76;
-        const eb = Math.pow(heat, 2.8) * 0.20;
-        setPixel(emissive, tex, x, y, er, eg, eb, 1.0);
+        // Glowing hot orange-red ONLY in recessed crevices; black charcoal crusts stay non-emissive!
+        const gMask = smoothstep(0.18, 0.95, heat);
+        setPixel(emissive, tex, x, y, gMask * 1.0, gMask * gMask * 0.42, gMask * gMask * gMask * 0.05, 1.0);
       }
     }
   }
@@ -503,7 +507,7 @@ export function makeArcaneRuneTextures(tex = 192, prefix = 'dungeon_rune') {
 
 export function makeArcaneCrystalTextures(tex = 96, prefix = 'dungeon_crystal') {
   const albedo = allocPixels(tex, tex, 0, 0, 0, 1);
-  const orm = allocPixels(tex, tex, 1, 0.14, 0.15, 1);
+  const orm = allocPixels(tex, tex, 1, 0.10, 0.22, 1);
   const emissive = allocPixels(tex, tex, 0, 0, 0, 1);
   const height = new Float32Array(tex * tex);
 
@@ -512,18 +516,21 @@ export function makeArcaneCrystalTextures(tex = 96, prefix = 'dungeon_crystal') 
       const u = (x + 0.5) / tex;
       const v = (y + 0.5) / tex;
       const n = fbm2(u, v, 6, 3, 1201);
-      const cell = voronoiCrack2(u, v, 6, 1277);
-      const vein = 1.0 - smoothstep(0.02, 0.22, cell.edge);
-      const core = clamp01(0.45 + 0.55 * (1.0 - Math.abs(v - 0.5) * 1.6) + vein * 0.35 + (n - 0.5) * 0.2);
+      const cell = voronoiCrack2(u, v, 5, 1277);
+      const vein = 1.0 - smoothstep(0.015, 0.16, cell.edge);
+      // Rich root-to-tip & mid-belt luminous gradient so facets stay saturated & readable!
+      const tip = smoothstep(0.0, 0.5, Math.abs(v - 0.5));
+      const core = clamp01(0.35 + 0.65 * (1.0 - tip) + vein * 0.30 + (n - 0.5) * 0.16);
 
-      height[y * tex + x] = clamp01(0.45 + vein * 0.25 + (n - 0.5) * 0.18);
-      // Rich mystic cyan-to-violet arcane crystal gradient (reads crisp even under strong emissive bloom)
-      const r = lerp(0.10, 0.62, vein * 0.65 + (1.0 - core) * 0.45);
-      const g = lerp(0.48, 0.92, core * 0.92);
-      const b = lerp(0.92, 1.00, core);
+      height[y * tex + x] = clamp01(0.45 + vein * 0.28 + (n - 0.5) * 0.16);
+      const r = lerp(0.04, 0.48, tip * 0.75 + vein * 0.35);
+      const g = lerp(0.18, 0.88, core * (1.0 - tip * 0.45));
+      const b = lerp(0.68, 1.00, core * 0.7 + 0.3);
       setPixel(albedo, tex, x, y, r, g, b, 1.0);
-      setPixel(orm, tex, x, y, 1.0, clamp01(0.06 + n * 0.09), 0.18, 1.0);
-      setPixel(emissive, tex, x, y, r * lerp(0.55, 1.0, core), g * lerp(0.55, 1.0, core), b * lerp(0.70, 1.0, core), 1.0);
+      setPixel(orm, tex, x, y, 1.0, clamp01(0.06 + n * 0.08), 0.22, 1.0);
+      // Modulate emissive strength across height & veins so facets pop instead of blowing white
+      const em = lerp(0.38, 0.96, core);
+      setPixel(emissive, tex, x, y, r * em, g * em, b * em, 1.0);
     }
   }
   return {
@@ -531,6 +538,63 @@ export function makeArcaneCrystalTextures(tex = 96, prefix = 'dungeon_crystal') 
     ormImg: makePackedImage(`${prefix}_orm`, tex, tex, orm, 'Non-Color'),
     normalImg: makePackedImage(`${prefix}_normal`, tex, tex, heightToNormal(height, tex, tex, 2.8, true), 'Non-Color'),
     emissiveImg: makePackedImage(`${prefix}_emissive`, tex, tex, emissive, 'sRGB'),
+  };
+}
+
+// Dedicated horizontal repeating elder-rune glyph strip for altar cornice bands & side borders.
+export function makeArcaneGlyphStripTextures(w = 192, h = 48, prefix = 'dungeon_rune_strip') {
+  const albedo = allocPixels(w, h, 0, 0, 0, 1);
+  const orm = allocPixels(w, h, 1, 0.72, 0, 1);
+  const emissive = allocPixels(w, h, 0, 0, 0, 1);
+  const height = new Float32Array(w * h);
+
+  const numGlyphs = 12;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const u = (x + 0.5) / w;
+      const v = (y + 0.5) / h;
+
+      // Top & bottom thin glowing framing lines
+      const border = Math.max(
+        1.0 - smoothstep(0.025, 0.065, Math.abs(v - 0.14)),
+        1.0 - smoothstep(0.025, 0.065, Math.abs(v - 0.86)),
+      );
+
+      // Discrete carved rune strokes in each horizontal glyph cell
+      const cellX = u * numGlyphs;
+      const id = Math.floor(cellX);
+      const lx = (cellX % 1.0) - 0.5;
+      const ly = v - 0.5;
+      const inBand = smoothstep(0.20, 0.24, v) * (1.0 - smoothstep(0.76, 0.80, v));
+
+      const stem = (1.0 - smoothstep(0.06, 0.14, Math.abs(lx))) * inBand;
+      const diag1 = hash2(id, 3, 211) > 0.35
+        ? (1.0 - smoothstep(0.06, 0.14, Math.abs((lx - ly * 0.55) - 0.08))) * inBand : 0.0;
+      const diag2 = hash2(id, 7, 307) > 0.40
+        ? (1.0 - smoothstep(0.06, 0.14, Math.abs((lx + ly * 0.55) + 0.08))) * inBand : 0.0;
+      const cross = hash2(id, 11, 419) > 0.45
+        ? (1.0 - smoothstep(0.05, 0.11, Math.abs(ly))) * (1.0 - smoothstep(0.18, 0.28, Math.abs(lx))) : 0.0;
+
+      const sigil = clamp01(Math.max(border * 0.72, stem * 0.92, diag1 * 0.88, diag2 * 0.88, cross * 0.85));
+      const stoneNoise = fbm2(u * 2.0, v, 8, 3, 601);
+      height[y * w + x] = clamp01(0.72 - sigil * 0.52 + (stoneNoise - 0.5) * 0.14);
+
+      const wave = Math.sin(u * Math.PI * 2.0) * 0.5 + 0.5;
+      const emR = lerp(0.16, 0.54, wave);
+      const emG = lerp(0.86, 0.32, wave);
+      const emB = 1.0;
+
+      const base = 0.09 + stoneNoise * 0.05;
+      setPixel(albedo, w, x, y, lerp(base * 0.95, emR, sigil), lerp(base * 1.02, emG, sigil), lerp(base * 1.15, emB, sigil), 1.0);
+      setPixel(orm, w, x, y, clamp01(lerp(0.82, 1.0, sigil)), clamp01(lerp(0.76, 0.30, sigil)), 0.0, 1.0);
+      setPixel(emissive, w, x, y, emR * sigil, emG * sigil, emB * sigil, 1.0);
+    }
+  }
+  return {
+    albedoImg: makePackedImage(`${prefix}_albedo`, w, h, albedo, 'sRGB'),
+    ormImg: makePackedImage(`${prefix}_orm`, w, h, orm, 'Non-Color'),
+    normalImg: makePackedImage(`${prefix}_normal`, w, h, heightToNormal(height, w, h, 4.5, true), 'Non-Color'),
+    emissiveImg: makePackedImage(`${prefix}_emissive`, w, h, emissive, 'sRGB'),
   };
 }
 
@@ -706,6 +770,53 @@ export function addOutwardTri(mb, p0, p1, p2, uv0, uv1, uv2, mat, refCenter) {
   }
 }
 
+// Guaranteed outward-facing watertight hollow annular ring/cup (outer wall, inner wall, top & bottom lips).
+export function addHollowRimCup(mb, cx, cy, z0, z1, rOut0, rOut1, rIn0, rIn1, segs, mat = 0, uvU = 2.0, uvV = 0.5) {
+  for (let i = 0; i < segs; i++) {
+    const a0 = (i / segs) * Math.PI * 2;
+    const a1 = ((i + 1) / segs) * Math.PI * 2;
+    const c0 = Math.cos(a0), s0 = Math.sin(a0);
+    const c1 = Math.cos(a1), s1 = Math.sin(a1);
+    const u0 = (i / segs) * uvU, u1 = ((i + 1) / segs) * uvU;
+
+    const ob0 = [cx + rOut0 * c0, cy + rOut0 * s0, z0];
+    const ob1 = [cx + rOut0 * c1, cy + rOut0 * s1, z0];
+    const ot1 = [cx + rOut1 * c1, cy + rOut1 * s1, z1];
+    const ot0 = [cx + rOut1 * c0, cy + rOut1 * s0, z1];
+
+    const ib0 = [cx + rIn0 * c0, cy + rIn0 * s0, z0];
+    const ib1 = [cx + rIn0 * c1, cy + rIn0 * s1, z0];
+    const it1 = [cx + rIn1 * c1, cy + rIn1 * s1, z1];
+    const it0 = [cx + rIn1 * c0, cy + rIn1 * s0, z1];
+
+    const midC = [cx, cy, (z0 + z1) * 0.5];
+    const midA = a0 + (a1 - a0) * 0.5;
+    const innerRef = [cx + Math.cos(midA) * (rOut1 + 1.0), cy + Math.sin(midA) * (rOut1 + 1.0), (z0 + z1) * 0.5];
+
+    // Outer wall faces outward (+R)
+    addOutwardQuad(mb, ob0, ob1, ot1, ot0, [u0, 0], [u1, 0], [u1, uvV], [u0, uvV], mat, midC);
+    // Inner wall faces inward toward cup center (-R)
+    addOutwardQuad(mb, ib1, ib0, it0, it1, [u1, 0], [u0, 0], [u0, uvV], [u1, uvV], mat, innerRef);
+    // Top flat rim lip faces strictly +Z
+    addOutwardQuad(mb, ot0, ot1, it1, it0, [u0, 0], [u1, 0], [u1, 0.2], [u0, 0.2], mat, [cx, cy, z1 - 1.0]);
+    // Bottom flat rim lip faces strictly -Z
+    addOutwardQuad(mb, ob1, ob0, ib0, ib1, [u1, 0], [u0, 0], [u0, 0.2], [u1, 0.2], mat, [cx, cy, z0 + 1.0]);
+  }
+}
+
+// Guaranteed outward-facing box with UV axes rotated 90° on front/back/side walls so plank grain runs vertically!
+export function addVerticalGrainBox(mb, x0, x1, y0, y1, z0, z1, mat = 0, uvScale = 1.0) {
+  const c = [(x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5];
+  const sx = (x1 - x0) * uvScale, sy = (y1 - y0) * uvScale, sz = (z1 - z0) * uvScale;
+  addOutwardQuad(mb, [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [0, 0], [0, sx], [sy, sx], [sy, 0], mat, c);
+  addOutwardQuad(mb, [x0, y1, z0], [x1, y1, z0], [x1, y0, z0], [x0, y0, z0], [0, 0], [0, sx], [sy, sx], [sy, 0], mat, c);
+  addOutwardQuad(mb, [x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1], [0, 0], [0, sy], [sz, sy], [sz, 0], mat, c);
+  addOutwardQuad(mb, [x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [0, 0], [0, sy], [sz, sy], [sz, 0], mat, c);
+  // Front (-Y) and Back (+Y) faces: swap U/V so wood grain runs strictly vertically along Z!
+  addOutwardQuad(mb, [x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [0, 0], [0, sx], [sz, sx], [sz, 0], mat, c);
+  addOutwardQuad(mb, [x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [0, 0], [0, sx], [sz, sx], [sz, 0], mat, c);
+}
+
 // Guaranteed outward-facing axis-aligned box (no reliance on bmesh recalc_normals).
 export function addSolidBox(mb, x0, x1, y0, y1, z0, z1, mat = 0, uvScale = 1.0) {
   const c = [(x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5];
@@ -743,22 +854,18 @@ export function addLatheClean(mb, profile, segments, mat = 0, uvU = 1.0, uvV = 1
       const c0 = Math.cos(a0), s0 = Math.sin(a0);
       const c1 = Math.cos(a1), s1 = Math.sin(a1);
       if (r0 < 1e-4) {
-        // Bottom cap fan (outward points -Z)
-        const dir = [0, 0, z0 <= z1 ? -1 : 1];
+        // First cap fan (exterior base floor of vessel): strictly faces -Z (downward)
         const p0 = [0, 0, z0], p1 = [r1 * c0, r1 * s0, z1], p2 = [r1 * c1, r1 * s1, z1];
-        addOutwardTri(mb, p0, p1, p2, [(u0 + u1) * 0.5, v0], [u0, v1], [u1, v1], mat, [0, 0, z0 - dir[2] * 0.1]);
+        addOutwardTri(mb, p0, p1, p2, [(u0 + u1) * 0.5, v0], [u0, v1], [u1, v1], mat, [0, 0, z0 + 1.0]);
       } else if (r1 < 1e-4) {
-        // Top cap fan (outward points +Z)
-        const dir = [0, 0, z1 >= z0 ? 1 : -1];
+        // Final cap fan (interior bottom floor of hollow urn/brazier bowl): strictly faces +Z (upward!)
         const p0 = [r0 * c0, r0 * s0, z0], p1 = [r0 * c1, r0 * s1, z0], p2 = [0, 0, z1];
-        addOutwardTri(mb, p0, p1, p2, [u0, v0], [u1, v0], [(u0 + u1) * 0.5, v1], mat, [0, 0, z1 - dir[2] * 0.1]);
+        addOutwardTri(mb, p0, p1, p2, [u0, v0], [u1, v0], [(u0 + u1) * 0.5, v1], mat, [0, 0, z1 - 1.0]);
       } else {
         const p00 = [r0 * c0, r0 * s0, z0];
         const p10 = [r0 * c1, r0 * s1, z0];
         const p11 = [r1 * c1, r1 * s1, z1];
         const p01 = [r1 * c0, r1 * s0, z1];
-        // Radial outward for exterior wall, inward toward axis for interior lip? Use standard profile direction!
-        // Since profile runs bottom->outer wall->top rim->inner wall->center, tangent × circle_dir points outward!
         mb.addQuad(p00, p10, p11, p01, [u0, v0], [u1, v0], [u1, v1], [u0, v1], mat);
         void cz;
       }
@@ -1077,10 +1184,10 @@ export function addPointedArchVoussoirs(mb, halfSpan, rise, y0, y1, blockThick, 
     // Fix keystone trapezoid crowning the apex
     const apexZ = zSpring + rise;
     const kwBot = 0.14;
-    const kwTop = 0.25;
-    const kh = blockThick + 0.12;
-    const ky0 = y0 - 0.065;
-    const ky1 = y1 + 0.065;
+    const kwTop = 0.24;
+    const kh = blockThick + 0.04;
+    const ky0 = y0 - 0.025;
+    const ky1 = y1 + 0.025;
     const kc = [0, (ky0 + ky1) * 0.5, apexZ + kh * 0.4];
     addOutwardQuad(mb, [-kwBot, ky0, apexZ - 0.05], [kwBot, ky0, apexZ - 0.05], [kwTop, ky0, apexZ + kh], [-kwTop, ky0, apexZ + kh], [0, 0], [0.6, 0], [0.7, 0.6], [0, 0.6], mat, kc);
     addOutwardQuad(mb, [kwBot, ky1, apexZ - 0.05], [-kwBot, ky1, apexZ - 0.05], [-kwTop, ky1, apexZ + kh], [kwTop, ky1, apexZ + kh], [0, 0], [0.6, 0], [0.7, 0.6], [0, 0.6], mat, kc);
@@ -1106,13 +1213,33 @@ export function pointedArchZ(x, halfSpan, rise, zSpring) {
 
 // Do NOT run bmesh recalc_normals on multi-shell intersecting geometry (it flips open/overlapping shells);
 // all dungeon geometry helpers emit mathematically guaranteed outward CCW winding directly.
-export async function finalizeDungeonAsset(name, mb, materials, outPath, smooth = false) {
+// When smooth=true, weld coincident seam vertices (threshold 50 um) preserving per-loop UVs,
+// enable smooth shading, and apply an angle-based Edge Split modifier so curved surfaces
+// (urn, skull, bones, brazier bowl, chains) shade genuinely smooth while hard bevels stay crisp!
+export async function finalizeDungeonAsset(name, mb, materials, outPath, smooth = false, splitAngleDeg = 52) {
   const ob = await mb.upload(name, materials);
-  const ops = [
-    { op: 'triangulate', quad_method: 'FIXED', ngon_method: 'EAR_CLIP' },
-    { op: 'set_smooth_shading', smooth },
-  ];
-  await ba.mesh.bmesh_ops({ object: name, ops });
+  if (smooth) {
+    bpy.ops.object.select_all({ action: 'DESELECT' });
+    ob.select_set(true);
+    C.view_layer.objects.active = ob;
+    bpy.ops.object.mode_set({ mode: 'EDIT' });
+    bpy.ops.mesh.select_all({ action: 'SELECT' });
+    bpy.ops.mesh.remove_doubles({ threshold: 0.00005 });
+    bpy.ops.object.mode_set({ mode: 'OBJECT' });
+  }
+  await ba.mesh.bmesh_ops({
+    object: name,
+    ops: [
+      { op: 'triangulate', quad_method: 'FIXED', ngon_method: 'EAR_CLIP' },
+      { op: 'set_smooth_shading', smooth },
+    ],
+  });
+  if (smooth) {
+    const es = ob.modifiers.new('EdgeSplit', 'EDGE_SPLIT');
+    es.use_edge_angle = true;
+    es.use_edge_sharp = false;
+    es.split_angle = (splitAngleDeg * Math.PI) / 180.0;
+  }
   const exp = await exportGlbWithTextures(outPath, [ob]);
   return {
     out: exp.filepath,

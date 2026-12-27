@@ -51,12 +51,12 @@ for (const sx of [-1, 1]) {
   }
 }
 
-// 3. Top & bottom perimeter framing rails + heavy recessed plank lid slats
-for (const rz of [[0.00, 0.085], [H - 0.085, H]]) {
-  addBeveledBox(mb, -hx, hx, -hy, -hy + 0.075, rz[0], rz[1], 0.01, 0, 1.1);
-  addBeveledBox(mb, -hx, hx, hy - 0.075, hy, rz[0], rz[1], 0.01, 0, 1.1);
-  addBeveledBox(mb, -hx, -hx + 0.075, -hy, hy, rz[0], rz[1], 0.01, 0, 1.1);
-  addBeveledBox(mb, hx - 0.075, hx, -hy, hy, rz[0], rz[1], 0.01, 0, 1.1);
+// 3. Top & bottom perimeter framing rails (inset 4 mm from outer posts -> zero coplanar z-fighting!)
+for (const rz of [[0.002, 0.084], [H - 0.084, H - 0.002]]) {
+  addBeveledBox(mb, -hx + 0.004, hx - 0.004, -hy + 0.004, -hy + 0.075, rz[0], rz[1], 0.01, 0, 1.1);
+  addBeveledBox(mb, -hx + 0.004, hx - 0.004, hy - 0.075, hy - 0.004, rz[0], rz[1], 0.01, 0, 1.1);
+  addBeveledBox(mb, -hx + 0.004, -hx + 0.075, -hy + 0.004, hy - 0.004, rz[0], rz[1], 0.01, 0, 1.1);
+  addBeveledBox(mb, hx - 0.075, hx - 0.004, -hy + 0.004, hy - 0.004, rz[0], rz[1], 0.01, 0, 1.1);
 }
 
 // Lid planks across top surface
@@ -72,23 +72,23 @@ mb.addBeam([bSpan, hy - 0.042, bLo], [-bSpan, hy - 0.042, bHi], 0.042, 0.028, 0,
 mb.addBeam([hx - 0.042, -bSpan, bLo], [hx - 0.042, bSpan, bHi], 0.028, 0.042, 0, 1.1);
 mb.addBeam([-hx + 0.042, bSpan, bLo], [-hx + 0.042, -bSpan, bHi], 0.028, 0.042, 0, 1.1);
 
-// 5. Forged black-iron waist bands & corner L-brackets with domed rivets
+// 5. Forged black-iron waist bands & corner L-brackets with domed rivets (clean 4 mm step -> no z-fighting!)
 for (const iz of [0.065, H - 0.065]) {
   for (const sx of [-1, 1]) {
     for (const sy of [-1, 1]) {
-      const cx = sx * (hx - 0.045), cy = sy * (hy - 0.045);
-      addBeveledBox(mb, cx - 0.055, cx + 0.055, cy - 0.055, cy + 0.055, iz - 0.048, iz + 0.048, 0.006, 1, 1.6);
-      addRivet(mb, [sx * (hx + 0.010), cy, iz], [sx, 0, 0], 0.015, 0.012, 1);
-      addRivet(mb, [cx, sy * (hy + 0.010), iz], [0, sy, 0], 0.015, 0.012, 1);
+      const cx = sx * (hx - 0.044), cy = sy * (hy - 0.044);
+      addBeveledBox(mb, cx - 0.058, cx + 0.058, cy - 0.058, cy + 0.058, iz - 0.048, iz + 0.048, 0.006, 1, 1.6);
+      addRivet(mb, [sx * (hx + 0.014), cy, iz], [sx, 0, 0], 0.015, 0.012, 1);
+      addRivet(mb, [cx, sy * (hy + 0.014), iz], [0, sy, 0], 0.015, 0.012, 1);
     }
   }
 }
 
-// Thin forged iron horizontal mid-strap wrapping all four sides
-addBeveledBox(mb, -hx - 0.008, hx + 0.008, -hy - 0.008, -hy + 0.018, 0.34, 0.39, 0.005, 1, 1.6);
-addBeveledBox(mb, -hx - 0.008, hx + 0.008, hy - 0.018, hy + 0.008, 0.34, 0.39, 0.005, 1, 1.6);
-addBeveledBox(mb, hx - 0.018, hx + 0.008, -hy - 0.008, hy + 0.008, 0.34, 0.39, 0.005, 1, 1.6);
-addBeveledBox(mb, -hx - 0.008, -hx + 0.018, -hy - 0.008, hy + 0.008, 0.34, 0.39, 0.005, 1, 1.6);
+// Thin forged iron horizontal mid-strap wrapping all four sides (front/back proud 4 mm past side straps)
+addBeveledBox(mb, -hx - 0.010, hx + 0.010, -hy - 0.010, -hy + 0.018, 0.34, 0.39, 0.005, 1, 1.6);
+addBeveledBox(mb, -hx - 0.010, hx + 0.010, hy - 0.018, hy + 0.010, 0.34, 0.39, 0.005, 1, 1.6);
+addBeveledBox(mb, hx - 0.018, hx + 0.006, -hy - 0.006, hy + 0.006, 0.34, 0.39, 0.005, 1, 1.6);
+addBeveledBox(mb, -hx - 0.006, -hx + 0.018, -hy - 0.006, hy + 0.006, 0.34, 0.39, 0.005, 1, 1.6);
 for (const side of [-1, 1]) {
   for (const off of [-0.22, 0.22]) {
     addRivet(mb, [off, side * (hy + 0.008), 0.365], [0, side, 0], 0.014, 0.010, 1);

@@ -1,15 +1,14 @@
 // Baku recipe: assets/showcase/dungeon/dungeon_door.glb
-// Heavy arched medieval oak-and-iron dungeon door (~2.1 m wide x 3.0 m tall x 0.35 m deep, y = 0.0).
-// Features beveled dark stone outer arched door casing, double weathered dark oak leaves with
-// physical vertical plank seams, forged black-iron arched perimeter trim, 3 horizontal riveted
-// spearhead hinge straps per leaf, heavy cylindrical barrel hinges, central iron astragal &
-// keyhole escutcheon, and twin hanging forged-iron ring knockers!
+// Heavy arched medieval oak-and-iron dungeon door (strictly 2.10 m x 3.00 m x 0.35 m, y = 0.0).
+// Features solid dark oak arch backing core (zero see-through slits!), beveled vertical oak planks
+// with vertical woodgrain UVs, dark stone arch casing with zero coplanar overlap, forged iron
+// spearhead hinge straps, rivets, barrel hinges, keyhole escutcheon, and twin ring knockers.
 
 import {
-  MeshBuilder, addBeveledBox, addCylinder, addPointedArchVoussoirs,
-  addRivet, addSolidBox, addSpike, addTubePath, buildPbrMaterial, finalizeDungeonAsset,
-  makeDarkCarvedStoneTextures, makeDarkOakTextures, makeForgedBlackIronTextures,
-  pointedArchZ, resetEmptyScene,
+  MeshBuilder, addBeveledBox, addCylinder, addOutwardQuad, addPointedArchVoussoirs,
+  addRivet, addSolidBox, addSpike, addTubePath, addVerticalGrainBox, buildPbrMaterial,
+  finalizeDungeonAsset, makeDarkCarvedStoneTextures, makeDarkOakTextures,
+  makeForgedBlackIronTextures, pointedArchZ, resetEmptyScene,
 } from './dungeon_tex.js';
 
 const NAME = 'DungeonDoor';
@@ -33,7 +32,7 @@ const ironMat = buildPbrMaterial({
   albedoImg: ironTex.albedoImg,
   ormImg: ironTex.ormImg,
   normalImg: ironTex.normalImg,
-  normalStrength: 1.15,
+  normalStrength: 0.9,
 });
 
 const stoneMat = buildPbrMaterial({
@@ -41,56 +40,73 @@ const stoneMat = buildPbrMaterial({
   albedoImg: stoneTex.albedoImg,
   ormImg: stoneTex.ormImg,
   normalImg: stoneTex.normalImg,
-  normalStrength: 1.2,
+  normalStrength: 1.15,
 });
 
 const mb = new MeshBuilder();
-// Material 0: dark weathered oak, 1: forged black iron, 2: carved stone door casing.
-// Width: x in [-1.05, 1.05] (2.10 m), Height: z in [0.00, 3.00] (3.00 m), Depth: y in [-0.175, 0.175] (0.35 m).
+// Bounds strictly: x in [-1.05, 1.05] (2.10 m), z in [0.00, 3.00] (3.00 m), y in [-0.175, 0.175] (0.35 m).
 
 const openHalf = 0.78;
-const zSpring = 1.98;
-const archRise = 0.74;
+const zSpring = 1.96;
+const archRise = 0.74; // apex at 2.70; keystone adds blockThick(0.24)+0.04 -> strictly 2.98..3.00 m!
 
-// 1. Stone threshold sill & flanking jamb surround casing
-addBeveledBox(mb, -1.05, 1.05, -0.175, 0.175, 0.00, 0.08, 0.018, 2, 0.7);
+// 1. Stone threshold sill (inset slightly to ±0.170) & flanking jamb surround casing (±0.166)
+addBeveledBox(mb, -1.05, 1.05, -0.170, 0.170, 0.00, 0.08, 0.016, 2, 0.7);
 for (const side of [-1, 1]) {
   const x0 = side === -1 ? -1.05 : openHalf;
   const x1 = side === -1 ? -openHalf : 1.05;
-  addBeveledBox(mb, x0, x1, -0.175, 0.175, 0.08, zSpring, 0.02, 2, 0.65);
-  // Impost cap ledge
-  addBeveledBox(mb, x0 - 0.02, x1 + 0.02, -0.175, 0.175, zSpring - 0.08, zSpring + 0.04, 0.015, 2, 0.7);
+  addBeveledBox(mb, x0, x1, -0.166, 0.166, 0.08, zSpring - 0.08, 0.018, 2, 0.65);
+  // Impost cap ledge proud cleanly at ±0.175 (zero coplanar overlap with jambs!)
+  addBeveledBox(mb, x0 - 0.00, x1 + 0.00, -0.175, 0.175, zSpring - 0.08, zSpring + 0.04, 0.015, 2, 0.7);
 }
-// Pointed stone arch surround + keystone capping at z = 3.00 m
-const buildArch = addPointedArchVoussoirs(mb, openHalf, archRise, -0.155, 0.155, 0.24, 7, 2, 0.7);
+// Pointed stone arch surround + keystone cleanly within y in [-0.175, 0.175] and z <= 2.98 m
+const buildArch = addPointedArchVoussoirs(mb, openHalf, archRise, -0.145, 0.145, 0.24, 7, 2, 0.7);
 buildArch(zSpring);
 
-// 2. Arched double dark oak door leaves built from individual vertical planks
+// 2. Solid dark oak backing core matching exact pointed arch profile (zero see-through slits!)
+const backSegs = 12;
+const backY = 0.056;
+for (let i = 0; i < backSegs; i++) {
+  const x0 = -openHalf + (i / backSegs) * (2 * openHalf);
+  const x1 = -openHalf + ((i + 1) / backSegs) * (2 * openHalf);
+  const z0 = pointedArchZ(x0, openHalf, archRise, zSpring);
+  const z1 = pointedArchZ(x1, openHalf, archRise, zSpring);
+  const midC = [(x0 + x1) * 0.5, 0, 1.0];
+  addOutwardQuad(mb, [x0, -backY, 0.08], [x1, -backY, 0.08], [x1, -backY, z1], [x0, -backY, z0],
+    [0, x0 * 0.8], [0, x1 * 0.8], [z1 * 0.8, x1 * 0.8], [z0 * 0.8, x0 * 0.8], 0, midC);
+  addOutwardQuad(mb, [x1, backY, 0.08], [x0, backY, 0.08], [x0, backY, z0], [x1, backY, z1],
+    [0, x1 * 0.8], [0, x0 * 0.8], [z0 * 0.8, x0 * 0.8], [z1 * 0.8, x1 * 0.8], 0, midC);
+}
+
+// 3. Arched double dark oak door leaves built from vertical planks with VERTICAL woodgrain UVs!
 const numPlanks = 8;
 const plankW = (openHalf * 2.0) / numPlanks;
 for (let i = 0; i < numPlanks; i++) {
   const px0 = -openHalf + i * plankW + 0.006;
   const px1 = -openHalf + (i + 1) * plankW - 0.006;
   const cx = (px0 + px1) * 0.5;
-  const topZ = pointedArchZ(cx, openHalf - 0.01, archRise - 0.01, zSpring);
-  addSolidBox(mb, px0, px1, -0.075, 0.075, 0.08, topZ, 0, 0.85);
+  const topZ = Math.min(
+    pointedArchZ(px0, openHalf - 0.005, archRise - 0.005, zSpring),
+    pointedArchZ(px1, openHalf - 0.005, archRise - 0.005, zSpring),
+  );
+  addVerticalGrainBox(mb, px0, px1, -0.075, 0.075, 0.08, Math.max(topZ, 0.12), 0, 0.85);
 }
 
-// 3. Forged iron central overlapping astragal bar & barrel hinges
+// 4. Forged iron central overlapping astragal bar & barrel hinges
 addSolidBox(mb, -0.028, 0.028, -0.095, 0.095, 0.08, zSpring + archRise - 0.03, 1, 1.4);
 for (const side of [-1, 1]) {
   const hx = side * (openHalf - 0.015);
-  for (const hz of [0.46, 1.18, 1.86]) {
-    addCylinder(mb, hx, -0.088, hz - 0.065, hz + 0.065, 0.024, 0.024, 6, 1, 1.0, 1.0);
-    addCylinder(mb, hx, 0.088, hz - 0.065, hz + 0.065, 0.024, 0.024, 6, 1, 1.0, 1.0);
+  for (const hz of [0.46, 1.18, 1.84]) {
+    addCylinder(mb, hx, -0.090, hz - 0.065, hz + 0.065, 0.024, 0.024, 6, 1, 1.0, 1.0);
+    addCylinder(mb, hx, 0.090, hz - 0.065, hz + 0.065, 0.024, 0.024, 6, 1, 1.0, 1.0);
   }
 }
 
-// 4. Three heavy forged iron hinge straps per leaf with spearhead tips & raised rivets (front & back)
+// 5. Three heavy forged iron hinge straps per leaf with spearhead tips & raised rivets (front & back)
 for (const sy of [-1, 1]) {
-  const fy = sy * 0.086;
+  const fy = sy * 0.088;
   for (const side of [-1, 1]) {
-    for (const hz of [0.46, 1.18, 1.86]) {
+    for (const hz of [0.46, 1.18, 1.84]) {
       const sx0 = side === -1 ? -openHalf : 0.14;
       const sx1 = side === -1 ? -0.14 : openHalf;
       addSolidBox(mb, sx0, sx1, fy - 0.014, fy + 0.014, hz - 0.038, hz + 0.038, 1, 1.5);
@@ -105,17 +121,17 @@ for (const sy of [-1, 1]) {
   addRivet(mb, [0.15, fy + sy * 0.016, 1.44], [0, sy, 0], 0.014, 0.010, 1);
   addRivet(mb, [0.15, fy + sy * 0.016, 1.28], [0, sy, 0], 0.014, 0.010, 1);
 
-  // Twin forged iron ring knockers hanging from shield bosses
+  // Twin forged iron ring knockers seated cleanly inside ±0.175 m depth
   for (const side of [-1, 1]) {
     const kx = side * 0.26;
     const kz = 1.42;
-    addCylinder(mb, kx, fy + sy * 0.01, kz - 0.055, kz + 0.055, 0.052, 0.052, 8, 1, 1.2, 0.5);
+    addCylinder(mb, kx, fy + sy * 0.010, kz - 0.052, kz + 0.052, 0.048, 0.048, 8, 1, 1.2, 0.5);
     const ringPts = [];
     for (let i = 0; i < 9; i++) {
       const a = (i / 9) * Math.PI * 2;
-      ringPts.push([kx + Math.cos(a) * 0.085, fy + sy * 0.036, kz - 0.085 + Math.sin(a) * 0.085]);
+      ringPts.push([kx + Math.cos(a) * 0.082, fy + sy * 0.036, kz - 0.082 + Math.sin(a) * 0.082]);
     }
-    addTubePath(mb, ringPts, 0.016, 4, 1, 1.6, true, false);
+    addTubePath(mb, ringPts, 0.015, 4, 1, 1.6, true, false);
   }
 }
 

@@ -63,4 +63,4 @@ for (const side of [-1, 1]) {
 }
 
 const outPath = (typeof params !== 'undefined' && params?.out) ? params.out : OUT;
-return await finalizeDungeonAsset(NAME, mb, [urnMat], outPath, true);
+return await finalizeDungeonAsset(NAME, mb, [urnMat], outPath, true, 55);

@@ -5,7 +5,7 @@
 // caged spiked torch cup, charred dark oak torch handle, and glowing warm orange-amber flame core.
 
 import {
-  MeshBuilder, addBeveledBox, addCylinder, addRivet, addSculptedBlob,
+  MeshBuilder, addBeveledBox, addCylinder, addHollowRimCup, addRivet, addSculptedBlob,
   addSpike, addTubePath, buildPbrMaterial, finalizeDungeonAsset,
   makeDarkOakTextures, makeEmberBedTextures, makeForgedBlackIronTextures, resetEmptyScene,
 } from './dungeon_tex.js';
@@ -39,9 +39,9 @@ const flameMat = buildPbrMaterial({
   albedoImg: flameTex.albedoImg,
   ormImg: flameTex.ormImg,
   normalImg: flameTex.normalImg,
-  normalStrength: 0.6,
+  normalStrength: 0.45,
   emissiveImg: flameTex.emissiveImg,
-  emissiveStrength: 6.5,
+  emissiveStrength: 3.2,
 });
 
 const mb = new MeshBuilder();
@@ -96,12 +96,10 @@ const torchBase = [0, -0.045, 0.18];
 const torchTop = [0, -0.075, 0.62];
 addTubePath(mb, [torchBase, [0, -0.058, 0.42], torchTop], [0.024, 0.032, 0.046], 8, 1, 2.0, false, true);
 
-// 4. Forged iron caged torch cup cradling the glowing core (y ~ -0.075, z: 0.42..0.67)
+// 4. Forged iron caged torch cup cradling the glowing core (watertight annular rim with top lip & inner wall!)
 const cupX = 0, cupY = -0.072;
 addCylinder(mb, cupX, cupY, 0.42, 0.465, 0.052, 0.068, 10, 0, 1.5, 0.5);
-addCylinder(mb, cupX, cupY, 0.59, 0.635, 0.122, 0.132, 12, 0, 2.0, 0.4, false);
-// Inner cup bottom band
-addCylinder(mb, cupX, cupY, 0.59, 0.635, 0.104, 0.114, 12, 0, 2.0, 0.4, false);
+addHollowRimCup(mb, cupX, cupY, 0.59, 0.635, 0.122, 0.132, 0.102, 0.112, 12, 0, 2.0, 0.4);
 
 // 6 vertical curved forged cage ribs + rim spikes
 for (let i = 0; i < 6; i++) {
@@ -139,4 +137,4 @@ addTubePath(mb, [
 ], [0.028, 0.020, 0.005], 6, 2, 1.4, false, true);
 
 const outPath = (typeof params !== 'undefined' && params?.out) ? params.out : OUT;
-return await finalizeDungeonAsset(NAME, mb, [ironMat, oakMat, flameMat], outPath, false);
+return await finalizeDungeonAsset(NAME, mb, [ironMat, oakMat, flameMat], outPath, true, 48);

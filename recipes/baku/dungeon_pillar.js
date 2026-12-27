@@ -77,15 +77,15 @@ for (const bz of [1.82, 3.08]) {
   addTaperedChamferRing(mb, 0.37, 0.09, bz - 0.11, 0.415, 0.08, bz - 0.06, 0, 0.72);
 }
 
-// 4. Three forged black-iron collar straps with individual protruding rivets
+// 4. Three forged black-iron collar straps with proud visible protruding rivets
 for (const iz of [1.14, 2.48, 3.82]) {
   addChamferedPrism(mb, 0.418, 0.085, iz - 0.055, iz + 0.055, 1, 1.4);
-  // 8 iron rivets around the collar perimeter
-  for (let i = 0; i < 8; i++) {
-    const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
-    const dist = (i % 2 === 0 ? 0.405 : 0.405);
-    const nx = Math.cos(a), ny = Math.sin(a);
-    addRivet(mb, [nx * dist, ny * dist, iz], [nx, ny, 0], 0.022, 0.018, 1);
+  // 8 iron rivets seated cleanly proud on the 4 flat cardinal collar faces (apothem = 0.418)
+  for (const [nx, ny] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+    const tx = -ny, ty = nx;
+    for (const off of [-0.16, 0.16]) {
+      addRivet(mb, [nx * 0.419 + tx * off, ny * 0.419 + ty * off, iz], [nx, ny, 0], 0.025, 0.024, 1);
+    }
   }
 }
 
@@ -108,4 +108,4 @@ addBeveledBox(mb, -0.57, 0.57, -0.57, 0.57, 4.88, 5.06, 0.022, 0, 0.65);
 addBeveledBox(mb, -0.53, 0.53, -0.53, 0.53, 5.06, 5.20, 0.020, 0, 0.65);
 
 const outPath = (typeof params !== 'undefined' && params?.out) ? params.out : OUT;
-return await finalizeDungeonAsset(NAME, mb, [stoneMat, ironMat], outPath, false);
+return await finalizeDungeonAsset(NAME, mb, [stoneMat, ironMat], outPath, true, 40);

@@ -6,7 +6,7 @@
 // and stepped projecting gothic cornice.
 
 import {
-  MeshBuilder, addBeveledBox, addCylinder, addPointedArchVoussoirs,
+  MeshBuilder, addBeveledBox, addCylinder, addOutwardQuad, addPointedArchVoussoirs,
   addSolidBox, addSpike, buildPbrMaterial, finalizeDungeonAsset,
   makeDarkAshlarTextures, makeDarkCarvedStoneTextures, makeForgedBlackIronTextures,
   pointedArchZ, resetEmptyScene,
@@ -49,14 +49,14 @@ const mb = new MeshBuilder();
 // Width: x in [-2.10, 2.10] (4.20 m), Height: z in [0.00, 5.40] (5.40 m), Depth: y in [-0.80, 0.80] (1.60 m).
 // Open front faces -Y (glTF +Z).
 
-// 1. Heavy ashlar back wall slab (y in [0.36, 0.80])
-addBeveledBox(mb, -2.10, 2.10, 0.36, 0.80, 0.00, 5.18, 0.025, 0, 0.42);
+// 1. Heavy ashlar back wall slab (inset slightly from ±2.10 so buttress piers never z-fight!)
+addBeveledBox(mb, -2.092, 2.092, 0.36, 0.794, 0.00, 5.10, 0.024, 0, 0.42);
 
-// Side return wall cheeks enclosing the deep alcove bay cleanly
-addBeveledBox(mb, -2.10, -1.32, -0.35, 0.38, 0.00, 5.18, 0.02, 0, 0.45);
-addBeveledBox(mb, 1.32, 2.10, -0.35, 0.38, 0.00, 5.18, 0.02, 0, 0.45);
+// Side return wall cheeks enclosing the deep alcove bay cleanly (inset 6 mm from outer pier faces)
+addBeveledBox(mb, -2.088, -1.32, -0.35, 0.366, 0.00, 5.10, 0.02, 0, 0.45);
+addBeveledBox(mb, 1.32, 2.088, -0.35, 0.366, 0.00, 5.10, 0.02, 0, 0.45);
 
-// Upper spandrel wall masonry above the pointed arch (solid masonry infill cleanly behind voussoirs)
+// Upper spandrel wall masonry above the pointed arch with GUARANTEED downward-facing soffit!
 const archHalfSpan = 1.24;
 const archRise = 1.72;
 const zSpring = 2.68;
@@ -66,21 +66,23 @@ for (let i = 0; i < wallSegs; i++) {
   const x1 = -archHalfSpan + ((i + 1) / wallSegs) * (2 * archHalfSpan);
   const z0 = pointedArchZ(x0, archHalfSpan, archRise, zSpring);
   const z1 = pointedArchZ(x1, archHalfSpan, archRise, zSpring);
-  const zTop = 5.18;
-  // Front (-Y = -0.35) spandrel face
-  mb.addQuad([x0, -0.35, z0], [x1, -0.35, z1], [x1, -0.35, zTop], [x0, -0.35, zTop],
-    [x0 * 0.42, z0 * 0.42], [x1 * 0.42, z1 * 0.42], [x1 * 0.42, zTop * 0.42], [x0 * 0.42, zTop * 0.42], 0);
-  // Back soffit face joining back wall at y=0.36
-  mb.addQuad([x1, 0.36, z1], [x0, 0.36, z0], [x0, -0.35, z0], [x1, -0.35, z1],
-    [0, 0], [0.5, 0], [0.5, 0.5], [0, 0.5], 0);
+  const zTop = 5.10;
+  // Front (-Y = -0.35) spandrel face (faces strictly -Y forward)
+  addOutwardQuad(mb, [x0, -0.35, z0], [x1, -0.35, z1], [x1, -0.35, zTop], [x0, -0.35, zTop],
+    [x0 * 0.42, z0 * 0.42], [x1 * 0.42, z1 * 0.42], [x1 * 0.42, zTop * 0.42], [x0 * 0.42, zTop * 0.42], 0,
+    [(x0 + x1) * 0.5, 0.5, (z0 + zTop) * 0.5]);
+  // Arch soffit underside (faces strictly DOWNWARD into the alcove opening!)
+  addOutwardQuad(mb, [x0, 0.36, z0], [x1, 0.36, z1], [x1, -0.35, z1], [x0, -0.35, z0],
+    [0, 0], [0.5, 0], [0.5, 0.5], [0, 0.5], 0,
+    [(x0 + x1) * 0.5, 0.0, zSpring + archRise + 1.0]);
 }
 
-// 2. Massive stepped flanking gothic buttress piers (protruding forward to y = -0.80)
+// 2. Massive stepped flanking gothic buttress piers (protruding forward to y = -0.795)
 for (const side of [-1, 1]) {
   const px0 = side === -1 ? -2.10 : 1.26;
   const px1 = side === -1 ? -1.26 : 2.10;
   // Stepped plinth base
-  addBeveledBox(mb, px0, px1, -0.80, 0.42, 0.00, 0.46, 0.03, 1, 0.55);
+  addBeveledBox(mb, px0, px1, -0.795, 0.42, 0.00, 0.46, 0.03, 1, 0.55);
   // Lower tapered buttress body
   addBeveledBox(mb, side === -1 ? -2.02 : 1.30, side === -1 ? -1.30 : 2.02, -0.68, 0.40, 0.46, 2.52, 0.028, 1, 0.52);
   // Mid drip-cap stone ledge
@@ -133,8 +135,8 @@ for (let k = -4; k <= 4; k++) {
   }
 }
 
-// 6. Stepped projecting gothic crown cornice reaching strictly z = 5.40 m
-addBeveledBox(mb, -2.10, 2.10, -0.78, 0.80, 5.10, 5.26, 0.025, 1, 0.55);
+// 6. Stepped projecting gothic crown cornice reaching strictly z = 5.40 m, depth strictly [-0.80, 0.80]
+addBeveledBox(mb, -2.094, 2.094, -0.78, 0.798, 5.10, 5.26, 0.025, 1, 0.55);
 addBeveledBox(mb, -2.10, 2.10, -0.80, 0.80, 5.26, 5.40, 0.022, 1, 0.55);
 
 const outPath = (typeof params !== 'undefined' && params?.out) ? params.out : OUT;

@@ -8,8 +8,9 @@
 import {
   MeshBuilder, addBeveledBox, addChamferedPrism, addCylinder, addRivet,
   addSolidBox, addSpike, addTubePath, applyClearcoat, applyTransmission, buildPbrMaterial,
-  finalizeDungeonAsset, makeArcaneCrystalTextures, makeArcaneRuneTextures,
-  makeDarkCarvedStoneTextures, makeForgedBlackIronTextures, resetEmptyScene,
+  finalizeDungeonAsset, makeArcaneCrystalTextures, makeArcaneGlyphStripTextures,
+  makeArcaneRuneTextures, makeDarkCarvedStoneTextures, makeForgedBlackIronTextures,
+  resetEmptyScene,
 } from './dungeon_tex.js';
 
 const NAME = 'DungeonAltar';
@@ -19,6 +20,7 @@ await resetEmptyScene();
 const stoneTex = makeDarkCarvedStoneTextures(96, 'dungeon_altar_stone', { seed: 499, flutes: 6 });
 const ironTex = makeForgedBlackIronTextures(64, 'dungeon_altar_iron', 697);
 const runeTex = makeArcaneRuneTextures(128, 'dungeon_altar_runes');
+const stripTex = makeArcaneGlyphStripTextures(128, 32, 'dungeon_altar_strip');
 const crystalTex = makeArcaneCrystalTextures(64, 'dungeon_altar_crystal');
 
 const stoneMat = buildPbrMaterial({
@@ -42,10 +44,21 @@ const runeMat = buildPbrMaterial({
   albedoImg: runeTex.albedoImg,
   ormImg: runeTex.ormImg,
   normalImg: runeTex.normalImg,
-  normalStrength: 1.35,
+  normalStrength: 1.25,
   emissiveImg: runeTex.emissiveImg,
-  emissiveStrength: 6.5,
+  emissiveStrength: 5.2,
   extension: 'CLIP',
+});
+
+const stripMat = buildPbrMaterial({
+  name: 'dungeon_runes_strip',
+  albedoImg: stripTex.albedoImg,
+  ormImg: stripTex.ormImg,
+  normalImg: stripTex.normalImg,
+  normalStrength: 1.15,
+  emissiveImg: stripTex.emissiveImg,
+  emissiveStrength: 4.8,
+  extension: 'REPEAT',
 });
 
 const crystalMat = buildPbrMaterial({
@@ -55,7 +68,7 @@ const crystalMat = buildPbrMaterial({
   normalImg: crystalTex.normalImg,
   normalStrength: 0.75,
   emissiveImg: crystalTex.emissiveImg,
-  emissiveStrength: 8.0,
+  emissiveStrength: 5.2,
 });
 applyClearcoat(crystalMat, 0.90, 0.04);
 applyTransmission(crystalMat, 0.35, 1.65);
@@ -84,17 +97,27 @@ for (const sx of [-1, 1]) {
   }
 }
 
-// 3. Recessed glowing arcane runic sigil tablets (front -Y, back +Y, and circular top ritual seal!)
-// Front (-Y) rune tablet mapped cleanly [0,1]^2
-mb.addQuad([-0.46, -0.428, 0.52], [0.46, -0.428, 0.52], [0.46, -0.428, 1.00], [-0.46, -0.428, 1.00],
+// 3. Recessed glowing arcane runic sigil tablets (exact 1:1 circular seals + clean rune glyph strips!)
+// Front (-Y): 1:1 center seal (0.48 x 0.48 m) flanked by vertical elder glyph panels
+mb.addQuad([-0.24, -0.428, 0.52], [0.24, -0.428, 0.52], [0.24, -0.428, 1.00], [-0.24, -0.428, 1.00],
   [0, 0], [1, 0], [1, 1], [0, 1], 2);
-// Back (+Y) rune tablet
-mb.addQuad([0.46, 0.428, 0.52], [-0.46, 0.428, 0.52], [-0.46, 0.428, 1.00], [0.46, 0.428, 1.00],
+mb.addQuad([-0.46, -0.428, 0.52], [-0.25, -0.428, 0.52], [-0.25, -0.428, 1.00], [-0.46, -0.428, 1.00],
+  [0, 0], [0, 1], [1, 1], [1, 0], 4);
+mb.addQuad([0.25, -0.428, 0.52], [0.46, -0.428, 0.52], [0.46, -0.428, 1.00], [0.25, -0.428, 1.00],
+  [0, 0], [0, 1], [1, 1], [1, 0], 4);
+
+// Back (+Y): 1:1 center seal flanked by vertical elder glyph panels
+mb.addQuad([0.24, 0.428, 0.52], [-0.24, 0.428, 0.52], [-0.24, 0.428, 1.00], [0.24, 0.428, 1.00],
   [0, 0], [1, 0], [1, 1], [0, 1], 2);
-// Left (-X) & Right (+X) square rune side panels
-mb.addQuad([-0.728, 0.24, 0.54], [-0.728, -0.24, 0.54], [-0.728, -0.24, 0.98], [-0.728, 0.24, 0.98],
+mb.addQuad([0.46, 0.428, 0.52], [0.25, 0.428, 0.52], [0.25, 0.428, 1.00], [0.46, 0.428, 1.00],
+  [0, 0], [0, 1], [1, 1], [1, 0], 4);
+mb.addQuad([-0.25, 0.428, 0.52], [-0.46, 0.428, 0.52], [-0.46, 0.428, 1.00], [-0.25, 0.428, 1.00],
+  [0, 0], [0, 1], [1, 1], [1, 0], 4);
+
+// Left (-X) & Right (+X) exact 1:1 square rune side panels (0.44 x 0.44 m)
+mb.addQuad([-0.728, 0.22, 0.54], [-0.728, -0.22, 0.54], [-0.728, -0.22, 0.98], [-0.728, 0.22, 0.98],
   [0, 0], [1, 0], [1, 1], [0, 1], 2);
-mb.addQuad([0.728, -0.24, 0.54], [0.728, 0.24, 0.54], [0.728, 0.24, 0.98], [0.728, -0.24, 0.98],
+mb.addQuad([0.728, -0.22, 0.54], [0.728, 0.22, 0.54], [0.728, 0.22, 0.98], [0.728, -0.22, 0.98],
   [0, 0], [1, 0], [1, 1], [0, 1], 2);
 
 // Forged iron gothic frames around the front & back rune panels
@@ -110,15 +133,15 @@ for (const sy of [-1, 1]) {
 addBeveledBox(mb, -0.84, 0.84, -0.52, 0.52, 1.04, 1.14, 0.022, 0, 0.62);
 addBeveledBox(mb, -0.94, 0.94, -0.58, 0.58, 1.14, 1.28, 0.026, 0, 0.58);
 
-// Glowing flat arcane ritual circle inlaid flush on top of mensa at z = 1.284 m
+// Glowing flat arcane ritual circle inlaid flush on top of mensa at z = 1.284 m (1:1 aspect)
 mb.addQuad([-0.46, -0.46, 1.284], [0.46, -0.46, 1.284], [0.46, 0.46, 1.284], [-0.46, 0.46, 1.284],
   [0, 0], [1, 0], [1, 1], [0, 1], 2);
 
-// Glowing subtle altar edge rune inlay strips on front/back of mensa cornice
-mb.addQuad([-0.82, -0.584, 1.19], [0.82, -0.584, 1.19], [0.82, -0.584, 1.23], [-0.82, -0.584, 1.23],
-  [0.12, 0.35], [0.88, 0.35], [0.88, 0.42], [0.12, 0.42], 2);
-mb.addQuad([0.82, 0.584, 1.19], [-0.82, 0.584, 1.19], [-0.82, 0.584, 1.23], [0.82, 0.584, 1.23],
-  [0.12, 0.35], [0.88, 0.35], [0.88, 0.42], [0.12, 0.42], 2);
+// Clean horizontal elder-rune glyph strip inlay along front & back mensa cornice (Material 4)
+mb.addQuad([-0.82, -0.584, 1.185], [0.82, -0.584, 1.185], [0.82, -0.584, 1.235], [-0.82, -0.584, 1.235],
+  [0, 0], [1.5, 0], [1.5, 1], [0, 1], 4);
+mb.addQuad([0.82, 0.584, 1.185], [-0.82, 0.584, 1.185], [-0.82, 0.584, 1.235], [0.82, 0.584, 1.235],
+  [0, 0], [1.5, 0], [1.5, 1], [0, 1], 4);
 
 // 5. Four corner gothic stone & forged-iron obelisk finials rising around the altar top
 for (const sx of [-1, 1]) {
@@ -191,4 +214,4 @@ for (let i = 0; i < 20; i++) {
 addTubePath(mb, haloPts, 0.012, 4, 1, 2.0, true, false);
 
 const outPath = (typeof params !== 'undefined' && params?.out) ? params.out : OUT;
-return await finalizeDungeonAsset(NAME, mb, [stoneMat, ironMat, runeMat, crystalMat], outPath, false);
+return await finalizeDungeonAsset(NAME, mb, [stoneMat, ironMat, runeMat, crystalMat, stripMat], outPath, false);
