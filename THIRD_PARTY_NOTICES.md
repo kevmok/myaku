@@ -143,6 +143,21 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Bloodshot procedural asset factory attribution
+
+The offline procedural asset factory under [`recipes/bloodshot/`](recipes/bloodshot/)
+and the GLB post-cooker under [`tools/cook_bloodshot_glb/`](tools/cook_bloodshot_glb/)
+follow procedural recipe conventions inspired by
+[Bloodshot](https://github.com/anomalyco/bloodshot) at commit
+`d3585dc2473cb2bb86b89c405bec1aa82001fc01`.
+Copyright (c) 2026 Anomaly. Licensed under the MIT License (full license text
+reproduced in the Bloodshot temporal verification section above).
+
+All recipes in `recipes/bloodshot/` and cooked assets in `assets/outdoor/` are
+generated strictly offline by self-contained pure-Blood programs. Myaku does
+NOT include, link, or depend on Bloodshot or Baku at runtime in engine packages
+or `apps/player` (`AGENTS.md` Invariant #7).
+
 ## JetBrains Mono Regular
 
 [`JetBrainsMono-Regular.ttf`](assets/fonts/JetBrainsMono-Regular.ttf) is the
