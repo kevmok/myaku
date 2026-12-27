@@ -23,6 +23,8 @@ style_list=(
     'cozy_isometric cozy_iso3d 480 295'
     'stylized_shrine courtyard_stylized3d 480 240'
     'pixel_radiance_2d arcane_library2d 360 180 none'
+    'pixel_platformer_2d platformer2d 480 324 none'
+    'topdown_rpg_2d topdown_rpg2d 480 314 none'
     'neon_arcade_2d neon2d 420 229 neon2d_showcase'
     'physics_diorama physics_diorama3d 420 98'
 )
@@ -140,7 +142,7 @@ montage() {
 
 render_montages() {
     montage 1 3.2 4.5 676 'outpost3d -> outpost3d_arid  |  Data-Only Biome Swap' coastal_outpost 0 desert_canyon 2.8
-    montage 2 3 1.5 710 'Pixel-Art Radiance Cascades GI -> HDR Neon Arcade 2D' pixel_radiance_2d 0 neon_arcade_2d 3
+    montage 2 1.5 0.9 760 '2D Platformer -> Top-Down ARPG -> Radiance GI -> Neon 2D' pixel_platformer_2d 4.5 topdown_rpg_2d 4.5 pixel_radiance_2d 0 neon_arcade_2d 3
     montage 3 7 1.65 808 'phys3 Soft-Step + CCD + XPBD Cloth  |  myaku why-3d --collapse' physics_diorama 0
     montage 6 1.5 2.2 0 '' coastal_outpost 5.2 cyberpunk_neon 3 dark_dungeon 5.5 neon_arcade_2d 2.5
     montage 10 2 3 0 '' cyberpunk_neon 0.5 stylized_shrine 3.5 cozy_isometric 3.75
@@ -253,11 +255,11 @@ verify() {
     verify_png "$compare/courtyard_full_7_7.png"
     verify_movie "$reel" 3240
     mkdir -p "$qa"
-    grid styles 3x3 512:288 "${posters[@]}"
+    grid styles 4x3 512:288 "${posters[@]}"
     grid features 4x4 384:216 "${previews[@]}"
     ff -i "$reel" -vf "select='eq(mod(n,360),180)',scale=512:288,tile=3x3:padding=2" \
         -frames:v 1 -update 1 "$qa/sizzle_grid.png"
-    echo "Verified 23 movies and 24 stills. QA grids in $qa"
+    echo "Verified 25 movies and 26 stills. QA grids in $qa"
 }
 
 mode=all
