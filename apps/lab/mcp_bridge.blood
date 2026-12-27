@@ -1,0 +1,754 @@
+// The Metal side of the MCP server. `myaku_mcp` hands over the scene as it stands in the live world,
+// not as it was saved, so every frame here is built from the request's JSON. A failure comes back as
+// a `RenderError` and a note in the summary: stdout belongs to the protocol.
+namespace lab_app
+
+/// Frames up to this size render at 2x and are filtered down.
+priv const MCP_DENSE_SIDE: u32 = 1280
+/// The arcade freezes its physics after a hard hit. It gets this many steps for each tick asked for.
+priv const FREEZE_ALLOWANCE: u64 = 16
+
+priv fn render_error(code: str, message: str, hint: str = "") -> myaku_mcp.RenderError {
+    myaku_mcp.RenderError { code: code.clone(), message: message.clone(), hint: hint.clone() }
+}
+
+priv fn render_fail(e: LabError) -> myaku_mcp.RenderError { render_error("render_failed", e.detail) }
+
+/// One finished frame at the size asked for, with what its light was before tone mapping.
+priv struct BridgeFrame {
+    image: draw.CapturedImage
+    hdr_max: f32
+    nonfinite: bool
+}
+
+/// The brightest colour of an RGBA16F readback, and whether any sample is NaN or infinite.
+priv fn scan_halves(halves: [u8]) -> (f32, bool) {
+    let brightest: u64 = 0
+    let nonfinite = false
+    for i in 0..halves.len() / 2 {
+        let high = halves[i * 2 + 1]
+        if (high & 124) == 124 {
+            nonfinite = true
+            continue
+        }
+        // Positive halves order as their bits do. Alpha is coverage, not light.
+        if (high & 128) != 0 || i % 4 == 3 { continue }
+        brightest = std.num.max(brightest, high.to_u64() * 256 + halves[i * 2].to_u64())
+    }
+    (draw.f16_to_f32(brightest.to_u16()), nonfinite)
+}
+
+priv fn finish_frame(move shot: Shot6, density: u32) -> BridgeFrame {
+    let (hdr_max, nonfinite) = scan_halves(shot.hdr_rgba16f)
+    let image = draw.CapturedImage { width: shot.width, height: shot.height, rgba: move shot.rgba8 }
+    BridgeFrame { image: if density == 2 { lab.downsample_half(image) } else { move image }, hdr_max, nonfinite }
+}
+
+/// Which effects a frame is drawn with.
+priv enum BridgeLook {
+    /// The scene's own.
+    Authored
+    Settings(core.RenderSettings)
+    /// The scene's own with one effect flipped.
+    Flipped(str)
+}
+
+priv fn BridgeLook.resolve(look: BridgeLook, own: core.RenderSettings) -> core.RenderSettings {
+    match look {
+        .Authored => own
+        .Settings(s) => s
+        .Flipped(name) => own.with_toggle(name, !(own.is_enabled(name) ?? false)) ?? own
+    }
+}
+
+priv fn look_of_spec(spec: Option<str>) -> BridgeLook fails { myaku_mcp.RenderError } {
+    let .Some(text) = spec else { return .Authored }
+    match core.RenderSettings.parse_effect_spec(text) {
+        .Ok(s) => .Settings(s)
+        .Err(reason) => fail render_error("invalid_effects", reason, "Name a preset (full, flat or neon2d) and overrides, such as full,-ao.")
+    }
+}
+
+/// What to film: `ticks`, in ascending order, each once per look.
+priv struct BridgeJob {
+    scene_path: str
+    scene_json: str
+    is_3d: bool
+    width: u32
+    height: u32
+    ticks: Vec<u64>
+    looks: Vec<BridgeLook>
+    cam_path: Option<str> = .None
+    inspector: bool = false
+}
+
+/// The ticks that made a sound, and the soundtrack the scene asks for.
+priv struct BridgeScore {
+    impacts: Vec<u64> = []
+    footsteps: Vec<u64> = []
+    bed: Option<str> = .None
+}
+
+/// Where frames are drawn. The live window lends its device, because closing a second SDL session
+/// would close the first.
+pub struct BridgeHost {
+    /// What the paths of a request are relative to.
+    workspace_root: str = "."
+    gpu: Option<Gpu6> = .None
+}
+
+priv fn BridgeHost.path(h: BridgeHost, rel: str) -> str { std.path.join(h.workspace_root, rel) }
+
+/// The project a scene belongs to, relative to the workspace: its meshes and prefabs are relative to this.
+priv fn BridgeHost.project_name(h: BridgeHost, scene_path: str) -> str needs { std.sys.Fs } {
+    let above = std.path.parent(std.path.parent(scene_path) ?? "") ?? ""
+    if std.sys.Fs.exists(std.path.join(h.path(above), "prefabs")) ?? false { above } else { "" }
+}
+
+pub fn BridgeHost.project(h: BridgeHost, scene_path: str) -> str needs { std.sys.Fs } {
+    let name = h.project_name(scene_path)
+    if name.is_empty() { h.workspace_root.clone() } else { h.path(name) }
+}
+
+/// Fails unless `path`, relative to `project`, is a plain path that stays in the workspace once every
+/// link in it is followed. The text is checked by itself, so no project directory can absorb a `..`.
+pub fn BridgeHost.jail(h: BridgeHost, project: str, path: str) needs { std.sys.Fs } fails { myaku_mcp.RenderError } {
+    let hint = "Name a file inside the workspace. Links may not lead out of it."
+    let _ = codemode.JailedPath.parse(path) catch { _ => fail render_error("invalid_path", "'$path' is not a path inside the workspace", hint) }
+    let _ = myaku_mcp.canonicalize_within_root(h.workspace_root, std.path.join(project, path)) catch {
+        _ => fail render_error("invalid_path", "'$path' leaves the workspace", hint)
+    }
+}
+
+/// Every file a 3D scene makes the renderer open, prefabs aside.
+priv fn scene_files(scene: author.Scene3D, prefabs: author.PrefabLibrary) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in scene.entities {
+        if e.mesh_path is .Some(p) { out.push(p.clone()) }
+    }
+    for p in prefabs.prefabs { out.push(p.mesh_path.clone()) }
+    for l in scene.scatter { out.push(l.mesh_path.clone()) }
+    if scene.terrain is .Some(t) {
+        for l in t.layers {
+            for p in [l.albedo_tex, l.normal_tex, l.orm_tex] { out.push(p.clone()) }
+        }
+    }
+    if scene.water is .Some(w) && w.ripple_normal_tex is .Some(p) { out.push(p.clone()) }
+    if scene.sky_hdr is .Some(sky) { out.push(sky.hdr_path.clone()) }
+    if lab.showcase_presentation(scene).actor_mode != "none" { out.push(lab.OUTDOOR_HERO_PATH.clone()) }
+    [p.clone() for p in out if !p.is_empty()]
+}
+
+/// Checks every file the scene names, before any of them is opened. A script can point an entity
+/// anywhere, and the engine passes the path on as it stands.
+priv fn jail_scene(host: BridgeHost, scene_path: str, json: str, is_3d: bool) needs { std.sys.Fs } fails { myaku_mcp.RenderError } {
+    let project = host.project_name(scene_path)
+    host.jail(project, MANIFEST_PATH)?
+    if !is_3d { return }
+    host.jail(project, "prefabs")?
+    let root = host.project(scene_path)
+    let dir = std.path.join(root, "prefabs")
+    if std.sys.Fs.exists(dir) ?? true {
+        for entry in std.sys.Fs.list(dir) catch { _ => fail render_error("render_failed", "cannot list $dir") } {
+            if entry.name.ends_with(".json") { host.jail(project, "prefabs/${entry.name}")? }
+        }
+    }
+    let prefabs = load_prefabs(root, surface.Registry.default_catalog()) catch { e => fail render_fail(e) }
+    let scene = author.Scene3D.decode(json) catch { e => fail render_fail(sandbox_fail(.Author(e))) }
+    for path in scene_files(scene, prefabs) { host.jail(project, path)? }
+}
+
+priv fn BridgeHost.draw_on(h: BridgeHost, manifest: core.GameManifest, body: (Gpu6) -> () fails E)
+    needs { platform.Native, draw.Gpu, std.sys.Stdio } fails { LabError, E } {
+    if h.gpu is .Some(g) { return body(g)? }
+    with_gpu_6(clip_window(), manifest, body)?
+}
+
+priv fn scene_project(root: str, json: str) -> Project3D needs { std.sys.Fs } fails { LabError } {
+    let surfaces = surface.Registry.default_catalog()
+    let prefabs = load_prefabs(root, surfaces)?
+    let scene = author.Scene3D.parse(json, prefabs, surfaces) catch { e => fail sandbox_fail(.Author(e)) }
+    Project3D { root: root.clone(), scene, prefabs, surfaces }
+}
+
+/// `load_showcase` for a scene that is not in a file.
+priv fn stage_scene(project: Project3D, glb: [u8]) -> ShowcaseSet needs { std.sys.Fs } fails { LabError } {
+    let root = project.root
+    let a = ShowcaseSet { root: root.clone(), demo: new_showcase_demo(project, glb)?, models: scene_models(project)? }
+    if !glb.is_empty() { a.actor = .Some(explorer_assets(std.path.join(root, lab.OUTDOOR_HERO_PATH), glb)?) }
+    if project.scene.terrain is .Some(t) { a.ground = terrain_maps(root, t)? }
+    if project.scene.water is .Some(w) && w.ripple_normal_tex is .Some(tex) { a.ripple = load_map(root, tex, .NormalMap)? }
+    a
+}
+
+/// The walking character's `.glb`, empty for a scene without one.
+priv fn hero_model(project: Project3D) -> Vec<u8> needs { std.sys.Fs } fails { LabError } {
+    if lab.showcase_presentation(project.scene).actor_mode == "none" { return [] }
+    read_binary(std.path.join(project.root, lab.OUTDOOR_HERO_PATH))?
+}
+
+priv fn new_showcase_demo(project: Project3D, hero_glb: [u8]) -> lab.Showcase10Demo fails { LabError } {
+    lab.Showcase10Demo.new(project.scene, project.prefabs, project.surfaces, hero_glb) catch {
+        lab.OutdoorError.Sandbox(e) => fail sandbox_fail(e)
+        e => fail LabError { detail: "$e" }
+    }
+}
+
+/// The scene's authored camera, held for `ticks`.
+priv fn authored_timeline(scene: author.Scene3D, ticks: u64) -> myaku_cam.CameraTimeline fails { LabError } {
+    let look = lab.showcase_presentation(scene)
+    let target = myaku_cam.Point3.new(scene.camera_target_x, scene.camera_target_y, scene.camera_target_z)
+    let ortho: Option<myaku_cam.ScalarTrack> = if look.camera_ortho_half_height > 0.0 {
+        .Some(myaku_cam.ScalarTrack.constant(look.camera_ortho_half_height))
+    } else { .None }
+    myaku_cam.CameraTimeline.new("scene_camera", scene.tick_rate, [myaku_cam.CameraShot {
+        name: "authored", start_tick: 0, end_tick: ticks
+        kind: .OrbitTarget { around: .Point { point: target }, orbit: myaku_cam.OrbitCurves {
+            azimuth: myaku_cam.ScalarTrack.constant(scene.camera_yaw)
+            elevation: myaku_cam.ScalarTrack.constant(-scene.camera_pitch)
+            radius: myaku_cam.ScalarTrack.constant(scene.camera_distance)
+        } }
+        lens: .Some(myaku_cam.Lens { fov_deg: myaku_cam.FovTrack.constant(look.camera_fov_deg), ortho_half_height: ortho })
+    }]) catch { e => fail cam_fail("authored camera", e) }
+}
+
+/// The script at `path`, held to the scene it films. A 3D shot without a lens takes the scene's.
+priv fn scripted_timeline(path: str, tick_rate: u32, solid: Option<author.Scene3D>) -> myaku_cam.CameraTimeline
+    needs { std.sys.Fs } fails { LabError } {
+    let text = read_file(path)?
+    let script = std.json.decode<myaku_cam.CameraScript>(text) catch { e => fail cam_fail(path, .ParseFailed { detail: "$e" }) }
+    if solid is .Some(scene) {
+        let look = lab.showcase_presentation(scene)
+        script.inherit_lens(look.camera_fov_deg, look.camera_ortho_half_height)
+    }
+    let t = myaku_cam.CameraTimeline.from_script(move script) catch { e => fail cam_fail(path, e) }
+    if t.tick_rate_hz() != tick_rate { fail LabError { detail: "$path runs at ${t.tick_rate_hz()} Hz but the scene at $tick_rate Hz" } }
+    for shot in t.shots() {
+        if shot.is_2d() == solid.is_some() { fail LabError { detail: "$path: shot '${shot.name}' does not suit a ${if solid.is_some() { "3D" } else { "2D" }} scene" } }
+    }
+    t
+}
+
+/// Everything one frame of the stage draws. `Showcase10Stage.capture` draws the same without a HUD.
+pub fn Showcase10Stage.frame(stage: Showcase10Stage, d: lab.Showcase10Demo, view: draw.Camera3D, effects: Option<core.RenderSettings>)
+    -> CourtyardFrame {
+    let desc = showcase_desc(d, view, effects)
+    desc.water.ripple_normal_tex_index = stage.ripple
+    if stage.hdr_haze is .Some(haze) { desc.fog_color = d.presentation.fog_color ?? haze }
+    if stage.hdr_sun is .Some(sun) { desc.sun_color = sun }
+    if d.scene.terrain is .Some(t) { open_sea(mut desc.water, t) }
+    let items = stage.props.clone()
+    append_scene_items(mut items, stage.entities, d.resolved, d.physics)
+    let actors = d.actor_models()
+    let skinned = stage.skinned.clone()
+    for i in 0..actors.len() {
+        skinned[i].model = actors[i]
+        skinned[i].palette_offset = (i * (desc.dual_quats.len() / actors.len())).to_u32()
+    }
+    let joints: Vec<math.Mat4> = []
+    for i in 0..d.cloth_count() {
+        skinned[actors.len() + i].palette_offset = joints.len().to_u32()
+        for m in strip_palette(showcase_strip(d, i)) { joints.push(m) }
+    }
+    if view.ortho_half_height > 0.0 {
+        let toward = view.forward().scale(-1.0)
+        let front = view.target.dot(toward)
+        let edge = front
+        for item in items {
+            if stage.bounds.lookup(item.mesh_index) is .Some(box) { edge = std.f32.max(edge, bound_support(box, item.model, toward)) }
+        }
+        if stage.ground is .Some(box) { edge = std.f32.max(edge, bound_support(box, math.Mat4.IDENTITY, toward)) }
+        for actor in actors { edge = std.f32.max(edge, actor.transform_point3(math.Vec3.ZERO).dot(toward) + 2.2 * d.presentation.hero_scale) }
+        for m in joints { edge = std.f32.max(edge, m.transform_point3(math.Vec3.ZERO).dot(toward)) }
+        fit_ortho(mut desc, edge - front)
+    }
+    CourtyardFrame { desc, items, skinned, joints, additive: [], alpha: [] }
+}
+
+priv fn blank_glyphs() -> draw.GlyphAtlasUpload { draw.GlyphAtlasUpload { width: 2, height: 2, pixels: [255, 255, 255, 255] } }
+
+/// Where the entities `timeline` follows stand now.
+priv fn followed_positions(d: lab.Showcase10Demo, names: [str]) -> Vec<(str, math.Vec3)> {
+    let out: Vec<(str, math.Vec3)> = []
+    for name in names {
+        if d.position(name) is .Some(p) { out.push((name.clone(), p)) }
+    }
+    out
+}
+
+/// The label strip and effect switchboard over a shot, for `inspector = true`.
+priv fn inspector_overlay(overlay: Option<draw.TextOverlay>, name: str, tick: u64, settings: core.RenderSettings, w: u32, h: u32)
+    -> (draw.Batch2D, Vec<draw.TextQuad>) {
+    let .Some(text) = overlay else {
+        let none: Vec<draw.TextQuad> = []
+        return (draw.Batch2D.new(), none)
+    }
+    still_overlay(Showcase6View { title: "Myaku Lab: $name", status: "tick $tick   ${effects_on(settings)}", switchboard: .Some(settings) }, text, w, h)
+}
+
+/// The size drawn before filtering down, and how many times the size asked for it is.
+priv fn drawn_size(w: u32, h: u32) -> (u32, u32, u32) {
+    let density: u32 = if std.num.max(w, h) <= MCP_DENSE_SIDE { 2 } else { 1 }
+    (w * density, h * density, density)
+}
+
+/// Draws `job` on Metal and passes each frame to `keep` with its tick, until `keep` returns false.
+priv fn film_bridge(host: BridgeHost, job: BridgeJob, keep: (u64, BridgeFrame) -> bool fails E) -> BridgeScore
+    needs { platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs } fails { LabError, E } {
+    let project = host.project(job.scene_path)
+    let (w, h, density) = drawn_size(job.width, job.height)
+    let (check, manifest) = check_game_manifest(std.path.join(project, MANIFEST_PATH))
+    require_passed([check])?
+    let overlay: Option<draw.TextOverlay> = .None
+    if job.inspector {
+        let (_, f) = game_assets(project)?
+        overlay = .Some(draw.TextOverlay.new(move f, UI_FONT_PX, capture_ui_scale(w, h)) catch { e => fail atlas_fail(e) })
+    }
+    let glyphs = if overlay is .Some(o) { o.upload() } else { blank_glyphs() }
+    let last = if job.ticks.is_empty() { 0 } else { job.ticks[job.ticks.len() - 1] }
+    let score = BridgeScore {}
+    if job.is_3d {
+        let source = scene_project(project, job.scene_json)?
+        let a = stage_scene(source, hero_model(source)?)?
+        let timeline = if job.cam_path is .Some(cam) { scripted_timeline(host.path(cam), source.scene.tick_rate, .Some(source.scene.clone()))? } else { authored_timeline(source.scene, last + 1)? }
+        let names = followed_entities(timeline)
+        host.draw_on(manifest) { g =>
+            let stage = Showcase10Stage.new(g, w, h, a, glyphs)?
+            defer stage.renderer.destroy()
+            defer wait_idle(g.dev)
+            for tick in job.ticks {
+                while a.demo.tick < tick { a.demo.step() }
+                let camera = cinematic_camera(film(timeline, tick, followed_positions(a.demo, names)), w, h)
+                for look in job.looks {
+                    let settings = look.resolve(a.demo.settings)
+                    let (hud, quads) = inspector_overlay(overlay, a.demo.scene.name, tick, settings, w, h)
+                    let f = stage.frame(a.demo, camera, .Some(settings))
+                    let shot = stage.renderer.capture_frame(f.desc, f.items, f.skinned, f.joints, f.additive, f.alpha, hud, quads) catch {
+                        e => fail gpu_fail("scene frame", e)
+                    }
+                    let frame = finish_frame(Shot6 { width: shot.width, height: shot.height, rgba8: move shot.rgba8, hdr_rgba16f: move shot.hdr_rgba16f }, density)
+                    if !keep(tick, frame)? { return }
+                }
+            }
+        }?
+        score.impacts = move a.demo.impacts
+        score.footsteps = move a.demo.footsteps
+        score.bed = .Some(a.demo.presentation.audio_bed.clone())
+        return score
+    }
+    let world = FlatWorld.new(job.scene_json)?
+    let timeline: Option<myaku_cam.CameraTimeline> = .None
+    if job.cam_path is .Some(cam) { timeline = .Some(scripted_timeline(host.path(cam), world.demo.sandbox.session.authored.tick_rate, .None)?) }
+    host.draw_on(manifest) { g =>
+        let renderer = new_flat_renderer(g, w, h, glyphs)?
+        defer renderer.destroy()
+        defer wait_idle(g.dev)
+        for tick in job.ticks {
+            world.advance(tick, mut score.impacts)?
+            if job.inspector { dock_neon(mut world.demo, h, capture_ui_scale(w, h)) }
+            let was: Option<Framing2D> = .None
+            if timeline is .Some(t) {
+                let framing = sample_framing(film(t, tick, []), world.demo.sandbox)
+                was = .Some(reframe_2d(mut world.demo.sandbox, framing))
+            }
+            let f = world.draws(w, h)
+            // The camera must not reach the simulation, so the scene's own framing goes back.
+            if was is .Some(own) { let _ = reframe_2d(mut world.demo.sandbox, own) }
+            for look in job.looks {
+                let settings = look.resolve(world.settings())
+                let (hud, quads) = inspector_overlay(overlay, world.demo.sandbox.session.authored.name, tick, settings, w, h)
+                let shot = renderer.capture_hdr_frame(f.batch, f.clear, f.sparks, f.pass, settings, hud, quads) catch { e => fail gpu_fail("2D frame", e) }
+                let frame = finish_frame(Shot6 { width: shot.width, height: shot.height, rgba8: move shot.rgba8, hdr_rgba16f: move shot.hdr_rgba16f }, density)
+                if !keep(tick, frame)? { return }
+            }
+        }
+    }?
+    score
+}
+
+/// A 2D scene as it is drawn: the neon arcade when it glows, otherwise the plain sandbox.
+pub struct FlatWorld {
+    demo: lab.Neon2DDemo
+    glows: bool
+}
+
+pub struct FlatDraws {
+    batch: draw.Batch2D
+    clear: draw.Color2D
+    sparks: Vec<draw.ParticleGpu>
+    pass: draw.ParticlePassUniform
+}
+
+pub fn FlatWorld.new(json: str) -> FlatWorld fails { LabError } {
+    let demo = lab.Neon2DDemo.new(json) catch { e => fail sandbox_fail(e) }
+    let scene = demo.sandbox.session.authored
+    let glows = scene.render_settings.is_some()
+    for e in scene.entities { glows = glows || e.emissive() > 0.0 }
+    FlatWorld { demo, glows }
+}
+
+pub fn FlatWorld.settings(w: FlatWorld) -> core.RenderSettings { if w.glows { w.demo.render_settings } else { core.RenderSettings.flat() } }
+
+pub fn FlatWorld.step(mut w: FlatWorld) {
+    if w.glows { return w.demo.step() }
+    let _ = w.demo.sandbox.step_tick_forced(core.InputFrame.empty(w.demo.sandbox.physics.tick(), core.SeatId.local()), 0.0, 0.0, false)
+}
+
+/// Simulates to `tick`, counted by the physics: that is the tick the engine means.
+pub fn FlatWorld.advance(mut w: FlatWorld, tick: u64, mut impacts: Vec<u64>) fails { LabError } {
+    let budget = (tick + 1) * FREEZE_ALLOWANCE
+    while w.demo.sandbox.physics.tick() < tick {
+        let now = w.demo.sandbox.physics.tick()
+        if budget == 0 { fail LabError { detail: "the scene stopped at tick $now, before tick $tick" } }
+        budget -= 1
+        let before = w.demo.sandbox.total_impacts
+        w.step()
+        if w.demo.sandbox.total_impacts > before { impacts.push(now + 1) }
+    }
+}
+
+pub fn FlatWorld.draws(w: FlatWorld, width: u32, height: u32) -> FlatDraws {
+    let (batch, clear, sparks, pass) = w.demo.build_world_batch(width, height)
+    if !w.glows {
+        batch = lab.build_sandbox_batch(w.demo.sandbox, 1.0, width, height, [], capture_ui_scale(width, height))
+        let (r, g, b, a) = backdrop()
+        clear = draw.Color2D { r, g, b, a }
+        sparks.clear()
+    }
+    FlatDraws { batch, clear, sparks, pass }
+}
+
+priv fn new_flat_renderer(g: Gpu6, w: u32, h: u32, glyphs: draw.GlyphAtlasUpload) -> draw.Renderer2D
+    needs { platform.Native, draw.Gpu } fails { LabError } {
+    draw.Renderer2D.init_hdr(g.dev, g.format, w, h, draw.embedded_msl_shaders_2d(), draw.embedded_shipping_msl_shaders_graphics(), glyphs) catch {
+        e => fail gpu_fail("HDR 2D renderer init", e)
+    }
+}
+
+priv fn look_of_image(image: draw.CapturedImage) -> observe.LookStats fails { LabError } {
+    observe.measure_look(image.rgba, image.width, image.height, .Srgb) catch { e => fail observe_fail("frame luminance", e) }
+}
+
+priv fn image_png(image: draw.CapturedImage) -> Vec<u8> { lab.encode_rgba_png(image.width, image.height, image.rgba) }
+
+priv fn bridge_shot(host: BridgeHost, req: myaku_mcp.RenderShotRequest) -> myaku_mcp.RenderShotResult
+    needs { platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs } fails { myaku_mcp.RenderError } {
+    jail_scene(host, req.scene_path, req.scene_json, req.is_3d)?
+    if req.cam_path is .Some(path) { host.jail("", path)? }
+    let job = BridgeJob {
+        scene_path: req.scene_path.clone(), scene_json: req.scene_json.clone(), is_3d: req.is_3d, width: req.width, height: req.height
+        ticks: [req.tick], looks: [look_of_spec(req.effects)?], cam_path: req.cam_path.clone(), inspector: req.inspector
+    }
+    let shots = film_all(host, job)?
+    let shot = shots[0]
+    if shot.nonfinite {
+        return myaku_mcp.RenderShotResult {
+            png_bytes: [], width: shot.image.width, height: shot.image.height, luma_p05: 0.0, luma_p50: 0.0, luma_p95: 0.0
+            crushed_pct: 0.0, clipped_pct: 0.0, hdr_max: shot.hdr_max, has_nan_hdr: true, rendered_on_gpu: true, summary: nonfinite_note(req.scene_path, req.tick)
+        }
+    }
+    let look = look_of_image(shot.image) catch { e => fail render_fail(e) }
+    myaku_mcp.RenderShotResult {
+        png_bytes: image_png(shot.image), width: shot.image.width, height: shot.image.height
+        luma_p05: look.p05, luma_p50: look.p50, luma_p95: look.p95, crushed_pct: look.crushed_black_pct, clipped_pct: look.clipped_white_pct
+        hdr_max: shot.hdr_max, has_nan_hdr: false, rendered_on_gpu: true
+        summary: "Metal frame of ${req.scene_path} at tick ${req.tick}: ${look.format()}, HDR max ${observe.format_fixed3(shot.hdr_max)}"
+    }
+}
+
+priv fn nonfinite_note(scene: str, tick: u64) -> str { "the Metal frame of $scene at tick $tick holds NaN or infinite light" }
+
+/// The frames of a job short enough to keep in memory. It stops at the first one whose light is not
+/// finite, which is then the last returned: no later step may fail first and hide it.
+priv fn film_all(host: BridgeHost, job: BridgeJob) -> Vec<BridgeFrame>
+    needs { platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs } fails { myaku_mcp.RenderError } {
+    let frames: Vec<BridgeFrame> = []
+    let _ = film_bridge(host, job) { _, frame =>
+        frames.push(frame.clone())
+        !frame.nonfinite
+    } catch { e => fail render_fail(e) }
+    if !spoiled(frames) && frames.len() != job.ticks.len() * job.looks.len() { fail render_error("render_failed", "Metal drew ${frames.len()} frames") }
+    frames
+}
+
+/// Whether filming stopped at a frame whose light is not finite.
+priv fn spoiled(frames: [BridgeFrame]) -> bool { frames.len() > 0 && frames[frames.len() - 1].nonfinite }
+
+/// The tick each frame of a sheet shows, the first at 0 and the last at `ticks`.
+priv fn sheet_marks(ticks: u64, frames: u32) -> Vec<u64> {
+    let n = frames.to_u64()
+    [if n < 2 { ticks } else { ticks * i / (n - 1) } for i in 0..n]
+}
+
+/// The frames in one row, left to right.
+priv fn strip_of(frames: [BridgeFrame]) -> draw.CapturedImage {
+    let (w, h) = (frames[0].image.width, frames[0].image.height)
+    let row = w.to_u64() * 4
+    let rgba = Vec.filled<u8>(row * h.to_u64() * frames.len(), 0)
+    for i in 0..frames.len() {
+        for y in 0..h.to_u64() { rgba.copy_from_slice((y * frames.len() + i) * row, frames[i].image.rgba, y * row, row) }
+    }
+    draw.CapturedImage { width: w * frames.len().to_u32(), height: h, rgba }
+}
+
+priv fn bridge_sheet(host: BridgeHost, req: myaku_mcp.ContactSheetRequest) -> myaku_mcp.ContactSheetResult
+    needs { platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs } fails { myaku_mcp.RenderError } {
+    if req.frames == 0 { fail render_error("invalid_size", "a contact sheet needs a frame") }
+    jail_scene(host, req.scene_path, req.scene_json, req.is_3d)?
+    if req.cam_path is .Some(path) { host.jail("", path)? }
+    let marks = sheet_marks(req.ticks, req.frames)
+    let shots = film_all(host, BridgeJob {
+        scene_path: req.scene_path.clone(), scene_json: req.scene_json.clone(), is_3d: req.is_3d, width: req.width, height: req.height
+        ticks: marks.clone(), looks: [look_of_spec(req.effects)?], cam_path: req.cam_path.clone()
+    })?
+    if spoiled(shots) {
+        return myaku_mcp.ContactSheetResult {
+            png_bytes: [], width: req.width, height: req.height, frames: shots.len().to_u32(), has_nan_hdr: true, summary: nonfinite_note(req.scene_path, marks[shots.len() - 1])
+        }
+    }
+    let sheet = strip_of(shots)
+    myaku_mcp.ContactSheetResult {
+        png_bytes: image_png(sheet), width: sheet.width, height: sheet.height, frames: req.frames
+        has_nan_hdr: false
+        summary: "${shots.len()} Metal frames of ${req.scene_path} at ticks ${std.text.join(["$t" for t in marks], ", ")}"
+    }
+}
+
+/// The `.cube` file a comparison names, which must lie inside the workspace.
+priv fn bridge_lut(host: BridgeHost, name: str) -> str needs { std.sys.Fs } fails { myaku_mcp.RenderError } {
+    if name == BUILT_IN_LUT { return load_lut(name) catch { e => fail render_fail(e) } }
+    let hint = "Pass built-in, or a .cube file inside the workspace."
+    if !has_extension(name, ".cube") { fail render_error("invalid_path", "a LUT is a .cube file", hint) }
+    let (_, path) = myaku_mcp.canonicalize_within_root(host.workspace_root, name) catch { _ => fail render_error("invalid_path", "the LUT is outside the workspace", hint) }
+    load_lut(path) catch { _ => fail render_error("invalid_path", "the LUT cannot be read", hint) }
+}
+
+priv fn bridge_compare(host: BridgeHost, req: myaku_mcp.CompareLightingRequest) -> myaku_mcp.CompareLightingResult
+    needs { platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs } fails { myaku_mcp.RenderError } {
+    jail_scene(host, req.scene_path, req.scene_json, req.is_3d)?
+    let a = look_of_spec(req.effects_a)?
+    let b = if req.effects_b is .Some(_) { look_of_spec(req.effects_b)? } else { look_of_spec(req.effects_a)? }
+    let what = "effects"
+    if req.toggle_effect is .Some(name) {
+        if req.effects_b.is_some() { fail render_error("invalid_effects", "pass toggle_effect or effects_b, not both") }
+        let _ = parse_effect_name("toggle_effect", name) catch { UsageError { detail } => fail render_error("invalid_effects", detail) }
+        b = if a is .Settings(s) { .Settings(s.with_toggle(name, !(s.is_enabled(name) ?? false)) ?? s) } else { .Flipped(name.clone()) }
+        what = name.clone()
+    }
+    let lut: Option<str> = .None
+    if req.lut_name is .Some(name) { lut = .Some(bridge_lut(host, name)?) }
+    let shots = film_all(host, BridgeJob {
+        scene_path: req.scene_path.clone(), scene_json: req.scene_json.clone(), is_3d: req.is_3d, width: req.width, height: req.height
+        ticks: [req.tick], looks: [a, b]
+    })?
+    if req.lut_name is .Some(name) { what.push(", LUT $name") }
+    compare_frames(shots, lut, "${req.scene_path} at tick ${req.tick} ($what)")?
+}
+
+/// Grades and compares two frames. Light that is not finite is reported before anything that can fail:
+/// a script may catch a failure, and would then keep the world that drew the frame.
+priv fn compare_frames(move shots: Vec<BridgeFrame>, lut: Option<str>, what: str) -> myaku_mcp.CompareLightingResult fails { myaku_mcp.RenderError } {
+    if spoiled(shots) {
+        return myaku_mcp.CompareLightingResult {
+            rmse: 0.0, max_diff: 0.0, hdr_delta: 0.0, changed_pixels: 0, png_a_bytes: [], png_b_bytes: [], has_nan_hdr: true
+            summary: "frame ${if shots.len() == 1 { "A" } else { "B" }} of $what holds NaN or infinite light"
+        }
+    }
+    if lut is .Some(cube) { shots[1].image = grade(shots[1].image, cube) catch { e => fail render_fail(e) } }
+    let report = look_report("A", shots[0].image, "B", shots[1].image) catch { e => fail render_fail(e) }
+    let hdr_delta = shots[1].hdr_max - shots[0].hdr_max
+    myaku_mcp.CompareLightingResult {
+        rmse: report.rmse, max_diff: report.max_channel_diff.to_f32(), hdr_delta, changed_pixels: report.differing_pixels
+        png_a_bytes: image_png(shots[0].image), png_b_bytes: image_png(shots[1].image), has_nan_hdr: false
+        summary: "two Metal frames of $what: RMSE ${observe.format_fixed3(report.rmse)}, ${report.differing_pixels} pixels differ, HDR max ${observe.format_fixed3(hdr_delta)} apart"
+    }
+}
+
+priv fn media_fail(e: lab.RecordError) -> myaku_mcp.RenderError {
+    match e {
+        .ToolFailed { program, detail } => render_error("encoder_unavailable", "$program: ${detail.trim()}")
+        .Storage { .. } => render_error("render_failed", "the clip could not be written to its scratch directory")
+        other => render_error("render_failed", "the encoded clip failed verification: $other")
+    }
+}
+
+/// Writes one frame of a clip for the encoder. False, with nothing written, when its light is not finite.
+priv fn save_clip_frame(dir: str, tick: u64, frame: BridgeFrame) -> bool needs { std.sys.Fs } fails { LabError } {
+    if frame.nonfinite { return false }
+    let name = "$tick"
+    while name.len() < 5 { name = "0$name" }
+    save_binary(std.path.join(dir, "frame_$name.png"), image_png(frame.image))?
+    true
+}
+
+priv fn bridge_clip(host: BridgeHost, req: myaku_mcp.RecordClipRequest) -> myaku_mcp.RecordClipResult
+    needs { platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { myaku_mcp.RenderError } {
+    if req.ticks == 0 || req.fps == 0 { fail render_error("clip_limit_exceeded", "a clip needs a tick and a frame rate") }
+    jail_scene(host, req.scene_path, req.scene_json, req.is_3d)?
+    if req.cam_path is .Some(path) { host.jail("", path)? }
+    require_media_tools() catch { e => fail render_error("encoder_unavailable", e.detail) }
+    let dir = make_scratch_dir("/tmp") catch { _ => fail render_error("render_failed", "cannot create a scratch directory in /tmp") }
+    defer {
+        std.sys.Fs.remove_tree(dir) catch { _ => std.sys.Stdio.eprintln("myaku-lab: cannot remove $dir") }
+    }
+    let job = BridgeJob {
+        scene_path: req.scene_path.clone(), scene_json: req.scene_json.clone(), is_3d: req.is_3d, width: req.width, height: req.height
+        ticks: [t for t in 0..req.ticks], looks: [look_of_spec(req.effects)?], cam_path: req.cam_path.clone()
+    }
+    let poster: Vec<u8> = []
+    let nonfinite = false
+    let count: u64 = 0
+    let score = film_bridge(host, job) { tick, frame =>
+        count += 1
+        nonfinite = !save_clip_frame(dir, tick, frame)?
+        if !nonfinite && tick == 0 { poster = image_png(frame.image) }
+        !nonfinite
+    } catch { e => fail render_fail(e) }
+    let result = myaku_mcp.RecordClipResult {
+        mp4_bytes: [], poster_png_bytes: move poster, frame_count: count, fps: req.fps, duration_ms: count * 1000 / req.fps.to_u64()
+        width: req.width, height: req.height, has_nan_hdr: nonfinite, summary: "$count Metal frames of ${req.scene_path} at ${req.fps} fps"
+    }
+    if nonfinite {
+        result.summary = nonfinite_note(req.scene_path, count - 1)
+        return result
+    }
+    let sound = if score.bed is .Some(bed) {
+        lab.showcase_audio(bed, req.ticks, req.fps, score.impacts, score.footsteps, SIM_SEED)
+    } else {
+        lab.synthesize_clip_audio(req.ticks, req.fps, score.impacts, score.footsteps)
+    }
+    let (wav, mp4) = (std.path.join(dir, "sound.wav"), std.path.join(dir, "clip.mp4"))
+    let mux = try {
+        lab.write_clip_wav(wav, sound)?
+        lab.mux_clip_mp4(std.path.join(dir, "frame_%05d.png"), req.fps, wav, mp4, req.ticks)?
+    } catch { e => fail media_fail(e) }
+    result.mp4_bytes = read_binary(mp4) catch { e => fail render_fail(e) }
+    result.summary.push(", ${mux.probe.video_codec}+${mux.probe.audio_codec}, sound within ${fixed4(mux.sync_error_s)} s of the picture")
+    result
+}
+
+/// Metres in front of the camera, from the depth the ID pass kept.
+priv fn view_depth(cam: draw.Camera3D, depth: f32) -> f32 {
+    let (near, far) = (cam.near_plane, cam.far_plane)
+    if cam.ortho_half_height > 0.0 { near + depth * (far - near) } else { near * far / (far - depth * (far - near)) }
+}
+
+priv fn millimetres(metres: f32) -> u64 { std.f32.round(std.f32.max(metres, 0.0) * 1000.0).to_u64() }
+
+/// Counts each named object's pixels, in the order the scene lists them. `metres` is empty in 2D.
+priv fn visibility_entries(names: [(u32, str)], ids: [u32], metres: [f32]) -> Vec<myaku_mcp.VisibilityEntry> {
+    let out: Vec<myaku_mcp.VisibilityEntry> = []
+    for (id, name) in names {
+        let count: u64 = 0
+        let (lo, hi) = (std.f32.INFINITY, 0.0f32)
+        for i in 0..ids.len() {
+            if ids[i] != id { continue }
+            count += 1
+            if i < metres.len() {
+                lo = std.f32.min(lo, metres[i])
+                hi = std.f32.max(hi, metres[i])
+            }
+        }
+        if count == 0 { continue }
+        out.push(myaku_mcp.VisibilityEntry {
+            entity_id: name.clone(), pixel_count: count, coverage_pct_x100: count * 10000 / ids.len()
+            min_depth_mm: if metres.is_empty() { 0 } else { millimetres(lo) }, max_depth_mm: millimetres(hi)
+        })
+    }
+    out
+}
+
+/// Entities on the readback grid, and whether the light is not finite. That is judged on the frame a
+/// shot of the grid's size draws, so both refuse the same scenes.
+priv fn see_solid(host: BridgeHost, req: myaku_mcp.VisibilityRequest) -> (Vec<myaku_mcp.VisibilityEntry>, bool)
+    needs { platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs } fails { LabError } {
+    let project = host.project(req.scene_path)
+    let source = scene_project(project, req.scene_json)?
+    let a = stage_scene(source, hero_model(source)?)?
+    let timeline = authored_timeline(source.scene, req.tick + 1)?
+    while a.demo.tick < req.tick { a.demo.step() }
+    let camera = cinematic_camera(film(timeline, req.tick, []), draw.VIS_READBACK_W, draw.VIS_READBACK_H)
+    let (_, manifest) = check_game_manifest(std.path.join(project, MANIFEST_PATH))
+    let seen: Vec<myaku_mcp.VisibilityEntry> = []
+    let nonfinite = false
+    host.draw_on(manifest) { g =>
+        let (light_w, light_h, _) = drawn_size(draw.VIS_READBACK_W, draw.VIS_READBACK_H)
+        let stage = Showcase10Stage.new(g, light_w, light_h, a, blank_glyphs())?
+        defer stage.renderer.destroy()
+        defer wait_idle(g.dev)
+        let f = stage.frame(a.demo, camera, .None)
+        let shot = stage.renderer.capture_frame(f.desc, f.items, f.skinned, f.joints, f.additive, f.alpha, draw.Batch2D.new(), []) catch {
+            e => fail gpu_fail("visibility light", e)
+        }
+        nonfinite = scan_halves(shot.hdr_rgba16f).1
+        if nonfinite { return }
+        let buffer = stage.renderer.capture_visibility_dqs_128x72(f.desc.camera, f.items, f.skinned, f.joints, f.desc.dual_quats) catch {
+            e => fail gpu_fail("visibility pass", e)
+        }
+        // An entity made of several meshes has one ID. An orthographic frame moved the camera back.
+        let names: Vec<(u32, str)> = []
+        for e in stage.entities {
+            if names.is_empty() || names[names.len() - 1].0 != e.object_id { names.push((e.object_id, e.entity.clone())) }
+        }
+        let moved = f.desc.camera.distance - camera.distance
+        let metres = [view_depth(f.desc.camera, d) - moved for d in buffer.depths]
+        for d in buffer.depths { nonfinite = nonfinite || !d.is_finite() }
+        seen = visibility_entries(names, buffer.object_ids, metres)
+    }?
+    (seen, nonfinite)
+}
+
+priv fn see_flat(host: BridgeHost, req: myaku_mcp.VisibilityRequest) -> (Vec<myaku_mcp.VisibilityEntry>, bool)
+    needs { platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs } fails { LabError } {
+    let world = FlatWorld.new(req.scene_json)?
+    let impacts: Vec<u64> = []
+    world.advance(req.tick, mut impacts)?
+    let sb = world.demo.sandbox
+    let names: Vec<(u32, str)> = []
+    for e in sb.session.authored.entities {
+        if sb.entity_id(e.id) is .Some(id) { names.push((id.slot + 1, e.id.clone())) }
+    }
+    let (_, manifest) = check_game_manifest(std.path.join(host.project(req.scene_path), MANIFEST_PATH))
+    let (w, h) = (draw.VIS_READBACK_W, draw.VIS_READBACK_H)
+    let nonfinite = false
+    let seen: Vec<myaku_mcp.VisibilityEntry> = []
+    host.draw_on(manifest) { g =>
+        let (light_w, light_h, _) = drawn_size(w, h)
+        let renderer = new_flat_renderer(g, light_w, light_h, blank_glyphs())?
+        defer renderer.destroy()
+        defer wait_idle(g.dev)
+        let lit = world.draws(light_w, light_h)
+        let shot = renderer.capture_hdr_frame(lit.batch, lit.clear, lit.sparks, lit.pass, world.settings(), draw.Batch2D.new(), []) catch {
+            e => fail gpu_fail("visibility light", e)
+        }
+        nonfinite = scan_halves(shot.hdr_rgba16f).1
+        if nonfinite { return }
+        let ids = renderer.read_object_ids(world.draws(w, h).batch, w, h) catch { e => fail gpu_fail("2D object IDs", e) }
+        seen = visibility_entries(names, ids, [])
+    }?
+    (seen, nonfinite)
+}
+
+priv fn bridge_visibility(host: BridgeHost, req: myaku_mcp.VisibilityRequest) -> myaku_mcp.VisibilityResult
+    needs { platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs } fails { myaku_mcp.RenderError } {
+    jail_scene(host, req.scene_path, req.scene_json, req.is_3d)?
+    let (entries, has_nan_hdr) = try {
+        if req.is_3d { see_solid(host, req)? } else { see_flat(host, req)? }
+    } catch { e => fail render_fail(e) }
+    let kind = if req.is_3d { "ID and depth" } else { "ID" }
+    myaku_mcp.VisibilityResult {
+        width: draw.VIS_READBACK_W, height: draw.VIS_READBACK_H, has_nan_hdr
+        summary: if has_nan_hdr { nonfinite_note(req.scene_path, req.tick) } else { "Metal $kind pass of ${req.scene_path} at tick ${req.tick}: ${entries.len()} entities visible" }, entries: move entries
+    }
+}
+
+/// Renders on Metal, in a hidden window of its own or on the device `host` lends. Call it on the main
+/// thread.
+pub layer MetalRenderPort(host: BridgeHost): myaku_mcp.RenderPort
+    needs { platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    fn render_shot(req: myaku_mcp.RenderShotRequest) -> myaku_mcp.RenderShotResult fails { myaku_mcp.RenderError } { bridge_shot(host, req)? }
+    fn render_contact_sheet(req: myaku_mcp.ContactSheetRequest) -> myaku_mcp.ContactSheetResult fails { myaku_mcp.RenderError } { bridge_sheet(host, req)? }
+    fn compare_lighting(req: myaku_mcp.CompareLightingRequest) -> myaku_mcp.CompareLightingResult fails { myaku_mcp.RenderError } { bridge_compare(host, req)? }
+    fn record_clip(req: myaku_mcp.RecordClipRequest) -> myaku_mcp.RecordClipResult fails { myaku_mcp.RenderError } { bridge_clip(host, req)? }
+    fn render_visibility(req: myaku_mcp.VisibilityRequest) -> myaku_mcp.VisibilityResult fails { myaku_mcp.RenderError } { bridge_visibility(host, req)? }
+}
