@@ -74,6 +74,9 @@ strings "$player" > "$scratch/strings"
 if grep -E 'ObjectIdFragUniform|ObjectId3DFragUniform|bloodshot_export|TearHost|SandboxInspector' "$scratch/strings"; then
     die "lab diagnostics in shipping executable"
 fi
+if grep -E 'recipes/bloodshot|cook_bloodshot_glb|Bloodshot|Baku' "$scratch/strings"; then
+    die "asset cooking tools in shipping executable"
+fi
 
 cat > "$scratch/README.txt" <<'README'
 Myaku for macOS
