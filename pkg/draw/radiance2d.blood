@@ -1,0 +1,475 @@
+// GPU version of pkg/light2d: jump-flood distance fields, radiance cascades with K diffuse bounces,
+// lighting at logical resolution, then an integer upscale, bloom and tone mapping at display
+// resolution. Each frame is computed from its G-buffer alone, so light never lags or ghosts.
+namespace draw
+
+pub const MAX_LIGHTS_2D: u64 = 16
+
+/// Half floats hold every texel coordinate exactly up to here.
+priv const MAX_LOGICAL_2D: u32 = 2048
+priv const MAX_TEXTURE_SIDE: u64 = 16384
+/// Bytes per Rgba16Float texel.
+priv const HDR_TEXEL: u64 = 8
+
+priv const JFA_FS: u64 = 51
+priv const CASCADE_FS: u64 = 52
+priv const RESOLVE_FS: u64 = 53
+priv const LIGHTING_FS: u64 = 54
+priv const BLOOM_EXTRACT_FS: u64 = 55
+priv const COMPOSITE_FS: u64 = 56
+
+/// Analytic lights for lighting2d. The three lanes hold (x, y, height, radius), (r, g, b, intensity)
+/// and (shadow hardness, source radius, 0, 0).
+@repr(C)
+@align(16)
+@derive(abi.C)
+pub struct Light2DUniform {
+    pub count: [f32; 4]
+    pub place: [f32; 64]
+    pub color: [f32; 64]
+    pub shadow: [f32; 64]
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Light2DUniform.to_bytes(u: Light2DUniform) -> [u8; 784] {
+    let bytes: [u8; 784] = [0; 784]
+    store_floats(mut bytes, 0, u.count)
+    store_floats(mut bytes, 16, u.place)
+    store_floats(mut bytes, 272, u.color)
+    store_floats(mut bytes, 528, u.shadow)
+    bytes
+}
+
+/// Fails for more than MAX_LIGHTS_2D lights or one that is not finite. As on the CPU, an unusable
+/// hardness or source radius only turns that light's shadow off.
+@budget(max_heap_allocs: 0)
+pub fn Light2DUniform.from_lights(lights: [light2d.Light2D]) -> Light2DUniform fails { GpuError } {
+    if lights.len() > MAX_LIGHTS_2D { fail .BufferCreationFailed }
+    let u = Light2DUniform { count: [lights.len().to_f32(), 0.0, 0.0, 0.0], place: [0.0; 64], color: [0.0; 64], shadow: [0.0; 64] }
+    for i in 0..lights.len() {
+        let l = lights[i]
+        let place = [l.x, l.y, l.height, l.radius]
+        let emit = [l.r, l.g, l.b, l.intensity]
+        for k in 0..4 {
+            if !std.f32.is_finite(place[k]) || !std.f32.is_finite(emit[k]) { fail .BufferCreationFailed }
+            u.place[4 * i + k] = place[k]
+            u.color[4 * i + k] = emit[k]
+        }
+        if std.f32.is_finite(l.shadow_k) && std.f32.is_finite(l.source_radius) {
+            u.shadow[4 * i] = l.shadow_k
+            u.shadow[4 * i + 1] = l.source_radius
+        }
+    }
+    u
+}
+
+/// The light2d blocks and this file's own, checked against the offsets that the cook reflects.
+pub fn validate_std140_layouts_2d_lighting() -> Vec<core.EvidenceCheck> {
+    [
+        check_layout("Light2DUniform", abi.C.c_decl(Option<Light2DUniform>.None), 784,
+            [("count", 0), ("place", 16), ("color", 272), ("shadow", 528)])
+        light2d_layout("JfaPassUniform", std.mem.size_of<light2d.JfaPassUniform>(), std.mem.align_of<light2d.JfaPassUniform>(), 32)
+        light2d_layout("RadianceCascadeUniform", std.mem.size_of<light2d.RadianceCascadeUniform>(),
+            std.mem.align_of<light2d.RadianceCascadeUniform>(), 112)
+        light2d_layout("Composite2DUniform", std.mem.size_of<light2d.Composite2DUniform>(),
+            std.mem.align_of<light2d.Composite2DUniform>(), 64)
+    ]
+}
+
+// light2d has no abi dependency. Its blocks are plain float4 rows, so size and alignment settle them.
+priv fn light2d_layout(name: str, size: u64, align: u64, expected: u64) -> core.EvidenceCheck {
+    core.EvidenceCheck.new(.Structural, if size == expected && align == 16 { .Pass } else { .Fail }, name,
+        "std140 expects $expected bytes with 16-byte alignment")
+}
+
+@derive(Copy)
+priv struct Light2DPrograms {
+    jfa: PipelineHandle
+    cascade: PipelineHandle
+    resolve: PipelineHandle
+    lighting: PipelineHandle
+    extract: PipelineHandle
+    downsample: PipelineHandle
+    upsample: PipelineHandle
+    composite: PipelineHandle
+}
+
+priv fn Light2DPrograms.release(p: Light2DPrograms, dev: DeviceHandle) needs { Gpu } {
+    release_programs(dev, [p.jfa, p.cascade, p.resolve, p.lighting, p.extract, p.downsample, p.upsample, p.composite])
+}
+
+priv fn release_programs(dev: DeviceHandle, pipes: [PipelineHandle]) needs { Gpu } {
+    for pipe in pipes { Gpu.release_pipeline(dev, pipe) }
+}
+
+priv fn light2d_programs(dev: DeviceHandle, mut tracker: PsoCacheTracker, set: CookedShaderSet, format: TextureFormat)
+    -> Light2DPrograms needs { Gpu } fails { GpuError } {
+    let vs = stage_from(dev, set, FULLSCREEN_VS)?
+    defer Gpu.release_shader(dev, vs)
+    let made: Vec<PipelineHandle> = []
+    errdefer release_programs(dev, made)
+    for entry in [JFA_FS, CASCADE_FS, RESOLVE_FS, LIGHTING_FS, BLOOM_EXTRACT_FS, POST_DOWNSAMPLE_FS] {
+        made.push(post_program(dev, mut tracker, set, vs, entry, .Rgba16Float, .None)?)
+    }
+    made.push(post_program(dev, mut tracker, set, vs, POST_UPSAMPLE_FS, .Rgba16Float, .Additive)?)
+    made.push(post_program(dev, mut tracker, set, vs, COMPOSITE_FS, format, .None)?)
+    Light2DPrograms {
+        jfa: made[0], cascade: made[1], resolve: made[2], lighting: made[3]
+        extract: made[4], downsample: made[5], upsample: made[6], composite: made[7]
+    }
+}
+
+/// All Rgba16Float. Coordinates and lighting at logical resolution, bloom below display resolution.
+priv struct Light2DTargets {
+    /// Albedo and opacity, emission, then normal and depth layer.
+    gbuffer: [TextureHandle; 3]
+    jfa: [TextureHandle; 2]
+    /// Every occluder and emitter, for the cascade rays.
+    source_sdf: TextureHandle
+    /// Texels at least half opaque, for shadows and ambient occlusion.
+    occluder_sdf: TextureHandle
+    irradiance: [TextureHandle; 2]
+    scene: TextureHandle
+    cascades: Vec<TextureHandle>
+    bloom: Vec<TextureHandle>
+    all: Vec<TextureHandle>
+}
+
+// Below this many texels on both axes there is nothing left to halve, as in light2d.Bloom2D.
+priv fn bloom_mips_2d(width: u32, height: u32, wanted: u32) -> u64 {
+    let n: u64 = 0
+    let side = std.num.max(width, height)
+    while n < wanted.to_u64() && side >= 2 {
+        side = side / 2
+        n += 1
+    }
+    n
+}
+
+/// The atlas keeps each probe's rays in a tile 2^level texels high, which stays near the size of
+/// the scene for every level.
+priv fn cascade_atlas_size(rc: light2d.RadianceCascades2D, level: u32) -> (u32, u32) fails { GpuError } {
+    let .Some(l) = rc.level(level) else { fail .TextureCreationFailed }
+    let tile_h: u64 = 1 << level.to_u64()
+    let width = l.grid_w.to_u64() * (l.dirs.to_u64() / tile_h)
+    let height = l.grid_h.to_u64() * tile_h
+    if width > MAX_TEXTURE_SIDE || height > MAX_TEXTURE_SIDE { fail .TextureCreationFailed }
+    (width.to_u32(), height.to_u32())
+}
+
+priv fn light2d_targets(dev: DeviceHandle, rc: light2d.RadianceCascades2D, display_w: u32, display_h: u32, mips: u64)
+    -> Light2DTargets needs { Gpu } fails { GpuError } {
+    let all: Vec<TextureHandle> = []
+    errdefer release_textures(dev, all)
+    let desc = TextureDesc {
+        format: .Rgba16Float, width: rc.width, height: rc.height
+        usage_sampler: true, usage_color_target: true, usage_depth_target: false
+    }
+    for _ in 0..10 { all.push(Gpu.create_texture(dev, desc)?) }
+    let cascades: Vec<TextureHandle> = []
+    for i in 0..rc.cascade_count() {
+        let (w, h) = cascade_atlas_size(rc, i)?
+        let tex = Gpu.create_texture(dev, TextureDesc { width: w, height: h, ..desc })?
+        all.push(tex)
+        cascades.push(tex)
+    }
+    let bloom: Vec<TextureHandle> = []
+    for i in 0..mips {
+        let (w, h) = bloom_level_size(display_w, display_h, i)
+        let tex = Gpu.create_texture(dev, TextureDesc { width: w, height: h, ..desc })?
+        all.push(tex)
+        bloom.push(tex)
+    }
+    Light2DTargets {
+        gbuffer: [all[0], all[1], all[2]], jfa: [all[3], all[4]], source_sdf: all[5], occluder_sdf: all[6]
+        irradiance: [all[7], all[8]], scene: all[9]
+        cascades: move cascades, bloom: move bloom, all: move all
+    }
+}
+
+pub struct Radiance2DRenderer {
+    priv dev: DeviceHandle
+    priv programs: Light2DPrograms
+    priv targets: Light2DTargets
+    priv black: TextureHandle
+    priv nearest: SamplerHandle
+    priv linear: SamplerHandle
+    priv staging: TransferBufferHandle
+    priv staged: Vec<u8>
+    /// Lays out the probe grids. The CPU solver never runs.
+    priv plan: light2d.RadianceCascades2D
+    priv schedule: Vec<light2d.JfaPassUniform>
+    priv scale: u32
+    pub format: TextureFormat
+    pub width: u32
+    pub height: u32
+    pub display_width: u32
+    pub display_height: u32
+    /// May change between frames, except `scale` and `bloom_mips`, which are fixed at creation.
+    pub look: light2d.CompositeConfig
+    pub pso_tracker: PsoCacheTracker
+}
+
+/// `width` and `height` are logical pixels. `format` is the display target's: an 8-bit UNORM target
+/// gets sRGB-encoded colors, and any other gets display-linear ones. Takes
+/// embedded_shipping_msl_shaders_radiance2d() or the complete manifest.
+pub fn Radiance2DRenderer.init(dev: DeviceHandle, format: TextureFormat, width: u32, height: u32,
+    cascades: light2d.CascadeConfig, look: light2d.CompositeConfig, shaders: CookedShaderSet)
+    -> Radiance2DRenderer needs { Gpu } fails { GpuError } {
+    let scale = std.num.max(look.scale, 1)
+    if width == 0 || height == 0 || width > MAX_LOGICAL_2D || height > MAX_LOGICAL_2D
+        || std.num.max(width, height).to_u64() * scale.to_u64() > MAX_TEXTURE_SIDE { fail .TextureCreationFailed }
+    if !Gpu.capabilities(dev).supports_rgba16f_target { fail .TextureCreationFailed }
+    let (display_width, display_height) = (width * scale, height * scale)
+    let plan = light2d.RadianceCascades2D.new(width, height, cascades)
+    let tracker = PsoCacheTracker {}
+    let programs = light2d_programs(dev, mut tracker, shaders, format)?
+    errdefer programs.release(dev)
+    let targets = light2d_targets(dev, plan, display_width, display_height, bloom_mips_2d(display_width, display_height, look.bloom_mips))?
+    errdefer release_textures(dev, targets.all)
+    let black = black_texture(dev)?
+    errdefer Gpu.release_texture(dev, black)
+    let nearest = sampler(dev, .Nearest)?
+    errdefer Gpu.release_sampler(dev, nearest)
+    let linear = sampler(dev, .Linear)?
+    errdefer Gpu.release_sampler(dev, linear)
+    let bytes = 3 * HDR_TEXEL * width.to_u64() * height.to_u64()
+    let staging = Gpu.create_transfer_buffer(dev, .Upload, bytes.to_u32())?
+    tracker.enter_gameplay()
+    Radiance2DRenderer {
+        dev, programs, targets: move targets, black, nearest, linear, staging
+        staged: Vec.filled<u8>(bytes, 0), plan: move plan, schedule: light2d.jfa_pass_schedule(width, height), scale
+        format, width, height, display_width, display_height, look, pso_tracker: move tracker
+    }
+}
+
+pub fn Radiance2DRenderer.destroy(r: Radiance2DRenderer) needs { Gpu } {
+    r.programs.release(r.dev)
+    release_textures(r.dev, r.targets.all)
+    Gpu.release_texture(r.dev, r.black)
+    Gpu.release_sampler(r.dev, r.nearest)
+    Gpu.release_sampler(r.dev, r.linear)
+    Gpu.release_transfer_buffer(r.dev, r.staging)
+}
+
+pub fn Radiance2DRenderer.pso_stats(r: Radiance2DRenderer) -> PsoCacheStats { r.pso_tracker.stats() }
+
+// An infinity would turn into NaN in the first blend, so saturate at the largest finite half.
+priv fn store_half4(mut out: [u8], at: u64, v: [f32; 4]) {
+    for i in 0..4 { std.bytes.store_u16_le_slice(mut out, at + 2 * i, f32_to_f16(std.num.clamp(v[i], -65504.0, 65504.0))) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pack_gbuffer(g: light2d.GBuffer2D, mut out: [u8]) {
+    let plane = g.len() * HDR_TEXEL
+    for y in 0..g.height {
+        for x in 0..g.width {
+            let .Some(t) = g.texel(x, y) else { continue }
+            let at = g.index(x, y) * HDR_TEXEL
+            store_half4(mut out, at, [t.albedo_r, t.albedo_g, t.albedo_b, t.occluder])
+            store_half4(mut out, plane + at, [t.emissive_r, t.emissive_g, t.emissive_b, 0.0])
+            store_half4(mut out, 2 * plane + at, [t.normal_x, t.normal_y, t.normal_z, t.depth_layer])
+        }
+    }
+}
+
+/// One fullscreen draw over all of `target`. `second` fills uniform slot 1.
+priv fn light2d_pass(mut r: Radiance2DRenderer, cmd: CmdHandle, pipe: PipelineHandle, target: TextureHandle,
+    load_op: LoadOp, inputs: [TextureHandle], filter: SamplerHandle, uniform: [u8], second: [u8])
+    needs { Gpu } fails { GpuError } {
+    let pass = Gpu.begin_render_pass(cmd, pbr_target(target, load_op), .None)?
+    bind_pbr(mut r.pso_tracker, pass, pipe)
+    for i in 0..inputs.len() { Gpu.bind_fragment_sampler(pass, i.to_u32(), inputs[i], filter) }
+    Gpu.push_fragment_uniform(cmd, 0, uniform)
+    if !second.is_empty() { Gpu.push_fragment_uniform(cmd, 1, second) }
+    Gpu.draw_primitives(pass, 3, 1, 0, 0)
+    Gpu.end_render_pass(pass)
+}
+
+/// The whole `1+JFA+1` schedule, from the uploaded G-buffer into `dst`. Zero `threshold` seeds every
+/// radiance source.
+priv fn record_jfa(mut r: Radiance2DRenderer, cmd: CmdHandle, dst: TextureHandle, threshold: f32)
+    needs { Gpu } fails { GpuError } {
+    let pipe = r.programs.jfa
+    let emissive = r.targets.gbuffer[1]
+    let source = r.targets.gbuffer[0]
+    let n = r.schedule.len()
+    for i in 0..n {
+        let u = r.schedule[i]
+        if i == 0 { u.step_mode[0] = threshold }
+        let target = if i + 1 == n { dst } else { r.targets.jfa[i % 2] }
+        light2d_pass(mut r, cmd, pipe, target, .DontCare, [source, emissive], r.nearest, u.to_bytes(), [])?
+        source = target
+    }
+}
+
+/// Bounce 0 gathers emission. Each later one also reflects the irradiance of the one before.
+priv fn record_cascades(mut r: Radiance2DRenderer, cmd: CmdHandle) needs { Gpu } fails { GpuError } {
+    let (albedo, emissive, normals) = (r.targets.gbuffer[0], r.targets.gbuffer[1], r.targets.gbuffer[2])
+    let sdf = r.targets.source_sdf
+    let count = r.plan.cascade_count()
+    let (cascade, resolve) = (r.programs.cascade, r.programs.resolve)
+    for bounce in 0..=r.plan.config.bounces {
+        let before = if bounce == 0 { r.black } else { r.targets.irradiance[(bounce.to_u64() + 1) % 2] }
+        for back in 0..count {
+            let level = count - 1 - back
+            let above = if back == 0 { r.black } else { r.targets.cascades[level.to_u64() + 1] }
+            let u = r.plan.cascade_uniform(level, bounce)
+            let target = r.targets.cascades[level.to_u64()]
+            light2d_pass(mut r, cmd, cascade, target, .DontCare, [sdf, albedo, emissive, before, above], r.nearest, u.to_bytes(), [])?
+        }
+        let u = r.plan.cascade_uniform(0, bounce)
+        let (rays, target) = (r.targets.cascades[0], r.targets.irradiance[bounce.to_u64() % 2])
+        light2d_pass(mut r, cmd, resolve, target, .DontCare, [rays, normals], r.nearest, u.to_bytes(), [])?
+    }
+}
+
+priv fn final_irradiance(r: Radiance2DRenderer) -> TextureHandle {
+    r.targets.irradiance[r.plan.config.bounces.to_u64() % 2]
+}
+
+/// Returns the finished level 0, or black without bloom.
+priv fn record_bloom_2d(mut r: Radiance2DRenderer, cmd: CmdHandle, uniform: [u8]) -> TextureHandle needs { Gpu } fails { GpuError } {
+    let n = r.targets.bloom.len()
+    if n == 0 || !(r.look.bloom_intensity > 0.0) { return r.black }
+    let (extract, downsample, upsample) = (r.programs.extract, r.programs.downsample, r.programs.upsample)
+    let (scene, first) = (r.targets.scene, r.targets.bloom[0])
+    light2d_pass(mut r, cmd, extract, first, .DontCare, [scene], r.linear, uniform, [])?
+    for i in 1..n {
+        let (src, dst) = (r.targets.bloom[i - 1], r.targets.bloom[i])
+        light2d_pass(mut r, cmd, downsample, dst, .DontCare, [src], r.linear, display_bloom_texel(r, i - 1), [])?
+    }
+    for back in 1..n {
+        let i = n - back
+        let (src, dst) = (r.targets.bloom[i], r.targets.bloom[i - 1])
+        light2d_pass(mut r, cmd, upsample, dst, .Load, [src], r.linear, display_bloom_texel(r, i), [])?
+    }
+    first
+}
+
+priv fn display_bloom_texel(r: Radiance2DRenderer, level: u64) -> [u8; 16] {
+    let (w, h) = bloom_level_size(r.display_width, r.display_height, level)
+    PostTexelUniform { texel_x: 1.0 / w.to_f32(), texel_y: 1.0 / h.to_f32(), radius: 1.0 }.to_bytes()
+}
+
+priv fn composite_uniform(r: Radiance2DRenderer) -> light2d.Composite2DUniform {
+    let c = r.look
+    let (dw, dh) = (r.display_width.to_f32(), r.display_height.to_f32())
+    light2d.Composite2DUniform {
+        ambient_ao: [c.ambient_r, c.ambient_g, c.ambient_b, c.ao_strength]
+        logical: [r.width.to_f32(), r.height.to_f32(), r.scale.to_f32(), light2d.tonemap_code(c.tonemap)]
+        display: [dw, dh, 1.0 / dw, 1.0 / dh]
+        post: [c.bloom_intensity, r.targets.bloom.len().to_f32(), c.exposure, c.ao_step]
+    }
+}
+
+/// `world mod period`, never negative.
+priv fn wrap_origin(world: i64, period: i64) -> i64 {
+    world - light2d.floor_div(world, period) * period
+}
+
+/// Records the frame into all of `dst`, which must have the renderer's format and display size.
+/// `lights` are analytic lights in window logical pixels. `g` must have the logical size.
+pub fn Radiance2DRenderer.render(mut r: Radiance2DRenderer, cmd: CmdHandle, dst: TextureHandle,
+    g: light2d.GBuffer2D, lights: [light2d.Light2D]) needs { Gpu } fails { GpuError } {
+    if g.width != r.width || g.height != r.height { fail .TextureCreationFailed }
+    let analytic = Light2DUniform.from_lights(lights)?
+    // Probes repeat every top-level spacing. Wrapping the origin keeps their indices exact as floats
+    // however far the window has scrolled.
+    let .Some(top) = r.plan.level(r.plan.cascade_count() - 1) else { fail .TextureCreationFailed }
+    let snap = r.plan.config.world_snap_px
+    r.plan.place(if snap { wrap_origin(g.origin_x, top.spacing) } else { 0 }, if snap { wrap_origin(g.origin_y, top.spacing) } else { 0 })
+
+    pack_gbuffer(g, mut r.staged)
+    Gpu.write_transfer_bytes(r.dev, r.staging, 0, r.staged, true)?
+    let plane = (g.len() * HDR_TEXEL).to_u32()
+    let copy = Gpu.begin_copy_pass(cmd)?
+    for i in 0..3 {
+        Gpu.upload_to_texture(copy, r.staging, plane * i.to_u32(), r.targets.gbuffer[i], 0, 0, r.width, r.height, true)
+    }
+    Gpu.end_copy_pass(copy)
+
+    let (source_sdf, occluder_sdf) = (r.targets.source_sdf, r.targets.occluder_sdf)
+    record_jfa(mut r, cmd, source_sdf, 0.0)?
+    record_jfa(mut r, cmd, occluder_sdf, 0.5)?
+    record_cascades(mut r, cmd)?
+
+    let (albedo, emissive, normals) = (r.targets.gbuffer[0], r.targets.gbuffer[1], r.targets.gbuffer[2])
+    let irradiance = final_irradiance(r)
+    let uniform = composite_uniform(r).to_bytes()
+    let (lighting, composite, scene) = (r.programs.lighting, r.programs.composite, r.targets.scene)
+    light2d_pass(mut r, cmd, lighting, scene, .DontCare, [albedo, emissive, normals, occluder_sdf, irradiance],
+        r.nearest, uniform, analytic.to_bytes())?
+    let bloom = record_bloom_2d(mut r, cmd, uniform)?
+    let output: [u8; 16] = [0; 16]
+    store_floats(mut output, 0, [encode_srgb_flag(r.format)])
+    // The composite reads scene texel centers, where linear and nearest filtering agree.
+    light2d_pass(mut r, cmd, composite, dst, .DontCare, [scene, bloom], r.linear, uniform, output)?
+}
+
+/// An intermediate image of the last frame that was submitted.
+@derive(Copy, Eq, Show)
+pub enum Light2DImage {
+    /// (signed distance, nearest opposite texel x, y, solid) for every occluder and emitter.
+    SourceSdf
+    /// The same for texels at least half opaque.
+    OccluderSdf
+    /// Irradiance after the last bounce.
+    Irradiance
+    /// Lit logical pixels before the upscale.
+    Scene
+}
+
+/// Diagnostic. Four floats per logical pixel, top row first. Waits for the GPU.
+pub fn Radiance2DRenderer.download(r: Radiance2DRenderer, image: Light2DImage) -> Vec<f32> needs { Gpu } fails { GpuError } {
+    let tex = match image {
+        .SourceSdf => r.targets.source_sdf
+        .OccluderSdf => r.targets.occluder_sdf
+        .Irradiance => final_irradiance(r)
+        .Scene => r.targets.scene
+    }
+    let cmd = Gpu.acquire_command_buffer(r.dev)?
+    let bytes = copy_and_read(r.dev, cmd, tex, r.width, r.height, HDR_TEXEL.to_u32())?
+    decode_rgba16f(bytes, r.width.to_u64() * r.height.to_u64())?
+}
+
+/// Appends a download of `tex` to `cmd`, submits it and waits. Cancels `cmd` if that fails early.
+priv fn copy_and_read(dev: DeviceHandle, cmd: CmdHandle, tex: TextureHandle, width: u32, height: u32, texel: u32)
+    -> Vec<u8> needs { Gpu } fails { GpuError } {
+    let size = width * height * texel
+    let (dst, copy) = try {
+        let dst = Gpu.create_transfer_buffer(dev, .Download, size)?
+        errdefer Gpu.release_transfer_buffer(dev, dst)
+        (dst, Gpu.begin_copy_pass(cmd)?)
+    } catch {
+        e => {
+            Gpu.cancel_command_buffer(cmd)?
+            fail e
+        }
+    }
+    defer Gpu.release_transfer_buffer(dev, dst)
+    Gpu.download_from_texture(copy, tex, 0, 0, width, height, dst, 0)
+    Gpu.end_copy_pass(copy)
+    submit_and_read(dev, cmd, dst, size)?
+}
+
+/// Diagnostic. Renders one frame offscreen and returns its pixels in the renderer's format.
+pub fn Radiance2DRenderer.capture(mut r: Radiance2DRenderer, g: light2d.GBuffer2D, lights: [light2d.Light2D])
+    -> Vec<u8> needs { Gpu } fails { GpuError } {
+    let dev = r.dev
+    let texel: u32 = if r.format == .Rgba16Float { 8 } else { 4 }
+    if r.display_width.to_u64() * r.display_height.to_u64() > std.u32.MAX.to_u64() / 8 { fail .TextureCreationFailed }
+    let target = Gpu.create_texture(dev, TextureDesc {
+        format: r.format, width: r.display_width, height: r.display_height
+        usage_sampler: false, usage_color_target: true, usage_depth_target: false
+    })?
+    defer Gpu.release_texture(dev, target)
+    let cmd = Gpu.acquire_command_buffer(dev)?
+    r.render(cmd, target, g, lights) catch {
+        e => {
+            Gpu.cancel_command_buffer(cmd)?
+            fail e
+        }
+    }
+    copy_and_read(dev, cmd, target, r.display_width, r.display_height, texel)?
+}

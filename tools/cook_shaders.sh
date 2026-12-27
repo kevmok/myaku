@@ -83,6 +83,9 @@ pub fn embedded_msl_shaders() -> CookedShaderSet {
     graphics_ids_msl(mut set.blobs)
     sota_msl(mut set.blobs)
     layer_probe_msl(mut set.blobs)
+    light2d_msl(mut set.blobs)
+    dqs_msl(mut set.blobs)
+    particle_soft_msl(mut set.blobs)
     set
 }
 
@@ -168,6 +171,45 @@ pub fn embedded_shipping_msl_shaders_sota3d() -> CookedShaderSet {
     CookedShaderSet { blobs: move blobs, compact_sota: true }
 }
 
+priv fn light2d_msl(mut blobs: Vec<Vec<u8>>) {
+    jfa_sdf2d_msl(mut blobs)
+    radiance_cascade2d_msl(mut blobs)
+    radiance_resolve2d_msl(mut blobs)
+    lighting2d_msl(mut blobs)
+    bloom_extract2d_msl(mut blobs)
+    composite2d_msl(mut blobs)
+}
+
+priv fn dqs_msl(mut blobs: Vec<Vec<u8>>) {
+    skinned_pbr3d_dqs_msl(mut blobs)
+    skinned3d_dqs_shadow_msl(mut blobs)
+    skinned_dqs_depth_cutout_msl(mut blobs)
+    outline_dqs_msl(mut blobs)
+}
+
+/// The stages of Radiance2DRenderer in SHADER_INDICES_RADIANCE_2D order.
+pub fn embedded_shipping_msl_shaders_radiance2d() -> CookedShaderSet {
+    let blobs: Vec<Vec<u8>> = []
+    fullscreen_msl(mut blobs)
+    post_downsample_msl(mut blobs)
+    post_upsample_msl(mut blobs)
+    light2d_msl(mut blobs)
+    CookedShaderSet { blobs: move blobs, entries: SHADER_INDICES_RADIANCE_2D.to_vec() }
+}
+
+/// Dual-quaternion counterparts of the skinned vertex stages, in SHADER_INDICES_DQS order.
+pub fn embedded_shipping_msl_shaders_dqs() -> CookedShaderSet {
+    let blobs: Vec<Vec<u8>> = []
+    dqs_msl(mut blobs)
+    CookedShaderSet { blobs: move blobs, entries: SHADER_INDICES_DQS.to_vec() }
+}
+
+pub fn embedded_shipping_msl_shaders_soft_particles() -> CookedShaderSet {
+    let blobs: Vec<Vec<u8>> = []
+    particle_soft_msl(mut blobs)
+    CookedShaderSet { blobs: move blobs, entries: SHADER_INDICES_SOFT_PARTICLES.to_vec() }
+}
+
 priv fn graphics_ids_msl(mut blobs: Vec<Vec<u8>>) {
     id_cutout_msl(mut blobs)
     skinned_id_cutout_msl(mut blobs)
@@ -197,7 +239,10 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
     pbr3d skinned_pbr3d:vert depth_cutout skinned_depth_cutout:vert fullscreen:vert sky:frag \
     post_bright:frag post_downsample:frag post_upsample:frag post_tonemap:frag ssao:frag \
     ssao_blur:frag particle id_cutout skinned_id_cutout:vert \
-    sky_view:frag pbr3d_instanced:vert morphology:frag outline depth_instanced:vert layer_probe:frag; do
+    sky_view:frag pbr3d_instanced:vert morphology:frag outline depth_instanced:vert layer_probe:frag \
+    jfa_sdf2d:frag radiance_cascade2d:frag radiance_resolve2d:frag lighting2d:frag bloom_extract2d:frag \
+    composite2d:frag skinned_pbr3d_dqs:vert skinned3d_dqs_shadow:vert skinned_dqs_depth_cutout:vert \
+    outline_dqs:vert particle_soft; do
     name=${program%%:*}
     exts="vert frag"
     if [[ $program == *:* ]]; then exts=${program#*:}; fi
@@ -226,6 +271,12 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
             post_tonemap.frag|ssao_blur.frag) samplers=2 ;;
             skinned_pbr3d.vert|skinned_depth_cutout.vert|skinned_id_cutout.vert|particle.vert) storage=1 ;;
             fullscreen.vert|particle.frag) uniforms=0 ;;
+            jfa_sdf2d.frag|radiance_resolve2d.frag) samplers=2 ;;
+            radiance_cascade2d.frag) samplers=5 ;;
+            lighting2d.frag) uniforms=2 samplers=5 ;;
+            composite2d.frag) uniforms=2 samplers=2 ;;
+            bloom_extract2d.frag|particle_soft.frag) samplers=1 ;;
+            skinned_pbr3d_dqs.vert|skinned_dqs_depth_cutout.vert|outline_dqs.vert|particle_soft.vert) storage=1 ;;
         esac
         # New stages always use the same validated SPIR-V route, even on a shadercross host.
         route=$cook
@@ -269,6 +320,15 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
                 object_id.vert|mesh3d_id.vert|shadow.vert|depth_cutout.vert|id_cutout.vert) layout="0 64" ;;
                 uniform_pattern.frag) layout="0 16 32 48 64" ;;
                 uniform_pattern.vert|batch2d_id.frag|shadow.frag|fullscreen.vert|particle.frag) layout="" ;;
+                jfa_sdf2d.frag) layout="0 16 32" ;;
+                radiance_cascade2d.frag|radiance_resolve2d.frag) layout="0 16 32 48 64 80 96 112" ;;
+                lighting2d.frag) layout="0 16 32 48 0 16 272 528 64 784" ;;
+                bloom_extract2d.frag) layout="0 16 32 48 64" ;;
+                composite2d.frag) layout="0 16 32 48 0 64 16" ;;
+                skinned_pbr3d_dqs.vert) layout="0 16 0 0 64 128 192 0 208" ;;
+                skinned3d_dqs_shadow.vert|skinned_dqs_depth_cutout.vert|outline_dqs.vert) layout="0 16 0 0 64 0 80" ;;
+                particle_soft.vert) layout="0 16 32 0 0 64 80 96 0 112" ;;
+                particle_soft.frag) layout="0 16 32 48" ;;
                 *) layout="0 16" ;;
             esac
             # Reflection lists field offsets first, then block sizes (0 for runtime arrays).

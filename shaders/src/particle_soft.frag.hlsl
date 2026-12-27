@@ -1,0 +1,30 @@
+Texture2D<float4> scene_depth : register(t0, space2);
+SamplerState scene_depth_samp : register(s0, space2);
+cbuffer SoftParticleFragUniform : register(b0, space3) {
+    // Projection z scale and offset, 1 for orthographic, then 0 ignores depth, 1 clips and 2 fades.
+    float4 depth;
+    float4 inv_screen;
+    // (emissive, additive, shape, 0).
+    float4 look;
+};
+
+float eye_distance(float z) {
+    return depth.z > 0.5 ? (depth.y - z) / depth.x : depth.y / (z + depth.x);
+}
+
+float4 fs_main(float4 pos : SV_Position, float2 local : TEXCOORD0, float4 color : TEXCOORD1,
+               float soft_fade : TEXCOORD2) : SV_Target0 {
+    float r = length(local);
+    float aa = max(fwidth(r), 0.01);
+    float glow = exp(-5.0 * r * r) * (1.0 - smoothstep(0.8, 1.0, r));
+    float spark = 1.0 - smoothstep(0.0, 1.0, abs(local.x) + abs(local.y));
+    float ring = 1.0 - smoothstep(0.05, 0.05 + aa, abs(r - 0.72));
+    float alpha = saturate(color.a * (look.z < 0.5 ? glow : (look.z < 1.5 ? spark : ring)));
+    if (depth.w > 0.5) {
+        float z = scene_depth.SampleLevel(scene_depth_samp, pos.xy * inv_screen.xy, 0).r;
+        float gap = eye_distance(z) - eye_distance(pos.z);
+        alpha *= depth.w > 1.5 && soft_fade > 0.0 ? saturate(gap / soft_fade) : step(0.0, gap);
+    }
+    // Premultiplied. Dropping the coverage turns the same blend additive.
+    return float4(color.rgb * look.x * alpha, alpha * (1.0 - look.y));
+}
