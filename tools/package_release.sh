@@ -79,6 +79,14 @@ fi
 if grep -E 'recipes/bloodshot|cook_bloodshot_glb|Bloodshot|Baku' "$scratch/strings"; then
     die "asset cooking tools in shipping executable"
 fi
+if grep -E 'myaku://artifacts|Mcp-Session-Id|server/discover|io\.modelcontextprotocol|codemode|myaku_mcp|forbidden_origin|forbidden_host|why_collapse|DiskArtifactStore|LiveMcpBridge|JailedPath|MyakuEngineHost|__myaku_dispatch|lua\.Vm|HttpMcpState|LoopbackHttp|jsonrpc|mcp_stdio' "$scratch/strings"; then
+    die "MCP/CodeMode/Lua/HTTP strings in shipping executable"
+fi
+nm "$player" > "$scratch/symbols"
+[[ -s "$scratch/symbols" ]] || die "nm returned no symbols for shipping executable"
+if grep -E '_blood\$(codemode|myaku_mcp|mcp([._]stdio)?|lua|jsonrpc|http)[_.]|(__lua_|lua__|http__|mcp__)|(DiskArtifactStore|LiveMcpBridge|JailedPath|MyakuEngineHost|HttpMcpState|LoopbackHttp|HttpMcpApp|LiveHttpMcpApp)' "$scratch/symbols"; then
+    die "MCP/CodeMode/Lua/HTTP symbols in shipping executable"
+fi
 
 cat > "$scratch/README.txt" <<'README'
 Myaku for macOS
