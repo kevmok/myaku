@@ -245,7 +245,7 @@ failure and start a fresh attempt. Never force a reload or overwrite a
 failed restore with an empty world. Plain `myaku dev .` starts the session
 over at tick zero.
 
-Blood 0.0.23 requires local path dependencies to share a workspace.
+Blood 0.0.25 requires local path dependencies to share a workspace.
 For a direct headless build of the default starter, stage real copies in a
 temporary directory. This leaves both checkouts untouched.
 
@@ -254,7 +254,7 @@ stage=$(mktemp -d)
 mkdir -p "$stage/game" "$stage/myaku/pkg"
 cp -R package.blood src "$stage/game/"
 cp -R ../myaku/pkg/core "$stage/myaku/pkg/"
-printf '%s\n' 'Workspace { toolchain: "0.0.23", members: ["game", "myaku/pkg/core"] }' > "$stage/workspace.blood"
+printf '%s\n' 'Workspace { toolchain: "0.0.25", members: ["game", "myaku/pkg/core"] }' > "$stage/workspace.blood"
 (cd "$stage" && blood run game_river_run.main)
 ```
 

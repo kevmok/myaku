@@ -164,7 +164,7 @@ Prebuilt macOS arm64 users do **not** need Blood unless they want to compile cus
 
 ### Prerequisites
 
-- [**Blood `0.0.23`**](https://github.com/anomalyco/blood/releases) (`blood --version`)
+- [**Blood `0.0.25`**](https://github.com/anomalyco/blood/releases) (`blood --version`)
 - **SDL3** (`brew install sdl3` on macOS)
 - **Clang 16+** (Xcode Command Line Tools on macOS)
 
