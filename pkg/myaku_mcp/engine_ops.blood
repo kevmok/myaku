@@ -1,0 +1,3968 @@
+// The engine behind the 42 `myaku.*` operations.
+//
+// One `EngineState` owns the live world, its checkpoints and the files a script has written. Every
+// operation is a pure function of that state and its arguments, apart from the four services
+// `MyakuEngineHost` asks for. `codemode` owns the transaction; this file owns what a rollback undoes.
+namespace myaku_mcp
+
+priv const SCENE_PATCH_TARGET: str = "__scene__"
+priv const MAX_STEP_TICKS: u64 = 100_000
+priv const MAX_TEMPORAL_TICKS: u64 = 20_000
+priv const MAX_CHECKPOINTS: u64 = 128
+/// `why_collapse` replays from a stored world. A new one is stored this often and two are kept, so a
+/// diagnosis covers at least this many of the newest ticks.
+priv const RUN_WINDOW_TICKS: u64 = 600
+priv const MAX_SCENE_BYTES: u64 = 16_777_216
+priv const MAX_ASSET_BYTES: u64 = 268_435_456
+priv const HASH_BASIS: u64 = 0xcbf2_9ce4_8422_2325
+priv const DEG_TO_RAD: f32 = 0.017453292
+
+/// How the bridge runs outside commands, and the seed worlds start from.
+pub struct EngineOptions {
+    pub seed: u64 = 1
+    /// Compiler that checks a module written by `language: "blood"`.
+    pub check_program: str = "blood"
+    pub check_args: Vec<str> = ["check"]
+    pub command_timeout_ns: u64 = 300_000_000_000
+    /// Builds and starts the replacement game when a dev session is open. With no candidate the
+    /// session checkpoint is verified in process instead.
+    pub reload_build: Option<std.sys.Command> = .None
+    pub reload_candidate: Option<std.sys.Command> = .None
+}
+
+/// The live world. At most one of the two holds one sandbox.
+priv struct World {
+    flat: Vec<lab.Sandbox2D> = []
+    solid: Vec<lab.Sandbox3D> = []
+}
+
+/// Solver settings a script changed. They are not part of a scene file.
+@derive(Copy, Eq)
+priv struct SolverTuning {
+    velocity_iterations: Option<u32> = .None
+    substeps: Option<u32> = .None
+}
+
+/// The input a replayed run used, so that part of it can be simulated again.
+priv struct RunTape {
+    flat: Option<lab.InputTape> = .None
+    solid: Option<lab.InputTape3D> = .None
+}
+
+priv struct RunOrigin {
+    step: u64
+    world: World
+}
+
+/// Steps since the scene loaded, was edited or was restored, with worlds to replay them from.
+priv struct RunHistory {
+    steps: u64 = 0
+    origins: Vec<RunOrigin> = []
+    tape: RunTape = RunTape {}
+}
+
+priv struct SceneSource {
+    path: str = ""
+    prefab_paths: Vec<str> = []
+}
+
+priv struct SavedState {
+    id: u64
+    state_hash: u64
+    world: World
+    history: RunHistory
+    source: SceneSource
+    tuning: SolverTuning
+    pristine: bool
+    revision: u64
+    seed: u64
+    rng: u64
+    next_write: u64
+}
+
+/// A file a script wrote, kept so that a rollback can put the old one back.
+priv struct DiskWrite {
+    seq: u64
+    path: str
+    previous: Option<Vec<u8>>
+    written_hash: u64
+}
+
+pub struct EngineState {
+    priv config: ServerConfig
+    priv options: EngineOptions
+    priv ops: Vec<codemode.OpSpec>
+    priv world: World = World {}
+    priv source: SceneSource = SceneSource {}
+    priv tuning: SolverTuning = SolverTuning {}
+    priv history: RunHistory = RunHistory {}
+    /// Whether the authored scene and the tick alone reproduce this world.
+    priv pristine: bool = true
+    priv revision: u64 = 0
+    priv seed: u64
+    priv rng: u64
+    priv saved: Vec<SavedState> = []
+    priv next_checkpoint: u64 = 1
+    priv writes: Vec<DiskWrite> = []
+    priv next_write: u64 = 1
+    priv generation: u64 = 0
+    priv default_tried: bool = false
+    priv default_error: Option<codemode.BridgeError> = .None
+}
+
+/// A handle to one engine session. Clone it with `share` and end each with `close`.
+pub linear struct EngineSession { priv state: std.sync.Shared<std.sync.Mutex<EngineState>> }
+
+pub fn EngineSession.new(config: ServerConfig) -> EngineSession {
+    EngineSession.with_options(config, EngineOptions {})
+}
+
+pub fn EngineSession.with_options(config: ServerConfig, options: EngineOptions) -> EngineSession {
+    let state = EngineState {
+        config: config.clone(), options: options.clone(), ops: codemode.all_ops()
+        seed: options.seed, rng: options.seed
+    }
+    EngineSession { state: std.sync.Shared.new_mutex(move state) }
+}
+
+pub fn EngineSession.share(s: EngineSession) -> EngineSession { EngineSession { state: s.state.share() } }
+
+pub fn EngineSession.close(move s: EngineSession) {
+    let EngineSession { state } = move s
+    std.sync.Shared.release_mutex(move state)
+}
+
+// Arguments and replies
+
+priv fn op_error(code: str, message: str) -> codemode.BridgeError {
+    codemode.BridgeError { code: code.clone(), message: message.clone() }
+}
+
+priv fn hinted_error(code: str, message: str, hint: str) -> codemode.BridgeError {
+    codemode.BridgeError { code: code.clone(), message: message.clone(), hint: hint.clone() }
+}
+
+priv fn quoted(raw: str) -> str { "'${codemode.sanitize_untrusted_field("", raw, 200)}'" }
+
+priv fn reply_of(move value: codemode.CodeValue) -> codemode.BridgeReply { codemode.BridgeReply { value: move value } }
+
+/// A number Lua can hold; a value that is not finite becomes nil.
+priv fn number(x: f32) -> codemode.CodeValue { number64(x.to_f64()) }
+
+priv fn number64(x: f64) -> codemode.CodeValue { if std.f64.is_finite(x) { .Float(x) } else { .Null } }
+
+priv fn text(s: str) -> codemode.CodeValue { .Str(s.clone()) }
+
+priv fn text_or_null(s: Option<str>) -> codemode.CodeValue {
+    match s {
+        .Some(t) => .Str(t.clone())
+        .None => .Null
+    }
+}
+
+priv fn text_list(xs: [str]) -> codemode.CodeValue { codemode.arr([text(x) for x in xs]) }
+
+priv fn vec_value(x: f32, y: f32, z: f32) -> codemode.CodeValue {
+    codemode.obj([("x", number(x)), ("y", number(y)), ("z", number(z))])
+}
+
+priv fn vec3_value(v: math.Vec3) -> codemode.CodeValue { vec_value(v.x, v.y, v.z) }
+
+priv fn check_value(c: core.EvidenceCheck) -> codemode.CodeValue {
+    codemode.obj([
+        ("level", text(c.level.label())), ("status", text(c.status.label()))
+        ("subject", text(c.subject)), ("detail", text(c.detail))
+    ])
+}
+
+priv fn check_values(checks: [core.EvidenceCheck]) -> codemode.CodeValue { codemode.arr([check_value(c) for c in checks]) }
+
+priv fn all_pass(checks: [core.EvidenceCheck]) -> bool {
+    for c in checks {
+        if c.status == .Fail { return false }
+    }
+    true
+}
+
+priv fn diff_values(changes: [author.SceneDiffEntry]) -> codemode.CodeValue {
+    codemode.arr([
+        codemode.obj([("path", text(c.path)), ("before", text(c.before)), ("after", text(c.after))]) for c in changes
+    ])
+}
+
+priv fn arg_at(args: codemode.CodeValue, i: u64) -> codemode.CodeValue {
+    match args.as_array() {
+        .Some(items) => if i < items.len() { items[i].clone() } else { .Null }
+        .None => .Null
+    }
+}
+
+priv fn arg_str(args: codemode.CodeValue, i: u64, name: str, code: str) -> str fails { codemode.BridgeError } {
+    match arg_at(args, i) {
+        .Str(s) => s.clone()
+        _ => fail op_error(code, "argument ${i + 1} ($name) must be a string")
+    }
+}
+
+priv fn has_name(names: [str], wanted: str) -> bool {
+    for n in names {
+        if n == wanted { return true }
+    }
+    false
+}
+
+/// The options table at position `i`. A key outside `known` fails, so that a misspelt option is not
+/// silently ignored.
+priv fn arg_opts(args: codemode.CodeValue, i: u64, known: [str], code: str) -> codemode.CodeValue fails { codemode.BridgeError } {
+    match arg_at(args, i) {
+        .Null => codemode.obj([])
+        .Object(pairs) => {
+            for p in pairs {
+                if !has_name(known, p.0) {
+                    fail op_error(code, "option ${quoted(p.0)} is not one of ${std.text.join([k.clone() for k in known], ", ")}")
+                }
+            }
+            .Object(pairs.clone())
+        }
+        .Array(items) if items.is_empty() => codemode.obj([])
+        _ => fail op_error(code, "argument ${i + 1} must be a table of options")
+    }
+}
+
+priv fn is_missing(v: codemode.CodeValue, key: str) -> bool {
+    match v.get_field(key) {
+        .None => true
+        .Some(x) => x is .Null
+    }
+}
+
+priv fn opt_u64(opts: codemode.CodeValue, key: str, fallback: u64, lo: u64, hi: u64, code: str) -> u64 fails { codemode.BridgeError } {
+    if is_missing(opts, key) { return fallback }
+    let n = whole_number(opts, key) ?? (hi + 1)
+    if n < lo || n > hi { fail op_error(code, "$key must be a whole number from $lo to $hi") }
+    n
+}
+
+priv fn field_of(v: codemode.CodeValue, key: str) -> codemode.CodeValue {
+    let .Some(x) = v.get_field(key) else { return .Null }
+    x.to_owned()
+}
+
+/// A whole number, including one Lua holds as a float such as `120.0`.
+priv fn whole_number(opts: codemode.CodeValue, key: str) -> Option<u64> {
+    if opts.get_u64(key) is .Some(n) { return .Some(n) }
+    match opts.get_f64(key) {
+        .Some(x) => whole_f64(x)
+        .None => .None
+    }
+}
+
+priv fn whole_f64(x: f64) -> Option<u64> {
+    if std.f64.is_finite(x) && x >= 0.0 && x <= 9_007_199_254_740_992.0 && std.f64.floor(x) == x { .Some(x.to_u64()) } else { .None }
+}
+
+priv fn opt_f32(opts: codemode.CodeValue, key: str, fallback: f32, code: str) -> f32 fails { codemode.BridgeError } {
+    if is_missing(opts, key) { return fallback }
+    let x = (opts.get_f64(key) ?? std.f64.NAN).to_f32()
+    if !std.f32.is_finite(x) { fail op_error(code, "$key must be a finite number") }
+    x
+}
+
+priv fn opt_bool(opts: codemode.CodeValue, key: str, fallback: bool, code: str) -> bool fails { codemode.BridgeError } {
+    if is_missing(opts, key) { return fallback }
+    match opts.get_bool(key) {
+        .Some(b) => b
+        .None => fail op_error(code, "$key must be true or false")
+    }
+}
+
+priv fn opt_str(opts: codemode.CodeValue, key: str, code: str) -> Option<str> fails { codemode.BridgeError } {
+    if is_missing(opts, key) { return .None }
+    match opts.get_str(key) {
+        .Some(s) => .Some(s)
+        .None => fail op_error(code, "$key must be a string")
+    }
+}
+
+/// `{ x, y, z }` or `{ 1, 2, 3 }`; `z` may be left out in a 2D scene.
+priv fn read_point(v: codemode.CodeValue) -> Option<math.Vec3> {
+    let parts: Vec<f64> = []
+    match v {
+        .Object(_) => {
+            parts.push(v.get_f64("x")?)
+            parts.push(v.get_f64("y")?)
+            parts.push(if is_missing(v, "z") { 0.0 } else { v.get_f64("z")? })
+        }
+        .Array(items) => {
+            if items.len() < 2 || items.len() > 3 { return .None }
+            for item in items {
+                match item {
+                    .Int(n) => parts.push(n.to_f64())
+                    .Float(x) => parts.push(x)
+                    _ => return .None
+                }
+            }
+            if parts.len() == 2 { parts.push(0.0) }
+        }
+        _ => return .None
+    }
+    let p = math.Vec3.new(parts[0].to_f32(), parts[1].to_f32(), parts[2].to_f32())
+    if std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && std.f32.is_finite(p.z) { .Some(p) } else { .None }
+}
+
+priv fn opt_point(opts: codemode.CodeValue, key: str, code: str) -> Option<math.Vec3> fails { codemode.BridgeError } {
+    if is_missing(opts, key) { return .None }
+    let .Some(field) = opts.get_field(key) else { return .None }
+    let .Some(p) = read_point(field) else { fail op_error(code, "$key must be { x, y, z } with finite numbers") }
+    .Some(p)
+}
+
+// Worlds
+
+/// Multiplies as FNV does, on the ring of 64-bit numbers.
+@overflow(wrap)
+priv fn hash_u64(h: u64, v: u64) -> u64 { (h ^ v) * 0x0100_0000_01B3 }
+
+priv fn hash_text(h: u64, s: str) -> u64 { hash_u64(hash_u64(h, s.len()), std.hash.fnv1a(s)) }
+
+priv fn World.is_loaded(w: World) -> bool { !w.flat.is_empty() || !w.solid.is_empty() }
+
+priv fn World.is_3d(w: World) -> bool { !w.solid.is_empty() }
+
+priv fn World.dimension(w: World) -> str { if w.is_3d() { "3d" } else if w.is_loaded() { "2d" } else { "none" } }
+
+priv fn World.duplicate(w: World) -> World {
+    World { flat: [sb.clone_checkpoint() for sb in w.flat], solid: [sb.clone_checkpoint() for sb in w.solid] }
+}
+
+priv fn World.tick(w: World) -> u64 {
+    for sb in w.solid { return sb.tick_count }
+    for sb in w.flat { return sb.tick_count }
+    0
+}
+
+priv fn World.tick_rate(w: World) -> u32 {
+    for sb in w.solid { return sb.session.authored.tick_rate }
+    for sb in w.flat { return sb.session.authored.tick_rate }
+    60
+}
+
+priv fn World.state_hash(w: World) -> u64 {
+    for sb in w.solid { return hash_text(sb.state_hash(), std.json.encode(sb.session.authored)) }
+    for sb in w.flat { return hash_text(sb.state_hash(), std.json.encode(sb.session.authored)) }
+    0
+}
+
+priv fn World.scene_name(w: World) -> str {
+    for sb in w.solid { return sb.session.authored.name.clone() }
+    for sb in w.flat { return sb.session.authored.name.clone() }
+    ""
+}
+
+priv fn World.scene_json(w: World) -> str {
+    for sb in w.solid { return sb.session.authored.encode_pretty() }
+    for sb in w.flat { return sb.session.authored.encode_pretty() }
+    ""
+}
+
+/// Authored entities in file order, including scenery without a body.
+priv fn World.entity_names(w: World) -> Vec<str> {
+    for sb in w.solid { return [e.id.clone() for e in sb.session.authored.entities] }
+    for sb in w.flat { return [e.id.clone() for e in sb.session.authored.entities] }
+    []
+}
+
+priv fn World.name_of(w: World, id: core.EntityId) -> str {
+    for sb in w.solid { return sb.entity_name(id) ?? "${id.slot}:${id.gen}" }
+    for sb in w.flat { return sb.entity_name(id) ?? "${id.slot}:${id.gen}" }
+    ""
+}
+
+/// Dynamic bodies that are not asleep.
+priv fn World.awake_count(w: World) -> u64 {
+    let n: u64 = 0
+    for sb in w.solid {
+        for id in sb.physics.body_ids() {
+            if sb.physics.body(id) is .Some(b) && b.kind == .Dynamic && !b.sleeping { n += 1 }
+        }
+    }
+    for sb in w.flat {
+        for id in sb.physics.body_ids() {
+            if sb.physics.body(id) is .Some(b) && b.kind == .Dynamic && !b.sleeping { n += 1 }
+        }
+    }
+    n
+}
+
+/// Where an entity is now and how fast it moves. Scenery reports its authored place.
+@derive(Copy)
+priv struct Placed {
+    position: math.Vec3
+    rotation: math.Quat
+    velocity: math.Vec3 = math.Vec3 {}
+    spin: math.Vec3 = math.Vec3 {}
+    mass: f32
+    awake: bool = false
+}
+
+priv fn placed_3d(sb: lab.Sandbox3D, r: author.ResolvedEntity3D) -> Placed {
+    match sb.body_of(r.id) {
+        .Some(b) => Placed {
+            position: b.pose.position, rotation: b.pose.rotation, velocity: b.velocity, spin: b.angular_velocity
+            mass: b.mass, awake: b.kind == .Dynamic && !b.sleeping
+        }
+        .None => Placed { position: math.Vec3.new(r.x, r.y, r.z), rotation: math.Quat { x: r.qx, y: r.qy, z: r.qz, w: r.qw }, mass: r.mass }
+    }
+}
+
+priv fn turn_about_z(angle: f32) -> math.Quat { math.Quat { z: std.f32.sin(angle * 0.5), w: std.f32.cos(angle * 0.5) } }
+
+priv fn placed_2d(sb: lab.Sandbox2D, e: author.EntityDef2D) -> Placed {
+    match sb.body_of(e.id) {
+        .Some(b) => Placed {
+            position: math.Vec3.new(b.pose.x, b.pose.y, 0.0), rotation: turn_about_z(b.pose.angle)
+            velocity: math.Vec3.new(b.vel_x, b.vel_y, 0.0), spin: math.Vec3.new(0.0, 0.0, b.ang_vel)
+            mass: b.mass, awake: b.kind == .Dynamic && !b.sleeping
+        }
+        .None => Placed { position: math.Vec3.new(e.x, e.y, 0.0), rotation: turn_about_z(e.angle), mass: e.mass }
+    }
+}
+
+/// Every authored entity with where it is, in file order.
+priv fn World.placements(w: World) -> Vec<(str, Placed)> {
+    let out: Vec<(str, Placed)> = []
+    for sb in w.solid {
+        for e in sb.session.authored.entities {
+            if sb.resolved_of(e.id) is .Some(r) { out.push((e.id.clone(), placed_3d(sb, r))) }
+        }
+    }
+    for sb in w.flat {
+        for e in sb.session.authored.entities { out.push((e.id.clone(), placed_2d(sb, e))) }
+    }
+    out
+}
+
+priv fn apply_tuning(mut w: World, t: SolverTuning) {
+    for sb in mut w.solid {
+        let c = sb.physics.config()
+        let next = phys3.WorldConfig3D { velocity_iterations: t.velocity_iterations ?? c.velocity_iterations, substeps: t.substeps ?? c.substeps, ..c }
+        if next.velocity_iterations != c.velocity_iterations || next.substeps != c.substeps { sb.physics.set_config(next) }
+    }
+    for sb in mut w.flat {
+        let c = sb.physics.config()
+        let next = phys2.WorldConfig2D { velocity_iterations: t.velocity_iterations ?? c.velocity_iterations, substeps: t.substeps ?? c.substeps, ..c }
+        if next.velocity_iterations != c.velocity_iterations || next.substeps != c.substeps { sb.physics.set_config(next) }
+    }
+}
+
+priv fn sandbox_detail(e: lab.SandboxError) -> str {
+    match e {
+        .Author(a) => author_detail(a)
+        .Physics { reason } => reason.clone()
+        .UnknownEntity { id } => "no entity ${quoted(id)}"
+        .InvalidSystem { name } => "no system ${quoted(name)}"
+    }
+}
+
+priv fn author_detail(e: author.Error) -> str {
+    match e {
+        .ParseFailed { detail } => detail.clone()
+        .InvalidScene { detail } => detail.clone()
+        .InvalidPatch { detail } => detail.clone()
+        .UnknownEntity { id } => "no entity ${quoted(id)}"
+        .DuplicateEntity { id } => "two entities are called ${quoted(id)}"
+        .RevisionConflict { expected, actual } => "expected revision $expected, got $actual"
+        .NothingToUndo => "nothing to undo"
+        .NothingToRedo => "nothing to redo"
+        .UnknownField { entity_id, field } => "entity ${quoted(entity_id)} has no field ${quoted(field)}"
+    }
+}
+
+/// Gives bodies the velocities a scene schedules for this tick. The renderer's own runner does the
+/// same, so a diorama topples here as it does on screen.
+priv fn apply_strikes(mut sb: lab.Sandbox3D) {
+    let .Some(p) = sb.session.authored.presentation else { return }
+    let due = [s.clone() for s in p.impulse_strikes if s.tick == sb.tick_count]
+    for s in due {
+        if sb.name_to_entity.lookup(s.entity_id) is .Some(id) && sb.physics.body(id) is .Some(body) {
+            let _ = sb.physics.set_velocity(id, math.Vec3.new(s.vx, s.vy, s.vz), body.angular_velocity)
+        }
+    }
+}
+
+/// Advances one tick and returns how many physics events it emitted. `step` counts from the start of
+/// the run and picks the tape's input.
+priv fn advance(mut w: World, tape: RunTape, step: u64) -> u64 fails { lab.SandboxError } {
+    let events: u64 = 0
+    for sb in mut w.solid {
+        apply_strikes(mut sb)
+        match tape.solid {
+            .Some(t) if step < t.total_ticks => step_tape_3d(mut sb, t, step)?
+            _ => sb.step_tick_forced(core.InputFrame.empty(sb.tick_count, core.SeatId.local()), false)
+        }
+        events += sb.physics.events().len
+    }
+    for sb in mut w.flat {
+        match tape.flat {
+            .Some(t) if step < t.total_ticks => {
+                let (input, x, y) = lab.tape_input_for_tick(t, step)
+                let _ = sb.step_tick(input, x, y, false)
+            }
+            _ => {
+                let _ = sb.step_tick_forced(core.InputFrame.empty(sb.tick_count, core.SeatId.local()), 0.0, 0.0, false)
+            }
+        }
+        events += sb.physics.events().len
+    }
+    events
+}
+
+priv fn action_tick(a: lab.TapeAction3D) -> u64 {
+    match a {
+        .Input { tick, .. } => tick
+        .SelectEntity { tick, .. } => tick
+        .CycleSurface { tick, .. } => tick
+        .SetCameraMode { tick, .. } => tick
+        .SetInteractionMode { tick, .. } => tick
+        .Undo { tick } => tick
+        .Redo { tick } => tick
+        .PatchEntity { tick, .. } => tick
+    }
+}
+
+/// One tick of a 3D tape, with the same meaning as `lab.replay_sandbox3d`.
+priv fn step_tape_3d(mut sb: lab.Sandbox3D, tape: lab.InputTape3D, tick: u64) fails { lab.SandboxError } {
+    let input = core.InputFrame.empty(tick, core.SeatId.local())
+    input.sequence = (tick & 0xFFFF_FFFF).to_u32()
+    let ui_consumed = false
+    for action in tape.actions {
+        if action_tick(action) != tick { continue }
+        match action {
+            .Input { seat, move_x, move_y, pointer_x, pointer_y, pointer_held, pointer_pressed, pointer_released, wheel_y, action_pause, action_reset, action_speed_up, action_speed_down, ui_consumed_pointer, .. } => {
+                input.seat = core.SeatId { raw: seat }
+                input.move_x = move_x
+                input.move_y = move_y
+                input.pointer_x = pointer_x
+                input.pointer_y = pointer_y
+                input.pointer_held = pointer_held
+                input.pointer_pressed = pointer_pressed
+                input.pointer_released = pointer_released
+                input.pointer_down = ((pointer_held | pointer_pressed) & core.MOUSE_LEFT) != 0
+                input.wheel_y = wheel_y
+                input.action_pause = action_pause
+                input.action_reset = action_reset
+                input.action_speed_up = action_speed_up
+                input.action_speed_down = action_speed_down
+                ui_consumed = ui_consumed_pointer
+            }
+            .SelectEntity { entity, .. } => sb.selected_entity = .Some(entity.clone())
+            .CycleSurface { entity, .. } => {
+                let selected = sb.selected_entity.clone()
+                sb.selected_entity = .Some(entity.clone())
+                let _ = sb.apply_inspector_command(.CycleSurface)
+                sb.selected_entity = selected
+            }
+            .SetCameraMode { mode, .. } => {
+                let _ = sb.apply_inspector_command(.SetCameraMode { mode: if mode == "fly" { .Fly } else { .Orbit } })
+            }
+            .SetInteractionMode { mode, .. } => {
+                let _ = sb.apply_inspector_command(.SetInteractionMode { mode: if mode == "gizmo" { .GizmoTranslate } else { .Grab } })
+            }
+            .Undo { .. } => {
+                let _ = sb.apply_inspector_command(.Undo)
+            }
+            .Redo { .. } => {
+                let _ = sb.apply_inspector_command(.Redo)
+            }
+            .PatchEntity { entity, patch_json, .. } => {
+                let patch = author.EntityPatch3D.decode(patch_json) catch { e => fail .Author(e) }
+                let base = sb.session.revision
+                let _ = sb.apply_author_edit(base, .PatchEntity { id: entity.clone(), patch }, false)?
+            }
+        }
+    }
+    sb.step_tick(input, ui_consumed)
+}
+
+priv fn RunOrigin.duplicate(o: RunOrigin) -> RunOrigin { RunOrigin { step: o.step, world: o.world.duplicate() } }
+
+priv fn RunHistory.duplicate(h: RunHistory) -> RunHistory {
+    RunHistory {
+        steps: h.steps, origins: [o.duplicate() for o in h.origins], tape: h.tape.clone()
+    }
+}
+
+priv fn note_origin(mut h: RunHistory, w: World) {
+    if !h.origins.is_empty() && h.steps - h.origins[h.origins.len() - 1].step < RUN_WINDOW_TICKS { return }
+    h.origins.push(RunOrigin { step: h.steps, world: w.duplicate() })
+    if h.origins.len() > 2 {
+        let oldest = h.origins[0].step
+        h.origins.retain({ o => o.step != oldest })
+    }
+}
+
+priv fn engine_hash(st: EngineState) -> u64 {
+    let h = hash_text(hash_u64(HASH_BASIS, st.world.state_hash()), st.source.path)
+    h = hash_u64(hash_u64(h, st.seed), st.rng)
+    h = hash_u64(h, (st.tuning.velocity_iterations ?? 0).to_u64())
+    hash_u64(h, (st.tuning.substeps ?? 0).to_u64())
+}
+
+/// The same hash for a saved world, which `sim.compare` and `restore` rely on.
+priv fn hash_string(h: u64) -> codemode.CodeValue { .Str("$h") }
+
+// Scene files
+
+/// A scene read from disk and built, not yet live.
+priv struct LoadedScene {
+    world: World
+    source: SceneSource
+}
+
+priv fn path_error(e: ArtifactError) -> codemode.BridgeError {
+    match e {
+        .PathViolation { detail } => op_error("invalid_path", detail)
+        .Io { detail } => op_error("invalid_path", detail)
+        .InvalidId { detail } => op_error("invalid_path", detail)
+        .NotFound { id } => op_error("invalid_path", "nothing at ${quoted(id)}")
+        .TooLarge { size_bytes, max_bytes } => op_error("invalid_path", "$size_bytes bytes, above the limit of $max_bytes")
+    }
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn read_file(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { ArtifactError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, max) catch { e => fail artifact_io(e) }
+    bytes.view_of().to_vec()
+}
+
+priv fn read_text_file(path: str, max: u64) -> str needs { std.sys.Fs } fails { ArtifactError } {
+    let bytes = read_file(path, max)?
+    let s = std.bytes.to_str(bytes) catch { _ => fail .Io { detail: "$path: not UTF-8 text" } }
+    s.clone()
+}
+
+/// Only a 3D scene has gravity along z.
+priv fn looks_3d(json: str) -> bool { json.contains("\"gravity_z\"") }
+
+priv fn load_scene_file(root: str, raw_path: str, seed: u64) -> LoadedScene needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let (rel, abs) = canonicalize_within_root(root, raw_path) catch { e => fail path_error(e) }
+    if rel.extension() != .Some("json") { fail op_error("invalid_path", "${quoted(raw_path)} is not a .json scene") }
+    let json = read_text_file(abs, MAX_SCENE_BYTES) catch { e => fail path_error(e) }
+    let path = rel.as_str().to_owned()
+    if !looks_3d(json) {
+        let scene = author.Scene2D.parse(json) catch { e => fail op_error("scene_invalid", "$path: ${author_detail(e)}") }
+        let sb = lab.Sandbox2D.from_scene(move scene, seed, true) catch { e => fail op_error("scene_invalid", "$path: ${sandbox_detail(e)}") }
+        return LoadedScene { world: World { flat: [move sb] }, source: SceneSource { path } }
+    }
+    let base = surface.Registry.default_catalog()
+    let scene = author.Scene3D.decode(json) catch { e => fail op_error("scene_invalid", "$path: ${author_detail(e)}") }
+    let effective = scene.effective_surfaces(base) catch { e => fail op_error("scene_invalid", "$path: ${author_detail(e)}") }
+    let (prefabs, prefab_paths) = load_prefabs(root, path, effective)?
+    scene.validate(prefabs, base) catch { e => fail op_error("scene_invalid", "$path: ${author_detail(e)}") }
+    let sb = lab.Sandbox3D.from_scene(move scene, move prefabs, move base, seed, true) catch {
+        e => fail op_error("scene_invalid", "$path: ${sandbox_detail(e)}")
+    }
+    LoadedScene { world: World { solid: [move sb] }, source: SceneSource { path, prefab_paths } }
+}
+
+/// Every prefab in the `prefabs/` directory beside the scene's own, or the workspace's.
+priv fn load_prefabs(root: str, scene_path: str, surfaces: surface.Registry) -> (author.PrefabLibrary, Vec<str>) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let project = std.path.parent(std.path.parent(scene_path) ?? "") ?? ""
+    let dir = if project.is_empty() || project == "." { "prefabs" } else { std.path.join(project, "prefabs") }
+    let (_, abs) = canonicalize_within_root(root, dir) catch { e => fail path_error(e) }
+    if !file_exists(abs) {
+        dir = "prefabs"
+        let (_, shared) = canonicalize_within_root(root, dir) catch { e => fail path_error(e) }
+        if !file_exists(shared) { return (author.PrefabLibrary.new(), []) }
+        abs = shared
+    }
+    let entries = std.sys.Fs.list(abs) catch { e => fail op_error("scene_invalid", io_detail(e)) }
+    let names = [e.name.clone() for e in entries if e.name.ends_with(".json")]
+    names.sort()
+    let texts: Vec<str> = []
+    let paths: Vec<str> = []
+    for name in names {
+        let rel = "$dir/$name"
+        let (_, file) = canonicalize_within_root(root, rel) catch { e => fail path_error(e) }
+        texts.push(read_text_file(file, MAX_SCENE_BYTES) catch { e => fail path_error(e) })
+        paths.push(rel)
+    }
+    let library = author.PrefabLibrary.parse(texts, surfaces) catch { e => fail op_error("scene_invalid", "$dir: ${author_detail(e)}") }
+    (library, paths)
+}
+
+priv fn reset_history(mut st: EngineState) { st.history = RunHistory {} }
+
+priv fn install_scene(mut st: EngineState, move loaded: LoadedScene) {
+    let LoadedScene { world, source } = move loaded
+    st.world = move world
+    st.source = source
+    st.tuning = SolverTuning {}
+    st.pristine = true
+    st.revision += 1
+    st.rng = st.seed
+    reset_history(mut st)
+}
+
+/// Loads the configured scene the first time anything needs a world.
+priv fn ensure_default_scene(mut st: EngineState) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    if st.world.is_loaded() || st.default_tried { return }
+    let .Some(path) = st.config.default_scene.clone() else { return }
+    let loaded = load_scene_file(st.config.workspace_root, path, st.seed)?
+    st.default_tried = true
+    install_scene(mut st, move loaded)
+}
+
+/// For calls that cannot report a failure. The next operation tries again and reports it.
+priv fn try_default_scene(mut st: EngineState) needs { std.sys.Fs } {
+    ensure_default_scene(mut st) catch { e => st.default_error = .Some(e) }
+}
+
+priv fn require_world(st: EngineState) fails { codemode.BridgeError } {
+    if st.world.is_loaded() { return }
+    if st.default_error is .Some(e) { fail op_error("no_scene", "the default scene did not load: ${e.message}") }
+    fail op_error("no_scene", "no scene is loaded")
+}
+
+// myaku.scene
+
+priv fn scene_load(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let path = arg_str(args, 0, "path", "invalid_path")?
+    let loaded = load_scene_file(st.config.workspace_root, path, st.seed)?
+    st.default_tried = true
+    install_scene(mut st, move loaded)
+    let hash = engine_hash(st)
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("path", text(st.source.path)), ("name", text(st.world.scene_name())), ("dimension", text(st.world.dimension()))
+            ("tick_rate", .Int(st.world.tick_rate().to_i64())), ("tick", codemode.unsigned_value(0))
+            ("entity_count", .Int(st.world.entity_names().len().to_i64()))
+            ("revision", codemode.unsigned_value(st.revision)), ("state_hash", hash_string(hash)), ("hash", hash_string(hash))
+        ])
+        mutated: true
+    }
+}
+
+priv fn scene_entities(st: EngineState) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    require_world(st)?
+    let rows: Vec<codemode.CodeValue> = []
+    for sb in st.world.solid {
+        for e in sb.session.authored.entities {
+            let .Some(r) = sb.resolved_of(e.id) else { continue }
+            let at = placed_3d(sb, r).position
+            rows.push(codemode.obj([
+                ("id", text(e.id)), ("kind", text(r.kind)), ("shape", text(r.shape)), ("surface_id", text(r.surface.id))
+                ("x", number(at.x)), ("y", number(at.y)), ("z", number(at.z)), ("visual_only", .Bool(r.visual_only))
+            ]))
+        }
+    }
+    for sb in st.world.flat {
+        for e in sb.session.authored.entities {
+            let at = placed_2d(sb, e).position
+            rows.push(codemode.obj([
+                ("id", text(e.id)), ("kind", text(e.kind)), ("shape", text(e.shape)), ("surface_id", text(e.surface))
+                ("x", number(at.x)), ("y", number(at.y)), ("z", number(0.0)), ("visual_only", .Bool(e.is_visual_only()))
+            ]))
+        }
+    }
+    reply_of(codemode.arr(move rows))
+}
+
+priv fn edit_distance(a: str, b: str) -> u64 {
+    let row = [j for j in 0..b.len() + 1]
+    for i in 0..a.len() {
+        let diagonal = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let substitute = diagonal + (if a.byte(i) == b.byte(j) { 0 } else { 1 })
+            diagonal = row[j + 1]
+            row[j + 1] = std.num.min(substitute, std.num.min(row[j], row[j + 1]) + 1)
+        }
+    }
+    row[b.len()]
+}
+
+priv fn nearest_name(names: [str], wanted: str) -> Option<str> {
+    let best: Option<str> = .None
+    let score = std.num.max(wanted.len() / 2, 3)
+    let lower = std.text.lower(wanted)
+    for n in names {
+        let d = if n.len() > 256 || wanted.len() > 256 { continue } else { edit_distance(lower, std.text.lower(n)) }
+        if d < score || (best.is_none() && !wanted.is_empty() && n.contains(wanted)) {
+            best = .Some(n.clone())
+            score = std.num.min(d, score)
+        }
+    }
+    best
+}
+
+priv fn unknown_entity(st: EngineState, id: str) -> codemode.BridgeError {
+    let hint = match nearest_name(st.world.entity_names(), id) {
+        .Some(near) => "The nearest id is '$near'. myaku.scene.entities() lists them all."
+        .None => "myaku.scene.entities() lists every id."
+    }
+    hinted_error("unknown_entity", "no entity is called ${quoted(id)}", hint)
+}
+
+priv fn World.has_entity(w: World, id: str) -> bool {
+    for sb in w.solid { return sb.session.authored.entity_index(id).is_some() }
+    for sb in w.flat { return sb.session.authored.entity_index(id).is_some() }
+    false
+}
+
+priv fn field_row(field: str, move value: codemode.CodeValue, source: str, prefab_default: Option<str>) -> codemode.CodeValue {
+    codemode.obj([("field", text(field)), ("value", move value), ("source", text(source)), ("prefab_default", text_or_null(prefab_default))])
+}
+
+priv fn inspect_value(id: str, kind: str, shape: str, p: Placed, move fields: Vec<codemode.CodeValue>) -> codemode.CodeValue {
+    let q = p.rotation
+    codemode.obj([
+        ("id", text(id)), ("kind", text(kind)), ("shape", text(shape)), ("position", vec3_value(p.position))
+        ("rotation", codemode.obj([("x", number(q.x)), ("y", number(q.y)), ("z", number(q.z)), ("w", number(q.w))]))
+        ("velocity", vec3_value(p.velocity)), ("angular_velocity", vec3_value(p.spin))
+        ("mass", number(p.mass)), ("awake", .Bool(p.awake)), ("fields", codemode.arr(move fields))
+    ])
+}
+
+priv fn scene_inspect(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    require_world(st)?
+    let id = arg_str(args, 0, "id", "unknown_entity")?
+    let fields: Vec<codemode.CodeValue> = []
+    for sb in st.world.solid {
+        let .Some(r) = sb.resolved_of(id) else { continue }
+        for field in author.EXPLAIN_FIELDS {
+            let x = sb.session.explain(id, field) catch { e => fail op_error("engine_error", author_detail(e)) }
+            fields.push(field_row(field, text(x.value), x.provenance_label(), x.prefab_default))
+        }
+        return reply_of(inspect_value(id, r.kind, r.shape, placed_3d(sb, r), move fields))
+    }
+    for sb in st.world.flat {
+        let .Some(e) = sb.session.authored.find_entity(id) else { continue }
+        for (field, value) in [
+            ("kind", e.kind.clone()), ("shape", e.shape.clone()), ("surface", e.surface.clone()), ("mass", "${e.mass}")
+            ("friction", "${e.friction}"), ("restitution", "${e.restitution}"), ("half_w", "${e.half_w}"), ("half_h", "${e.half_h}")
+            ("radius", "${e.radius}"), ("x", "${e.x}"), ("y", "${e.y}"), ("angle", "${e.angle}"), ("color_hex", e.color_hex.clone())
+        ] {
+            fields.push(field_row(field, text(value), "authored", .None))
+        }
+        return reply_of(inspect_value(id, e.kind, e.shape, placed_2d(sb, e), move fields))
+    }
+    fail unknown_entity(st, id)
+}
+
+/// One change to the authored scene that also reaches the running world.
+priv enum SceneEdit {
+    Fields { id: str, fields: codemode.CodeValue }
+    Light(codemode.CodeValue)
+    Presentation(codemode.CodeValue)
+}
+
+priv const GLOBAL_FIELDS_3D: str = "gravity_x, gravity_y, gravity_z, tick_rate, sun_dir_x, sun_dir_y, sun_dir_z, sun_intensity, camera_target_x, camera_target_y, camera_target_z, camera_yaw, camera_pitch, camera_distance"
+priv const GLOBAL_FIELDS_2D: str = "gravity_x, gravity_y, tick_rate, camera_x, camera_y, camera_zoom, backdrop_hex"
+priv const SOLVER_FIELDS: str = "solver_iterations, substeps, spring_stiffness, spring_damping, rest_length"
+priv const ENTITY_FIELDS_3D: str = "x, y, z, mass, friction, restitution, surface_id, mesh_path"
+priv const ENTITY_FIELDS_2D: str = "x, y, angle, mass, friction, restitution, surface, color_hex"
+priv const SPRING_FIELDS: str = "spring_stiffness, spring_damping, rest_length"
+
+priv fn invalid_patch(message: str) -> codemode.BridgeError { op_error("invalid_patch", message) }
+
+priv fn value_f32(field: str, v: codemode.CodeValue, code: str) -> f32 fails { codemode.BridgeError } {
+    let x = match v {
+        .Int(n) => n.to_f32()
+        .Float(f) => f.to_f32()
+        _ => std.f32.NAN
+    }
+    if !std.f32.is_finite(x) { fail op_error(code, "$field must be a finite number") }
+    x
+}
+
+priv fn value_u32(field: str, v: codemode.CodeValue, lo: u32, hi: u32) -> u32 fails { codemode.BridgeError } {
+    let x = value_f32(field, v, "invalid_patch")?
+    if x < lo.to_f32() || x > hi.to_f32() || std.f32.floor(x) != x { fail invalid_patch("$field must be a whole number from $lo to $hi") }
+    x.to_u32()
+}
+
+/// The canonical name of a spring field, or `None` for any other field.
+priv fn spring_field(field: str) -> Option<str> {
+    match field {
+        "spring_stiffness" | "stiffness" => .Some("spring_stiffness")
+        "spring_damping" | "damping" => .Some("spring_damping")
+        "rest_length" | "spring_rest_length" => .Some("rest_length")
+        _ => .None
+    }
+}
+
+/// `value` if it is a usable spring setting. The scene rules say the same, but name the spring first.
+priv fn spring_number(field: str, v: codemode.CodeValue) -> f32 fails { codemode.BridgeError } {
+    let x = value_f32(field, v, "invalid_patch")?
+    if x < 0.0 { fail invalid_patch("$field must not be negative") }
+    x
+}
+
+priv fn patch_tuning(mut t: SolverTuning, field: str, v: codemode.CodeValue) -> bool fails { codemode.BridgeError } {
+    match field {
+        "solver_iterations" | "velocity_iterations" => t.velocity_iterations = .Some(value_u32(field, v, 1, 64)?)
+        "substeps" => t.substeps = .Some(value_u32(field, v, 1, 4)?)
+        _ => return false
+    }
+    true
+}
+
+priv fn patch_global_3d(mut s: author.Scene3D, field: str, v: codemode.CodeValue) -> bool fails { codemode.BridgeError } {
+    if field == "tick_rate" {
+        s.tick_rate = value_u32(field, v, 1, 1000)?
+        return true
+    }
+    let known = has_name([p.trim() for p in GLOBAL_FIELDS_3D.split(",")], field)
+    if !known { return false }
+    let x = value_f32(field, v, "invalid_patch")?
+    match field {
+        "gravity_x" => s.gravity_x = x
+        "gravity_y" => s.gravity_y = x
+        "gravity_z" => s.gravity_z = x
+        "sun_dir_x" => s.sun_dir_x = x
+        "sun_dir_y" => s.sun_dir_y = x
+        "sun_dir_z" => s.sun_dir_z = x
+        "sun_intensity" => s.sun_intensity = x
+        "camera_target_x" => s.camera_target_x = x
+        "camera_target_y" => s.camera_target_y = x
+        "camera_target_z" => s.camera_target_z = x
+        "camera_yaw" => s.camera_yaw = x
+        "camera_pitch" => s.camera_pitch = x
+        "camera_distance" => s.camera_distance = x
+        _ => return false
+    }
+    true
+}
+
+priv fn patch_global_2d(mut s: author.Scene2D, field: str, v: codemode.CodeValue) -> bool fails { codemode.BridgeError } {
+    match field {
+        "tick_rate" => s.tick_rate = value_u32(field, v, 1, 1000)?
+        "gravity_x" => s.gravity_x = value_f32(field, v, "invalid_patch")?
+        "gravity_y" => s.gravity_y = value_f32(field, v, "invalid_patch")?
+        "camera_x" => s.camera_x = value_f32(field, v, "invalid_patch")?
+        "camera_y" => s.camera_y = value_f32(field, v, "invalid_patch")?
+        "camera_zoom" => s.camera_zoom = value_f32(field, v, "invalid_patch")?
+        "backdrop_hex" => match v {
+            .Str(hex) => s.backdrop_hex = .Some(hex.clone())
+            _ => fail invalid_patch("backdrop_hex must be a string such as #203040")
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Replaces every joint, so that a new stiffness or length acts from the next tick.
+priv fn sync_joints_3d(mut sb: lab.Sandbox3D) {
+    for (_, joint) in sb.spring_joints.clone() {
+        let _ = sb.physics.remove_joint(joint)
+    }
+    for (_, joint) in sb.ball_socket_joints.clone() {
+        let _ = sb.physics.remove_joint(joint)
+    }
+    sb.spring_joints.clear()
+    sb.ball_socket_joints.clear()
+    let springs = sb.session.authored.springs.clone()
+    for sp in springs {
+        let .Some(body_a) = sb.name_to_entity.lookup(sp.entity_a) else { continue }
+        let body_b = sb.name_to_entity.lookup(sp.entity_b)
+        let joint = phys3.SpringJoint3D {
+            body_a, body_b, anchor_a: math.Vec3.new(sp.anchor_ax, sp.anchor_ay, sp.anchor_az)
+            anchor_b: math.Vec3.new(sp.anchor_bx, sp.anchor_by, sp.anchor_bz)
+            rest_length: sp.rest_length, stiffness: sp.stiffness, damping: sp.damping
+        }
+        if sb.physics.add_spring(joint) is .Some(id) { sb.spring_joints.push((sp.id.clone(), id)) }
+    }
+    let sockets = sb.session.authored.ball_sockets.clone()
+    for bs in sockets {
+        let .Some(body_a) = sb.name_to_entity.lookup(bs.entity_a) else { continue }
+        let body_b = sb.name_to_entity.lookup(bs.entity_b)
+        let joint = phys3.BallSocketJoint3D {
+            body_a, body_b, anchor_a: math.Vec3.new(bs.anchor_ax, bs.anchor_ay, bs.anchor_az)
+            anchor_b: math.Vec3.new(bs.anchor_bx, bs.anchor_by, bs.anchor_bz)
+        }
+        if sb.physics.add_ball_socket(joint) is .Some(id) { sb.ball_socket_joints.push((bs.id.clone(), id)) }
+    }
+}
+
+priv fn sync_joints_2d(mut sb: lab.Sandbox2D) {
+    for (_, joint) in sb.spring_joints.clone() {
+        let _ = sb.physics.remove_joint(joint)
+    }
+    sb.spring_joints.clear()
+    let springs = sb.session.authored.springs.clone()
+    for sp in springs {
+        let .Some(body_a) = sb.name_to_entity.lookup(sp.entity_a) else { continue }
+        let body_b = sb.name_to_entity.lookup(sp.entity_b)
+        let joint = phys2.SpringJoint2D {
+            body_a, body_b, anchor_ax: sp.anchor_ax, anchor_ay: sp.anchor_ay, anchor_bx: sp.anchor_bx, anchor_by: sp.anchor_by
+            rest_length: sp.rest_length, stiffness: sp.stiffness, damping: sp.damping
+        }
+        if sb.physics.add_spring(joint) is .Some(id) { sb.spring_joints.push((sp.id.clone(), id)) }
+    }
+}
+
+/// Makes `next` the authored scene and carries what changed into the running world.
+priv fn adopt_scene_3d(mut sb: lab.Sandbox3D, next: author.Scene3D, code: str) fails { codemode.BridgeError } {
+    next.validate(sb.session.prefabs, surface.Registry.default_catalog()) catch { e => fail op_error(code, author_detail(e)) }
+    let old = sb.session.authored.clone()
+    sb.session.authored = next.clone()
+    sb.session.revision += 1
+    if old.gravity_x != next.gravity_x || old.gravity_y != next.gravity_y || old.gravity_z != next.gravity_z || old.tick_rate != next.tick_rate {
+        let config = sb.physics.config()
+        sb.physics.set_config(phys3.WorldConfig3D {
+            gravity_x: next.gravity_x, gravity_y: next.gravity_y, gravity_z: next.gravity_z, tick_rate_hz: next.tick_rate, ..config
+        })
+    }
+    if old.springs != next.springs { sync_joints_3d(mut sb) }
+    let moved = old.camera_yaw != next.camera_yaw || old.camera_pitch != next.camera_pitch || old.camera_distance != next.camera_distance
+    if moved || old.camera_target_x != next.camera_target_x || old.camera_target_y != next.camera_target_y || old.camera_target_z != next.camera_target_z {
+        sb.camera.target = math.Vec3.new(next.camera_target_x, next.camera_target_y, next.camera_target_z)
+        sb.camera.yaw = next.camera_yaw * DEG_TO_RAD
+        sb.camera.pitch = std.f32.clamp(-next.camera_pitch * DEG_TO_RAD, -1.55, 1.55)
+        sb.camera.distance = next.camera_distance
+    }
+}
+
+priv fn adopt_scene_2d(mut sb: lab.Sandbox2D, next: author.Scene2D, code: str) fails { codemode.BridgeError } {
+    next.validate() catch { e => fail op_error(code, author_detail(e)) }
+    let old = sb.session.authored.clone()
+    sb.session.authored = next.clone()
+    sb.session.revision += 1
+    if old.gravity_x != next.gravity_x || old.gravity_y != next.gravity_y || old.tick_rate != next.tick_rate {
+        let config = sb.physics.config()
+        sb.physics.set_config(phys2.WorldConfig2D { gravity_x: next.gravity_x, gravity_y: next.gravity_y, tick_rate_hz: next.tick_rate, ..config })
+    }
+    if old.springs != next.springs { sync_joints_2d(mut sb) }
+    if old.camera_x != next.camera_x || old.camera_y != next.camera_y || old.camera_zoom != next.camera_zoom {
+        sb.camera.zoom_px_per_meter *= next.camera_zoom / old.camera_zoom
+        sb.camera.center_x = next.camera_x
+        sb.camera.center_y = next.camera_y
+    }
+}
+
+/// The springs a patch of `id` reaches: the one with that id, those tied to that entity, or all.
+priv fn spring_selected(id: str, of: [str]) -> bool { id == SCENE_PATCH_TARGET || has_name(of, id) }
+
+priv fn object_pairs(v: codemode.CodeValue) -> Vec<(str, codemode.CodeValue)> {
+    match v {
+        .Object(pairs) => pairs.clone()
+        _ => []
+    }
+}
+
+/// Splits a patch into fields of springs and the rest, refusing a field given under two names.
+priv fn split_fields(fields: codemode.CodeValue, dim3: bool) -> (Vec<(str, codemode.CodeValue)>, Vec<(str, codemode.CodeValue)>) fails { codemode.BridgeError } {
+    let springs: Vec<(str, codemode.CodeValue)> = []
+    let rest: Vec<(str, codemode.CodeValue)> = []
+    let seen: Vec<str> = []
+    let pairs = object_pairs(fields)
+    if pairs.is_empty() { fail invalid_patch("fields must be a table such as { mass = 2 }") }
+    for p in pairs {
+        let key = match p.0 {
+            "surface" if dim3 => "surface_id"
+            "surface_id" if !dim3 => "surface"
+            _ => spring_field(p.0) ?? p.0.clone()
+        }
+        if has_name(seen, key) { fail invalid_patch("$key is given twice") }
+        seen.push(key.clone())
+        if spring_field(key).is_some() { springs.push((key, p.1.clone())) } else { rest.push((key, p.1.clone())) }
+    }
+    (springs, rest)
+}
+
+priv fn unsupported_field(field: str, supported: str) -> codemode.BridgeError {
+    match field {
+        "linear_damping" | "angular_damping" => invalid_patch("$field does not exist: bodies have no damping. Damp a spring with spring_damping. Supported: $supported")
+        _ => invalid_patch("${quoted(field)} is not patchable here. Supported: $supported")
+    }
+}
+
+priv fn patch_springs_3d(mut s: author.Scene3D, id: str, fields: [(str, codemode.CodeValue)]) fails { codemode.BridgeError } {
+    let touched = false
+    for sp in mut s.springs {
+        if !spring_selected(id, [sp.id.clone(), sp.entity_a.clone(), sp.entity_b.clone()]) { continue }
+        touched = true
+        for f in fields {
+            let x = spring_number(f.0, f.1)?
+            match f.0 {
+                "spring_stiffness" => sp.stiffness = x
+                "spring_damping" => sp.damping = x
+                _ => sp.rest_length = x
+            }
+        }
+    }
+    if !touched && !fields.is_empty() { fail invalid_patch("no spring is attached to ${quoted(id)}, so ${fields[0].0} has nothing to change") }
+}
+
+priv fn patch_springs_2d(mut s: author.Scene2D, id: str, fields: [(str, codemode.CodeValue)]) fails { codemode.BridgeError } {
+    let touched = false
+    for sp in mut s.springs {
+        if !spring_selected(id, [sp.id.clone(), sp.entity_a.clone(), sp.entity_b.clone()]) { continue }
+        touched = true
+        for f in fields {
+            let x = spring_number(f.0, f.1)?
+            match f.0 {
+                "spring_stiffness" => sp.stiffness = x
+                "spring_damping" => sp.damping = x
+                _ => sp.rest_length = x
+            }
+        }
+    }
+    if !touched && !fields.is_empty() { fail invalid_patch("no spring is attached to ${quoted(id)}, so ${fields[0].0} has nothing to change") }
+}
+
+priv fn patch_fields_3d(mut sb: lab.Sandbox3D, mut tuning: SolverTuning, id: str, fields: codemode.CodeValue) fails { codemode.BridgeError } {
+    let (springs, rest) = split_fields(fields, true)?
+    let next = sb.session.authored.clone()
+    let is_entity = next.entity_index(id).is_some()
+    if id == SCENE_PATCH_TARGET {
+        for f in rest {
+            if !patch_tuning(mut tuning, f.0, f.1)? && !patch_global_3d(mut next, f.0, f.1)? {
+                fail unsupported_field(f.0, "$GLOBAL_FIELDS_3D, $SOLVER_FIELDS")
+            }
+        }
+    } else if !is_entity && !rest.is_empty() {
+        fail unsupported_field(rest[0].0, SPRING_FIELDS)
+    }
+    patch_springs_3d(mut next, id, springs)?
+    if next != sb.session.authored { adopt_scene_3d(mut sb, next, "invalid_patch")? }
+    if !is_entity || rest.is_empty() { return }
+    let supported = [p.trim() for p in ENTITY_FIELDS_3D.split(",")]
+    for f in rest {
+        if !has_name(supported, f.0) { fail unsupported_field(f.0, ENTITY_FIELDS_3D) }
+    }
+    let patch = author.EntityPatch3D.decode(codemode.CodeValue.Object(rest).to_json()) catch { e => fail invalid_patch(author_detail(e)) }
+    let base = sb.session.revision
+    let _ = sb.apply_author_edit(base, .PatchEntity { id: id.clone(), patch }, false) catch { e => fail invalid_patch(sandbox_detail(e)) }
+}
+
+priv fn patch_fields_2d(mut sb: lab.Sandbox2D, mut tuning: SolverTuning, id: str, fields: codemode.CodeValue) fails { codemode.BridgeError } {
+    let (springs, rest) = split_fields(fields, false)?
+    let next = sb.session.authored.clone()
+    let is_entity = next.entity_index(id).is_some()
+    if id == SCENE_PATCH_TARGET {
+        for f in rest {
+            if !patch_tuning(mut tuning, f.0, f.1)? && !patch_global_2d(mut next, f.0, f.1)? {
+                fail unsupported_field(f.0, "$GLOBAL_FIELDS_2D, $SOLVER_FIELDS")
+            }
+        }
+    } else if !is_entity && !rest.is_empty() {
+        fail unsupported_field(rest[0].0, SPRING_FIELDS)
+    }
+    patch_springs_2d(mut next, id, springs)?
+    if next != sb.session.authored { adopt_scene_2d(mut sb, next, "invalid_patch")? }
+    if !is_entity || rest.is_empty() { return }
+    let supported = [p.trim() for p in ENTITY_FIELDS_2D.split(",")]
+    for f in rest {
+        if !has_name(supported, f.0) { fail unsupported_field(f.0, ENTITY_FIELDS_2D) }
+    }
+    let patch = author.EntityPatch2D.decode(codemode.CodeValue.Object(rest).to_json()) catch { e => fail invalid_patch(author_detail(e)) }
+    let base = sb.session.revision
+    let _ = sb.apply_author_edit(base, .PatchEntity { id: id.clone(), patch }, false) catch { e => fail invalid_patch(sandbox_detail(e)) }
+}
+
+priv fn read_rgb(opts: codemode.CodeValue, key: str, code: str) -> Option<[f32; 3]> fails { codemode.BridgeError } {
+    if is_missing(opts, key) { return .None }
+    let bad = op_error(code, "$key must be three numbers of at least 0: { r, g, b }")
+    let .Some(field) = opts.get_field(key) else { return .None }
+    let .Some(items) = field.as_array() else { fail bad }
+    if items.len() != 3 { fail bad }
+    let rgb = [value_f32(key, items[0], code)?, value_f32(key, items[1], code)?, value_f32(key, items[2], code)?]
+    if rgb[0] < 0.0 || rgb[1] < 0.0 || rgb[2] < 0.0 { fail bad }
+    .Some(rgb)
+}
+
+priv fn light_scene(scene: author.Scene3D, opts: codemode.CodeValue) -> author.Scene3D fails { codemode.BridgeError } {
+    let code = "invalid_light"
+    let next = scene.clone()
+    let id = opt_str(opts, "id", code)? ?? "sun"
+    let direction = opt_point(opts, "direction", code)?
+    let color = read_rgb(opts, "color", code)?
+    let intensity = opt_f32(opts, "intensity", 0.0, code)?
+    if direction is .Some(d) && d.x == 0.0 && d.y == 0.0 && d.z == 0.0 { fail op_error(code, "direction must not be zero") }
+    if intensity < 0.0 { fail op_error(code, "intensity must be at least 0") }
+    if direction.is_none() && color.is_none() && is_missing(opts, "intensity") { fail op_error(code, "pass a direction, a color or an intensity") }
+    if next.light_index(id) is .Some(i) {
+        if direction is .Some(d) {
+            next.lights[i].dir_x = d.x
+            next.lights[i].dir_y = d.y
+            next.lights[i].dir_z = d.z
+        }
+        if color is .Some(c) {
+            next.lights[i].color_r = c[0]
+            next.lights[i].color_g = c[1]
+            next.lights[i].color_b = c[2]
+        }
+        if !is_missing(opts, "intensity") { next.lights[i].intensity = intensity }
+        return next
+    }
+    if id != "sun" { fail op_error("unknown_light", "no authored light is called ${quoted(id)}") }
+    if direction is .Some(d) {
+        next.sun_dir_x = d.x
+        next.sun_dir_y = d.y
+        next.sun_dir_z = d.z
+    }
+    if color is .Some(c) {
+        let look = next.presentation ?? author.Presentation3D {}
+        look.sun_color = .Some(c)
+        next.presentation = .Some(look)
+    }
+    if !is_missing(opts, "intensity") { next.sun_intensity = intensity }
+    next
+}
+
+priv fn presentation_scene(scene: author.Scene3D, opts: codemode.CodeValue) -> author.Scene3D fails { codemode.BridgeError } {
+    let code = "invalid_presentation"
+    if object_pairs(opts).is_empty() { fail op_error(code, "pass at least one of ${std.text.join([k.clone() for k in PRESENTATION_KEYS], ", ")}") }
+    let next = scene.clone()
+    let look = next.presentation ?? author.Presentation3D {}
+    look.tone_map = opt_str(opts, "tone_map", code)? ?? look.tone_map
+    look.outlines = opt_bool(opts, "outlines", look.outlines, code)?
+    look.pcss = opt_bool(opts, "pcss", look.pcss, code)?
+    look.ibl_strength = opt_f32(opts, "ibl_strength", look.ibl_strength, code)?
+    if read_rgb(opts, "fog_color", code)? is .Some(c) { look.fog_color = .Some(c) }
+    look.fog_height_falloff = opt_f32(opts, "fog_height_falloff", look.fog_height_falloff, code)?
+    look.camera_fov_deg = opt_f32(opts, "camera_fov_deg", look.camera_fov_deg, code)?
+    next.presentation = .Some(look)
+    next
+}
+
+priv fn apply_edit(mut w: World, mut tuning: SolverTuning, edit: SceneEdit) fails { codemode.BridgeError } {
+    for sb in mut w.solid {
+        match edit {
+            .Fields { id, fields } => patch_fields_3d(mut sb, mut tuning, id, fields)?
+            .Light(opts) => {
+                let next = light_scene(sb.session.authored, opts)?
+                if next != sb.session.authored { adopt_scene_3d(mut sb, next, "invalid_light")? }
+            }
+            .Presentation(opts) => {
+                let next = presentation_scene(sb.session.authored, opts)?
+                if next != sb.session.authored { adopt_scene_3d(mut sb, next, "invalid_presentation")? }
+            }
+        }
+    }
+    for sb in mut w.flat {
+        match edit {
+            .Fields { id, fields } => patch_fields_2d(mut sb, mut tuning, id, fields)?
+            .Light(_) => fail hinted_error("unknown_light", "a 2D scene has no lights", "Load a 3D scene, or change backdrop_hex with myaku.scene.patch('$SCENE_PATCH_TARGET', ...).")
+            .Presentation(_) => fail hinted_error("invalid_presentation", "a 2D scene has no presentation settings", "Load a 3D scene first.")
+        }
+    }
+    apply_tuning(mut w, tuning)
+}
+
+priv fn world_diff(a: World, b: World) -> Vec<author.SceneDiffEntry> {
+    if !a.solid.is_empty() && !b.solid.is_empty() { return author.diff_scenes_3d(a.solid[0].session.authored, b.solid[0].session.authored) }
+    if !a.flat.is_empty() && !b.flat.is_empty() { return author.diff_scenes(a.flat[0].session.authored, b.flat[0].session.authored) }
+    [author.SceneDiffEntry { path: "dimension", before: a.dimension(), after: b.dimension() }]
+}
+
+priv fn setting_label(v: Option<u32>) -> str {
+    match v {
+        .Some(n) => "$n"
+        .None => "default"
+    }
+}
+
+priv fn tuning_diff(a: SolverTuning, b: SolverTuning) -> Vec<author.SceneDiffEntry> {
+    let out: Vec<author.SceneDiffEntry> = []
+    for (path, x, y) in [("solver.velocity_iterations", a.velocity_iterations, b.velocity_iterations), ("solver.substeps", a.substeps, b.substeps)] {
+        if x == y { continue }
+        out.push(author.SceneDiffEntry {
+            path: path.clone(), before: setting_label(x), after: setting_label(y)
+        })
+    }
+    out
+}
+
+/// Tries `edit` on a copy, so that a refused one leaves the world and its causal ledger alone.
+priv fn commit_edit(mut st: EngineState, edit: SceneEdit) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    require_world(st)?
+    let trial = st.world.duplicate()
+    let tuning = st.tuning
+    apply_edit(mut trial, mut tuning, edit)?
+    let changes = world_diff(st.world, trial)
+    let solver = tuning_diff(st.tuning, tuning)
+    let unsaved = !solver.is_empty()
+    changes.append_move(solver)
+    let base = st.revision
+    let applied = !changes.is_empty()
+    if applied {
+        let live = st.tuning
+        apply_edit(mut st.world, mut live, edit)?
+        st.tuning = live
+        st.revision += 1
+        st.pristine = st.pristine && st.world.tick() == 0
+        reset_history(mut st)
+    }
+    let shown = [codemode.sanitize_untrusted_field("", "${c.path} ${c.before} -> ${c.after}", 160) for c in changes.slice(0, std.num.min(changes.len(), 4))]
+    let summary = if applied { "${changes.len()} changed: ${std.text.join(shown, "; ")}" } else { "nothing changed" }
+    if unsaved { summary = "$summary. Solver settings last until the scene is reloaded and are not saved." }
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("applied", .Bool(applied)), ("base_revision", codemode.unsigned_value(base))
+            ("new_revision", codemode.unsigned_value(st.revision)), ("changes", diff_values(changes)), ("summary", text(summary))
+        ])
+        mutated: applied
+    }
+}
+
+priv fn scene_patch(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    require_world(st)?
+    let id = arg_str(args, 0, "id", "unknown_entity")?
+    let is_spring = false
+    for sb in st.world.solid { is_spring = sb.session.authored.spring_index(id).is_some() }
+    for sb in st.world.flat { is_spring = sb.session.authored.spring_index(id).is_some() }
+    if id != SCENE_PATCH_TARGET && !is_spring && !st.world.has_entity(id) { fail unknown_entity(st, id) }
+    commit_edit(mut st, .Fields { id, fields: arg_at(args, 1) })?
+}
+
+priv fn scene_set_light(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    let opts = arg_opts(args, 0, ["id", "direction", "color", "intensity"], "invalid_light")?
+    commit_edit(mut st, .Light(opts))?
+}
+
+priv const PRESENTATION_KEYS: [str; 7] = ["tone_map", "outlines", "pcss", "ibl_strength", "fog_color", "fog_height_falloff", "camera_fov_deg"]
+
+priv fn scene_set_presentation(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    commit_edit(mut st, .Presentation(arg_opts(args, 0, PRESENTATION_KEYS, "invalid_presentation")?))?
+}
+
+/// Files a scene refers to by path, relative to the workspace.
+priv fn World.asset_paths(w: World) -> Vec<str> {
+    let out: Vec<str> = []
+    for sb in w.solid {
+        for e in sb.session.authored.entities {
+            if sb.resolved_of(e.id) is .Some(r) && !r.mesh_path.is_empty() && !has_name(out, r.mesh_path) { out.push(r.mesh_path.clone()) }
+        }
+        for layer in sb.session.authored.scatter {
+            if !has_name(out, layer.mesh_path) { out.push(layer.mesh_path.clone()) }
+        }
+        if sb.session.authored.sky_hdr is .Some(sky) { out.push(sky.hdr_path.clone()) }
+    }
+    out
+}
+
+priv fn structural(ok: bool, subject: str, detail: str) -> core.EvidenceCheck {
+    core.EvidenceCheck.new(.Structural, if ok { .Pass } else { .Fail }, subject, detail)
+}
+
+priv fn checks_reply(checks: [core.EvidenceCheck]) -> codemode.BridgeReply {
+    reply_of(codemode.obj([("passed", .Bool(all_pass(checks))), ("checks", check_values(checks))]))
+}
+
+priv fn scene_checks(w: World) -> Vec<core.EvidenceCheck> {
+    let checks: Vec<core.EvidenceCheck> = []
+    for sb in w.solid {
+        let s = sb.session.authored
+        let base = surface.Registry.default_catalog()
+        let rules = try s.validate(sb.session.prefabs, base)
+        checks.push(match rules {
+            .Ok(_) => structural(true, "schema", "${s.entities.len()} entities, ${s.springs.len()} springs, ${s.ball_sockets.len()} ball sockets and ${s.lights.len()} lights are valid")
+            .Err(e) => structural(false, "schema", author_detail(e))
+        })
+        let built = try lab.validate_scene_physics_3d(s, sb.session.prefabs, sb.session.surfaces)
+        checks.push(match built {
+            .Ok(_) => structural(true, "physics", "every body and joint can be built")
+            .Err(e) => structural(false, "physics", sandbox_detail(e))
+        })
+    }
+    for sb in w.flat {
+        let s = sb.session.authored
+        let rules = try s.validate()
+        checks.push(match rules {
+            .Ok(_) => structural(true, "schema", "${s.entities.len()} entities and ${s.springs.len()} springs are valid")
+            .Err(e) => structural(false, "schema", author_detail(e))
+        })
+        let built = try lab.Sandbox2D.from_scene(s.clone(), 1, false)
+        checks.push(match built {
+            .Ok(_) => structural(true, "physics", "every body and joint can be built")
+            .Err(e) => structural(false, "physics", sandbox_detail(e))
+        })
+    }
+    checks
+}
+
+priv fn scene_validate(st: EngineState) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+    require_world(st)?
+    let checks = scene_checks(st.world)
+    let paths = st.world.asset_paths()
+    let missing: u64 = 0
+    for p in paths {
+        let found = match try canonicalize_within_root(st.config.workspace_root, p) {
+            .Ok((_, abs)) => file_exists(abs)
+            .Err(_) => false
+        }
+        if found { continue }
+        missing += 1
+        checks.push(core.EvidenceCheck.new(.Structural, .Warn, codemode.sanitize_untrusted_field("", p, 200), "the file does not exist, so nothing is drawn for it"))
+    }
+    if missing == 0 { checks.push(structural(true, "assets", "all ${paths.len()} referenced files exist")) }
+    checks_reply(checks)
+}
+
+/// Writes `bytes` and remembers what they replaced until no checkpoint needs it.
+priv fn record_write(mut st: EngineState, path: str, bytes: [u8]) -> bool needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let replaced = file_exists(path)
+    let previous: Option<Vec<u8>> = if replaced {
+        .Some(read_file(path, MAX_ASSET_BYTES) catch { e => fail path_error(e) })
+    } else {
+        .None
+    }
+    let parent = std.path.parent(path) ?? "/"
+    std.sys.Fs.make_dir_all(parent) catch { e => fail op_error("invalid_path", io_detail(e)) }
+    std.sys.Fs.write_atomic(path, bytes) catch { e => fail op_error("invalid_path", io_detail(e)) }
+    st.writes.push(DiskWrite { seq: st.next_write, path: path.clone(), previous, written_hash: std.hash.fnv1a(bytes) })
+    st.next_write += 1
+    replaced
+}
+
+/// Undoes writes made since `mark`, newest first. A file someone else has changed since is left alone
+/// and reported.
+priv fn revert_writes(mut st: EngineState, mark: u64) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    while !st.writes.is_empty() && st.writes[st.writes.len() - 1].seq >= mark {
+        let w = st.writes[st.writes.len() - 1].clone()
+        if file_exists(w.path) {
+            let now = read_file(w.path, MAX_ASSET_BYTES) catch { e => fail restore_failed("${w.path} cannot be read back: ${path_error(e).message}") }
+            if std.hash.fnv1a(now) != w.written_hash { fail restore_failed("${w.path} was changed by something else after the script wrote it") }
+        }
+        match w.previous {
+            .Some(old) => std.sys.Fs.write_atomic(w.path, old) catch { e => fail restore_failed(io_detail(e)) }
+            .None => if file_exists(w.path) {
+                std.sys.Fs.remove(w.path) catch { e => fail restore_failed(io_detail(e)) }
+            }
+        }
+        st.writes.retain({ other => other.seq != w.seq })
+    }
+}
+
+priv fn restore_failed(message: str) -> codemode.BridgeError {
+    codemode.BridgeError { code: "restore_failed", message: message.clone(), uncatchable: true }
+}
+
+priv fn require_writes(st: EngineState) fails { codemode.BridgeError } {
+    if !st.config.allow_writes { fail op_error("writes_disabled", "this server was started without write access") }
+}
+
+/// An output path inside the workspace that no hidden directory holds.
+priv fn output_path(st: EngineState, raw: str, ext: str) -> (str, str) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let (rel, abs) = canonicalize_within_root(st.config.workspace_root, raw) catch { e => fail path_error(e) }
+    if rel.extension() != .Some(ext.clone()) { fail op_error("invalid_path", "${quoted(raw)} must end in .$ext") }
+    for segment in rel.segments() {
+        if segment.starts_with(".") { fail op_error("invalid_path", "${quoted(raw)} is inside a hidden directory") }
+    }
+    (rel.as_str().to_owned(), abs)
+}
+
+priv fn scene_save(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let raw = arg_str(args, 0, "path", "invalid_path")?
+    require_writes(st)?
+    require_world(st)?
+    let (rel, abs) = output_path(st, raw, "json")?
+    let inputs = st.world.asset_paths()
+    for p in st.source.prefab_paths { inputs.push(p.clone()) }
+    for input in inputs {
+        let .Ok((_, target)) = try canonicalize_within_root(st.config.workspace_root, input) else { continue }
+        if check_disk_collision(abs, target) { fail op_error("invalid_path", "${quoted(rel)} is ${quoted(input)}, which the scene uses") }
+    }
+    if file_exists(abs) {
+        let old = read_text_file(abs, MAX_SCENE_BYTES) catch { e => fail path_error(e) }
+        let same = if st.world.is_3d() { (try author.Scene3D.decode(old)).is_ok() } else { !looks_3d(old) && (try author.Scene2D.parse(old)).is_ok() }
+        if !same { fail op_error("invalid_path", "${quoted(rel)} exists and is not a ${st.world.dimension()} scene, so it is not overwritten") }
+    }
+    let checks = scene_checks(st.world)
+    if !all_pass(checks) { fail op_error("scene_invalid", "the scene breaks a rule and was not saved") }
+    let json = st.world.scene_json()
+    let replaced = record_write(mut st, abs, json)?
+    reply_of(codemode.obj([
+        ("path", text(rel)), ("bytes", .Int(json.len().to_i64())), ("revision", codemode.unsigned_value(st.revision)), ("replaced", .Bool(replaced))
+    ]))
+}
+
+priv fn scene_reload(mut st: EngineState) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+    require_world(st)?
+    let loaded = load_scene_file(st.config.workspace_root, st.source.path, st.seed) catch {
+        e => fail hinted_error("scene_invalid", e.message, e.hint)
+    }
+    let changes = world_diff(st.world, loaded.world)
+    let solver = tuning_diff(st.tuning, SolverTuning {})
+    changes.append_move(solver)
+    let before = engine_hash(st)
+    let revision = st.revision
+    install_scene(mut st, move loaded)
+    let hash = engine_hash(st)
+    let changed = !changes.is_empty() || hash != before
+    if !changed { st.revision = revision }
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("changed", .Bool(changed)), ("revision", codemode.unsigned_value(st.revision)), ("state_hash", hash_string(hash))
+            ("hash", hash_string(hash)), ("changes", diff_values(changes))
+        ])
+        mutated: changed
+    }
+}
+
+// myaku.sim
+
+priv fn sim_meta(st: EngineState) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    require_world(st)?
+    let hash = engine_hash(st)
+    reply_of(codemode.obj([
+        ("scene", text(st.source.path)), ("path", text(st.source.path)), ("name", text(st.world.scene_name()))
+        ("dimension", text(st.world.dimension())), ("tick", codemode.unsigned_value(st.world.tick()))
+        ("tick_rate", .Int(st.world.tick_rate().to_i64())), ("seed", .Str("${st.seed}")), ("revision", codemode.unsigned_value(st.revision))
+        ("entity_count", .Int(st.world.entity_names().len().to_i64())), ("hash", hash_string(hash)), ("state_hash", hash_string(hash))
+        ("allow_writes", .Bool(st.config.allow_writes))
+    ]))
+}
+
+/// Runs `ticks` more steps of `h`, keeping the worlds a later diagnosis replays from.
+priv fn run_steps(mut w: World, mut h: RunHistory, ticks: u64) -> u64 fails { lab.SandboxError } {
+    let events: u64 = 0
+    for _ in 0..ticks {
+        note_origin(mut h, w)
+        events += advance(mut w, h.tape, h.steps)?
+        h.steps += 1
+    }
+    events
+}
+
+priv fn sim_step(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    require_world(st)?
+    let ticks = opt_u64(codemode.obj([("ticks", arg_at(args, 0))]), "ticks", 1, 1, MAX_STEP_TICKS, "invalid_ticks")?
+    let events = run_steps(mut st.world, mut st.history, ticks) catch { e => fail op_error("engine_error", sandbox_detail(e)) }
+    let hash = engine_hash(st)
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("tick", codemode.unsigned_value(st.world.tick())), ("steps", .Int(ticks.to_i64())), ("state_hash", hash_string(hash))
+            ("hash", hash_string(hash)), ("awake", .Int(st.world.awake_count().to_i64())), ("events", .Int(events.to_i64()))
+            ("event_count", .Int(events.to_i64()))
+        ])
+        mutated: true
+    }
+}
+
+priv fn prune_saved(mut st: EngineState) {
+    if st.saved.len() > MAX_CHECKPOINTS {
+        let first = st.saved[0].id
+        st.saved.retain({ s => s.id != first })
+    }
+    if st.saved.is_empty() { return }
+    let oldest = st.saved[0].next_write
+    st.writes = [w.clone() for w in st.writes if w.seq >= oldest]
+}
+
+priv fn take_checkpoint(mut st: EngineState) -> codemode.CheckpointHandle {
+    let hash = engine_hash(st)
+    let id = st.next_checkpoint
+    st.next_checkpoint += 1
+    st.saved.push(SavedState {
+        id, state_hash: hash, world: st.world.duplicate(), history: st.history.duplicate(), source: st.source.clone()
+        tuning: st.tuning, pristine: st.pristine, revision: st.revision, seed: st.seed, rng: st.rng, next_write: st.next_write
+    })
+    prune_saved(mut st)
+    codemode.CheckpointHandle { id, state_hash: hash, tick: st.world.tick(), revision: st.revision }
+}
+
+priv fn restore_checkpoint(mut st: EngineState, handle: codemode.CheckpointHandle) -> u64 needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let i = saved_index(st, handle.id, handle.state_hash)?
+    revert_writes(mut st, st.saved[i].next_write)?
+    st.world = st.saved[i].world.duplicate()
+    st.source = st.saved[i].source.clone()
+    st.tuning = st.saved[i].tuning
+    st.pristine = st.saved[i].pristine
+    st.revision = st.saved[i].revision
+    st.seed = st.saved[i].seed
+    st.rng = st.saved[i].rng
+    reset_history(mut st)
+    let hash = engine_hash(st)
+    if hash != handle.state_hash { fail restore_failed("checkpoint ${handle.id} restored to hash $hash, not ${handle.state_hash}") }
+    hash
+}
+
+priv fn saved_index(st: EngineState, id: u64, state_hash: u64) -> u64 fails { codemode.BridgeError } {
+    for i in 0..st.saved.len() {
+        if st.saved[i].id != id { continue }
+        if st.saved[i].state_hash != state_hash { fail op_error("invalid_checkpoint", "checkpoint $id does not carry that state hash") }
+        return i
+    }
+    fail op_error("invalid_checkpoint", "checkpoint $id does not exist or has expired")
+}
+
+/// The saved state a script's checkpoint table names.
+priv fn checkpoint_arg(st: EngineState, v: codemode.CodeValue, name: str) -> u64 fails { codemode.BridgeError } {
+    let bad = op_error("invalid_checkpoint", "$name must be a table returned by myaku.sim.checkpoint()")
+    let .Some(id) = whole_number(v, "id") else { fail bad }
+    let .Some(raw) = v.get_str("state_hash") else { fail bad }
+    let hash = std.text.parse_u64(raw) catch { _ => fail bad }
+    saved_index(st, id, hash)?
+}
+
+priv fn largest_first(a: f32, b: f32) -> Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+
+priv fn sim_compare(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    let a = checkpoint_arg(st, arg_at(args, 0), "a")?
+    let b = checkpoint_arg(st, arg_at(args, 1), "b")?
+    let changes = world_diff(st.saved[a].world, st.saved[b].world)
+    let after = st.saved[b].world.placements()
+    let rows: Vec<(f32, codemode.CodeValue)> = []
+    for (id, p) in st.saved[a].world.placements() {
+        for (other, q) in after {
+            if other != id { continue }
+            let distance = q.position.sub(p.position).length()
+            let speed = q.velocity.length() - p.velocity.length()
+            if distance != 0.0 || speed != 0.0 {
+                rows.push((distance, codemode.obj([("id", text(id)), ("distance", number(distance)), ("speed_delta", number(speed))])))
+            }
+            break
+        }
+    }
+    rows.sort_by({ x, y => largest_first(x.0, y.0) })
+    let ha = st.saved[a].state_hash
+    let hb = st.saved[b].state_hash
+    reply_of(codemode.obj([
+        ("identical", .Bool(ha == hb)), ("authored_diff", diff_values(changes))
+        ("entity_deltas", codemode.arr([r.1.clone() for r in rows])), ("hash_a", hash_string(ha)), ("hash_b", hash_string(hb))
+    ]))
+}
+
+/// The SplitMix64 generator.
+@overflow(wrap)
+priv fn next_random(mut state: u64) -> u64 {
+    state += 0x9E37_79B9_7F4A_7C15
+    let z = state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+priv fn sim_random(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    let opts = codemode.obj([("m", arg_at(args, 0)), ("n", arg_at(args, 1))])
+    let z = next_random(mut st.rng)
+    if is_missing(opts, "m") {
+        return codemode.BridgeReply { value: .Float((z >> 11).to_f64() / 9_007_199_254_740_992.0), mutated: true }
+    }
+    let m = opts.get_i64("m") ?? 0
+    let (lo, hi): (i64, i64) = if is_missing(opts, "n") { (1, m) } else { (m, opts.get_i64("n") ?? (m - 1)) }
+    if hi < lo { fail op_error("lua_error", "the range $lo to $hi is empty") }
+    let span = (hi - lo).to_u64() + 1
+    codemode.BridgeReply { value: .Int(lo + (z % span).to_i64()), mutated: true }
+}
+
+/// Starts the authored scene again at tick 0, without touching the live world.
+priv fn restarted(st: EngineState, seed: u64) -> World fails { lab.SandboxError } {
+    let out = World {}
+    for sb in st.world.solid {
+        out.solid.push(lab.Sandbox3D.from_scene(sb.session.authored.clone(), sb.session.prefabs.clone(), surface.Registry.default_catalog(), seed, true)?)
+    }
+    for sb in st.world.flat { out.flat.push(lab.Sandbox2D.from_scene(sb.session.authored.clone(), seed, true)?) }
+    apply_tuning(mut out, st.tuning)
+    out
+}
+
+priv fn tape_error(message: str) -> codemode.BridgeError { op_error("invalid_tape", message) }
+
+priv fn tape_u8(a: codemode.CodeValue, key: str) -> u8 fails { codemode.BridgeError } { opt_u64(a, key, 0, 0, 255, "invalid_tape")?.to_u8() }
+
+priv fn tape_name(a: codemode.CodeValue, key: str) -> str fails { codemode.BridgeError } {
+    let .Some(name) = a.get_str(key) else { fail tape_error("a ${quoted(a.get_str("kind") ?? "")} action needs the string $key") }
+    name
+}
+
+priv fn tape_input_3d(a: codemode.CodeValue, tick: u64) -> lab.TapeAction3D fails { codemode.BridgeError } {
+    let code = "invalid_tape"
+    .Input {
+        tick, seat: tape_u8(a, "seat")?, move_x: opt_f32(a, "move_x", 0.0, code)?, move_y: opt_f32(a, "move_y", 0.0, code)?
+        pointer_x: opt_f32(a, "pointer_x", 0.0, code)?, pointer_y: opt_f32(a, "pointer_y", 0.0, code)?
+        pointer_held: tape_u8(a, "pointer_held")?, pointer_pressed: tape_u8(a, "pointer_pressed")?, pointer_released: tape_u8(a, "pointer_released")?
+        wheel_y: opt_f32(a, "wheel_y", 0.0, code)?, action_pause: opt_bool(a, "action_pause", false, code)?
+        action_reset: opt_bool(a, "action_reset", false, code)?, action_speed_up: opt_bool(a, "action_speed_up", false, code)?
+        action_speed_down: opt_bool(a, "action_speed_down", false, code)?, ui_consumed_pointer: opt_bool(a, "ui_consumed_pointer", false, code)?
+    }
+}
+
+priv fn tape_action_3d(a: codemode.CodeValue, tick: u64) -> lab.TapeAction3D fails { codemode.BridgeError } {
+    match a.get_str("kind") ?? "" {
+        "input" => tape_input_3d(a, tick)?
+        "select_entity" => .SelectEntity { tick, entity: tape_name(a, "entity")? }
+        "cycle_surface" => .CycleSurface { tick, entity: tape_name(a, "entity")? }
+        "set_camera_mode" => .SetCameraMode { tick, mode: tape_name(a, "mode")? }
+        "set_interaction_mode" => .SetInteractionMode { tick, mode: tape_name(a, "mode")? }
+        "undo" => .Undo { tick }
+        "redo" => .Redo { tick }
+        "patch_entity" => {
+            let .Some(fields) = a.get_field("fields") else { fail tape_error("a patch_entity action needs a fields table") }
+            .PatchEntity { tick, entity: tape_name(a, "entity")?, patch_json: fields.to_json() }
+        }
+        other => fail tape_error("kind ${quoted(other)} is not one of input, select_entity, cycle_surface, set_camera_mode, set_interaction_mode, undo, redo, patch_entity")
+    }
+}
+
+priv fn tape_event_2d(a: codemode.CodeValue, tick: u64) -> lab.TapeEvent fails { codemode.BridgeError } {
+    let code = "invalid_tape"
+    if (a.get_str("kind") ?? "input") != "input" { fail tape_error("a 2D tape holds only input actions") }
+    lab.TapeEvent {
+        tick, seat: tape_u8(a, "seat")?, move_x: opt_f32(a, "move_x", 0.0, code)?, move_y: opt_f32(a, "move_y", 0.0, code)?
+        world_x: opt_f32(a, "world_x", 0.0, code)?, world_y: opt_f32(a, "world_y", 0.0, code)?
+        pointer_held: tape_u8(a, "pointer_held")?, pointer_pressed: tape_u8(a, "pointer_pressed")?, pointer_released: tape_u8(a, "pointer_released")?
+        action_pause: opt_bool(a, "action_pause", false, code)?, action_reset: opt_bool(a, "action_reset", false, code)?
+    }
+}
+
+priv fn tape_detail(e: lab.TapeError) -> str {
+    match e {
+        .ParseFailed { detail } => detail.clone()
+        .InvalidTape { detail } => detail.clone()
+    }
+}
+
+/// A tape as the script wrote it: `{ seed, total_ticks, actions }`, or the JSON of a recorded file.
+priv fn read_tape(st: EngineState, v: codemode.CodeValue) -> (RunTape, u64, u64) fails { codemode.BridgeError } {
+    if !is_missing(v, "schema_version") {
+        for sb in st.world.solid {
+            let tape = lab.InputTape3D.parse(v.to_json()) catch { e => fail tape_error(tape_detail(e)) }
+            lab.InputTape3D.validate_for_scene(tape, sb.session.authored) catch { e => fail tape_error(tape_detail(e)) }
+            return (RunTape { solid: .Some(tape.clone()) }, tape.seed, tape.total_ticks)
+        }
+        let tape = lab.InputTape.parse(v.to_json()) catch { e => fail tape_error(tape_detail(e)) }
+        tape.validate() catch { e => fail tape_error(tape_detail(e)) }
+        return (RunTape { flat: .Some(tape.clone()) }, tape.seed, tape.total_ticks)
+    }
+    let seed = opt_u64(v, "seed", st.seed, 0, 9_007_199_254_740_992, "invalid_tape")?
+    if is_missing(v, "total_ticks") { fail tape_error("total_ticks is missing") }
+    let total_ticks = opt_u64(v, "total_ticks", 0, 1, MAX_STEP_TICKS, "invalid_tape")?
+    let actions: Vec<codemode.CodeValue> = []
+    if v.get_field("actions") is .Some(field) {
+        match field {
+            .Array(items) => actions = items.clone()
+            .Object(pairs) if pairs.is_empty() => {}
+            _ => fail tape_error("actions must be an array")
+        }
+    }
+    let flat: Vec<lab.TapeEvent> = []
+    let solid: Vec<lab.TapeAction3D> = []
+    let last: u64 = 0
+    for a in actions {
+        let .Some(tick) = whole_number(a, "tick") else { fail tape_error("every action needs a whole number tick") }
+        if tick < last { fail tape_error("actions must be sorted by tick") }
+        last = tick
+        if st.world.is_3d() { solid.push(tape_action_3d(a, tick)?) } else { flat.push(tape_event_2d(a, tick)?) }
+    }
+    for sb in st.world.solid {
+        let tape = lab.InputTape3D { schema_version: 1, seed, total_ticks, actions: solid }
+        lab.InputTape3D.validate_for_scene(tape, sb.session.authored) catch { e => fail tape_error(tape_detail(e)) }
+        return (RunTape { solid: .Some(tape) }, seed, total_ticks)
+    }
+    let tape = lab.InputTape { schema_version: 1, seed, total_ticks, events: flat }
+    tape.validate() catch { e => fail tape_error(tape_detail(e)) }
+    (RunTape { flat: .Some(tape) }, seed, total_ticks)
+}
+
+priv fn sim_replay(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    require_world(st)?
+    let (tape, seed, ticks) = read_tape(st, arg_at(args, 0))?
+    if ticks > MAX_STEP_TICKS { fail tape_error("total_ticks must be at most $MAX_STEP_TICKS") }
+    let hashes: Vec<u64> = []
+    let world = World {}
+    let history = RunHistory {}
+    for _ in 0..2 {
+        world = restarted(st, seed) catch { e => fail tape_error(sandbox_detail(e)) }
+        for sb in mut world.solid {
+            if tape.solid is .Some(t) { sb.set_viewport(t.viewport_w, t.viewport_h, t.view_inset_right_frac) }
+        }
+        history = RunHistory { tape: tape.clone() }
+        let _ = run_steps(mut world, mut history, ticks) catch { e => fail tape_error(sandbox_detail(e)) }
+        hashes.push(world.state_hash())
+    }
+    st.world = move world
+    st.history = move history
+    st.seed = seed
+    st.revision += 1
+    st.pristine = false
+    let hash = engine_hash(st)
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("ticks_run", codemode.unsigned_value(ticks)), ("tick", codemode.unsigned_value(st.world.tick()))
+            ("state_hash", hash_string(hash)), ("hash", hash_string(hash)), ("deterministic", .Bool(hashes[0] == hashes[1]))
+        ])
+        mutated: true
+    }
+}
+
+/// What a look ahead found. The live world is not involved: `watch_motion` runs a copy.
+priv struct MotionWatch {
+    findings: Vec<observe.TemporalFinding>
+    max_slip: f32 = 0.0
+}
+
+priv fn watch_motion(st: EngineState, ticks: u64, entity: Option<str>, slip: f32) -> MotionWatch fails { lab.SandboxError } {
+    let analyzer = observe.TemporalAnalyzer.new(observe.TemporalThresholds { foot_slip_threshold_m: slip })
+    let w = st.world.duplicate()
+    let dt = 1.0f32 / w.tick_rate().to_f32()
+    let names = w.entity_names()
+    if entity is .Some(only) { names = [only.clone()] }
+    // Paused or reset tapes can hold the world's own tick, and samples must move forward in time.
+    let first = w.tick()
+    for i in 0..ticks + 1 {
+        if i > 0 {
+            let _ = advance(mut w, st.history.tape, st.history.steps + i - 1)?
+        }
+        for sb in w.solid {
+            for name in names {
+                let .Some(b) = sb.body_of(name) else { continue }
+                let p = b.pose.position
+                let _ = analyzer.observe(observe.TrackedSample.new(name, first + i, dt, p.x, p.y, p.z, 1.0, true))
+            }
+        }
+        for sb in w.flat {
+            for name in names {
+                let .Some(b) = sb.body_of(name) else { continue }
+                let _ = analyzer.observe(observe.TrackedSample.new(name, first + i, dt, b.pose.x, b.pose.y, 0.0, 1.0, true))
+            }
+        }
+    }
+    MotionWatch { findings: [f.clone_finding() for f in analyzer.findings] }
+}
+
+priv fn sim_expect(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    require_world(st)?
+    let specs: Vec<str> = []
+    match arg_at(args, 0) {
+        .Str(one) => specs.push(one.clone())
+        .Array(items) => for item in items {
+            match item {
+                .Str(s) => specs.push(s.clone())
+                _ => fail op_error("invalid_rule", "every rule must be a string such as 'exists crate_1'")
+            }
+        }
+        _ => {}
+    }
+    if specs.is_empty() { fail op_error("invalid_rule", "pass an array with at least one rule string") }
+    let rules: Vec<author.ExpectRule> = []
+    let temporal: Option<u64> = .None
+    for spec in specs {
+        let rule = author.parse_expect_rule(spec) catch { e => fail op_error("invalid_rule", "${quoted(spec)}: ${author_detail(e)}") }
+        if rule == .NoTemporalDefects && temporal.is_none() {
+            let watch = watch_motion(st, 120, .None, 0.02) catch { e => fail op_error("engine_error", sandbox_detail(e)) }
+            temporal = .Some(watch.findings.len())
+        }
+        rules.push(rule)
+    }
+    let entities = [
+        author.ExpectEntity { id: p.0.clone(), x: p.1.position.x, y: p.1.position.y, z: p.1.position.z, speed: p.1.velocity.length() }
+        for p in st.world.placements()
+    ]
+    let report = author.evaluate_expectations(rules, author.ExpectSnapshot {
+        tick: st.world.tick(), state_hash: engine_hash(st), entities, temporal_defects: temporal
+    })
+    let rows: Vec<codemode.CodeValue> = []
+    let failed: Vec<str> = []
+    for i in 0..report.results.len() {
+        let r = report.results[i]
+        if r.check.status == .Fail { failed.push("${specs[i]} (observed ${r.actual})") }
+        rows.push(codemode.obj([
+            ("rule", text(specs[i])), ("status", text(r.check.status.label())), ("expected", text(r.expected)), ("actual", text(r.actual))
+        ]))
+    }
+    let summary = if report.passed { "${specs.len()} rules hold at tick ${report.tick}" } else { "failed: ${std.text.join(failed, "; ")}" }
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("passed", .Bool(report.passed)), ("tick", codemode.unsigned_value(report.tick)), ("results", codemode.arr(rows))
+            ("checks", codemode.arr([check_value(r.check) for r in report.results])), ("summary", .Str(codemode.sanitize_untrusted_field("", summary, 1000)))
+        ])
+        expect_failed: !report.passed
+    }
+}
+
+// myaku.physics
+
+/// A ledger entry of either dimension. In 2D `dv.z`, `dw.x` and `dw.y` are zero.
+priv struct Impulse {
+    tick: u64
+    entity: str
+    source: str
+    other: Option<str>
+    dv: math.Vec3
+    dw: math.Vec3
+}
+
+/// Ledger entries of the steps that began at tick `since` or later.
+priv fn World.impulses(w: World, entity: Option<str>, since: u64) -> Vec<Impulse> {
+    let out: Vec<Impulse> = []
+    for sb in w.solid {
+        for id in sb.physics.body_ids() {
+            let name = w.name_of(id)
+            if entity is .Some(only) && only != name { continue }
+            for e in sb.physics.causal_entries(id, .None) {
+                if e.tick < since { continue }
+                let other: Option<str> = match e.source {
+                    .Contact { other } => .Some(w.name_of(other))
+                    _ => .None
+                }
+                out.push(Impulse {
+                    tick: e.tick, entity: name.clone(), source: e.source.label(), other
+                    dv: math.Vec3.new(e.dv_x, e.dv_y, e.dv_z), dw: math.Vec3.new(e.dw_x, e.dw_y, e.dw_z)
+                })
+            }
+        }
+    }
+    for sb in w.flat {
+        for id in sb.physics.body_ids() {
+            let name = w.name_of(id)
+            if entity is .Some(only) && only != name { continue }
+            for e in sb.physics.causal_entries(id, .None) {
+                if e.tick < since { continue }
+                let other: Option<str> = match e.source {
+                    .Contact { other } => .Some(w.name_of(other))
+                    _ => .None
+                }
+                out.push(Impulse {
+                    tick: e.tick, entity: name.clone(), source: e.source.label(), other
+                    dv: math.Vec3.new(e.dv_x, e.dv_y, 0.0), dw: math.Vec3.new(0.0, 0.0, e.d_ang_vel)
+                })
+            }
+        }
+    }
+    out
+}
+
+/// The tick the physics world is at. The ledger numbers entries by the tick a step began at, so the newest is one less.
+priv fn World.physics_tick(w: World) -> u64 {
+    for sb in w.solid { return sb.physics.tick() }
+    for sb in w.flat { return sb.physics.tick() }
+    0
+}
+
+priv fn require_history(st: EngineState) fails { codemode.BridgeError } {
+    require_world(st)?
+    if st.world.tick() == 0 && st.history.steps == 0 { fail op_error("no_history", "no ticks have run since the scene loaded") }
+}
+
+priv struct Cause {
+    source: str
+    other: Option<str>
+    dv: math.Vec3
+    dw: math.Vec3
+    first_tick: u64
+    last_tick: u64
+}
+
+priv fn physics_why(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    require_world(st)?
+    let entity = arg_str(args, 0, "entity", "unknown_entity")?
+    if !st.world.has_entity(entity) { fail unknown_entity(st, entity) }
+    require_history(st)?
+    let field = match arg_at(args, 1) {
+        .Null => "velocity"
+        .Str(s) => s.clone()
+        _ => ""
+    }
+    if !has_name(["velocity", "position", "angular_velocity", "sleep"], field) {
+        fail op_error("invalid_field", "field must be velocity, position, angular_velocity or sleep")
+    }
+    let opts = arg_opts(args, 2, ["ticks"], "invalid_ticks")?
+    let ticks = opt_u64(opts, "ticks", 60, 1, MAX_STEP_TICKS, "invalid_ticks")?
+    let now = st.world.physics_tick()
+    let entries = st.world.impulses(.Some(entity.clone()), if now > ticks { now - ticks } else { 0 })
+    let causes: Vec<Cause> = []
+    for e in entries {
+        let found = for c in mut causes {
+            if c.source != e.source { continue }
+            c.dv = c.dv.add(e.dv)
+            c.dw = c.dw.add(e.dw)
+            c.first_tick = std.num.min(c.first_tick, e.tick)
+            c.last_tick = std.num.max(c.last_tick, e.tick)
+            break true
+        } else { false }
+        if !found {
+            causes.push(Cause { source: e.source.clone(), other: e.other.clone(), dv: e.dv, dw: e.dw, first_tick: e.tick, last_tick: e.tick })
+        }
+    }
+    let angular = field == "angular_velocity"
+    let total: f32 = 0.0
+    for c in causes { total += if angular { c.dw.length() } else { c.dv.length() } }
+    causes.sort_by({ x, y => largest_first(if angular { x.dw.length() } else { x.dv.length() }, if angular { y.dw.length() } else { y.dv.length() }) })
+    let rows: Vec<codemode.CodeValue> = []
+    for c in causes {
+        let size = if angular { c.dw.length() } else { c.dv.length() }
+        rows.push(codemode.obj([
+            ("source", text(c.source)), ("entity", text_or_null(c.other)), ("share", number(if total > 0.0 { size / total } else { 0.0 }))
+            ("dv_x", number(c.dv.x)), ("dv_y", number(c.dv.y)), ("dv_z", number(c.dv.z)), ("dw_x", number(c.dw.x)), ("dw_y", number(c.dw.y))
+            ("dw_z", number(c.dw.z)), ("first_tick", codemode.unsigned_value(c.first_tick)), ("last_tick", codemode.unsigned_value(c.last_tick))
+        ]))
+    }
+    let evidence = why_evidence(st.world, entity, field, std.num.max(now, 1) - 1) catch { e => fail op_error("engine_error", sandbox_detail(e)) }
+    reply_of(codemode.obj([
+        ("entity", text(entity)), ("field", text(field)), ("causes", codemode.arr(rows)), ("evidence", check_values(evidence))
+        ("summary", .Str(codemode.sanitize_untrusted_field("", why_summary(st.world, entity, field, causes), 600)))
+    ]))
+}
+
+/// The structural, observed and causal evidence of `myaku why` for the newest tick.
+priv fn why_evidence(w: World, entity: str, field: str, tick: u64) -> Vec<core.EvidenceCheck> fails { lab.SandboxError } {
+    let has_body = false
+    let out: Vec<core.EvidenceCheck> = []
+    let lab_field = if field == "position" { "pos" } else { "vel" }
+    for sb in w.solid {
+        has_body = sb.body_of(entity).is_some()
+        if !has_body { break }
+        let r = lab.why_3d(sb, entity, lab_field, .Some(tick))?
+        out.append_move(r.structural)
+        out.append_move(r.observed)
+        out.append_move(r.causal)
+    }
+    for sb in w.flat {
+        has_body = sb.body_of(entity).is_some()
+        if !has_body { break }
+        let r = lab.run_why(sb, entity, lab_field, .Some(tick))?
+        out.append_move(r.structural)
+        out.append_move(r.observed)
+        out.append_move(r.causal)
+    }
+    if !has_body { out.push(core.EvidenceCheck.new(.Structural, .Warn, entity, "scenery without a physics body")) }
+    out
+}
+
+priv fn World.placed(w: World, id: str) -> Option<Placed> {
+    for sb in w.solid {
+        let .Some(r) = sb.resolved_of(id) else { return .None }
+        return .Some(placed_3d(sb, r))
+    }
+    for sb in w.flat {
+        let .Some(e) = sb.session.authored.find_entity(id) else { return .None }
+        return .Some(placed_2d(sb, e))
+    }
+    .None
+}
+
+priv fn why_summary(w: World, entity: str, field: str, causes: [Cause]) -> str {
+    let .Some(p) = w.placed(entity) else { return "$entity is gone" }
+    let state = match field {
+        "position" => "at (${p.position.x}, ${p.position.y}, ${p.position.z})"
+        "angular_velocity" => "spinning at ${p.spin.length()} rad/s"
+        "sleep" => if p.awake { "awake" } else { "at rest" }
+        _ => "moving at ${p.velocity.length()} m/s"
+    }
+    if causes.is_empty() { return "$entity is $state; no force acted on it in this window" }
+    let top = causes[0]
+    let who = match top.other {
+        .Some(name) => "${top.source} with $name"
+        .None => top.source.clone()
+    }
+    "$entity is $state; the largest cause is $who (dv ${top.dv.x}, ${top.dv.y}, ${top.dv.z} m/s over ticks ${top.first_tick} to ${top.last_tick})"
+}
+
+priv fn physics_impulses(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    require_history(st)?
+    let opts = arg_opts(args, 0, ["entity", "ticks", "limit"], "invalid_ticks")?
+    let entity = opt_str(opts, "entity", "unknown_entity")?
+    if entity is .Some(id) && !st.world.has_entity(id) { fail unknown_entity(st, id) }
+    let ticks = opt_u64(opts, "ticks", 1, 1, MAX_STEP_TICKS, "invalid_ticks")?
+    let limit = opt_u64(opts, "limit", 20, 1, 200, "invalid_limit")?
+    let now = st.world.physics_tick()
+    let entries = st.world.impulses(entity, if now > ticks { now - ticks } else { 0 })
+    entries.sort_by({ x, y =>
+        if x.tick != y.tick { if x.tick > y.tick { .Less } else { .Greater } } else { largest_first(x.dv.length(), y.dv.length()) }
+    })
+    let rows: Vec<codemode.CodeValue> = []
+    for e in entries {
+        if rows.len() == limit { break }
+        rows.push(codemode.obj([
+            ("tick", codemode.unsigned_value(e.tick)), ("entity", text(e.entity)), ("source", text(e.source)), ("other", text_or_null(e.other))
+            ("dv", vec3_value(e.dv)), ("dw", vec3_value(e.dw))
+        ]))
+    }
+    reply_of(codemode.arr(rows))
+}
+
+/// Snapshots of one run, one per tick, in whichever dimension the world has.
+priv struct RunTrace {
+    flat: Vec<phys2.TickSnapshot2D> = []
+    solid: Vec<phys3.TickSnapshot3D> = []
+}
+
+priv fn capture_tick(mut t: RunTrace, w: World) {
+    for sb in w.solid { t.solid.push(phys3.capture_tick_snapshot3d(sb.physics)) }
+    for sb in w.flat { t.flat.push(phys2.capture_tick_snapshot2d(sb.physics)) }
+}
+
+/// Runs a copy of `start` from tick `from` for `ticks` more, keeping what happens after `from`.
+priv fn trace_run(start: RunOrigin, tape: RunTape, from: u64, ticks: u64) -> (RunTrace, World) fails { lab.SandboxError } {
+    let w = start.world.duplicate()
+    let step = start.step
+    while w.tick() < from {
+        let _ = advance(mut w, tape, step)?
+        step += 1
+    }
+    let trace = RunTrace {}
+    capture_tick(mut trace, w)
+    for _ in 0..ticks {
+        let _ = advance(mut w, tape, step)?
+        step += 1
+        capture_tick(mut trace, w)
+    }
+    (trace, w)
+}
+
+/// The world of a saved run to start a baseline from: the newest one no later than `from`.
+priv fn baseline_origin(saved: SavedState, from: u64) -> Option<RunOrigin> {
+    let best: Option<RunOrigin> = .None
+    if saved.world.tick() <= from { return .Some(RunOrigin { step: saved.history.steps, world: saved.world.duplicate() }) }
+    for o in saved.history.origins {
+        if o.world.tick() <= from { best = .Some(o.duplicate()) }
+    }
+    best
+}
+
+/// A collapse diagnosis of either dimension, with entity names.
+priv struct Collapse {
+    found: bool
+    tick: u64
+    falling: Option<str>
+    woken: Option<str>
+    flip: Option<(str, str)>
+    dropped_impulse: f32
+    penetration: f32
+    summary: str
+}
+
+priv fn diagnose(w: World, baseline: Option<RunTrace>, run: RunTrace, slop: f32) -> Collapse {
+    if w.is_3d() {
+        let d = match baseline {
+            .Some(b) => phys3.diagnose_collapse3d(b.solid, run.solid, slop)
+            .None => phys3.diagnose_collapse_standalone3d(run.solid, slop)
+        }
+        return Collapse {
+            found: d.found_anomaly, tick: d.divergence_tick, falling: name_option(w, d.first_falling_body), woken: name_option(w, d.first_woken_body)
+            flip: name_pair(w, d.first_feature_flip_pair), dropped_impulse: d.dropped_impulse, penetration: d.spike_penetration, summary: d.summary.clone()
+        }
+    }
+    let d = match baseline {
+        .Some(b) => phys2.diagnose_collapse2d(b.flat, run.flat, slop)
+        .None => phys2.diagnose_collapse_standalone2d(run.flat, slop)
+    }
+    Collapse {
+        found: d.found_anomaly, tick: d.divergence_tick, falling: name_option(w, d.first_falling_body), woken: name_option(w, d.first_woken_body)
+        flip: name_pair(w, d.first_feature_flip_pair), dropped_impulse: d.dropped_impulse, penetration: d.spike_penetration, summary: d.summary.clone()
+    }
+}
+
+/// The physics diagnosis also flags a settling stack whose contacts only changed feature or whose
+/// bodies only woke. Such a stack held, so it is not reported as a collapse.
+priv fn held_if_nothing_fell(c: Collapse, slop: f32) -> Collapse {
+    if !c.found || c.falling.is_some() || c.penetration > slop * 2.0 + 0.002 { return c.clone() }
+    let held = c.clone()
+    held.found = false
+    held.tick = 0
+    held.summary = "[Observed] The stack held: no body fell and none sank beyond the slop. Contacts or sleep first changed at tick ${c.tick}."
+    held
+}
+
+priv fn name_option(w: World, id: Option<core.EntityId>) -> Option<str> {
+    match id {
+        .Some(e) => .Some(w.name_of(e))
+        .None => .None
+    }
+}
+
+priv fn name_pair(w: World, pair: Option<(core.EntityId, core.EntityId)>) -> Option<(str, str)> {
+    match pair {
+        .Some((a, b)) => .Some((w.name_of(a), w.name_of(b)))
+        .None => .None
+    }
+}
+
+/// Contacts that touch `body` now, deepest first.
+priv fn World.contacts_of(w: World, body: str) -> Vec<codemode.CodeValue> {
+    let rows: Vec<(f32, codemode.CodeValue)> = []
+    for sb in w.solid {
+        let .Some(id) = sb.name_to_entity.lookup(body) else { return [] }
+        for m in sb.physics.contacts() {
+            if m.body_a != id && m.body_b != id { continue }
+            let depth: f32 = 0.0
+            let impulse: f32 = 0.0
+            for i in 0..m.count.to_u64() {
+                depth = std.f32.max(depth, m.points[i].penetration)
+                impulse += m.points[i].normal_impulse
+            }
+            rows.push((depth, contact_row(w.name_of(m.body_a), w.name_of(m.body_b), depth, impulse)))
+        }
+    }
+    for sb in w.flat {
+        let .Some(id) = sb.name_to_entity.lookup(body) else { return [] }
+        for m in sb.physics.contacts() {
+            if m.body_a != id && m.body_b != id { continue }
+            let depth: f32 = 0.0
+            let impulse: f32 = 0.0
+            for i in 0..m.count.to_u64() {
+                depth = std.f32.max(depth, m.points[i].penetration)
+                impulse += m.points[i].normal_impulse
+            }
+            rows.push((depth, contact_row(w.name_of(m.body_a), w.name_of(m.body_b), depth, impulse)))
+        }
+    }
+    rows.sort_by({ x, y => largest_first(x.0, y.0) })
+    [rows[i].1.clone() for i in 0..std.num.min(rows.len(), 8)]
+}
+
+priv fn contact_row(a: str, b: str, penetration: f32, impulse: f32) -> codemode.CodeValue {
+    codemode.obj([("a", text(a)), ("b", text(b)), ("penetration", number(penetration)), ("normal_impulse", number(impulse))])
+}
+
+priv fn physics_why_collapse(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    require_world(st)?
+    let opts = arg_opts(args, 0, ["baseline", "slop"], "invalid_slop")?
+    let slop = opt_f32(opts, "slop", 0.02, "invalid_slop")?
+    if slop < 0.0 { fail op_error("invalid_slop", "slop must be at least 0") }
+    if st.history.origins.is_empty() { fail op_error("no_history", "no ticks have run since the scene was loaded, edited or restored") }
+    let origin = st.history.origins[0].duplicate()
+    let from = origin.world.tick()
+    let ticks = st.history.steps - origin.step
+    let (run, replayed) = trace_run(origin, st.history.tape, from, ticks) catch { e => fail op_error("engine_error", sandbox_detail(e)) }
+    if replayed.state_hash() != st.world.state_hash() { fail op_error("engine_error", "replaying this run did not reproduce it, so no diagnosis is possible") }
+    let baseline: Option<RunTrace> = .None
+    if !is_missing(opts, "baseline") {
+        let saved = checkpoint_arg(st, field_of(opts, "baseline"), "baseline")?
+        if st.saved[saved].source.path != st.source.path { fail op_error("invalid_checkpoint", "the baseline is of another scene") }
+        let .Some(start) = baseline_origin(st.saved[saved], from) else {
+            fail op_error("invalid_checkpoint", "the baseline starts after this run does. Take it from the same starting tick, $from or earlier")
+        }
+        let (trace, _) = trace_run(start, st.saved[saved].history.tape, from, ticks) catch { e => fail op_error("invalid_checkpoint", sandbox_detail(e)) }
+        baseline = .Some(trace)
+    }
+    let level = if baseline.is_some() { core.EvidenceLevel.Causal } else { core.EvidenceLevel.Observed }
+    let c = held_if_nothing_fell(diagnose(st.world, baseline, run, slop), slop)
+    let pair: codemode.CodeValue = match c.flip {
+        .Some((a, b)) => text_list([a, b])
+        .None => .Null
+    }
+    let suspect = c.falling ?? (c.woken ?? "")
+    reply_of(codemode.obj([
+        ("found_anomaly", .Bool(c.found)), ("divergence_tick", codemode.unsigned_value(c.tick)), ("first_tick", codemode.unsigned_value(c.tick))
+        ("first_falling_body", text_or_null(c.falling)), ("first_woken_body", text_or_null(c.woken)), ("first_feature_flip_pair", pair)
+        ("dropped_impulse", number(c.dropped_impulse)), ("spike_penetration", number(c.penetration)), ("summary", text(c.summary))
+        ("contacts", codemode.arr(st.world.contacts_of(suspect))), ("ticks_examined", .Int(ticks.to_i64())), ("evidence_level", text(level.label()))
+    ]))
+}
+
+priv fn physics_raycast(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    require_world(st)?
+    let code = "invalid_ray"
+    let opts = arg_opts(args, 0, ["origin", "direction", "max_distance"], code)?
+    let .Some(origin) = opt_point(opts, "origin", code)? else { fail op_error(code, "origin is missing") }
+    let .Some(direction) = opt_point(opts, "direction", code)? else { fail op_error(code, "direction is missing") }
+    let reach = opt_f32(opts, "max_distance", 100.0, code)?
+    let length = direction.length()
+    if !(length > 0.0) || !std.f32.is_finite(length) { fail op_error(code, "direction must not be zero") }
+    if !(reach > 0.0) { fail op_error(code, "max_distance must be positive") }
+    let unit = math.Vec3.new(direction.x / length, direction.y / length, direction.z / length)
+    for sb in st.world.solid {
+        let .Some(h) = sb.physics.raycast3d(origin, unit, reach, phys3.ALL_LAYERS) else { break }
+        return ray_reply(st.world.name_of(h.body), h.distance, h.point, h.normal)
+    }
+    for sb in st.world.flat {
+        let .Some(h) = sb.physics.raycast(origin.x, origin.y, unit.x * reach, unit.y * reach, phys2.ALL_LAYERS) else { break }
+        return ray_reply(st.world.name_of(h.body), h.t * reach, math.Vec3.new(h.x, h.y, 0.0), math.Vec3.new(h.normal_x, h.normal_y, 0.0))
+    }
+    reply_of(codemode.obj([("hit", .Bool(false))]))
+}
+
+priv fn ray_reply(entity: str, distance: f32, point: math.Vec3, normal: math.Vec3) -> codemode.BridgeReply {
+    reply_of(codemode.obj([
+        ("hit", .Bool(true)), ("entity", text(entity)), ("entity_id", text(entity)), ("distance", number(distance))
+        ("point", vec3_value(point)), ("normal", vec3_value(normal))
+    ]))
+}
+
+// myaku.nav
+
+/// A walkable map of the current scene's static bodies. One of `solid` and `flat` has one element.
+priv struct NavScene {
+    solid: Vec<myaku_nav.NavQuery> = []
+    flat: Vec<myaku_nav.Grid2D> = []
+    origin_x: f32
+    origin_y: f32
+    cell: f32
+    width: u64
+    depth: u64
+}
+
+/// Bounds on the ground plane: x and z in 3D, x and y in 2D.
+@derive(Copy)
+priv struct Extent {
+    min_x: f32
+    min_y: f32
+    max_x: f32
+    max_y: f32
+}
+
+priv const NAV_MAX_CELLS: u64 = 96
+/// Bodies wider than this are treated as endless ground and do not set the size of the map.
+priv const NAV_MAX_EXTENT: f32 = 200.0
+
+priv fn extent_grown(all: Option<Extent>, e: Extent) -> Option<Extent> {
+    if !std.f32.is_finite(e.min_x + e.min_y + e.max_x + e.max_y) || e.max_x - e.min_x > NAV_MAX_EXTENT || e.max_y - e.min_y > NAV_MAX_EXTENT { return all }
+    let .Some(a) = all else { return .Some(e) }
+    .Some(Extent {
+        min_x: std.f32.min(a.min_x, e.min_x), min_y: std.f32.min(a.min_y, e.min_y)
+        max_x: std.f32.max(a.max_x, e.max_x), max_y: std.f32.max(a.max_y, e.max_y)
+    })
+}
+
+priv fn body_extent_2d(b: phys2.Body2D) -> Extent {
+    let c = std.f32.abs(std.f32.cos(b.pose.angle))
+    let s = std.f32.abs(std.f32.sin(b.pose.angle))
+    let (cx, cy, hx, hy) = match b.shape {
+        .Circle { radius } => (b.pose.x, b.pose.y, radius, radius)
+        .Box { half_w, half_h } => (b.pose.x, b.pose.y, half_w * c + half_h * s, half_w * s + half_h * c)
+        .Segment { ax, ay, bx, by } => {
+            let cs = std.f32.cos(b.pose.angle)
+            let sn = std.f32.sin(b.pose.angle)
+            let (x0, y0) = (b.pose.x + ax * cs - ay * sn, b.pose.y + ax * sn + ay * cs)
+            let (x1, y1) = (b.pose.x + bx * cs - by * sn, b.pose.y + bx * sn + by * cs)
+            ((x0 + x1) * 0.5, (y0 + y1) * 0.5, std.f32.abs(x1 - x0) * 0.5, std.f32.abs(y1 - y0) * 0.5)
+        }
+    }
+    Extent { min_x: cx - hx, min_y: cy - hy, max_x: cx + hx, max_y: cy + hy }
+}
+
+/// The map's cells: half a metre each, or larger when the scene would need too many.
+priv fn nav_frame(all: Extent, finest: f32) -> (f32, f32, f32, u64, u64) {
+    let w = all.max_x - all.min_x
+    let d = all.max_y - all.min_y
+    let cell = std.f32.max(finest, std.f32.max(w, d) / NAV_MAX_CELLS.to_f32())
+    (all.min_x, all.min_y, cell, cells_across(w, cell), cells_across(d, cell))
+}
+
+priv fn cells_across(length: f32, cell: f32) -> u64 { std.num.clamp(std.f32.ceil(length / cell).to_u64(), 1, NAV_MAX_CELLS) }
+
+priv fn no_navmesh(why: str) -> codemode.BridgeError { op_error("no_navmesh", why) }
+
+priv fn build_nav(w: World, radius: f32) -> NavScene fails { codemode.BridgeError } {
+    if !(radius > 0.0) || radius > 10.0 { fail op_error("invalid_agent", "agent_radius must be above 0 and at most 10 metres") }
+    let all: Option<Extent> = .None
+    for sb in w.solid {
+        let endless = false
+        for id in sb.physics.body_ids() {
+            let .Some(b) = sb.physics.body(id) else { continue }
+            if b.kind != .Static { continue }
+            let .Some(a) = sb.physics.body_aabb(id) else { continue }
+            let next = extent_grown(all, Extent { min_x: a.min_x, min_y: a.min_z, max_x: a.max_x, max_y: a.max_z })
+            if next.is_none() || a.max_x - a.min_x > NAV_MAX_EXTENT { endless = true }
+            all = next
+        }
+        let around = all ?? Extent { min_x: -16.0, min_y: -16.0, max_x: 16.0, max_y: 16.0 }
+        if all.is_none() && !endless { fail no_navmesh("the scene has no static body to stand on") }
+        let (x, z, cell, width, depth) = nav_frame(around, 0.5)
+        let config = myaku_nav.BakeConfig {
+            width, depth, origin_x: x, origin_z: z, cell_size: cell, layers: 8, agent: myaku_nav.AgentProfile { radius }
+        }
+        let baked = myaku_nav.NavQuery.bake(sb.physics, config) catch {
+            myaku_nav.NavFail.InvalidAgentProfile => fail op_error("invalid_agent", "agent_radius $radius cannot be used")
+            e => fail no_navmesh("the walkable map could not be built: $e. ${e.howto()}")
+        }
+        if baked.node_count() == 0 { fail no_navmesh("no static surface is wide and level enough to walk on") }
+        return NavScene { solid: [move baked], origin_x: x, origin_y: z, cell, width, depth }
+    }
+    for sb in w.flat {
+        let blocks: Vec<Extent> = []
+        for id in sb.physics.body_ids() {
+            let .Some(b) = sb.physics.body(id) else { continue }
+            if b.kind != .Static { continue }
+            let e = body_extent_2d(b)
+            all = extent_grown(all, e)
+            blocks.push(e)
+        }
+        let .Some(around) = all else { fail no_navmesh("the scene has no static body to bound a map") }
+        let (x, y, cell, width, depth) = nav_frame(around, 0.25)
+        let grid = myaku_nav.Grid2D.new(width, depth) catch { e => fail no_navmesh("$e") }
+        for row in 0..depth {
+            for col in 0..width {
+                let cx = x + (col.to_f32() + 0.5) * cell
+                let cy = y + (row.to_f32() + 0.5) * cell
+                for b in blocks {
+                    if cx < b.min_x || cx > b.max_x || cy < b.min_y || cy > b.max_y { continue }
+                    let _ = grid.set_flags(row * width + col, myaku_nav.BLOCKED)
+                    break
+                }
+            }
+        }
+        return NavScene { flat: [move grid], origin_x: x, origin_y: y, cell, width, depth }
+    }
+    fail op_error("no_scene", "no scene is loaded")
+}
+
+/// The cell of a 2D map that holds a point.
+priv fn NavScene.cell_of(n: NavScene, p: math.Vec3) -> Option<u64> {
+    let col = std.f32.floor((p.x - n.origin_x) / n.cell)
+    let row = std.f32.floor((p.y - n.origin_y) / n.cell)
+    if !(col >= 0.0) || !(row >= 0.0) || col >= n.width.to_f32() || row >= n.depth.to_f32() { return .None }
+    .Some(row.to_u64() * n.width + col.to_u64())
+}
+
+/// Cells an agent of `radius` covers.
+priv fn NavScene.size_class(n: NavScene, radius: f32) -> u64 { std.num.max(std.f32.ceil(2.0 * radius / n.cell - 0.001).to_u64(), 1) }
+
+priv const NAV_BUDGET: u64 = 200_000
+
+/// A route or the reason there is none, in one shape for both dimensions.
+priv struct Route {
+    found: bool
+    points: Vec<math.Vec3> = []
+    expanded: u64 = 0
+    cost: myaku_nav.CostBreakdown = myaku_nav.CostBreakdown {}
+    reason: Option<myaku_nav.NavFail> = .None
+    cell: Option<(u64, u64, u64)> = .None
+    howto: Option<str> = .None
+}
+
+priv fn failed_route(r: myaku_nav.NavFailReport) -> Route {
+    Route {
+        found: false, expanded: r.expanded_nodes, cost: r.cost_breakdown, reason: .Some(r.reason)
+        cell: .Some((r.x, r.row, r.layer)), howto: .Some(r.howto.clone())
+    }
+}
+
+priv fn off_nav(reason: myaku_nav.NavFail) -> Route { Route { found: false, reason: .Some(reason), howto: .Some(reason.howto()) } }
+
+priv fn find_route(n: NavScene, start: math.Vec3, goal: math.Vec3, radius: f32) -> Route {
+    for m in n.solid {
+        let scratch = myaku_nav.NavSearchScratch.new(m.node_count())
+        match m.find_path_between(mut scratch, start, goal, 1.0, NAV_BUDGET) {
+            .Failed(r) => return failed_route(r)
+            .Found { path, cost_breakdown, expanded_nodes, .. } => {
+                let points: Vec<math.Vec3> = match m.corners(scratch, path) {
+                    .Found(corners) => corners.clone()
+                    .Failed(_) => [start, goal]
+                }
+                return Route { found: true, points, expanded: expanded_nodes, cost: cost_breakdown }
+            }
+        }
+    }
+    for g in n.flat {
+        let .Some(from) = n.cell_of(start) else { return off_nav(.OffNavStart) }
+        let .Some(to) = n.cell_of(goal) else { return off_nav(.OffNavGoal) }
+        let scratch = myaku_nav.NavSearchScratch.new(g.node_count())
+        match g.find_path(mut scratch, from, to, n.size_class(radius), NAV_BUDGET) {
+            .Failed(r) => return failed_route(r)
+            .Found { path, cost_breakdown, expanded_nodes, .. } => {
+                let points: Vec<math.Vec3> = []
+                for node in scratch.nodes(path) {
+                    let x = n.origin_x + ((node % n.width).to_f32() + 0.5) * n.cell
+                    let y = n.origin_y + ((node / n.width).to_f32() + 0.5) * n.cell
+                    points.push(math.Vec3.new(x, y, 0.0))
+                }
+                return Route { found: true, points, expanded: expanded_nodes, cost: cost_breakdown }
+            }
+        }
+    }
+    off_nav(.OffNavStart)
+}
+
+/// A Q16 cost in metres.
+priv fn cost_value(q16: i64, cell: f32) -> codemode.CodeValue { number64(q16.to_f64() / myaku_nav.Q16_ONE.to_f64() * cell.to_f64()) }
+
+priv fn reason_value(r: Option<myaku_nav.NavFail>) -> codemode.CodeValue {
+    match r {
+        .Some(e) => {
+            let name = "$e"
+            .Str(name.strip_prefix("NavFail.") ?? name)
+        }
+        .None => .Null
+    }
+}
+
+priv fn nav_path(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    require_world(st)?
+    let .Some(from) = read_point(arg_at(args, 0)) else { fail op_error("invalid_route", "from must be { x, y, z }") }
+    let .Some(to) = read_point(arg_at(args, 1)) else { fail op_error("invalid_route", "to must be { x, y, z }") }
+    let opts = arg_opts(args, 2, ["agent_radius"], "invalid_agent")?
+    let radius = opt_f32(opts, "agent_radius", 0.35, "invalid_agent")?
+    let nav = build_nav(st.world, radius)?
+    let r = find_route(nav, from, to, radius)
+    let total = r.cost.distance_q16 + r.cost.terrain_q16 + r.cost.links_q16
+    reply_of(codemode.obj([
+        ("found", .Bool(r.found)), ("points", codemode.arr([vec3_value(p) for p in r.points]))
+        ("cost", if r.found { cost_value(total, nav.cell) } else { number(0.0) }), ("expanded_nodes", .Int(r.expanded.to_i64()))
+        ("reason", reason_value(r.reason)), ("howto", text_or_null(r.howto)), ("from", vec3_value(from)), ("to", vec3_value(to))
+        ("agent_radius", number(radius))
+    ]))
+}
+
+/// The route demos of `myaku nav why`, by name.
+priv fn nav_demo(scenario: str, opts: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    let code = "invalid_route"
+    let solid = opt_bool(opts, "mode_3d", false, code)? || opt_str(opts, "dimension", code)? == .Some("3d") || has_name(["ramp", "bridge", "jump"], scenario)
+    let known: Vec<str> = if solid { ["door", "ramp", "bridge", "jump"] } else { ["door", "mud"] }
+    if !has_name(known, scenario) { fail op_error(code, "scenario ${quoted(scenario)} is not one of ${std.text.join(known, ", ")}") }
+    let r = lab.run_nav_why(solid, scenario, opt_bool(opts, "lock_door", false, code)?, opt_u64(opts, "agent_size", 1, 1, 64, code)?.to_u32())
+    let howto: Option<str> = match r.reason {
+        .Some(e) => .Some(e.howto())
+        .None => .None
+    }
+    reply_of(codemode.obj([
+        ("found", .Bool(r.found)), ("reason", reason_value(r.reason)), ("scenario", text(scenario)), ("summary", text(r.text)), ("howto", text_or_null(howto))
+        ("distance_cost", number(nav_cost_of(r.text, "distance_q16"))), ("terrain_cost", number(nav_cost_of(r.text, "terrain_q16")))
+        ("link_cost", number(nav_cost_of(r.text, "links_q16")))
+    ]))
+}
+
+/// A `name=number` figure in a nav report, or 0 when the report has none.
+priv fn nav_cost_of(report: str, name: str) -> f32 {
+    for word in std.text.split_whitespace(report) {
+        if !word.starts_with("$name=") { continue }
+        let raw = word.split("=")[1].clone()
+        let x: Option<f64> = try std.num.parse_f64(raw)
+        return (x ?? 0.0).to_f32()
+    }
+    0.0
+}
+
+priv fn nav_why(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    let code = "invalid_route"
+    let route = arg_at(args, 0)
+    if route is .Str(name) { return nav_demo(name, arg_opts(args, 1, ["mode_3d", "dimension", "lock_door", "agent_size"], code)?)? }
+    if route.get_str("scenario") is .Some(name) { return nav_demo(name, route)? }
+    require_world(st)?
+    let bad = op_error(code, "pass a result of myaku.nav.path, { from, to } with two { x, y, z } points, or a demo name: door, mud, ramp, bridge or jump")
+    let .Some(from) = read_point(field_of(route, "from")) else { fail bad }
+    let .Some(to) = read_point(field_of(route, "to")) else { fail bad }
+    let radius = opt_f32(route, "agent_radius", 0.35, "invalid_agent")?
+    let nav = build_nav(st.world, radius)?
+    let r = find_route(nav, from, to, radius)
+    let cell: codemode.CodeValue = match r.cell {
+        .Some((x, row, layer)) => codemode.obj([("x", .Int(x.to_i64())), ("row", .Int(row.to_i64())), ("layer", .Int(layer.to_i64()))])
+        .None => .Null
+    }
+    reply_of(codemode.obj([
+        ("found", .Bool(r.found)), ("reason", reason_value(r.reason)), ("cell", cell), ("distance_cost", cost_value(r.cost.distance_q16, nav.cell))
+        ("terrain_cost", cost_value(r.cost.terrain_q16, nav.cell)), ("link_cost", cost_value(r.cost.links_q16, nav.cell)), ("howto", text_or_null(r.howto))
+        ("expanded_nodes", .Int(r.expanded.to_i64()))
+    ]))
+}
+
+/// A span on the largest connected floor, for a scene that names no spawn.
+priv fn main_floor(m: myaku_nav.NavQuery) -> Option<u64> {
+    let seen: Vec<bool> = [false for _ in 0..m.node_count()]
+    let best: Option<u64> = .None
+    let largest: u64 = 0
+    for first in 0..m.node_count() {
+        if seen[first] || m.span(first) is .None { continue }
+        seen[first] = true
+        let island: Vec<u64> = [first]
+        let next: u64 = 0
+        while next < island.len() {
+            for link in m.adjacency(island[next]) {
+                if seen[link.to] { continue }
+                seen[link.to] = true
+                island.push(link.to)
+            }
+            next += 1
+        }
+        if island.len() > largest {
+            largest = island.len()
+            best = .Some(first)
+        }
+    }
+    best
+}
+
+priv fn nav_audit(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    let opts = arg_opts(args, 0, ["spawn", "agent_radius", "demo"], "off_nav_start")?
+    if opt_str(opts, "demo", "off_nav_start")? is .Some(demo) {
+        let report = lab.run_nav_audit(demo == "3d")
+        return reply_of(codemode.obj([
+            ("passed", .Bool(all_pass(report.checks))), ("checks", check_values(report.checks)), ("navmesh_hash", hash_string(report.navmesh_hash))
+        ]))
+    }
+    require_world(st)?
+    let radius = opt_f32(opts, "agent_radius", 0.35, "invalid_agent")?
+    let spawn = opt_point(opts, "spawn", "off_nav_start")?
+    let nav = build_nav(st.world, radius)?
+    let checks: Vec<core.EvidenceCheck> = []
+    let hash: u64 = 0
+    let off = "the spawn is not on walkable ground"
+    for m in nav.solid {
+        let found = match spawn {
+            .Some(p) => m.project(p, 1.0)
+            .None => main_floor(m)
+        }
+        let .Some(node) = found else { fail op_error("off_nav_start", off) }
+        checks = myaku_nav.audit_nav_3d(m, node)
+        hash = m.navmesh_hash()
+    }
+    for g in nav.flat {
+        let size = nav.size_class(radius)
+        let found: Option<u64> = .None
+        if spawn is .Some(p) { found = nav.cell_of(p) } else {
+            for cell in 0..g.node_count() {
+                if g.clearance_at(cell) >= size {
+                    found = .Some(cell)
+                    break
+                }
+            }
+        }
+        let .Some(node) = found else { fail op_error("off_nav_start", off) }
+        if g.clearance_at(node) < size { fail op_error("off_nav_start", off) }
+        checks = myaku_nav.audit_nav_2d(g, node, size)
+        hash = g.state_hash()
+    }
+    reply_of(codemode.obj([("passed", .Bool(all_pass(checks))), ("checks", check_values(checks)), ("navmesh_hash", hash_string(hash))]))
+}
+
+priv fn nav_obstacles(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    require_world(st)?
+    let opts = arg_opts(args, 0, ["near", "limit"], "invalid_limit")?
+    let near = opt_point(opts, "near", "invalid_limit")?
+    let limit = opt_u64(opts, "limit", 50, 1, 200, "invalid_limit")?
+    let _ = build_nav(st.world, 0.35)?
+    let rows: Vec<(f32, codemode.CodeValue)> = []
+    for sb in st.world.solid {
+        for id in sb.physics.body_ids() {
+            let .Some(b) = sb.physics.body(id) else { continue }
+            let .Some(a) = sb.physics.body_aabb(id) else { continue }
+            if b.kind == .Static || b.sensor { continue }
+            let radius = std.f32.max(a.max_x - a.min_x, a.max_z - a.min_z) * 0.5
+            push_obstacle(mut rows, st.world.name_of(id), b.kind == .Dynamic, b.pose.position, radius, near)
+        }
+    }
+    for sb in st.world.flat {
+        for id in sb.physics.body_ids() {
+            let .Some(b) = sb.physics.body(id) else { continue }
+            if b.kind == .Static || b.sensor { continue }
+            let e = body_extent_2d(b)
+            let radius = std.f32.max(e.max_x - e.min_x, e.max_y - e.min_y) * 0.5
+            push_obstacle(mut rows, st.world.name_of(id), b.kind == .Dynamic, math.Vec3.new(b.pose.x, b.pose.y, 0.0), radius, near)
+        }
+    }
+    if near.is_some() { rows.sort_by({ x, y => largest_first(y.0, x.0) }) }
+    reply_of(codemode.arr([rows[i].1.clone() for i in 0..std.num.min(rows.len(), limit)]))
+}
+
+/// Scene files have no doors, so a body that moves on rails is reported as `blocked`, never as a door.
+priv fn push_obstacle(mut rows: Vec<(f32, codemode.CodeValue)>, id: str, dynamic: bool, at: math.Vec3, radius: f32, near: Option<math.Vec3>) {
+    let distance = match near {
+        .Some(p) => at.distance(p)
+        .None => 0.0
+    }
+    rows.push((distance, codemode.obj([
+        ("id", text(id)), ("kind", text(if dynamic { "body" } else { "blocked" })), ("locked", .Bool(false)), ("position", vec3_value(at)), ("radius", number(radius))
+    ])))
+}
+
+// myaku.render and myaku.observe
+
+/// What a renderer needs to draw the live world. `RenderPort` starts from a scene file, so a world a
+/// script has changed is sent as a scene whose bodies are authored where they are now.
+priv struct RenderSource {
+    path: str
+    json: str
+    is_3d: bool
+    tick: u64
+    /// Whether bodies were moved into the scene. Their spin is lost, and their velocity too unless the
+    /// scene can hold one.
+    posed: bool
+}
+
+/// `still` sources may ask the renderer to simulate up to the tick; a sequence has to start there.
+priv fn render_source(st: EngineState, w: World, still: bool) -> RenderSource {
+    let tick = w.tick()
+    let plain = tick == 0 || (still && st.pristine && st.tuning == SolverTuning {})
+    if plain { return RenderSource { path: st.source.path.clone(), json: w.scene_json(), is_3d: w.is_3d(), tick, posed: false } }
+    let json = ""
+    for sb in w.solid {
+        let scene = sb.session.authored.clone()
+        let moving: Vec<author.ImpulseStrikeDef3D> = []
+        for e in mut scene.entities {
+            let .Some(b) = sb.body_of(e.id) else { continue }
+            if b.kind == .Static { continue }
+            e.x = b.pose.position.x
+            e.y = b.pose.position.y
+            e.z = b.pose.position.z
+            e.qx = b.pose.rotation.x
+            e.qy = b.pose.rotation.y
+            e.qz = b.pose.rotation.z
+            e.qw = b.pose.rotation.w
+            if b.kind == .Dynamic && !b.sleeping {
+                moving.push(author.ImpulseStrikeDef3D { tick: 0, entity_id: e.id.clone(), vx: b.velocity.x, vy: b.velocity.y, vz: b.velocity.z })
+            }
+        }
+        if scene.presentation is .Some(p) {
+            let look = p.clone()
+            for s in p.impulse_strikes {
+                if s.tick < tick { continue }
+                let later = author.ImpulseStrikeDef3D { tick: s.tick - tick, ..s.clone() }
+                moving = [m.clone() for m in moving if later.tick != 0 || m.entity_id != later.entity_id]
+                moving.push(later)
+            }
+            look.impulse_strikes = moving
+            scene.presentation = .Some(look)
+        }
+        json = scene.encode_pretty()
+    }
+    for sb in w.flat {
+        let scene = sb.session.authored.clone()
+        for e in mut scene.entities {
+            let .Some(b) = sb.body_of(e.id) else { continue }
+            if b.kind == .Static { continue }
+            e.x = b.pose.x
+            e.y = b.pose.y
+            e.angle = b.pose.angle
+            if b.kind == .Dynamic {
+                e.vel_x = .Some(b.vel_x)
+                e.vel_y = .Some(b.vel_y)
+            }
+        }
+        json = scene.encode_pretty()
+    }
+    RenderSource { path: st.source.path.clone(), json, is_3d: w.is_3d(), tick: 0, posed: true }
+}
+
+priv fn render_failed(e: RenderError) -> codemode.BridgeError { hinted_error(e.code, e.message, e.hint) }
+
+priv fn artifact_failed(e: ArtifactError) -> codemode.BridgeError {
+    match e {
+        .NotFound { id } => op_error("unknown_artifact", "no artifact is called ${quoted(id)}")
+        .InvalidId { detail } => op_error("unknown_artifact", detail)
+        .PathViolation { detail } => op_error("unknown_artifact", detail)
+        .TooLarge { size_bytes, max_bytes } => op_error("artifact_failed", "$size_bytes bytes is above the artifact limit of $max_bytes")
+        .Io { detail } => op_error("artifact_failed", detail)
+    }
+}
+
+priv fn artifact_ref(a: StoredArtifact) -> codemode.ArtifactRef {
+    codemode.ArtifactRef { uri: a.uri.clone(), name: a.name.clone(), mime_type: a.mime_type.clone(), description: a.description.clone() }
+}
+
+priv fn store_png(prefix: str, description: str, png: Vec<u8>) -> StoredArtifact needs { ArtifactAccess } fails { codemode.BridgeError } {
+    ArtifactAccess.store_bytes(prefix, "png", "image/png", description, png) catch { e => fail artifact_failed(e) }
+}
+
+priv fn decode_png(png: [u8], what: str) -> image.Image fails { codemode.BridgeError } {
+    image.decode(png, image.Caps {}) catch { _ => fail op_error("render_failed", "$what is not a readable image") }
+}
+
+priv fn look_of(img: image.Image) -> observe.LookStats fails { codemode.BridgeError } {
+    observe.measure_look(img.pixels, img.w, img.h, .Srgb) catch { _ => fail op_error("render_failed", "the image could not be measured") }
+}
+
+/// Mean linear luminance, without the sort `measure_look` needs for its percentiles.
+priv fn mean_luma(img: image.Image) -> f64 {
+    let linear: Vec<f64> = []
+    for i in 0u64..256 {
+        let c = i.to_f64() / 255.0
+        linear.push(if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) })
+    }
+    let sum: f64 = 0.0
+    let n = img.pixels.len() / 4
+    for i in 0..n {
+        let r = linear[img.pixels[i * 4].to_u64()]
+        let g = linear[img.pixels[i * 4 + 1].to_u64()]
+        let b = linear[img.pixels[i * 4 + 2].to_u64()]
+        sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+    if n == 0 { 0.0 } else { sum / n.to_f64() }
+}
+
+/// Render options every render operation takes besides its size.
+priv struct RenderStyle {
+    effects: Option<str>
+    cam_path: Option<str>
+}
+
+priv fn render_style(st: EngineState, opts: codemode.CodeValue) -> RenderStyle needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let cam_path = opt_str(opts, "cam_path", "invalid_path")?
+    if cam_path is .Some(raw) {
+        let (rel, abs) = canonicalize_within_root(st.config.workspace_root, raw) catch { e => fail path_error(e) }
+        if !file_exists(abs) { fail op_error("invalid_path", "no camera path is at ${quoted(raw)}") }
+        cam_path = .Some(rel.as_str().to_owned())
+    }
+    RenderStyle { effects: opt_str(opts, "effects", "invalid_effects")?, cam_path }
+}
+
+priv fn pose_note(src: RenderSource) -> codemode.CodeValue {
+    if !src.posed { return .Null }
+    text("Drawn from current body poses. Effects that depend on elapsed time restart at 0.")
+}
+
+priv fn render_shot_op(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs, RenderPort, ArtifactAccess } fails { codemode.BridgeError } {
+    require_world(st)?
+    let opts = arg_opts(args, 0, ["width", "height", "inline", "effects", "cam_path", "inspector"], "invalid_size")?
+    let width = opt_u64(opts, "width", 1280, 64, 3840, "invalid_size")?.to_u32()
+    let height = opt_u64(opts, "height", 720, 64, 2160, "invalid_size")?.to_u32()
+    let wants_inline = opt_bool(opts, "inline", false, "invalid_size")?
+    let inspector = opt_bool(opts, "inspector", false, "invalid_size")?
+    let style = render_style(st, opts)?
+    let src = render_source(st, st.world, true)
+    let shot = RenderPort.render_shot(RenderShotRequest {
+        scene_path: src.path.clone(), scene_json: src.json.clone(), is_3d: src.is_3d, tick: src.tick, width, height
+        effects: style.effects, cam_path: style.cam_path, inspector
+    }) catch { e => fail render_failed(e) }
+    let tick = st.world.tick()
+    let img = decode_png(shot.png_bytes, "the rendered frame")?
+    let stored = store_png("shot", "${st.source.path} at tick $tick, ${shot.width}x${shot.height}", shot.png_bytes)?
+    let link = artifact_ref(stored)
+    let note: codemode.CodeValue = .Null
+    if wants_inline {
+        let max_dim = st.config.max_inline_png_dim
+        let max_bytes = st.config.max_inline_png_bytes
+        if shot.width > max_dim || shot.height > max_dim {
+            note = text("Not inlined: ${shot.width}x${shot.height} is above $max_dim pixels a side. Read the uri instead.")
+        } else if shot.png_bytes.len() > max_bytes {
+            note = text("Not inlined: ${shot.png_bytes.len()} bytes is above $max_bytes. Read the uri instead.")
+        } else {
+            link.inline_base64 = .Some(encode_base64(shot.png_bytes))
+        }
+    }
+    let inlined = link.inline_base64.is_some()
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("uri", text(stored.uri)), ("width", .Int(shot.width.to_i64())), ("height", .Int(shot.height.to_i64())), ("tick", codemode.unsigned_value(tick))
+            ("mean_luma", number64(mean_luma(img))), ("clipped_white_pct", number(shot.clipped_pct)), ("crushed_black_pct", number(shot.crushed_pct))
+            ("p05", number(shot.luma_p05)), ("p50", number(shot.luma_p50)), ("p95", number(shot.luma_p95)), ("hdr_max", number(shot.hdr_max))
+            ("has_nan_hdr", .Bool(shot.has_nan_hdr)), ("bytes", .Int(shot.png_bytes.len().to_i64())), ("rendered_on_gpu", .Bool(shot.rendered_on_gpu))
+            ("inlined", .Bool(inlined)), ("inline_note", note), ("note", pose_note(src)), ("summary", text(shot.summary))
+        ])
+        artifacts: [link], gpu_renders: 1, has_nan_hdr: shot.has_nan_hdr
+    }
+}
+
+priv fn render_contact_sheet_op(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs, RenderPort, ArtifactAccess } fails { codemode.BridgeError } {
+    require_world(st)?
+    let opts = arg_opts(args, 0, ["ticks", "frames", "width", "height", "effects", "cam_path"], "invalid_size")?
+    let ticks = opt_u64(opts, "ticks", 120, 1, MAX_TEMPORAL_TICKS, "invalid_ticks")?
+    let frames = opt_u64(opts, "frames", 6, 1, 6, "gpu_render_limit_exceeded")?
+    let width = opt_u64(opts, "width", 320, 64, 640, "invalid_size")?.to_u32()
+    let height = opt_u64(opts, "height", 180, 64, 360, "invalid_size")?.to_u32()
+    let style = render_style(st, opts)?
+    let src = render_source(st, st.world, false)
+    let sheet = RenderPort.render_contact_sheet(ContactSheetRequest {
+        scene_path: src.path.clone(), scene_json: src.json.clone(), is_3d: src.is_3d, ticks, frames: frames.to_u32(), width, height
+        effects: style.effects, cam_path: style.cam_path
+    }) catch { e => fail render_failed(e) }
+    let start = st.world.tick()
+    let stored = store_png("sheet", "${st.source.path}, $frames frames from tick $start to ${start + ticks}", sheet.png_bytes)?
+    let marks: Vec<codemode.CodeValue> = []
+    for i in 0..frames { marks.push(codemode.unsigned_value(start + (if frames == 1 { ticks } else { ticks * i / (frames - 1) }))) }
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("uri", text(stored.uri)), ("width", .Int(sheet.width.to_i64())), ("height", .Int(sheet.height.to_i64())), ("ticks", codemode.arr(marks))
+            ("frames", .Int(sheet.frames.to_i64())), ("has_nan_hdr", .Bool(sheet.has_nan_hdr)), ("bytes", .Int(sheet.png_bytes.len().to_i64()))
+            ("note", pose_note(src)), ("summary", text(sheet.summary))
+        ])
+        artifacts: [artifact_ref(stored)], gpu_renders: frames, has_nan_hdr: sheet.has_nan_hdr
+    }
+}
+
+/// The left half of `a` beside the right half of `b`, with a white line between them.
+priv fn split_image(a: image.Image, b: image.Image) -> image.Image {
+    let out = a.pixels.clone()
+    let w = a.w.to_u64()
+    let half = w / 2
+    for y in 0..a.h.to_u64() {
+        for x in half..w {
+            let i = (y * w + x) * 4
+            for c in 0..4 { out[i + c] = if x == half { 255 } else { b.pixels[i + c] } }
+        }
+    }
+    image.Image { w: a.w, h: a.h, pixels: out }
+}
+
+priv fn look_value(l: observe.LookStats) -> codemode.CodeValue {
+    codemode.obj([
+        ("p05", number(l.p05)), ("p50", number(l.p50)), ("p95", number(l.p95)), ("clipped_white_pct", number(l.clipped_white_pct)), ("mean", number(l.mean))
+    ])
+}
+
+/// Both sides of a lighting comparison as the renderer returned them.
+priv struct LightingPair {
+    png_a: Vec<u8>
+    png_b: Vec<u8>
+    hdr_delta: f32
+    has_nan_hdr: bool
+    posed: bool
+    summary: str
+}
+
+priv fn render_proposed(st: EngineState, opts: codemode.CodeValue, width: u32, height: u32) -> LightingPair needs { RenderPort } fails { codemode.BridgeError } {
+    let proposed = st.world.duplicate()
+    let tuning = st.tuning
+    if !is_missing(opts, "light") {
+        let light = arg_opts(codemode.arr([field_of(opts, "light")]), 0, ["id", "direction", "color", "intensity"], "invalid_light")?
+        apply_edit(mut proposed, mut tuning, .Light(light))?
+    }
+    if !is_missing(opts, "presentation") {
+        let look = arg_opts(codemode.arr([field_of(opts, "presentation")]), 0, PRESENTATION_KEYS, "invalid_presentation")?
+        apply_edit(mut proposed, mut tuning, .Presentation(look))?
+    }
+    let shots: Vec<RenderShotResult> = []
+    let posed = false
+    for w in [st.world.duplicate(), proposed] {
+        let src = render_source(st, w, true)
+        posed = src.posed
+        shots.push(RenderPort.render_shot(RenderShotRequest {
+            scene_path: src.path.clone(), scene_json: src.json.clone(), is_3d: src.is_3d, tick: src.tick, width, height
+        }) catch { e => fail render_failed(e) })
+    }
+    LightingPair {
+        png_a: shots[0].png_bytes.clone(), png_b: shots[1].png_bytes.clone(), hdr_delta: shots[1].hdr_max - shots[0].hdr_max
+        has_nan_hdr: shots[0].has_nan_hdr || shots[1].has_nan_hdr, posed, summary: "current: ${shots[0].summary}; proposed: ${shots[1].summary}"
+    }
+}
+
+priv fn render_compare_lighting_op(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { RenderPort, ArtifactAccess } fails { codemode.BridgeError } {
+    require_world(st)?
+    let code = "invalid_size"
+    let opts = arg_opts(args, 0, ["light", "presentation", "width", "height", "toggle_effect", "effects_a", "effects_b", "lut_name"], code)?
+    let width = opt_u64(opts, "width", 1280, 64, 3840, code)?.to_u32()
+    let height = opt_u64(opts, "height", 720, 64, 2160, code)?.to_u32()
+    let toggle_effect = opt_str(opts, "toggle_effect", code)?
+    let effects_a = opt_str(opts, "effects_a", code)?
+    let effects_b = opt_str(opts, "effects_b", code)?
+    let lut_name = opt_str(opts, "lut_name", code)?
+    let proposed = !is_missing(opts, "light") || !is_missing(opts, "presentation")
+    let effects = toggle_effect.is_some() || effects_a.is_some() || effects_b.is_some() || lut_name.is_some()
+    if !proposed && !effects { fail op_error("nothing_to_compare", "pass light or presentation") }
+    if proposed && effects { fail op_error(code, "compare a scene change or an effect, not both at once") }
+    let pair = if proposed { render_proposed(st, opts, width, height)? } else {
+        let src = render_source(st, st.world, true)
+        let r = RenderPort.compare_lighting(CompareLightingRequest {
+            scene_path: src.path.clone(), scene_json: src.json.clone(), is_3d: src.is_3d, tick: src.tick, toggle_effect, effects_a, effects_b, lut_name, width, height
+        }) catch { e => fail render_failed(e) }
+        LightingPair { png_a: r.png_a_bytes, png_b: r.png_b_bytes, hdr_delta: r.hdr_delta, has_nan_hdr: r.has_nan_hdr, posed: src.posed, summary: r.summary }
+    }
+    let a = decode_png(pair.png_a, "the current frame")?
+    let b = decode_png(pair.png_b, "the proposed frame")?
+    if a.w != b.w || a.h != b.h { fail op_error("render_failed", "the two frames differ in size") }
+    let report = observe.compare_looks("current", a.pixels, "proposed", b.pixels, a.w, a.h) catch { _ => fail op_error("render_failed", "the frames could not be compared") }
+    let split = image.png_encode(split_image(a, b)) catch { _ => fail op_error("render_failed", "the split image could not be encoded") }
+    let where_at = "${st.source.path} at tick ${st.world.tick()}"
+    let sheet = store_png("lighting", "$where_at: current on the left, proposed on the right", split)?
+    let left = store_png("lighting-current", "$where_at, current", pair.png_a)?
+    let right = store_png("lighting-proposed", "$where_at, proposed", pair.png_b)?
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("uri", text(sheet.uri)), ("current_uri", text(left.uri)), ("proposed_uri", text(right.uri)), ("current", look_value(report.a))
+            ("proposed", look_value(report.b)), ("measured", text("whole frame")), ("mean_luma_delta", number(report.mean_luma_delta)), ("rmse", number(report.rmse))
+            ("max_diff", .Int(report.max_channel_diff.to_i64())), ("changed_pixels", .Int(report.differing_pixels.to_i64())), ("hdr_delta", number(pair.hdr_delta))
+            ("has_nan_hdr", .Bool(pair.has_nan_hdr)), ("summary", text(pair.summary))
+        ])
+        artifacts: [artifact_ref(sheet), artifact_ref(left), artifact_ref(right)], gpu_renders: 2, has_nan_hdr: pair.has_nan_hdr
+    }
+}
+
+priv fn render_record_clip_op(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs, RenderPort, ArtifactAccess } fails { codemode.BridgeError } {
+    require_world(st)?
+    let opts = arg_opts(args, 0, ["ticks", "width", "height", "effects", "cam_path"], "invalid_size")?
+    let ticks = opt_u64(opts, "ticks", 180, 1, 600, "clip_limit_exceeded")?
+    let width = opt_u64(opts, "width", 1280, 64, 1920, "invalid_size")?.to_u32()
+    let height = opt_u64(opts, "height", 720, 64, 1080, "invalid_size")?.to_u32()
+    if width % 2 != 0 || height % 2 != 0 { fail op_error("invalid_size", "width and height must be even") }
+    let style = render_style(st, opts)?
+    let src = render_source(st, st.world, false)
+    let clip = RenderPort.record_clip(RecordClipRequest {
+        scene_path: src.path.clone(), scene_json: src.json.clone(), is_3d: src.is_3d, ticks, width, height, fps: st.world.tick_rate()
+        effects: style.effects, cam_path: style.cam_path
+    }) catch { e => fail render_failed(e) }
+    let what = "${st.source.path}, $ticks ticks from tick ${st.world.tick()}"
+    let video = ArtifactAccess.store_bytes("clip", "mp4", "video/mp4", what, clip.mp4_bytes) catch { e => fail artifact_failed(e) }
+    let poster = store_png("poster", "$what, first frame", clip.poster_png_bytes)?
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("uri", text(video.uri)), ("poster_uri", text(poster.uri)), ("frames", .Int(clip.frame_count.to_i64())), ("fps", .Int(clip.fps.to_i64()))
+            ("duration_s", number64(clip.duration_ms.to_f64() / 1000.0)), ("bytes", .Int(clip.mp4_bytes.len().to_i64())), ("width", .Int(clip.width.to_i64()))
+            ("height", .Int(clip.height.to_i64())), ("has_nan_hdr", .Bool(clip.has_nan_hdr)), ("note", pose_note(src)), ("summary", text(clip.summary))
+        ])
+        artifacts: [artifact_ref(video), artifact_ref(poster)], has_nan_hdr: clip.has_nan_hdr
+    }
+}
+
+/// The picture behind a shot result or its uri.
+priv fn read_shot(v: codemode.CodeValue, name: str) -> image.Image needs { ArtifactAccess } fails { codemode.BridgeError } {
+    let code = "unknown_artifact"
+    let uri = match v {
+        .Str(s) => s.clone()
+        _ => v.get_str("uri") ?? ""
+    }
+    if uri.is_empty() { fail op_error(code, "$name must be a result of myaku.render.shot or its uri") }
+    let id: str = if uri.starts_with(ARTIFACT_URI_PREFIX) { uri[ARTIFACT_URI_PREFIX.len()..uri.len()].clone() } else { uri.clone() }
+    let data = ArtifactAccess.read_artifact(id) catch { e => fail artifact_failed(e) }
+    match data.payload {
+        .Blob { bytes } => image.decode(bytes, image.Caps {}) catch { _ => fail op_error(code, "${quoted(id)} is not an image") }
+        .Text { .. } => fail op_error(code, "${quoted(id)} is not an image")
+    }
+}
+
+priv fn observe_luma_stats(args: codemode.CodeValue) -> codemode.BridgeReply needs { ArtifactAccess } fails { codemode.BridgeError } {
+    let l = look_of(read_shot(arg_at(args, 0), "shot")?)?
+    reply_of(codemode.obj([
+        ("p05", number(l.p05)), ("p50", number(l.p50)), ("p95", number(l.p95)), ("mean", number(l.mean)), ("crushed_black_pct", number(l.crushed_black_pct))
+        ("clipped_white_pct", number(l.clipped_white_pct)), ("dynamic_range_stops", number(l.dynamic_range_stops)), ("width", .Int(l.width.to_i64()))
+        ("height", .Int(l.height.to_i64()))
+    ]))
+}
+
+priv fn observe_diff_frames(args: codemode.CodeValue) -> codemode.BridgeReply needs { ArtifactAccess } fails { codemode.BridgeError } {
+    let a = read_shot(arg_at(args, 0), "a")?
+    let b = read_shot(arg_at(args, 1), "b")?
+    if a.w != b.w || a.h != b.h { fail op_error("size_mismatch", "a is ${a.w}x${a.h} and b is ${b.w}x${b.h}") }
+    let r = observe.compare_looks("a", a.pixels, "b", b.pixels, a.w, a.h) catch { _ => fail op_error("render_failed", "the frames could not be compared") }
+    reply_of(codemode.obj([
+        ("identical", .Bool(r.identical)), ("passed", .Bool(r.passed)), ("rmse", number(r.rmse)), ("max_channel_diff", .Int(r.max_channel_diff.to_i64()))
+        ("max_diff", .Int(r.max_channel_diff.to_i64())), ("differing_pixels", .Int(r.differing_pixels.to_i64()))
+        ("changed_pixels", .Int(r.differing_pixels.to_i64())), ("mean_luma_delta", number(r.mean_luma_delta)), ("checks", check_values(r.checks))
+    ]))
+}
+
+/// Screen boxes of every body, from the scene camera. They tell which entity is behind which; the
+/// renderer's own pass tells how much of each is seen.
+priv fn World.screen_boxes(w: World) -> Vec<observe.ProjectedBox> {
+    let out: Vec<observe.ProjectedBox> = []
+    for sb in w.solid {
+        let cam = sb.camera_for_viewport(128, 72, false)
+        if sb.session.authored.presentation is .Some(p) {
+            cam.fov_y_rad = p.camera_fov_deg * DEG_TO_RAD
+            cam.ortho_half_height = p.camera_ortho_half_height
+        }
+        let eye = cam.eye_position()
+        let slope = std.f32.tan(cam.fov_y_rad * 0.5)
+        let entities = sb.session.authored.entities
+        for i in 0..entities.len() {
+            let .Some(id) = sb.name_to_entity.lookup(entities[i].id) else { continue }
+            let .Some(a) = sb.physics.body_aabb(id) else { continue }
+            let box = observe.ProjectedBox { object_id: (i + 1).to_u32(), min_u: 1.0e9, min_v: 1.0e9, max_u: -1.0e9, max_v: -1.0e9, depth: std.f32.INFINITY }
+            for corner in 0u64..8 {
+                let at = math.Vec3.new(
+                    if corner & 1 == 0 { a.min_x } else { a.max_x }, if corner & 2 == 0 { a.min_y } else { a.max_y }, if corner & 4 == 0 { a.min_z } else { a.max_z }
+                )
+                let d = at.sub(eye)
+                let z = d.dot(cam.forward())
+                if z <= cam.near_plane { continue }
+                let half = if cam.ortho_half_height > 0.0 { cam.ortho_half_height } else { z * slope }
+                let u = 0.5 + d.dot(cam.right()) / (half * 128.0 / 72.0) * 0.5
+                let v = 0.5 - d.dot(cam.up()) / half * 0.5
+                box.min_u = std.f32.min(box.min_u, u)
+                box.max_u = std.f32.max(box.max_u, u)
+                box.min_v = std.f32.min(box.min_v, v)
+                box.max_v = std.f32.max(box.max_v, v)
+                box.depth = std.f32.min(box.depth, z)
+            }
+            out.push(box)
+        }
+    }
+    for sb in w.flat {
+        let cam = sb.camera_for_viewport(128, 72)
+        let entities = sb.session.authored.entities
+        for i in 0..entities.len() {
+            let .Some(b) = sb.body_of(entities[i].id) else { continue }
+            let e = body_extent_2d(b)
+            let scale = cam.zoom_px_per_meter
+            out.push(observe.ProjectedBox {
+                object_id: (i + 1).to_u32(), min_u: 0.5 + (e.min_x - cam.center_x) * scale / 128.0, max_u: 0.5 + (e.max_x - cam.center_x) * scale / 128.0
+                min_v: 0.5 - (e.max_y - cam.center_y) * scale / 72.0, max_v: 0.5 - (e.min_y - cam.center_y) * scale / 72.0
+                // Later entities are drawn over earlier ones.
+                depth: (entities.len() - i).to_f32()
+            })
+        }
+    }
+    out
+}
+
+priv fn observe_visibility(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { RenderPort } fails { codemode.BridgeError } {
+    require_world(st)?
+    let opts = arg_opts(args, 0, ["expect"], "unknown_entity")?
+    let expect: Vec<str> = []
+    if field_of(opts, "expect") is .Array(items) {
+        for item in items {
+            let .Str(id) = item else { fail op_error("unknown_entity", "expect must list entity ids") }
+            if !st.world.has_entity(id) { fail unknown_entity(st, id) }
+            expect.push(id.clone())
+        }
+    } else if !is_missing(opts, "expect") && !object_pairs(field_of(opts, "expect")).is_empty() {
+        fail op_error("unknown_entity", "expect must be an array of entity ids")
+    }
+    let src = render_source(st, st.world, true)
+    let seen = RenderPort.render_visibility(VisibilityRequest { scene_path: src.path.clone(), scene_json: src.json.clone(), is_3d: src.is_3d, tick: src.tick }) catch {
+        e => fail render_failed(e)
+    }
+    let names = st.world.entity_names()
+    let expected: Vec<(u32, str)> = [((i + 1).to_u32(), names[i].clone()) for i in 0..names.len()]
+    let estimate = observe.estimate_projected_visibility(st.world.screen_boxes(), expected) catch { _ => fail op_error("render_failed", "the scene could not be projected") }
+    let rows: Vec<codemode.CodeValue> = []
+    let covered: f64 = 0.0
+    for e in seen.entries {
+        let pct = e.coverage_pct_x100.to_f64() / 100.0
+        covered += pct
+        let clipped = false
+        let occluder: Option<str> = .None
+        for g in estimate.entities {
+            if g.label != e.entity_id { continue }
+            clipped = g.clipped_edge
+            if g.occluded_estimate && g.occluder_id > 0 && g.occluder_id.to_u64() <= names.len() { occluder = .Some(names[g.occluder_id.to_u64() - 1].clone()) }
+            break
+        }
+        rows.push(codemode.obj([
+            ("id", text(e.entity_id)), ("coverage_pct", number64(pct)), ("clipped_edge", .Bool(clipped)), ("occluded", .Bool(occluder.is_some()))
+            ("occluder", text_or_null(occluder)), ("pixels", .Int(e.pixel_count.to_i64())), ("min_depth_m", number64(e.min_depth_mm.to_f64() / 1000.0))
+        ]))
+    }
+    let missing: Vec<str> = []
+    for id in expect {
+        let visible = false
+        for e in seen.entries { visible = visible || (e.entity_id == id && e.pixel_count > 0) }
+        if !visible { missing.push(id.clone()) }
+    }
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("passed", .Bool(missing.is_empty())), ("entities", codemode.arr(rows)), ("missing", text_list(missing))
+            ("background_pct", number64(std.num.clamp<f64>(100.0 - covered, 0.0, 100.0))), ("has_nan_hdr", .Bool(seen.has_nan_hdr))
+            ("note", text("Coverage is read back from the renderer. clipped_edge and occluder are estimated from projected bounding boxes."))
+        ])
+        gpu_renders: 1, has_nan_hdr: seen.has_nan_hdr
+    }
+}
+
+priv const CHARACTER_MODEL: str = "assets/models/character_walker.glb"
+
+/// Walks the animated character, whose motion ledger records where each planted foot should stay.
+priv fn watch_character(st: EngineState, ticks: u64, slip: f32) -> MotionWatch needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let (_, abs) = canonicalize_within_root(st.config.workspace_root, CHARACTER_MODEL) catch { e => fail path_error(e) }
+    let bytes = read_file(abs, MAX_ASSET_BYTES) catch { _ => fail op_error("unknown_entity", "${lab.CHARACTER_NAME} needs $CHARACTER_MODEL, which cannot be read") }
+    let demo = lab.CharacterDemo.from_glb(bytes) catch { _ => fail op_error("unknown_entity", "$CHARACTER_MODEL is not a usable character") }
+    demo.run(ticks)
+    let findings = [f.clone_finding() for f in demo.temporal.findings if f.kind != .FootSlip]
+    findings.append_move(observe.analyze_motion_ledger_slip(demo.ledger, slip))
+    let steps = observe.analyze_motion_ledger_slip_with(demo.ledger, observe.LedgerSlipOptions { per_tick_m: 0.0, cumulative_m: 1.0e9 }, [])
+    let max_slip: f32 = 0.0
+    for f in steps { max_slip = std.f32.max(max_slip, f.magnitude) }
+    MotionWatch { findings, max_slip }
+}
+
+priv fn observe_temporal(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let opts = arg_opts(args, 0, ["ticks", "entity", "slip_threshold"], "invalid_ticks")?
+    let ticks = opt_u64(opts, "ticks", 120, 1, MAX_TEMPORAL_TICKS, "invalid_ticks")?
+    let entity = opt_str(opts, "entity", "unknown_entity")?
+    let slip = opt_f32(opts, "slip_threshold", 0.02, "invalid_ticks")?
+    if slip < 0.0 { fail op_error("invalid_ticks", "slip_threshold must be at least 0") }
+    let before = engine_hash(st)
+    let character = entity == .Some(lab.CHARACTER_NAME.clone()) && !st.world.has_entity(lab.CHARACTER_NAME)
+    let watch = if character { watch_character(st, ticks, slip)? } else {
+        require_world(st)?
+        if entity is .Some(id) && !st.world.has_entity(id) { fail unknown_entity(st, id) }
+        watch_motion(st, ticks, entity, slip) catch { e => fail op_error("engine_error", sandbox_detail(e)) }
+    }
+    let rows: Vec<codemode.CodeValue> = []
+    for f in watch.findings {
+        if rows.len() == 200 { break }
+        rows.push(codemode.obj([
+            ("kind", text(f.kind.label())), ("entity", text(f.entity)), ("tick", codemode.unsigned_value(f.tick)), ("magnitude", number(f.magnitude))
+            ("evidence", text(f.evidence.label())), ("detail", text(f.detail))
+        ]))
+    }
+    reply_of(codemode.obj([
+        ("passed", .Bool(watch.findings.is_empty())), ("ticks", .Int(ticks.to_i64())), ("findings", codemode.arr(rows))
+        ("finding_count", .Int(watch.findings.len().to_i64())), ("max_slip", number(watch.max_slip)), ("restored", .Bool(engine_hash(st) == before))
+    ]))
+}
+
+// myaku.net
+
+priv const DEFAULT_SCENE_2D: str = "scenes/sandbox2d.json"
+priv const DEFAULT_SCENE_3D: str = "scenes/sandbox3d.json"
+
+priv fn node_label(n: myaku_net.NodeKind) -> str {
+    match n {
+        .Server => "server"
+        .ClientA => "client_1"
+        .ClientB => "client_2"
+    }
+}
+
+priv fn scheduler_label(op: myaku_net.SchedulerOp) -> str {
+    match op {
+        .SubmitInput { seat, move_x_milli, move_y_milli, buttons } => "submit-input seat ${seat.raw} move $move_x_milli,$move_y_milli buttons $buttons"
+        .AdvanceNode { node, ticks } => "advance ${node_label(node)} by $ticks"
+        .DeliverPacket { packet_id } => "deliver packet ${packet_id.raw}"
+        .DropPacket { packet_id } => "drop packet ${packet_id.raw}"
+        .DuplicatePacket { packet_id } => "duplicate packet ${packet_id.raw}"
+        .ReorderPacket { packet_id, before_id } => "deliver packet ${packet_id.raw} before ${before_id.raw}"
+        .Disconnect { peer } => "disconnect peer ${peer.raw}"
+        .Reconnect { peer } => "reconnect peer ${peer.raw}"
+        .ApplyRevision { base_revision, revision, effective_tick } => "apply revision $revision over $base_revision at tick $effective_tick"
+        .CheckInvariants => "check invariants"
+    }
+}
+
+priv fn net_tear_campaign(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    let code = "campaign_too_large"
+    let opts = arg_opts(args, 0, ["seed", "runs", "max_steps", "bug"], code)?
+    let seed = opt_u64(opts, "seed", 1, 0, 9_007_199_254_740_992, code)?
+    let runs = opt_u64(opts, "runs", 50, 1, 1000, code)?
+    let max_steps = opt_u64(opts, "max_steps", 100, 1, 1000, code)?
+    let bug = match opt_str(opts, "bug", code)? ?? "none" {
+        "none" => myaku_net.FaultBugMode.None
+        "allow_duplicate_input" => myaku_net.FaultBugMode.AllowDuplicateInput
+        "accept_stale_epoch" => myaku_net.FaultBugMode.AcceptStaleEpoch
+        other => fail op_error(code, "bug ${quoted(other)} is not none, allow_duplicate_input or accept_stale_epoch")
+    }
+    let r = myaku_net.run_tear_campaign(seed, runs.to_u32(), max_steps.to_u32(), bug)
+    let violation: codemode.CodeValue = match r.violation {
+        .Some(v) => codemode.obj([("name", text(v.name)), ("evidence", text(v.evidence)), ("tick", codemode.unsigned_value(v.tick))])
+        .None => .Null
+    }
+    let c = r.coverage
+    let passed = r.violation.is_none()
+    let summary = if passed { "${r.runs} runs kept every invariant" } else { "run ${r.runs} broke an invariant; ${r.minimized.len()} operations reproduce it" }
+    reply_of(codemode.obj([
+        ("passed", .Bool(passed)), ("runs", .Int(r.runs.to_i64())), ("violation", violation)
+        ("coverage", codemode.obj([
+            ("drops", codemode.unsigned_value(c.drops)), ("duplicates", codemode.unsigned_value(c.duplicates)), ("reorders", codemode.unsigned_value(c.reorders))
+            ("disconnects", codemode.unsigned_value(c.disconnects)), ("reconnects", codemode.unsigned_value(c.reconnects)), ("revisions", codemode.unsigned_value(c.revisions))
+        ]))
+        ("minimized", codemode.arr([.Str(scheduler_label(op)) for op in r.minimized])), ("trial_seed", .Str("${r.trial_seed}"))
+        ("transcript_hash", hash_string(r.transcript_hash)), ("summary", text(summary))
+    ]))
+}
+
+priv fn peer_arg(args: codemode.CodeValue, i: u64) -> lab.PeerSelector fails { codemode.BridgeError } {
+    let raw = arg_str(args, i, if i == 0 { "a" } else { "b" }, "unknown_peer")?
+    let label = match raw {
+        "client_1" => "client.1"
+        "client_2" => "client.2"
+        _ => raw.clone()
+    }
+    let .Some(peer) = lab.parse_peer_selector(label) else { fail op_error("unknown_peer", "no peer is called ${quoted(raw)}. The session has server, client_1 and client_2") }
+    peer
+}
+
+/// A server and two clients over the in-memory network, driven by scripted input.
+priv struct NetRun {
+    session: lab.MultiplayerSandbox2D
+    scene: str
+}
+
+priv fn run_net_session(st: EngineState, opts: codemode.CodeValue) -> NetRun needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let code = "tick_unavailable"
+    let ticks = opt_u64(opts, "ticks", 90, 1, 3000, code)?
+    let seed = opt_u64(opts, "seed", st.seed, 0, 9_007_199_254_740_992, code)?
+    let preset: gameui.NetFaultPreset = match opt_str(opts, "fault", code)? ?? "clean" {
+        "clean" => .Clean
+        "jitter" => .Jitter
+        "lossy" => .Lossy
+        "partition" => .Partition
+        other => fail op_error(code, "fault ${quoted(other)} is not clean, jitter, lossy or partition")
+    }
+    let scene_path = if st.world.flat.is_empty() { DEFAULT_SCENE_2D } else { st.source.path.clone() }
+    let world = if st.world.flat.is_empty() { load_scene_file(st.config.workspace_root, DEFAULT_SCENE_2D, seed)?.world } else { st.world.duplicate() }
+    let session = lab.MultiplayerSandbox2D.new(world.flat[0].session.authored, seed, myaku_net.LinkFaultProfile {}) catch {
+        e => fail op_error(code, "the session could not start: ${sandbox_detail(e)}")
+    }
+    session.set_fault_preset(preset) catch { e => fail op_error(code, sandbox_detail(e)) }
+    for _ in 0..ticks {
+        let tick = session.tick()
+        let a = core.InputFrame.empty(tick, core.SeatId { raw: 0 })
+        let b = core.InputFrame.empty(tick, core.SeatId { raw: 1 })
+        a.move_x = if tick / 30 % 2 == 0 { 1.0 } else { -1.0 }
+        b.move_x = -a.move_x
+        session.step_tick(a, b) catch { e => fail op_error(code, sandbox_detail(e)) }
+    }
+    if field_of(opts, "corrupt") is .Object(_) { plant_corruption(mut session, field_of(opts, "corrupt"))? }
+    NetRun { session, scene: scene_path }
+}
+
+/// Changes one replicated field on a client, to show what a desync report looks like.
+priv fn plant_corruption(mut mp: lab.MultiplayerSandbox2D, spec: codemode.CodeValue) fails { codemode.BridgeError } {
+    let code = "tick_unavailable"
+    let peer = peer_arg(codemode.arr([text(spec.get_str("peer") ?? "client_1")]), 0)?
+    let net_id = opt_u64(spec, "net_id", 0, 0, 1_000_000, code)?
+    let field = spec.get_str("field") ?? "pos_x"
+    let delta = spec.get_i64("delta") ?? 1000
+    if peer == .Server { fail op_error("unknown_peer", "only a client can be corrupted") }
+    if delta == 0 || delta > 1_000_000_000 || delta < -1_000_000_000 { fail op_error(code, "delta must be a nonzero whole number") }
+    if is_missing(spec, "net_id") {
+        let frames = mp.clients[if peer == .ClientA { 0 } else { 1 }].frames
+        if !frames.is_empty() && !frames[frames.len() - 1].entities.is_empty() { net_id = frames[frames.len() - 1].entities[0].net_id.raw }
+    }
+    if !lab.corrupt_client_entity_for_test(mut mp, peer, core.NetId { raw: net_id }, field, delta.to_i32()) {
+        fail op_error(code, "entity $net_id has no field ${quoted(field)} that can be corrupted on that client")
+    }
+}
+
+/// Drops what clients hold after `tick`, so that it becomes the newest one shared.
+priv fn rewind_clients(mut mp: lab.MultiplayerSandbox2D, tick: u64) {
+    for c in mut mp.clients { c.frames.retain({ f => f.server_tick <= tick }) }
+}
+
+priv fn peer_stats(mp: lab.MultiplayerSandbox2D, peer: lab.PeerSelector) -> codemode.CodeValue {
+    let s = match peer {
+        .Server => myaku_net.PeerStats {}
+        .ClientA => mp.clients[0].stats
+        .ClientB => mp.clients[1].stats
+    }
+    codemode.obj([
+        ("rtt_ticks", .Int(s.rtt_ticks.to_i64())), ("loss_ppm_est", .Int(s.loss_ppm_est.to_i64())), ("queue_depth", .Int(s.queue_depth.to_i64()))
+        ("correction_count", codemode.unsigned_value(s.correction_count))
+    ])
+}
+
+priv const NET_OPTIONS: [str; 5] = ["tick", "ticks", "seed", "fault", "corrupt"]
+
+priv fn net_compare_peers(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let a = peer_arg(args, 0)?
+    let b = peer_arg(args, 1)?
+    let opts = arg_opts(args, 2, NET_OPTIONS, "tick_unavailable")?
+    let run = run_net_session(st, opts)?
+    let wanted = opt_u64(opts, "tick", 0, 0, 1_000_000, "tick_unavailable")?
+    if !is_missing(opts, "tick") { rewind_clients(mut run.session, wanted) }
+    let r = lab.compare_peers_2d(run.session, a, b, false)
+    // The report prints each side's digest as `root=N`, the only place it gives the server's.
+    let roots = [word.split("=")[1].clone() for word in std.text.split_whitespace(r.details) if word.starts_with("root=")]
+    if roots.len() != 2 || (!is_missing(opts, "tick") && r.tick != wanted) {
+        fail op_error("tick_unavailable", if is_missing(opts, "tick") { "the peers share no tick yet" } else { "the peers do not both hold tick $wanted" })
+    }
+    let differences = [
+        codemode.obj([
+            ("net_id", codemode.unsigned_value(d.net_id.raw)), ("field", text(d.field)), ("value_a", .Int(d.value_a)), ("value_b", .Int(d.value_b))
+        ]) for d in r.differences.slice(0, std.num.min(r.differences.len(), 50))
+    ]
+    reply_of(codemode.obj([
+        ("identical", .Bool(r.matched)), ("tick", codemode.unsigned_value(r.tick)), ("hash_a", text(roots[0])), ("hash_b", text(roots[1]))
+        ("stats_a", peer_stats(run.session, a)), ("stats_b", peer_stats(run.session, b)), ("differences", codemode.arr(differences)), ("scene", text(run.scene))
+    ]))
+}
+
+priv fn net_desync(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let a = peer_arg(args, 0)?
+    let b = peer_arg(args, 1)?
+    let opts = arg_opts(args, 2, NET_OPTIONS, "tick_unavailable")?
+    let run = run_net_session(st, opts)?
+    let wanted = opt_u64(opts, "tick", 0, 0, 1_000_000, "tick_unavailable")?
+    if !is_missing(opts, "tick") { rewind_clients(mut run.session, wanted) }
+    let r = lab.compare_peers_2d(run.session, a, b, false)
+    if r.details.is_empty() || (!is_missing(opts, "tick") && r.tick != wanted) { fail op_error("tick_unavailable", "the peers share no such tick") }
+    let found = lab.desync_report_2d(run.session, a, b)
+    let .Some(d) = found else { return reply_of(codemode.obj([("desynced", .Bool(false)), ("tick", codemode.unsigned_value(r.tick)), ("scene", text(run.scene))])) }
+    reply_of(codemode.obj([
+        ("desynced", .Bool(true)), ("tick", codemode.unsigned_value(d.tick)), ("system", text(d.system)), ("pool", text(d.pool))
+        ("net_id", codemode.unsigned_value(d.net_id.raw)), ("field", text(d.field)), ("value_a", .Int(d.value_a)), ("value_b", .Int(d.value_b))
+        ("delta", .Int(d.delta)), ("scene", text(run.scene))
+    ]))
+}
+
+// myaku.ui
+
+/// The locale tables in `locales/`, and a check for each file that is not one.
+priv struct Locales {
+    tables: Vec<i18n.StringTable> = []
+    checks: Vec<core.EvidenceCheck> = []
+    malformed: Vec<str> = []
+}
+
+priv fn read_locales(root: str) -> Locales needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let (_, dir) = canonicalize_within_root(root, "locales") catch { e => fail path_error(e) }
+    let out = Locales {}
+    if !file_exists(dir) { return out }
+    let entries = std.sys.Fs.list(dir) catch { e => fail op_error("unknown_locale", io_detail(e)) }
+    let names = [e.name.clone() for e in entries if e.name.ends_with(".json")]
+    names.sort()
+    for name in names {
+        let (_, file) = canonicalize_within_root(root, "locales/$name") catch { e => fail path_error(e) }
+        let json = read_text_file(file, MAX_SCENE_BYTES) catch { e => fail path_error(e) }
+        let table = try i18n.StringTable.parse(json)
+        match table {
+            .Ok(t) => out.tables.push(t.clone())
+            .Err(e) => {
+                let tag = codemode.sanitize_untrusted_field("", name[0..name.len() - 5], 64)
+                out.checks.push(core.EvidenceCheck.new(.Structural, .Fail, tag, codemode.sanitize_untrusted_field("", "not a valid table: $e", 400)))
+                out.malformed.push(tag)
+            }
+        }
+    }
+    out
+}
+
+priv fn catalog_of(tables: [i18n.StringTable], reference: str) -> i18n.Catalog fails { codemode.BridgeError } {
+    let code = "unknown_locale"
+    let cat = i18n.Catalog.new(reference) catch { _ => fail op_error(code, "${quoted(reference)} is not a locale tag") }
+    for t in tables {
+        let copy = t.clone()
+        cat.add_table(move copy) catch { e => fail op_error(code, "the ${t.locale} table was refused: $e") }
+    }
+    cat
+}
+
+priv fn ui_locales(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let code = "unknown_locale"
+    let opts = arg_opts(args, 0, ["reference"], code)?
+    let reference = opt_str(opts, "reference", code)? ?? "en"
+    let found = read_locales(st.config.workspace_root)?
+    let known = [t.locale.clone() for t in found.tables]
+    if !has_name(known, reference) { fail op_error(code, "locales/ has no table for ${quoted(reference)}. It has ${std.text.join(known, ", ")}") }
+    let cat = catalog_of(found.tables, reference)?
+    let audit = i18n.audit_coverage(cat, reference)
+    let checks = [core.EvidenceCheck.new(c.level, c.status, c.subject, c.detail) for c in found.checks]
+    let rows: Vec<codemode.CodeValue> = []
+    let passed = found.malformed.is_empty()
+    for t in found.tables {
+        let missing: u64 = 0
+        let extra: u64 = 0
+        let malformed: u64 = 0
+        for c in audit {
+            if !c.subject.starts_with("${t.locale}.") { continue }
+            if c.detail.starts_with("missing") { missing += 1 } else if c.detail.starts_with("extra") { extra += 1 } else { malformed += 1 }
+        }
+        passed = passed && missing == 0 && malformed == 0
+        let keys = t.entries.len() + t.plurals.len()
+        rows.push(codemode.obj([
+            ("tag", text(t.locale)), ("keys", .Int(keys.to_i64())), ("missing", .Int(missing.to_i64())), ("extra", .Int(extra.to_i64())), ("malformed", .Int(malformed.to_i64()))
+        ]))
+        if missing + extra + malformed == 0 { checks.push(structural(true, t.locale, "$keys keys, complete against $reference")) }
+    }
+    for tag in found.malformed {
+        rows.push(codemode.obj([("tag", text(tag)), ("keys", .Int(0)), ("missing", .Int(0)), ("extra", .Int(0)), ("malformed", .Int(1))]))
+    }
+    // An extra key is reported but costs nothing at run time, so it warns.
+    for c in audit { checks.push(core.EvidenceCheck.new(c.level, if c.detail.starts_with("extra") { .Warn } else { c.status }, c.subject, c.detail)) }
+    let pseudo = try cat.with_pseudo_locale(reference, i18n.PseudoConfig {})
+    let covered = match pseudo {
+        .Ok(p) => i18n.audit_coverage(p, reference).len() == audit.len()
+        .Err(_) => false
+    }
+    checks.push(structural(covered, "pseudo", if covered { "every $reference string survives pseudo-localization" } else { "pseudo-localization loses or breaks a string" }))
+    reply_of(codemode.obj([("passed", .Bool(passed && covered)), ("locales", codemode.arr(rows)), ("checks", check_values(checks)), ("reference", text(reference))]))
+}
+
+priv fn scene_hud(st: EngineState) -> gameui.HudModel {
+    gameui.HudModel { title: st.world.scene_name(), status: "tick ${st.world.tick()} rev ${st.revision}", fps: 60.0, hints: ["Space pause", "R reset"] }
+}
+
+/// The interface of one view, over the live world when it fits and the stock scene when it does not.
+priv fn view_tree(st: EngineState, view_name: str, cat: i18n.Catalog) -> gameui.UiTree needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let tree = gameui.UiTree.new(gameui.UiTheme {})
+    let root = st.config.workspace_root
+    match view_name {
+        "hud" => gameui.build_localized_hud(mut tree, scene_hud(st), cat)
+        "inspector2d" => {
+            let w = if st.world.flat.is_empty() { load_scene_file(root, DEFAULT_SCENE_2D, st.seed)?.world } else { st.world.duplicate() }
+            if w.flat[0].selected_entity.is_none() && !w.flat[0].session.authored.entities.is_empty() {
+                w.flat[0].selected_entity = .Some(w.flat[0].session.authored.entities[0].id.clone())
+            }
+            gameui.build_inspector(mut tree, w.flat[0].inspector_model(w.flat[0].session.revision))
+        }
+        "inspector3d" => {
+            let w = if st.world.solid.is_empty() { load_scene_file(root, DEFAULT_SCENE_3D, st.seed)?.world } else { st.world.duplicate() }
+            if w.solid[0].selected_entity.is_none() && !w.solid[0].session.authored.entities.is_empty() {
+                w.solid[0].selected_entity = .Some(w.solid[0].session.authored.entities[0].id.clone())
+            }
+            gameui.build_inspector_3d(mut tree, w.solid[0].build_inspector_model(w.solid[0].session.revision))
+        }
+        "net" => {
+            let run = run_net_session(st, codemode.obj([("ticks", .Int(30))]))?
+            gameui.build_net_inspector(mut tree, run.session.build_net_inspector_model())
+        }
+        other => fail op_error("no_ui", "view ${quoted(other)} is not hud, inspector2d, inspector3d or net")
+    }
+    tree
+}
+
+priv fn finding_values(findings: [observe.UiAuditFinding], prefix: str) -> Vec<codemode.CodeValue> {
+    [
+        codemode.obj([
+            ("kind", text(f.kind.label())), ("tag", text("$prefix${f.tag}")), ("status", text(f.status.label())), ("evidence", text(f.evidence.label()))
+            ("detail", text(f.detail))
+        ]) for f in findings
+    ]
+}
+
+priv fn ui_audit(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let code = "no_ui"
+    let opts = arg_opts(args, 0, ["width", "height", "pseudo_loc", "view", "mode", "locale"], code)?
+    let width = opt_u64(opts, "width", 1280, 64, 8192, code)?.to_f32()
+    let height = opt_u64(opts, "height", 720, 64, 8192, code)?.to_f32()
+    let view_name = opt_str(opts, "view", code)? ?? (opt_str(opts, "mode", code)? ?? "hud")
+    if view_name == "hud" && !st.world.is_loaded() { fail op_error(code, "no scene is loaded, so there is no HUD") }
+    let locale = opt_str(opts, "locale", code)? ?? "en"
+    let pseudo = opt_bool(opts, "pseudo_loc", false, code)? || locale == "pseudo"
+    let base = if locale == "pseudo" { "en" } else { locale.clone() }
+    let tables = read_locales(st.config.workspace_root)?.tables
+    let cat = if tables.is_empty() { i18n.default_hud_catalog() } else { catalog_of(tables, "en")? }
+    cat.set_locale(base) catch { _ => fail op_error("unknown_locale", "locales/ has no table for ${quoted(base)}") }
+    let theme = gameui.UiTheme {}
+    let options = observe.UiAuditOptions { viewport_w: width, viewport_h: height, theme_fg: theme.text, theme_bg: theme.panel_bg }
+    let tree = view_tree(st, view_name, cat)?
+    tree.layout(gameui.Rect { x: 0.0, y: 0.0, w: width, h: height })
+    let ui = gameui.UiState.new(1)
+    let _ = ui.update(tree, gameui.UiInput { pointer_x: -1.0, pointer_y: -1.0 })
+    let widgets = ui.observe(tree)
+    if widgets.is_empty() { fail op_error(code, "the $view_name view draws nothing") }
+    let report = observe.audit_ui(widgets, options)
+    let findings = finding_values(report.findings, "")
+    let checks = [check_value(c) for c in report.checks]
+    let passed = report.passed
+    if pseudo && view_name == "hud" {
+        let pair = observe.audit_hud_with_pseudo_loc(cat, base, scene_hud(st), width, height, i18n.PseudoConfig {}, options) catch {
+            e => fail op_error("unknown_locale", "pseudo-localization failed: $e")
+        }
+        findings.append_move(finding_values(pair.pseudo_report.findings, "pseudo:"))
+        checks.append_move([check_value(c) for c in pair.pseudo_report.checks])
+        passed = passed && pair.passed
+    }
+    reply_of(codemode.obj([
+        ("passed", .Bool(passed)), ("findings", codemode.arr(findings)), ("view", text(view_name)), ("locale", text(locale)), ("widgets", .Int(widgets.len().to_i64()))
+        ("checks", codemode.arr(checks))
+    ]))
+}
+
+// myaku.assets
+
+/// The outcome of checking one file, whatever its format.
+priv struct AssetCheck {
+    format: str
+    bytes: u64
+    checks: Vec<core.EvidenceCheck>
+}
+
+/// Resolves an input file that must exist and be a plain file outside hidden directories.
+priv fn input_file(root: str, raw: str) -> (str, str) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let (rel, abs) = canonicalize_within_root(root, raw) catch { e => fail path_error(e) }
+    for segment in rel.segments() {
+        if segment.starts_with(".") { fail op_error("invalid_path", "${quoted(raw)} is inside a hidden directory") }
+    }
+    if !file_exists(abs) { fail op_error("asset_not_found", "no file is at ${quoted(raw)}") }
+    let st = std.sys.Fs.stat(abs) catch { e => fail op_error("asset_not_found", io_detail(e)) }
+    if st.kind != .File { fail op_error("invalid_path", "${quoted(raw)} is not a file") }
+    (rel.as_str().to_owned(), abs)
+}
+
+priv fn check_asset(root: str, rel: str, bytes: Vec<u8>) -> AssetCheck needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let size = bytes.len()
+    let ext = std.text.lower(rel.split(".")[rel.split(".").len() - 1])
+    match ext {
+        "glb" => {
+            let r = lab.validate_glb_asset(rel, bytes)
+            let checks = [core.EvidenceCheck.new(c.level, c.status, c.subject, c.detail) for c in r.checks]
+            if !r.valid && all_pass(checks) { checks.push(structural(false, "glb", r.error ?? "the model is not valid")) }
+            for w in r.warnings { checks.push(core.EvidenceCheck.new(.Structural, .Warn, "glb", w)) }
+            AssetCheck { format: "glb", bytes: size, checks }
+        }
+        "png" => {
+            let decoded = try image.decode(bytes, image.Caps {})
+            let check = match decoded {
+                .Ok(img) => structural(true, "png", "${img.w}x${img.h} pixels")
+                .Err(_) => structural(false, "png", "the image cannot be decoded")
+            }
+            AssetCheck { format: "png", bytes: size, checks: [check] }
+        }
+        "hdr" => {
+            let decoded = try assets.decode_rgbe_hdr(bytes)
+            let check = match decoded {
+                .Ok(_) => structural(true, "hdr", "the radiance map decodes")
+                .Err(_) => structural(false, "hdr", "the radiance map cannot be decoded")
+            }
+            AssetCheck { format: "hdr", bytes: size, checks: [check] }
+        }
+        "mpak" => {
+            let copy = bytes.clone()
+            let opened = try assets.MpakArchive.open(move copy)
+            let checks: Vec<core.EvidenceCheck> = match opened {
+                .Ok(archive) => archive.verify_all()
+                .Err(_) => [structural(false, "mpak", "the archive header or manifest is damaged")]
+            }
+            AssetCheck { format: "mpak", bytes: size, checks }
+        }
+        "json" => check_json_asset(root, rel, bytes)?
+        _ => fail op_error("unsupported_format", "${quoted(rel)} is not a .glb, .png, .hdr, .mpak or scene .json file")
+    }
+}
+
+priv fn check_json_asset(root: str, rel: str, bytes: Vec<u8>) -> AssetCheck needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let size = bytes.len()
+    let json = std.bytes.to_str(bytes) catch { _ => fail op_error("unsupported_format", "${quoted(rel)} is not UTF-8 text") }
+    if (try author.Prefab3D.decode(json)) is .Ok(prefab) {
+        let rules = try prefab.validate(surface.Registry.default_catalog())
+        let check = match rules {
+            .Ok(_) => structural(true, "prefab", "the prefab is valid")
+            .Err(e) => structural(false, "prefab", author_detail(e))
+        }
+        return AssetCheck { format: "prefab", bytes: size, checks: [check] }
+    }
+    let loaded = try load_scene_file(root, rel, 1)
+    let checks: Vec<core.EvidenceCheck> = match loaded {
+        .Ok(scene) => scene_checks(scene.world)
+        .Err(e) => [structural(false, "scene", e.message)]
+    }
+    AssetCheck { format: "scene", bytes: size, checks }
+}
+
+priv fn assets_validate(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let raw = arg_str(args, 0, "path", "invalid_path")?
+    let root = st.config.workspace_root
+    let (rel, abs) = input_file(root, raw)?
+    let bytes = read_file(abs, MAX_ASSET_BYTES) catch { e => fail path_error(e) }
+    let r = check_asset(root, rel, bytes)?
+    reply_of(codemode.obj([
+        ("path", text(rel)), ("passed", .Bool(all_pass(r.checks))), ("format", text(r.format)), ("bytes", .Int(r.bytes.to_i64())), ("checks", check_values(r.checks))
+    ]))
+}
+
+priv fn kind_of_asset(rel: str) -> assets.AssetKind {
+    let ext = std.text.lower(rel.split(".")[rel.split(".").len() - 1])
+    match ext {
+        "glb" | "gltf" => .Mesh
+        "png" | "hdr" => .Texture
+        "wav" => .AudioClip
+        "ttf" | "otf" => .Font
+        "json" => if rel.starts_with("locales/") { .LocaleTable } else { .ScenePartition }
+        _ => .RawBlob
+    }
+}
+
+priv fn assets_pack(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let raw_paths: Vec<str> = []
+    if arg_at(args, 0) is .Array(items) {
+        for item in items {
+            let .Str(p) = item else { fail op_error("invalid_path", "paths must hold only strings") }
+            raw_paths.push(p.clone())
+        }
+    }
+    let out = arg_str(args, 1, "out", "invalid_path")?
+    require_writes(st)?
+    if raw_paths.is_empty() || raw_paths.len() > 4096 { fail op_error("invalid_path", "paths must list 1 to 4096 files") }
+    let root = st.config.workspace_root.clone()
+    let (out_rel, out_abs) = output_path(st, out, "mpak")?
+    let inputs: Vec<(str, str)> = []
+    for raw in raw_paths {
+        let (rel, abs) = input_file(root, raw)?
+        if check_disk_collision(abs, out_abs) { fail op_error("input_collision", "out ${quoted(out_rel)} is the input ${quoted(rel)}") }
+        for other in inputs {
+            if check_disk_collision(other.1, abs) { fail op_error("invalid_path", "${quoted(rel)} is listed twice") }
+        }
+        inputs.push((rel, abs))
+    }
+    if file_exists(out_abs) {
+        let old = read_file(out_abs, MAX_ASSET_BYTES) catch { e => fail path_error(e) }
+        if (try assets.MpakArchive.open(move old)) is .Err(_) { fail op_error("invalid_path", "${quoted(out_rel)} exists and is not a pack, so it is not overwritten") }
+    }
+    inputs.sort_by({ a, b => a.0.cmp(b.0) })
+    let builder = assets.MpakBuilder.new()
+    let total: u64 = 0
+    for (rel, abs) in inputs {
+        let bytes = read_file(abs, MAX_ASSET_BYTES) catch { e => fail path_error(e) }
+        total += bytes.len()
+        if total > MAX_ASSET_BYTES { fail op_error("invalid_path", "the files total more than $MAX_ASSET_BYTES bytes") }
+        if (try check_asset(root, rel, bytes)) is .Ok(checked) && !all_pass(checked.checks) {
+            fail op_error("invalid_path", "${quoted(rel)} does not pass myaku.assets.validate")
+        }
+        builder.add_asset(assets.asset_id_from_path(rel), kind_of_asset(rel), 1, bytes) catch { e => fail op_error("invalid_path", "${quoted(rel)} cannot be packed: $e") }
+    }
+    let pack = builder.build() catch { e => fail op_error("invalid_path", "the pack could not be built: $e") }
+    let copy = pack.clone()
+    let archive = assets.MpakArchive.open(move copy) catch { e => fail op_error("invalid_path", "the pack does not read back: $e") }
+    if !all_pass(archive.verify_all()) { fail op_error("invalid_path", "the pack does not verify") }
+    let replaced = record_write(mut st, out_abs, pack)?
+    reply_of(codemode.obj([
+        ("path", text(out_rel)), ("entries", .Int(archive.entry_count().to_i64())), ("bytes", .Int(pack.len().to_i64()))
+        ("manifest_blake3", .Str(std.enc.hex_32(archive.manifest_blake3()))), ("replaced", .Bool(replaced))
+    ]))
+}
+
+// language: "blood"
+
+priv const MAX_MODULE_BYTES: u64 = 4_194_304
+priv const RELOAD_SCHEMA_VERSION: u32 = 1
+
+/// Whether the written module held up, with the exit code of its check and what each step found.
+priv struct ReloadVerdict {
+    ok: bool
+    summary: str
+    exit_code: i32 = 0
+    diagnostic: str = ""
+    lines: Vec<str> = []
+}
+
+/// The hash of the world after one more tick, on a copy. 0 with no world.
+priv fn smoke_tick(st: EngineState) -> u64 {
+    let w = st.world.duplicate()
+    let _ = advance(mut w, st.history.tape, st.history.steps) catch { e => return hash_text(HASH_BASIS, sandbox_detail(e)) }
+    w.state_hash()
+}
+
+priv fn run_check(st: EngineState) -> ReloadVerdict needs { std.sys.Process } {
+    let program = st.options.check_program.clone()
+    let cmd = std.sys.command(program)
+    cmd.args = st.options.check_args.clone()
+    cmd.cwd = st.config.workspace_root.clone()
+    cmd.timeout_ns = st.options.command_timeout_ns
+    let label = "$program ${std.text.join(st.options.check_args, " ")}"
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => return ReloadVerdict { ok: false, summary: "`$label` could not be run or timed out", exit_code: -1, diagnostic: io_detail(e) }
+    }
+    let code: i32 = match out.status {
+        .Code { code } => code.to_i32()
+        _ => -1
+    }
+    if code == 0 && !out.timed_out { return ReloadVerdict { ok: true, summary: "`$label` passed", lines: ["[Observed] check: `$label` exited 0"] } }
+    let said = codemode.sanitize_untrusted_field("", if out.stderr.is_empty() { out.stdout } else { out.stderr }, 4000)
+    ReloadVerdict { ok: false, summary: "`$label` refused the module", exit_code: if code == 0 { -1 } else { code }, diagnostic: said, lines: ["[Observed] check: `$label` exited $code: $said"] }
+}
+
+/// Checks an open dev session against the new module. A configured candidate is built and swapped in
+/// by `lab.run_transactional_reload`; without one, only the session's own checkpoint is replayed.
+priv fn run_dev_session(st: EngineState, dry_run: bool) -> ReloadVerdict needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
+    let root = st.config.workspace_root
+    let session = std.path.join(root, author.DEV_SESSION_PATH)
+    if !file_exists(session) {
+        return ReloadVerdict { ok: true, summary: "no dev session is open", lines: ["[Observed] session: no dev session is open, so no candidate was started"] }
+    }
+    if st.options.reload_build is .Some(build) && st.options.reload_candidate is .Some(candidate) {
+        let before = read_file(session, MAX_SCENE_BYTES) catch { e => fail path_error(e) }
+        let attempt = try lab.run_transactional_reload(root, build, candidate)
+        let verdict = match attempt {
+            .Ok(tx) => {
+                let ok = tx.phase() == .Committed
+                let lines = ["[${a.level.label()}] ${a.phase}: ${codemode.sanitize_untrusted_field("", a.detail, 1000)}" for a in tx.audit()]
+                ReloadVerdict { ok, summary: if ok { "the candidate restored the session" } else { "the candidate was rolled back" }, lines }
+            }
+            .Err(e) => ReloadVerdict { ok: false, summary: "the session reload failed: $e", lines: ["[Observed] session: $e"] }
+        }
+        if dry_run && verdict.ok {
+            std.sys.Fs.write_atomic(session, before) catch { e => fail restore_failed(io_detail(e)) }
+            verdict.lines.push("[Observed] session: the dev session was put back, because this is a dry run")
+        }
+        return verdict
+    }
+    let restored = try lab.dev_restore_sandbox(root)
+    match restored {
+        .Ok((state, _)) => ReloadVerdict {
+            ok: true, summary: "the session checkpoint still replays"
+            lines: ["[Observed] session: checkpoint at tick ${state.checkpoint.tick} replays to hash ${state.checkpoint.state_hash}. No candidate process was started"]
+        }
+        .Err(e) => ReloadVerdict { ok: false, summary: "the session checkpoint no longer replays: $e", lines: ["[Observed] session: $e"] }
+    }
+}
+
+priv fn module_hash(st: EngineState, path: str) -> u64 needs { std.sys.Fs } fails { codemode.BridgeError } {
+    if !file_exists(path) { return hash_u64(engine_hash(st), 0) }
+    let bytes = read_file(path, MAX_MODULE_BYTES) catch { e => fail path_error(e) }
+    hash_u64(engine_hash(st), std.hash.fnv1a(bytes) | 1)
+}
+
+/// Puts the module back as it was and proves it by reading it again.
+priv fn restore_module(path: str, original: Option<Vec<u8>>) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    match original {
+        .Some(bytes) => {
+            std.sys.Fs.write_atomic(path, bytes) catch { e => fail restore_failed(io_detail(e)) }
+            let now = read_file(path, MAX_MODULE_BYTES) catch { _ => fail restore_failed("$path cannot be read back after a rollback") }
+            if now != bytes { fail restore_failed("$path does not hold its original bytes after a rollback") }
+        }
+        .None => {
+            if file_exists(path) { std.sys.Fs.remove(path) catch { e => fail restore_failed(io_detail(e)) } }
+        }
+    }
+}
+
+priv fn reload_module(mut st: EngineState, req: codemode.BloodReloadRequest) -> codemode.BloodReloadReply needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
+    let (rel, path) = resolve_blood_module_path(st.config.workspace_root, req.target) catch { e => fail path_error(e) }
+    if req.base_revision is .Some(expected) && expected != st.revision { fail op_error("revision_conflict", "expected revision $expected, found ${st.revision}") }
+    if req.code.len() > MAX_MODULE_BYTES { fail op_error("invalid_path", "the module is ${req.code.len()} bytes, above the limit of $MAX_MODULE_BYTES") }
+    let wants_commit = req.commit && !req.dry_run
+    if wants_commit && !(req.allow_writes && st.config.allow_writes) { fail op_error("writes_disabled", "committing a module needs allow_writes, and a server started with write access") }
+    let parent = std.path.parent(path) ?? "/"
+    if !file_exists(parent) { fail op_error("invalid_path", "the directory of ${quoted(rel.as_str().to_owned())} does not exist") }
+    let original: Option<Vec<u8>> = .None
+    if file_exists(path) { original = .Some(read_file(path, MAX_MODULE_BYTES) catch { e => fail path_error(e) }) }
+    let pre_hash = module_hash(st, path)?
+    let state_before = engine_hash(st)
+    let smoke = smoke_tick(st)
+
+    let tx = author.ReloadTransaction.new(st.generation)
+    let cp = author.ReloadCheckpoint {
+        schema_version: RELOAD_SCHEMA_VERSION, generation: st.generation, tick: st.world.tick(), scene_revision: st.revision, state_hash: state_before
+        scene_path: if st.source.path.is_empty() { "none" } else { st.source.path.clone() }, payload_json: "{}"
+    }
+    let started = try begin_module_reload(mut tx, cp, smoke)
+    if started is .Err(e) { fail op_error("engine_error", "the reload could not start: ${author_detail(e)}") }
+
+    std.sys.Fs.write_atomic(path, req.code) catch { e => {
+        restore_module(path, original)?
+        fail op_error("invalid_path", io_detail(e))
+    } }
+    // From here every path either commits or restores the module before it returns.
+    let verdict = run_check(st)
+    if verdict.ok {
+        let session = try run_dev_session(st, !wants_commit)
+        match session {
+            .Ok(s) => {
+                let lines = verdict.lines.clone()
+                for line in s.lines { lines.push(line.clone()) }
+                verdict = ReloadVerdict { ok: s.ok, summary: if s.ok { verdict.summary.clone() } else { s.summary.clone() }, exit_code: if s.ok { 0 } else { 1 }, diagnostic: s.summary.clone(), lines }
+            }
+            .Err(e) => {
+                restore_module(path, original)?
+                fail e
+            }
+        }
+    }
+    author.record_build_result(mut tx, verdict.exit_code, verdict.diagnostic) catch {
+        e => verdict = ReloadVerdict { ok: false, summary: "the reload protocol refused the result: ${author_detail(e)}" }
+    }
+    let audit = ["[${a.level.label()}] ${a.phase}: ${codemode.sanitize_untrusted_field("", a.detail, 1000)}" for a in tx.audit()]
+    for line in verdict.lines { audit.push(line.clone()) }
+    if verdict.ok && smoke_tick(st) != smoke { verdict = ReloadVerdict { ok: false, summary: "the live world changed during the reload" } }
+
+    if verdict.ok && wants_commit {
+        st.writes.push(DiskWrite { seq: st.next_write, path: path.clone(), previous: original, written_hash: std.hash.fnv1a(req.code) })
+        st.next_write += 1
+        st.generation += 1
+        st.revision += 1
+        audit.push("[Observed] commit: wrote ${req.code.len()} bytes to ${rel.as_str()}")
+        return codemode.BloodReloadReply {
+            ok: true, generation: st.generation, pre_hash, post_hash: module_hash(st, path)?, smoke_hash: smoke, committed: true, rolled_back: false
+            summary: "${rel.as_str()} is replaced: ${verdict.summary}", audit
+        }
+    }
+    restore_module(path, original)?
+    let why = if !verdict.ok { verdict.summary.clone() } else if req.dry_run { "dry run: ${verdict.summary}" } else { "not committed: ${verdict.summary}" }
+    audit.push("[Observed] rollback: ${rel.as_str()} holds its original bytes again")
+    codemode.BloodReloadReply {
+        ok: verdict.ok, generation: st.generation, pre_hash, post_hash: module_hash(st, path)?, smoke_hash: smoke, committed: false, rolled_back: true
+        summary: "${rel.as_str()} is unchanged; $why", audit
+    }
+}
+
+priv fn begin_module_reload(mut tx: author.ReloadTransaction, cp: author.ReloadCheckpoint, smoke: u64) fails { author.Error } {
+    author.begin_reload(mut tx)?
+    author.record_checkpoint(mut tx, cp, smoke)?
+}
+
+// The bridge
+
+priv fn run_op(mut st: EngineState, op: str, args: codemode.CodeValue) -> codemode.BridgeReply
+    needs { std.sys.Fs, RenderPort, ArtifactAccess } fails { codemode.BridgeError } {
+    match op {
+        "myaku.scene.load" => scene_load(mut st, args)?
+        "myaku.scene.entities" => scene_entities(st)?
+        "myaku.scene.inspect" => scene_inspect(st, args)?
+        "myaku.scene.patch" => scene_patch(mut st, args)?
+        "myaku.scene.set_light" => scene_set_light(mut st, args)?
+        "myaku.scene.set_presentation" => scene_set_presentation(mut st, args)?
+        "myaku.scene.validate" => scene_validate(st)?
+        "myaku.scene.save" => scene_save(mut st, args)?
+        "myaku.scene.reload" => scene_reload(mut st)?
+        "myaku.sim.meta" => sim_meta(st)?
+        "myaku.sim.step" => sim_step(mut st, args)?
+        "myaku.sim.checkpoint" => {
+            let cp = take_checkpoint(mut st)
+            reply_of(codemode.obj([
+                ("id", codemode.unsigned_value(cp.id)), ("tick", codemode.unsigned_value(cp.tick)), ("revision", codemode.unsigned_value(cp.revision))
+                ("state_hash", hash_string(cp.state_hash))
+            ]))
+        }
+        "myaku.sim.restore" => {
+            let i = checkpoint_arg(st, arg_at(args, 0), "cp")?
+            let handle = codemode.CheckpointHandle { id: st.saved[i].id, state_hash: st.saved[i].state_hash, tick: st.saved[i].world.tick(), revision: st.saved[i].revision }
+            codemode.BridgeReply { value: hash_string(restore_checkpoint(mut st, handle)?), mutated: true }
+        }
+        "myaku.sim.hash" => {
+            require_world(st)?
+            reply_of(hash_string(engine_hash(st)))
+        }
+        "myaku.sim.replay" => sim_replay(mut st, args)?
+        "myaku.sim.compare" => sim_compare(st, args)?
+        "myaku.sim.expect" => sim_expect(st, args)?
+        "myaku.sim.sweep" => fail hinted_error("lua_error", "myaku.sim.sweep takes Lua functions, so it runs inside an execute script", "Call it from execute with language = \"lua\".")
+        "myaku.sim.random" => sim_random(mut st, args)?
+        "myaku.physics.why" => physics_why(st, args)?
+        "myaku.physics.why_collapse" => physics_why_collapse(st, args)?
+        "myaku.physics.impulses" => physics_impulses(st, args)?
+        "myaku.physics.raycast" => physics_raycast(st, args)?
+        "myaku.nav.path" => nav_path(st, args)?
+        "myaku.nav.why" => nav_why(st, args)?
+        "myaku.nav.audit" => nav_audit(st, args)?
+        "myaku.nav.obstacles" => nav_obstacles(st, args)?
+        "myaku.observe.visibility" => observe_visibility(st, args)?
+        "myaku.observe.temporal" => observe_temporal(st, args)?
+        "myaku.observe.luma_stats" => observe_luma_stats(args)?
+        "myaku.observe.diff_frames" => observe_diff_frames(args)?
+        "myaku.render.shot" => render_shot_op(st, args)?
+        "myaku.render.contact_sheet" => render_contact_sheet_op(st, args)?
+        "myaku.render.compare_lighting" => render_compare_lighting_op(st, args)?
+        "myaku.render.record_clip" => render_record_clip_op(st, args)?
+        "myaku.net.tear_campaign" => net_tear_campaign(st, args)?
+        "myaku.net.compare_peers" => net_compare_peers(st, args)?
+        "myaku.net.desync" => net_desync(st, args)?
+        "myaku.ui.audit" => ui_audit(st, args)?
+        "myaku.ui.locales" => ui_locales(st, args)?
+        "myaku.assets.validate" => assets_validate(st, args)?
+        "myaku.assets.pack" => assets_pack(mut st, args)?
+        _ => fail hinted_error("unknown_op", "no operation is called ${quoted(op)}", "Find one with the search tool.")
+    }
+}
+
+/// Fills in what the catalog knows about an error: its recovery hint, unless the operation gave one.
+priv fn explained(st: EngineState, op: str, e: codemode.BridgeError) -> codemode.BridgeError {
+    if !e.hint.is_empty() { return e.clone() }
+    for spec in st.ops {
+        if spec.path != op { continue }
+        for h in spec.error_hints {
+            if h.code == e.code { return codemode.BridgeError { hint: h.recovery.clone(), ..e.clone() } }
+        }
+    }
+    e.clone()
+}
+
+priv fn catalog_evidence(st: EngineState, op: str) -> core.EvidenceLevel {
+    for spec in st.ops {
+        if spec.path != op { continue }
+        return match spec.evidence_level {
+            "structural" => .Structural
+            "causal" => .Causal
+            _ => .Observed
+        }
+    }
+    .Observed
+}
+
+priv fn engine_invoke(mut st: EngineState, op: str, args: codemode.CodeValue) -> codemode.BridgeReply
+    needs { std.sys.Fs, RenderPort, ArtifactAccess } fails { codemode.BridgeError } {
+    if op != "myaku.scene.load" { ensure_default_scene(mut st) catch { e => fail explained(st, op, e) } }
+    let reply = run_op(mut st, op, args) catch { e => fail explained(st, op, e) }
+    reply.evidence_level = catalog_evidence(st, op)
+    reply
+}
+
+/// The engine as `codemode` sees it. Bind it over one `EngineSession`; every call takes its lock.
+pub layer MyakuEngineHost(session: view EngineSession): codemode.EngineBridge needs { std.sys.Fs, std.sys.Process, RenderPort, ArtifactAccess } {
+    fn invoke(op: str, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+        let r = session.state.with_mutex { mut st => try engine_invoke(mut st, op, args) }
+        r?
+    }
+
+    fn checkpoint() -> codemode.CheckpointHandle fails { codemode.BridgeError } {
+        session.state.with_mutex { mut st =>
+            try_default_scene(mut st)
+            take_checkpoint(mut st)
+        }
+    }
+
+    fn restore(handle: codemode.CheckpointHandle) -> u64 fails { codemode.BridgeError } {
+        let r = session.state.with_mutex { mut st => try restore_checkpoint(mut st, handle) }
+        r?
+    }
+
+    fn state_hash() -> u64 fails { codemode.BridgeError } { session.state.with_mutex { mut st => engine_hash(st) } }
+
+    fn revision() -> u64 {
+        session.state.with_mutex { mut st =>
+            try_default_scene(mut st)
+            st.revision
+        }
+    }
+
+    fn reload_blood(req: codemode.BloodReloadRequest) -> codemode.BloodReloadReply fails { codemode.BridgeError } {
+        let r = session.state.with_mutex { mut st => try reload_module(mut st, req) }
+        r?
+    }
+}
