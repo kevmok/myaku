@@ -33,8 +33,9 @@ float eye_distance(float z) {
 
 float4 fs_main(float4 sv_pos : SV_Position, float3 world_pos : TEXCOORD0) : SV_Target0 {
     float scene_z = scene_depth.SampleLevel(scene_depth_samp, sv_pos.xy * inv_screen, 0).r;
-    // Cleared depth means that nothing lies below, not that a floor lies at the far plane.
-    bool open_water = scene_z >= 0.999999;
+    // Cleared depth means that nothing lies below, not that a floor lies at the far plane. Only the
+    // exact value counts, because distant ground comes very close to it.
+    bool open_water = scene_z == 1.0;
     float scene_eye_z = eye_distance(scene_z);
     float water_eye_z = eye_distance(sv_pos.z);
     if (!open_water && scene_eye_z < water_eye_z - 1e-4) discard;
