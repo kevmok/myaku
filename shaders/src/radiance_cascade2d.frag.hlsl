@@ -17,28 +17,28 @@ static const float NEAR_WALL = 1.5;
 // Axis-aligned and diagonal rays meet texel corners and segment ends exactly. As in light2d, this much
 // of a texel settles those ties instead of the last bit of u * t.
 static const float TIE = 0.00390625;
+static const float PARALLEL = 0.000001;
 
-// Clips t to the part of `a + u * t` inside [lo, hi).
+// Compares with a segment's exact length. A margin on the length would lose hits just inside it.
+float settled(float t) { return floor(t / TIE + 0.5) * TIE; }
+
+// Clips t to the part of `a + u * t` inside [lo, hi). A slope below PARALLEL is rounding error, whose
+// sign must not decide which side of the box's edge a ray is on.
 float2 slab(float a, float u, float lo, float hi, float2 t) {
-    if (u == 0.0) return a < lo || a >= hi ? float2(1, 0) : t;
+    if (abs(u) < PARALLEL) return a + TIE < lo || a + TIE >= hi ? float2(1, 0) : t;
     float ta = (lo - a) / u, tb = (hi - a) / u;
     return float2(max(t.x, min(ta, tb)), min(t.y, max(ta, tb)));
 }
 
-// Average radiance and transmittance from a to b, both relative to the probe at window texel
-// `origin`. Solid texels are visited once each. Free ones advance by the safe distance.
-float4 trace(int2 origin, float2 a, float2 b) {
+// Average radiance and transmittance over `len` from a along the unit vector u, relative to the probe
+// at window texel `origin`. Solid texels are visited once each. Free ones advance by the safe distance.
+float4 trace(int2 origin, float2 a, float2 u, float len) {
     float4 acc = float4(0, 0, 0, 1);
-    float2 delta = b - a;
-    float len = length(delta);
-    if (!(len > 0.0)) return acc;
-    float2 u = delta / len;
     float2 inv_size = 1.0 / window.xy;
     float2 lo = -float2(origin);
-    float2 span = slab(a.x, u.x, lo.x, lo.x + window.x, float2(0, len));
+    float2 span = slab(a.x, u.x, lo.x, lo.x + window.x, float2(0, SDF_FAR));
     span = slab(a.y, u.y, lo.y, lo.y + window.y, span);
     span.y -= TIE;
-    if (span.x >= span.y) return acc;
     bool bounce = sky_bounce.w > 0.5;
     int2 size = int2(window.xy);
     int2 last_free = int2(-1, -1);
@@ -47,7 +47,7 @@ float4 trace(int2 origin, float2 a, float2 b) {
     float t = span.x;
     int steps = int(window.z);
     for (int i = 0; i < steps; ++i) {
-        if (t >= span.y) return acc;
+        if (t >= span.y || settled(t) >= len) return acc;
         // A sample on the window's edge can leave it by a texel.
         int2 p = clamp(origin + int2(floor(a + u * t + TIE)), 0, size - 1);
         // Unit steps can land twice in one source texel, on a diagonal or at the window's edge.
@@ -75,7 +75,7 @@ float4 trace(int2 origin, float2 a, float2 b) {
         }
     }
     // Out of steps while hugging a wall: the rest is unverified, so block it rather than leak.
-    if (t < span.y && last_h < NEAR_WALL) acc.a = 0.0;
+    if (t < span.y && settled(t) < len && last_h < NEAR_WALL) acc.a = 0.0;
     return acc;
 }
 
@@ -94,7 +94,7 @@ float4 fs_main(float4 pos : SV_Position) : SV_Target0 {
     int2 origin = probe_center(grid_origin.xy, cell, int(probe.x));
     float2 start = dir * interval.x;
     if (window.w > 0.5) {
-        float4 top = trace(origin, start, dir * interval.y);
+        float4 top = trace(origin, start, dir, interval.y - interval.x);
         return float4(top.rgb + top.a * sky_bounce.rgb, top.a);
     }
     // Bilinear fix: one continuous ray to each of the four upper probes, so walls stay sealed.
@@ -111,7 +111,10 @@ float4 fs_main(float4 pos : SV_Position) : SV_Target0 {
         float2 w = lerp(1.0 - f, f, float2(c));
         int2 up_cell = clamp(base + c - int2(grid_origin.zw), 0, int2(upper.zw) - 1);
         float2 offset = float2(probe_center(grid_origin.zw, up_cell, int(upper.x)) - origin);
-        float4 near = trace(origin, start, offset + dir * interval.y);
+        float2 delta = offset + dir * interval.y - start;
+        float len = length(delta);
+        float4 near = float4(0, 0, 0, 1);
+        if (len > 0.0) near = trace(origin, start, delta / len, settled(len));
         if (near.a > 0.0) {
             float4 far = 0;
             for (int k = 0; k < 4; ++k)
