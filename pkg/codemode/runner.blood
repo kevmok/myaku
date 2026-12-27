@@ -53,38 +53,63 @@ priv const BOOTSTRAP: str = """
     myaku.sim.random = math.random
     local checkpoint, restore, hash = myaku.sim.checkpoint, myaku.sim.restore, myaku.sim.hash
     local pcall, type, error, tostring = pcall, type, error, tostring
+    local huge = math.huge
 
-    local function trials(opts, base)
-      local pick = opts.pick or "first"
-      if pick ~= "first" and pick ~= "last" and pick ~= "min" and pick ~= "max" and type(pick) ~= "function" then
-        error("unknown sweep pick")
+    -- Copy what the sweep needs, so nothing a candidate does to opts can change the trials.
+    local function plan(opts)
+      if type(opts) ~= "table" then error("myaku.sim.sweep requires an options table") end
+      local p = {each=opts.each, valid=opts.valid, score=opts.score, pick=opts.pick or "first", apply=opts.apply, candidates={}}
+      local candidates = opts.candidates
+      if type(candidates) ~= "table" or #candidates == 0 then
+        error("myaku.sim.sweep requires a non-empty candidates array")
       end
-      local best, winner
+      for i = 1, #candidates do
+        if candidates[i] == nil then error("myaku.sim.sweep candidates must not contain nil") end
+        p.candidates[i] = candidates[i]
+      end
+      if type(p.each) ~= "function" then error("myaku.sim.sweep requires each to be a function") end
+      if p.valid ~= nil and type(p.valid) ~= "function" then error("myaku.sim.sweep requires valid to be a function") end
+      if p.score ~= nil and type(p.score) ~= "function" then error("myaku.sim.sweep requires score to be a function") end
+      local pick = p.pick
+      if pick ~= "first" and pick ~= "last" and pick ~= "min" and pick ~= "max" and type(pick) ~= "function" then
+        error("myaku.sim.sweep requires pick to be first, last, min, max or a function")
+      end
+      return p
+    end
+
+    local function trials(p, base)
+      local candidates, each, valid, score, pick, apply = p.candidates, p.each, p.valid, p.score, p.pick, p.apply
+      local ranked = pick == "min" or pick == "max"
+      local best, best_rank, winner
       local results = {}
-      for i = 1, #opts.candidates do
+      for i = 1, #candidates do
         restore(base)
-        local candidate = opts.candidates[i]
-        local ok, result = pcall(opts.each, candidate)
+        local candidate = candidates[i]
+        local ok, result = pcall(each, candidate)
         local t = {index=i, candidate=candidate, ok=ok, valid=false, hash=hash()}
         if not ok then
           t.error = tostring(result)
         else
           t.result = result
-          t.valid = not opts.valid or not not opts.valid(result)
+          t.valid = not valid or not not valid(result)
           if t.valid then
-            if opts.score then
-              t.score = opts.score(result)
+            local rank = candidate
+            if score then
+              rank = score(result)
             elseif type(result) == "table" and result.score ~= nil then
-              t.score = result.score
-            else
-              t.score = candidate
+              rank = result.score
             end
-            if not best or pick == "last"
-                or (pick == "min" and t.score < best.score)
-                or (pick == "max" and t.score > best.score)
+            -- NaN differs from itself. Results are JSON, which has no infinities either.
+            local is_number = type(rank) == "number" and rank == rank
+            if is_number and rank > -huge and rank < huge then t.score = rank end
+            if ranked and not is_number then
+              t.valid, t.error = false, "score is not a number"
+            elseif not best or pick == "last"
+                or (pick == "min" and rank < best_rank)
+                or (pick == "max" and rank > best_rank)
                 or (type(pick) == "function" and pick(result, best.result)) then
-              best = t
-              if opts.apply then winner = checkpoint() end
+              best, best_rank = t, rank
+              if apply then winner = checkpoint() end
             end
           end
         end
@@ -98,8 +123,9 @@ priv const BOOTSTRAP: str = """
     end
 
     function myaku.sim.sweep(opts)
+      local p = plan(opts)
       local base = checkpoint()
-      local ok, out, winner = pcall(trials, opts, base)
+      local ok, out, winner = pcall(trials, p, base)
       restore(winner or base)
       if not ok then error(out) end
       return out
@@ -118,12 +144,14 @@ priv struct LuaRun {
     pub nan_hdr: bool = false
     pub checkpoints: Vec<CheckpointHandle> = []
     pub error: Option<ExecuteErrorInfo> = .None
+    /// The engine error raised by the latest host call, if it failed. Every host call clears it first.
     pub last_bridge_error: Option<BridgeError> = .None
     pub last_error_trace: Option<str> = .None
 }
 
-// Preserve all 64 bits across Lua's binary64 number boundary.
-priv fn unsigned_value(n: u64) -> CodeValue {
+/// Every bit of `n` as a Lua script can hold it: an integer up to 2^53 - 1, else a decimal string.
+/// Adapters use it for ticks, revisions and ids, which the catalog types as `integer|string`.
+pub fn unsigned_value(n: u64) -> CodeValue {
     if n <= 9_007_199_254_740_991 { .Int(n.to_i64()) } else { .Str("$n") }
 }
 
@@ -220,7 +248,17 @@ priv fn dispatch(mut run: LuaRun, req: ExecuteRequest, args: [lua.Value]) -> Vec
         }
         run.stills += reply.gpu_renders
     }
-    [code_value_to_lua(reply.value)]
+    let value = code_value_to_lua(reply.value) catch {
+        ValueError { message } => {
+            let e = BridgeError {
+                code: "invalid_reply", message: "$op returned a value Lua cannot hold: $message",
+                hint: "This is an engine fault, not a script error. Use another operation.",
+            }
+            run.last_bridge_error = .Some(e.clone())
+            fail lua.Error.host(e.message)
+        }
+    }
+    [move value]
 }
 
 priv layer Sandbox(req: view ExecuteRequest, state: view std.sync.Mutex<LuaRun>): lua.Host needs { EngineBridge } {
@@ -255,8 +293,20 @@ priv fn sandbox_vm(req: ExecuteRequest) -> lua.Vm fails { lua.Error } {
 }
 
 priv fn lua_failure(e: lua.Error) -> ExecuteErrorInfo {
-    let code = if e.kind == .Limit && e.message.contains("execution steps") { "step_limit_exceeded" } else { "lua_error" }
-    ExecuteErrorInfo { code, kind: "${e.kind}", message: e.message.clone(), hint: "" }
+    let (code, hint) = if e.kind != .Limit {
+        ("lua_error", "")
+    } else if e.message.contains("execution steps") {
+        ("step_limit_exceeded", "Raise max_steps, up to $MAX_ALLOWED_STEPS, or do less work in Lua.")
+    } else {
+        ("resource_limit_exceeded", "Build smaller tables and strings, and recurse less deeply.")
+    }
+    let kind = match e.kind {
+        .Syntax => "Syntax"
+        .Runtime => "Runtime"
+        .Limit => "Limit"
+        .Host => "Host"
+    }
+    ExecuteErrorInfo { code, kind, message: e.message.clone(), hint }
 }
 
 priv fn run_lua(req: ExecuteRequest) -> LuaRun needs { EngineBridge } {
@@ -275,7 +325,10 @@ priv fn run_lua(req: ExecuteRequest) -> LuaRun needs { EngineBridge } {
         }
         .Err(e) => {
             if run.error.is_none() {
-                if e.kind == .Host && run.last_bridge_error is .Some(b) && b.message == e.message {
+                // Only a failed host call ends a script with this kind, and the latest one is it: had Lua
+                // caught that error, the script would have ended some other way. The message cannot
+                // identify it, because the VM shortens long ones.
+                if e.kind == .Host && run.last_bridge_error is .Some(b) {
                     run.error = .Some(bridge_info(b))
                 } else {
                     run.error = .Some(lua_failure(e))

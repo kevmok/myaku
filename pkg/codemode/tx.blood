@@ -38,23 +38,44 @@ priv fn bridge_failure(mut result: ExecuteResult, e: BridgeError) {
     if e.causal_trace.is_some() { result.causal_trace = e.causal_trace.clone() }
 }
 
-priv fn rollback_mismatch(mut result: ExecuteResult) {
+priv fn error_value(e: ExecuteErrorInfo, trace: Option<str>) -> CodeValue {
+    obj([
+        ("code", .Str(e.code.clone())), ("kind", .Str(e.kind.clone())), ("message", .Str(e.message.clone())),
+        ("hint", .Str(e.hint.clone())), ("causal_trace", if trace is .Some(t) { .Str(t.clone()) } else { .Null }),
+    ])
+}
+
+/// The world could not be put back, which outranks whatever went wrong before. The trace keeps both
+/// causes, as `{ original, rollback }`, and the hint names the first.
+priv fn rollback_failure(mut result: ExecuteResult, code: str, message: str, cause: BridgeError) {
+    let causes: Vec<(str, CodeValue)> = []
+    let hint = "Stop editing and reload the last verified checkpoint."
+    if result.error is .Some(original) {
+        causes.push(("original", error_value(original, result.causal_trace)))
+        let first = sanitize_untrusted_field(original.code, original.message, 512)
+        hint = "$hint The execution had already failed: $first"
+    }
+    causes.push(("rollback", error_value(bridge_info(cause), cause.causal_trace)))
     result.ok = false
-    result.error = .Some(ExecuteErrorInfo {
-        code: "rollback_mismatch", kind: "Transaction",
-        message: "restored state hash differs from the pre-execution hash",
-        hint: "Stop editing and reload the last verified checkpoint.",
-    })
+    result.rollback_reason = .Some(code.clone())
+    result.causal_trace = .Some(obj(move causes).to_json())
+    result.error = .Some(ExecuteErrorInfo { code: code.clone(), kind: "Transaction", message: message.clone(), hint: move hint })
+}
+
+/// Records a rollback that ended at `post`, and trusts it only if that is where the transaction began.
+priv fn settle_rollback(mut result: ExecuteResult, reason: str, pre: u64, post: u64) {
+    result.post_hash = post
+    if post != pre {
+        let message = "restored state hash $post differs from the pre-execution hash $pre"
+        return rollback_failure(mut result, "rollback_mismatch", message, BridgeError { code: "rollback_mismatch", message: message.clone() })
+    }
+    result.rolled_back = true
+    result.rollback_verified = true
+    result.rollback_reason = .Some(reason.clone())
 }
 
 priv fn rollback_reason(req: ExecuteRequest, result: ExecuteResult) -> str {
-    if result.error is .Some(e) {
-        match e.code {
-            "step_limit_exceeded" | "host_call_limit_exceeded" | "gpu_render_limit_exceeded" |
-            "expect_failed" | "nan_hdr_readback" => return e.code.clone()
-            _ => return "lua_error"
-        }
-    }
+    if result.error is .Some(e) { return e.code.clone() }
     if req.dry_run { "dry_run" } else { "not_committed" }
 }
 
@@ -82,16 +103,21 @@ priv fn lua_tx(req: ExecuteRequest, mut result: ExecuteResult) needs { EngineBri
             .Err(e) => bridge_failure(mut result, e)
         }
     }
-    result.rollback_reason = .Some(rollback_reason(req, result))
+    let reason = rollback_reason(req, result)
     match try EngineBridge.restore(cp) {
-        .Ok(hash) => {
-            result.rolled_back = true
-            result.post_hash = hash
-            result.rollback_verified = hash == cp.state_hash
-            if !result.rollback_verified { rollback_mismatch(mut result) }
-        }
-        .Err(e) => bridge_failure(mut result, e)
+        .Ok(hash) => settle_rollback(mut result, reason, cp.state_hash, hash)
+        .Err(e) => rollback_failure(mut result, "rollback_failed", "could not restore the pre-execution state: ${e.message}", e)
     }
+}
+
+/// What a reload reply claims that this request could not have allowed, if anything.
+priv fn reload_violation(req: ExecuteRequest, reply: BloodReloadReply) -> Option<str> {
+    let may_commit = req.allow_writes && req.commit && !req.dry_run
+    if reply.committed && !reply.ok { return .Some("a failed reload reported a commit") }
+    if reply.committed && !may_commit { return .Some("the reload reported a commit that the request did not allow") }
+    if reply.committed && reply.rolled_back { return .Some("the reload reported both a commit and a rollback") }
+    if reply.ok && !reply.committed && !reply.rolled_back { return .Some("the reload reported neither a commit nor a rollback") }
+    .None
 }
 
 priv fn blood_tx(req: ExecuteRequest, mut result: ExecuteResult) needs { EngineBridge } {
@@ -107,27 +133,37 @@ priv fn blood_tx(req: ExecuteRequest, mut result: ExecuteResult) needs { EngineB
         target: move target, code: req.code.clone(), dry_run: req.dry_run, commit: req.commit,
         allow_writes: req.allow_writes, base_revision: req.base_revision,
     }) catch { e => return bridge_failure(mut result, e) }
-    result.ok = reply.ok
     result.pre_hash = reply.pre_hash
     result.post_hash = reply.post_hash
-    result.committed = reply.committed
-    result.rolled_back = reply.rolled_back
     result.value = obj([
         ("generation", unsigned_value(reply.generation)),
         ("smoke_hash", .Str("${reply.smoke_hash}")),
         ("summary", .Str(reply.summary.clone())),
     ])
     result.value_json = result.value.to_json()
+    let violation = reload_violation(req, reply)
+    result.logs = move reply.audit
+    if violation is .Some(message) {
+        // The reply contradicts itself, so none of its claims become results. The trace records them.
+        result.causal_trace = .Some(obj([
+            ("ok", .Bool(reply.ok)), ("committed", .Bool(reply.committed)), ("rolled_back", .Bool(reply.rolled_back)),
+        ]).to_json())
+        result.error = .Some(ExecuteErrorInfo {
+            code: "reload_invariant_violation", kind: "Transaction", message,
+            hint: "Stop editing. The live module is unknown, so restart the session before you retry.",
+        })
+        return
+    }
+    result.ok = reply.ok
+    result.committed = reply.committed
     if !reply.ok {
         result.error = .Some(ExecuteErrorInfo {
             code: "reload_failed", kind: "Blood", message: reply.summary.clone(), hint: "Check the reload audit.",
         })
     }
-    result.logs = move reply.audit
     if reply.rolled_back {
-        result.rollback_reason = .Some(if !reply.ok { "reload_failed" } else if req.dry_run { "dry_run" } else { "not_committed" })
-        result.rollback_verified = reply.pre_hash == reply.post_hash
-        if !result.rollback_verified { rollback_mismatch(mut result) }
+        let reason = rollback_reason(req, result)
+        settle_rollback(mut result, reason, reply.pre_hash, reply.post_hash)
     }
 }
 
