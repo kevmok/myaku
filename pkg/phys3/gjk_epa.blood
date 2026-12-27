@@ -1,0 +1,823 @@
+// Zero-alloc fixed-scratch GJK + EPA narrowphase for 3D convex shapes (DS-09, Jolt style).
+//
+// - GJK uses a 4-point simplex with Voronoi bitmask, NaN-safe `<` comparisons, iteration
+//   cap (64), and one collapse restart.
+// - EPA uses fixed arrays (`MAX_EPA_POINTS = 64`, `MAX_EPA_FACES = 128`), origin-hull
+//   encapsulation cap (32), adjacency-free horizon stitching, and Jolt's defect sign-flip
+//   check — zero heap allocation on every call!
+namespace phys3
+
+pub const MAX_HULL_VERTS: u64 = 32
+pub const MAX_GJK_ITERS: u64 = 64
+pub const MAX_EPA_POINTS: u64 = 64
+pub const MAX_EPA_FACES: u64 = 128
+pub const MAX_EPA_ITERS: u64 = 64
+pub const MAX_EPA_ORIGIN_ITERS: u64 = 32
+
+/// Convex primitive or fixed-capacity convex hull usable by GJK/EPA without allocation.
+@derive(Copy)
+pub enum ConvexShape3D {
+    Sphere { radius: f32 }
+    Box { half_x: f32, half_y: f32, half_z: f32 }
+    Capsule { radius: f32, half_height: f32 }
+    Hull { count: u32, verts: [math.Vec3; 32], convex_radius: f32 }
+}
+
+pub fn ConvexShape3D.from_shape(shape: Shape3D) -> Option<ConvexShape3D> {
+    match shape {
+        .Sphere { radius } => .Some(.Sphere { radius })
+        .Box { half_x, half_y, half_z } => .Some(.Box { half_x, half_y, half_z })
+        .Capsule { radius, half_height } => .Some(.Capsule { radius, half_height })
+        .Plane { .. } => .None
+    }
+}
+
+pub fn ConvexShape3D.hull(verts: [math.Vec3], convex_radius: f32) -> Option<ConvexShape3D> {
+    if verts.len() == 0 || verts.len() > MAX_HULL_VERTS || !convex_radius.is_finite() || convex_radius < 0.0 {
+        return .None
+    }
+    let buf: [math.Vec3; 32] = [math.Vec3.ZERO; 32]
+    for i in 0..verts.len() {
+        if !verts[i].is_finite() {
+            return .None
+        }
+        buf[i] = verts[i]
+    }
+    .Some(.Hull { count: verts.len().to_u32(), verts: buf, convex_radius })
+}
+
+pub fn ConvexShape3D.convex_radius(s: ConvexShape3D) -> f32 {
+    match s {
+        .Sphere { radius } => radius
+        .Box { .. } => 0.0
+        .Capsule { radius, .. } => radius
+        .Hull { convex_radius, .. } => convex_radius
+    }
+}
+
+/// Support point of the core shape (excluding `convex_radius` for Sphere/Capsule/Hull).
+pub fn support_core(s: ConvexShape3D, pose: Pose3D, dir: math.Vec3) -> math.Vec3 {
+    let rot = pose.rotation.to_mat3()
+    let local_dir = to_local(rot, dir)
+    let local = match s {
+        .Sphere { .. } => math.Vec3.ZERO
+        .Box { half_x, half_y, half_z } => math.Vec3 {
+            x: if local_dir.x < 0.0 { -half_x } else { half_x }
+            y: if local_dir.y < 0.0 { -half_y } else { half_y }
+            z: if local_dir.z < 0.0 { -half_z } else { half_z }
+        }
+        .Capsule { half_height, .. } => math.Vec3 {
+            x: 0.0
+            y: if local_dir.y < 0.0 { -half_height } else { half_height }
+            z: 0.0
+        }
+        .Hull { count, verts, .. } => {
+            let best = verts[0]
+            let best_dot = best.dot(local_dir)
+            for i in 1..count.to_u64() {
+                let d = verts[i].dot(local_dir)
+                if d > best_dot {
+                    best_dot = d
+                    best = verts[i]
+                }
+            }
+            best
+        }
+    }
+    pose.position.add(rot.mul_vec3(local))
+}
+
+/// Full support point including convex radius.
+pub fn support_point(s: ConvexShape3D, pose: Pose3D, dir: math.Vec3) -> math.Vec3 {
+    let core = support_core(s, pose, dir)
+    let r = s.convex_radius()
+    if r <= 0.0 {
+        return core
+    }
+    let len = dir.length()
+    if len > 1e-12 {
+        add_scaled(core, dir, r / len)
+    } else {
+        core
+    }
+}
+
+/// Fixed scratch buffer for zero-alloc GJK queries.
+pub struct GjkScratch {
+    pub y: [math.Vec3; 4]
+    pub p: [math.Vec3; 4]
+    pub q: [math.Vec3; 4]
+    pub count: u64
+    pub bary: [f32; 4]
+}
+
+pub fn GjkScratch.new() -> GjkScratch {
+    GjkScratch {
+        y: [math.Vec3.ZERO; 4]
+        p: [math.Vec3.ZERO; 4]
+        q: [math.Vec3.ZERO; 4]
+        count: 0
+        bary: [0.0; 4]
+    }
+}
+
+@derive(Copy)
+pub struct GjkResult {
+    pub overlapping: bool
+    pub distance: f32
+    pub point_a: math.Vec3
+    pub point_b: math.Vec3
+    pub normal: math.Vec3
+    pub iterations: u32
+}
+
+/// Computes closest point to origin on the simplex stored in `s.y[0..s.count]`, returning
+/// `(closest, set_bitmask)` and writing barycentric weights into `s.bary`.
+/// Follows Jolt/Ericson Voronoi region classification with NaN-safe `<` comparisons.
+priv fn simplex_closest(mut s: GjkScratch) -> (math.Vec3, u32) {
+    s.bary = [0.0; 4]
+    if s.count == 1 {
+        s.bary[0] = 1.0
+        return (s.y[0], 0b0001u32)
+    }
+    if s.count == 2 {
+        let a = s.y[0]
+        let b = s.y[1]
+        let ab = b.sub(a)
+        let d2 = ab.length_sq()
+        if !(d2 > 1e-24) {
+            s.bary[0] = 1.0
+            return (a, 0b0001u32)
+        }
+        let u = -a.dot(ab) / d2
+        if u <= 0.0 {
+            s.bary[0] = 1.0
+            return (a, 0b0001u32)
+        }
+        if u >= 1.0 {
+            s.bary[1] = 1.0
+            return (b, 0b0010u32)
+        }
+        s.bary[0] = 1.0 - u
+        s.bary[1] = u
+        return (add_scaled(a, ab, u), 0b0011u32)
+    }
+    if s.count == 3 {
+        let a = s.y[0]
+        let b = s.y[1]
+        let c = s.y[2]
+        let ab = b.sub(a)
+        let ac = c.sub(a)
+        let ao = a.neg()
+        let d1 = ab.dot(ao)
+        let d2 = ac.dot(ao)
+        if d1 <= 0.0 && d2 <= 0.0 {
+            s.bary[0] = 1.0
+            return (a, 0b0001u32)
+        }
+        let bo = b.neg()
+        let d3 = ab.dot(bo)
+        let d4 = ac.dot(bo)
+        if d3 >= 0.0 && d4 <= d3 {
+            s.bary[1] = 1.0
+            return (b, 0b0010u32)
+        }
+        let vc = d1 * d4 - d3 * d2
+        if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+            let v = d1 / (d1 - d3)
+            s.bary[0] = 1.0 - v
+            s.bary[1] = v
+            return (add_scaled(a, ab, v), 0b0011u32)
+        }
+        let co = c.neg()
+        let d5 = ab.dot(co)
+        let d6 = ac.dot(co)
+        if d6 >= 0.0 && d5 <= d6 {
+            s.bary[2] = 1.0
+            return (c, 0b0100u32)
+        }
+        let vb = d5 * d2 - d1 * d6
+        if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+            let w = d2 / (d2 - d6)
+            s.bary[0] = 1.0 - w
+            s.bary[2] = w
+            return (add_scaled(a, ac, w), 0b0101u32)
+        }
+        let va = d3 * d6 - d5 * d4
+        if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+            let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+            s.bary[1] = 1.0 - w
+            s.bary[2] = w
+            return (add_scaled(b, c.sub(b), w), 0b0110u32)
+        }
+        let sum = va + vb + vc
+        if !(sum > 1e-24) {
+            // Degenerate triangle: fall back to closest edge/vertex.
+            s.bary[0] = 1.0
+            return (a, 0b0001u32)
+        }
+        let denom = 1.0 / sum
+        let v = vb * denom
+        let w = vc * denom
+        let u = 1.0 - v - w
+        s.bary[0] = u
+        s.bary[1] = v
+        s.bary[2] = w
+        return (a.scale(u).add(b.scale(v)).add(c.scale(w)), 0b0111u32)
+    }
+
+    // 4-point tetrahedron: test each face opposite a vertex; if origin is inside all 4
+    // half-spaces, bitmask is 0b1111 (overlap!).
+    let a = s.y[0]
+    let b = s.y[1]
+    let c = s.y[2]
+    let d = s.y[3]
+    let n_abc = b.sub(a).cross(c.sub(a))
+    let sign = if n_abc.dot(d.sub(a)) > 0.0 { -1.0f32 } else { 1.0f32 }
+    // Ensure outward normals on all 4 faces point away from the opposite vertex.
+    let face_idx: [[u64; 3]; 4] = [
+        [0, 1, 2]
+        [0, 2, 3]
+        [0, 3, 1]
+        [1, 3, 2]
+    ]
+    let opp_idx: [u64; 4] = [3, 1, 2, 0]
+    let best_d2 = std.f32.MAX
+    let best_p = math.Vec3.ZERO
+    let best_mask: u32 = 0b1111u32
+    let best_bary: [f32; 4] = [0.25, 0.25, 0.25, 0.25]
+    let outside_any = false
+    let _ = sign
+    for f in 0u64..4 {
+        let i0 = face_idx[f][0]
+        let i1 = face_idx[f][1]
+        let i2 = face_idx[f][2]
+        let io = opp_idx[f]
+        let v0 = s.y[i0]
+        let v1 = s.y[i1]
+        let v2 = s.y[i2]
+        let n = v1.sub(v0).cross(v2.sub(v0))
+        let inward = n.dot(s.y[io].sub(v0))
+        let out_n = if inward > 0.0 { n.neg() } else { n }
+        if out_n.dot(v0.neg()) > 0.0 {
+            outside_any = true
+            let sub = GjkScratch {
+                y: [v0, v1, v2, math.Vec3.ZERO]
+                p: [s.p[i0], s.p[i1], s.p[i2], math.Vec3.ZERO]
+                q: [s.q[i0], s.q[i1], s.q[i2], math.Vec3.ZERO]
+                count: 3
+                bary: [0.0; 4]
+            }
+            let (cp, smask) = simplex_closest(mut sub)
+            let d2 = cp.length_sq()
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_p = cp
+                let mapped: u32 = 0
+                let b4: [f32; 4] = [0.0; 4]
+                if (smask & 1) != 0 { mapped |= 1u32 << i0.to_u32(); b4[i0] = sub.bary[0] }
+                if (smask & 2) != 0 { mapped |= 1u32 << i1.to_u32(); b4[i1] = sub.bary[1] }
+                if (smask & 4) != 0 { mapped |= 1u32 << i2.to_u32(); b4[i2] = sub.bary[2] }
+                best_mask = mapped
+                best_bary = b4
+            }
+        }
+    }
+    if !outside_any {
+        s.bary = [0.25, 0.25, 0.25, 0.25]
+        return (math.Vec3.ZERO, 0b1111u32)
+    }
+    s.bary = best_bary
+    (best_p, best_mask)
+}
+
+priv fn compact_simplex(mut s: GjkScratch, mask: u32) {
+    let ny: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+    let np: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+    let nq: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+    let nb: [f32; 4] = [0.0; 4]
+    let dst: u64 = 0
+    for i in 0..s.count {
+        if (mask & (1u32 << i.to_u32())) != 0 {
+            ny[dst] = s.y[i]
+            np[dst] = s.p[i]
+            nq[dst] = s.q[i]
+            nb[dst] = s.bary[i]
+            dst += 1
+        }
+    }
+    s.y = ny
+    s.p = np
+    s.q = nq
+    s.bary = nb
+    s.count = dst
+}
+
+priv fn witness_points(s: GjkScratch) -> (math.Vec3, math.Vec3) {
+    let pa = math.Vec3.ZERO
+    let pb = math.Vec3.ZERO
+    for i in 0..s.count {
+        pa = add_scaled(pa, s.p[i], s.bary[i])
+        pb = add_scaled(pb, s.q[i], s.bary[i])
+    }
+    (pa, pb)
+}
+
+/// Zero-alloc GJK closest-points query on Minkowski cores plus combined convex radius.
+@budget(max_heap_allocs: 0)
+pub fn gjk_closest(
+    a: ConvexShape3D
+    pose_a: Pose3D
+    b: ConvexShape3D
+    pose_b: Pose3D
+    tolerance: f32
+    mut s: GjkScratch
+) -> GjkResult {
+    let tol = std.f32.max(tolerance, 1e-5)
+    let r_sum = a.convex_radius() + b.convex_radius()
+    let v = pose_a.position.sub(pose_b.position)
+    if !(v.length_sq() > 1e-12) {
+        v = math.Vec3.X
+    }
+    s.count = 0
+    let prev_len2 = std.f32.MAX
+    let restarted = false
+    let iter: u32 = 0
+    let closest = v
+    for step in 0..MAX_GJK_ITERS {
+        iter = (step + 1).to_u32()
+        let v_len = v.length()
+        if !(v_len > 1e-12) {
+            break
+        }
+        // Search direction toward origin is `-v`.
+        let p = support_core(a, pose_a, v.neg())
+        let q = support_core(b, pose_b, v)
+        let w = p.sub(q)
+        let sep = v.dot(w) / v_len
+        // Only terminate separated once the Frank-Wolfe duality gap converges so `v_len`
+        // equals the true closest distance (never early-exit on an unconverged axis).
+        if s.count > 0 && sep > r_sum + tol && (v_len - sep) <= tol {
+            let (pa, pb) = witness_points(s)
+            let n = v.scale(-1.0 / v_len)
+            return GjkResult {
+                overlapping: false
+                distance: v_len - r_sum
+                point_a: add_scaled(pa, n, a.convex_radius())
+                point_b: add_scaled(pb, n, -b.convex_radius())
+                normal: n
+                iterations: iter
+            }
+        }
+        // Duplicate check to avoid simplex collapse.
+        let dup = for i in 0..s.count {
+            if s.y[i].distance_sq(w) <= 1e-12 {
+                break true
+            }
+        } else {
+            false
+        }
+        if dup {
+            if !restarted && s.count > 1 && (v_len - sep) > tol {
+                // Single collapse restart from the latest support point (Jolt rule).
+                restarted = true
+                s.y[0] = w
+                s.p[0] = p
+                s.q[0] = q
+                s.count = 1
+                s.bary = [1.0, 0.0, 0.0, 0.0]
+                v = w
+                closest = w
+                prev_len2 = w.length_sq()
+                continue
+            }
+            closest = v
+            break
+        }
+        if s.count < 4 {
+            s.y[s.count] = w
+            s.p[s.count] = p
+            s.q[s.count] = q
+            s.count += 1
+        }
+        let (cp, mask) = simplex_closest(mut s)
+        closest = cp
+        let cur_len2 = cp.length_sq()
+        if mask == 0b1111u32 || cur_len2 <= tol * tol {
+            let (pa, pb) = witness_points(s)
+            return GjkResult {
+                overlapping: true
+                distance: 0.0
+                point_a: pa
+                point_b: pb
+                normal: math.Vec3.Y
+                iterations: iter
+            }
+        }
+        let max_y2: f32 = 0.0
+        for i in 0..s.count {
+            max_y2 = std.f32.max(max_y2, s.y[i].length_sq())
+        }
+        if cur_len2 <= std.f32.EPSILON * max_y2 {
+            let (pa, pb) = witness_points(s)
+            return GjkResult {
+                overlapping: true
+                distance: 0.0
+                point_a: pa
+                point_b: pb
+                normal: math.Vec3.Y
+                iterations: iter
+            }
+        }
+        // NaN-safe `<` progress check.
+        if !(cur_len2 < prev_len2 - std.f32.EPSILON * prev_len2) {
+            if !restarted {
+                restarted = true
+                compact_simplex(mut s, mask)
+                prev_len2 = cur_len2
+                v = cp
+                continue
+            }
+            closest = if prev_len2 < cur_len2 { v } else { cp }
+            compact_simplex(mut s, mask)
+            break
+        }
+        compact_simplex(mut s, mask)
+        prev_len2 = cur_len2
+        v = cp
+    }
+
+    let final_len = closest.length()
+    let (pa, pb) = witness_points(s)
+    if final_len <= r_sum + tol {
+        let n = if final_len > 1e-8 { closest.scale(-1.0 / final_len) } else { math.Vec3.Y }
+        return GjkResult {
+            overlapping: true
+            distance: 0.0
+            point_a: add_scaled(pa, n, a.convex_radius())
+            point_b: add_scaled(pb, n, -b.convex_radius())
+            normal: n
+            iterations: iter
+        }
+    }
+    let n = closest.scale(-1.0 / final_len)
+    GjkResult {
+        overlapping: false
+        distance: final_len - r_sum
+        point_a: add_scaled(pa, n, a.convex_radius())
+        point_b: add_scaled(pb, n, -b.convex_radius())
+        normal: n
+        iterations: iter
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-scratch EPA
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct EpaFace {
+    i0: u16
+    i1: u16
+    i2: u16
+    normal: math.Vec3
+    dist: f32
+    alive: bool
+}
+
+@derive(Copy)
+priv struct EpaEdge {
+    a: u16
+    b: u16
+}
+
+priv const EMPTY_FACE: EpaFace = EpaFace {
+    i0: 0, i1: 0, i2: 0, normal: math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }, dist: 0.0, alive: false
+}
+
+pub struct EpaScratch {
+    pts: [math.Vec3; 64]
+    pa: [math.Vec3; 64]
+    pb: [math.Vec3; 64]
+    pt_count: u64
+    faces: [EpaFace; 128]
+    face_count: u64
+    horizon: [EpaEdge; 128]
+    horizon_count: u64
+}
+
+pub fn EpaScratch.new() -> EpaScratch {
+    EpaScratch {
+        pts: [math.Vec3.ZERO; 64]
+        pa: [math.Vec3.ZERO; 64]
+        pb: [math.Vec3.ZERO; 64]
+        pt_count: 0
+        faces: [EMPTY_FACE; 128]
+        face_count: 0
+        horizon: [EpaEdge { a: 0, b: 0 }; 128]
+        horizon_count: 0
+    }
+}
+
+@derive(Copy)
+pub struct EpaContact {
+    /// Unit normal pointing from A to B.
+    pub normal: math.Vec3
+    /// Penetration depth (>= 0).
+    pub depth: f32
+    pub point_a: math.Vec3
+    pub point_b: math.Vec3
+    pub iterations: u32
+}
+
+priv fn add_epa_vertex(mut e: EpaScratch, p: math.Vec3, q: math.Vec3) -> Option<u16> {
+    let y = p.sub(q)
+    for i in 0..e.pt_count {
+        if e.pts[i].distance_sq(y) <= 1e-12 {
+            return .None
+        }
+    }
+    if e.pt_count >= MAX_EPA_POINTS {
+        return .None
+    }
+    let idx = e.pt_count
+    e.pts[idx] = y
+    e.pa[idx] = p
+    e.pb[idx] = q
+    e.pt_count += 1
+    .Some(idx.to_u16())
+}
+
+priv fn add_epa_face(mut e: EpaScratch, i0: u16, i1: u16, i2: u16) -> bool {
+    let v0 = e.pts[i0.to_u64()]
+    let v1 = e.pts[i1.to_u64()]
+    let v2 = e.pts[i2.to_u64()]
+    let raw = v1.sub(v0).cross(v2.sub(v0))
+    let len = raw.length()
+    if !(len > 1e-10) {
+        return false
+    }
+    let n = raw.scale(1.0 / len)
+    let dist = n.dot(v0)
+    // Prefer an existing dead slot to stay within fixed capacity.
+    let slot = e.face_count
+    for i in 0..e.face_count {
+        if !e.faces[i].alive {
+            slot = i
+            break
+        }
+    }
+    if slot >= MAX_EPA_FACES {
+        return false
+    }
+    e.faces[slot] = EpaFace { i0, i1, i2, normal: n, dist, alive: true }
+    if slot == e.face_count {
+        e.face_count += 1
+    }
+    true
+}
+
+priv fn toggle_horizon_edge(mut e: EpaScratch, a: u16, b: u16) {
+    // If reverse edge `(b, a)` exists, both adjacent removed faces shared it — cancel it.
+    for i in 0..e.horizon_count {
+        if e.horizon[i].a == b && e.horizon[i].b == a {
+            e.horizon_count -= 1
+            e.horizon[i] = e.horizon[e.horizon_count]
+            return
+        }
+    }
+    if e.horizon_count < MAX_EPA_FACES {
+        e.horizon[e.horizon_count] = EpaEdge { a, b }
+        e.horizon_count += 1
+    }
+}
+
+priv fn expand_hull_with(mut e: EpaScratch, new_idx: u16) -> bool {
+    let w = e.pts[new_idx.to_u64()]
+    e.horizon_count = 0
+    let removed: u64 = 0
+    for i in 0..e.face_count {
+        let f = e.faces[i]
+        if !f.alive {
+            continue
+        }
+        if f.normal.dot(w.sub(e.pts[f.i0.to_u64()])) > 1e-7 {
+            e.faces[i].alive = false
+            toggle_horizon_edge(mut e, f.i0, f.i1)
+            toggle_horizon_edge(mut e, f.i1, f.i2)
+            toggle_horizon_edge(mut e, f.i2, f.i0)
+            removed += 1
+        }
+    }
+    if removed == 0 || e.horizon_count == 0 {
+        return false
+    }
+    for i in 0..e.horizon_count {
+        let edge = e.horizon[i]
+        let _ = add_epa_face(mut e, edge.a, edge.b, new_idx)
+    }
+    true
+}
+
+priv fn build_initial_tetra(
+    a: ConvexShape3D
+    pose_a: Pose3D
+    b: ConvexShape3D
+    pose_b: Pose3D
+    gjk: GjkScratch
+    mut e: EpaScratch
+) -> bool {
+    e.pt_count = 0
+    e.face_count = 0
+    for i in 0..gjk.count {
+        let _ = add_epa_vertex(mut e, gjk.p[i], gjk.q[i])
+    }
+    let dirs: [math.Vec3; 6] = [
+        math.Vec3.X
+        math.Vec3.X.neg()
+        math.Vec3.Y
+        math.Vec3.Y.neg()
+        math.Vec3.Z
+        math.Vec3.Z.neg()
+    ]
+    for d in dirs {
+        if e.pt_count >= 4 {
+            break
+        }
+        let p = support_point(a, pose_a, d)
+        let q = support_point(b, pose_b, d.neg())
+        let _ = add_epa_vertex(mut e, p, q)
+    }
+    if e.pt_count < 4 {
+        return false
+    }
+    // Orient the tetrahedron outward around its centroid.
+    let v0 = e.pts[0]
+    let v1 = e.pts[1]
+    let v2 = e.pts[2]
+    let v3 = e.pts[3]
+    let vol = v1.sub(v0).cross(v2.sub(v0)).dot(v3.sub(v0))
+    if vol.abs() <= 1e-10 {
+        return false
+    }
+    if vol > 0.0 {
+        let _ = add_epa_face(mut e, 0, 2, 1)
+        let _ = add_epa_face(mut e, 0, 1, 3)
+        let _ = add_epa_face(mut e, 1, 2, 3)
+        let _ = add_epa_face(mut e, 2, 0, 3)
+    } else {
+        let _ = add_epa_face(mut e, 0, 1, 2)
+        let _ = add_epa_face(mut e, 0, 3, 1)
+        let _ = add_epa_face(mut e, 1, 3, 2)
+        let _ = add_epa_face(mut e, 2, 3, 0)
+    }
+    e.face_count >= 4
+}
+
+priv fn closest_epa_face(e: EpaScratch) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_d = std.f32.MAX
+    for i in 0..e.face_count {
+        let f = e.faces[i]
+        if !f.alive {
+            continue
+        }
+        let d = f.dist.abs()
+        if d < best_d {
+            best_d = d
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+priv fn face_barycentric_origin(a: math.Vec3, b: math.Vec3, c: math.Vec3, n: math.Vec3) -> (f32, f32, f32) {
+    let proj = n.scale(n.dot(a))
+    let v0 = b.sub(a)
+    let v1 = c.sub(a)
+    let v2 = proj.sub(a)
+    let d00 = v0.dot(v0)
+    let d01 = v0.dot(v1)
+    let d11 = v1.dot(v1)
+    let d20 = v2.dot(v0)
+    let d21 = v2.dot(v1)
+    let denom = d00 * d11 - d01 * d01
+    if !(denom.abs() > 1e-12) {
+        return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+    }
+    let inv = 1.0 / denom
+    let v = (d11 * d20 - d01 * d21) * inv
+    let w = (d00 * d21 - d01 * d20) * inv
+    let u = 1.0 - v - w
+    (u, v, w)
+}
+
+/// Zero-alloc GJK + EPA narrowphase returning contact normal (A -> B), penetration depth,
+/// and witness points when shapes overlap.
+@budget(max_heap_allocs: 0)
+pub fn gjk_epa(
+    a: ConvexShape3D
+    pose_a: Pose3D
+    b: ConvexShape3D
+    pose_b: Pose3D
+    tolerance: f32
+    mut gjk: GjkScratch
+    mut epa: EpaScratch
+) -> Option<EpaContact> {
+    let tol = std.f32.max(tolerance, 1e-4)
+    let res = gjk_closest(a, pose_a, b, pose_b, tol, mut gjk)
+    if !res.overlapping {
+        return .None
+    }
+    // Seed full-radius simplex points for EPA expansion.
+    let seeded = GjkScratch.new()
+    let seed_dirs: [math.Vec3; 4] = [
+        math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }.normalize_or_zero()
+        math.Vec3 { x: -1.0, y: -1.0, z: 1.0 }.normalize_or_zero()
+        math.Vec3 { x: -1.0, y: 1.0, z: -1.0 }.normalize_or_zero()
+        math.Vec3 { x: 1.0, y: -1.0, z: -1.0 }.normalize_or_zero()
+    ]
+    for i in 0u64..4 {
+        let p = support_point(a, pose_a, seed_dirs[i])
+        let q = support_point(b, pose_b, seed_dirs[i].neg())
+        seeded.p[i] = p
+        seeded.q[i] = q
+        seeded.y[i] = p.sub(q)
+        seeded.count += 1
+    }
+    if !build_initial_tetra(a, pose_a, b, pose_b, seeded, mut epa) {
+        return .None
+    }
+    // Origin encapsulation pass (Jolt cap = 32).
+    for _ in 0..MAX_EPA_ORIGIN_ITERS {
+        let neg_idx: Option<u64> = .None
+        for i in 0..epa.face_count {
+            if epa.faces[i].alive && epa.faces[i].dist < -1e-6 {
+                neg_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(fi) = neg_idx else { break }
+        let n = epa.faces[fi].normal
+        let p = support_point(a, pose_a, n)
+        let q = support_point(b, pose_b, n.neg())
+        let .Some(vid) = add_epa_vertex(mut epa, p, q) else { break }
+        if !expand_hull_with(mut epa, vid) {
+            break
+        }
+    }
+
+    let best_face: Option<u64> = closest_epa_face(epa)
+    let iters: u32 = 0
+    for step in 0..MAX_EPA_ITERS {
+        iters = (step + 1).to_u32()
+        let .Some(fi) = closest_epa_face(epa) else { break }
+        best_face = .Some(fi)
+        let f = epa.faces[fi]
+        let p = support_point(a, pose_a, f.normal)
+        let q = support_point(b, pose_b, f.normal.neg())
+        let w = p.sub(q)
+        let sup_dist = f.normal.dot(w)
+        if sup_dist < -1e-6 {
+            // Numerical separating axis discovered.
+            return .None
+        }
+        if sup_dist - f.dist <= tol {
+            break
+        }
+        let .Some(vid) = add_epa_vertex(mut epa, p, q) else { break }
+        if !expand_hull_with(mut epa, vid) {
+            break
+        }
+    }
+    let .Some(fi) = best_face else { return .None }
+    let f = epa.faces[fi]
+    let n = f.normal
+    let depth = f.dist
+    // Defect sign-flip check (Jolt EPAPenetrationDepth): compare opposite support.
+    let opp_p = support_point(a, pose_a, n.neg())
+    let opp_q = support_point(b, pose_b, n)
+    let opp_dist = -n.dot(opp_p.sub(opp_q))
+    if opp_dist < depth && opp_dist >= 0.0 {
+        n = n.neg()
+        depth = opp_dist
+    }
+    if !(depth > 1e-6) || !n.is_finite() {
+        return .None
+    }
+    let (u, v, w) = face_barycentric_origin(
+        epa.pts[f.i0.to_u64()], epa.pts[f.i1.to_u64()], epa.pts[f.i2.to_u64()], f.normal
+    )
+    let pa = epa.pa[f.i0.to_u64()].scale(u).add(epa.pa[f.i1.to_u64()].scale(v)).add(epa.pa[f.i2.to_u64()].scale(w))
+    let pb = epa.pb[f.i0.to_u64()].scale(u).add(epa.pb[f.i1.to_u64()].scale(v)).add(epa.pb[f.i2.to_u64()].scale(w))
+    // Convention: normal points from A toward B. The outward normal of Minkowski difference
+    // (A - B) on the closest face to the origin already points A -> B (moving B along +n
+    // separates B out of A), matching `collide_shapes` and `gjk_closest`.
+    .Some(EpaContact {
+        normal: n
+        depth
+        point_a: pa
+        point_b: pb
+        iterations: iters
+    })
+}

@@ -11,6 +11,7 @@ priv struct StepScratch {
     motions: Vec<Motion>
     proxies: Vec<Proxy3D>
     sweep_order: Vec<u32>
+    aabb_tree: DynamicAabbTree3D
     pairs: Vec<BodyPair3D>
     slot_pairs: Vec<SlotPair>
     contacts: Vec<ContactManifold3D>
@@ -19,6 +20,8 @@ priv struct StepScratch {
     joint_rows: Vec<JointRow>
     pushes: Vec<Motion>
     islands: Vec<Island>
+    ccd_frac: Vec<f32>
+    ccd_hits: Vec<u32>
 }
 
 priv fn scratch_new() -> StepScratch {
@@ -28,6 +31,7 @@ priv fn scratch_new() -> StepScratch {
         motions: []
         proxies: []
         sweep_order: []
+        aabb_tree: DynamicAabbTree3D.new(DEFAULT_FAT_MARGIN_3D)
         pairs: []
         slot_pairs: []
         contacts: []
@@ -36,6 +40,8 @@ priv fn scratch_new() -> StepScratch {
         joint_rows: []
         pushes: []
         islands: []
+        ccd_frac: []
+        ccd_hits: []
     }
 }
 
@@ -59,6 +65,7 @@ pub struct World3D {
     priv ledger: CausalLedger
     priv events: Vec<PhysicsEvent3D>
     priv event_seq: u32
+    priv fp_strict: bool
     priv scratch: StepScratch
 }
 
@@ -67,6 +74,7 @@ pub fn World3D.new(config: WorldConfig3D) -> World3D {
 }
 
 pub fn World3D.with_capacity(config: WorldConfig3D, bodies: u64) -> World3D {
+    let fp = verify_fp_env()
     World3D {
         entities: world.EntityAllocator.with_capacity(bodies)
         index: world.SparseIndex.with_capacity(bodies)
@@ -83,8 +91,13 @@ pub fn World3D.with_capacity(config: WorldConfig3D, bodies: u64) -> World3D {
         ledger: ledger_new(config.causal_capacity)
         events: []
         event_seq: 0
+        fp_strict: fp.ok
         scratch: scratch_new()
     }
+}
+
+pub fn World3D.fp_strict(w: World3D) -> bool {
+    w.fp_strict
 }
 
 priv fn finite_or_zero(v: f32) -> f32 {
@@ -173,6 +186,18 @@ priv fn inverse_mass(
             let yy = half_y * half_y
             let zz = half_z * half_z
             (m, math.Vec3 { x: yy + zz, y: xx + zz, z: xx + yy }.scale(m / 3.0))
+        }
+        .Capsule { radius, half_height } => {
+            // Exact cylinder + two hemisphere caps along local Y axis.
+            let r2 = radius * radius
+            let cyl_h = 2.0 * half_height
+            let m_cyl = density * PI * r2 * cyl_h
+            let m_sph = density * (4.0 / 3.0) * PI * r2 * radius
+            let m = m_cyl + m_sph
+            let iy = m_cyl * (0.5 * r2) + m_sph * (0.4 * r2)
+            let ix = m_cyl * (cyl_h * cyl_h / 12.0 + 0.25 * r2)
+                + m_sph * (0.4 * r2 + half_height * half_height + 0.75 * half_height * radius)
+            (m, math.Vec3 { x: ix, y: iy, z: ix })
         }
         .Plane { .. } => (0.0f32, math.Vec3.ZERO)
     }
@@ -286,6 +311,7 @@ pub fn World3D.spawn_body(mut w: World3D, def: BodyDef3D) -> core.EntityId fails
         sensor: def.sensor
         fixed_rotation: def.fixed_rotation
         can_sleep: def.can_sleep
+        is_bullet: def.is_bullet
     })
     w.surface_ids.push(def.surface_id.clone())
     id
@@ -342,7 +368,15 @@ pub fn World3D.body(w: World3D, id: core.EntityId) -> Option<Body3D> {
         mask: c.mask[i]
         sensor: c.sensor[i]
         sleeping: b.sleeping_flag[i]
+        is_bullet: c.is_bullet[i]
     })
+}
+
+pub fn World3D.is_bullet(w: World3D, id: core.EntityId) -> bool {
+    let .Some(i) = w.index.lookup(id) else {
+        return false
+    }
+    w.colliders.view_of().is_bullet[i]
 }
 
 /// Unified Surface ID of a body, for resolving look and foley from events.
@@ -406,6 +440,19 @@ priv fn hold_pose(mut b: BodyRow3D.SoA.View, i: u64) {
     b.prev_qy[i] = b.qy[i]
     b.prev_qz[i] = b.qz[i]
     b.prev_qw[i] = b.qw[i]
+}
+
+/// Previous tick pose used by kinematic controllers for exact moving-platform velocity and
+/// yaw carry without maintaining a separate drifting buffer.
+pub fn World3D.body_prev_pose(w: World3D, id: core.EntityId) -> Option<Pose3D> {
+    let .Some(i) = w.index.lookup(id) else {
+        return .None
+    }
+    let b = w.bodies.view_of()
+    .Some(Pose3D {
+        position: math.Vec3 { x: b.prev_x[i], y: b.prev_y[i], z: b.prev_z[i] }
+        rotation: math.Quat { x: b.prev_qx[i], y: b.prev_qy[i], z: b.prev_qz[i], w: b.prev_qw[i] }
+    })
 }
 
 /// Render pose between the previous tick (`alpha` 0) and the current one (`alpha` 1),
@@ -518,14 +565,63 @@ pub fn World3D.set_velocity(
     true
 }
 
+/// Overwrites velocity without appending to the causal ledger (used after the caller has
+/// already logged exact per-cause deltas such as `ControllerImpulseKind3D`).
+pub fn World3D.set_velocity_quiet(
+    mut w: World3D
+    id: core.EntityId
+    velocity: math.Vec3
+    angular_velocity: math.Vec3
+) -> bool {
+    let .Some(i) = w.index.lookup(id) else {
+        return false
+    }
+    if !velocity.is_finite() || !angular_velocity.is_finite() || w.colliders.view_of().kind[i] == .Static {
+        return false
+    }
+    let b = w.bodies.view_of_mut()
+    store_velocity(mut b, i, velocity, angular_velocity)
+    wake_row(mut w, i)
+    true
+}
+
+/// Overwrites velocity, recorded as `source` (e.g. `.Controller`). Static bodies refuse.
+pub fn World3D.set_velocity_as(
+    mut w: World3D
+    id: core.EntityId
+    velocity: math.Vec3
+    angular_velocity: math.Vec3
+    source: ImpulseSource3D
+) -> bool {
+    let .Some(i) = w.index.lookup(id) else {
+        return false
+    }
+    if !velocity.is_finite() || !angular_velocity.is_finite() || w.colliders.view_of().kind[i] == .Static {
+        return false
+    }
+    write_velocity_source(mut w, id, i, velocity, angular_velocity, source)
+    true
+}
+
 priv fn write_velocity(mut w: World3D, id: core.EntityId, i: u64, v: math.Vec3, spin: math.Vec3) {
+    write_velocity_source(mut w, id, i, v, spin, .UserImpulse)
+}
+
+priv fn write_velocity_source(
+    mut w: World3D
+    id: core.EntityId
+    i: u64
+    v: math.Vec3
+    spin: math.Vec3
+    source: ImpulseSource3D
+) {
     let b = w.bodies.view_of_mut()
     let dv = v.sub(velocity_of(b, i))
     let dw = spin.sub(spin_of(b, i))
     store_velocity(mut b, i, v, spin)
     wake_row(mut w, i)
     if w.record_causal {
-        ledger_note(mut w.ledger, w.tick, id, .UserImpulse, dv, dw)
+        ledger_note(mut w.ledger, w.tick, id, source, dv, dw)
     }
 }
 
@@ -619,6 +715,10 @@ priv fn refresh_mass(mut bodies: BodyRow3D.SoA, c: ColliderRow3D.SoA.View, i: u6
     true
 }
 
+pub fn World3D.reserve_causal(mut w: World3D, pending: u64) {
+    ledger_reserve(mut w.ledger, pending)
+}
+
 /// Complete authoritative copy: stepping it matches stepping the original bit for bit.
 /// Events, the causal ring, and scratch buffers start empty.
 pub fn World3D.clone_checkpoint(w: World3D) -> World3D {
@@ -638,6 +738,7 @@ pub fn World3D.clone_checkpoint(w: World3D) -> World3D {
         ledger: ledger_new(w.ledger.capacity)
         events: []
         event_seq: 0
+        fp_strict: w.fp_strict
         scratch: scratch_new()
     }
 }
@@ -717,6 +818,9 @@ priv fn hash_shape(hash: u64, shape: Shape3D) -> u64 {
             let h = hash_vec3(hash_u32(hash, 2), math.Vec3 { x: normal_x, y: normal_y, z: normal_z })
             hash_f32(h, distance)
         }
+        .Capsule { radius, half_height } => {
+            hash_f32(hash_f32(hash_u32(hash, 3), radius), half_height)
+        }
     }
 }
 
@@ -734,6 +838,7 @@ priv fn hash_colliders(hash: u64, colliders: ColliderRow3D.SoA, surface_ids: Vec
         h = hash_bool(h, c.sensor[i])
         h = hash_bool(h, c.fixed_rotation[i])
         h = hash_bool(h, c.can_sleep[i])
+        h = hash_bool(h, c.is_bullet[i])
         h = hash_str(h, surface_ids[i])
     }
     h
@@ -749,6 +854,14 @@ priv fn hash_joints(hash: u64, joints: Vec<JointSlot>, free: Vec<u32>) -> u64 {
             continue
         }
         h = hash_vec3(h, j.impulse)
+        for wi in 0..MAX_JOINT_WARM {
+            h = hash_f32(h, j.warm[wi])
+        }
+        h = hash_f32(h, j.coord)
+        h = hash_bool(h, j.coord_valid)
+        h = hash_f32(h, j.load_force)
+        h = hash_f32(h, j.load_torque)
+        h = hash_f32(h, j.load_seconds)
         match j.joint {
             .Spring(s) => {
                 h = hash_id(hash_u32(h, 0), s.body_a)
@@ -766,6 +879,37 @@ priv fn hash_joints(hash: u64, joints: Vec<JointSlot>, free: Vec<u32>) -> u64 {
                 h = hash_vec3(hash_vec3(h, g.anchor), g.target)
                 h = hash_vec3(h, math.Vec3 { x: g.stiffness, y: g.damping, z: g.max_force })
             }
+            .Hinge(hg) => {
+                h = hash_id(hash_u32(h, 3), hg.body_a)
+                h = hash_id(h, hg.body_b ?? core.EntityId.invalid())
+                h = hash_frame_3d(hash_frame_3d(h, hg.frame_a), hg.frame_b)
+                h = hash_range_3d(h, hg.angle)
+                h = hash_motor_3d(h, hg.motor)
+                h = hash_break_3d(h, hg.breakable)
+            }
+            .Prismatic(pr) => {
+                h = hash_id(hash_u32(h, 4), pr.body_a)
+                h = hash_id(h, pr.body_b ?? core.EntityId.invalid())
+                h = hash_frame_3d(hash_frame_3d(h, pr.frame_a), pr.frame_b)
+                h = hash_range_3d(h, pr.travel)
+                h = hash_motor_3d(h, pr.motor)
+                h = hash_break_3d(h, pr.breakable)
+            }
+            .SwingTwist(st) => {
+                h = hash_id(hash_u32(h, 5), st.body_a)
+                h = hash_id(h, st.body_b ?? core.EntityId.invalid())
+                h = hash_frame_3d(hash_frame_3d(h, st.frame_a), st.frame_b)
+                h = hash_f32(hash_f32(h, st.swing_y), st.swing_z)
+                h = hash_range_3d(h, st.twist)
+                h = hash_motor_3d(hash_motor_3d(h, st.swing_motor), st.twist_motor)
+                h = hash_break_3d(h, st.breakable)
+            }
+            .Weld(wd) => {
+                h = hash_id(hash_u32(h, 6), wd.body_a)
+                h = hash_id(h, wd.body_b ?? core.EntityId.invalid())
+                h = hash_frame_3d(hash_frame_3d(h, wd.frame_a), wd.frame_b)
+                h = hash_break_3d(h, wd.breakable)
+            }
         }
     }
     h = hash_u64(h, free.len())
@@ -773,6 +917,28 @@ priv fn hash_joints(hash: u64, joints: Vec<JointSlot>, free: Vec<u32>) -> u64 {
         h = hash_u32(h, slot)
     }
     h
+}
+
+priv fn hash_frame_3d(hash: u64, f: JointFrame3D) -> u64 {
+    let h = hash_vec3(hash, f.position)
+    hash_vec3(hash_f32(h, f.rotation.w), math.Vec3 { x: f.rotation.x, y: f.rotation.y, z: f.rotation.z })
+}
+
+priv fn hash_range_3d(hash: u64, r: JointRange) -> u64 {
+    hash_f32(hash_f32(hash_bool(hash, r.limited), r.lower), r.upper)
+}
+
+priv fn hash_motor_3d(hash: u64, m: Motor3D) -> u64 {
+    let mode_code: u32 = match m.mode { .Off => 0, .Velocity => 1, .Position => 2 }
+    let h = hash_u32(hash, mode_code)
+    h = hash_f32(hash_f32(h, m.target), m.max_effort)
+    hash_f32(hash_f32(h, m.harmonic.frequency_hz), m.harmonic.damping_ratio)
+}
+
+priv fn hash_break_3d(hash: u64, br: BreakRule3D) -> u64 {
+    let h = hash_bool(hash, br.enabled)
+    h = hash_f32(hash_f32(h, br.max_force), br.max_torque)
+    hash_f32(hash_f32(h, br.impact_factor), br.sustain_seconds)
 }
 
 priv fn hash_contacts(hash: u64, contacts: Vec<ContactManifold3D>) -> u64 {
