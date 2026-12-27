@@ -29,14 +29,19 @@ JSON files, pack `.mpak` assets, or commit `language: "blood"` module reloads.
 Available transports:
 
 - **Stdio (default, zero-config local agents):** `myaku-lab mcp` (or
-  `myaku-lab mcp --stdio`). Protocol frames go to `stdout` only; engine,
-  Metal and SDL diagnostics stay on `stderr`.
+  `myaku-lab mcp --stdio [--scene PATH] [--allow-writes] [--reload-verify CMD]`).
+  Protocol frames go to `stdout` only; engine, Metal and SDL diagnostics stay
+  on `stderr`. `--reload-verify` applies to `mcp` only.
 - **Hardened loopback HTTP (multi-agent attachment):** `myaku-lab mcp --http`
-  (optional `--port PORT`). Binds strictly to `127.0.0.1`, requires a per-session
+  (optional `--port PORT`, `--host 127.0.0.1`, `--scene PATH`,
+  `--token-file PATH` inside the workspace, `--allow-writes`,
+  `--reload-verify CMD`). Binds strictly to `127.0.0.1`, requires a per-session
   256-bit `Bearer` token (`401` when missing or wrong), and rejects every
   request carrying an `Origin` header (`403`).
-- **Live Metal window co-pilot:** `myaku-lab dev --mcp-http`. Runs the same
-  hardened loopback HTTP server and drains inbound MCP requests at clean
+- **Live Metal window co-pilot:** `myaku-lab dev [SESSION_DIR] --mcp-http`
+  (optional `--port PORT`, `--host 127.0.0.1`, `--scene PATH`,
+  `--token-file PATH`, `--allow-writes`, `--frames N`, `--hidden`). Runs the
+  same hardened loopback HTTP server and drains inbound MCP requests at clean
   frame/tick boundaries between simulation steps and Metal renders.
 
 Both protocol eras (`2026-07-28` stateless and `2025-11-25` stateful with
