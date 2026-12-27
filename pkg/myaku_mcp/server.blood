@@ -1,0 +1,304 @@
+namespace myaku_mcp
+
+@derive(Copy, Eq, Show)
+pub enum McpTransportError {
+    Protocol
+    Io
+    Config
+    NonLoopbackHost
+    InvalidClient
+    BridgeClosed
+    Timeout
+}
+
+pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = []
+    for spec in codemode.mcp_tool_specs() {
+        tools.push(mcp.Tool {
+            name: spec.name.clone(), title: .Some(spec.title.clone()), description: .Some(spec.description.clone())
+            input_schema: mcp.Schema.parse(spec.input_schema_json)?
+            annotations: .Some(mcp.Tool.Annotations {
+                read_only_hint: .Some(spec.read_only), destructive_hint: .Some(spec.destructive)
+                idempotent_hint: .Some(spec.idempotent)
+            })
+        })
+    }
+    mcp.Catalog.new(tools: move tools, resources: .Dynamic, resource_templates: [mcp.Resource.Template {
+        uri_template: "myaku://artifacts/{id}", name: "artifact"
+        description: .Some("Saved Myaku render, clip, or overflow artifact")
+    }])?
+}
+
+pub fn create_session(config: ServerConfig) -> mcp.Session fails { mcp.Error } {
+    mcp.Session.new(mcp.Session.Config {
+        server: mcp.Implementation { name: SERVER_NAME, version: SERVER_VERSION }
+        instructions: .Some(codemode.MCP_INSTRUCTIONS)
+        max_message_bytes: config.max_message_bytes
+        logging: .Enabled(.Info)
+        cache: mcp.CachePolicy { ttl: .None, scope: .Private }
+    }, build_catalog()?)?
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SearchArgs {
+    query: str
+    @std.Json(rename: "namespace")
+    ns: Option<str> = .None
+    limit: Option<u64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DescribeArgs {
+    paths: Vec<str>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ExecuteArgs {
+    language: Option<str> = .None
+    code: str
+    target: Option<str> = .None
+    dry_run: Option<bool> = .None
+    commit: Option<bool> = .None
+    base_revision: Option<u64> = .None
+    max_steps: Option<u64> = .None
+}
+
+priv fn artifact_link(a: codemode.ArtifactRef) -> mcp.Content {
+    .ResourceLink {
+        uri: a.uri.clone(), name: codemode.sanitize_untrusted_field("", a.name)
+        mime_type: .Some(a.mime_type.clone()), description: .Some(codemode.sanitize_untrusted_field("", a.description))
+    }
+}
+
+priv fn finalize_text_or_spill(tool: str, move json: str) -> mcp.Tool.Result needs { ArtifactAccess } {
+    if json.len() <= codemode.MAX_INLINE_TEXT_BYTES { return mcp.Tool.Result.text(move json) }
+    let .Ok(saved) = try ArtifactAccess.store_text(tool, "json", "application/json", "Full $tool result", json) else {
+        return mcp.Tool.Result.error("Could not save oversized $tool result")
+    }
+    let summary = std.json.Writer.new()
+    summary.begin_object()
+    summary.field_bool("truncated", true)
+    summary.field_u64("bytes", json.len())
+    summary.field_str("uri", saved.uri)
+    summary.field_str("preview", codemode.sanitize_text(json, 1024).text)
+    summary.end_object()
+    mcp.Tool.Result { content: [
+        .Text(std.json.Writer.finish(move summary))
+        artifact_link(codemode.ArtifactRef {
+            uri: move saved.uri, name: move saved.name, mime_type: move saved.mime_type, description: move saved.description
+        })
+    ] }
+}
+
+priv fn clean_mcp_text(text: str) -> str { codemode.sanitize_text(text, text.len()).text }
+
+// Clean strings before JSON escaping hides control sequences. Preserve the original value's type.
+priv fn write_clean_value(mut w: std.json.Writer, value: codemode.CodeValue) {
+    match value {
+        .Null => w.null()
+        .Bool(b) => w.bool(b)
+        .Int(i) => w.i64(i)
+        .Float(f) => w.f64(f)
+        .Str(s) => w.str(clean_mcp_text(s))
+        .Array(items) => {
+            w.begin_array()
+            for item in items { write_clean_value(mut w, item) }
+            w.end_array()
+        }
+        .Object(pairs) => {
+            w.begin_object()
+            for pair in pairs {
+                w.key(clean_mcp_text(pair.0))
+                write_clean_value(mut w, pair.1)
+            }
+            w.end_object()
+        }
+    }
+}
+
+priv fn execution_summary(r: codemode.ExecuteResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", r.ok)
+    w.field_str("language", r.language)
+    w.key("value")
+    write_clean_value(mut w, r.value)
+    w.field_u64("revision", r.revision)
+    w.field_str("pre_hash", "${r.pre_hash}")
+    w.field_str("post_hash", "${r.post_hash}")
+    w.field_bool("committed", r.committed)
+    w.field_bool("rolled_back", r.rolled_back)
+    w.field_bool("rollback_verified", r.rollback_verified)
+    if r.rollback_reason is .Some(reason) { w.field_str("rollback_reason", clean_mcp_text(reason)) }
+    w.field_u64("host_calls", r.host_calls)
+    w.field_u64("gpu_renders", r.gpu_renders)
+    if !r.logs.is_empty() { w.field("logs", [clean_mcp_text(line) for line in r.logs]) }
+    if r.error is .Some(e) {
+        w.field("error", codemode.ExecuteErrorInfo {
+            code: clean_mcp_text(e.code), kind: clean_mcp_text(e.kind), message: clean_mcp_text(e.message), hint: clean_mcp_text(e.hint)
+        })
+    }
+    if r.causal_trace is .Some(trace) { w.field_str("causal_trace", clean_mcp_text(trace)) }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn execute_tool(move args: ExecuteArgs, config: ServerConfig) -> mcp.Tool.Result
+    needs { codemode.EngineBridge, ArtifactAccess } {
+    let language: codemode.ExecuteLanguage = match args.language ?? "lua" {
+        "lua" => .Lua
+        "blood" => .Blood
+        _ => return mcp.Tool.Result.error("language must be lua or blood")
+    }
+    if language == .Blood && (args.target.clone() ?? "").trim_view().is_empty() {
+        return mcp.Tool.Result.error("Blood reload requires a non-empty target")
+    }
+    let steps = args.max_steps ?? codemode.DEFAULT_MAX_STEPS
+    if steps == 0 || steps > codemode.MAX_ALLOWED_STEPS {
+        return mcp.Tool.Result.error("max_steps is outside the allowed range")
+    }
+    let r = codemode.execute_tx(codemode.ExecuteRequest {
+        language, code: move args.code, target: move args.target
+        dry_run: args.dry_run ?? true, commit: args.commit ?? false, allow_writes: config.allow_writes
+        base_revision: args.base_revision, max_steps: steps
+    })
+    let out = finalize_text_or_spill("execute", execution_summary(r))
+    if !r.ok { out.status = .Error }
+    let max_encoded = std.num.min(config.max_inline_png_bytes, std.u64.MAX / 4) * 4 / 3 + 16
+    for a in r.artifacts {
+        out.content.push(artifact_link(a))
+        if a.inline_base64 is .Some(data) && a.mime_type == "image/png" && data.len() <= max_encoded {
+            out.content.push(.Image { data_base64: data.clone(), mime_type: a.mime_type.clone() })
+        }
+    }
+    out
+}
+
+priv fn call_tool(name: str, raw: str, config: ServerConfig) -> mcp.Tool.Result
+    needs { codemode.EngineBridge, ArtifactAccess } {
+    try {
+        match name {
+            "search" => {
+                let a = std.json.decode<SearchArgs>(raw)?
+                let hits = codemode.search_catalog(a.query, a.ns, a.limit ?? 10)
+                finalize_text_or_spill(name, std.json.encode(hits))
+            }
+            "describe" => {
+                let a = std.json.decode<DescribeArgs>(raw)?
+                finalize_text_or_spill(name, std.json.encode(codemode.describe_ops(a.paths)))
+            }
+            "execute" => execute_tool(std.json.decode<ExecuteArgs>(raw)?, config)
+            _ => mcp.Tool.Result.error("unknown tool ${codemode.sanitize_untrusted_field("", name)}")
+        }
+    } catch {
+        bad => mcp.Tool.Result.error(codemode.sanitize_untrusted_field("Invalid arguments", bad.format()))
+    }
+}
+
+priv const CATALOG_URI: str = "myaku://catalog"
+priv const SCENE_URI: str = "myaku://scene/current"
+
+priv fn list_resources() -> LiveOutcome needs { ArtifactAccess } {
+    let items: Vec<mcp.Resource> = [
+        mcp.Resource { uri: CATALOG_URI, name: "catalog", mime_type: .Some("application/json") }
+        mcp.Resource { uri: SCENE_URI, name: "current", mime_type: .Some("application/json") }
+    ]
+    let .Ok(artifacts) = try ArtifactAccess.list_artifacts() else {
+        return .RpcError(jsonrpc.RpcError.internal_error("Could not list artifacts"))
+    }
+    for a in artifacts {
+        items.push(mcp.Resource {
+            uri: a.uri.clone(), name: a.name.clone(), description: .Some(a.description.clone())
+            mime_type: .Some(a.mime_type.clone()), size: .Some(a.size_bytes)
+        })
+    }
+    .Resources(move items)
+}
+
+priv fn current_scene_json() -> str needs { codemode.EngineBridge } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for op in ["myaku.sim.meta", "myaku.scene.entities"] {
+        w.key(if op == "myaku.sim.meta" { "meta" } else { "entities" })
+        match try codemode.EngineBridge.invoke(op, .Array([])) {
+            .Ok(reply) => write_clean_value(mut w, reply.value)
+            .Err(_) => w.null()
+        }
+    }
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn artifact_base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .Standard) }
+
+priv fn read_resource(uri: str) -> LiveOutcome needs { codemode.EngineBridge, ArtifactAccess } {
+    if uri == CATALOG_URI || uri == SCENE_URI {
+        let text = if uri == CATALOG_URI {
+            std.json.encode(codemode.search_catalog("", .None, codemode.MAX_SEARCH_LIMIT))
+        } else { current_scene_json() }
+        return .ResourceContents([.Text { uri: uri.clone(), mime_type: .Some("application/json"), text }])
+    }
+    if !uri.starts_with(ARTIFACT_URI_PREFIX) { return .RpcError(mcp.resource_not_found(uri)) }
+    let .Ok(id) = try codemode.JailedPath.parse_artifact_id(uri[ARTIFACT_URI_PREFIX.len()..].clone()) else {
+        return .RpcError(mcp.resource_not_found(uri))
+    }
+    let data = ArtifactAccess.read_artifact(id) catch {
+        ArtifactError.NotFound | ArtifactError.InvalidId => return .RpcError(mcp.resource_not_found(uri))
+        ArtifactError.Io | ArtifactError.TooLarge | ArtifactError.PathViolation => {
+            return .RpcError(jsonrpc.RpcError.internal_error("Could not read artifact"))
+        }
+    }
+    let mime_type: Option<str> = .Some(move data.meta.mime_type)
+    let content: mcp.Resource.Contents = match move data.payload {
+        .Text(text) => .Text { uri: uri.clone(), mime_type, text }
+        .Blob(bytes) => .Blob { uri: uri.clone(), mime_type, blob_base64: artifact_base64(bytes) }
+    }
+    .ResourceContents([move content])
+}
+
+priv fn dispatch_op(op: LiveOp, config: ServerConfig) -> LiveOutcome needs { codemode.EngineBridge, ArtifactAccess } {
+    match op {
+        .CallTool { name, arguments_raw } => .Tool(call_tool(name, arguments_raw, config))
+        .ListResources => list_resources()
+        .ReadResource(uri) => read_resource(uri)
+    }
+}
+
+priv service McpDispatch {
+    fn run(op: LiveOp) -> LiveOutcome
+}
+
+priv layer DirectDispatch(config: ServerConfig): McpDispatch needs { codemode.EngineBridge, ArtifactAccess } {
+    fn run(op: LiveOp) -> LiveOutcome { dispatch_op(op, config) }
+}
+
+priv fn respond(mut session: mcp.Session, id: mcp.CallId, move outcome: LiveOutcome) {
+    let _ = match move outcome {
+        .Tool(result) => session.reply_tool(id, move result)
+        .Resources(items) => session.reply_resources(id, mcp.Page<mcp.Resource> { items })
+        .ResourceContents(contents) => session.reply_resource_contents(id, move contents)
+        .RpcError(error) => session.reply_error(id, move error)
+        .Closed => session.reply_error(id, jsonrpc.RpcError.internal_error("Live bridge closed"))
+    }
+}
+
+priv fn dispatch_event(mut session: mcp.Session, move event: mcp.Event) needs { McpDispatch } {
+    match move event {
+        .CallTool(call) => respond(mut session, call.id, McpDispatch.run(.CallTool {
+            name: move call.name, arguments_raw: move call.arguments_raw
+        }))
+        .ListResources(request) => respond(mut session, request.id, McpDispatch.run(.ListResources))
+        .ReadResource(request) => respond(mut session, request.id, McpDispatch.run(.ReadResource(move request.uri)))
+        .ListPrompts(request) => { let _ = session.reply_prompts(request.id, mcp.Page<mcp.Prompt> { items: [] }) }
+        .GetPrompt(request) => { let _ = session.reply_error(request.id, jsonrpc.RpcError.method_not_found()) }
+        .Initialized | .Cancelled | .LogLevelChanged => ()
+    }
+}
+
+pub fn handle_event(mut session: mcp.Session, move event: mcp.Event, config: ServerConfig)
+    needs { codemode.EngineBridge, ArtifactAccess } {
+    provide { DirectDispatch(config) } { dispatch_event(mut session, move event) }
+}
