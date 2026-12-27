@@ -59,7 +59,7 @@ for (const s of [-1, 1]) {
   k.box(x - 0.030, x + 0.030, -HD - 0.014, -HD, 0.335, 0.375, 0.005, STEEL, { skip: 'Y' });
   k.box(x - 0.030, x + 0.030, -HD - 0.014, -HD, 0.405, 0.450, 0.005, STEEL, { skip: 'Y' });
   k.box(x - 0.018, x + 0.018, -0.300, -HD - 0.010, 0.345, 0.440, 0.006, STEEL, { skip: 'Y' });
-  k.box(x - 0.006, x + 0.006, -0.300, -0.298, 0.36, 0.372, 0, GLOW, { rect: R(s < 0 ? 'green' : 'amber'), skip: 'Y' });
+  k.box(x - 0.006, x + 0.006, -0.303, -0.299, 0.36, 0.372, 0, GLOW, { rect: R(s < 0 ? 'green' : 'amber'), skip: 'Y' });
   // Folding side grip.
   const X = s * HW;
   for (const y of [-0.085, 0.085]) k.box(s < 0 ? X - 0.016 : X, s < 0 ? X : X + 0.016, y - 0.016, y + 0.016, 0.225, 0.265, 0.004, STEEL, { skip: s < 0 ? 'X' : 'x' });

@@ -41,7 +41,7 @@ k.box(cx - 0.07, cx + 0.07, -0.045, 0.045, 1.26, 1.32, 0.008, STEEL, { skip: 'zZ
 k.box(cx - 0.14, cx + 0.14, -0.045, 0.045, 0.04, 0.11, 0.014, STEEL, { skip: 'Z' });
 k.box(cx - 0.07, cx + 0.07, -0.028, 0.028, 0.0, 0.05, 0.010, STEEL, { skip: 'Z' });
 bothSides(() => {
-  k.at([0, -0.0785, 1.49], FRAME.zToFront, () => {
+  k.at([0, -0.0795, 1.49], FRAME.zToFront, () => {
     const r = R('moon');
     // Fan disc sampling the moon cell radially.
     const uv = (a, s) => [r[0] + (r[2] - r[0]) * (0.5 + Math.cos(a) * s), r[1] + (r[3] - r[1]) * (0.5 + Math.sin(a) * s)];

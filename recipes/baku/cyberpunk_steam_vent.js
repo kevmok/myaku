@@ -53,6 +53,6 @@ k.at([0.215, -HD - 0.006, 0.150], FRAME.zToFront, () => {
   k.turn([[0.022, 0.006], [0.018, 0.018], [0, 0.024]], 10, GLOW, { rect: R('amber'), crease: 60 });
 });
 for (const [i, c] of ['green', 'red'].entries()) k.box(0.275, 0.300, -HD - 0.026, -HD - 0.02, 0.135 + i * 0.026, 0.147 + i * 0.026, 0, GLOW, { rect: R(c), skip: 'Y' });
-k.tube(roundPath([[0.355, -HD - 0.02, 0.15], [0.355, -0.334, 0.15], [0.355, -0.334, 0.0]], 0.012, 1), 0.014, 6, TRIM);
+k.tube(roundPath([[0.355, -HD + 0.05, 0.15], [0.355, -0.336, 0.15], [0.355, -0.336, 0.0]], 0.030, 3), 0.014, 6, TRIM);
 
 return exportAsset(k, 'CyberSteamVent', 'cyber_steam_vent', [shell, trim, glow], typeof params === 'undefined' ? null : params);

@@ -2,7 +2,7 @@
 // 6 x 6 m alley street tile that repeats along glTF Z (Blender Y): wet asphalt road at y = 0 between two
 // 0.14 m kerbed pavements at x = +/-3 m, with painted markings, sunken drains, a manhole and puddles.
 //
-// The road and the puddles share one texture set. Puddles are separate contour-cut patches 3 mm above
+// The road and the puddles share one texture set. Puddles are separate contour-cut patches 2 mm above
 // the road so that they alone can carry the strong clearcoat (glTF clearcoat is a per-material factor).
 
 import {
@@ -17,9 +17,10 @@ const wrapY = (d) => d - 6 * Math.round(d / 6);
 
 // Water level field over the road in metres: positive inside a puddle. Periodic along Y.
 const POOLS = [[-1.12, -1.45, 0.62, 0.95], [0.95, 0.55, 0.78, 1.10], [-0.55, 1.95, 0.80, 0.50], [1.45, -2.35, 0.42, 0.55], [0.15, -0.60, 0.42, 0.30], [-1.60, 0.62, 0.26, 0.60]];
+const depthIn = ([cx, cy, rx, ry], x, y) => 1 - Math.hypot((x - cx) / rx, wrapY(y - cy) / ry);
 function water(x, y) {
   let best = -1;
-  for (const [cx, cy, rx, ry] of POOLS) best = Math.max(best, 1 - Math.hypot((x - cx) / rx, wrapY(y - cy) / ry));
+  for (const pool of POOLS) best = Math.max(best, depthIn(pool, x, y));
   const wobble = fbm2((x + 3) / 6, (y + 3) / 6, 7, 3, 907) - 0.5;
   return best + wobble * 0.95;
 }
@@ -125,7 +126,8 @@ const DRAINS = [[1.70, 1.94, -1.72, -0.98], [-1.94, -1.70, 1.02, 1.76]];
   }
   for (const y of [-1, 1]) {
     const e = y * HALF;
-    const [a, b] = y < 0 ? [-ROAD, ROAD] : [ROAD, -ROAD];
+    const lip = ROAD + 0.022; // reaches behind the kerb chamfer so the hollow underside stays hidden
+    const [a, b] = y < 0 ? [-lip, lip] : [lip, -lip];
     k.addQuad([a, e, DEPTH], [b, e, DEPTH], [b, e, 0], [a, e, 0], [0, 0], [1, 0], [1, 0.03], [0, 0.03], ROADM);
   }
 }
@@ -141,27 +143,33 @@ for (const [x0, x1, y0, y1] of DRAINS) {
 }
 
 // ---- Puddles: shoreline of the water field traced radially from each pool centre --------------------
+// Patches share one height, so each keeps to the area where its own pool is deepest and stays off the
+// drain pits. The painted water underneath still joins them up.
 {
-  const lift = 0.003;
+  const lift = 0.0018;
   const N = 44;
-  for (const [cx, cy, rx, ry] of POOLS) {
-    const pts = [];
-    for (let i = 0; i < N; i++) {
+  const clear = 0.03;
+  const allowed = (pool, x, y) => (
+    Math.abs(x) <= ROAD - 0.01 && Math.abs(y) <= HALF
+    && !DRAINS.some((d) => x > d[0] - clear && x < d[1] + clear && y > d[2] - clear && y < d[3] + clear)
+    && POOLS.every((other) => other === pool || depthIn(pool, x, y) > depthIn(other, x, y) + 0.04));
+  for (const pool of POOLS) {
+    const [cx, cy, rx, ry] = pool;
+    const ray = (i, t) => {
       const a = (i / N) * Math.PI * 2;
-      let t = 0;
-      while (t < 1.7 && water(cx + Math.cos(a) * rx * t, cy + Math.sin(a) * ry * t) > 0.0) t += 0.02;
-      pts.push(Math.max(0.05, t));
-    }
-    const at = (i) => {
-      const a = (i / N) * Math.PI * 2;
-      const t = pts[(i + N) % N] * 0.5 + (pts[(i + N - 1) % N] + pts[(i + 1) % N]) * 0.25;
-      const x = Math.min(ROAD - 0.01, Math.max(-ROAD + 0.01, cx + Math.cos(a) * rx * t));
-      const y = Math.min(HALF, Math.max(-HALF, cy + Math.sin(a) * ry * t));
-      return [x, y];
+      return [cx + Math.cos(a) * rx * t, cy + Math.sin(a) * ry * t];
     };
+    const reach = (i, test) => {
+      let t = 0.01;
+      while (t < 1.7 && test(...ray(i, t))) t += 0.01;
+      return t - 0.01;
+    };
+    const shore = Array.from({ length: N }, (_, i) => reach(i, (x, y) => water(x, y) > 0));
+    const limit = Array.from({ length: N }, (_, i) => reach(i, (x, y) => allowed(pool, x, y)));
     const hub = { i: k.vert([cx, cy, lift], [0, 0, 1]), t: ruv(cx, cy) };
-    const rim = Array.from({ length: N }, (_, i) => {
-      const [x, y] = at(i);
+    const rim = shore.map((t, i) => {
+      const soft = t * 0.5 + (shore[(i + N - 1) % N] + shore[(i + 1) % N]) * 0.25;
+      const [x, y] = ray(i, Math.max(0.03, Math.min(soft, limit[i])));
       return { i: k.vert([x, y, lift], [0, 0, 1]), t: ruv(x, y) };
     });
     for (let i = 0; i < N; i++) {
