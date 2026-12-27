@@ -86,6 +86,7 @@ pub fn embedded_msl_shaders() -> CookedShaderSet {
     light2d_msl(mut set.blobs)
     dqs_msl(mut set.blobs)
     particle_soft_msl(mut set.blobs)
+    outdoor_msl(mut set.blobs)
     set
 }
 
@@ -210,6 +211,23 @@ pub fn embedded_shipping_msl_shaders_soft_particles() -> CookedShaderSet {
     CookedShaderSet { blobs: move blobs, entries: SHADER_INDICES_SOFT_PARTICLES.to_vec() }
 }
 
+priv fn outdoor_msl(mut blobs: Vec<Vec<u8>>) {
+    terrain3d_msl(mut blobs)
+    water3d_msl(mut blobs)
+    sky_hdr_msl(mut blobs)
+    pbr3d_wind_instanced_msl(mut blobs)
+    depth_wind_instanced_msl(mut blobs)
+    depth_cutout_instanced_msl(mut blobs)
+    depth_cutout_wind_instanced_msl(mut blobs)
+}
+
+/// Terrain, water, HDR sky and wind or cutout instancing, in SHADER_INDICES_OUTDOOR order.
+pub fn embedded_shipping_msl_shaders_outdoor() -> CookedShaderSet {
+    let blobs: Vec<Vec<u8>> = []
+    outdoor_msl(mut blobs)
+    CookedShaderSet { blobs: move blobs, entries: SHADER_INDICES_OUTDOOR.to_vec() }
+}
+
 priv fn graphics_ids_msl(mut blobs: Vec<Vec<u8>>) {
     id_cutout_msl(mut blobs)
     skinned_id_cutout_msl(mut blobs)
@@ -242,7 +260,9 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
     sky_view:frag pbr3d_instanced:vert morphology:frag outline depth_instanced:vert layer_probe:frag \
     jfa_sdf2d:frag radiance_cascade2d:frag radiance_resolve2d:frag lighting2d:frag bloom_extract2d:frag \
     composite2d:frag skinned_pbr3d_dqs:vert skinned3d_dqs_shadow:vert skinned_dqs_depth_cutout:vert \
-    outline_dqs:vert particle_soft; do
+    outline_dqs:vert particle_soft \
+    terrain3d water3d sky_hdr:frag pbr3d_wind_instanced:vert depth_wind_instanced:vert \
+    depth_cutout_instanced:vert depth_cutout_wind_instanced:vert; do
     name=${program%%:*}
     exts="vert frag"
     if [[ $program == *:* ]]; then exts=${program#*:}; fi
@@ -277,6 +297,11 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
             composite2d.frag) uniforms=2 samplers=2 ;;
             bloom_extract2d.frag|particle_soft.frag) samplers=1 ;;
             skinned_pbr3d_dqs.vert|skinned_dqs_depth_cutout.vert|outline_dqs.vert|particle_soft.vert) storage=1 ;;
+            terrain3d.frag) uniforms=3 samplers=8 ;;
+            water3d.frag) uniforms=3 samplers=5 ;;
+            sky_hdr.frag) samplers=1 ;;
+            pbr3d_wind_instanced.vert|depth_wind_instanced.vert) storage=1 ;;
+            depth_cutout_instanced.vert|depth_cutout_wind_instanced.vert) storage=1 ;;
         esac
         # New stages always use the same validated SPIR-V route, even on a shadercross host.
         route=$cook
@@ -299,7 +324,7 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
             glslang -D -V ${shift_args[@]+"${shift_args[@]}"} -e "$entry" -Ishaders/src -o "$tmp/$stem.spv" "$src"
             spirv-val "$tmp/$stem.spv"
             case "$stem" in
-                pbr3d.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 0 256 272 288 304 320 336 0 16 32 48 64 68 72 76 80 84 88 92 736 352 96" ;;
+                pbr3d.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 0 256 272 288 304 320 336 0 16 32 48 64 68 72 76 80 84 88 92 96 736 352 112" ;;
                 depth_cutout.frag|id_cutout.frag) layout="0 16 32 36 40 48" ;;
                 morphology.frag) layout="0 16 32 96" ;;
                 outline.vert) layout="0 0 0 64 0 80" ;;
@@ -329,6 +354,13 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
                 skinned3d_dqs_shadow.vert|skinned_dqs_depth_cutout.vert|outline_dqs.vert) layout="0 16 0 0 64 0 80" ;;
                 particle_soft.vert) layout="0 16 32 0 0 64 80 96 0 112" ;;
                 particle_soft.frag) layout="0 16 32 48" ;;
+                terrain3d.vert) layout="0 64" ;;
+                terrain3d.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 0 256 272 288 304 320 336 0 16 80 96 112 736 352 128" ;;
+                water3d.vert) layout="0 64 80 96 112" ;;
+                water3d.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 0 256 272 288 304 320 336 0 16 32 48 64 736 352 80" ;;
+                sky_hdr.frag) layout="0 64 80 96 112" ;;
+                depth_cutout_instanced.vert) layout="0 64 128 192 0 0 64 0 80" ;;
+                pbr3d_wind_instanced.vert|depth_wind_instanced.vert|depth_cutout_wind_instanced.vert) layout="0 64 80 96 0 64 128 192 0 0 112" ;;
                 *) layout="0 16" ;;
             esac
             # Reflection lists field offsets first, then block sizes (0 for runtime arrays).

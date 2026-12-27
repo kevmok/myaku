@@ -39,68 +39,11 @@ cbuffer PbrMaterialUniform : register(b0, space3) {
     uint alpha_mode;
     uint shading_mode;
     float pad;
-};
-cbuffer PbrSceneUniform : register(b1, space3) {
-    float4 camera_pos;
-    float4 sun_dir_and_intensity;
-    float4 sun_color;
-    float4 hemi_sky;
-    float4 hemi_ground;
-    float4 fog_color_density;
-    float4 shadow_texel_bias;
-    float2 inv_screen;
-    float ao_strength;
-    float max_lod;
-    uint flags;
-    uint lamp_count;
-    uint shadow_lamp;
-    float ibl_strength;
-    column_major float4x4 spot_light_vp;
-    float4 sh[9];
-    float4 lamp_pos_radius[6];
-    float4 lamp_color_intensity[6];
-    float4 lamp_dir_outer[6];
-    float4 lamp_inner_spot[6];
+    // (clearcoat, clearcoat roughness, index of refraction, transmission).
+    float4 ext_pbr;
 };
 
-static const float PI = 3.14159265;
-
-#include "eon.hlsli"
-#include "shadow_filter.hlsli"
-
-float3 fresnel(float3 f0, float cosine) {
-    return f0 + (1.0 - f0) * pow(1.0 - saturate(cosine), 5.0);
-}
-
-float3 direct_light(float3 n, float3 v, float3 l, float3 f0, float3 diffuse, float roughness, float3 energy, float3 compensation) {
-    float nl = saturate(dot(n, l));
-    float nv = max(dot(n, v), 1e-4);
-    float3 h = (v + l) * rsqrt(max(dot(v + l, v + l), 1e-8));
-    float nh = saturate(dot(n, h));
-    float alpha = roughness * roughness;
-    float a2 = alpha * alpha;
-    float d = (1.0 - nh * nh) + nh * nh * a2;
-    float ndf = a2 / (PI * d * d);
-    // Height-correlated Smith visibility already includes 1 / (4 N.L N.V).
-    float gv = nl * sqrt(nv * nv * (1.0 - a2) + a2);
-    float gl = nv * sqrt(nl * nl * (1.0 - a2) + a2);
-    float visibility = 0.5 / max(gv + gl, 1e-6);
-    float3 f = fresnel(f0, dot(v, h));
-    return nl * ((1 - energy) * eon(diffuse,roughness,nv,nl,dot(v,l),false) + ndf * visibility * f * compensation);
-}
-
-// Real SH, bands 0..2 in increasing m order. Coefficients include cosine convolution.
-float3 irradiance(float3 n) {
-    return max(0.0, 0.282095 * sh[0].rgb
-        + 0.488603 * (sh[1].rgb * n.y + sh[2].rgb * n.z + sh[3].rgb * n.x)
-        + 1.092548 * (sh[4].rgb * n.x * n.y + sh[5].rgb * n.y * n.z + sh[7].rgb * n.x * n.z)
-        + 0.315392 * sh[6].rgb * (3.0 * n.z * n.z - 1.0)
-        + 0.546274 * sh[8].rgb * (n.x * n.x - n.y * n.y));
-}
-
-float3 hemisphere(float3 n) {
-    return lerp(hemi_ground.rgb, hemi_sky.rgb, n.y * 0.5 + 0.5);
-}
+#include "pbr_scene.hlsli"
 
 float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
     float2 p = v.uv * uv_transform.zw;
@@ -132,8 +75,16 @@ float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
     float alpha_ggx = perceptual * perceptual;
     // Tokuyoshi-Kaplanyan: widen in slope variance space before the DFG lookup.
     float roughness = sqrt(sqrt(saturate(alpha_ggx * alpha_ggx + min(2 * variance, 0.18))));
-    float3 f0 = lerp(float3(0.04, 0.04, 0.04), base.rgb, metallic);
-    float3 diffuse = glass ? 0.0 : base.rgb * (1.0 - metallic);
+    float coat = saturate(ext_pbr.x);
+    float coat_rough = clamp(ext_pbr.y, 0.045, 1.0);
+    // Keep the default index of 1.5 at exactly 0.04.
+    float r0 = (ext_pbr.z - 1.0) / (ext_pbr.z + 1.0);
+    float dielectric = ext_pbr.z <= 0.0 ? 0.0 : (abs(ext_pbr.z - 1.5) < 1e-5 ? 0.04 : r0 * r0);
+    // Glass carries its own opacity model, so transmission only thins the other shading modes.
+    float transmission = glass ? 0.0 : saturate(ext_pbr.w);
+    float through = transmission * (1.0 - metallic);
+    float3 f0 = lerp(dielectric.xxx, base.rgb, metallic);
+    float3 diffuse = glass ? 0.0 : base.rgb * (1.0 - metallic) * (1.0 - transmission);
 
     float2 ab = dfg_tex.SampleLevel(dfg_samp, float2(roughness,nv), 0);
     float ess = clamp(ab.x + ab.y, 1e-4, 1);
@@ -141,37 +92,32 @@ float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
     float3 single = f0 * ab.x + ab.y;
     float3 favg = f0 + (1 - f0) / 21;
     float3 energy = saturate(single / max(1 - (1 - ess)*favg, 1e-4));
-    float rotation = 2*PI*frac(52.9829189*frac(dot(floor(v.sv_pos.xy),float2(0.06711056,0.00583715))));
+    float rotation = screen_rotation(v.sv_pos.xy);
     float sun_vis = 1.0;
     if ((flags & 2u) != 0u)
         sun_vis = sunlight_visibility(v.world_pos, geom, dx, dy, rotation);
     float3 direct = direct_light(n, view, sun_dir_and_intensity.xyz, f0, diffuse, roughness, energy, compensation)
         * sun_color.rgb * sun_dir_and_intensity.w * sun_vis;
+    float3 coat_light = 0.0;
+    if (coat > 0.0)
+        coat_light = direct_light(geom, view, sun_dir_and_intensity.xyz, 0.04, 0.0, coat_rough, 0.0, 1.0)
+            * sun_color.rgb * sun_dir_and_intensity.w * sun_vis;
     if ((flags & 8u) != 0u) {
         for (uint i = 0; i < min(6u, lamp_count); ++i) {
-            float3 delta = lamp_pos_radius[i].xyz - v.world_pos;
-            float d2 = max(dot(delta, delta), 1e-6);
-            float3 l = delta * rsqrt(d2);
-            float radius = lamp_pos_radius[i].w;
-            float ratio = d2 / max(radius * radius, 1e-6);
-            float window = saturate(1.0 - ratio * ratio);
-            float falloff = window * window / max(d2, 0.01);
-            if (lamp_inner_spot[i].y > 0.5) {
-                float outer = lamp_dir_outer[i].w;
-                float inner = max(outer + 1e-5, lamp_inner_spot[i].x);
-                falloff *= smoothstep(outer, inner, dot(-l, lamp_dir_outer[i].xyz));
-                if (i == shadow_lamp)
-                    falloff *= shadow_filter(-1, spot_light_vp, v.world_pos, geom, l, dx, dy, rotation);
-            }
+            float3 l;
+            float falloff = lamp_falloff(i, v.world_pos, geom, dx, dy, rotation, l);
             direct += direct_light(n, view, l, f0, diffuse, roughness, energy, compensation)
                 * lamp_color_intensity[i].rgb * lamp_color_intensity[i].w * falloff;
+            if (coat > 0.0)
+                coat_light += direct_light(geom, view, l, 0.04, 0.0, coat_rough, 0.0, 1.0)
+                    * lamp_color_intensity[i].rgb * lamp_color_intensity[i].w * falloff;
         }
     }
 
     // The depth pass contains only opaque and masked geometry.
     float ao = 1.0;
     float3 bent = n;
-    if (!glass && alpha_mode != 2) {
+    if (!glass && alpha_mode != 2 && transmission <= 0.0) {
         ao = lerp(1.0, orm.r, saturate(occlusion_strength));
         if ((flags & 4u) != 0u) {
             float4 sample_ao = ao_tex.SampleLevel(ao_samp, v.sv_pos.xy * inv_screen, 0);
@@ -205,15 +151,38 @@ float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
         float3 tint = diffuse_light * base.rgb * absorption * (1.0 - f);
         rgb = (direct + env * f + tint) / alpha;
     }
-    rgb += emission;
-    if ((flags & 1u) != 0u && fog_color_density.w > 0.0) {
-        float k = max(forward_falloff.w, 0);
-        float x = clamp(-eye.y*k, -40, 40);
-        float integral = abs(x) < 0.001 ? 1-x*0.5 : (1-exp(-x))/x;
-        float density = fog_color_density.w * exp(clamp((right_base.w-camera_pos.y)*k,-40,40));
-        float3 scatter = fog_color_density.rgb + sun_color.rgb * sun_dir_and_intensity.w
-            * 0.12 * pow(saturate(dot(-view,sun_dir_and_intensity.xyz)),8);
-        rgb = lerp(scatter, rgb, exp(-density * length(eye) * integral));
+    float coverage = 1.0;
+    if (through > 0.0) {
+        // One alpha cannot tint the background per channel. Let the darkest channel of the tint
+        // through and stand in ambient light for what the others would have carried.
+        float3 passed = through * (1.0 - energy) * base.rgb;
+        float clear_part = min(passed.r, min(passed.g, passed.b));
+        coverage = alpha;
+        alpha = max(1.0 - clear_part, 1e-3);
+        rgb = (rgb + (passed - clear_part) * diffuse_light + emission) / alpha;
+    } else {
+        rgb += emission;
     }
+    if (coat > 0.0) {
+        float coat_nv = saturate(dot(geom, view));
+        float2 coat_ab = dfg_tex.SampleLevel(dfg_samp, float2(coat_rough,coat_nv), 0);
+        // Directional albedo of the coat. The base keeps exactly what the coat does not reflect.
+        float coat_albedo = 0.04 * coat_ab.x + coat_ab.y;
+        float3 coat_dir = reflect(-view, geom);
+        float3 coat_env = (flags & 16u) != 0u
+            ? env_tex.SampleLevel(env_samp, coat_dir, coat_rough * max_lod).rgb * ibl_strength : hemisphere(coat_dir);
+        float coat_ao = saturate(pow(max(coat_nv + ao,1e-5),exp2(-16*coat_rough-1))-1+ao);
+        coat_light = coat * (coat_light + coat_env * coat_albedo * coat_ao);
+        float under = 1.0 - coat * coat_albedo;
+        if (glass || through > 0.0) {
+            float layered = 1.0 - (1.0 - alpha) * under;
+            rgb = (rgb * alpha * under + coat_light) / layered;
+            alpha = layered;
+        } else {
+            rgb = rgb * under + coat_light;
+        }
+    }
+    alpha *= coverage;
+    rgb = height_fog(rgb, eye, view, 1.0);
     return float4(rgb, alpha);
 }

@@ -109,21 +109,71 @@ priv struct SkyIbl {
     sh: [f32; 36]
 }
 
-priv fn sky_ibl(dev: DeviceHandle, sky: SkyParams) -> SkyIbl needs { Gpu } fails { GpuError } {
-    let table = sky_view_table(sky)
-    let coeffs = project_sky_sh9(sky, table)
+priv fn flat_sh9(coeffs: [[f32; 4]; 9]) -> [f32; 36] {
     let sh: [f32; 36] = [0.0; 36]
     for i in 0..9 { for j in 0..4 { sh[i * 4 + j] = coeffs[i][j] } }
+    sh
+}
+
+priv fn sky_ibl(dev: DeviceHandle, sky: SkyParams) -> SkyIbl needs { Gpu } fails { GpuError } {
+    let table = sky_view_table(sky)
+    let sh = flat_sh9(project_sky_sh9(sky, table))
     let map = prefilter_cube(sky, 64, table)
     let env = upload_chain(dev, .Rgba16Float, [], map, .ClampToEdge, .ClampToEdge)?
     SkyIbl { env, sh }
 }
 
-/// Rebuild both diffuse and specular lighting together when changing the authored sky.
+/// Rebuild both diffuse and specular lighting together when changing the authored sky. An image from
+/// `update_sky_hdr` goes away, because the lighting no longer matches it.
 pub fn PbrRenderer3D.update_sky_ibl(mut r: PbrRenderer3D, sky: SkyParams) needs { Gpu } fails { GpuError } {
     let next = sky_ibl(r.dev, sky)?
     r.ibl.env.release(r.dev)
     r.ibl = move next
+    r.release_sky_image()
+}
+
+@derive(Copy)
+priv struct SkyImage {
+    slot: GpuTextureSlot
+    /// (cos, sin) of the turn about +Y.
+    rotation: [f32; 2]
+    gain: [f32; 3]
+}
+
+priv fn PbrRenderer3D.release_sky_image(mut r: PbrRenderer3D) needs { Gpu } {
+    if r.sky_image is .Some(old) { old.slot.release(r.dev) }
+    r.sky_image = .None
+}
+
+priv const SKY_PROBE_SIDE: u32 = 64
+
+/// Replaces the visible sky and rebuilds all sky lighting from an equirectangular image, whose centre
+/// faces +X. A positive `rotation_deg` turns it from +X toward -Z. The radiance is multiplied by
+/// `exposure_scale` and `sun_tint`. An image that shows the sun already lights the scene with it, so
+/// lower PbrSceneDesc.sun_intensity to taste. The renderer keeps no reference to `hdr`.
+pub fn PbrRenderer3D.update_sky_hdr(mut r: PbrRenderer3D, hdr: assets.HdrImage, rotation_deg: f32,
+    exposure_scale: f32, sun_tint: [f32; 3]) needs { Gpu } fails { GpuError } {
+    let gain = [sun_tint[0] * exposure_scale, sun_tint[1] * exposure_scale, sun_tint[2] * exposure_scale]
+    if !hdr.is_consistent() || !rotation_deg.is_finite() || !vec3(gain).is_finite() || std.num.min(gain[0], std.num.min(gain[1], gain[2])) < 0.0 {
+        fail .TextureCreationFailed
+    }
+    let turn = rotation_deg * std.f32.PI / 180.0
+    let even = even_poles(hdr)
+    let level = CpuMipLevel { width: even.width, height: even.height, rgba: even.to_rgba16f_bytes() }
+    let slot = upload_chain(r.dev, .Rgba16Float, [move level], [], .Repeat, .ClampToEdge)?
+    errdefer slot.release(r.dev)
+    let probe = hdr_probe(hdr)
+    let env = upload_chain(r.dev, .Rgba16Float, [], prefilter_hdr_cube(probe, SKY_PROBE_SIDE, turn, gain), .ClampToEdge, .ClampToEdge)?
+    let sh = flat_sh9(project_hdr_sh9(probe, turn, gain))
+    r.ibl.env.release(r.dev)
+    r.ibl = SkyIbl { env, sh }
+    r.release_sky_image()
+    r.sky_image = .Some(SkyImage { slot, rotation: [std.f32.cos(turn), std.f32.sin(turn)], gain })
+}
+
+/// Returns to the procedural sky and its lighting.
+pub fn PbrRenderer3D.clear_sky_hdr(mut r: PbrRenderer3D, sky: SkyParams) needs { Gpu } fails { GpuError } {
+    r.update_sky_ibl(sky)?
 }
 
 pub struct PbrMaterialGpu {
@@ -154,6 +204,7 @@ pub fn PbrMaterialGpu.from_surface(m: surface.VisualMaterial) -> PbrMaterialGpu 
             metallic_factor: m.metallic, roughness_factor: m.roughness, normal_scale: 1.0, occlusion_strength: 1.0
             alpha_cutoff: m.alpha_cutoff, alpha_mode: if m.opacity < 0.99 { 2 } else if m.alpha_cutoff > 0.0 { 1 } else { 0 }
             shading_mode: if glass { 2 } else if m.shading == .Unlit { 0 } else { 1 }
+            ext_pbr: [m.clearcoat, m.clearcoat_roughness, m.ior, m.transmission]
         }
         double_sided: m.double_sided, orm: scalar_orm(m.metallic), emissive: scalar_emission(emission)
     }
@@ -183,6 +234,7 @@ pub fn PbrMaterialGpu.from_gltf(m: ImportedPbrMaterial, tex_base_index: u64) -> 
             normal_scale: m.normal_scale, occlusion_strength: m.occlusion_strength
             alpha_cutoff: m.alpha_cutoff, alpha_mode: match m.alpha_mode { .Opaque => 0, .Mask => 1, .Blend => 2 }
             shading_mode: if m.unlit { 0 } else { 1 }
+            ext_pbr: [m.clearcoat, m.clearcoat_roughness, m.ior, m.transmission]
         }
         double_sided: m.double_sided
         albedo: mapped_slot(m.base_color, tex_base_index, WHITE_SRGB)
@@ -201,7 +253,10 @@ pub fn PbrRenderer3D.upload_material(mut r: PbrRenderer3D, material: PbrMaterial
 pub fn PbrRenderer3D.upload_mesh(mut r: PbrRenderer3D, mesh: MeshData3D) -> u64 needs { Gpu } fails { GpuError } {
     let center = checked_center(mesh.aabb_min, mesh.aabb_max)?
     check_mesh_size(mesh.vertices.len(), 48, mesh.indices)?
+    if !mesh.sway_weights.is_empty() && mesh.sway_weights.len() != mesh.vertices.len() { fail .BufferCreationFailed }
     let buffers = upload_geometry(r.dev, mesh.pack_vertex_bytes(), mesh.pack_index_bytes())?
+    errdefer release_mesh(buffers, r.dev)
+    r.sways.push(upload_vertex_stream(r.dev, pack_sway(mesh.resolved_sway()))?)
     let index = r.meshes.len()
     r.meshes.push(UploadedMesh { buffers, count: mesh.indices.len().to_u32(), center, half_extent: vec3(mesh.aabb_max).sub(center) })
     index
@@ -250,6 +305,8 @@ priv fn rollback_model(mut r: PbrRenderer3D, model: PbrModelGpu) needs { Gpu } {
     while r.meshes.len() > model.mesh_base {
         let mesh = r.meshes.pop() catch { NotFound {} => break }
         release_mesh(mesh.buffers, r.dev)
+        let sway = r.sways.pop() catch { NotFound {} => break }
+        Gpu.release_buffer(r.dev, sway)
     }
     while r.textures.len() > model.texture_base {
         let slot = r.textures.pop() catch { NotFound {} => break }
