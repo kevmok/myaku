@@ -564,10 +564,55 @@ function legPose(u, strideAmp, kneeAmp) {
   return {thigh, knee, foot, ankleZ};
 }
 
+function measuredEvaluatedMinZ() {
+  C.view_layer.update();
+  const ev = bulk.mesh_read({object: MESH_NAME, evaluated: true, normals: false});
+  const p = ev.positions;
+  let m = Infinity;
+  for (let i = 0; i < p.length / 3; i++) {
+    const z = p[i * 3 + 2];
+    if (z < m) m = z;
+  }
+  return m;
+}
+
+// Compensate Pelvis vertical world offset using the real evaluated skinned mesh min Z.
+// If plant=true, shifts boot sole strictly to z = 0.0 on every frame.
+// If plant=false, lifts whenever minZ < 0.0 so airborne frames keep their bounce.
+function compensateGroundContact(action, frameEnd, plant) {
+  armOb.animation_data.action = action;
+  const {Bt} = boneBasis.get('Pelvis');
+  const pb = armOb.pose.bones.get('Pelvis');
+  // Check integer AND half-step sub-frames so linear glTF interpolation never dips below z = 0.0.
+  const halfCorr = [];
+  for (let f = 1; f < frameEnd; f++) {
+    C.scene.frame_set(f, {subframe: 0.5});
+    const mzh = measuredEvaluatedMinZ();
+    halfCorr.push(mzh < 0.0 ? -mzh : 0.0);
+  }
+  for (let f = 1; f <= frameEnd; f++) {
+    C.scene.frame_set(f);
+    const mz = measuredEvaluatedMinZ();
+    const sub = Math.max(
+      f > 1 ? halfCorr[f - 2] : 0.0,
+      f < frameEnd ? halfCorr[f - 1] : 0.0
+    );
+    const corr = plant ? -mz + sub : Math.max(mz < 0.0 ? -mz : 0.0, sub);
+    if (Math.abs(corr) > 0.0001) {
+      const dLoc = mat3Vec(Bt, [0.0, 0.0, corr]);
+      const cur = pb.location;
+      pb.location = [cur[0] + dLoc[0], cur[1] + dLoc[1], cur[2] + dLoc[2]];
+      pb.keyframe_insert('location', {frame: f, group: 'Pelvis'});
+    } else if (f === 1 || f === frameEnd || plant) {
+      pb.keyframe_insert('location', {frame: f, group: 'Pelvis'});
+    }
+  }
+}
+
 const walkAct = D.actions.new('Walk');
 walkAct.use_fake_user = true;
 armOb.animation_data.action = walkAct;
-for (let f = 1; f <= 31; f += 2) {
+for (let f = 1; f <= 31; f++) {
   C.scene.frame_set(f);
   const phase = (f - 1) / 30;
   const pL = legPose(phase % 1.0, 0.44, 0.78);
@@ -589,6 +634,10 @@ for (let f = 1; f <= 31; f += 2) {
   setBonePoseWorld('ForearmL', [-0.28 - 0.18 * Math.max(0.0, -Math.cos(phase * twoPi)), 0.0, 0.0], null);
   setBonePoseWorld('ArmR',     [-0.44 * Math.cos(phase * twoPi), 0.0, 0.0], null);
   setBonePoseWorld('ForearmR', [-0.28 - 0.18 * Math.max(0.0, Math.cos(phase * twoPi)), 0.0, 0.0], null);
+  // Two-pass exact evaluated ground contact compensation (handles sole pitch + heel/toe corners).
+  const mz = measuredEvaluatedMinZ();
+  const dzComp = dz - mz;
+  setBonePoseWorld('Pelvis',   [0.0, 0.0, yaw], [0.0, 0.0, dzComp]);
   keyAll(f);
 }
 
@@ -596,7 +645,7 @@ for (let f = 1; f <= 31; f += 2) {
 const runAct = D.actions.new('Run');
 runAct.use_fake_user = true;
 armOb.animation_data.action = runAct;
-for (let f = 1; f <= 21; f += 2) {
+for (let f = 1; f <= 21; f++) {
   C.scene.frame_set(f);
   const phase = (f - 1) / 20;
   const pL = legPose(phase % 1.0, 0.72, 1.32);
@@ -619,6 +668,10 @@ for (let f = 1; f <= 21; f += 2) {
   setBonePoseWorld('ForearmL', [-0.95, 0.0, 0.0], null);
   setBonePoseWorld('ArmR',     [-0.82 * Math.cos(phase * twoPi), 0.0, 0.0], null);
   setBonePoseWorld('ForearmR', [-0.95, 0.0, 0.0], null);
+  // Keep airborne bounce when above ground; lift cleanly whenever boot sole dips below z = 0.0.
+  const mz = measuredEvaluatedMinZ();
+  const dzComp = mz < 0.012 ? dz + (0.012 - mz) : dz;
+  setBonePoseWorld('Pelvis',   [0.06, 0.0, yaw], [0.0, 0.0, dzComp]);
   keyAll(f);
 }
 
@@ -640,6 +693,30 @@ for (const f of [1, 7, 13, 19, 25, 31, 37]) {
   setBonePoseWorld('ArmL',     [0.18 * hold, -0.12 * hold, 0.0], null);
   setBonePoseWorld('ForearmL', [-0.36 * hold, 0.0, 0.0], null);
   keyAll(f);
+}
+
+// Strict per-frame evaluated-mesh ground-contact verification across ALL 4 clips.
+const clipBounds = [];
+for (const [name, act, endF, plant] of [
+  ['Idle', idleAct, 31, true],
+  ['Walk', walkAct, 31, true],
+  ['Run', runAct, 21, false],
+  ['Interact', interactAct, 37, true],
+]) {
+  compensateGroundContact(act, endF, plant);
+  armOb.animation_data.action = act;
+  let worstMinZ = Infinity;
+  let maxMinZ = -Infinity;
+  for (let f = 1; f <= endF; f++) {
+    C.scene.frame_set(f);
+    const mz = measuredEvaluatedMinZ();
+    if (mz < worstMinZ) worstMinZ = mz;
+    if (mz > maxMinZ) maxMinZ = mz;
+  }
+  clipBounds.push({name, min_z: Number(worstMinZ.toFixed(5)), max_min_z: Number(maxMinZ.toFixed(5))});
+  if (worstMinZ < -0.003) {
+    throw new Error(`Ground penetration in clip ${name}: worst min_z=${worstMinZ.toFixed(5)} m (< -0.003 m)`);
+  }
 }
 
 // Push all 4 actions to NLA tracks so glTF exports them cleanly.
@@ -753,4 +830,5 @@ return {
   bones: BONES.length,
   bounds_z_blender: [Number(minZ.toFixed(4)), Number(maxZ.toFixed(4))],
   actions: Array.from(D.actions, (a) => a.name),
+  clip_bounds: clipBounds,
 };

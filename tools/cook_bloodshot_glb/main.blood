@@ -1,14 +1,20 @@
 // Deterministic pure-Blood offline GLB post-cooker.
-// Completely standalone from root workspace.blood (zero runtime coupling).
+// Completely standalone from root workspace.blood (zero runtime coupling to apps/player).
 //
 // Features:
-//   - Validates GLB v2 header, JSON/BIN chunk alignment, meshes, and accessors
-//   - --foliage: sets alphaMode="MASK", alphaCutoff=0.5, doubleSided=true on foliage materials
-//   - --clearcoat <f> / --ior <f> / --transmission <f>: attaches KHR_materials_* extensions (in extensionsUsed)
-//   - Generates deterministic orthogonal unit TANGENT (VEC4) when missing
-//   - Preserves COLOR_0 (wind-sway weights), TEXCOORD_0, NORMAL, skins, animations, and embedded PNGs
-//   - Canonicalizes all JSON object keys alphabetically and aligns JSON (0x20) / BIN (0x00) to 4 bytes
-//   - Prints structural summary + SHA-256 hex digest; exits non-zero on invalid GLBs
+//   - Full upfront validation of CLI ranges, GLB header, chunk alignment, accessors,
+//     bufferViews, interleaved strides, index ranges, and image/material references
+//     BEFORE writing any output file
+//   - --foliage: sets alphaMode="MASK", alphaCutoff=0.5, doubleSided=true on foliage
+//     materials (never on bark/trunk/wood)
+//   - --clearcoat <0..1> / --ior <0 | >=1> / --transmission <0..1>: attaches
+//     KHR_materials_* extensions in extensionsUsed (never extensionsRequired)
+//   - Real UV-aware MikkTSpace TANGENT generation (VEC4, ±1.0 handedness) via offline
+//     pkg/mikktspace when TANGENT is missing
+//   - Real cavity AO baking into ORM PNG red channel when ORM AO is missing/constant,
+//     preserving G (roughness) and B (metallic) verbatim
+//   - Recursive alphabetical JSON key canonicalization + 4-byte chunk alignment for
+//     byte-identical SHA-256 determinism
 namespace cook_bloodshot_glb
 
 @derive(Copy, Eq, Show)
@@ -17,6 +23,9 @@ enum CookError {
     IoFailure
     InvalidGlb
     InvalidJson
+    InvalidAccessor
+    InvalidMaterialParam
+    ImageDecodeFailed
 }
 
 struct Options {
@@ -26,6 +35,10 @@ struct Options {
     clearcoat: Option<f64> = .None
     ior: Option<f64> = .None
     transmission: Option<f64> = .None
+}
+
+fn is_finite_f64(v: f64) -> bool {
+    !std.f64.is_nan(v) && !std.f64.is_infinite(v)
 }
 
 fn parse_args(args: [str]) -> Options fails { CookError } {
@@ -38,25 +51,33 @@ fn parse_args(args: [str]) -> Options fails { CookError } {
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
-        if a == "--in" && i + 1 < args.len() {
+        if a == "--in" {
+            if i + 1 >= args.len() { fail .BadArgs }
             in_path = args[i + 1].clone()
             i += 2
-        } else if a == "--out" && i + 1 < args.len() {
+        } else if a == "--out" {
+            if i + 1 >= args.len() { fail .BadArgs }
             out_path = args[i + 1].clone()
             i += 2
         } else if a == "--foliage" {
             foliage = true
             i += 1
-        } else if a == "--clearcoat" && i + 1 < args.len() {
-            let v = std.num.parse_f64(args[i + 1]) catch { _ => fail .BadArgs }
+        } else if a == "--clearcoat" {
+            if i + 1 >= args.len() { fail .BadArgs }
+            let v = std.num.parse_f64(args[i + 1]) catch { _ => fail .InvalidMaterialParam }
+            if !is_finite_f64(v) || v < 0.0 || v > 1.0 { fail .InvalidMaterialParam }
             clearcoat = .Some(v)
             i += 2
-        } else if a == "--ior" && i + 1 < args.len() {
-            let v = std.num.parse_f64(args[i + 1]) catch { _ => fail .BadArgs }
+        } else if a == "--ior" {
+            if i + 1 >= args.len() { fail .BadArgs }
+            let v = std.num.parse_f64(args[i + 1]) catch { _ => fail .InvalidMaterialParam }
+            if !is_finite_f64(v) || (v != 0.0 && v < 1.0) { fail .InvalidMaterialParam }
             ior = .Some(v)
             i += 2
-        } else if a == "--transmission" && i + 1 < args.len() {
-            let v = std.num.parse_f64(args[i + 1]) catch { _ => fail .BadArgs }
+        } else if a == "--transmission" {
+            if i + 1 >= args.len() { fail .BadArgs }
+            let v = std.num.parse_f64(args[i + 1]) catch { _ => fail .InvalidMaterialParam }
+            if !is_finite_f64(v) || v < 0.0 || v > 1.0 { fail .InvalidMaterialParam }
             transmission = .Some(v)
             i += 2
         } else if !a.starts_with("--") {
@@ -77,6 +98,10 @@ fn parse_args(args: [str]) -> Options fails { CookError } {
     Options { in_path, out_path, foliage, clearcoat, ior, transmission }
 }
 
+// ---------------------------------------------------------------------------
+// Helpers: JSON manipulation, PNG encoder, CRC32
+// ---------------------------------------------------------------------------
+
 fn str_lt(a: str, b: str) -> bool {
     let n = std.num.min(a.len(), b.len())
     for i in 0..n {
@@ -88,33 +113,10 @@ fn str_lt(a: str, b: str) -> bool {
 }
 
 fn jnum_f64(v: f64) -> std.json.Value {
-    let scaled = (v * 100000.0).to_i64()
-    if scaled == 0 { return .Number { value: std.json.Number { text: "0" } } }
-    let neg = scaled < 0
-    let abs_s = if neg { 0i64 - scaled } else { scaled }
-    let whole = abs_s / 100000
-    let frac = abs_s % 100000
-    let txt = if frac == 0 {
-        if neg { "-$whole" } else { "$whole" }
-    } else {
-        let fb = std.bytes.Bytes.new()
-        if neg { fb.push_byte(45u8) }
-        fb.push_i64(whole)
-        fb.push_byte(46u8)
-        let div = 10000i64
-        let rem = frac
-        for _ in 0..5 {
-            let d = rem / div
-            rem = rem % div
-            div = div / 10
-            fb.push_byte((48i64 + d).to_u8())
-        }
-        let s = fb.to_str() catch { std.Malformed { .. } => "0" }
-        let end = s.len()
-        while end > 0 && s.byte(end - 1) == 48u8 { end -= 1 }
-        s[0..end].clone()
-    }
-    .Number { value: std.json.Number { text: txt } }
+    let fv = if v == 0.0 { 0.0 } else { v }
+    let s = ""
+    std.text.push_f64_shortest(mut s, fv)
+    .Number { value: std.json.Number { text: s } }
 }
 
 fn jnum_u64(v: u64) -> std.json.Value {
@@ -125,7 +127,22 @@ fn jstr(s: str) -> std.json.Value {
     .Str { value: s.clone() }
 }
 
+fn mk_list(move v: Vec<std.json.Value>) -> std.json.Value {
+    .List { items: move v.items }
+}
+
+fn mk_obj(move k: Vec<str>, move v: Vec<std.json.Value>) -> std.json.Value {
+    .Object { keys: move k.items, values: move v.items }
+}
+
 fn obj_find(keys: [str], key: str) -> Option<u64> {
+    for i in 0..keys.len() {
+        if keys[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+fn obj_find_buf(keys: buf<str>, key: str) -> Option<u64> {
     for i in 0..keys.len() {
         if keys[i] == key { return .Some(i) }
     }
@@ -141,12 +158,16 @@ fn obj_set(mut keys: Vec<str>, mut vals: Vec<std.json.Value>, key: str, move val
     }
 }
 
-fn mk_list(move v: Vec<std.json.Value>) -> std.json.Value {
-    .List { items: move v.items }
+fn obj_u64(v: std.json.Value, key: str) -> Option<u64> {
+    let .Object { keys, values } = v else { return .None }
+    let .Some(i) = obj_find_buf(keys, key) else { return .None }
+    values[i].as_u64()
 }
 
-fn mk_obj(move k: Vec<str>, move v: Vec<std.json.Value>) -> std.json.Value {
-    .Object { keys: move k.items, values: move v.items }
+fn obj_str(v: std.json.Value, key: str) -> Option<str> {
+    let .Object { keys, values } = v else { return .None }
+    let .Some(i) = obj_find_buf(keys, key) else { return .None }
+    values[i].as_str()
 }
 
 fn ensure_extension_used(mut keys: Vec<str>, mut vals: Vec<std.json.Value>, ext_name: str) {
@@ -164,9 +185,7 @@ fn ensure_extension_used(mut keys: Vec<str>, mut vals: Vec<std.json.Value>, ext_
                     vals[idx] = mk_list(move next)
                 }
             }
-            _ => {
-                vals[idx] = mk_list([jstr(ext_name)])
-            }
+            _ => { vals[idx] = mk_list([jstr(ext_name)]) }
         }
     } else {
         keys.push("extensionsUsed")
@@ -175,7 +194,6 @@ fn ensure_extension_used(mut keys: Vec<str>, mut vals: Vec<std.json.Value>, ext_
 }
 
 fn is_foliage_name(name: str) -> bool {
-    // Simple lowercase ASCII check; never treat bark/trunk/wood materials as alpha-cutout foliage.
     let lb = std.bytes.Bytes.with_capacity(name.len())
     for i in 0..name.len() {
         let b = name.byte(i)
@@ -206,7 +224,6 @@ fn canonicalize_json(v: std.json.Value) -> std.json.Value {
             let n = keys.len()
             let order: Vec<u64> = []
             for i in 0..n { order.push(i) }
-            // Deterministic insertion sort by ASCII byte order (glTF objects are small).
             let i: u64 = 1
             while i < n {
                 let cur = order[i]
@@ -229,14 +246,61 @@ fn canonicalize_json(v: std.json.Value) -> std.json.Value {
     }
 }
 
-fn read_vec3_at(bin: [u8], offset: u64, stride: u64, i: u64) -> [f32; 3] fails { CookError } {
-    let at = offset + i * stride
-    if at + 12 > bin.len() { fail .InvalidGlb }
-    [
-        std.f32.from_bits(std.bytes.load_u32_le(bin, at)),
-        std.f32.from_bits(std.bytes.load_u32_le(bin, at + 4)),
-        std.f32.from_bits(std.bytes.load_u32_le(bin, at + 8)),
-    ]
+@overflow(wrap)
+fn crc32_ieee(data: [u8]) -> u32 {
+    let crc = 0xFFFFFFFFu32
+    for i in 0..data.len() {
+        crc = crc ^ data[i].to_u32()
+        for _ in 0..8 {
+            let mask = 0u32 - (crc & 1u32)
+            crc = (crc >> 1) ^ (0xEDB88320u32 & mask)
+        }
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+@overflow(wrap)
+fn sub_u8_wrap(a: u8, b: u8) -> u8 { a - b }
+
+fn push_png_chunk(mut out: std.bytes.Bytes, tag: [u8], payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    let body = std.bytes.Bytes.with_capacity(4 + payload.len())
+    body.push_bytes(tag)
+    body.push_bytes(payload)
+    let crc = crc32_ieee(body.view_of())
+    out.push_bytes(body.view_of())
+    out.push_u32_be(crc)
+}
+
+fn encode_png_rgba(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let stride = w * 4
+    let raw = std.bytes.Bytes.with_capacity(h * (stride + 1))
+    for y in 0..h {
+        raw.push_byte(1u8) // Sub filter
+        let row = y * stride
+        for x in 0..stride {
+            let cur = rgba[row + x]
+            let prev = if x >= 4 { rgba[row + x - 4] } else { 0u8 }
+            raw.push_byte(sub_u8_wrap(cur, prev))
+        }
+    }
+    let compressed = std.compress.deflate.deflate_zlib_level(raw.view_of(), 6u8)
+    let out = std.bytes.Bytes.with_capacity(compressed.len() + 64)
+    out.push_bytes([137u8, 80, 78, 71, 13, 10, 26, 10])
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(6u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    push_png_chunk(mut out, b"IHDR", ihdr.view_of())
+    push_png_chunk(mut out, b"IDAT", compressed)
+    push_png_chunk(mut out, b"IEND", b"")
+    std.bytes.Bytes.into_vec(move out)
 }
 
 fn push_f32_le(mut b: std.bytes.Bytes, v: f32) {
@@ -248,25 +312,6 @@ fn align4(mut b: std.bytes.Bytes, pad: u8) {
     while b.len() % 4 != 0 { b.push_byte(pad) }
 }
 
-fn obj_find_buf(keys: buf<str>, key: str) -> Option<u64> {
-    for i in 0..keys.len() {
-        if keys[i] == key { return .Some(i) }
-    }
-    .None
-}
-
-fn obj_u64(v: std.json.Value, key: str) -> Option<u64> {
-    let .Object { keys, values } = v else { return .None }
-    let .Some(i) = obj_find_buf(keys, key) else { return .None }
-    values[i].as_u64()
-}
-
-fn obj_str(v: std.json.Value, key: str) -> Option<str> {
-    let .Object { keys, values } = v else { return .None }
-    let .Some(i) = obj_find_buf(keys, key) else { return .None }
-    values[i].as_str()
-}
-
 fn hex_digest(bytes: [u8]) -> str fails { CookError } {
     let d = std.crypto.sha256(bytes)
     let out = std.bytes.Bytes.with_capacity(64)
@@ -275,6 +320,321 @@ fn hex_digest(bytes: [u8]) -> str fails { CookError } {
     }
     out.to_str() catch { std.Malformed { .. } => fail .InvalidGlb }
 }
+
+// ---------------------------------------------------------------------------
+// Strict Accessor & Interleaved BufferView Reading + Validation
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+struct AccSpan {
+    offset: u64
+    stride: u64
+    count: u64
+    comp_type: u64
+    elem_bytes: u64
+}
+
+fn component_bytes(comp_type: u64) -> u64 fails { CookError } {
+    if comp_type == 5120 || comp_type == 5121 { 1 }
+    else if comp_type == 5122 || comp_type == 5123 { 2 }
+    else if comp_type == 5125 || comp_type == 5126 { 4 }
+    else { fail .InvalidAccessor }
+}
+
+fn type_components(acc_type: str) -> u64 fails { CookError } {
+    if acc_type == "SCALAR" { 1 }
+    else if acc_type == "VEC2" { 2 }
+    else if acc_type == "VEC3" { 3 }
+    else if acc_type == "VEC4" { 4 }
+    else if acc_type == "MAT2" { 4 }
+    else if acc_type == "MAT3" { 9 }
+    else if acc_type == "MAT4" { 16 }
+    else { fail .InvalidAccessor }
+}
+
+fn checked_accessor_span(
+    accs: [std.json.Value]
+    bvs: [std.json.Value]
+    bin_len: u64
+    acc_idx: u64
+    expected_type: str
+    allowed_comp_a: u64
+    allowed_comp_b: u64
+    allowed_comp_c: u64
+) -> AccSpan fails { CookError } {
+    if acc_idx >= accs.len() { fail .InvalidAccessor }
+    let acc = accs[acc_idx]
+    let .Some(count) = obj_u64(acc, "count") else { fail .InvalidAccessor }
+    let .Some(comp_type) = obj_u64(acc, "componentType") else { fail .InvalidAccessor }
+    let .Some(acc_type) = obj_str(acc, "type") else { fail .InvalidAccessor }
+    if count == 0 { fail .InvalidAccessor }
+    if expected_type.len() > 0 && acc_type != expected_type { fail .InvalidAccessor }
+    if comp_type != allowed_comp_a && comp_type != allowed_comp_b && comp_type != allowed_comp_c {
+        fail .InvalidAccessor
+    }
+    let elem_bytes = component_bytes(comp_type)? * type_components(acc_type)?
+    let .Some(bv_idx) = obj_u64(acc, "bufferView") else { fail .InvalidAccessor }
+    if bv_idx >= bvs.len() { fail .InvalidAccessor }
+    let bv = bvs[bv_idx]
+    let buf_idx = obj_u64(bv, "buffer") ?? 0
+    if buf_idx != 0 { fail .InvalidAccessor }
+    let bv_off = obj_u64(bv, "byteOffset") ?? 0
+    let .Some(bv_len) = obj_u64(bv, "byteLength") else { fail .InvalidAccessor }
+    if bv_off > bin_len || bv_len > bin_len - bv_off { fail .InvalidAccessor }
+
+    let acc_off = obj_u64(acc, "byteOffset") ?? 0
+    if acc_off > bv_len { fail .InvalidAccessor }
+    let stride = obj_u64(bv, "byteStride") ?? elem_bytes
+    if stride < elem_bytes { fail .InvalidAccessor }
+
+    // Exact interleaved extent: (count - 1) * stride + elem_bytes (NOT count * stride!).
+    let rem = bv_len - acc_off
+    if count - 1 > (rem - elem_bytes) / stride {
+        fail .InvalidAccessor
+    }
+    AccSpan { offset: bv_off + acc_off, stride, count, comp_type, elem_bytes }
+}
+
+fn read_vec3_f32(bin: [u8], sp: AccSpan) -> Vec<[f32; 3]> fails { CookError } {
+    let out = Vec.with_capacity<[f32; 3]>(sp.count)
+    for i in 0..sp.count {
+        let at = sp.offset + i * sp.stride
+        if at + 12 > bin.len() { fail .InvalidAccessor }
+        out.push([
+            std.f32.from_bits(std.bytes.load_u32_le(bin, at)),
+            std.f32.from_bits(std.bytes.load_u32_le(bin, at + 4)),
+            std.f32.from_bits(std.bytes.load_u32_le(bin, at + 8)),
+        ])
+    }
+    out
+}
+
+fn read_vec2_f32(bin: [u8], sp: AccSpan) -> Vec<[f32; 2]> fails { CookError } {
+    let out = Vec.with_capacity<[f32; 2]>(sp.count)
+    for i in 0..sp.count {
+        let at = sp.offset + i * sp.stride
+        if at + 8 > bin.len() { fail .InvalidAccessor }
+        out.push([
+            std.f32.from_bits(std.bytes.load_u32_le(bin, at)),
+            std.f32.from_bits(std.bytes.load_u32_le(bin, at + 4)),
+        ])
+    }
+    out
+}
+
+fn read_vec4_f32(bin: [u8], sp: AccSpan) -> Vec<[f32; 4]> fails { CookError } {
+    let out = Vec.with_capacity<[f32; 4]>(sp.count)
+    for i in 0..sp.count {
+        let at = sp.offset + i * sp.stride
+        if at + 16 > bin.len() { fail .InvalidAccessor }
+        out.push([
+            std.f32.from_bits(std.bytes.load_u32_le(bin, at)),
+            std.f32.from_bits(std.bytes.load_u32_le(bin, at + 4)),
+            std.f32.from_bits(std.bytes.load_u32_le(bin, at + 8)),
+            std.f32.from_bits(std.bytes.load_u32_le(bin, at + 12)),
+        ])
+    }
+    out
+}
+
+fn read_indices_u32(bin: [u8], sp: AccSpan, max_vert: u64) -> Vec<u32> fails { CookError } {
+    let out = Vec.with_capacity<u32>(sp.count)
+    for i in 0..sp.count {
+        let at = sp.offset + i * sp.stride
+        let idx: u32 = if sp.comp_type == 5121 {
+            bin[at].to_u32()
+        } else if sp.comp_type == 5123 {
+            std.bytes.load_u16_le(bin, at).to_u32()
+        } else if sp.comp_type == 5125 {
+            std.bytes.load_u32_le(bin, at)
+        } else {
+            fail .InvalidAccessor
+        }
+        if idx.to_u64() >= max_vert { fail .InvalidAccessor }
+        out.push(idx)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Cavity AO Computation & UV Triangle Rasterization into ORM Red Channel
+// ---------------------------------------------------------------------------
+
+fn vsub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+fn vdot3(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+fn vlen3(a: [f32; 3]) -> f32 { std.f32.sqrt(vdot3(a, a)) }
+
+fn compute_vertex_ao(
+    positions: [[f32; 3]]
+    normals: [[f32; 3]]
+    indices: [u32]
+    colors: [[f32; 4]]
+) -> Vec<f32> {
+    let n = positions.len()
+    // Prefer authored vertex cavity AO in COLOR_0.g when it varies meaningfully.
+    if colors.len() == n {
+        let lo = 1.0f32
+        let hi = 0.0f32
+        for c in colors {
+            if c[1] < lo { lo = c[1] }
+            if c[1] > hi { hi = c[1] }
+        }
+        if hi - lo > 0.02 {
+            let out = Vec.with_capacity<f32>(n)
+            for c in colors {
+                let g = if c[1] < 0.25 { 0.25f32 } else if c[1] > 1.0 { 1.0f32 } else { c[1] }
+                out.push(g)
+            }
+            return out
+        }
+    }
+
+    // Otherwise compute real geometric curvature/concavity + vertical ground AO.
+    let min_y = 1.0e9f32
+    let max_y = -1.0e9f32
+    for p in positions {
+        if p[1] < min_y { min_y = p[1] }
+        if p[1] > max_y { max_y = p[1] }
+    }
+    let span_y = std.f32.max(max_y - min_y, 0.05)
+
+    let occ_sum = Vec.filled<f32>(n, 0.0f32)
+    let occ_cnt = Vec.filled<f32>(n, 0.0f32)
+    let tris = indices.len() / 3
+    for t in 0..tris {
+        let i0 = indices[t * 3].to_u64()
+        let i1 = indices[t * 3 + 1].to_u64()
+        let i2 = indices[t * 3 + 2].to_u64()
+        let vs = [i0, i1, i2]
+        for a_k in 0..3 {
+            let va = vs[a_k]
+            let vb = vs[(a_k + 1) % 3]
+            let vc = vs[(a_k + 2) % 3]
+            let na = normals[va]
+            let pa = positions[va]
+            let e1 = vsub3(positions[vb], pa)
+            let e2 = vsub3(positions[vc], pa)
+            let l1 = vlen3(e1)
+            let l2 = vlen3(e2)
+            // Positive dot(edge_dir, normal) means neighbor rises above tangent plane -> concave crease!
+            let c1 = if l1 > 1.0e-5 { std.f32.max(0.0, vdot3(e1, na) / l1) } else { 0.0 }
+            let c2 = if l2 > 1.0e-5 { std.f32.max(0.0, vdot3(e2, na) / l2) } else { 0.0 }
+            occ_sum[va] += (c1 + c2) * 0.5
+            occ_cnt[va] += 1.0
+        }
+    }
+
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let cavity = if occ_cnt[i] > 0.0 { occ_sum[i] / occ_cnt[i] } else { 0.0 }
+        let h_norm = std.f32.clamp((positions[i][1] - min_y) / span_y, 0.0, 1.0)
+        // Blend geometric concavity with subtle lower-half ambient occlusion.
+        let ao = 1.0 - cavity * 1.45 - (1.0 - h_norm) * 0.28
+        out.push(std.f32.clamp(ao, 0.30, 1.0))
+    }
+    out
+}
+
+fn wrap_uv(v: f32) -> f32 {
+    let f = v - std.f32.floor(v)
+    if f < 0.0 { f + 1.0 } else { f }
+}
+
+fn rasterize_ao_to_orm(
+    w: u32
+    h: u32
+    mut rgba: Vec<u8>
+    uvs_list: [Vec<[f32; 2]>]
+    aos_list: [Vec<f32>]
+    idxs_list: [Vec<u32>]
+) {
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let n_px = w.to_u64() * h.to_u64()
+    let ao_sum = Vec.filled<f32>(n_px, 0.0f32)
+    let ao_cnt = Vec.filled<u32>(n_px, 0u32)
+
+    for pi in 0..uvs_list.len() {
+        let uvs = uvs_list[pi]
+        let aos = aos_list[pi]
+        let idxs = idxs_list[pi]
+        let tris = idxs.len() / 3
+        for t in 0..tris {
+            let i0 = idxs[t * 3].to_u64()
+            let i1 = idxs[t * 3 + 1].to_u64()
+            let i2 = idxs[t * 3 + 2].to_u64()
+            if i0 >= uvs.len() || i1 >= uvs.len() || i2 >= uvs.len() { continue }
+            let x0 = wrap_uv(uvs[i0][0]) * (wf - 1.0)
+            let y0 = (1.0 - wrap_uv(uvs[i0][1])) * (hf - 1.0)
+            let x1 = wrap_uv(uvs[i1][0]) * (wf - 1.0)
+            let y1 = (1.0 - wrap_uv(uvs[i1][1])) * (hf - 1.0)
+            let x2 = wrap_uv(uvs[i2][0]) * (wf - 1.0)
+            let y2 = (1.0 - wrap_uv(uvs[i2][1])) * (hf - 1.0)
+            // Skip seam-wrapping stretched triangles.
+            if std.f32.abs(x1 - x0) > wf * 0.5 || std.f32.abs(x2 - x0) > wf * 0.5
+                || std.f32.abs(y1 - y0) > hf * 0.5 || std.f32.abs(y2 - y0) > hf * 0.5 {
+                continue
+            }
+            let min_x = std.num.max(0i32, std.f32.floor(std.f32.min(x0, std.f32.min(x1, x2))).to_i32())
+            let max_x = std.num.min(w.to_i32() - 1, std.f32.ceil(std.f32.max(x0, std.f32.max(x1, x2))).to_i32())
+            let min_y = std.num.max(0i32, std.f32.floor(std.f32.min(y0, std.f32.min(y1, y2))).to_i32())
+            let max_y = std.num.min(h.to_i32() - 1, std.f32.ceil(std.f32.max(y0, std.f32.max(y1, y2))).to_i32())
+            let denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+            if std.f32.abs(denom) < 1.0e-5 { continue }
+            let inv_d = 1.0 / denom
+            let a0 = aos[i0]
+            let a1 = aos[i1]
+            let a2 = aos[i2]
+            for py in min_y..=max_y {
+                let pfy = py.to_f32() + 0.5
+                for px in min_x..=max_x {
+                    let pfx = px.to_f32() + 0.5
+                    let b0 = ((y1 - y2) * (pfx - x2) + (x2 - x1) * (pfy - y2)) * inv_d
+                    let b1 = ((y2 - y0) * (pfx - x2) + (x0 - x2) * (pfy - y2)) * inv_d
+                    let b2 = 1.0 - b0 - b1
+                    if b0 >= -0.01 && b1 >= -0.01 && b2 >= -0.01 {
+                        let ao_val = std.f32.clamp(a0 * b0 + a1 * b1 + a2 * b2, 0.25, 1.0)
+                        let idx = (py.to_u64() * w.to_u64() + px.to_u64())
+                        ao_sum[idx] += ao_val
+                        ao_cnt[idx] += 1
+                    }
+                }
+            }
+        }
+    }
+
+    // Compute mean baked AO for unfilled gutter texels so islands never bleed black or flat 255.
+    let g_sum = 0.0f32
+    let g_cnt: u64 = 0
+    for i in 0..n_px {
+        if ao_cnt[i] > 0 {
+            g_sum += ao_sum[i] / ao_cnt[i].to_f32()
+            g_cnt += 1
+        }
+    }
+    let fallback_ao = if g_cnt > 0 { std.f32.clamp(g_sum / g_cnt.to_f32(), 0.35, 0.95) } else { 0.85 }
+
+    // Write ONLY the R channel; preserve G (roughness), B (metallic), and A verbatim!
+    for i in 0..n_px {
+        let ao_f = if ao_cnt[i] > 0 {
+            std.f32.clamp(ao_sum[i] / ao_cnt[i].to_f32(), 0.25, 1.0)
+        } else {
+            fallback_ao
+        }
+        rgba[i * 4] = (ao_f * 255.0 + 0.5).to_u8()
+    }
+}
+
+struct PrimGeomCache {
+    material_index: Option<u64>
+    uvs: Vec<[f32; 2]>
+    aos: Vec<f32>
+    indices: Vec<u32>
+}
+
+// ---------------------------------------------------------------------------
+// Core Cook Pipeline
+// ---------------------------------------------------------------------------
 
 fn cook(opts: Options) needs { std.sys.Fs, std.sys.Stdio } fails { CookError } {
     let raw = std.sys.Fs.read(opts.in_path) catch { _ => fail .IoFailure }
@@ -294,8 +654,7 @@ fn cook(opts: Options) needs { std.sys.Fs, std.sys.Stdio } fails { CookError } {
     while trim_end > 20 && (raw[trim_end - 1] == 32u8 || raw[trim_end - 1] == 0u8) {
         trim_end -= 1
     }
-    let json_slice = raw[20..trim_end]
-    let doc = std.json.Value.parse_bytes(json_slice) catch { _ => fail .InvalidJson }
+    let doc = std.json.Value.parse_bytes(raw[20..trim_end]) catch { _ => fail .InvalidJson }
 
     let bin = std.bytes.Bytes.new()
     if json_end < raw.len() {
@@ -307,16 +666,12 @@ fn cook(opts: Options) needs { std.sys.Fs, std.sys.Stdio } fails { CookError } {
         }
         bin.push_bytes(raw[json_end + 8..json_end + 8 + blen])
     }
+    let orig_bin_bytes: Vec<u8> = bin.view_of().to_vec()
 
     let .Object { keys, values } = move doc else { fail .InvalidJson }
-    let root_keys: Vec<str> = []
-    let root_vals: Vec<std.json.Value> = []
-    for i in 0..keys.len() {
-        root_keys.push(keys[i].clone())
-        root_vals.push(values[i].clone())
-    }
+    let root_keys: Vec<str> = [keys[i].clone() for i in 0..keys.len()]
+    let root_vals: Vec<std.json.Value> = [values[i].clone() for i in 0..values.len()]
 
-    // Track bufferViews & accessors for tangent generation if needed.
     let bvs: Vec<std.json.Value> = []
     if obj_find(root_keys, "bufferViews") is .Some(i) {
         if root_vals[i] is .List { items } {
@@ -329,168 +684,296 @@ fn cook(opts: Options) needs { std.sys.Fs, std.sys.Stdio } fails { CookError } {
             for j in 0..items.len() { accs.push(items[j].clone()) }
         }
     }
+    let images: Vec<std.json.Value> = []
+    if obj_find(root_keys, "images") is .Some(i) {
+        if root_vals[i] is .List { items } {
+            for j in 0..items.len() { images.push(items[j].clone()) }
+        }
+    }
+    let textures: Vec<std.json.Value> = []
+    if obj_find(root_keys, "textures") is .Some(i) {
+        if root_vals[i] is .List { items } {
+            for j in 0..items.len() { textures.push(items[j].clone()) }
+        }
+    }
+
+    // Validate all images referencing bufferViews upfront.
+    for im in images {
+        if obj_u64(im, "bufferView") is .Some(bvi) {
+            if bvi >= bvs.len() { fail .InvalidAccessor }
+            let bv = bvs[bvi]
+            let off = obj_u64(bv, "byteOffset") ?? 0
+            let .Some(blen) = obj_u64(bv, "byteLength") else { fail .InvalidAccessor }
+            if off > orig_bin_bytes.len() || blen > orig_bin_bytes.len() - off { fail .InvalidAccessor }
+        }
+    }
 
     let tri_total: u64 = 0
     let mesh_count: u64 = 0
     let added_tangents: u64 = 0
+    let baked_ao_maps: u64 = 0
+    let prim_caches: Vec<PrimGeomCache> = []
 
-    // Inspect meshes, count triangles, and synthesize deterministic orthogonal TANGENT if missing.
-    if obj_find(root_keys, "meshes") is .Some(mi) {
-        if root_vals[mi] is .List { items } {
-            let new_meshes: Vec<std.json.Value> = []
-            mesh_count = items.len()
-            for m_i in 0..items.len() {
-                let .Object { keys: mk, values: mv } = items[m_i] else { fail .InvalidJson }
-                let mkeys: Vec<str> = [mk[k].clone() for k in 0..mk.len()]
-                let mvals: Vec<std.json.Value> = [mv[k].clone() for k in 0..mv.len()]
-                if obj_find(mkeys, "primitives") is .Some(pi) {
-                    if mvals[pi] is .List { items: pitems } {
-                        let new_prims: Vec<std.json.Value> = []
-                        for p_i in 0..pitems.len() {
-                            let .Object { keys: pk, values: pv } = pitems[p_i] else { fail .InvalidJson }
-                            let pkeys: Vec<str> = [pk[k].clone() for k in 0..pk.len()]
-                            let pvals: Vec<std.json.Value> = [pv[k].clone() for k in 0..pv.len()]
+    // 1. Validate ALL meshes/primitives/accessors upfront and generate MikkTSpace tangents if missing.
+    let .Some(mi) = obj_find(root_keys, "meshes") else { fail .InvalidGlb }
+    let .List { items: mesh_items } = root_vals[mi] else { fail .InvalidJson }
+    mesh_count = mesh_items.len()
+    if mesh_count == 0 { fail .InvalidGlb }
 
-                            let .Some(ai) = obj_find(pkeys, "attributes") else { fail .InvalidGlb }
-                            let .Object { keys: ak, values: av } = pvals[ai] else { fail .InvalidGlb }
-                            let akeys: Vec<str> = [ak[k].clone() for k in 0..ak.len()]
-                            let avals: Vec<std.json.Value> = [av[k].clone() for k in 0..av.len()]
-                            if obj_find(akeys, "POSITION").is_none() { fail .InvalidGlb }
+    let new_meshes: Vec<std.json.Value> = []
+    for m_i in 0..mesh_items.len() {
+        let .Object { keys: mk, values: mv } = mesh_items[m_i] else { fail .InvalidJson }
+        let mkeys: Vec<str> = [mk[k].clone() for k in 0..mk.len()]
+        let mvals: Vec<std.json.Value> = [mv[k].clone() for k in 0..mv.len()]
+        let .Some(pi) = obj_find(mkeys, "primitives") else { fail .InvalidGlb }
+        let .List { items: pitems } = mvals[pi] else { fail .InvalidJson }
+        let new_prims: Vec<std.json.Value> = []
 
-                            // Count triangles.
-                            if obj_find(pkeys, "indices") is .Some(ii) {
-                                if pvals[ii].as_u64() is .Some(idx_acc) && idx_acc < accs.len() {
-                                    if obj_u64(accs[idx_acc], "count") is .Some(c) {
-                                        tri_total += c / 3
-                                    }
-                                }
-                            } else if obj_find(akeys, "POSITION") is .Some(pos_i) {
-                                if avals[pos_i].as_u64() is .Some(pos_acc) && pos_acc < accs.len() {
-                                    if obj_u64(accs[pos_acc], "count") is .Some(c) {
-                                        tri_total += c / 3
-                                    }
-                                }
-                            }
+        for p_i in 0..pitems.len() {
+            let .Object { keys: pk, values: pv } = pitems[p_i] else { fail .InvalidJson }
+            let pkeys: Vec<str> = [pk[k].clone() for k in 0..pk.len()]
+            let pvals: Vec<std.json.Value> = [pv[k].clone() for k in 0..pv.len()]
 
-                            // Add deterministic orthogonal TANGENT if missing and NORMAL is present.
-                            if obj_find(akeys, "TANGENT").is_none() {
-                                if obj_find(akeys, "NORMAL") is .Some(ni) {
-                                    if avals[ni].as_u64() is .Some(n_acc_i) && n_acc_i < accs.len() {
-                                        let n_acc = accs[n_acc_i]
-                                        let .Some(n_bv_i) = obj_u64(n_acc, "bufferView") else { fail .InvalidGlb }
-                                        let .Some(n_count) = obj_u64(n_acc, "count") else { fail .InvalidGlb }
-                                        let n_off = obj_u64(n_acc, "byteOffset") ?? 0
-                                        if n_bv_i >= bvs.len() { fail .InvalidGlb }
-                                        let bv = bvs[n_bv_i]
-                                        let bv_off = obj_u64(bv, "byteOffset") ?? 0
-                                        let stride = obj_u64(bv, "byteStride") ?? 12
-                                        align4(mut bin, 0u8)
-                                        let t_off = bin.len()
-                                        let n_byte_len = n_count * stride
-                                        let n_slice = bin.view_of()
-                                        let n_buf: Vec<u8> = n_slice[bv_off + n_off..bv_off + n_off + n_byte_len].to_vec()
-                                        for vi in 0..n_count {
-                                            let nv = read_vec3_at(n_buf, 0, stride, vi)?
-                                            let nx = nv[0]
-                                            let ny = nv[1]
-                                            let nz = nv[2]
-                                            let ax = if std.f32.abs(ny) < 0.99 { 0.0f32 } else { 0.0f32 }
-                                            let ay = if std.f32.abs(ny) < 0.99 { 1.0f32 } else { 0.0f32 }
-                                            let az = if std.f32.abs(ny) < 0.99 { 0.0f32 } else { 1.0f32 }
-                                            // cross(axis, normal)
-                                            let tx = ay * nz - az * ny
-                                            let ty = az * nx - ax * nz
-                                            let tz = ax * ny - ay * nx
-                                            let tl = std.f32.sqrt(tx * tx + ty * ty + tz * tz)
-                                            if tl > 1.0e-6 {
-                                                push_f32_le(mut bin, tx / tl)
-                                                push_f32_le(mut bin, ty / tl)
-                                                push_f32_le(mut bin, tz / tl)
-                                            } else {
-                                                push_f32_le(mut bin, 1.0)
-                                                push_f32_le(mut bin, 0.0)
-                                                push_f32_le(mut bin, 0.0)
-                                            }
-                                            push_f32_le(mut bin, 1.0)
-                                        }
-                                        let t_len = bin.len() - t_off
-                                        let new_bv_i = bvs.len()
-                                        bvs.push(mk_obj(
-                                            ["buffer", "byteLength", "byteOffset", "target"],
-                                            [jnum_u64(0), jnum_u64(t_len), jnum_u64(t_off), jnum_u64(34962)]
-                                        ))
-                                        let new_acc_i = accs.len()
-                                        accs.push(mk_obj(
-                                            ["bufferView", "componentType", "count", "type"],
-                                            [jnum_u64(new_bv_i), jnum_u64(5126), jnum_u64(n_count), jstr("VEC4")]
-                                        ))
-                                        obj_set(mut akeys, mut avals, "TANGENT", jnum_u64(new_acc_i))
-                                        added_tangents += 1
-                                    }
-                                }
-                            }
+            let .Some(ai) = obj_find(pkeys, "attributes") else { fail .InvalidGlb }
+            let .Object { keys: ak, values: av } = pvals[ai] else { fail .InvalidGlb }
+            let akeys: Vec<str> = [ak[k].clone() for k in 0..ak.len()]
+            let avals: Vec<std.json.Value> = [av[k].clone() for k in 0..av.len()]
 
-                            obj_set(mut pkeys, mut pvals, "attributes", mk_obj(move akeys, move avals))
-                            new_prims.push(mk_obj(move pkeys, move pvals))
+            // Validate every attribute accessor exists and has valid interleaved extent.
+            for k_i in 0..akeys.len() {
+                let .Some(a_idx) = avals[k_i].as_u64() else { fail .InvalidAccessor }
+                if a_idx >= accs.len() { fail .InvalidAccessor }
+                let comp = obj_u64(accs[a_idx], "componentType") ?? 0
+                let _ = component_bytes(comp)?
+                let _ = checked_accessor_span(accs, bvs, orig_bin_bytes.len(), a_idx, "", comp, comp, comp)?
+            }
+
+            let .Some(pos_ai) = obj_find(akeys, "POSITION") else { fail .InvalidGlb }
+            let .Some(pos_acc_i) = avals[pos_ai].as_u64() else { fail .InvalidAccessor }
+            let pos_sp = checked_accessor_span(accs, bvs, orig_bin_bytes.len(), pos_acc_i, "VEC3", 5126, 5126, 5126)?
+            let positions = read_vec3_f32(orig_bin_bytes, pos_sp)?
+            let vcount = positions.len()
+
+            let normals: Vec<[f32; 3]> = []
+            if obj_find(akeys, "NORMAL") is .Some(ni) {
+                let .Some(n_acc_i) = avals[ni].as_u64() else { fail .InvalidAccessor }
+                let n_sp = checked_accessor_span(accs, bvs, orig_bin_bytes.len(), n_acc_i, "VEC3", 5126, 5126, 5126)?
+                if n_sp.count != vcount { fail .InvalidAccessor }
+                normals = read_vec3_f32(orig_bin_bytes, n_sp)?
+            }
+
+            let uvs: Vec<[f32; 2]> = []
+            if obj_find(akeys, "TEXCOORD_0") is .Some(ti) {
+                let .Some(t_acc_i) = avals[ti].as_u64() else { fail .InvalidAccessor }
+                let t_sp = checked_accessor_span(accs, bvs, orig_bin_bytes.len(), t_acc_i, "VEC2", 5126, 5126, 5126)?
+                if t_sp.count != vcount { fail .InvalidAccessor }
+                uvs = read_vec2_f32(orig_bin_bytes, t_sp)?
+            }
+
+            let colors: Vec<[f32; 4]> = []
+            if obj_find(akeys, "COLOR_0") is .Some(ci) {
+                let .Some(c_acc_i) = avals[ci].as_u64() else { fail .InvalidAccessor }
+                let c_comp = obj_u64(accs[c_acc_i], "componentType") ?? 0
+                let c_type = obj_str(accs[c_acc_i], "type") ?? ""
+                if c_comp == 5126 && c_type == "VEC4" {
+                    let c_sp = checked_accessor_span(accs, bvs, orig_bin_bytes.len(), c_acc_i, "VEC4", 5126, 5126, 5126)?
+                    if c_sp.count != vcount { fail .InvalidAccessor }
+                    colors = read_vec4_f32(orig_bin_bytes, c_sp)?
+                }
+            }
+
+            let indices: Vec<u32> = if obj_find(pkeys, "indices") is .Some(ii) {
+                let .Some(idx_acc_i) = pvals[ii].as_u64() else { fail .InvalidAccessor }
+                let idx_sp = checked_accessor_span(accs, bvs, orig_bin_bytes.len(), idx_acc_i, "SCALAR", 5121, 5123, 5125)?
+                read_indices_u32(orig_bin_bytes, idx_sp, vcount)?
+            } else {
+                [k.to_u32() for k in 0..vcount]
+            }
+            if indices.is_empty() || indices.len() % 3 != 0 { fail .InvalidAccessor }
+            tri_total += indices.len() / 3
+
+            // Cache primitive geometry for real cavity AO baking into ORM textures.
+            let mat_idx_opt: Option<u64> = if obj_find(pkeys, "material") is .Some(p_mi) {
+                pvals[p_mi].as_u64()
+            } else {
+                .None
+            }
+            if !uvs.is_empty() && !normals.is_empty() {
+                let vert_ao = compute_vertex_ao(positions, normals, indices, colors)
+                prim_caches.push(PrimGeomCache {
+                    material_index: mat_idx_opt
+                    uvs: [uvs[u] for u in 0..uvs.len()]
+                    aos: vert_ao
+                    indices: [indices[u] for u in 0..indices.len()]
+                })
+            }
+
+            // Generate UV-aware MikkTSpace TANGENT (VEC4, ±1.0 handedness) when missing.
+            if obj_find(akeys, "TANGENT").is_none() && !normals.is_empty() {
+                let tangents = Vec.filled<[f32; 4]>(vcount, [0.0f32, 0.0, 0.0, 1.0])
+                let has_tan = Vec.filled<bool>(vcount, false)
+
+                if !uvs.is_empty() {
+                    let flipped_uvs: Vec<[f32; 2]> = [[uv[0], 1.0 - uv[1]] for uv in uvs]
+                    let frames = compute_mikktspace_tangents(positions, normals, flipped_uvs, indices)
+                    for vi in 0..vcount {
+                        if frames[vi] is .Some(ts) {
+                            tangents[vi] = [ts.x, ts.y, ts.z, ts.w]
+                            has_tan[vi] = true
                         }
-                        obj_set(mut mkeys, mut mvals, "primitives", mk_list(move new_prims))
                     }
                 }
-                new_meshes.push(mk_obj(move mkeys, move mvals))
+
+                // Deterministic orthogonal fallback only for vertices without valid UV frame.
+                for vi in 0..vcount {
+                    if !has_tan[vi] {
+                        let nv = normals[vi]
+                        let nx = nv[0]
+                        let ny = nv[1]
+                        let nz = nv[2]
+                        let ax = 0.0f32
+                        let ay = if std.f32.abs(ny) < 0.99 { 1.0f32 } else { 0.0f32 }
+                        let az = if std.f32.abs(ny) < 0.99 { 0.0f32 } else { 1.0f32 }
+                        let tx = ay * nz - az * ny
+                        let ty = az * nx - ax * nz
+                        let tz = ax * ny - ay * nx
+                        let tl = std.f32.sqrt(tx * tx + ty * ty + tz * tz)
+                        if tl > 1.0e-6 {
+                            tangents[vi] = [tx / tl, ty / tl, tz / tl, 1.0]
+                        } else {
+                            tangents[vi] = [1.0, 0.0, 0.0, 1.0]
+                        }
+                    }
+                }
+
+                align4(mut bin, 0u8)
+                let t_off = bin.len()
+                for t in tangents {
+                    push_f32_le(mut bin, t[0])
+                    push_f32_le(mut bin, t[1])
+                    push_f32_le(mut bin, t[2])
+                    push_f32_le(mut bin, t[3])
+                }
+                let t_len = bin.len() - t_off
+                let new_bv_i = bvs.len()
+                bvs.push(mk_obj(
+                    ["buffer", "byteLength", "byteOffset", "target"],
+                    [jnum_u64(0), jnum_u64(t_len), jnum_u64(t_off), jnum_u64(34962)]
+                ))
+                let new_acc_i = accs.len()
+                accs.push(mk_obj(
+                    ["bufferView", "componentType", "count", "type"],
+                    [jnum_u64(new_bv_i), jnum_u64(5126), jnum_u64(vcount), jstr("VEC4")]
+                ))
+                obj_set(mut akeys, mut avals, "TANGENT", jnum_u64(new_acc_i))
+                added_tangents += 1
             }
-            obj_set(mut root_keys, mut root_vals, "meshes", mk_list(move new_meshes))
+
+            obj_set(mut pkeys, mut pvals, "attributes", mk_obj(move akeys, move avals))
+            new_prims.push(mk_obj(move pkeys, move pvals))
         }
+        obj_set(mut mkeys, mut mvals, "primitives", mk_list(move new_prims))
+        new_meshes.push(mk_obj(move mkeys, move mvals))
     }
+    if tri_total == 0 { fail .InvalidGlb }
+    obj_set(mut root_keys, mut root_vals, "meshes", mk_list(move new_meshes))
 
-    if mesh_count == 0 || tri_total == 0 { fail .InvalidGlb }
-
-    // Write back updated bufferViews, accessors, and buffers[0].byteLength.
-    if added_tangents > 0 {
-        obj_set(mut root_keys, mut root_vals, "bufferViews", mk_list(move bvs))
-        obj_set(mut root_keys, mut root_vals, "accessors", mk_list(move accs))
-    }
-    align4(mut bin, 0u8)
-    let bin_len = bin.len()
-    if obj_find(root_keys, "buffers") is .Some(bi) && bin_len > 0 {
-        if root_vals[bi] is .List { items } && items.len() > 0 {
-            if items[0] is .Object { keys: bk, values: bv } {
-                let bkeys: Vec<str> = [bk[k].clone() for k in 0..bk.len()]
-                let bvals: Vec<std.json.Value> = [bv[k].clone() for k in 0..bv.len()]
-                obj_set(mut bkeys, mut bvals, "byteLength", jnum_u64(bin_len))
-                let nb: Vec<std.json.Value> = [mk_obj(move bkeys, move bvals)]
-                for k in 1..items.len() { nb.push(items[k].clone()) }
-                root_vals[bi] = mk_list(move nb)
-            }
-        }
-    }
-
-    // Upgrade materials (--foliage, --clearcoat, --ior, --transmission).
+    // 2. Upgrade materials (--foliage, --clearcoat/--ior/--transmission) and bake real cavity AO into flat ORM maps.
     let mat_count: u64 = 0
     let used_clearcoat = false
     let used_ior = false
     let used_transmission = false
+    let baked_images: Vec<u64> = []
+
     if obj_find(root_keys, "materials") is .Some(mati) {
-        if root_vals[mati] is .List { items } {
-            mat_count = items.len()
+        if root_vals[mati] is .List { items: mat_items } {
+            mat_count = mat_items.len()
             let new_mats: Vec<std.json.Value> = []
-            for m_i in 0..items.len() {
-                let .Object { keys: mk, values: mv } = items[m_i] else { fail .InvalidJson }
+            for m_i in 0..mat_items.len() {
+                let .Object { keys: mk, values: mv } = mat_items[m_i] else { fail .InvalidJson }
                 let mkeys: Vec<str> = [mk[k].clone() for k in 0..mk.len()]
                 let mvals: Vec<std.json.Value> = [mv[k].clone() for k in 0..mv.len()]
-                let mname = if obj_find(mkeys, "name") is .Some(ni) {
-                    mvals[ni].as_str() ?? ""
-                } else {
-                    ""
-                }
-                let is_mask = if obj_find(mkeys, "alphaMode") is .Some(ai) {
-                    (mvals[ai].as_str() ?? "") == "MASK"
-                } else {
-                    false
-                }
+                let mname = if obj_find(mkeys, "name") is .Some(ni) { mvals[ni].as_str() ?? "" } else { "" }
+                let is_mask = if obj_find(mkeys, "alphaMode") is .Some(ai) { (mvals[ai].as_str() ?? "") == "MASK" } else { false }
+
                 if opts.foliage && (is_foliage_name(mname) || is_mask) {
                     obj_set(mut mkeys, mut mvals, "alphaMode", jstr("MASK"))
                     obj_set(mut mkeys, mut mvals, "alphaCutoff", jnum_f64(0.5))
                     obj_set(mut mkeys, mut mvals, "doubleSided", .Bool { value: true })
+                }
+
+                // Real cavity AO baking: if material has metallicRoughnessTexture whose R channel is constant (e.g. 255).
+                let mr_tex_opt: Option<u64> = if obj_find(mkeys, "pbrMetallicRoughness") is .Some(pbr_i) {
+                    if mvals[pbr_i] is .Object { keys: pk, values: pv } {
+                        if obj_find_buf(pk, "metallicRoughnessTexture") is .Some(mrt_i) {
+                            obj_u64(pv[mrt_i], "index")
+                        } else {
+                            .None
+                        }
+                    } else { .None }
+                } else { .None }
+
+                if mr_tex_opt is .Some(tex_idx) && tex_idx < textures.len() {
+                    if obj_u64(textures[tex_idx], "source") is .Some(img_idx) && img_idx < images.len() {
+                        let already_baked = false
+                        for bi in baked_images { if bi == img_idx { already_baked = true } }
+                        if !already_baked {
+                            if obj_u64(images[img_idx], "bufferView") is .Some(bv_idx) && bv_idx < bvs.len() {
+                                let bv = bvs[bv_idx]
+                                let off = obj_u64(bv, "byteOffset") ?? 0
+                                let blen = obj_u64(bv, "byteLength") ?? 0
+                                if off <= orig_bin_bytes.len() && blen <= orig_bin_bytes.len() - off && blen > 0 {
+                                    let png_slice = orig_bin_bytes[off..off + blen]
+                                    let dec = decode_png_rgba8(png_slice)?
+                                    let px_count = dec.w.to_u64() * dec.h.to_u64()
+                                    if px_count > 0 && dec.pixels.len() == px_count * 4 {
+                                        let r0 = dec.pixels[0]
+                                        let r_const = for p_k in 1..px_count {
+                                            if dec.pixels[p_k * 4] != r0 { break false }
+                                        } else {
+                                            true
+                                        }
+                                        if r_const {
+                                            let uvs_l: Vec<Vec<[f32; 2]>> = []
+                                            let aos_l: Vec<Vec<f32>> = []
+                                            let idxs_l: Vec<Vec<u32>> = []
+                                            for pc in prim_caches {
+                                                if pc.material_index == .Some(m_i) {
+                                                    uvs_l.push([pc.uvs[u] for u in 0..pc.uvs.len()])
+                                                    aos_l.push([pc.aos[u] for u in 0..pc.aos.len()])
+                                                    idxs_l.push([pc.indices[u] for u in 0..pc.indices.len()])
+                                                }
+                                            }
+                                            if !uvs_l.is_empty() {
+                                                let mod_px = dec.pixels.clone()
+                                                rasterize_ao_to_orm(dec.w, dec.h, mut mod_px, uvs_l, aos_l, idxs_l)
+                                                let new_png = encode_png_rgba(dec.w, dec.h, mod_px)
+                                                align4(mut bin, 0u8)
+                                                let n_off = bin.len()
+                                                bin.push_bytes(new_png)
+                                                let n_len = new_png.len()
+                                                align4(mut bin, 0u8)
+                                                let new_bv_i = bvs.len()
+                                                bvs.push(mk_obj(
+                                                    ["buffer", "byteLength", "byteOffset"],
+                                                    [jnum_u64(0), jnum_u64(n_len), jnum_u64(n_off)]
+                                                ))
+                                                let .Object { keys: ik, values: iv } = images[img_idx] else { fail .InvalidJson }
+                                                let ikeys: Vec<str> = [ik[k].clone() for k in 0..ik.len()]
+                                                let ivals: Vec<std.json.Value> = [iv[k].clone() for k in 0..iv.len()]
+                                                obj_set(mut ikeys, mut ivals, "bufferView", jnum_u64(new_bv_i))
+                                                obj_set(mut ikeys, mut ivals, "mimeType", jstr("image/png"))
+                                                images[img_idx] = mk_obj(move ikeys, move ivals)
+                                                obj_set(mut mkeys, mut mvals, "occlusionTexture", mk_obj(["index", "strength"], [jnum_u64(tex_idx), jnum_u64(1)]))
+                                                baked_images.push(img_idx)
+                                                baked_ao_maps += 1
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // Optional KHR_materials_* extensions (placed in extensionsUsed, never extensionsRequired).
@@ -528,7 +1011,30 @@ fn cook(opts: Options) needs { std.sys.Fs, std.sys.Stdio } fails { CookError } {
     if used_ior { ensure_extension_used(mut root_keys, mut root_vals, "KHR_materials_ior") }
     if used_transmission { ensure_extension_used(mut root_keys, mut root_vals, "KHR_materials_transmission") }
 
-    // Canonicalize JSON keys recursively for byte-identical determinism.
+    if added_tangents > 0 || baked_ao_maps > 0 {
+        obj_set(mut root_keys, mut root_vals, "bufferViews", mk_list(move bvs))
+        obj_set(mut root_keys, mut root_vals, "accessors", mk_list(move accs))
+        if baked_ao_maps > 0 {
+            obj_set(mut root_keys, mut root_vals, "images", mk_list(move images))
+        }
+    }
+
+    align4(mut bin, 0u8)
+    let bin_len = bin.len()
+    if obj_find(root_keys, "buffers") is .Some(bi) && bin_len > 0 {
+        if root_vals[bi] is .List { items } && items.len() > 0 {
+            if items[0] is .Object { keys: bk, values: bv } {
+                let bkeys: Vec<str> = [bk[k].clone() for k in 0..bk.len()]
+                let bvals: Vec<std.json.Value> = [bv[k].clone() for k in 0..bv.len()]
+                obj_set(mut bkeys, mut bvals, "byteLength", jnum_u64(bin_len))
+                let nb: Vec<std.json.Value> = [mk_obj(move bkeys, move bvals)]
+                for k in 1..items.len() { nb.push(items[k].clone()) }
+                root_vals[bi] = mk_list(move nb)
+            }
+        }
+    }
+
+    // 3. Canonicalize JSON keys recursively and emit aligned GLB container.
     let canon = canonicalize_json(mk_obj(move root_keys, move root_vals))
     let json_text = canon.encode()
     let jb = std.bytes.Bytes.with_capacity(json_text.len() + 4)
@@ -562,7 +1068,7 @@ fn cook(opts: Options) needs { std.sys.Fs, std.sys.Stdio } fails { CookError } {
     std.sys.Fs.write(opts.out_path, out_vec) catch { std.sys.IoError { .. } => fail .IoFailure }
 
     if (try std.sys.Stdio.write_out(
-        "cook_bloodshot_glb: ${opts.out_path} meshes=$mesh_count tris=$tri_total materials=$mat_count added_tangents=$added_tangents bytes=$out_bytes sha256=$sha\n"
+        "cook_bloodshot_glb: ${opts.out_path} meshes=$mesh_count tris=$tri_total materials=$mat_count added_tangents=$added_tangents baked_ao_maps=$baked_ao_maps bytes=$out_bytes sha256=$sha\n"
     )) is .Err(e) {
         std.sys.Stdio.eprintln("stdout write error: $e")
     }
@@ -571,8 +1077,9 @@ fn cook(opts: Options) needs { std.sys.Fs, std.sys.Stdio } fails { CookError } {
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
     let opts = parse_args(args) catch {
-        _ => {
-            std.sys.Stdio.eprintln("usage: cook_bloodshot_glb [--in IN.glb --out OUT.glb | IN.glb OUT.glb] [--foliage] [--clearcoat F] [--ior F] [--transmission F]")
+        e => {
+            std.sys.Stdio.eprintln("cook_bloodshot_glb argument error: $e")
+            std.sys.Stdio.eprintln("usage: cook_bloodshot_glb [--in IN.glb --out OUT.glb | IN.glb OUT.glb] [--foliage] [--clearcoat 0..1] [--ior 0|>=1] [--transmission 0..1]")
             return 2u8
         }
     }
