@@ -1,4 +1,14 @@
+// Generated from site/public/media/**/*.mp4
 export const MP4_SIZES: Record<string, number> = {
+  "/media/demos/hero_cozy_web.mp4": 1518325,
+  "/media/demos/hero_cyber_web.mp4": 1946902,
+  "/media/demos/hero_shrine2d_web.mp4": 1627458,
+  "/media/demos/resize_after.mp4": 1412567,
+  "/media/demos/resize_before.mp4": 1407327,
+  "/media/demos/tower_after.mp4": 657816,
+  "/media/demos/tower_before.mp4": 701472,
+  "/media/demos/twilight_after.mp4": 888809,
+  "/media/demos/twilight_before.mp4": 1403307,
   "/media/features/01_build_3d_worlds.mp4": 5356553,
   "/media/features/02_make_2d_games.mp4": 4358702,
   "/media/features/03_setup_physics.mp4": 2031156,
@@ -23,5 +33,5 @@ export const MP4_SIZES: Record<string, number> = {
   "/media/styles/pixel_platformer_2d.mp4": 6025530,
   "/media/styles/pixel_radiance_2d.mp4": 1921936,
   "/media/styles/stylized_shrine.mp4": 8062725,
-  "/media/styles/topdown_rpg_2d.mp4": 4921811
+  "/media/styles/topdown_rpg_2d.mp4": 4921811,
 };

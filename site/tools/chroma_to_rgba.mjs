@@ -19,9 +19,12 @@ const { values } = parseArgs({
   options: {
     src: { type: "string" },
     out: { type: "string" },
-    bleed: { type: "string", default: "12,14,19" },
+    bleed: { type: "string", default: "243,239,231" },
+    "key-color": { type: "string", default: "green" },
     "png-out": { type: "string" },
     "flip-x": { type: "boolean", default: false },
+    "split-left": { type: "boolean", default: false },
+    "split-right": { type: "boolean", default: false },
     "key-lo": { type: "string", default: "24" },
     "key-hi": { type: "string", default: "72" },
     "erode-px": { type: "string", default: "1" },
@@ -30,11 +33,12 @@ const { values } = parseArgs({
 });
 
 if (!values.src || !values.out) {
-  console.error("Usage: node chroma_to_rgba.mjs --src <in> --out <out.webp> [--bleed R,G,B] [--png-out <out.png>]");
+  console.error("Usage: node chroma_to_rgba.mjs --src <in> --out <out.webp> [--key-color green|magenta] [--bleed R,G,B] [--split-left|--split-right]");
   process.exit(1);
 }
 
 const bleedRgb = values.bleed.split(",").map((s) => Number(s.trim()));
+const keyColor = values["key-color"];
 const keyLo = Number(values["key-lo"]);
 const keyHi = Number(values["key-hi"]);
 const erodePx = Number(values["erode-px"]);
@@ -86,36 +90,62 @@ async function run() {
   const buf = Buffer.from(data);
   const alpha = new Uint8Array(total);
 
-  // Step 1: Green-screen excess matte + despill
+  // Step 1: Chroma-key excess matte + despill (supports green #00FF00 and magenta #FF00FF)
   for (let i = 0; i < total; i++) {
     const idx = i * 4;
     const r = buf[idx];
     const g = buf[idx + 1];
     const b = buf[idx + 2];
-    const maxRB = Math.max(r, b);
-    const excess = g - maxRB;
 
-    let a;
-    if (excess >= keyHi && g > 70) {
-      a = 0;
-    } else if (excess <= keyLo || g <= 55) {
-      a = 255;
+    if (keyColor === "magenta") {
+      const minRB = Math.min(r, b);
+      const excess = minRB - g;
+      let a;
+      if (excess >= keyHi && minRB > 90) {
+        a = 0;
+      } else if (excess <= keyLo || minRB <= 65) {
+        a = 255;
+      } else {
+        const t = (excess - keyLo) / (keyHi - keyLo);
+        a = Math.round(255 * (1 - t * t * (3 - 2 * t)));
+      }
+      alpha[i] = a;
+
+      if (minRB > g && excess > 6) {
+        const target = Math.min(255, g + Math.round(excess * 0.14));
+        if (r > target) buf[idx] = target;
+        if (b > target) buf[idx + 2] = target;
+        if (a < 245 && a > 0) {
+          const edgeMix = a / 255;
+          buf[idx] = Math.round(buf[idx] * edgeMix + bleedRgb[0] * (1 - edgeMix));
+          buf[idx + 1] = Math.round(buf[idx + 1] * edgeMix + bleedRgb[1] * (1 - edgeMix));
+          buf[idx + 2] = Math.round(buf[idx + 2] * edgeMix + bleedRgb[2] * (1 - edgeMix));
+        }
+      }
     } else {
-      const t = (excess - keyLo) / (keyHi - keyLo);
-      a = Math.round(255 * (1 - t * t * (3 - 2 * t)));
-    }
-    alpha[i] = a;
+      const maxRB = Math.max(r, b);
+      const excess = g - maxRB;
 
-    // Neutralize any green spill on foreground and semi-transparent edge pixels
-    if (g > maxRB) {
-      const spill = g - maxRB;
-      buf[idx + 1] = Math.max(0, Math.round(maxRB + spill * 0.12));
-      if (a < 245 && a > 0) {
-        // Darken residual bright-green edge fringe toward deep twilight shadow
-        const edgeMix = a / 255;
-        buf[idx] = Math.round(buf[idx] * edgeMix + bleedRgb[0] * (1 - edgeMix));
-        buf[idx + 1] = Math.round(buf[idx + 1] * edgeMix + bleedRgb[1] * (1 - edgeMix));
-        buf[idx + 2] = Math.round(buf[idx + 2] * edgeMix + bleedRgb[2] * (1 - edgeMix));
+      let a;
+      if (excess >= keyHi && g > 70) {
+        a = 0;
+      } else if (excess <= keyLo || g <= 55) {
+        a = 255;
+      } else {
+        const t = (excess - keyLo) / (keyHi - keyLo);
+        a = Math.round(255 * (1 - t * t * (3 - 2 * t)));
+      }
+      alpha[i] = a;
+
+      if (g > maxRB) {
+        const spill = g - maxRB;
+        buf[idx + 1] = Math.max(0, Math.round(maxRB + spill * 0.12));
+        if (a < 245 && a > 0) {
+          const edgeMix = a / 255;
+          buf[idx] = Math.round(buf[idx] * edgeMix + bleedRgb[0] * (1 - edgeMix));
+          buf[idx + 1] = Math.round(buf[idx + 1] * edgeMix + bleedRgb[1] * (1 - edgeMix));
+          buf[idx + 2] = Math.round(buf[idx + 2] * edgeMix + bleedRgb[2] * (1 - edgeMix));
+        }
       }
     }
   }
@@ -140,15 +170,19 @@ async function run() {
     alpha.set(eroded);
   }
 
-  // Step 3: Despeckle isolated tiny dots + bleed-protect fully transparent pixels
+  // Step 3: Despeckle isolated tiny dots + optional half-split + bleed-protect transparent pixels
   const solidMask = new Uint8Array(total);
   for (let i = 0; i < total; i++) solidMask[i] = alpha[i] > 16 ? 1 : 0;
   const neighbors = boxSum2d(solidMask, width, height, 10);
 
   let transparentCount = 0;
+  const midX = Math.floor(width / 2);
   for (let i = 0; i < total; i++) {
     const idx = i * 4;
+    const x = i % width;
     let a = alpha[i];
+    if (values["split-left"] && x >= midX) a = 0;
+    if (values["split-right"] && x < midX) a = 0;
     if (a > 0 && neighbors[i] < 60) a = 0;
     if (a < 8) a = 0;
     buf[idx + 3] = a;
