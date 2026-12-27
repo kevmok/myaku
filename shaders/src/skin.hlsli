@@ -1,3 +1,6 @@
+#ifdef DQS
+#include "skin_dqs.hlsli"
+#else
 // Matches draw.JointMatrix, whose abi.Hlsl layout is 16 column-major floats per element.
 struct JointMatrix { column_major float4x4 m; };
 StructuredBuffer<JointMatrix> joint_palette : register(t0, space0);
@@ -10,3 +13,4 @@ float4x4 skin_matrix(uint4 joints, float4 weights, uint base) {
         + joint_palette[base + joints.z].m * weights.z
         + joint_palette[base + joints.w].m * weights.w;
 }
+#endif
