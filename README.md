@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://myaku-showcase-preview.mok-kevin11.workers.dev">Live Showcase</a> ·
+  <a href="https://myaku.kevinmok.com">Live Showcase</a> ·
   <a href="#get-started">Get Started</a> ·
   <a href="https://github.com/kevmok/myaku/releases/latest">Releases (macOS arm64)</a> ·
   <a href="#code-mode-mcp">Code Mode MCP</a> ·
@@ -140,7 +140,7 @@ All media calls (`myaku.render.shot`, `contact_sheet`, `compare_lighting`, `reco
 
 ## 11 Built-In Native Worlds (2D + 3D)
 
-Every world below renders natively on Apple Metal at 1080p60 with synced procedural audio. Watch them live on the [**Showcase Site**](https://myaku-showcase-preview.mok-kevin11.workers.dev).
+Every world below renders natively on Apple Metal at 1080p60 with synced procedural audio. Watch them live on the [**Showcase Site**](https://myaku.kevinmok.com).
 
 | World | Mode | Key Rendering & Simulation Tech |
 |---|---|---|
