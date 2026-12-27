@@ -164,6 +164,21 @@ generated strictly offline by self-contained pure-Blood programs. Myaku does
 NOT include, link, or depend on Bloodshot or Baku at runtime in engine packages
 or `apps/player` (`AGENTS.md` Invariant #7).
 
+### Slice 10 offline showcase assets
+
+[The Bloodshot showcase cook](recipes/bloodshot/cook_showcase.sh) generates
+skies, material maps and rocks under [assets/showcase/bloodshot/](assets/showcase/bloodshot/).
+The [showcase manifest](recipes/bloodshot/showcase_manifest.json) records the
+recipe arguments, output paths and SHA-256 digests.
+
+The Baku geometry scripts [cook_cyberpunk.sh](recipes/baku/cook_cyberpunk.sh),
+[cook_dungeon.sh](recipes/baku/cook_dungeon.sh),
+[cook_showcase_packs.sh](recipes/baku/cook_showcase_packs.sh) and
+[cook_outdoor_v2.sh](recipes/baku/cook_outdoor_v2.sh) produce GLBs under
+[assets/showcase/](assets/showcase/). All generation runs strictly offline.
+The engine packages and `apps/player` have zero runtime dependencies on
+Bloodshot or Baku (Invariant 7 in `AGENTS.md`).
+
 ## JetBrains Mono Regular
 
 [`JetBrainsMono-Regular.ttf`](assets/fonts/JetBrainsMono-Regular.ttf) is the
