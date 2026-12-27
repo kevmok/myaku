@@ -63,20 +63,35 @@ for (const side of [-1, 1]) {
 const buildArch = addPointedArchVoussoirs(mb, openHalf, archRise, -0.145, 0.145, 0.24, 7, 2, 0.7);
 buildArch(zSpring);
 
-// 2. Solid dark oak backing core matching exact pointed arch profile (zero see-through slits!)
-const backSegs = 12;
+// 2. Watertight solid dark oak backing slab extending 5.5 cm outward INTO the stone jambs & arch
+//    surround (16 segments + closed edge rim faces) -> zero crescent gaps at ANY pitch angle!
+const backSegs = 16;
 const backY = 0.056;
+const backHalf = openHalf + 0.055;
+const backRise = archRise + 0.055;
 for (let i = 0; i < backSegs; i++) {
-  const x0 = -openHalf + (i / backSegs) * (2 * openHalf);
-  const x1 = -openHalf + ((i + 1) / backSegs) * (2 * openHalf);
-  const z0 = pointedArchZ(x0, openHalf, archRise, zSpring);
-  const z1 = pointedArchZ(x1, openHalf, archRise, zSpring);
+  const x0 = -backHalf + (i / backSegs) * (2 * backHalf);
+  const x1 = -backHalf + ((i + 1) / backSegs) * (2 * backHalf);
+  const z0 = pointedArchZ(x0, backHalf, backRise, zSpring);
+  const z1 = pointedArchZ(x1, backHalf, backRise, zSpring);
   const midC = [(x0 + x1) * 0.5, 0, 1.0];
+  // Front & back vertical slab faces
   addOutwardQuad(mb, [x0, -backY, 0.08], [x1, -backY, 0.08], [x1, -backY, z1], [x0, -backY, z0],
     [0, x0 * 0.8], [0, x1 * 0.8], [z1 * 0.8, x1 * 0.8], [z0 * 0.8, x0 * 0.8], 0, midC);
   addOutwardQuad(mb, [x1, backY, 0.08], [x0, backY, 0.08], [x0, backY, z0], [x1, backY, z1],
     [0, x1 * 0.8], [0, x0 * 0.8], [z0 * 0.8, x0 * 0.8], [z1 * 0.8, x1 * 0.8], 0, midC);
+  // Top arch edge cap closing the slab watertight
+  addOutwardQuad(mb, [x0, -backY, z0], [x1, -backY, z1], [x1, backY, z1], [x0, backY, z0],
+    [0, 0], [0.2, 0], [0.2, 0.2], [0, 0.2], 0, midC);
+  // Bottom edge cap closing the slab watertight
+  addOutwardQuad(mb, [x1, -backY, 0.08], [x0, -backY, 0.08], [x0, backY, 0.08], [x1, backY, 0.08],
+    [0, 0], [0.2, 0], [0.2, 0.2], [0, 0.2], 0, midC);
 }
+// Left & right side edge caps closing the backing slab watertight
+addOutwardQuad(mb, [-backHalf, backY, 0.08], [-backHalf, -backY, 0.08], [-backHalf, -backY, zSpring], [-backHalf, backY, zSpring],
+  [0, 0], [0.2, 0], [0.2, 1.0], [0, 1.0], 0, [0, 0, 1.0]);
+addOutwardQuad(mb, [backHalf, -backY, 0.08], [backHalf, backY, 0.08], [backHalf, backY, zSpring], [backHalf, -backY, zSpring],
+  [0, 0], [0.2, 0], [0.2, 1.0], [0, 1.0], 0, [0, 0, 1.0]);
 
 // 3. Arched double dark oak door leaves built from vertical planks with VERTICAL woodgrain UVs!
 const numPlanks = 8;

@@ -404,14 +404,20 @@ export function makeEmberBedTextures(tex = 128, prefix = 'dungeon_ember', opts =
       const fissure = 1.0 - smoothstep(0.01, isFlame ? 0.45 : 0.22, crk.edge);
 
       if (isFlame) {
-        // Sconce torch flame core: deep crimson-orange edge -> fiery orange -> bright amber-gold heart
-        // (avoids washed-out flat salmon-pink!)
-        const edge = clamp01((v * 0.72) + (noise - 0.5) * 0.24);
-        const core = clamp01(1.0 - edge * 1.15);
-        height[y * tex + x] = clamp01(0.45 + noise * 0.28);
-        setPixel(albedo, tex, x, y, lerp(0.88, 1.0, core), lerp(0.16, 0.74, core * core), lerp(0.01, 0.10, core * core * core), 1.0);
-        setPixel(orm, tex, x, y, 1.0, 0.55, 0.0, 1.0);
-        setPixel(emissive, tex, x, y, lerp(0.82, 1.0, core), lerp(0.12, 0.62, core), lerp(0.01, 0.06, core * core), 1.0);
+        // Sconce torch flame gradient mapped strictly from base (v=0) to tip (v=1):
+        //   base: warm amber-gold -> mid: saturated fiery orange -> tip: deep crimson-red
+        // Very low G/B at mid/tip keeps AgX rich & fiery instead of desaturating to salmon/peach!
+        const t = clamp01(v + (noise - 0.5) * 0.16);
+        const core = 1.0 - smoothstep(0.0, 0.36, t);
+        const mid = 1.0 - smoothstep(0.28, 0.72, t);
+        const tipFade = 1.0 - smoothstep(0.75, 1.0, t) * 0.32;
+        height[y * tex + x] = clamp01(0.46 + noise * 0.24);
+        const cr = lerp(0.62, 1.0, mid) * tipFade;
+        const cg = lerp(0.015, lerp(0.22, 0.56, core), mid);
+        const cb = lerp(0.0, 0.055, core * core);
+        setPixel(albedo, tex, x, y, cr, cg, cb, 1.0);
+        setPixel(orm, tex, x, y, 1.0, 0.65, 0.0, 1.0);
+        setPixel(emissive, tex, x, y, cr, cg, cb, 1.0);
       } else {
         // Charred dark matte coal crust with sharp incandescent orange-red heat glowing between crevices
         const fine = fbm2(u, v, 14, 2, seed + 137);
@@ -434,6 +440,31 @@ export function makeEmberBedTextures(tex = 128, prefix = 'dungeon_ember', opts =
     ormImg: makePackedImage(`${prefix}_orm`, tex, tex, orm, 'Non-Color'),
     normalImg: makePackedImage(`${prefix}_normal`, tex, tex, heightToNormal(height, tex, tex, isFlame ? 1.5 : 5.5, true), 'Non-Color'),
     emissiveImg: makePackedImage(`${prefix}_emissive`, tex, tex, emissive, 'sRGB'),
+  };
+}
+
+// Separate dark matte charcoal texture for sculpted solid coal chunks sitting ABOVE the glowing ember bed.
+export function makeCharcoalTextures(tex = 64, prefix = 'dungeon_charcoal', seed = 971) {
+  const albedo = allocPixels(tex, tex, 0, 0, 0, 1);
+  const orm = allocPixels(tex, tex, 1, 0.90, 0, 1);
+  const height = new Float32Array(tex * tex);
+  for (let y = 0; y < tex; y++) {
+    for (let x = 0; x < tex; x++) {
+      const u = (x + 0.5) / tex;
+      const v = (y + 0.5) / tex;
+      const n = fbm2(u, v, 6, 3, seed);
+      const fine = fbm2(u, v, 16, 2, seed + 47);
+      const ash = smoothstep(0.68, 0.94, n) * 0.035;
+      height[y * tex + x] = clamp01(0.35 + n * 0.45 + (fine - 0.5) * 0.20);
+      const c = 0.032 + n * 0.040 + (fine - 0.5) * 0.012;
+      setPixel(albedo, tex, x, y, c * 1.04 + ash, c * 0.98 + ash * 0.9, c * 0.96 + ash * 0.85, 1.0);
+      setPixel(orm, tex, x, y, clamp01(0.62 + n * 0.30), clamp01(0.85 + fine * 0.07), 0.0, 1.0);
+    }
+  }
+  return {
+    albedoImg: makePackedImage(`${prefix}_albedo`, tex, tex, albedo, 'sRGB'),
+    ormImg: makePackedImage(`${prefix}_orm`, tex, tex, orm, 'Non-Color'),
+    normalImg: makePackedImage(`${prefix}_normal`, tex, tex, heightToNormal(height, tex, tex, 4.4, true), 'Non-Color'),
   };
 }
 

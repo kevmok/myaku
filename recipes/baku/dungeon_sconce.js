@@ -39,9 +39,10 @@ const flameMat = buildPbrMaterial({
   albedoImg: flameTex.albedoImg,
   ormImg: flameTex.ormImg,
   normalImg: flameTex.normalImg,
-  normalStrength: 0.45,
+  normalStrength: 0.35,
   emissiveImg: flameTex.emissiveImg,
-  emissiveStrength: 3.2,
+  emissiveStrength: 1.35,
+  extension: 'CLIP',
 });
 
 const mb = new MeshBuilder();
@@ -113,28 +114,61 @@ for (let i = 0; i < 6; i++) {
   addSpike(mb, [cupX + ca * 0.122, cupY + sa * 0.122, 0.635], [ca * 0.22, sa * 0.22, 0.97], 0.016, 0.075, 0);
 }
 
-// 5. Glowing warm orange-amber ember coal bed + flickering teardrop flame core (topping at z = 0.85 m)
-addSculptedBlob(mb, cupX, cupY, 0.63, 0.088, 0.088, 0.055, 6, 9, 2, null, 1.4);
-// Sculpted tapering flame teardrop reaching strictly z = 0.85 m
-const flamePts = [
-  [cupX, cupY, 0.62],
-  [cupX + 0.01, cupY - 0.008, 0.69],
-  [cupX - 0.008, cupY - 0.014, 0.76],
-  [cupX + 0.004, cupY - 0.018, 0.82],
-  [cupX, cupY - 0.015, 0.85],
-];
-addTubePath(mb, flamePts, [0.068, 0.058, 0.038, 0.016, 0.004], 8, 2, 1.5, false, true);
-// Twin side flame licks for lush warm silhouette
-addTubePath(mb, [
-  [cupX + 0.036, cupY + 0.01, 0.64],
-  [cupX + 0.045, cupY - 0.005, 0.71],
-  [cupX + 0.025, cupY - 0.01, 0.77],
-], [0.032, 0.022, 0.005], 6, 2, 1.4, false, true);
-addTubePath(mb, [
-  [cupX - 0.038, cupY + 0.008, 0.64],
-  [cupX - 0.044, cupY - 0.006, 0.70],
-  [cupX - 0.022, cupY - 0.012, 0.755],
-], [0.028, 0.020, 0.005], 6, 2, 1.4, false, true);
+// 5. Glowing warm orange-amber ember base + flickering teardrop flame with normalized v=0..1 UV
+//    (v=0 amber-gold heart at base -> v=0.5 saturated orange mid -> v=1.0 deep crimson-red tip!)
+function addFlameTeardrop(points, radii, segs, mat) {
+  const n = points.length;
+  const rings = [];
+  for (let i = 0; i < n; i++) {
+    const p = points[i];
+    const r = radii[i];
+    const ring = [];
+    for (let s = 0; s < segs; s++) {
+      const a = (s / segs) * Math.PI * 2;
+      ring.push([p[0] + Math.cos(a) * r, p[1] + Math.sin(a) * r, p[2]]);
+    }
+    rings.push(ring);
+  }
+  for (let i = 0; i < n - 1; i++) {
+    const v0 = i / (n - 1);
+    const v1 = (i + 1) / (n - 1);
+    for (let s = 0; s < segs; s++) {
+      const sn = (s + 1) % segs;
+      const u0 = s / segs;
+      const u1 = (s + 1) / segs;
+      mb.addQuad(rings[i][s], rings[i][sn], rings[i + 1][sn], rings[i + 1][s],
+        [u0, v0], [u1, v0], [u1, v1], [u0, v1], mat);
+    }
+  }
+  const tip = points[n - 1];
+  const base = points[0];
+  for (let s = 0; s < segs; s++) {
+    const sn = (s + 1) % segs;
+    mb.addTri(base, rings[0][sn], rings[0][s], [0.5, 0.0], [0.2, 0.0], [0.8, 0.0], mat);
+    mb.addTri(tip, rings[n - 1][s], rings[n - 1][sn], [0.5, 1.0], [0.2, 1.0], [0.8, 1.0], mat);
+  }
+}
+
+addSculptedBlob(mb, cupX, cupY, 0.63, 0.088, 0.088, 0.050, 5, 9, 2, null, 0.35);
+addFlameTeardrop([
+  [cupX, cupY, 0.625],
+  [cupX + 0.008, cupY - 0.006, 0.685],
+  [cupX - 0.006, cupY - 0.012, 0.748],
+  [cupX + 0.004, cupY - 0.016, 0.808],
+  [cupX, cupY - 0.014, 0.850],
+], [0.068, 0.058, 0.040, 0.019, 0.005], 8, 2);
+
+addFlameTeardrop([
+  [cupX + 0.036, cupY + 0.010, 0.638],
+  [cupX + 0.044, cupY - 0.004, 0.705],
+  [cupX + 0.025, cupY - 0.010, 0.772],
+], [0.033, 0.022, 0.005], 6, 2);
+
+addFlameTeardrop([
+  [cupX - 0.038, cupY + 0.008, 0.638],
+  [cupX - 0.044, cupY - 0.006, 0.698],
+  [cupX - 0.022, cupY - 0.012, 0.758],
+], [0.030, 0.020, 0.005], 6, 2);
 
 const outPath = (typeof params !== 'undefined' && params?.out) ? params.out : OUT;
 return await finalizeDungeonAsset(NAME, mb, [ironMat, oakMat, flameMat], outPath, true, 48);

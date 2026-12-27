@@ -7,8 +7,8 @@
 import {
   MeshBuilder, addCatenaryChain, addCylinder, addLatheClean, addRivet,
   addSculptedBlob, addSpike, addTubePath, buildPbrMaterial,
-  finalizeDungeonAsset, hash2, makeEmberBedTextures, makeForgedBlackIronTextures,
-  resetEmptyScene,
+  finalizeDungeonAsset, hash2, makeCharcoalTextures, makeEmberBedTextures,
+  makeForgedBlackIronTextures, resetEmptyScene,
 } from './dungeon_tex.js';
 
 const NAME = 'DungeonBrazier';
@@ -17,13 +17,14 @@ const OUT = 'assets/showcase/dungeon/dungeon_brazier.glb';
 await resetEmptyScene();
 const ironTex = makeForgedBlackIronTextures(64, 'dungeon_brazier_iron', 683);
 const emberTex = makeEmberBedTextures(96, 'dungeon_brazier_embers', { isFlame: false, seed: 941 });
+const coalTex = makeCharcoalTextures(64, 'dungeon_brazier_charcoal', 971);
 
 const ironMat = buildPbrMaterial({
   name: 'dungeon_iron_forged',
   albedoImg: ironTex.albedoImg,
   ormImg: ironTex.ormImg,
   normalImg: ironTex.normalImg,
-  normalStrength: 1.15,
+  normalStrength: 1.0,
 });
 
 const emberMat = buildPbrMaterial({
@@ -31,9 +32,17 @@ const emberMat = buildPbrMaterial({
   albedoImg: emberTex.albedoImg,
   ormImg: emberTex.ormImg,
   normalImg: emberTex.normalImg,
-  normalStrength: 1.25,
+  normalStrength: 1.2,
   emissiveImg: emberTex.emissiveImg,
-  emissiveStrength: 5.8,
+  emissiveStrength: 5.2,
+});
+
+const coalMat = buildPbrMaterial({
+  name: 'dungeon_charcoal',
+  albedoImg: coalTex.albedoImg,
+  ormImg: coalTex.ormImg,
+  normalImg: coalTex.normalImg,
+  normalStrength: 1.25,
 });
 
 const mb = new MeshBuilder();
@@ -136,32 +145,35 @@ for (let k = 0; k < 3; k++) {
     0.22, 5, 0.044, 0.011, 0);
 }
 
-// 5. Angular multi-chunk charred coal & glowing ember bed (Material 1, emissiveStrength: 5.8)
-// Deep recessed glowing ember bed bowl liner sitting just below chunky angular coal rocks
-addSculptedBlob(mb, 0, 0, 1.15, 0.36, 0.36, 0.14, 4, 8, 1,
-  (dx, dy, dz) => (dz < 0 ? 0.85 : 0.90 + hash2(Math.round((dx + 2) * 8), Math.round((dy + 2) * 8), 701) * 0.12), 2.2);
+// 5. Recessed glowing ember bed (Material 1) lowered ~9 cm below solid dark charcoal chunks (Material 2)
+// Flat recessed glowing bed peaks at z = ~1.185 so fire ONLY gleams through the deep gaps between coals!
+addSculptedBlob(mb, 0, 0, 1.10, 0.365, 0.365, 0.085, 4, 9, 1,
+  (dx, dy, dz) => (dz < 0 ? 0.80 : 0.94 + hash2(Math.round((dx + 2) * 8), Math.round((dy + 2) * 8), 701) * 0.08), 2.4);
 
-// 11 sculpted angular faceted charcoal chunks heaped in a rugged pile;
-// black soot crusts stay dark on top while molten orange-red embers glow in the crevices between!
+// 15 larger sculpted angular dark matte charcoal chunks rising cleanly ABOVE the ember bed!
 const coals = [
-  [0.00, 0.00, 1.29, 0.115, 0.095, 0.082, 1],
-  [0.13, 0.09, 1.25, 0.095, 0.082, 0.070, 2],
-  [-0.12, 0.10, 1.26, 0.090, 0.095, 0.068, 3],
-  [-0.11, -0.13, 1.24, 0.105, 0.080, 0.064, 4],
-  [0.14, -0.11, 1.24, 0.088, 0.092, 0.066, 5],
-  [0.23, 0.01, 1.21, 0.082, 0.070, 0.056, 6],
-  [-0.22, -0.01, 1.21, 0.078, 0.074, 0.055, 7],
-  [0.02, 0.21, 1.21, 0.080, 0.072, 0.054, 8],
-  [-0.01, -0.22, 1.20, 0.082, 0.068, 0.052, 9],
-  [0.08, -0.04, 1.32, 0.068, 0.062, 0.050, 10],
-  [-0.07, 0.03, 1.31, 0.064, 0.058, 0.048, 11],
+  [0.00, 0.00, 1.255, 0.125, 0.105, 0.088, 1],
+  [0.145, 0.105, 1.225, 0.105, 0.092, 0.076, 2],
+  [-0.135, 0.110, 1.230, 0.102, 0.105, 0.076, 3],
+  [-0.125, -0.140, 1.220, 0.115, 0.088, 0.072, 4],
+  [0.155, -0.120, 1.222, 0.098, 0.102, 0.074, 5],
+  [0.245, 0.015, 1.195, 0.095, 0.082, 0.064, 6],
+  [-0.240, -0.012, 1.195, 0.092, 0.086, 0.064, 7],
+  [0.020, 0.230, 1.195, 0.092, 0.082, 0.064, 8],
+  [-0.015, -0.235, 1.192, 0.094, 0.078, 0.062, 9],
+  [0.095, -0.035, 1.295, 0.078, 0.072, 0.056, 10],
+  [-0.082, 0.032, 1.290, 0.076, 0.068, 0.054, 11],
+  [0.190, 0.185, 1.182, 0.082, 0.072, 0.056, 12],
+  [-0.188, 0.182, 1.185, 0.080, 0.075, 0.056, 13],
+  [-0.185, -0.188, 1.180, 0.082, 0.070, 0.054, 14],
+  [0.192, -0.182, 1.182, 0.078, 0.074, 0.055, 15],
 ];
 for (const [cx, cy, cz, rx, ry, rz, s] of coals) {
-  addSculptedBlob(mb, cx, cy, cz, rx, ry, rz, 3, 5, 1,
-    (dx, dy, dz) => 0.72 + hash2(Math.round((dx + 3) * 9), Math.round((dy + dz + 4) * 9), s * 113) * 0.44, 1.3);
+  addSculptedBlob(mb, cx, cy, cz, rx, ry, rz, 3, 5, 2,
+    (dx, dy, dz) => 0.72 + hash2(Math.round((dx + 3) * 9), Math.round((dy + dz + 4) * 9), s * 113) * 0.42, 1.2);
 }
 
 const outPath = (typeof params !== 'undefined' && params?.out) ? params.out : OUT;
 // Weld coincident vertices + angle-based Edge Split (48 deg): curved iron bowl/legs/chains shade
 // smoothly while angular coal chunks and spiked crown keep crisp rocky/forged facets!
-return await finalizeDungeonAsset(NAME, mb, [ironMat, emberMat], outPath, true, 48);
+return await finalizeDungeonAsset(NAME, mb, [ironMat, emberMat, coalMat], outPath, true, 48);

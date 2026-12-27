@@ -87,8 +87,8 @@ for (let i = 0; i < segs; i++) {
     [x0 * 0.45, z0 * 0.45], [x1 * 0.45, z1 * 0.45], [x1 * 0.45, zTop * 0.45], [x0 * 0.45, zTop * 0.45], 0, [cx, 0.5, (z0 + zTop) * 0.5]);
   addOutwardQuad(mb, [x1, 0.36, z1], [x0, 0.36, z0], [x0, 0.36, zTop], [x1, 0.36, zTop],
     [x1 * 0.45, z1 * 0.45], [x0 * 0.45, z0 * 0.45], [x0 * 0.45, zTop * 0.45], [x1 * 0.45, zTop * 0.45], 0, [cx, -0.5, (z0 + zTop) * 0.5]);
-  // Arch soffit underside (faces strictly DOWNWARD into the gateway opening!)
-  addOutwardQuad(mb, [x0, 0.36, z0], [x1, 0.36, z1], [x1, -0.36, z1], [x0, -0.36, z0],
+  // Arch soffit underside (offset 5 mm cleanly inside stone arch face -> zero coplanar overlap, strictly downward-facing!)
+  addOutwardQuad(mb, [x0, 0.355, z0 + 0.005], [x1, 0.355, z1 + 0.005], [x1, -0.355, z1 + 0.005], [x0, -0.355, z0 + 0.005],
     [0, 0], [0.5, 0], [0.5, 0.6], [0, 0.6], 0, [cx, 0.0, zSpring + archRise + 1.0]);
 }
 

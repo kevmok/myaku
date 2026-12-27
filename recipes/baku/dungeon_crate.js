@@ -84,11 +84,11 @@ for (const iz of [0.065, H - 0.065]) {
   }
 }
 
-// Thin forged iron horizontal mid-strap wrapping all four sides (front/back proud 4 mm past side straps)
-addBeveledBox(mb, -hx - 0.010, hx + 0.010, -hy - 0.010, -hy + 0.018, 0.34, 0.39, 0.005, 1, 1.6);
-addBeveledBox(mb, -hx - 0.010, hx + 0.010, hy - 0.018, hy + 0.010, 0.34, 0.39, 0.005, 1, 1.6);
-addBeveledBox(mb, hx - 0.018, hx + 0.006, -hy - 0.006, hy + 0.006, 0.34, 0.39, 0.005, 1, 1.6);
-addBeveledBox(mb, -hx - 0.006, -hx + 0.018, -hy - 0.006, hy + 0.006, 0.34, 0.39, 0.005, 1, 1.6);
+// Thin forged iron horizontal mid-strap wrapping all four sides (front/back stepped 3 mm in height & 4 mm in depth -> zero coplanar overlap!)
+addBeveledBox(mb, -hx - 0.010, hx + 0.010, -hy - 0.010, -hy + 0.018, 0.337, 0.393, 0.005, 1, 1.6);
+addBeveledBox(mb, -hx - 0.010, hx + 0.010, hy - 0.018, hy + 0.010, 0.337, 0.393, 0.005, 1, 1.6);
+addBeveledBox(mb, hx - 0.018, hx + 0.006, -hy - 0.006, hy + 0.006, 0.340, 0.390, 0.005, 1, 1.6);
+addBeveledBox(mb, -hx - 0.006, -hx + 0.018, -hy - 0.006, hy + 0.006, 0.340, 0.390, 0.005, 1, 1.6);
 for (const side of [-1, 1]) {
   for (const off of [-0.22, 0.22]) {
     addRivet(mb, [off, side * (hy + 0.008), 0.365], [0, side, 0], 0.014, 0.010, 1);
