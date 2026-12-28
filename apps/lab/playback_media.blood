@@ -1,0 +1,123 @@
+namespace lab_app
+
+priv const SAMPLES_PER_TICK: u64 = 1600
+priv const PLAYBACK_FPS: u32 = 30
+
+priv struct PlaybackMedia {
+    take: ClipTake
+    sound: myaku_audio.PcmClip
+    stream: Option<myaku_audio.StreamHandle> = .None
+    collecting: bool
+    ticks: u64 = 0
+    peak: f32 = 0.0
+    blank_audio: u64 = 0
+    digest: u64 = core.FNV1A_OFFSET_BASIS
+}
+
+priv fn PlaybackMedia.open(o: PlaybackOptions) -> PlaybackMedia
+    needs { myaku_audio.AudioSink, std.sys.Fs } fails { LabError } {
+    make_playback_dirs(o)?
+    let dir = if o.out.is_empty() { "" } else {
+        make_scratch_dir("/tmp") catch { _ => fail LabError { detail: "cannot stage playback frames" } }
+    }
+    let collect = !o.wav.is_empty() || o.out.ends_with(".mp4")
+    let capacity = if collect { o.ticks * SAMPLES_PER_TICK } else { 0 }
+    let m = PlaybackMedia {
+        take: ClipTake { ticks: o.ticks / 2, still: o.still, density: 1, dir }
+        sound: myaku_audio.PcmClip { sample_rate: 48000, channels: 2, samples: Vec.with_capacity(capacity), peak: 0.0 }
+        collecting: collect
+    }
+    if !o.headless && o.out.is_empty() {
+        let spec = myaku_audio.AudioSpec { sample_rate: 48000, channels: 2 }
+        let stream = myaku_audio.AudioSink.open_playback(spec) catch { e => fail LabError { detail: "cannot open playback ($e)" } }
+        m.stream = .Some(stream)
+    }
+    move m
+}
+
+priv fn PlaybackMedia.close(m: PlaybackMedia) needs { myaku_audio.AudioSink, std.sys.Fs, std.sys.Stdio } {
+    if m.stream is .Some(s) { myaku_audio.AudioSink.close(s) }
+    if !m.take.dir.is_empty() {
+        std.sys.Fs.remove_tree(m.take.dir) catch { e => std.sys.Stdio.eprintln("could not remove ${m.take.dir} ($e)") }
+    }
+}
+
+priv fn push_playback(stream: myaku_audio.StreamHandle, samples: [f32], first: bool, mut clock: myaku_audio.AudioClock)
+    needs { myaku_audio.AudioSink } fails { myaku_audio.AudioError } {
+    myaku_audio.AudioSink.push_f32(stream, samples)?
+    if first { myaku_audio.AudioSink.resume(stream)? }
+    let queued = myaku_audio.AudioSink.queued_bytes(stream)?
+    let hardware = myaku_audio.AudioSink.device_buffer_frames(stream)?
+    clock.sync_sink(queued, hardware)
+}
+
+/// 800 stereo frames per 60 Hz step. The engine divides this span into its own
+/// 256-frame mix blocks. Playback and recording consume identical PCM.
+priv fn PlaybackMedia.mix(mut m: PlaybackMedia, mut engine: myaku_audio.AudioEngine)
+    needs { myaku_audio.AudioSink } fails { LabError } {
+    let samples: [f32; 1600] = [0.0; 1600]
+    engine.render_block_into(mut samples)
+    let high: f32 = 0.0
+    let hash = m.digest
+    for v in samples {
+        if !v.is_finite() { fail LabError { detail: "nonfinite audio at tick ${m.ticks}" } }
+        high = std.num.max(high, v.abs())
+        hash = core.fnv1a_f32(hash, v)
+        if m.collecting { m.sound.samples.push(v) }
+    }
+    m.digest = hash
+    if high == 0.0 { m.blank_audio += 1 }
+    m.peak = std.num.max(m.peak, high)
+    if m.stream is .Some(s) {
+        push_playback(s, samples, m.ticks == 0, mut engine.clock) catch { e => fail LabError { detail: "audio stream ($e)" } }
+    }
+    m.ticks += 1
+}
+
+priv fn playback_wants(o: PlaybackOptions, tick: u64) -> bool {
+    if o.still is .Some(only) { return tick == only }
+    !o.out.is_empty() && tick % 2 == 0
+}
+
+priv fn playback_image(mut m: PlaybackMedia, o: PlaybackOptions, move rgba: Vec<u8>) needs { std.sys.Fs } fails { LabError } {
+    if rgba.len() != o.width.to_u64() * o.height.to_u64() * 4 { fail LabError { detail: "mismatched capture dimensions" } }
+    let index = m.take.frames
+    stage_playback_image(mut m.take, index, draw.CapturedImage { width: o.width, height: o.height, rgba: move rgba })?
+}
+
+priv fn playback_error(e: lab.RecordError) -> LabError {
+    let detail = match e {
+        .ToolFailed { program, detail } => "$program ${detail.trim()}"
+        .Storage { path } => "cannot write $path"
+        _ => "clip verification failed ($e)"
+    }
+    LabError { detail }
+}
+
+priv fn PlaybackMedia.finish(mut m: PlaybackMedia, o: PlaybackOptions)
+    needs { std.sys.Fs, std.sys.Process } fails { LabError } {
+    if m.collecting {
+        m.sound.peak = m.peak
+        let qa = myaku_audio.analyze_clip(m.sound)
+        if qa.frames != 800 * m.ticks || !qa.all_finite || !qa.no_clipping || !qa.non_silent {
+            fail LabError { detail: "audio validation failed ($qa)" }
+        }
+    }
+    if !o.out.is_empty() {
+        let frames: u64 = if o.still.is_some() { 1 } else { o.ticks / 2 }
+        if m.take.frames != frames || frames == 0 || m.take.blank > 0 {
+            fail LabError { detail: "expected $frames complete frames, saw ${m.take.frames}, ${m.take.blank} blank" }
+        }
+        let staged = std.path.join(m.take.dir, STAGED_STILL)
+        if o.still.is_none() {
+            let wav = std.path.join(m.take.dir, "audio.wav")
+            staged = std.path.join(m.take.dir, "film.mp4")
+            lab.write_clip_wav(wav, m.sound) catch { e => fail playback_error(e) }
+            let _ = lab.mux_clip_mp4(std.path.join(m.take.dir, "frame_%05d.png"), PLAYBACK_FPS, wav, staged, frames) catch {
+                e => fail playback_error(e)
+            }
+        }
+        publish(staged, o.out)?
+    }
+    if !o.wav.is_empty() { lab.write_clip_wav(o.wav, m.sound) catch { e => fail playback_error(e) } }
+}
