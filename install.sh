@@ -125,7 +125,7 @@ say "  Cursor:       \"$INSTALL_DIR/bin/myaku\" mcp --print-client-config cursor
 say "  VS Code:      \"$INSTALL_DIR/bin/myaku\" mcp --print-client-config vscode --allow-writes"
 say "  Live window:  \"$INSTALL_DIR/bin/myaku\" dev \"$INSTALL_DIR/starter\" --mcp-http --allow-writes"
 if [ -x "$INSTALL_DIR/bin/myaku-studio" ]; then
-  say "  Myaku Studio: \"$INSTALL_DIR/bin/myaku-studio\" --scene \"$INSTALL_DIR/starter/scenes/cozy_iso3d.json\""
+  say "  Myaku Studio: myaku studio"
 fi
 say ""
 say "Open a new terminal (or run: export PATH=\"$INSTALL_DIR/bin:\$PATH\") and run: myaku doctor"
