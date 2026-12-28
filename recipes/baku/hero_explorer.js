@@ -17,6 +17,7 @@
 //
 // Reproduce from repo root:
 //   ba --session myaku-hero script recipes/baku/hero_explorer.js --root "$PWD"
+//   ba --session myaku-hero script recipes/baku/hero_explorer.js --root "$PWD" --params '{"guide":true}'
 //   ba --session myaku-hero session.shutdown
 
 import { canonicalize } from './canonical.js';
@@ -25,9 +26,10 @@ import {
   lerp, makePackedImage, setPixel,
 } from './pbr_tex.js';
 
-const ARM_NAME = 'HeroExplorerRig';
-const MESH_NAME = 'HeroExplorer';
-const OUT = 'assets/models/hero_explorer.glb';
+const guide = typeof params !== 'undefined' && params?.guide === true;
+const MESH_NAME = guide ? 'TrailGuide' : 'HeroExplorer';
+const ARM_NAME = MESH_NAME + 'Rig';
+const OUT = guide ? 'assets/showcase/trail/guide.glb' : 'assets/models/hero_explorer.glb';
 const FPS = 30;
 const TEX = 256;
 
@@ -141,6 +143,13 @@ function makeHeroAtlas() {
         }
       }
 
+      if (guide && v < 0.25) {
+        // Madder coat, with the same woven relief as the explorer's.
+        [r, g, b] = [b * 1.8, g * 0.62, r * 1.05];
+      } else if (guide && v >= 0.5 && v < 0.75 && u < 0.5) {
+        // Flax collar and sun-bleached straw.
+        [r, g, b] = [r * 1.06, g * 1.68, r * 0.49];
+      }
       setPixel(albedo, TEX, x, y, r, g, b, 1.0);
       setPixel(orm, TEX, x, y, ao, rough, metal, 1.0);
       height[y * TEX + x] = clamp01(h);
@@ -386,6 +395,48 @@ for (const part of PARTS) {
 
   vertOffset += vCount;
   D.objects.remove(tmp, {do_unlink: true});
+}
+
+if (guide) {
+  // A rush hat with a bound brim, a narrow dyed band and a brass crown.
+  // Each radial strip has its own UVs so the woven fibers follow the slope.
+  const profile = [
+    [0, 1.928], [0.038, 1.928, 'brass'], [0.046, 1.91, 'leather'],
+    [0.101, 1.88, 'ochre'], [0.114, 1.871, 'teal'], [0.22, 1.791, 'ochre'],
+    [0.337, 1.712, 'ochre'], [0.352, 1.707, 'trousers'], [0.353, 1.694, 'teal'],
+    [0.336, 1.696, 'leather'], [0.215, 1.777, 'ochre'], [0, 1.907, 'leather'],
+  ];
+  const sides = 32;
+  const rings = profile.map(([radius, z]) => {
+    const indices = [];
+    for (let i = 0; i < (radius ? sides : 1); i++) {
+      const a = (2 * Math.PI * i) / sides;
+      const y = radius * Math.sin(a);
+      indices.push(allPositions.length / 3);
+      allPositions.push(radius * Math.cos(a), y, z - 0.06 * y);
+      vertexWeights.push([['Head', 1]]);
+    }
+    return indices;
+  });
+  for (let j = 1; j < rings.length; j++) {
+    const inner = rings[j - 1], outer = rings[j];
+    const [u0, v0, u1, v1] = UV_REGIONS[profile[j][2]];
+    for (let i = 0; i < sides; i++) {
+      const a = inner[i % inner.length], b = outer[i % outer.length];
+      const c = outer[(i + 1) % outer.length], d = inner[(i + 1) % inner.length];
+      const u = u0 + (u1 - u0) * (i % 8) / 8, end = u + (u1 - u0) / 8;
+      if (b !== c) {
+        allFaceVertices.push(a, b, c);
+        allFaceSizes.push(3);
+        allCornerUvs.push(u, v0, u, v1, end, v1);
+      }
+      if (a !== d) {
+        allFaceVertices.push(a, c, d);
+        allFaceSizes.push(3);
+        allCornerUvs.push(u, v0, end, v1, end, v0);
+      }
+    }
+  }
 }
 
 // Assemble single mesh object with corner UVs and single PBR material.

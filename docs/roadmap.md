@@ -2,7 +2,7 @@
 
 > **Living Roadmap** distilled from the 52-brief SOTA literature corpus (`R01`–`R52`) and four cross-checked architectural syntheses (`SYN-1`–`SYN-4`), verified directly against the live Myaku codebase on Blood `0.0.25` + SDL3 GPU.
 >
-> **Versioning Philosophy:** Keep iterative engine hardening and out-of-the-box game-building systems on the **`v0.3.x`** line (`v0.3.1`, `v0.3.2`, `v0.3.3`, `v0.3.4`, `v0.3.5`, `v0.3.6+` as needed). Reserve **`v0.4.0`** strictly for the **Cross-Platform Public Launch** milestone (macOS Universal notarized `.app`/`.dmg`, Linux/Steam Deck `SPIR-V` + `steamrt4`, Windows `DXIL` + `/MT` static CRT + signing, cook-time mesh optimization, and mip-tail streaming).
+> **Versioning Philosophy:** Keep iterative engine hardening and out-of-the-box game-building systems on the **`v0.3.x`** line (`v0.3.1`, `v0.3.2`, `v0.3.3`, `v0.3.4`, `v0.3.5`, `v0.3.6`, `v0.3.7+` as needed). Reserve **`v0.4.0`** strictly for the **Cross-Platform Public Launch** milestone (macOS Universal notarized `.app`/`.dmg`, Linux/Steam Deck `SPIR-V` + `steamrt4`, Windows `DXIL` + `/MT` static CRT + signing, cook-time mesh optimization, and mip-tail streaming).
 >
 > **Non-Negotiable Invariants:** Every item below strictly obeys [AGENTS.md](../AGENTS.md): one pure `step(mut world, inputs_for_tick) -> events`, 100% pure Blood, SDL3 isolated inside `pkg/platform/`, 2D (`phys2`/`space2`/`anim2`) and 3D (`phys3`/`space3`/`motion`) cleanly separated, `@derive(std.SoA)` pools + `@budget(max_heap_allocs: 0)` hot kernels + strict IEEE-754 determinism (`!calls_libm`), `myaku-player` vs. `myaku-lab` symbol isolation, zero runtime dependency on Bloodshot/Baku, and explicit `.Structural` / `.Observed` / `.Causal` evidence tags.
 
@@ -98,9 +98,26 @@ Surgical P0 bug fixes and wiring gaps audited directly against `v0.3.0`:
 
 ---
 
-## `v0.3.6+` — Stabilization & Community Iteration Buffer
+## `v0.3.6` — Stylized Art Direction, Live Procgen MCP & Shipping Player Parity
 
-Reserve `v0.3.6+` for follow-up polish, bug fixes, showcase games, and performance tuning uncovered while building real games with `v0.3.1`–`v0.3.5`, without prematurely burning major/minor version numbers.
+*Recommended execution: dedicated T3 orchestrator thread branched on top of `v0.3.4` (`pkg/procgen`, `StylePreset`, `vfx`), folding all three tracks into one cohesive release diff.*
+
+- **Track 1 — Stylized `.Toon` Shading & Shared Scene `ArtDirection` Palette (`pkg/draw/`, `shaders/src/`):**
+  - Fix [`pkg/draw/pbr_assets.blood`](../pkg/draw/pbr_assets.blood) (`PbrMaterialGpu.from_surface`) so `.Toon` preserves a distinct shading mode inside `PbrRenderer3D` instead of collapsing into `.Lit`.
+  - Add a shared scene-level `ArtDirection` uniform block (cool shadow hue-shift tint, warm sun tint, horizon haze tint, foliage translucency, rim highlight, slope-based moss/surface blend) consumed consistently across terrain, foliage, rocks, and characters alongside `v0.3.4`'s `StylePreset`.
+  - Support an optional deterministic GPU-evaluated analytic decorative particle lane (seeded from deterministic event birth records `(origin, vel, birth_tick, drag, gravity)`) alongside CPU-simulated gameplay particles.
+- **Track 2 — Live Procedural, Style & VFX Authoring in Code Mode MCP (`pkg/codemode/`, `pkg/procgen/`, `pkg/draw/`):**
+  - Expose `pkg/procgen` recipes (SDF rocks/cliffs, trees/foliage, `texgen` PBR tiles, hard-surface `MeshBuilder`), `ArtDirection`/`StylePreset`, and `vfx` recipes directly through the 3-tool Code Mode MCP (`search`/`describe`/`execute` Lua 5.1, keeping `tools/list` strictly at 3 tools).
+  - Support live in-process parameter permutation & checkpointed A/B sweeps during dev/MCP (zero Blender round-trip) with deterministic cook/cache to `.mpak` for shipping.
+- **Track 3 — Shipping Player Visual & Procedural Parity (`apps/player/`, `pkg/draw/`, `pkg/author/`):**
+  - Promote `PbrRenderer3D`, HDR sky/bloom/shadows/AO, `ArtDirection`/`StylePreset`, and reusable runtime procedural scene builders out of `apps/lab/` into `pkg/` and wire them into `apps/player/` (upgrading `apps/player/sandbox3d_live.blood` off the basic `Renderer3D`-only path).
+  - Strictly preserve zero lab/MCP/Lua/Studio symbols in `myaku-player`, verified via `tools/package_release.sh --verify`.
+
+---
+
+## `v0.3.7+` — Stabilization & Community Iteration Buffer
+
+Reserve `v0.3.7+` for follow-up polish, bug fixes, showcase games, and performance tuning uncovered while building real games with `v0.3.1`–`v0.3.6`, without prematurely burning major/minor version numbers.
 
 ---
 

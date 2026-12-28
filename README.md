@@ -150,6 +150,8 @@ All media calls (`myaku.render.shot`, `contact_sheet`, `compare_lighting`, `reco
 
 All 11 worlds ship inside the portable starter pack and render natively on Apple Metal at 1080p60 with synced procedural audio. Watch them live on the [**Showcase Site**](https://myaku.kevinmok.com).
 
+Watch [The Gate Test](showcase/media/features/15_the_gate_test.mp4) and its rainy bridge rematch, [Lantern Crossing](showcase/media/features/16_lantern_crossing.mp4). The [six-second shrine duel](showcase/media/features/14_shrine_duel.mp4) loops the three original exchanges. The [motion showcase guide](docs/showcase-motion.md) explains how to render the films and compare the baked and procedural climbs.
+
 | World | Mode | Key Rendering &amp; Simulation Tech |
 |---|---|---|
 | **Cozy Miniature Isometric** | Orthographic 3D | Afternoon HDR sun, PCSS shadows, 6 lanterns, lilypad pond, Filmic tone map |

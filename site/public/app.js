@@ -6,14 +6,8 @@
    - Strict asymmetric edge-clamp: outer door borders NEVER appear onscreen
    - Smooth Kamishibai card-slide choreography in Act 2 Specimen Fan
    - Auto-cycling Before -> Wipe -> After MCP demos with zero layout shift
-   - Rich 12-tile visual capabilities bento with hover-to-play live Metal video
+   - Feature films with hover previews
    ============================================================================ */
-
-const HERO_WORLDS = {
-  cozy: { video: "media/demos/hero_cozy_web.mp4", poster: "media/styles/cozy_isometric.webp" },
-  shrine2d: { video: "media/demos/hero_shrine2d_web.mp4", poster: "media/styles/pixel_platformer_2d.webp" },
-  cyber: { video: "media/demos/hero_cyber_web.mp4", poster: "media/styles/cyberpunk_neon.webp" }
-};
 
 const WORLDS = [
   {
@@ -21,9 +15,9 @@ const WORLDS = [
     title: "Cozy Miniature Isometric",
     category: "isometric",
     kindLabel: "Orthographic 3D",
-    summary: "Sunlit cottage garden, lilypad pond, wooden bridge, and drifting petals.",
-    video: "media/styles/cozy_isometric.mp4",
-    still: "media/styles/cozy_isometric.webp",
+    summary: "The traveler takes a slow stroll across a lantern bridge beside the cottage garden.",
+    video: "media/styles/cozy_isometric.mp4?v=3",
+    still: "media/styles/cozy_isometric.webp?v=3",
     lighting: "Afternoon HDR sun · PCSS shadows · 6 lanterns · Filmic",
     format: "1920x1080 at 60 fps, H.264 BT.709 + AAC"
   },
@@ -43,9 +37,9 @@ const WORLDS = [
     title: "Stylized Sky-Shrine",
     category: "stylized",
     kindLabel: "Stylized 3D",
-    summary: "Depth-and-normal ink outlines layered over physically shaded stone.",
-    video: "media/styles/stylized_shrine.mp4",
-    still: "media/styles/stylized_shrine.webp",
+    summary: "A proud stride across the stone terrace, with ink outlines tracing the figure against the sky.",
+    video: "media/styles/stylized_shrine.mp4?v=3",
+    still: "media/styles/stylized_shrine.webp?v=3",
     lighting: "Ink outline pass · PBR stone · PCSS shadows · atmospheric mist",
     format: "1920x1080 at 60 fps, H.264 BT.709 + AAC"
   },
@@ -65,9 +59,9 @@ const WORLDS = [
     title: "Dark Dungeon",
     category: "isometric",
     kindLabel: "Isometric ARPG",
-    summary: "Warm braziers cutting through dungeon fog with XeGTAO stone joints.",
-    video: "media/styles/dark_dungeon.mp4",
-    still: "media/styles/dark_dungeon.webp",
+    summary: "The traveler creeps between two braziers toward a glowing altar.",
+    video: "media/styles/dark_dungeon.mp4?v=3",
+    still: "media/styles/dark_dungeon.webp?v=3",
     lighting: "5 point lamps · PCSS shadows · XeGTAO · low floor fog",
     format: "1920x1080 at 60 fps, H.264 BT.709 + AAC"
   },
@@ -76,9 +70,9 @@ const WORLDS = [
     title: "Cyberpunk Neon",
     category: "stylized",
     kindLabel: "3D nocturnal",
-    summary: "Wet clearcoat asphalt reflecting layered Myaku neon in the rain.",
-    video: "media/styles/cyberpunk_neon.mp4",
-    still: "media/styles/cyberpunk_neon.webp",
+    summary: "The traveler picks up the pace past neon shopfronts and rain-slick pavement.",
+    video: "media/styles/cyberpunk_neon.mp4?v=3",
+    still: "media/styles/cyberpunk_neon.webp?v=3",
     lighting: "Wet clearcoat reflections · Karis bloom · AgX · rain and steam",
     format: "1920x1080 at 60 fps, H.264 BT.709 + AAC"
   },
@@ -95,12 +89,13 @@ const WORLDS = [
   },
   {
     id: "coastal_outpost",
+    frames: [["Pier", 37], ["Trail", 227], ["Camp", 417]],
     title: "Coastal Outpost",
     category: "3d",
     kindLabel: "3D outdoor",
-    summary: "Golden-hour coastal cliffs, shoreline surf, and warm campfire light.",
-    video: "media/styles/coastal_outpost.mp4",
-    still: "media/styles/coastal_outpost.webp",
+    summary: "A guide in a straw hat joins the traveler on the climb from the dock to the campfire.",
+    video: "media/styles/coastal_outpost.mp4?v=3",
+    still: "media/styles/coastal_outpost.webp?v=3",
     lighting: "Golden-hour HDR sky · split-sum IBL · coastal fog",
     format: "1920x1080 at 60 fps, H.264 BT.709 + AAC"
   },
@@ -109,9 +104,9 @@ const WORLDS = [
     title: "Desert Canyon",
     category: "3d",
     kindLabel: "3D biome swap",
-    summary: "The coastal outpost transformed into red rock via scene data alone.",
-    video: "media/styles/desert_canyon.mp4",
-    still: "media/styles/desert_canyon.webp",
+    summary: "Two tired travelers crest a sand ridge. The camera pulls back to reveal the canyon.",
+    video: "media/styles/desert_canyon.mp4?v=3",
+    still: "media/styles/desert_canyon.webp?v=3",
     lighting: "High-desert HDR sky · warm bounce fill · Filmic tone map",
     format: "1920x1080 at 60 fps, H.264 BT.709 + AAC"
   },
@@ -139,86 +134,179 @@ const WORLDS = [
   }
 ];
 
+const SHRINE_DUEL = {
+  title: "Shrine duel",
+  frames: [["Lunge", 68], ["Counter", 153], ["Parry", 242]],
+  desc: "A traveler tests a masked warden’s guard with a wooden sword. Watch the warden step in for the counter.",
+  video: "media/features/14_shrine_duel.mp4",
+  still: "media/features/14_shrine_duel.webp",
+  proof: "Two rigged fighters · Three timed blade contacts",
+  wide: true
+};
+
+const GATE_TEST = {
+  title: "The Gate Test",
+  frames: [["Salute", 156], ["Counter", 393], ["Bow", 656]],
+  desc: "A masked warden blocks the path through the shrine. Three parries later, watch who bows first.",
+  video: "media/features/15_the_gate_test.mp4",
+  still: "media/features/15_the_gate_test.webp",
+  portrait: {
+    video: "media/demos/gate_portrait.mp4",
+    still: "media/demos/gate_portrait.webp"
+  },
+  proof: "16 seconds · Procedural walk · Wooden practice swords",
+  wide: true
+};
+
+const LANTERN_CROSSING = {
+  title: "Lantern Crossing",
+  frames: [["Slip", 261], ["Low parry", 324], ["Hold", 501]],
+  desc: "The traveler slips on wet cedar and blocks from a crouch. When the warden loses footing, watch where the wooden blade stops.",
+  video: "media/features/16_lantern_crossing.mp4",
+  still: "media/features/16_lantern_crossing.webp",
+  portrait: {
+    video: "media/demos/crossing_portrait.mp4",
+    still: "media/demos/crossing_portrait.webp"
+  },
+  proof: "12 seconds · Four blade contacts · Wet reflections",
+  wide: true
+};
+
+const HERO_WORLDS = {
+  duel: {
+    video: "media/demos/hero_duel_web.mp4",
+    portrait: { video: "media/demos/hero_duel_portrait.mp4", still: "media/demos/hero_duel_portrait.webp" },
+    film: SHRINE_DUEL,
+    playlist: [GATE_TEST, LANTERN_CROSSING, SHRINE_DUEL],
+    seconds: 16
+  },
+  bridge: {
+    video: "media/demos/hero_bridge_web.mp4",
+    portrait: { video: "media/demos/hero_bridge_portrait.mp4", still: "media/demos/hero_bridge_portrait.webp" },
+    film: LANTERN_CROSSING,
+    playlist: [LANTERN_CROSSING, GATE_TEST, SHRINE_DUEL],
+    seconds: 12
+  },
+  cozy: { video: "media/demos/hero_cozy_web.mp4?v=3", film: WORLDS.find((w) => w.id === "cozy_isometric") },
+  shrine2d: { video: "media/demos/hero_shrine2d_web.mp4?v=3", film: WORLDS.find((w) => w.id === "pixel_platformer_2d") },
+  cyber: { video: "media/demos/hero_cyber_web.mp4?v=3", film: WORLDS.find((w) => w.id === "cyberpunk_neon") }
+};
+
 const TWINS = {
   shrine: { left: "pixel_platformer_2d", right: "stylized_shrine" },
   dungeon: { left: "topdown_rpg_2d", right: "dark_dungeon" },
   neon: { left: "pixel_radiance_2d", right: "cyberpunk_neon" }
 };
 
+const CLIMB_FRAMES = [["Step", 91], ["Push-off", 168], ["Run", 249]];
+
 const AGENT_DEMOS = {
   resize: {
     user: "\"Make the explorer bigger on the lawn and add a red Torii by the pond.\"",
-    mcp: "execute · patch_entities(scale: 1.85, add: torii)",
-    agent: "Scaled explorer to 1.85x and placed the red Torii clear of the lantern path.",
-    beforeVideo: "media/demos/resize_before.mp4",
-    beforePoster: "media/demos/resize_before.webp",
-    afterVideo: "media/demos/resize_after.mp4",
-    afterPoster: "media/demos/resize_after.webp",
+    edit: "hero_scale × 1.85 · meadow_gate",
+    agent: "I made the traveler 1.85 times taller and raised the gate so the hood clears the beam. Both takes cross the bridge at 1.82 m/s.",
+    beforeVideo: "media/demos/resize_before.mp4?v=3",
+    beforePoster: "media/demos/resize_before.webp?v=3",
+    afterVideo: "media/demos/resize_after.mp4?v=3",
+    afterPoster: "media/demos/resize_after.webp?v=3",
     beforeStatus: "Before · 1.0x explorer",
     afterStatus: "After · 1.85x explorer + Torii",
-    note: "Auto-playing real native Apple Metal before and after recordings on the exact same camera path.",
+    note: "Both travelers reach the same marks. The larger one takes seven steps to the smaller one’s nine.",
     title: "Resize Hero and Place Torii Gate",
     facts: [
-      ["Edit", "Declarative scene patch over MCP execute()"],
+      ["Edit", "Character scale and gate placement"],
       ["Capture", "Native Apple Metal at 60 fps"]
     ]
   },
   twilight: {
     user: "\"Switch this sunny cottage to warm twilight with glowing lanterns.\"",
-    mcp: "execute · set_light(sky: twilight, lamps: 2.6x)",
-    agent: "Swapped to twilight sky irradiance, boosted lanterns, and enabled Karis bloom.",
-    beforeVideo: "media/demos/twilight_before.mp4",
-    beforePoster: "media/demos/twilight_before.webp",
-    afterVideo: "media/demos/twilight_after.mp4",
-    afterPoster: "media/demos/twilight_after.webp",
+    edit: "sky_twilight.hdr · lanterns × 2.6",
+    agent: "I cooled the sky and raised the lanterns to 2.6 times their afternoon intensity. Watch the light move across the traveler’s coat.",
+    beforeVideo: "media/demos/twilight_before.mp4?v=3",
+    beforePoster: "media/demos/twilight_before.webp?v=3",
+    afterVideo: "media/demos/twilight_after.mp4?v=3",
+    afterPoster: "media/demos/twilight_after.webp?v=3",
     beforeStatus: "Before · Afternoon sun",
     afterStatus: "After · Lantern twilight",
-    note: "Exact same 3D scene transformed purely via lighting data with zero code edits.",
-    title: "Afternoon to Lantern Twilight Relight",
+    note: "The route and camera stay fixed. Look for the lantern reflections on the bridge and pond.",
+    title: "Afternoon to twilight",
     facts: [
-      ["Edit", "Transactional HDR sky and point-lamp patch"],
-      ["Code changed", "Zero lines of Blood touched"]
+      ["Edit", "HDR sky, sunlight, fog, bloom and point lamps"],
+      ["Route speed", "1.55 m/s in both takes"]
     ]
   },
   tower: {
     user: "\"Why did the wooden tower collapse? Brace the base so it holds.\"",
-    mcp: "execute · sim.sweep(base_mass: [12..45])",
-    agent: "Traced tick-72 base impact. Swept five mass candidates in one turn and braced the base.",
-    beforeVideo: "media/demos/tower_before.mp4",
-    beforePoster: "media/demos/tower_before.webp",
-    afterVideo: "media/demos/tower_after.mp4",
-    afterPoster: "media/demos/tower_after.webp",
-    beforeStatus: "Before · Collapses (67 hits)",
-    afterStatus: "After · Holds firm (2 hits)",
+    edit: "block_t0_* · mass 1 → 45",
+    agent: "The marble knocks the bottom row out of place. I increased the mass of those three blocks and replayed the same strike.",
+    beforeVideo: "media/demos/tower_before.mp4?v=3",
+    beforePoster: "media/demos/tower_before.webp?v=3",
+    afterVideo: "media/demos/tower_after.mp4?v=3",
+    afterPoster: "media/demos/tower_after.webp?v=3",
+    beforeStatus: "Before · Base collapses",
+    afterStatus: "After · Base holds",
     note: "Real phys3 CCD simulation. Watch the same marble smash the tower, then bounce cleanly off the braced base.",
-    title: "Causal Collapse Proof and Speculative Sweep",
+    title: "Tower stability",
     facts: [
-      ["Diagnostics", "Impulse chain traced to tick 72"],
-      ["Fix", "Speculative checkpoint sweep in one MCP turn"]
+      ["Impact frames", "67 before and 4 after, over 240 frames"],
+      ["Change", "Three heavier blocks in the bottom row"]
     ]
   },
   walk: {
-    user: "\"Smooth out the traveler's walk up the slope so the boots never slide.\"",
-    mcp: "execute · enable_slope_ik(blend: inertial)",
-    agent: "Enabled inertial dead blending and terrain slope IK. Verified 0 foot-slip events.",
-    beforeVideo: "media/features/07_animate_characters.mp4",
-    beforePoster: "media/features/07_animate_characters.webp",
-    afterVideo: "media/features/07_animate_characters.mp4",
-    afterPoster: "media/features/07_animate_characters.webp",
-    beforeStatus: "Slope IK · 0 foot-slip verified",
-    afterStatus: "Slope IK · 0 foot-slip verified",
-    note: "Dual-quaternion skinning, XPBD cloth scarf, and automated temporal foot-slip checks on Metal.",
-    title: "Slope IK and Foot-Slip Verification",
-    singleClip: true,
+    frames: CLIMB_FRAMES,
+    user: "Show the new gait on the same uphill route. Keep the close-up on the boots.",
+    command: "feature-clip character-ik --out climb.mp4",
+    agent: "I recorded the same climb twice. Switch takes to see how the new gait plants each boot and lengthens the stride into a run.",
+    beforeVideo: "media/demos/walk_before.mp4",
+    beforePoster: "media/demos/walk_before.webp",
+    afterVideo: "media/demos/walk_after.mp4",
+    afterPoster: "media/features/07_animate_characters.webp?v=3",
+    pair: {
+      video: "media/demos/walk_pair.mp4",
+      still: "media/demos/walk_pair.webp",
+      desc: "The left side plays the imported walk and run clips. On the right, Myaku 0.3 generates each stride. Watch the trailing boot as the hill steepens."
+    },
+    beforeStatus: "Before · Baked walk and run",
+    afterStatus: "After · 0.3 procedural gait",
+    note: "Same hill, speed and camera. Switch at any moment or watch both takes side by side.",
+    title: "Uphill walk to run",
     facts: [
-      ["Rigging", "DQS + inertial dead blending + XPBD scarf"],
-      ["Audit", "0 foot-slip events across the climb"]
+      ["Route", "1.36 to 2.9 m/s on the outpost trail"],
+      ["Capture", "360 frames per take at 60 fps"]
     ]
   }
 };
 
-/* Rich 12-item Visual Capabilities Bento (combining hero superpowers + full craft set) */
 const CAPABILITIES = [
+  LANTERN_CROSSING,
+  GATE_TEST,
+  SHRINE_DUEL,
+  {
+    title: "Walk into a run",
+    frames: CLIMB_FRAMES,
+    desc: "Follow the heel and toe on the climb, then watch the traveler lean into a run.",
+    proof: "Procedural gait · Slope IK · Simulated scarf",
+    video: "media/features/07_animate_characters.mp4?v=3",
+    still: "media/features/07_animate_characters.webp?v=3",
+    wide: true
+  },
+  {
+    title: "Model the masked warden",
+    frames: [["Mask", 60], ["Grip", 150], ["Armor", 335]],
+    desc: "See the gold repair on the fox mask, the woven grip and the layered armor up close.",
+    proof: "Rigged character and wooden practice sword · GLB",
+    video: "media/features/08_make_3d_models.mp4?v=3",
+    still: "media/features/08_make_3d_models.webp?v=3",
+    wide: true
+  },
+  {
+    title: "Direct the camera",
+    desc: "Move from street level to a side view of the shrine walk and an overhead shot of the bridge.",
+    proof: "Target tracking · Perspective and orthographic lenses",
+    video: "media/features/10_create_cinematic_cameras.mp4?v=3",
+    still: "media/features/10_create_cinematic_cameras.webp?v=3",
+    wide: true
+  },
   {
     title: "128x72 AI vision and playtest",
     desc: "Agents read exact object visibility and foot-slip audits in a handful of tokens.",
@@ -238,8 +326,8 @@ const CAPABILITIES = [
   {
     title: "Build 3D worlds",
     desc: "Swap terrain, water, sky, and scatter declaratively without touching code.",
-    video: "media/features/01_build_3d_worlds.mp4",
-    still: "media/features/01_build_3d_worlds.webp"
+    video: "media/features/01_build_3d_worlds.mp4?v=3",
+    still: "media/features/01_build_3d_worlds.webp?v=3"
   },
   {
     title: "2D pixel games with GPU GI",
@@ -262,11 +350,10 @@ const CAPABILITIES = [
     wide: true
   },
   {
-    title: "Character animation and slope IK",
-    desc: "Dual-quaternion skinning, dead blending, and XPBD cloth verified frame by frame.",
-    proof: "DQS + Dead Blending + 0 foot-slip",
-    video: "media/features/07_animate_characters.mp4",
-    still: "media/features/07_animate_characters.webp",
+    title: "Build game interfaces",
+    desc: "Check how a pause menu reads over a moving scene with layout, contrast, and hit-target audits.",
+    video: "media/features/09_build_game_uis.mp4",
+    still: "media/features/09_build_game_uis.webp",
     wide: true
   },
   {
@@ -278,26 +365,14 @@ const CAPABILITIES = [
   {
     title: "Visual effects and foley",
     desc: "Rain, embers, steam, and sparks locked to synced procedural audio.",
-    video: "media/features/06_create_visual_effects.mp4",
-    still: "media/features/06_create_visual_effects.webp"
-  },
-  {
-    title: "Offline 3D models",
-    desc: "Cook PBR props and rigs with Bloodshot and Baku with zero runtime bloat.",
-    video: "media/features/08_make_3d_models.mp4",
-    still: "media/features/08_make_3d_models.webp"
-  },
-  {
-    title: "Game UIs and cameras",
-    desc: "Automated layout, contrast, and hit-target audits plus multi-shot camera splines.",
-    video: "media/features/09_build_game_uis.mp4",
-    still: "media/features/09_build_game_uis.webp"
+    video: "media/features/06_create_visual_effects.mp4?v=3",
+    still: "media/features/06_create_visual_effects.webp?v=3"
   },
   {
     title: "1080p60 proof clips",
     desc: "Deterministic BT.709 H.264 gameplay videos with synced audio in one call.",
-    video: "media/features/13_record_gameplay_clips.mp4",
-    still: "media/features/13_record_gameplay_clips.webp"
+    video: "media/features/13_record_gameplay_clips.mp4?v=3",
+    still: "media/features/13_record_gameplay_clips.webp?v=3"
   }
 ];
 
@@ -361,6 +436,8 @@ const doorRight = document.getElementById("door-right");
 const doorOverlay = document.getElementById("door-overlay");
 const heroVideo = document.getElementById("hero-video");
 const heroOpenBar = document.getElementById("hero-open-bar");
+const heroWatch = document.getElementById("hero-watch");
+const portraitStage = window.matchMedia("(max-aspect-ratio: 6/5)");
 const lightingSection = document.getElementById("lighting");
 const finaleSection = document.getElementById("finale");
 const finaleScene = document.getElementById("finale-scene");
@@ -402,7 +479,7 @@ function playSafe(vid) {
 
 let heroVideoHydrated = false;
 function hydrateHeroVideo() {
-  if (heroVideoHydrated || isScreenshotMode || !heroVideo) return;
+  if (heroVideoHydrated || prefersReduced || isScreenshotMode || lightbox.open) return;
   heroVideoHydrated = true;
   playSafe(heroVideo);
 }
@@ -442,6 +519,7 @@ function applyScrollVisuals(overrideP) {
     doorLeft.style.transform = `translate3d(${leftX.toFixed(2)}%, 0, 0) scale(${dScale.toFixed(4)})`;
     doorRight.style.transform = `translate3d(${rightX.toFixed(2)}%, 0, 0) scale(${dScale.toFixed(4)})`;
     doorStage.style.visibility = openT >= 0.995 ? "hidden" : "visible";
+    if (openT > 0 && y < coverSection.offsetHeight) hydrateHeroVideo();
 
     // Arrival title card rises gently and clears before doors reach halfway open
     const titleFade = clamp(1 - coverT / 0.28, 0, 1);
@@ -450,14 +528,18 @@ function applyScrollVisuals(overrideP) {
     doorOverlay.style.visibility = titleFade <= 0.01 ? "hidden" : "visible";
     doorOverlay.style.pointerEvents = titleFade > 0.35 ? "auto" : "none";
 
-    // Living 60 fps 3D Metal stage behind the doors: subtle zoom-in + parallax peering through the seam!
-    const vScale = 1.10 - openT * 0.08;
-    heroVideo.style.transform = `translate3d(${(-px * 14).toFixed(1)}px, ${(-py * 8).toFixed(1)}px, 0) scale(${vScale.toFixed(4)})`;
+    // The two films with portrait cuts already have their own camera moves.
+    if (!HERO_WORLDS[heroVideo.dataset.world].portrait) {
+      const vScale = 1.10 - openT * 0.08;
+      heroVideo.style.transform = `translate3d(${(-px * 14).toFixed(1)}px, ${(-py * 8).toFixed(1)}px, 0) scale(${vScale.toFixed(4)})`;
+    }
     heroOpenBar.classList.toggle("is-revealed", coverT > 0.56);
+    heroOpenBar.inert = coverT <= 0.56;
   } else {
     doorOverlay.style.opacity = "1";
     doorOverlay.style.visibility = "visible";
     heroOpenBar.classList.add("is-revealed");
+    heroOpenBar.inert = false;
   }
 
   // Act 5 subtle scroll-driven lighting shutter entrance
@@ -491,24 +573,64 @@ function tickMotion() {
 
 // "Open the stage" button smoothly scrolls open the Kamishibai doors
 document.getElementById("open-doors-btn").addEventListener("click", () => {
+  if (prefersReduced) return watchHero();
   hydrateHeroVideo();
   const coverTravel = Math.max(0, coverSection.offsetHeight - window.innerHeight);
   window.scrollTo({ top: Math.round(coverTravel * 0.88), behavior: prefersReduced ? "instant" : "smooth" });
 });
 
-// Live hero world switcher once doors open
-document.querySelectorAll("#hero-world-pills button").forEach((btn) => {
+function selectHero(key) {
+  const { video, film, portrait, seconds = 8 } = HERO_WORLDS[key];
+  const narrow = portraitStage.matches && portrait;
+  heroVideo.dataset.world = key;
+  heroVideo.style.transform = "";
+  heroVideo.poster = narrow ? portrait.still : film.still;
+  heroVideo.dataset.src = narrow ? portrait.video : video;
+  heroVideo.setAttribute("aria-label", film.desc || film.summary);
+  heroWatch.querySelector("span").textContent = `${seconds}s · 1080p60`;
+  if (heroVideoHydrated && !lightbox.open && coverSection.getBoundingClientRect().bottom > 0) playSafe(heroVideo);
+}
+
+function watchHero() {
+  const { film, playlist = [film] } = HERO_WORLDS[heroVideo.dataset.world];
+  openLightbox(playlist.map((item) => ({
+    ...item,
+    desc: item.desc || item.summary,
+    facts: [["Scene", item.proof || item.lighting], ["Capture", "1080p60 on Apple Metal"]]
+  })), 0);
+}
+
+heroWatch.addEventListener("click", watchHero);
+portraitStage.addEventListener("change", () => {
+  const key = heroVideo.dataset.world;
+  if (HERO_WORLDS[key].portrait) selectHero(key);
+});
+
+const heroTabs = [...document.querySelectorAll("#hero-world-pills button")];
+heroTabs.forEach((btn, i) => {
   btn.addEventListener("click", () => {
-    const hw = HERO_WORLDS[btn.dataset.heroWorld];
-    if (!hw) return;
-    document.querySelectorAll("#hero-world-pills button").forEach((b) => {
+    heroTabs.forEach((b) => {
       b.setAttribute("aria-selected", String(b === btn));
+      b.tabIndex = b === btn ? 0 : -1;
     });
-    heroVideo.poster = hw.poster;
-    heroVideo.dataset.src = hw.video;
-    heroVideoHydrated = true;
-    heroVideo.src = hw.video;
-    playSafe(heroVideo);
+    document.getElementById("hero-video-wrap").setAttribute("aria-labelledby", btn.id);
+    selectHero(btn.dataset.heroWorld);
+    hydrateHeroVideo();
+  });
+  btn.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    const last = heroTabs.length - 1;
+    let next;
+    switch (event.key) {
+      case "Home": next = 0; break;
+      case "End": next = last; break;
+      case "ArrowLeft": next = i === 0 ? last : i - 1; break;
+      case "ArrowRight": next = i === last ? 0 : i + 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    heroTabs[next].focus({ preventScroll: true });
+    heroTabs[next].click();
   });
 });
 
@@ -617,10 +739,8 @@ document.getElementById("fan-back-2").addEventListener("click", () => selectWorl
 
 document.getElementById("fan-lightbox").addEventListener("click", () => {
   const items = filteredWorlds.map((w) => ({
-    title: w.title,
+    ...w,
     desc: w.summary,
-    video: w.video,
-    still: w.still,
     facts: [["Style", w.kindLabel], ["Pipeline", w.lighting], ["Capture", w.format]]
   }));
   openLightbox(items, activeWorldIdx);
@@ -684,7 +804,7 @@ document.getElementById("twin-open-3d").addEventListener("click", () => {
 /* ============================================================================
    ACT 3: AUTO-CYCLING BEFORE <-> AFTER MCP STAGE (ZERO BUTTON JUMP!)
    ============================================================================ */
-let activeDemoKey = "resize";
+let activeDemoKey = "walk";
 let activeDemoState = "after";
 let autoDemoOn = !prefersReduced && !isScreenshotMode;
 let demoInView = false;
@@ -703,6 +823,7 @@ const demoVidAfter = document.getElementById("demo-video-after");
 const demoVidBefore = document.getElementById("demo-video-before");
 const demoStateToggle = document.getElementById("demo-state-toggle");
 const demoAutoBtn = document.getElementById("demo-auto-btn");
+const demoExpand = document.getElementById("demo-expand");
 const demoProgress = document.getElementById("demo-progress");
 const paperWipe = document.getElementById("paper-wipe");
 
@@ -719,16 +840,17 @@ function pulseMcpStep() {
   setTimeout(() => demoMcpStep.classList.remove("is-pulsing"), 420);
 }
 
-function setDemoState(state, withWipe) {
+function setDemoState(state, withWipe, matchTime = true) {
   const d = AGENT_DEMOS[activeDemoKey];
-  activeDemoState = d.singleClip ? "after" : state;
+  const switching = activeDemoState !== state;
+  activeDemoState = state;
   demoElapsedMs = 0;
 
   demoStateToggle.querySelectorAll("button").forEach((b) => {
     b.setAttribute("aria-selected", String(b.dataset.state === activeDemoState));
   });
 
-  const showBefore = activeDemoState === "before" && !d.singleClip;
+  const showBefore = activeDemoState === "before";
   const fromVid = showBefore ? demoVidAfter : demoVidBefore;
   const toVid = showBefore ? demoVidBefore : demoVidAfter;
 
@@ -737,8 +859,9 @@ function setDemoState(state, withWipe) {
     if (!showBefore) pulseMcpStep();
   }
 
-  if (fromVid && toVid && Number.isFinite(fromVid.currentTime) && fromVid.currentTime > 0) {
-    try { toVid.currentTime = fromVid.currentTime; } catch (_) {}
+  if (switching && matchTime && Number.isFinite(fromVid.currentTime)) {
+    // When the second file is still loading, currentTime sets its start position.
+    toVid.currentTime = fromVid.currentTime;
   }
 
   demoVidBefore.classList.toggle("is-hidden", !showBefore);
@@ -764,11 +887,11 @@ function loadDemo(key, fromUser) {
   });
 
   demoUserText.textContent = d.user;
-  demoMcpCall.textContent = d.mcp;
+  demoMcpStep.querySelector(".mcp-label").textContent = d.command ? "myaku-lab" : "Scene";
+  demoMcpCall.textContent = d.command || d.edit;
   demoAgentText.textContent = d.agent;
   demoFootnote.textContent = d.note;
-  demoStateToggle.classList.toggle("is-hidden", Boolean(d.singleClip));
-  demoAutoBtn.classList.toggle("is-hidden", Boolean(d.singleClip));
+  demoExpand.textContent = d.pair ? "Side by side" : "Full screen";
 
   demoVidAfter.dataset.poster = d.afterPoster;
   demoVidAfter.dataset.src = d.afterVideo;
@@ -781,8 +904,8 @@ function loadDemo(key, fromUser) {
   }
 
   // Start on Before briefly when auto-playing so visitors immediately watch it wipe to After!
-  const startState = (!d.singleClip && autoDemoOn && fromUser) ? "before" : "after";
-  setDemoState(startState, fromUser);
+  const startState = autoDemoOn && fromUser ? "before" : "after";
+  setDemoState(startState, fromUser, false);
 }
 
 function updateAutoButton() {
@@ -808,24 +931,31 @@ demoAutoBtn.addEventListener("click", () => {
   updateAutoButton();
 });
 
-document.getElementById("demo-expand").addEventListener("click", () => {
-  const d = AGENT_DEMOS[activeDemoKey];
-  const isBefore = activeDemoState === "before" && !d.singleClip;
-  openLightbox([{
-    title: `${d.title} (${isBefore ? "Before" : "After"})`,
+function openDemoTakes(d) {
+  const takes = ["before", "after"].map((state) => ({
+    title: `${d.title} (${state === "before" ? "Before" : "After"})`,
     desc: d.agent,
-    video: isBefore ? d.beforeVideo : d.afterVideo,
-    still: isBefore ? d.beforePoster : d.afterPoster,
+    video: d[state + "Video"],
+    still: d[state + "Poster"],
+    frames: d.frames,
     facts: d.facts
-  }], 0);
-});
+  }));
+  if (d.pair) {
+    takes.unshift({ ...d.pair, title: d.title, facts: d.facts, frames: d.frames });
+    openLightbox(takes, 0);
+  } else {
+    openLightbox(takes, activeDemoState === "before" ? 0 : 1);
+  }
+}
+
+demoExpand.addEventListener("click", () => openDemoTakes(AGENT_DEMOS[activeDemoKey]));
+document.getElementById("compare-gaits").addEventListener("click", () => openDemoTakes(AGENT_DEMOS.walk));
 
 // Gentle automatic Before <-> After loop whenever Act 3 is visible
-if (!isScreenshotMode && !prefersReduced) {
+if (!isScreenshotMode) {
   setInterval(() => {
-    const d = AGENT_DEMOS[activeDemoKey];
-    if (!autoDemoOn || !demoInView || d.singleClip || lightbox.open || mcpDialog.open) return;
-    const limit = activeDemoState === "before" ? BEFORE_MS : AFTER_MS;
+    if (!autoDemoOn || !demoInView || lightbox.open || mcpDialog.open) return;
+    const limit = activeDemoKey === "walk" ? 6000 : activeDemoState === "before" ? BEFORE_MS : AFTER_MS;
     demoElapsedMs += 100;
     demoProgress.style.width = `${clamp((demoElapsedMs / limit) * 100, 0, 100).toFixed(1)}%`;
     if (demoElapsedMs >= limit) {
@@ -835,7 +965,7 @@ if (!isScreenshotMode && !prefersReduced) {
 }
 
 /* ============================================================================
-   ACT 4: WHAT YOUR AGENT CAN BUILD — RICH 12-TILE VISUAL BENTO
+   ACT 4: WHAT YOUR AGENT CAN BUILD — FEATURE FILMS
    ============================================================================ */
 const capBento = document.getElementById("cap-bento");
 
@@ -874,12 +1004,9 @@ CAPABILITIES.forEach((c, idx) => {
 
   tile.addEventListener("click", () => {
     const items = CAPABILITIES.map((x) => ({
-      title: x.title,
-      desc: x.desc,
-      video: x.video,
-      still: x.still,
+      ...x,
       facts: x.proof
-        ? [["Verified proof", x.proof], ["Capture", "1920x1080 at 60 fps on native Apple Metal"]]
+        ? [["Details", x.proof], ["Capture", "1920x1080 at 60 fps on native Apple Metal"]]
         : [["Capture", "1920x1080 at 60 fps on native Apple Metal"]]
     }));
     openLightbox(items, idx);
@@ -975,37 +1102,85 @@ const lbDesc = document.getElementById("lb-desc");
 const lbFacts = document.getElementById("lb-facts");
 const lbCount = document.getElementById("lb-count");
 const lbMode = document.getElementById("lb-mode");
+const lbFrames = document.getElementById("lb-frames");
+const portraitFilm = window.matchMedia("(max-width: 920px) and (max-aspect-ratio: 4/5)");
 
 let lbItems = [];
 let lbIdx = 0;
 let lbView = "video";
 
-function renderLightbox() {
+function clearLightboxStage() {
+  lbFrames.replaceChildren();
+  const video = lbStage.querySelector("video");
+  if (video) {
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+  }
+  lbStage.replaceChildren();
+}
+
+function addFrameControls(video, frames) {
+  if (!frames) return;
+  for (const [label, frame] of frames) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.title = `Pause on frame ${frame}`;
+    button.addEventListener("click", () => {
+      video.autoplay = false;
+      video.pause();
+      // Seek inside the frame so rounding cannot select the previous pose.
+      video.currentTime = (frame + 0.5) / 60;
+    });
+    lbFrames.appendChild(button);
+  }
+}
+
+function renderLightbox(resume = null) {
   const item = lbItems[lbIdx];
   if (!item) return;
+  const usePortrait = portraitFilm.matches && !!item.portrait;
+  const media = usePortrait ? item.portrait : item;
+  lightbox.classList.toggle("is-portrait", usePortrait);
+  lightbox.scrollTop = 0;
+  lightbox.querySelector(".lightbox-side").scrollTop = 0;
   lbTitle.textContent = item.title;
   lbDesc.textContent = item.desc;
   lbCount.textContent = `${lbIdx + 1} of ${lbItems.length}`;
   lbFacts.innerHTML = (item.facts || []).map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("");
   lbMode.querySelectorAll("button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.mode === lbView)));
-  lbMode.classList.toggle("is-hidden", !item.still);
+  lbMode.classList.toggle("is-hidden", !media.still);
 
-  lbStage.innerHTML = "";
-  if (lbView === "still" && item.still) {
+  clearLightboxStage();
+  if (lbView === "still" && media.still) {
     const img = document.createElement("img");
-    img.src = item.still;
+    img.src = media.still;
     img.alt = item.title;
     lbStage.appendChild(img);
   } else {
     const vid = document.createElement("video");
-    vid.src = item.video;
-    if (item.still) vid.poster = item.still;
+    vid.src = media.video;
+    if (media.still) vid.poster = media.still;
+    if (resume) {
+      vid.currentTime = resume.time;
+      vid.muted = resume.muted;
+      if (vid.volume !== resume.volume) vid.volume = resume.volume;
+      vid.defaultPlaybackRate = vid.playbackRate = resume.rate;
+    }
     vid.controls = true;
-    vid.autoplay = true;
+    vid.autoplay = !resume?.paused;
     vid.playsInline = true;
     lbStage.appendChild(vid);
+    addFrameControls(vid, item.frames);
   }
 }
+
+portraitFilm.addEventListener("change", () => {
+  if (!lightbox.open || !lbItems[lbIdx]?.portrait) return;
+  const v = lbStage.querySelector("video");
+  renderLightbox(v && { time: v.currentTime, paused: v.paused, muted: v.muted, volume: v.volume, rate: v.playbackRate });
+});
 
 function openLightbox(items, idx) {
   lbItems = items;
@@ -1017,10 +1192,15 @@ function openLightbox(items, idx) {
   lightbox.showModal();
 }
 
-function closeLightbox() { lbStage.innerHTML = ""; lightbox.close(); updateWasmPlayback(); }
+function closeLightbox() { lightbox.close(); }
 document.getElementById("lb-close").addEventListener("click", closeLightbox);
 lightbox.addEventListener("click", (e) => { if (e.target === lightbox) closeLightbox(); });
-lightbox.addEventListener("close", () => { lbStage.innerHTML = ""; updateWasmPlayback(); });
+lightbox.addEventListener("close", () => {
+  clearLightboxStage();
+  updateWasmPlayback();
+  if (heroVideoHydrated && coverSection.getBoundingClientRect().bottom > 0) playSafe(heroVideo);
+  if (demoInView) playSafe(activeDemoState === "before" ? demoVidBefore : demoVidAfter);
+});
 document.getElementById("lb-prev").addEventListener("click", () => { lbIdx = (lbIdx - 1 + lbItems.length) % lbItems.length; renderLightbox(); });
 document.getElementById("lb-next").addEventListener("click", () => { lbIdx = (lbIdx + 1) % lbItems.length; renderLightbox(); });
 lbMode.querySelectorAll("button").forEach((btn) => btn.addEventListener("click", () => { lbView = btn.dataset.mode; renderLightbox(); }));
@@ -1029,9 +1209,9 @@ document.querySelectorAll("[data-open-reel]").forEach((btn) => {
   btn.addEventListener("click", () => {
     openLightbox([{
       title: "Myaku 54-Second Engine Reel",
-      desc: "Nine native rendering styles captured straight off Apple Metal at 1080p60 with original procedural audio.",
-      video: "media/myaku_sizzle_reel.mp4",
-      still: "media/styles/cozy_isometric.webp",
+      desc: "The warden swings at the shrine. The traveler blocks on a rain-soaked bridge. Watch nine chapters captured on Apple Metal with an original score.",
+      video: "media/myaku_sizzle_reel.mp4?v=4",
+      still: SHRINE_DUEL.still,
       facts: [["Format", "54 seconds, 1920x1080 at 60 fps, BT.709 H.264 + AAC"]]
     }], 0);
   });
@@ -1345,7 +1525,7 @@ if (!isScreenshotMode && "IntersectionObserver" in window) {
         demoInView = entry.isIntersecting;
         if (demoInView) {
           demosNearViewport = true;
-          const activeVid = activeDemoState === "before" && !AGENT_DEMOS[activeDemoKey].singleClip ? demoVidBefore : demoVidAfter;
+          const activeVid = activeDemoState === "before" ? demoVidBefore : demoVidAfter;
           if (!lightbox.open) playSafe(activeVid);
         } else {
           demoVidBefore.pause();
@@ -1371,14 +1551,12 @@ if (!isScreenshotMode && "IntersectionObserver" in window) {
     }
   });
 
-  window.addEventListener("scroll", () => {
-    if (window.scrollY > 4) hydrateHeroVideo();
-  }, { passive: true, once: true });
 }
 
+selectHero("duel");
 renderWorldList();
 selectWorld(0, false);
-loadDemo("resize", false);
+loadDemo(activeDemoKey, false);
 updateAutoButton();
 setCutaway("dev");
 setCompareSplit(50, false);
@@ -1458,13 +1636,6 @@ Promise.all([
       });
     });
   } else {
-    // Hydrate the lightweight 1.4 MB hero video right after doors & first paint settle
-    const startHero = () => hydrateHeroVideo();
-    if (document.readyState === "complete") {
-      setTimeout(startHero, 60);
-    } else {
-      window.addEventListener("load", () => setTimeout(startHero, 60), { once: true });
-    }
     requestAnimationFrame(tickMotion);
   }
 });
