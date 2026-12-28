@@ -1,0 +1,267 @@
+// The event log is authoritative. Facts, deduplication indices and journal
+// views are caches rebuilt by replay. No rewards or UI calls happen here.
+namespace quest
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Action {
+    Started
+    Progressed { delta: u32 }
+    Completed
+    Failed
+    Skipped
+    Reverted
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct QuestEvent {
+    pub seq: u64
+    pub quest_id: u32
+    pub graph_revision: u64
+    pub node_id: u32
+    pub tick: u64
+    pub occurrence_seq: u32
+    pub action: Action
+    pub early_completion: bool
+}
+
+pub fn QuestEvent.occurrence(e: QuestEvent) -> core.EventOccurrenceId {
+    core.EventOccurrenceId { tick: e.tick, seq: e.occurrence_seq }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Locked
+    Available
+    Active
+    Completed
+    Failed
+    Skipped
+    Cancelled
+}
+
+@derive(Copy, Eq, Show)
+pub struct Row {
+    pub status: Status = .Locked
+    pub progress: u32 = 0
+}
+
+@derive(Copy, Eq)
+pub struct Change {
+    pub source: core.EventOccurrenceId
+    pub node_id: u32
+    pub before: Row
+    pub after: Row
+}
+
+@derive(Copy, Eq, Show)
+pub struct Receipt {
+    pub seq: u64
+    pub appended: bool
+    pub early_completion: bool
+}
+
+@derive(Copy)
+priv struct Fact {
+    priv progress: u32 = 0
+    priv started: bool = false
+    priv completed_at: u64 = 0
+    priv failed: bool = false
+    priv skipped: bool = false
+}
+
+pub struct Journal {
+    priv revision: u64
+    priv log: Vec<QuestEvent>
+    priv seen: Map<EventKey, u64>
+    priv facts: Vec<Fact>
+    priv rows: Vec<Row>
+    priv scratch: Vec<Row>
+    priv changes: Vec<Change>
+}
+
+// One gameplay signal may address several independent objectives.
+// Retrying any part of that fan-out cannot increment an objective twice.
+@derive(Copy, Eq, Hash)
+priv struct EventKey {
+    priv source: core.EventOccurrenceId
+    priv node_id: u32
+}
+
+priv fn ready(g: Graph, i: u64, rows: [Row]) -> bool {
+    let deps = g.incoming[i]
+    if deps.is_empty() { return true }
+    let count: u64 = 0
+    for edge in deps {
+        let actual = rows[edge.source].status
+        let satisfied = match edge.on {
+            .Completed => actual == .Completed
+            .Failed => actual == .Failed
+            .Skipped => actual == .Skipped
+        }
+        if satisfied { count += 1 }
+    }
+    match g.nodes[i].join {
+        .All => count == deps.len()
+        .Any => count > 0
+        .Xor => count == 1
+    }
+}
+
+priv fn visible(fact: Fact, unlocked: bool) -> Status {
+    if !unlocked { return .Locked }
+    if fact.failed { return .Failed }
+    if fact.skipped { return .Skipped }
+    if fact.completed_at != 0 { return .Completed }
+    if fact.started || fact.progress != 0 { return .Active }
+    .Available
+}
+
+// An existing eligible winner keeps its branch. Simultaneous unlocks
+// break ties by the original completion sequence, never by node order.
+@budget(max_heap_allocs: 0)
+priv fn project(g: Graph, facts: [Fact], before: [Row], mut next: [Row]) {
+    for group in g.order {
+        let winner: Option<u64> = .None
+        for i in group {
+            let status = visible(facts[i], ready(g, i, next))
+            next[i] = Row { status, progress: facts[i].progress }
+            if status == .Completed {
+                if winner is .Some(other) {
+                    if before[other].status == .Completed { continue }
+                    if before[i].status != .Completed && facts[other].completed_at < facts[i].completed_at { continue }
+                }
+                winner = .Some(i)
+            }
+        }
+        if group.len() > 1 && winner is .Some(chosen) {
+            for i in group {
+                if i != chosen { next[i].status = .Cancelled }
+            }
+        }
+    }
+}
+
+/// Set reserve to the expected event count to avoid growing the log on
+/// the simulation thread. No event is discarded when that estimate is low.
+pub fn Journal.new(g: Graph, reserve: u64 = 64) -> Journal {
+    let n = g.nodes.len()
+    let facts = Vec.filled<Fact>(n, Fact {})
+    let rows = Vec.filled<Row>(n, Row {})
+    let scratch = Vec.filled<Row>(n, Row {})
+    project(g, facts, scratch, mut rows)
+    Journal {
+        revision: g.revision
+        log: Vec.with_capacity<QuestEvent>(reserve)
+        seen: Map.with_capacity<EventKey, u64>(reserve)
+        facts, rows, scratch
+        changes: Vec.with_capacity<Change>(n)
+    }
+}
+
+pub fn Journal.row(j: Journal, g: Graph, node_id: u32) -> Row fails { Error } {
+    if j.revision != g.revision { fail .WrongGraph }
+    let .Some(i) = g.index.lookup(node_id) else { fail .UnknownNode }
+    j.rows[i]
+}
+
+pub fn Journal.events(j: Journal) -> [QuestEvent] { j.log.view_of() }
+
+/// All changes in one batch carry the same source occurrence. Within that
+/// batch each objective appears at most once, in stable ID order.
+pub fn Journal.changes(j: Journal) -> [Change] { j.changes.view_of() }
+
+priv fn apply(f: Fact, status: Status, target: u32, seq: u64, action: Action) -> Fact fails { Error } {
+    if action != .Reverted && (status == .Cancelled || f.failed || f.skipped || f.completed_at != 0) {
+        fail .InvalidTransition
+    }
+    let next = f
+    match action {
+        .Progressed { delta } => {
+            if delta == 0 { fail .InvalidTransition }
+            next.progress = std.num.min(std.u32.saturating_add(f.progress, delta), target)
+        }
+        .Completed => next.progress = target
+        .Started => {
+            if status != .Available { fail .InvalidTransition }
+            next.started = true
+        }
+        .Failed | .Skipped => {
+            if status == .Locked { fail .InvalidTransition }
+            next.failed = action == .Failed
+            next.skipped = action == .Skipped
+        }
+        .Reverted => return Fact {}
+    }
+    if next.progress == target { next.completed_at = seq }
+    next
+}
+
+pub fn Journal.record(
+    mut j: Journal
+    g: Graph
+    occurrence: core.EventOccurrenceId
+    node_id: u32
+    action: Action
+) -> Receipt fails { Error } {
+    if j.revision != g.revision { fail .WrongGraph }
+    let key = EventKey { source: occurrence, node_id }
+    if j.seen.lookup(key) is .Some(offset) {
+        let prior = j.log[offset]
+        if prior.action != action { fail .OccurrenceConflict }
+        j.changes.clear()
+        return Receipt { seq: prior.seq, appended: false, early_completion: prior.early_completion }
+    }
+    let .Some(i) = g.index.lookup(node_id) else { fail .UnknownNode }
+    let seq = j.log.len() + 1
+    let status = j.rows[i].status
+    let next = apply(j.facts[i], status, g.nodes[i].target, seq, action)?
+    let early_completion = status == .Locked && next.completed_at == seq
+    j.seen.insert(key, j.log.len())
+    j.log.push(QuestEvent {
+        seq, quest_id: g.id, graph_revision: g.revision, node_id, tick: occurrence.tick, occurrence_seq: occurrence.seq
+        action, early_completion
+    })
+    j.facts[i] = next
+    project(g, j.facts, j.rows, mut j.scratch)
+    collect_changes(g, occurrence, j.rows, j.scratch, mut j.changes)
+    std.mem.swap(mut j.rows, mut j.scratch)
+    Receipt { seq, appended: true, early_completion }
+}
+
+priv fn collect_changes(g: Graph, source: core.EventOccurrenceId, before: [Row], after: [Row], mut changes: Vec<Change>) {
+    changes.clear()
+    for i in 0..g.nodes.len() {
+        if before[i] != after[i] {
+            changes.push(Change { source, node_id: g.nodes[i].id, before: before[i], after: after[i] })
+        }
+    }
+}
+
+/// Verify sequence, identity and derived early-completion flags. Importing
+/// a checkpoint must never publish the final event's effects a second time.
+pub fn Journal.replay(g: Graph, history: [QuestEvent]) -> Journal fails { Error } {
+    Journal.rebase(g, g.revision, history)?
+}
+
+/// For an explicit game schema migration, allow a known compatible source
+/// revision, e.g. when adding an optional objective. Replay by stable ID
+/// and stamp the new revision only after each event passes validation.
+pub fn Journal.rebase(g: Graph, source_revision: u64, history: [QuestEvent]) -> Journal fails { Error } {
+    let j = Journal.new(g, std.num.max(history.len(), 64))
+    for entry in history {
+        if entry.quest_id != g.id || entry.graph_revision != source_revision { fail .WrongGraph }
+        if entry.seq != j.log.len() + 1 { fail .InvalidSequence }
+        let result = j.record(g, entry.occurrence(), entry.node_id, entry.action)?
+        if !result.appended || result.early_completion != entry.early_completion { fail .InvalidHistory }
+    }
+    j.changes.clear()
+    move j
+}
+
+/// Branch from the first target_seq events. The live history remains intact.
+pub fn Journal.rollback(j: Journal, g: Graph, target_seq: u64) -> Journal fails { Error } {
+    if j.revision != g.revision { fail .WrongGraph }
+    if target_seq > j.log.len() { fail .InvalidSequence }
+    Journal.replay(g, j.log.view_of()[0..target_seq])?
+}
