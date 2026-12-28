@@ -4,6 +4,8 @@
 Texture2D<float4> scene : register(t0, space2);
 Texture2D<float> depths : register(t1, space2);
 Texture2D<float> noise : register(t2, space2);
+Texture2D<float4> effects : register(t3, space2);
+SamplerState effects_sampler : register(s3, space2);
 SamplerState color_sampler : register(s0, space2);
 SamplerState depth_sampler : register(s1, space2);
 SamplerState noise_sampler : register(s2, space2);
@@ -69,6 +71,13 @@ float4 fs_main(float2 uv : TEXCOORD0, float4 pos : SV_Position) : SV_Target0 {
     float3 c = sample_scene(uv);
     float luma = value_of(c);
     float edge = look.z > 0.5 ? roberts(uv,mode) : 0.0;
+    // Depth belongs to the opaque surface. Extinguish its lines under opaque
+    // effects and let an additive flash wash out the ink without punching a hole.
+    if (look.z > 1.5) {
+        float4 fx = effects.SampleLevel(effects_sampler,uv,0);
+        float peak = max(fx.r,max(fx.g,fx.b));
+        edge *= (1.0-saturate(fx.a)) * (1.0-smoothstep(0.018,0.53,peak));
+    }
     if (mode == ANIME_CEL) {
         c = chroma(c,1.08);
         float3 ink = float3(0.046,0.033,0.092) + 0.13*c;

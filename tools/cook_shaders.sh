@@ -401,7 +401,7 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
             style_retro.frag) uniforms=3 samplers=6 ;;
             style_retro_terrain.frag) uniforms=3 samplers=9 ;;
             style_retro_depth.frag|style_point.frag|style_tensor.frag|style_tensor_blur.frag) samplers=1 ;;
-            style_resolve.frag) samplers=3 ;;
+            style_resolve.frag) samplers=4 ;;
             style_oil.frag) samplers=2 ;;
         esac
         # New stages always use the same validated SPIR-V route, even on a shadercross host.
