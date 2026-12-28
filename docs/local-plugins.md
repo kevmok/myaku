@@ -9,6 +9,45 @@ as ordinary scene JSON.
 For a 2D example, the [Lantern challenge](../examples/lantern-challenge/README.md)
 moves the pickup and embers in a generated `topdown2d` project.
 
+## Give a game its first mod
+
+With the CLI, player and Studio installed together, start in a new directory.
+
+```sh
+myaku new lantern --template topdown2d
+cd lantern
+myaku plugins new torch scenes/main.json lantern
+cat plugins/torch/plugin.json
+myaku plugins list
+```
+
+The generator reads the lantern's authored X position, −6.4375 m. It writes
+one manifest with a slider, a bounded numeric argument and the operation
+`myaku.ext.torch.place`. The initial default restores that position. Try
+changing `extensions[0].schema.properties.x.default` to `-6.125` to move the
+pickup five logical pixels to the right. Review the file, then run
+
+```sh
+myaku plugins lock torch
+myaku studio --plugins
+```
+
+Pause, drag **Position X (m)**, then choose **Revert** in the edit feed.
+An agent attached to this session can also call
+`myaku.ext.torch.place({x = -6.125})`. Close Studio and try the preset from
+the manifest in the shipping player.
+
+```sh
+myaku plugins bake myaku.ext.torch.place scenes/main.json scenes/alternate.json
+myaku play --scene scenes/alternate.json
+myaku play --scene scenes/alternate.json --headless
+```
+
+These commands leave `game.json` and the entry scene intact. An edited
+level can change which route wins. Use `--scenario` with a new input tape
+to check that route. `plugins new` refuses unknown targets, links and
+existing manifests. The command leaves the lock and running sessions alone.
+
 ## Try it in Studio
 
 Run these commands in the project root. With Blood 0.0.25 and SDL3 installed,
@@ -90,8 +129,9 @@ roll back. Call `myaku.ext.bounce.moon()` for lunar gravity of −1.62 m/s².
 
 ## Write a plugin
 
-Copy the example to `plugins/<id>/plugin.json`, change its `id` to match
-the directory, then edit the targets, ranges and controls. Use
+Start with `myaku plugins new ID SCENE ENTITY` or copy the example to
+`plugins/<id>/plugin.json`. Match the `id` to the directory and edit the
+targets, ranges and controls. Use
 `myaku plugins schema` to print the generated manifest JSON Schema.
 `myaku plugins list` reports invalid local entries alongside valid ones.
 Locking also validates the capability and dependency rules.

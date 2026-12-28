@@ -45,7 +45,7 @@ moves are 15 and 5 pixels north. The embers still reach the original path.
 Try `myaku.ext.crypt.danger({ y = 0 })` to pass below them safely.
 Use `commit: true` and `dry_run: false` to keep changes in that session.
 
-With a Studio build supporting 2D scenes, run
+From the generated game directory, run
 `myaku studio scenes/main.json --plugins`. Each step of **Lantern Y (m)**
 and **Danger Y (m)** is one logical pixel. Release the slider to commit.
 **Revert** in the feed restores the previous value.
@@ -55,7 +55,7 @@ and **Danger Y (m)** is one logical pixel. Release the slider to commit.
 ```sh
 myaku plugins bake myaku.ext.crypt.challenge scenes/main.json scenes/challenge.json
 myaku plugins bake myaku.ext.crypt.danger scenes/challenge.json scenes/hard.json
-myaku-player --scene scenes/hard.json
+myaku play --scene scenes/hard.json
 ```
 
 The first output moves only the lantern. The second includes both edits.
