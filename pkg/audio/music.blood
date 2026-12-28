@@ -1,5 +1,5 @@
 // Beat-quantized horizontal + vertical adaptive music transport built on audio.BeatGrid & audio.AutoLanes.
-// Supports seamless procedural multi-stem sections, click-free equal-power section crossfades,
+// Supports seamless procedural multi-stem sections, linear or equal-power section crossfades,
 // smooth vertical stem ramps, and zero-allocation hot mixing.
 namespace myaku_audio
 
@@ -16,6 +16,7 @@ pub enum MusicQuantize {
     Immediate
     NextBeat
     NextBar
+    NextPhrase { bars: u32 }
 }
 
 /// Crossfade weighting curve for horizontal section transitions.
@@ -31,6 +32,9 @@ pub struct MusicSection {
     pub name: str
     pub bar_count: u32
     pub loop_frames: u64
+    pub pre_entry_frames: u64 = 0
+    pub post_exit_frames: u64 = 0
+    pub stem_trim: [f32; 4] = [1.0; 4]
     pub stem_count: u64
     pub stem_names: [str; 4]
     pub stems: Vec<PcmClip>
@@ -59,7 +63,11 @@ pub fn MusicSection.is_valid(sec: MusicSection, expected_sr: u32) -> bool {
         return false
     }
     for s in 0..count {
-        if !is_valid_stereo_stem(sec.stems[s], sr) {
+        let available = sec.stems[s].frames()
+        if !is_valid_stereo_stem(sec.stems[s], sr) ||
+            sec.pre_entry_frames > available || sec.loop_frames > available - sec.pre_entry_frames ||
+            sec.post_exit_frames > available - sec.pre_entry_frames - sec.loop_frames ||
+            !sec.stem_trim[s].is_finite() || sec.stem_trim[s] < 0.0 || sec.stem_trim[s] > 1.0 {
             return false
         }
     }
@@ -108,11 +116,14 @@ pub fn MusicSection.to_audio_buffer(sec: MusicSection, gains: [f32; 4]) -> audio
         if g <= 0.0 {
             continue
         }
-        let s_frames = std.num.min(frames, sec.stems[s].frames())
+        if sec.pre_entry_frames >= sec.stems[s].frames() { continue }
+        let s_frames = std.num.min(frames, sec.stems[s].frames() - sec.pre_entry_frames)
+        let level = g * sec.stem_trim[s]
         for f in 0..s_frames {
             let base = f * 2
-            out[base] = out[base] + sec.stems[s].samples[base] * g
-            out[base + 1] = out[base + 1] + sec.stems[s].samples[base + 1] * g
+            let read = (f + sec.pre_entry_frames) * 2
+            out[base] = out[base] + sec.stems[s].samples[read] * level
+            out[base + 1] = out[base + 1] + sec.stems[s].samples[read + 1] * level
         }
     }
     audio.Buffer { sample_rate: sr, samples: move out }
@@ -372,14 +383,17 @@ priv fn sample_section_stereo(sec: MusicSection, frame_idx: u64, gains: [f32; 4]
     if sec.loop_frames == 0 || sec.stems.len() == 0 {
         return (0.0, 0.0)
     }
-    let idx = frame_idx % sec.loop_frames
+    sample_section_raw(sec, sec.pre_entry_frames + frame_idx % sec.loop_frames, gains)
+}
+
+priv fn sample_section_raw(sec: MusicSection, idx: u64, gains: [f32; 4]) -> (f32, f32) {
     let base = idx * 2
     let l: f32 = 0.0
     let r: f32 = 0.0
     let stem_limit = std.num.min(sec.stem_count, sec.stems.len())
     let count = std.num.min(stem_limit, MAX_MUSIC_STEMS)
     for s in 0..count {
-        let g = gains[s]
+        let g = gains[s] * sec.stem_trim[s]
         if g <= 0.0 {
             continue
         }
@@ -426,6 +440,18 @@ pub struct MusicTransport {
     pub default_crossfade_frames: u64
     pub playing: bool
     pub switches_completed: u64
+    pub transitions: Vec<MusicTransition> = []
+    pub stingers: Vec<StingerBinding> = []
+    pub stingers_dropped: u64 = 0
+    pub tails_dropped: u64 = 0
+    pub last_transition: Option<MusicTransitionEvent> = .None
+    pub intensity: IntensityState = IntensityState {}
+    priv stinger_assets: Vec<StingerAsset> = []
+    priv transition: TransitionPlayback = TransitionPlayback {}
+    pub hooks: BeatHooks = BeatHooks {}
+    priv gate: PauseGate = PauseGate {}
+    priv timeline: ScoreTimeline = ScoreTimeline {}
+    priv mixed_frame: u64 = 0
 }
 
 /// Lightweight idle transport with zero clip allocations (used by `AudioEngine.new`).
@@ -521,6 +547,9 @@ pub fn MusicTransport.stop_and_reset(mut t: MusicTransport) {
     t.pending_section = .None
     t.switch_at_frame = 0
     t.playhead_frame = 0
+    reset_beat_hooks(mut t)
+    t.gate = PauseGate {}
+    reset_transitions(mut t)
     t.crossfade_frames_left = 0
     t.crossfade_total_frames = 0
     t.outgoing_section = t.active_section
@@ -547,7 +576,9 @@ pub fn MusicTransport.new_default_adaptive(sample_rate: u32, bpm: f64) -> MusicT
     sections.push(synthesize_adaptive_section(sr, safe_bpm, 2, 110.0, 0))
     sections.push(synthesize_adaptive_section(sr, safe_bpm, 2, 123.47, 1))
     sections.push(synthesize_adaptive_section(sr, safe_bpm, 2, 130.81, 2))
-    MusicTransport.new(sr, safe_bpm, move sections)
+    let t = MusicTransport.new(sr, safe_bpm, move sections)
+    t.transitions.push(MusicTransition { fade_frames: t.default_crossfade_frames })
+    t
 }
 
 pub fn MusicTransport.has_audio(t: MusicTransport) -> bool {
@@ -598,47 +629,35 @@ pub fn MusicTransport.current_bar_and_beat(t: MusicTransport) -> (u64, u32, f32)
     t.bar_and_beat_at(t.playhead_frame)
 }
 
-priv fn next_beat_boundary(grid: audio.BeatGrid, sample_rate: u32, playhead: u64) -> u64 {
-    let fpb = frames_per_beat_f64(grid, sample_rate)
-    if fpb <= 0.0 {
-        return playhead
+priv fn quantized_at(t: MusicTransport, frame: u64, quantize: MusicQuantize) -> u64 {
+    let bpb = std.num.max(1, t.grid.beats_per_bar.to_u64())
+    let beats: u64 = match quantize {
+        .Immediate => return frame
+        .NextBeat => 1
+        .NextBar => bpb
+        .NextPhrase { bars } => bpb * std.num.max(1, bars.to_u64())
     }
-    let idx = (playhead.to_f64() / fpb).to_u64()
-    let cand = grid_beat_boundary(grid, sample_rate, idx)
-    if cand >= playhead {
-        return cand
-    }
-    grid_beat_boundary(grid, sample_rate, idx + 1)
+    let period = frames_per_beat_f64(t.grid, t.sample_rate) * beats.to_f64()
+    let idx = (frame.to_f64() / period).to_u64()
+    let candidate = t.beat_boundary_frame(idx * beats)
+    if candidate >= frame { candidate } else { t.beat_boundary_frame((idx + 1) * beats) }
 }
 
-priv fn next_bar_boundary(grid: audio.BeatGrid, sample_rate: u32, playhead: u64) -> u64 {
-    let bpb = std.num.max(1, grid.beats_per_bar.to_u64())
-    let fpbar = frames_per_beat_f64(grid, sample_rate) * bpb.to_f64()
-    if fpbar <= 0.0 {
-        return playhead
-    }
-    let idx = (playhead.to_f64() / fpbar).to_u64()
-    let cand = grid_bar_boundary(grid, sample_rate, idx)
-    if cand >= playhead {
-        return cand
-    }
-    grid_bar_boundary(grid, sample_rate, idx + 1)
+/// Strictly later boundary for presentation queries. Immediate returns the supplied frame.
+pub fn MusicTransport.next_boundary_after(t: MusicTransport, frame: u64, quantize: MusicQuantize) -> u64 {
+    if quantize == .Immediate { return frame }
+    quantized_at(t, frame + 1, quantize)
 }
 
-/// Queues a horizontal transition to `section_idx`, firing at exact `Immediate`,
-/// `NextBeat`, or `NextBar` frame boundary with a click-free equal-power crossfade.
+/// Queue at the first boundary on or after the next unrendered frame.
 pub fn MusicTransport.request_section(mut t: MusicTransport, section_idx: u64, quantize: MusicQuantize) {
-    if section_idx >= t.sections.len() {
+    if section_idx == t.active_section {
+        cancel_linked_stinger(mut t)
+        t.pending_section = .None
         return
     }
-    let target_frame = match quantize {
-        .Immediate => t.playhead_frame
-        .NextBeat => next_beat_boundary(t.grid, t.sample_rate, t.playhead_frame)
-        .NextBar => next_bar_boundary(t.grid, t.sample_rate, t.playhead_frame)
-    }
-    t.pending_section = .Some(section_idx)
-    t.pending_quantize = quantize
-    t.switch_at_frame = target_frame
+    let rule = MusicTransition { quantize, fade_frames: t.default_crossfade_frames, curve: t.crossfade_curve }
+    let _ = queue_transition(mut t, section_idx, rule)
 }
 
 /// Smoothly ramps vertical stem `stem_idx` (`0..4`) toward `gain` (`[0.0, 1.0]`, finite-clamped)
@@ -689,11 +708,14 @@ pub fn MusicTransport.mix_frames(mut t: MusicTransport, mut out_stereo: [f32], f
     for s in 0..total_samples {
         out_stereo[s] = 0.0
     }
-    if !t.playing || t.sections.is_empty() {
-        return
-    }
-
+    if frames == 0 || t.sections.is_empty() { return }
+    let start = t.playhead_frame
+    let mixed = t.mixed_frame
+    record_score_span(mut t.timeline, mixed, start, t.playing)
+    t.mixed_frame += frames
+    if !t.playing { return }
     for f in 0..frames {
+        if t.intensity.target.is_some() && t.playhead_frame >= t.intensity.next_control { step_intensity(mut t) }
         // Never let an in-flight crossfade push a quantized switch off the BeatGrid!
         // When playhead_frame reaches switch_at_frame, commit the transition on the exact grid
         // frame, folding any remaining outgoing blend seamlessly into the new fade.
@@ -717,13 +739,7 @@ pub fn MusicTransport.mix_frames(mut t: MusicTransport, mut out_stereo: [f32], f
                     t.prev_outgoing_left = 0
                     t.prev_outgoing_total = 0
                 }
-                t.outgoing_section = t.active_section
-                t.outgoing_frame = t.playhead_frame
-                t.active_section = next_idx
-                let xfade = if t.default_crossfade_frames > 0 { t.default_crossfade_frames } else { 1 }
-                t.crossfade_total_frames = xfade
-                t.crossfade_frames_left = xfade
-                t.switches_completed += 1
+                begin_section(mut t, next_idx)
             }
             t.pending_section = .None
         }
@@ -756,7 +772,7 @@ pub fn MusicTransport.mix_frames(mut t: MusicTransport, mut out_stereo: [f32], f
         let l: f32 = 0.0
         let r: f32 = 0.0
         if t.active_section < t.sections.len() {
-            let (al, ar) = sample_section_stereo(t.sections[t.active_section], t.playhead_frame, gains)
+            let (al, ar) = sample_section_stereo(t.sections[t.active_section], t.playhead_frame - t.transition.entry_frame, gains)
             l = al
             r = ar
         }
@@ -799,11 +815,17 @@ pub fn MusicTransport.mix_frames(mut t: MusicTransport, mut out_stereo: [f32], f
             t.crossfade_frames_left -= 1
         }
 
+        if t.pending_section.is_some() || t.transition.active_tails > 0 || t.transition.active_voices > 0 {
+            let (extra_l, extra_r) = transition_layers(mut t, gains)
+            l += extra_l
+            r += extra_r
+        }
         let base = f * 2
         out_stereo[base] = if std.f32.is_finite(l) { l } else { 0.0 }
         out_stereo[base + 1] = if std.f32.is_finite(r) { r } else { 0.0 }
         t.playhead_frame += 1
     }
+    dispatch_beats(mut t.hooks, t.grid, t.sample_rate, start, t.playhead_frame, mixed)
 }
 
 /// Zero-allocation mixing kernel writing interleaved stereo f32 frames into `out_stereo`.

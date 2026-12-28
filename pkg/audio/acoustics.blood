@@ -1,0 +1,230 @@
+// Host casts the rays. The director consumes distances and acoustic properties
+// only, so no world, broadphase or physics types enter the audio package.
+namespace myaku_audio
+
+pub const ACOUSTIC_PROBE_HZ: u32 = 12
+pub const ACOUSTIC_RANGE_M: f32 = 40.0
+pub const PENUMBRA_M: f32 = 0.25
+pub const MAX_EARLY_TAPS: u64 = 6
+priv const OPEN_CUTOFF_HZ: f32 = 18_000.0
+
+/// Twelve evenly distributed probes per second (at most one per tick).
+@budget(max_heap_allocs: 0)
+pub fn acoustic_probe_due(tick: u64, tick_rate_hz: u32) -> bool {
+    if tick_rate_hz == 0 { return false }
+    let hz = tick_rate_hz.to_u64()
+    let phase = tick % hz
+    phase == 0 || phase * ACOUSTIC_PROBE_HZ.to_u64() / hz != (phase - 1) * ACOUSTIC_PROBE_HZ.to_u64() / hz
+}
+
+@derive(Copy, Eq, Show)
+pub struct AcousticRay {
+    pub distance_m: f32 = ACOUSTIC_RANGE_M
+    /// Dot of the normalized ray direction with the listener's right vector.
+    pub pan: f32 = 0.0
+    pub material: Option<surface.AcousticMaterial> = .None
+}
+
+pub fn AcousticRay.miss() -> AcousticRay { AcousticRay {} }
+
+pub fn AcousticRay.hit(distance_m: f32, pan: f32, material: surface.AcousticMaterial) -> AcousticRay {
+    AcousticRay { distance_m, pan, material: .Some(material) }
+}
+
+priv fn ray_material(ray: AcousticRay) -> Option<surface.AcousticMaterial> {
+    if !ray.distance_m.is_finite() || ray.distance_m < 0.0 || ray.distance_m >= ACOUSTIC_RANGE_M { return .None }
+    ray.material
+}
+
+@derive(Copy, Eq, Show)
+pub struct OcclusionState {
+    pub fraction: f32 = 0.0
+    pub gain: f32 = 1.0
+    pub cutoff_hz: f32 = OPEN_CUTOFF_HZ
+    pub pan_bias: f32 = 0.0
+}
+
+/// One center ray, or center / left / right with the side rays offset by PENUMBRA_M.
+/// A clear side path around a blocked center limits the loss and biases the pan.
+@budget(max_heap_allocs: 0)
+pub fn compute_occlusion(rays: [AcousticRay]) -> OcclusionState {
+    if rays.len() != 1 && rays.len() != 3 { return OcclusionState {} }
+    let loss: f32 = 0.0
+    let log_ratio: f32 = 0.0
+    let hits: f32 = 0.0
+    for ray in rays {
+        if ray_material(ray) is .Some(mat) {
+            hits += 1.0
+            loss += sanitize_f32(mat.transmission_loss_db, 0.0, 120.0, 0.0)
+            let low = sanitize_f32(mat.occlusion_min_cutoff_hz, 20.0, OPEN_CUTOFF_HZ, OPEN_CUTOFF_HZ)
+            log_ratio += std.f32.ln(low / OPEN_CUTOFF_HZ)
+        }
+    }
+    if hits == 0.0 { return OcclusionState {} }
+    let fraction = hits / rays.len().to_f32()
+    let bias: f32 = 0.0
+    if rays.len() == 3 && ray_material(rays[0]).is_some() && hits < 3.0 {
+        fraction = std.f32.min(fraction, 0.55)
+        let left_clear = ray_material(rays[1]).is_none()
+        let right_clear = ray_material(rays[2]).is_none()
+        if left_clear != right_clear { bias = if left_clear { -0.18 } else { 0.18 } }
+    }
+    OcclusionState {
+        fraction, gain: audio.db_to_lin(-loss * fraction / hits)
+        cutoff_hz: OPEN_CUTOFF_HZ * std.f32.exp(log_ratio * fraction / hits), pan_bias: bias
+    }
+}
+
+// Channel multipliers and the filter coefficient slew together on the sample
+// timeline. A new voice starts at the supplied state, never with a clear burst.
+@derive(Copy, Eq)
+priv struct OcclusionFilter {
+    left: f32 = 1.0
+    right: f32 = 1.0
+    coeff: f32 = 1.0
+    target_l: f32 = 1.0
+    target_r: f32 = 1.0
+    target_coeff: f32 = 1.0
+    level_l: f32 = 0.0
+    level_r: f32 = 0.0
+    remaining: u64 = 0
+}
+
+priv fn retarget_occlusion(mut f: OcclusionFilter, state: OcclusionState, sr: u32, immediate: bool) {
+    let cutoff = sanitize_f32(state.cutoff_hz, 20.0, OPEN_CUTOFF_HZ, OPEN_CUTOFF_HZ)
+    let gain = clamp_gain(state.gain)
+    let bias = sanitize_f32(state.pan_bias, -0.5, 0.5, 0.0)
+    let coeff = if cutoff >= OPEN_CUTOFF_HZ { 1.0 } else { 1.0 - std.f32.exp(-std.f32.TAU * cutoff / sr.to_f32()) }
+    let l = gain * (1.0 - bias)
+    let r = gain * (1.0 + bias)
+    if !immediate && f.target_l == l && f.target_r == r && f.target_coeff == coeff { return }
+    f.target_l = l
+    f.target_r = r
+    f.target_coeff = coeff
+    if immediate {
+        f.left = l
+        f.right = r
+        f.coeff = coeff
+        f.remaining = 0
+    } else {
+        f.remaining = std.num.max(1, sr.to_u64() * 80 / 1000)
+    }
+}
+
+priv fn occluded_sample(mut f: OcclusionFilter, l: f32, r: f32) -> (f32, f32) {
+    if f.remaining > 0 {
+        let step = 1.0 / f.remaining.to_f32()
+        f.left += (f.target_l - f.left) * step
+        f.right += (f.target_r - f.right) * step
+        f.coeff += (f.target_coeff - f.coeff) * step
+        f.remaining -= 1
+    }
+    if f.coeff == 1.0 {
+        f.level_l = l
+        f.level_r = r
+    } else {
+        f.level_l += f.coeff * (l - f.level_l)
+        f.level_r += f.coeff * (r - f.level_r)
+    }
+    (f.level_l * f.left, f.level_r * f.right)
+}
+
+@derive(Copy, Eq, Show)
+pub struct EarlyTap {
+    pub delay_s: f32 = 0.0
+    pub gain_l: f32 = 0.0
+    pub gain_r: f32 = 0.0
+    pub absorption: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub struct RoomAcoustics {
+    pub volume_m3: f32 = 0.0
+    pub surface_area_m2: f32 = 0.0
+    pub mean_free_path_m: f32 = 0.0
+    pub mean_absorption: f32 = 1.0
+    pub openness: f32 = 1.0
+    pub rt60_s: f32 = 0.05
+    pub tap_count: u64 = 0
+    pub early_taps: [EarlyTap; 6] = [EarlyTap {}; 6]
+}
+
+@derive(Copy)
+pub struct AcousticProbe {
+    priv distances: [f32; 8] = [0.0; 8]
+    priv previous_count: u64 = 0
+}
+
+pub fn AcousticProbe.new() -> AcousticProbe { AcousticProbe {} }
+
+priv fn insert_tap(mut room: RoomAcoustics, distance: f32, absorption: f32, pan: f32) {
+    let delay_s = std.f32.clamp(2.0 * distance / 343.0, 0.005, 0.120)
+    let gain = (1.0 - absorption) * std.f32.min(0.65, 0.5 / distance)
+    let (gain_l, gain_r) = pan_gains(gain, pan)
+    let pos = room.tap_count
+    while pos > 0 && room.early_taps[pos - 1].delay_s > delay_s {
+        if pos < MAX_EARLY_TAPS { room.early_taps[pos] = room.early_taps[pos - 1] }
+        pos -= 1
+    }
+    if pos < MAX_EARLY_TAPS {
+        room.early_taps[pos] = EarlyTap { delay_s, gain_l, gain_r, absorption }
+        room.tap_count = std.num.min(room.tap_count + 1, MAX_EARLY_TAPS)
+    }
+}
+
+/// Six opposing axis rays (+X,-X,+Y,-Y,+Z,-Z) estimate a box. Eight
+/// uniformly distributed rays estimate a sphere. Misses count as open sky.
+@budget(max_heap_allocs: 0)
+pub fn AcousticProbe.update(mut probe: AcousticProbe, rays: [AcousticRay], dt_s: f32) -> Option<RoomAcoustics> {
+    let n = rays.len()
+    if n != 6 && n != 8 { return .None }
+    let alpha: f32 = if probe.previous_count != n {
+        1.0
+    } else {
+        1.0 - std.f32.exp(-sanitize_f32(dt_s, 0.0, 60.0, 0.0) / 0.25)
+    }
+    let room = RoomAcoustics {}
+    let mean: f32 = 0.0
+    let absorption: f32 = 0.0
+    let open: f32 = 0.0
+    for i in 0..n {
+        let hit = ray_material(rays[i])
+        let distance = if hit.is_some() { std.f32.max(0.05, rays[i].distance_m) } else { ACOUSTIC_RANGE_M }
+        probe.distances[i] += alpha * (distance - probe.distances[i])
+        let d = probe.distances[i]
+        mean += d
+        if hit is .Some(mat) {
+            let a = sanitize_f32(mat.absorption, 0.0, 1.0, 1.0)
+            absorption += a
+            insert_tap(mut room, d, a, rays[i].pan)
+        } else {
+            open += 1.0
+            absorption += 1.0
+        }
+    }
+    probe.previous_count = n
+    room.openness = open / n.to_f32()
+    room.mean_absorption = absorption / n.to_f32()
+    if n == 6 {
+        let x = probe.distances[0] + probe.distances[1]
+        let y = probe.distances[2] + probe.distances[3]
+        let z = probe.distances[4] + probe.distances[5]
+        room.volume_m3 = x * y * z
+        room.surface_area_m2 = 2.0 * (x * y + y * z + z * x)
+    } else {
+        let radius = mean / n.to_f32()
+        room.surface_area_m2 = 4.0 * std.f32.PI * radius * radius
+        room.volume_m3 = room.surface_area_m2 * radius / 3.0
+    }
+    room.mean_free_path_m = 4.0 * room.volume_m3 / room.surface_area_m2
+    let a = std.f32.clamp(room.mean_absorption, 0.0001, 0.99)
+    let eyring = -0.161 * room.volume_m3 / (room.surface_area_m2 * std.f32.ln(1.0 - a))
+    room.rt60_s = if room.openness == 1.0 { 0.05 } else { std.f32.clamp(eyring, 0.05, 4.5) }
+    .Some(room)
+}
+
+/// Stateless first reading. Reuse AcousticProbe or AudioEngine.update_room for moving listeners.
+pub fn estimate_room(rays: [AcousticRay]) -> Option<RoomAcoustics> {
+    let probe = AcousticProbe {}
+    probe.update(rays, 0.0)
+}
