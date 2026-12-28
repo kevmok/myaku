@@ -77,6 +77,9 @@ export default {
     }
 
     const headers = new Headers(assetResponse.headers);
+    if (url.pathname.endsWith(".wasm")) {
+      headers.set("Content-Type", "application/wasm");
+    }
     headers.set("Accept-Ranges", "bytes");
     headers.set("Vary", "Range");
     headers.set("X-Content-Type-Options", "nosniff");

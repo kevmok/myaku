@@ -3,7 +3,8 @@
 
 import { readFile } from "node:fs/promises"
 import {
-  BODY_STRIDE, BUTTON, GAMES, PARTICLE_STRIDE, ROLE, SCENE_GAME_ID, SFX, createAutopilot, loadMyakuEngine,
+  BODY_STRIDE, BUTTON, FIXED_TICK_HZ, FIXED_TICK_MS, GAMES, MAX_FRAME_DELTA_MS, PARTICLE_STRIDE, ROLE, SCENE_GAME_ID,
+  SFX, createAutopilot, loadMyakuEngine,
 } from "./myaku-web-player.mjs"
 
 const [wasmPath, ...scenePaths] = process.argv.slice(2)
@@ -176,6 +177,35 @@ for (const path of scenePaths) {
   }
   expect(engine.synth(9).length === 0, "an unknown cue made sound")
   console.log(`synth      ${SFX.COUNT} cues at 48 kHz, peaks: ${peaks.join(", ")}`)
+}
+
+// Verify fixed-tick accumulator parity across 60 / 120 / 144 / 240 Hz displays.
+{
+  const runAtHz = async (hz, seconds) => {
+    const engine = await loadMyakuEngine(module)
+    engine.loadArcade(0, 7)
+    const pilot = createAutopilot(0)
+    let hud = engine.hud()
+    let accMs = 0
+    const frameMs = Math.min(1000 / hz, MAX_FRAME_DELTA_MS)
+    for (let f = 0; f < hz * seconds; f++) {
+      accMs += frameMs
+      while (accMs + 1e-6 >= FIXED_TICK_MS) {
+        accMs -= FIXED_TICK_MS
+        engine.setInput(pilot({ hud, bodies: engine.bodies() }))
+        engine.step(1 / FIXED_TICK_HZ)
+        hud = engine.hud()
+      }
+    }
+    return hud
+  }
+  const ref = await runAtHz(60, 2)
+  expect(ref.tick === 120, `60 Hz ran ${ref.tick} ticks instead of 120`)
+  for (const hz of [120, 144, 240]) {
+    const cur = await runAtHz(hz, 2)
+    expect(cur.tick === ref.tick && cur.state_hash === ref.state_hash, `${hz} Hz diverged from 60 Hz (${cur.tick} vs ${ref.tick}, ${cur.state_hash} vs ${ref.state_hash})`)
+  }
+  console.log(`parity     60/120/144/240 Hz -> ${ref.tick} ticks, hash ${ref.state_hash}`)
 }
 
 console.log("ok: web smoke passed")

@@ -38,7 +38,12 @@ export const ROLE_3D = {
 
 export const BODY_STRIDE = 20
 export const PARTICLE_STRIDE = 8
+export const FIXED_TICK_HZ = 60
+export const FIXED_TICK_MS = 1000 / FIXED_TICK_HZ
+export const MAX_FRAME_DELTA_MS = 100
 
+const FIXED_TICK_DT = 1 / FIXED_TICK_HZ
+const FIXED_TICK_EPS_MS = 1e-6
 const HUD_BYTES = 4096
 const SFX_SECONDS = 1.8
 const LOAD_ERRORS = {
@@ -53,26 +58,58 @@ const LOAD_ERRORS = {
 
 const compiled = new Map()
 
-/** Compiles a wasm URL once, however many canvases share it. Also takes bytes or a Module. */
-function compileModule(source) {
-  if (source instanceof WebAssembly.Module) return Promise.resolve(source)
-  if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) return WebAssembly.compile(source)
-  const url = String(source)
-  if (!compiled.has(url)) {
-    const work = fetch(url).then(async (response) => {
-      if (!response.ok) throw new Error(`Myaku could not load ${url}: HTTP ${response.status}`)
-      return WebAssembly.compile(await response.arrayBuffer())
-    })
-    work.catch(() => compiled.delete(url))
-    compiled.set(url, work)
+/** Instantiates a wasm URL via instantiateStreaming when available, caching the compiled Module. */
+async function instantiateUrl(url, imports = {}) {
+  if (compiled.has(url)) {
+    const module = await compiled.get(url)
+    return WebAssembly.instantiate(module, imports)
   }
-  return compiled.get(url)
+  let resolveModule
+  let rejectModule
+  const modulePromise = new Promise((resolve, reject) => {
+    resolveModule = resolve
+    rejectModule = reject
+  })
+  modulePromise.catch(() => {})
+  compiled.set(url, modulePromise)
+  try {
+    const response = await fetch(url)
+    if (!response.ok) throw new Error(`Myaku could not load ${url}: HTTP ${response.status}`)
+    const contentType = response.headers?.get("content-type") ?? ""
+    if (typeof WebAssembly.instantiateStreaming === "function" && contentType.includes("application/wasm")) {
+      try {
+        const { module, instance } = await WebAssembly.instantiateStreaming(response, imports)
+        resolveModule(module)
+        return instance
+      } catch {
+        const retry = await fetch(url)
+        if (!retry.ok) throw new Error(`Myaku could not load ${url}: HTTP ${retry.status}`)
+        const { module, instance } = await WebAssembly.instantiate(await retry.arrayBuffer(), imports)
+        resolveModule(module)
+        return instance
+      }
+    }
+    const { module, instance } = await WebAssembly.instantiate(await response.arrayBuffer(), imports)
+    resolveModule(module)
+    return instance
+  } catch (error) {
+    compiled.delete(url)
+    rejectModule(error)
+    throw error
+  }
 }
 
 /** Instantiates the engine. `source` is a URL, an ArrayBuffer, or a WebAssembly.Module. */
 export async function loadMyaku3DEngine(source) {
-  const module = await compileModule(source)
-  const { exports: wasm } = await WebAssembly.instantiate(module, {})
+  let instance
+  if (source instanceof WebAssembly.Module) {
+    instance = await WebAssembly.instantiate(source, {})
+  } else if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
+    ({ instance } = await WebAssembly.instantiate(source, {}))
+  } else {
+    instance = await instantiateUrl(String(source), {})
+  }
+  const { exports: wasm } = instance
   wasm.__wasm_call_ctors?.()
   return new Myaku3DEngine(wasm)
 }
@@ -1689,6 +1726,7 @@ export class MyakuWeb3DPlayer {
     this.scale = 1
     this.slow = 0
     this.source = this.options.sceneJson ? { scene: this.options.sceneJson } : { gameId: this.options.gameId }
+    this.accumulatorMs = 0
     this.recoveries = 0
     this.cleanup = []
     const still = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)")
@@ -1718,6 +1756,7 @@ export class MyakuWeb3DPlayer {
     if (this.source.scene) this.engine.loadScene(this.source.scene)
     else this.engine.loadGame(this.source.gameId, this.options.seed)
     this.hud = this.engine.hud()
+    this.accumulatorMs = 0
     this.actions = []
     this.lighting = this.askedLighting
     this.camera.frameUp(this.hud)
@@ -1773,6 +1812,7 @@ export class MyakuWeb3DPlayer {
     if (this.running || this.destroyed) return
     this.running = true
     this.lastTime = null
+    this.accumulatorMs = 0
     this.request = requestAnimationFrame(this.tickFrame)
   }
 
@@ -1784,10 +1824,11 @@ export class MyakuWeb3DPlayer {
   loop(now) {
     if (!this.running) return
     this.request = requestAnimationFrame(this.tickFrame)
-    const dt = this.lastTime === null ? 0 : (now - this.lastTime) / 1000
+    const rawMs = this.lastTime === null ? 0 : now - this.lastTime
     this.lastTime = now
-    this.adapt(dt)
-    this.frame(dt)
+    const clampedMs = Number.isFinite(rawMs) ? clamp(rawMs, 0, MAX_FRAME_DELTA_MS) : 0
+    this.adapt(rawMs / 1000)
+    this.frame(clampedMs / 1000)
   }
 
   /** Trades pixels for frames after a second and a half of slow ones. Hitches do not count. */
@@ -1813,22 +1854,33 @@ export class MyakuWeb3DPlayer {
 
   advance(dt) {
     const { engine, canvas, renderer, camera } = this
-    const buttons = this.attract ? BUTTON_3D.AUTOPILOT : this.keys | this.virtual.buttons
-    const held = { moveX: this.virtual.moveX, moveY: this.virtual.moveY, buttons, yaw: camera.yaw }
-    engine.setInput(held)
-    for (const { action, ray } of this.actions) engine.setInput({ ...held, action, ray })
-    this.actions = []
-    const cues = engine.step(dt)
-    if (!this.attract) this.speaker.play(cues)
-    const hud = engine.hud()
-    const changed = hudChanged(this.hud, hud)
-    this.hud = hud
-    if (hud.lighting) this.lighting = hud.lighting
-    if (!hud.follow) this.steerCamera(dt)
-    const view = camera.update(hud, Math.min(dt, 0.1), { sway: this.attract, aspect: canvas.width / canvas.height, calm: this.calm })
+    const frameMs = Number.isFinite(dt) ? clamp(dt * 1000, 0, MAX_FRAME_DELTA_MS) : 0
+    const clampedDt = frameMs / 1000
+    this.accumulatorMs += frameMs
+    let steps = 0
+    let cues = 0
+    while (this.accumulatorMs + FIXED_TICK_EPS_MS >= FIXED_TICK_MS) {
+      this.accumulatorMs -= FIXED_TICK_MS
+      const buttons = this.attract ? BUTTON_3D.AUTOPILOT : this.keys | this.virtual.buttons
+      const held = { moveX: this.virtual.moveX, moveY: this.virtual.moveY, buttons, yaw: camera.yaw }
+      engine.setInput(held)
+      for (const { action, ray } of this.actions) engine.setInput({ ...held, action, ray })
+      this.actions = []
+      cues |= engine.step(FIXED_TICK_DT)
+      steps += 1
+    }
+    if (steps > 0) {
+      if (!this.attract) this.speaker.play(cues)
+      const hud = engine.hud()
+      const changed = hudChanged(this.hud, hud)
+      this.hud = hud
+      if (hud.lighting) this.lighting = hud.lighting
+      if (changed) this.options.onHudUpdate?.(hud)
+    }
+    if (!this.hud.follow) this.steerCamera(clampedDt)
+    const view = camera.update(this.hud, clampedDt, { sway: this.attract, aspect: canvas.width / canvas.height, calm: this.calm })
     // Read particles last: growing the memory would detach an earlier view.
-    renderer.frame({ hud, bodies: engine.bodies(), particles: engine.particles() }, view, this.lighting, dt)
-    if (changed) this.options.onHudUpdate?.(hud)
+    renderer.frame({ hud: this.hud, bodies: engine.bodies(), particles: engine.particles() }, view, this.lighting, clampedDt)
     this.options.onFrame?.(this)
   }
 
