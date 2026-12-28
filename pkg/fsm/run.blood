@@ -1,0 +1,794 @@
+// Hardware clz-LCA HFSM runtime, inline Copy POD Machine, UML 2.5 exit->action->entry
+// with history depth budgets (0/1/255) & clh, 8-deep pushdown frames, hitstop-safe input
+// buffering, tick-indexed cancel windows, and full-configuration FNV-1a state_hash.
+namespace myaku_fsm
+
+@inline
+priv fn lca_depth_fast(a: StateDef, b: StateDef) -> u8 {
+    let min_d = std.num.min(a.depth, b.depth)
+    let k = a.path_key ^ b.path_key
+    if k == 0 {
+        return min_d
+    }
+    std.num.min(min_d, (std.u64.leading_zeros(k) / 4).to_u8())
+}
+
+@inline
+priv fn ancestor_fast(d: Definition, s: u32, depth: u8) -> u32 {
+    d.anc[s.to_u64() * MAX_DEPTH.to_u64() + depth.to_u64()]
+}
+
+@inline
+priv fn lca_fast(d: Definition, a: u32, b: u32) -> u32 {
+    ancestor_fast(d, a, lca_depth_fast(d.states[a.to_u64()], d.states[b.to_u64()]))
+}
+
+@inline
+priv fn exit_boundary_fast(d: Definition, from: u32, target: u32, kind: TransitionKind) -> u32 {
+    if kind == .Internal {
+        return from
+    }
+    let lca = lca_fast(d, from, target)
+    if kind == .Local {
+        return lca
+    }
+    if lca == from || lca == target {
+        let p = d.states[lca.to_u64()].parent
+        if p != NO_STATE {
+            return p
+        }
+    }
+    lca
+}
+
+/// Proven O(1) LCA depth using hardware `std.u64.leading_zeros`.
+/// Clamping by `min(a.depth, b.depth)` ensures exact results even when a deeper node has
+/// zero-valued child nibbles (e.g. `[1]` vs `[1, 0]` or `[1]` vs `[1, 0, 2]`).
+@budget(max_heap_allocs: 0)
+pub fn lca_depth(a: StateDef, b: StateDef) -> u8 {
+    lca_depth_fast(a, b)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Definition.ancestor(d: Definition, s: u32, depth: u8) -> u32 {
+    ancestor_fast(d, s, depth)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Definition.lca(d: Definition, a: u32, b: u32) -> u32 {
+    lca_fast(d, a, b)
+}
+
+/// UML 2.5 exit boundary: Internal stops at `from`; Local stops at `lca`;
+/// External goes one higher (`parent(lca)`) when `lca == from || lca == target`.
+@budget(max_heap_allocs: 0)
+pub fn Definition.exit_boundary(d: Definition, from: u32, target: u32, kind: TransitionKind) -> u32 {
+    exit_boundary_fast(d, from, target, kind)
+}
+
+@derive(Copy, Eq)
+pub struct Frame {
+    pub resume: u32 = NO_STATE
+    pub saved_tick: u64 = 0
+    pub chain_len: u8 = 0
+}
+
+/// 100% inline Copy POD runtime state: zero heap allocs, trivial memcpy rollback, SoA-ready.
+@derive(Copy, Eq)
+pub struct Machine {
+    pub chain: [u32; 16]
+    pub chain_len: u8
+    pub history: [u32; 64]
+    pub last_exit_tick: [u32; 64]
+    pub entered_serial: [u32; 64]
+    pub frames: [Frame; 8]
+    pub frame_len: u8
+    pub leaf_ticks: u32
+    pub locked: bool
+    pub buffered_event: u16
+    pub buffer_age: u32
+    pub buffer_limit: u32
+    pub steps: u64
+    pub last_rule: u32
+    pub serial: u32
+}
+
+@derive(Copy, Eq)
+pub struct StepInput {
+    /// Event IDs arriving this tick (`0` = no event).
+    pub events: [u16; 8] = [0; 8]
+    pub event_count: u8 = 0
+    /// Data-clause operands in `Definition.param_names` order.
+    pub params: [f32; 16] = [0.0; 16]
+    /// Bitmask of caller-evaluated named gameplay guards (zero closures).
+    pub named_guards_mask: u64 = 0
+    /// True when the active leaf's tasks completed this tick (triggers `TriggerKind.Done`).
+    pub task_done: bool = false
+    /// Participant-scoped hitstop freeze: latches incoming event, pauses timers and transitions.
+    pub frozen: bool = false
+}
+
+pub fn StepInput.empty() -> StepInput {
+    StepInput {}
+}
+
+pub fn StepInput.with_event(event: u16) -> StepInput {
+    let evs: [u16; 8] = [0; 8]
+    evs[0] = event
+    StepInput { events: evs, event_count: 1 }
+}
+
+@derive(Copy, Eq)
+pub enum FsmEvent {
+    Entered { state: u32 }
+    Exited { state: u32 }
+    Transitioned { rule: u32, owner: u32, from: u32, to: u32, lca: u32 }
+    Fired { action: u16, id: core.EventOccurrenceId }
+    BufferConsumed { event: u16, age_ticks: u32 }
+    BufferExpired { event: u16 }
+    ChainCapped { steps: u8 }
+}
+
+/// Fixed-capacity zero-allocation Observed transition ring journal.
+@derive(Copy, Eq)
+pub struct JournalEntry {
+    pub tick: u64 = 0
+    pub seq: u32 = 0
+    pub rule: u32 = NO_RULE
+    pub owner: u32 = NO_STATE
+    pub from_leaf: u32 = NO_STATE
+    pub to_leaf: u32 = NO_STATE
+    pub lca: u32 = NO_STATE
+    pub leaf_ticks_before: u32 = 0
+    pub used_buffer: bool = false
+    pub hash_after: u64 = 0
+}
+
+pub struct TransitionJournal {
+    pub entries: Vec<JournalEntry>
+    pub cap: u64
+    pub head: u64
+    pub len: u64
+    pub total_recorded: u64
+}
+
+pub fn TransitionJournal.disabled() -> TransitionJournal {
+    TransitionJournal { entries: [], cap: 0, head: 0, len: 0, total_recorded: 0 }
+}
+
+pub fn TransitionJournal.with_capacity(capacity: u64) -> TransitionJournal {
+    if capacity == 0 {
+        return TransitionJournal.disabled()
+    }
+    TransitionJournal {
+        entries: Vec.filled<JournalEntry>(capacity, JournalEntry {})
+        cap: capacity
+        head: 0
+        len: 0
+        total_recorded: 0
+    }
+}
+
+pub fn TransitionJournal.clear(mut j: TransitionJournal) {
+    j.head = 0
+    j.len = 0
+    j.total_recorded = 0
+}
+
+@inline
+pub fn TransitionJournal.record(mut j: TransitionJournal, entry: JournalEntry) {
+    if j.cap == 0 {
+        return
+    }
+    j.entries[j.head] = entry
+    j.head += 1
+    if j.head >= j.cap {
+        j.head = 0
+    }
+    if j.len < j.cap {
+        j.len += 1
+    }
+    j.total_recorded += 1
+}
+
+/// Constructs a freshly entered machine starting at `d.root`'s initial leaf chain.
+pub fn Machine.new(d: Definition, buffer_limit: u32 = 0) -> Machine {
+    let m = Machine {
+        chain: [NO_STATE; 16]
+        chain_len: 0
+        history: [NO_STATE; 64]
+        last_exit_tick: [NO_EXIT_TICK; 64]
+        entered_serial: [0; 64]
+        frames: [Frame {}; 8]
+        frame_len: 0
+        leaf_ticks: 0
+        locked: false
+        buffered_event: 0
+        buffer_age: 0
+        buffer_limit
+        steps: 0
+        last_rule: NO_RULE
+        serial: 0
+    }
+    let cur = d.root
+    while cur != NO_STATE {
+        m.serial += 1
+        m.chain[m.chain_len.to_u64()] = cur
+        m.chain_len += 1
+        m.entered_serial[cur.to_u64()] = m.serial
+        if d.states[cur.to_u64()].kind == .Compound {
+            cur = d.states[cur.to_u64()].initial
+        } else {
+            cur = NO_STATE
+        }
+    }
+    m
+}
+
+/// Celeste-style zero-coroutine sub-state timer helpers (pure integer tick queries).
+@inline
+pub fn Machine.leaf(m: Machine) -> u32 {
+    m.chain[(m.chain_len - 1).to_u64()]
+}
+
+@inline
+pub fn Machine.is_in(m: Machine, state: u32) -> bool {
+    for i in 0..m.chain_len.to_u64() {
+        if m.chain[i] == state {
+            return true
+        }
+    }
+    false
+}
+
+@inline
+pub fn Machine.entered(m: Machine) -> bool {
+    m.leaf_ticks == 0
+}
+
+@inline
+pub fn Machine.on_tick(m: Machine, k: u32) -> bool {
+    m.leaf_ticks == k
+}
+
+@inline
+pub fn Machine.in_window(m: Machine, start: u32, end: u32) -> bool {
+    m.leaf_ticks >= start && m.leaf_ticks < end
+}
+
+@inline
+pub fn Machine.elapsed(m: Machine, dur: u32) -> bool {
+    m.leaf_ticks >= dur
+}
+
+@inline
+priv fn clamp_exit_tick(tick: u64) -> u32 {
+    let max_valid = (NO_EXIT_TICK - 1).to_u64()
+    if tick > max_valid { max_valid.to_u32() } else { tick.to_u32() }
+}
+
+@inline
+pub fn eval_clause(c: Clause, input: StepInput) -> bool {
+    let v = input.params[c.param.to_u64()]
+    if !v.is_finite() {
+        return false
+    }
+    match c.op {
+        .Eq => v == c.threshold
+        .Ne => v != c.threshold
+        .Lt => v < c.threshold
+        .Le => v <= c.threshold
+        .Gt => v > c.threshold
+        .Ge => v >= c.threshold
+        .IsTrue => v != 0.0
+        .IsFalse => v == 0.0
+    }
+}
+
+@inline
+pub fn eval_guard(d: Definition, guard_idx: u16, input: StepInput) -> GuardResult {
+    if guard_idx == NO_GUARD {
+        return .Pass
+    }
+    match d.guards[guard_idx.to_u64()] {
+        .Always => .Pass
+        .Clauses { start, count } => {
+            let s = start.to_u64()
+            let end = s + count.to_u64()
+            for i in s..end {
+                if !eval_clause(d.clauses[i], input) {
+                    return .Fail
+                }
+            }
+            .Pass
+        }
+        .Named { bit } => {
+            if (input.named_guards_mask & (1u64 << bit.to_u64())) != 0 {
+                .Pass
+            } else {
+                .Fail
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct RuleMatch {
+    pub rule: u32
+    pub used_buf: bool
+    pub event_slot: u8
+}
+
+priv const NO_EVENT_SLOT: u8 = 255
+
+@inline
+priv fn find_unconsumed_event(input: StepInput, kind: u16, consumed_mask: u8) -> u8 {
+    let limit = std.num.min(input.event_count, MAX_EVENTS_PER_TICK)
+    for i in 0..limit.to_u64() {
+        let bit = (1u8) << i.to_u8()
+        if (consumed_mask & bit) == 0 && input.events[i] == kind {
+            return i.to_u8()
+        }
+    }
+    NO_EVENT_SLOT
+}
+
+@inline
+priv fn has_any_event(input: StepInput, kind: u16) -> bool {
+    let limit = std.num.min(input.event_count, MAX_EVENTS_PER_TICK)
+    for i in 0..limit.to_u64() {
+        if input.events[i] == kind {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates rules innermost-first (leaf to root), then `(priority desc, order asc)`.
+@inline
+pub fn select_rule_ex(
+    d: Definition
+    m: Machine
+    input: StepInput
+    tick: u64
+    taken: u8
+    consumed_events: u8
+) -> Option<RuleMatch> {
+    let tick_u32 = clamp_exit_tick(tick)
+    let idx = m.chain_len
+    while idx > 0 {
+        idx -= 1
+        let owner = m.chain[idx.to_u64()]
+        let owner_def = d.states[owner.to_u64()]
+        let start = owner_def.first_transition.to_u64()
+        let end = start + owner_def.transition_count.to_u64()
+        for r_idx in start..end {
+            let row = d.transitions[r_idx]
+            let forced = row.flags == .Forced
+            if m.locked && !forced {
+                continue
+            }
+            if !forced && m.leaf_ticks < row.min_dwell_ticks {
+                continue
+            }
+            if !forced && row.cooldown_ticks > 0 {
+                let prev_exit = m.last_exit_tick[row.target.to_u64()]
+                if prev_exit != NO_EXIT_TICK {
+                    let since = tick_u32.saturating_sub(prev_exit)
+                    if since < row.cooldown_ticks {
+                        continue
+                    }
+                }
+            }
+            if row.window_start != 0 || row.window_end != 0 {
+                if m.leaf_ticks < row.window_start || m.leaf_ticks >= row.window_end {
+                    continue
+                }
+            }
+            let matched = false
+            let used_buf = false
+            let slot = NO_EVENT_SLOT
+            match row.trigger {
+                .Always => {
+                    matched = true
+                }
+                .Tick => {
+                    matched = taken == 0
+                }
+                .Done => {
+                    matched = input.task_done && taken == 0
+                }
+                .Event { kind } => {
+                    let found = find_unconsumed_event(input, kind, consumed_events)
+                    if found != NO_EVENT_SLOT {
+                        matched = true
+                        slot = found
+                    } else if kind != 0 && m.buffered_event == kind {
+                        matched = true
+                        used_buf = true
+                    }
+                }
+                .NotEvent { kind } => {
+                    if taken == 0 && !has_any_event(input, kind) && m.buffered_event != kind {
+                        matched = true
+                    }
+                }
+            }
+            if !matched {
+                continue
+            }
+            if eval_guard(d, row.guard, input) == .Pass {
+                return .Some(RuleMatch { rule: r_idx.to_u32(), used_buf, event_slot: slot })
+            }
+        }
+    }
+    .None
+}
+
+/// Convenience entry point for single-step inspection & causal counterfactual queries.
+pub fn select_rule(d: Definition, m: Machine, input: StepInput, tick: u64) -> Option<RuleMatch> {
+    select_rule_ex(d, m, input, tick, 0, 0)
+}
+
+@inline
+priv fn clear_subtree_history(mut m: Machine, d: Definition, root_target: u32) {
+    for i in 0..d.states.len() {
+        if d.is_in_subtree(i.to_u32(), root_target) {
+            m.history[i] = NO_STATE
+        }
+    }
+}
+
+@inline
+priv fn exit_to(mut m: Machine, boundary: u32, tick: u64, mut out: Vec<FsmEvent>) {
+    let exit_t = clamp_exit_tick(tick)
+    while m.chain_len > 0 {
+        let top_idx = (m.chain_len - 1).to_u64()
+        let s = m.chain[top_idx]
+        if s == boundary {
+            break
+        }
+        m.last_exit_tick[s.to_u64()] = exit_t
+        if top_idx > 0 {
+            let parent = m.chain[top_idx - 1]
+            m.history[parent.to_u64()] = s
+        }
+        out.push(.Exited { state: s })
+        m.chain[top_idx] = NO_STATE
+        m.chain_len -= 1
+    }
+}
+
+@inline
+priv fn enter_to(
+    mut m: Machine
+    d: Definition
+    boundary: u32
+    target: u32
+    history_budget: u8
+    mut out: Vec<FsmEvent>
+) {
+    let start_depth: u8 = if boundary == NO_STATE {
+        0
+    } else {
+        d.states[boundary.to_u64()].depth + 1
+    }
+    let target_depth = d.states[target.to_u64()].depth
+    let depth = start_depth
+    while depth <= target_depth {
+        let s = ancestor_fast(d, target, depth)
+        m.serial += 1
+        m.chain[m.chain_len.to_u64()] = s
+        m.chain_len += 1
+        m.entered_serial[s.to_u64()] = m.serial
+        out.push(.Entered { state: s })
+        depth += 1
+    }
+
+    // Drill down through compound states honoring the Harel history depth budget:
+    // 0 = fresh initial, 1 = shallow H, 255 = deep H*.
+    let cur = m.leaf()
+    let remaining = history_budget
+    while d.states[cur.to_u64()].kind == .Compound {
+        let remembered = m.history[cur.to_u64()]
+        let next = if remaining > 0 && remembered != NO_STATE {
+            if remaining != HISTORY_DEEP {
+                remaining -= 1
+            }
+            remembered
+        } else {
+            d.states[cur.to_u64()].initial
+        }
+        m.serial += 1
+        m.chain[m.chain_len.to_u64()] = next
+        m.chain_len += 1
+        m.entered_serial[next.to_u64()] = m.serial
+        out.push(.Entered { state: next })
+        cur = next
+    }
+}
+
+@inline
+priv fn apply_rule(
+    mut m: Machine
+    d: Definition
+    rule_idx: u32
+    used_buf: bool
+    tick: u64
+    mut seq: u32
+    mut out: Vec<FsmEvent>
+    mut journal: TransitionJournal
+) {
+    let row = d.transitions[rule_idx.to_u64()]
+    let from_leaf = m.leaf()
+    let ticks_before = m.leaf_ticks
+    let lca = lca_fast(d, row.source, row.target)
+    let boundary = exit_boundary_fast(d, row.source, row.target, row.kind)
+
+    if row.kind == .Internal {
+        out.push(.Transitioned { rule: rule_idx, owner: row.source, from: from_leaf, to: from_leaf, lca: row.source })
+        if row.action != NO_ACTION {
+            out.push(.Fired { action: row.action, id: core.EventOccurrenceId { tick, seq } })
+            seq += 1
+        }
+        m.last_rule = rule_idx
+        if journal.cap > 0 {
+            let hash_after = state_hash_fast(m, d.states.len())
+            journal.record(JournalEntry {
+                tick
+                seq
+                rule: rule_idx
+                owner: row.source
+                from_leaf
+                to_leaf: from_leaf
+                lca: row.source
+                leaf_ticks_before: ticks_before
+                used_buffer: used_buf
+                hash_after
+            })
+        }
+        return
+    }
+
+    // Strict UML 2.5 order: Exit -> Transitioned / Action -> Enter.
+    exit_to(mut m, boundary, tick, mut out)
+
+    if row.forget_history {
+        clear_subtree_history(mut m, d, row.target)
+    }
+
+    out.push(.Transitioned { rule: rule_idx, owner: row.source, from: from_leaf, to: row.target, lca })
+    if row.action != NO_ACTION {
+        out.push(.Fired { action: row.action, id: core.EventOccurrenceId { tick, seq } })
+        seq += 1
+    }
+
+    enter_to(mut m, d, boundary, row.target, row.history_budget, mut out)
+    m.leaf_ticks = 0
+    m.last_rule = rule_idx
+
+    if journal.cap > 0 {
+        let to_leaf = m.leaf()
+        let hash_after = state_hash_fast(m, d.states.len())
+        journal.record(JournalEntry {
+            tick
+            seq
+            rule: rule_idx
+            owner: row.source
+            from_leaf
+            to_leaf
+            lca
+            leaf_ticks_before: ticks_before
+            used_buffer: used_buf
+            hash_after
+        })
+    }
+}
+
+/// Pushdown call: saves current active leaf onto `Machine.frames` and enters `target`.
+/// Returns `false` if the 8-deep pushdown stack is full.
+@budget(max_heap_allocs: 0)
+pub fn Machine.push(
+    mut m: Machine
+    d: Definition
+    target: u32
+    tick: u64
+    mut out: Vec<FsmEvent>
+    mut journal: TransitionJournal
+) -> bool {
+    if m.frame_len >= MAX_STACK {
+        return false
+    }
+    let from_leaf = m.leaf()
+    let ticks_before = m.leaf_ticks
+    m.frames[m.frame_len.to_u64()] = Frame {
+        resume: from_leaf
+        saved_tick: tick
+        chain_len: m.chain_len
+    }
+    m.frame_len += 1
+
+    let boundary = exit_boundary_fast(d, from_leaf, target, .External)
+    let lca = lca_fast(d, from_leaf, target)
+    exit_to(mut m, boundary, tick, mut out)
+    out.push(.Transitioned { rule: NO_RULE, owner: from_leaf, from: from_leaf, to: target, lca })
+    enter_to(mut m, d, boundary, target, HISTORY_NONE, mut out)
+    m.leaf_ticks = 0
+    m.last_rule = NO_RULE
+
+    if journal.cap > 0 {
+        let to_leaf = m.leaf()
+        let hash_after = state_hash_fast(m, d.states.len())
+        journal.record(JournalEntry {
+            tick
+            seq: 0
+            rule: NO_RULE
+            owner: from_leaf
+            from_leaf
+            to_leaf
+            lca
+            leaf_ticks_before: ticks_before
+            used_buffer: false
+            hash_after
+        })
+    }
+    true
+}
+
+/// Pushdown return: pops the top `Frame` and transitions back to its exact `resume` leaf.
+/// Returns `false` if the stack is empty.
+@budget(max_heap_allocs: 0)
+pub fn Machine.pop(
+    mut m: Machine
+    d: Definition
+    tick: u64
+    mut out: Vec<FsmEvent>
+    mut journal: TransitionJournal
+) -> bool {
+    if m.frame_len == 0 {
+        return false
+    }
+    m.frame_len -= 1
+    let frame = m.frames[m.frame_len.to_u64()]
+    m.frames[m.frame_len.to_u64()] = Frame {}
+
+    let from_leaf = m.leaf()
+    let target = frame.resume
+    let ticks_before = m.leaf_ticks
+    let boundary = exit_boundary_fast(d, from_leaf, target, .External)
+    let lca = lca_fast(d, from_leaf, target)
+    exit_to(mut m, boundary, tick, mut out)
+    out.push(.Transitioned { rule: NO_RULE, owner: from_leaf, from: from_leaf, to: target, lca })
+    enter_to(mut m, d, boundary, target, HISTORY_NONE, mut out)
+    m.leaf_ticks = 0
+    m.last_rule = NO_RULE
+
+    if journal.cap > 0 {
+        let to_leaf = m.leaf()
+        let hash_after = state_hash_fast(m, d.states.len())
+        journal.record(JournalEntry {
+            tick
+            seq: 0
+            rule: NO_RULE
+            owner: from_leaf
+            from_leaf
+            to_leaf
+            lca
+            leaf_ticks_before: ticks_before
+            used_buffer: false
+            hash_after
+        })
+    }
+    true
+}
+
+/// One deterministic superstep (bounded by `MAX_STEPS_PER_TICK = 8`, zero heap allocations).
+/// `out` must be pre-allocated and cleared by the caller before stepping.
+@budget(max_heap_allocs: 0)
+pub fn Machine.step(
+    mut m: Machine
+    d: Definition
+    input: StepInput
+    tick: u64
+    mut out: Vec<FsmEvent>
+    mut journal: TransitionJournal
+) {
+    // 1. Latch newest nonzero event into input buffer (even during hitstop freeze!).
+    let fresh_ev = false
+    let ev_limit = std.num.min(input.event_count, MAX_EVENTS_PER_TICK)
+    if ev_limit > 0 {
+        let last_ev = input.events[(ev_limit - 1).to_u64()]
+        if last_ev != 0 {
+            m.buffered_event = last_ev
+            m.buffer_age = 0
+            fresh_ev = true
+        }
+    }
+    if input.frozen {
+        return
+    }
+    // 2. Age buffered press when not freshly latched.
+    if !fresh_ev && m.buffered_event != 0 {
+        if m.buffer_age >= m.buffer_limit {
+            out.push(.BufferExpired { event: m.buffered_event })
+            m.buffered_event = 0
+            m.buffer_age = 0
+        } else {
+            m.buffer_age += 1
+        }
+    }
+    // 3. Bounded microstep loop (STATEMATE superstep == 1 Myaku tick).
+    let taken: u8 = 0
+    let seq: u32 = 0
+    let consumed_events: u8 = 0
+    while taken < MAX_STEPS_PER_TICK {
+        let .Some(hit) = select_rule_ex(d, m, input, tick, taken, consumed_events) else {
+            break
+        }
+        let consumed_buf = false
+        if hit.event_slot != NO_EVENT_SLOT {
+            consumed_events = consumed_events | ((1u8) << hit.event_slot)
+            let fired_ev = input.events[hit.event_slot.to_u64()]
+            if m.buffered_event == fired_ev {
+                if m.buffer_age > 0 {
+                    out.push(.BufferConsumed { event: m.buffered_event, age_ticks: m.buffer_age })
+                    consumed_buf = true
+                }
+                m.buffered_event = 0
+                m.buffer_age = 0
+            }
+        } else if hit.used_buf {
+            if m.buffer_age > 0 {
+                out.push(.BufferConsumed { event: m.buffered_event, age_ticks: m.buffer_age })
+            }
+            m.buffered_event = 0
+            m.buffer_age = 0
+            consumed_buf = true
+        }
+        apply_rule(mut m, d, hit.rule, consumed_buf, tick, mut seq, mut out, mut journal)
+        taken += 1
+    }
+    if taken == MAX_STEPS_PER_TICK {
+        out.push(.ChainCapped { steps: taken })
+    }
+    if taken == 0 {
+        m.leaf_ticks += 1
+    }
+    m.steps += 1
+}
+
+@inline
+priv fn state_hash_fast(m: Machine, state_count: u64) -> u64 {
+    let h = fnv_u8(FNV_OFFSET_BASIS, m.chain_len)
+    for i in 0..m.chain_len.to_u64() {
+        h = fnv_u32(h, m.chain[i])
+    }
+    let count = std.num.min(state_count, MAX_STATES)
+    h = fnv_u64(h, count)
+    for i in 0..count {
+        h = fnv_u32(h, m.history[i])
+        h = fnv_u32(h, m.last_exit_tick[i])
+        h = fnv_u32(h, m.entered_serial[i])
+    }
+    h = fnv_u8(h, m.frame_len)
+    for i in 0..m.frame_len.to_u64() {
+        let f = m.frames[i]
+        h = fnv_u8(fnv_u64(fnv_u32(h, f.resume), f.saved_tick), f.chain_len)
+    }
+    h = fnv_u32(h, m.leaf_ticks)
+    h = fnv_bool(h, m.locked)
+    h = fnv_u16(h, m.buffered_event)
+    h = fnv_u32(h, m.buffer_age)
+    h = fnv_u32(h, m.buffer_limit)
+    h = fnv_u64(h, m.steps)
+    h = fnv_u32(h, m.last_rule)
+    fnv_u32(h, m.serial)
+}
+
+/// Full-configuration FNV-1a state hash: hashes active chain, ALL `history` slots,
+/// `last_exit_tick`, `entered_serial`, pushdown `frames`, timers, and input buffer.
+/// NEVER hashes only the leaf.
+@budget(max_heap_allocs: 0)
+pub fn Machine.state_hash(m: Machine, state_count: u64) -> u64 {
+    state_hash_fast(m, state_count)
+}
