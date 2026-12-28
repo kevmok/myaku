@@ -1,0 +1,419 @@
+// 10-phase Kahn DAG compiler with canonical total tie-break
+// `(phase_rank, order_hint, plugin_id, system_name)` feeding `world.Schedule.lint()`
+// plus shipping-player scope and Presentation-realm write gates.
+namespace plugin
+
+@derive(Copy, Eq, Ord, Show, std.Json, std.JsonSchema)
+pub enum Phase {
+    PreInput
+    Input
+    PreStep
+    Physics
+    PostPhysics
+    Gameplay
+    Animation
+    AudioEvents
+    PostStep
+    Extract
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Phase.rank(phase: Phase) -> u8 {
+    match phase {
+        .PreInput => 0
+        .Input => 1
+        .PreStep => 2
+        .Physics => 3
+        .PostPhysics => 4
+        .Gameplay => 5
+        .Animation => 6
+        .AudioEvents => 7
+        .PostStep => 8
+        .Extract => 9
+    }
+}
+
+@derive(Eq, Show)
+pub enum Anchor {
+    InPhase { phase: Phase }
+    Before { target: str }
+    After { target: str }
+}
+
+pub struct RegisteredSystem {
+    pub plugin_id: str
+    pub phase: Phase
+    pub order_hint: u32 = 100
+    pub set_name: Option<str> = .None
+    pub meta: world.SystemMeta
+    pub anchors: Vec<Anchor> = []
+    pub dispatch_id: u32
+}
+
+pub struct CompiledPluginPlan {
+    pub plugin_order: Vec<str>
+    pub systems: Vec<RegisteredSystem>
+    pub schedule: world.Schedule
+    pub lint_checks: Vec<core.EvidenceCheck>
+    pub sim_plugin_set_hash: u64
+    pub presentation_plugin_hash: u64
+    pub has_lint_failures: bool
+}
+
+priv fn clone_system(s: RegisteredSystem) -> RegisteredSystem {
+    let accesses: Vec<world.SystemAccess> = Vec.with_capacity<world.SystemAccess>(s.meta.accesses.len())
+    for a in s.meta.accesses {
+        accesses.push(world.SystemAccess { resource: a.resource.clone(), kind: a.kind })
+    }
+    let anchors: Vec<Anchor> = Vec.with_capacity<Anchor>(s.anchors.len())
+    for an in s.anchors {
+        match an {
+            .InPhase { phase } => anchors.push(.InPhase { phase })
+            .Before { target } => anchors.push(.Before { target: target.clone() })
+            .After { target } => anchors.push(.After { target: target.clone() })
+        }
+    }
+    let effective_phase = s.phase
+    for an in anchors {
+        if an is .InPhase { phase } {
+            effective_phase = phase
+        }
+    }
+    RegisteredSystem {
+        plugin_id: s.plugin_id.clone()
+        phase: effective_phase
+        order_hint: s.order_hint
+        set_name: s.set_name.clone()
+        meta: world.SystemMeta { name: s.meta.name.clone(), accesses: move accesses }
+        anchors: move anchors
+        dispatch_id: s.dispatch_id
+    }
+}
+
+priv fn compare_system_key(a: RegisteredSystem, b: RegisteredSystem) -> Ordering {
+    let phase_ord = a.phase.rank().cmp(b.phase.rank())
+    if phase_ord != .Equal { return phase_ord }
+    let hint_ord = a.order_hint.cmp(b.order_hint)
+    if hint_ord != .Equal { return hint_ord }
+    let plugin_ord = a.plugin_id.cmp(b.plugin_id)
+    if plugin_ord != .Equal { return plugin_ord }
+    a.meta.name.cmp(b.meta.name)
+}
+
+priv fn add_unique_edge(mut adj: Vec<Vec<u64>>, mut in_deg: Vec<u64>, from: u64, to: u64) {
+    if from == to { return }
+    for existing in adj[from] {
+        if existing == to { return }
+    }
+    adj[from].push(to)
+    in_deg[to] += 1
+}
+
+priv fn validate_manifests(
+    manifests: [PluginManifest]
+    shipping_player: bool
+) -> (Vec<str>, Map<str, u64>, Set<str>) fails { Error } {
+    let sorted_ids: Vec<str> = Vec.with_capacity<str>(manifests.len())
+    let seen: Set<str> = Set.new<str>()
+    let declared_sets: Set<str> = Set.new<str>()
+
+    for m in manifests {
+        if m.id.trim_view().is_empty() {
+            fail .InvalidManifest { id: m.id.clone(), reason: "plugin id must not be empty" }
+        }
+        if !seen.insert(m.id.clone()) {
+            fail .DuplicatePluginId { id: m.id.clone() }
+        }
+        if m.schema_version != CURRENT_SCHEMA_VERSION {
+            fail .InvalidManifest {
+                id: m.id.clone()
+                reason: "unsupported schema_version '${m.schema_version}', expected '$CURRENT_SCHEMA_VERSION'"
+            }
+        }
+        if m.contract != CURRENT_PLUGIN_CONTRACT {
+            fail .ContractMismatch {
+                id: m.id.clone()
+                expected: CURRENT_PLUGIN_CONTRACT
+                found: m.contract.clone()
+            }
+        }
+        if shipping_player && m.scope != .Runtime {
+            fail .ScopeRejectedInPlayer { id: m.id.clone(), scope: m.scope }
+        }
+        if m.determinism == .Presentation && m.has_capability("sim.write") {
+            fail .PresentationSimWrite {
+                id: m.id.clone()
+                detail: "manifest declares 'sim.write' capability"
+            }
+        }
+        if m.tier == .LuaSandbox && m.entry_lua is .Some(entry) {
+            let _ = codemode.JailedPath.parse(entry) catch {
+                e => fail .InvalidManifest { id: m.id.clone(), reason: "entry_lua failed path jail: $e" }
+            }
+        }
+        for set_name in m.provides_sets {
+            let _ = declared_sets.insert(set_name.clone())
+        }
+        sorted_ids.push(m.id.clone())
+    }
+
+    sorted_ids.sort()
+    let id_to_idx: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..sorted_ids.len() {
+        id_to_idx.insert(sorted_ids[i].clone(), i)
+    }
+
+    // Verify all hard dependencies exist.
+    for m in manifests {
+        for dep in m.r#requires {
+            if !id_to_idx.contains(dep) {
+                fail .MissingDependency { id: m.id.clone(), missing: dep.clone() }
+            }
+        }
+    }
+
+    (move sorted_ids, move id_to_idx, move declared_sets)
+}
+
+priv fn sort_plugins_kahn(
+    manifests: [PluginManifest]
+    sorted_ids: [str]
+    id_to_idx: Map<str, u64>
+) -> Vec<str> fails { Error } {
+    let n = sorted_ids.len()
+    let adj: Vec<Vec<u64>> = []
+    let in_deg = Vec.filled<u64>(n, 0)
+    for _ in 0..n { adj.push([]) }
+
+    for m in manifests {
+        let self_idx = id_to_idx.lookup(m.id) ?? 0
+        for dep in m.r#requires {
+            if dep == m.id {
+                fail .PluginCycle { chain: [m.id.clone(), m.id.clone()] }
+            }
+            let dep_idx = id_to_idx.lookup(dep) ?? 0
+            add_unique_edge(mut adj, mut in_deg, dep_idx, self_idx)
+        }
+        for after in m.load_after {
+            if after == m.id {
+                fail .PluginCycle { chain: [m.id.clone(), m.id.clone()] }
+            }
+            if id_to_idx.lookup(after) is .Some(after_idx) {
+                add_unique_edge(mut adj, mut in_deg, after_idx, self_idx)
+            }
+        }
+        for before in m.load_before {
+            if before == m.id {
+                fail .PluginCycle { chain: [m.id.clone(), m.id.clone()] }
+            }
+            if id_to_idx.lookup(before) is .Some(before_idx) {
+                add_unique_edge(mut adj, mut in_deg, self_idx, before_idx)
+            }
+        }
+    }
+
+    let visited = Vec.filled<bool>(n, false)
+    let order: Vec<str> = Vec.with_capacity<str>(n)
+
+    for _ in 0..n {
+        // Because sorted_ids is already sorted lexicographically, the first unvisited
+        // node with in_deg == 0 is the exact canonical lexicographic minimum.
+        let picked: Option<u64> = .None
+        for i in 0..n {
+            if !visited[i] && in_deg[i] == 0 {
+                picked = .Some(i)
+                break
+            }
+        }
+        let .Some(u) = picked else {
+            let chain: Vec<str> = []
+            for i in 0..n {
+                if !visited[i] { chain.push(sorted_ids[i].clone()) }
+            }
+            fail .PluginCycle { chain: move chain }
+        }
+        visited[u] = true
+        order.push(sorted_ids[u].clone())
+        for v in adj[u] {
+            in_deg[v] -= 1
+        }
+    }
+
+    move order
+}
+
+priv fn compile_systems_kahn(
+    manifests: [PluginManifest]
+    raw_systems: [RegisteredSystem]
+    id_to_idx: Map<str, u64>
+    declared_sets: Set<str>
+) -> Vec<RegisteredSystem> fails { Error } {
+    // Map plugin_id -> determinism class for Presentation write checks.
+    let plugin_det: Map<str, DeterminismClass> = Map.new<str, DeterminismClass>()
+    for m in manifests {
+        plugin_det.insert(m.id.clone(), m.determinism)
+    }
+
+    // Clone and sort systems by canonical total tie-break key first so internal indices
+    // are 100% invariant under any input permutation.
+    let canon: Vec<RegisteredSystem> = Vec.with_capacity<RegisteredSystem>(raw_systems.len())
+    let seen_sys: Set<str> = Set.new<str>()
+    for raw in raw_systems {
+        let s = clone_system(raw)
+        if !id_to_idx.contains(s.plugin_id) {
+            fail .UnknownSystemPlugin { system: s.meta.name.clone(), plugin_id: s.plugin_id.clone() }
+        }
+        if !seen_sys.insert(s.meta.name.clone()) {
+            fail .DuplicateSystemName { name: s.meta.name.clone() }
+        }
+        if plugin_det.lookup(s.plugin_id) == .Some(.Presentation) {
+            for access in s.meta.accesses {
+                if access.kind == .ReadWrite {
+                    fail .PresentationSimWrite {
+                        id: s.plugin_id.clone()
+                        detail: "system '${s.meta.name}' declares ReadWrite on '${access.resource}'"
+                    }
+                }
+            }
+        }
+        canon.push(move s)
+    }
+    canon.sort_by { a, b => compare_system_key(a, b) }
+
+    let n = canon.len()
+    let adj: Vec<Vec<u64>> = []
+    let in_deg = Vec.filled<u64>(n, 0)
+    for _ in 0..n { adj.push([]) }
+
+    // Wire anchor edges (Before / After targeting system names or SystemSet names).
+    for i in 0..n {
+        let sys_phase = canon[i].phase.rank()
+        for anchor in canon[i].anchors {
+            match anchor {
+                .InPhase { .. } => {}
+                .Before { target } => {
+                    let matched = false
+                    for j in 0..n {
+                        let is_match = canon[j].meta.name == target || canon[j].set_name == .Some(target.clone())
+                        if is_match {
+                            matched = true
+                            if j == i {
+                                fail .SystemCycle { chain: [canon[i].meta.name.clone(), target.clone()] }
+                            }
+                            let target_phase = canon[j].phase.rank()
+                            if sys_phase > target_phase {
+                                fail .SystemCycle {
+                                    chain: [canon[i].meta.name.clone(), canon[j].meta.name.clone()]
+                                }
+                            }
+                            if sys_phase == target_phase {
+                                add_unique_edge(mut adj, mut in_deg, i, j)
+                            }
+                        }
+                    }
+                    if !matched && !declared_sets.contains(target) {
+                        fail .UnknownAnchorTarget { system: canon[i].meta.name.clone(), target: target.clone() }
+                    }
+                }
+                .After { target } => {
+                    let matched = false
+                    for j in 0..n {
+                        let is_match = canon[j].meta.name == target || canon[j].set_name == .Some(target.clone())
+                        if is_match {
+                            matched = true
+                            if j == i {
+                                fail .SystemCycle { chain: [canon[i].meta.name.clone(), target.clone()] }
+                            }
+                            let target_phase = canon[j].phase.rank()
+                            if sys_phase < target_phase {
+                                fail .SystemCycle {
+                                    chain: [canon[j].meta.name.clone(), canon[i].meta.name.clone()]
+                                }
+                            }
+                            if sys_phase == target_phase {
+                                add_unique_edge(mut adj, mut in_deg, j, i)
+                            }
+                        }
+                    }
+                    if !matched && !declared_sets.contains(target) {
+                        fail .UnknownAnchorTarget { system: canon[i].meta.name.clone(), target: target.clone() }
+                    }
+                }
+            }
+        }
+    }
+
+    let visited = Vec.filled<bool>(n, false)
+    let compiled: Vec<RegisteredSystem> = Vec.with_capacity<RegisteredSystem>(n)
+
+    for _ in 0..n {
+        // Since `canon` is pre-sorted by `(phase_rank, order_hint, plugin_id, system_name)`
+        // and no edge crosses backward across phases, the smallest index with in_deg == 0
+        // is guaranteed to be the exact global priority-queue minimum.
+        let picked: Option<u64> = .None
+        for i in 0..n {
+            if !visited[i] && in_deg[i] == 0 {
+                picked = .Some(i)
+                break
+            }
+        }
+        let .Some(u) = picked else {
+            let chain: Vec<str> = []
+            for i in 0..n {
+                if !visited[i] { chain.push(canon[i].meta.name.clone()) }
+            }
+            fail .SystemCycle { chain: move chain }
+        }
+        visited[u] = true
+        compiled.push(clone_system(canon[u]))
+        for v in adj[u] {
+            in_deg[v] -= 1
+        }
+    }
+
+    move compiled
+}
+
+/// Validates manifests (shipping player scope gate, Presentation write gate, exact contract match),
+/// topologically sorts plugins & systems with deterministic tie-break
+/// `(phase_rank, order_hint, plugin_id, system_name)`, runs `world.Schedule.lint()`,
+/// and computes `(sim_plugin_set_hash, presentation_plugin_hash)` via BLAKE3.
+pub fn compile_plugin_host(
+    manifests: [PluginManifest]
+    systems: [RegisteredSystem]
+    shipping_player: bool
+    toolchain_tag: str
+) -> CompiledPluginPlan fails { Error } {
+    let (sorted_ids, id_to_idx, declared_sets) = validate_manifests(manifests, shipping_player)?
+    let plugin_order = sort_plugins_kahn(manifests, sorted_ids, id_to_idx)?
+    let compiled_systems = compile_systems_kahn(manifests, systems, id_to_idx, declared_sets)?
+
+    let metas: Vec<world.SystemMeta> = Vec.with_capacity<world.SystemMeta>(compiled_systems.len())
+    for sys in compiled_systems {
+        let accesses: Vec<world.SystemAccess> = Vec.with_capacity<world.SystemAccess>(sys.meta.accesses.len())
+        for a in sys.meta.accesses {
+            accesses.push(world.SystemAccess { resource: a.resource.clone(), kind: a.kind })
+        }
+        metas.push(world.SystemMeta { name: sys.meta.name.clone(), accesses: move accesses })
+    }
+
+    let schedule = world.Schedule.new(move metas)
+    let lint_checks = schedule.lint()
+    let has_lint_failures = false
+    for check in lint_checks {
+        if check.status == .Fail {
+            has_lint_failures = true
+        }
+    }
+
+    let (sim_hash, pres_hash) = compute_plugin_set_hashes(manifests, toolchain_tag)
+    CompiledPluginPlan {
+        plugin_order: move plugin_order
+        systems: move compiled_systems
+        schedule: move schedule
+        lint_checks: move lint_checks
+        sim_plugin_set_hash: sim_hash
+        presentation_plugin_hash: pres_hash
+        has_lint_failures
+    }
+}

@@ -1,0 +1,456 @@
+// Hierarchical GameplayTags with cook-time Euler-tour intervals, 256-bit fast masks,
+// refcounted entity TagBags, and zero-allocation RPN TagQuery evaluation.
+namespace tags
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.JsonSchema)
+pub struct TagId {
+    pub raw: u16
+}
+
+pub const TAG_INVALID: TagId = TagId { raw: 0 }
+pub const TAG_BITS_CAP: u64 = 256
+pub const MAX_TAG_COUNT: u64 = 65_535
+
+@derive(Eq, Show)
+pub enum TagError {
+    EmptyPath
+    InvalidSegment { path: str }
+    TooManyTags { count: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TagBits256 {
+    pub w0: u64 = 0
+    pub w1: u64 = 0
+    pub w2: u64 = 0
+    pub w3: u64 = 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TagBits256.set(mut b: TagBits256, id: TagId) {
+    let idx = id.raw.to_u64()
+    if idx == 0 || idx >= TAG_BITS_CAP { return }
+    let bit = 1u64 << (idx % 64)
+    match idx / 64 {
+        0 => b.w0 = b.w0 | bit
+        1 => b.w1 = b.w1 | bit
+        2 => b.w2 = b.w2 | bit
+        _ => b.w3 = b.w3 | bit
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TagBits256.clear(mut b: TagBits256, id: TagId) {
+    let idx = id.raw.to_u64()
+    if idx == 0 || idx >= TAG_BITS_CAP { return }
+    let mask = ~(1u64 << (idx % 64))
+    match idx / 64 {
+        0 => b.w0 = b.w0 & mask
+        1 => b.w1 = b.w1 & mask
+        2 => b.w2 = b.w2 & mask
+        _ => b.w3 = b.w3 & mask
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TagBits256.contains(b: TagBits256, id: TagId) -> bool {
+    let idx = id.raw.to_u64()
+    if idx == 0 || idx >= TAG_BITS_CAP { return false }
+    let bit = 1u64 << (idx % 64)
+    let word = match idx / 64 {
+        0 => b.w0
+        1 => b.w1
+        2 => b.w2
+        _ => b.w3
+    }
+    (word & bit) != 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TagBits256.intersects(a: TagBits256, b: TagBits256) -> bool {
+    ((a.w0 & b.w0) | (a.w1 & b.w1) | (a.w2 & b.w2) | (a.w3 & b.w3)) != 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TagBits256.union_with(mut dst: TagBits256, src: TagBits256) {
+    dst.w0 = dst.w0 | src.w0
+    dst.w1 = dst.w1 | src.w1
+    dst.w2 = dst.w2 | src.w2
+    dst.w3 = dst.w3 | src.w3
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TagBits256.is_empty(b: TagBits256) -> bool {
+    (b.w0 | b.w1 | b.w2 | b.w3) == 0
+}
+
+@derive(Eq, Show)
+pub struct TagMeta {
+    pub id: TagId
+    pub parent: TagId
+    /// Inclusive DFS exit index in segment-lexicographically sorted tag tree.
+    pub subtree_end: u16
+    /// Precomputed descendant mask for fast O(1) bitset queries when id < 256.
+    pub subtree_mask: TagBits256
+    pub path: str
+}
+
+pub struct TagRegistry {
+    pub entries: Vec<TagMeta>
+    pub by_path: Map<str, TagId>
+    pub tags_hash: u64
+}
+
+priv fn validate_segment(seg: str, full_path: str) fails { TagError } {
+    if seg.is_empty() {
+        fail .InvalidSegment { path: full_path.clone() }
+    }
+    for i in 0..seg.len() {
+        let c = seg.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok {
+            fail .InvalidSegment { path: full_path.clone() }
+        }
+    }
+}
+
+/// Segment-wise lexicographic comparison guarantees strict DFS preorder even when
+/// segments contain `-` (ASCII 45 < `.` ASCII 46), so every subtree is a contiguous
+/// Euler-tour interval `[id, subtree_end]`.
+priv fn compare_tag_paths(a: str, b: str) -> Ordering {
+    let sa = a.split(".")
+    let sb = b.split(".")
+    let common = std.num.min(sa.len(), sb.len())
+    for i in 0..common {
+        let ord = sa[i].cmp(sb[i])
+        if ord != .Equal { return ord }
+    }
+    sa.len().cmp(sb.len())
+}
+
+priv fn parent_path_of(path: str) -> Option<str> {
+    let dot = std.text.rfind(path, ".") catch { NotFound => return .None }
+    .Some(path[0..dot].clone())
+}
+
+priv fn blake3_u64_le(bytes: [u8]) -> u64 {
+    let digest = std.hash.blake3(bytes)
+    let out: u64 = 0
+    for i in 0u64..8 {
+        out = out | (digest[i].to_u64() << (i * 8))
+    }
+    out
+}
+
+/// Builds a frozen registry from raw dotted paths (e.g. `"Damage.Element.Fire"`).
+/// Auto-inserts missing intermediate prefixes (`"Damage"`, `"Damage.Element"`), sorts
+/// canonically so `TagId == NetIndex` across all peers, computes Euler-tour `subtree_end`
+/// intervals and `subtree_mask`s, and computes a BLAKE3-derived `tags_hash`.
+pub fn TagRegistry.compile(raw_paths: [str]) -> TagRegistry fails { TagError } {
+    let unique: Set<str> = Set.new<str>()
+    let sorted: Vec<str> = []
+
+    for raw in raw_paths {
+        if raw.is_empty() {
+            fail .EmptyPath
+        }
+        let segments = raw.split(".")
+        let prefix = ""
+        for i in 0..segments.len() {
+            validate_segment(segments[i], raw)?
+            if i > 0 { prefix.push(".") }
+            prefix.push(segments[i])
+            if unique.insert(prefix.clone()) {
+                sorted.push(prefix.clone())
+            }
+        }
+    }
+
+    if sorted.len() > MAX_TAG_COUNT {
+        fail .TooManyTags { count: sorted.len() }
+    }
+
+    sorted.sort_by { a, b => compare_tag_paths(a, b) }
+
+    let entries: Vec<TagMeta> = []
+    entries.push(TagMeta {
+        id: TAG_INVALID
+        parent: TAG_INVALID
+        subtree_end: 0
+        subtree_mask: TagBits256 {}
+        path: ""
+    })
+    let by_path: Map<str, TagId> = Map.new<str, TagId>()
+
+    let hash_buf = std.bytes.Bytes.new()
+    hash_buf.push_str("myaku.tags.v1\0")
+
+    for i in 0..sorted.len() {
+        let idx = i + 1
+        let raw_id = idx.to_u16()
+        let id = TagId { raw: raw_id }
+        let path = sorted[i].clone()
+        let parent = match parent_path_of(path) {
+            .Some(pp) => by_path.lookup(pp) ?? TAG_INVALID
+            .None => TAG_INVALID
+        }
+        let mask = TagBits256 {}
+        mask.set(id)
+
+        by_path.insert(path.clone(), id)
+        hash_buf.push_u16_le(raw_id)
+        hash_buf.push_str(path)
+        hash_buf.push_byte(0)
+
+        entries.push(TagMeta {
+            id
+            parent
+            subtree_end: raw_id
+            subtree_mask: mask
+            path: move path
+        })
+    }
+
+    // Backward O(N) propagation: every child index > parent index in DFS preorder.
+    let n = sorted.len()
+    let rev = n
+    while rev >= 1 {
+        let child_end = entries[rev].subtree_end
+        let child_mask = entries[rev].subtree_mask
+        let parent = entries[rev].parent
+        if parent.raw != 0 {
+            let p = parent.raw.to_u64()
+            if child_end > entries[p].subtree_end {
+                entries[p].subtree_end = child_end
+            }
+            entries[p].subtree_mask.union_with(child_mask)
+        }
+        rev -= 1
+    }
+
+    let tags_hash = blake3_u64_le(hash_buf.view_of())
+    TagRegistry { entries: move entries, by_path: move by_path, tags_hash }
+}
+
+pub fn TagRegistry.len(reg: TagRegistry) -> u64 {
+    if reg.entries.len() == 0 { 0 } else { reg.entries.len() - 1 }
+}
+
+pub fn TagRegistry.lookup(reg: TagRegistry, path: str) -> Option<TagId> {
+    reg.by_path.lookup(path)
+}
+
+pub fn TagRegistry.path_of(reg: TagRegistry, id: TagId) -> Option<str> {
+    let idx = id.raw.to_u64()
+    if idx == 0 || idx >= reg.entries.len() { return .None }
+    .Some(reg.entries[idx].path.clone())
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TagRegistry.parent_of(reg: TagRegistry, id: TagId) -> TagId {
+    let idx = id.raw.to_u64()
+    if idx == 0 || idx >= reg.entries.len() { return TAG_INVALID }
+    reg.entries[idx].parent
+}
+
+/// O(1) 2-comparison Euler-tour hierarchy check (valid up to 65,535 tags).
+/// True iff `candidate` equals `pattern` or is any descendant of `pattern`.
+@budget(max_heap_allocs: 0)
+pub fn TagRegistry.matches(reg: TagRegistry, pattern: TagId, candidate: TagId) -> bool {
+    let p = pattern.raw.to_u64()
+    if p == 0 || p >= reg.entries.len() || candidate.raw == 0 { return false }
+    if candidate.raw.to_u64() >= reg.entries.len() { return false }
+    let meta = reg.entries[p]
+    candidate.raw >= meta.id.raw && candidate.raw <= meta.subtree_end
+}
+
+/// Reference oracle walking parent pointers to verify Euler-tour interval equivalence.
+@budget(max_heap_allocs: 0)
+pub fn TagRegistry.matches_ancestor_walk(reg: TagRegistry, pattern: TagId, candidate: TagId) -> bool {
+    let p = pattern.raw.to_u64()
+    let c = candidate.raw.to_u64()
+    if p == 0 || p >= reg.entries.len() || c == 0 || c >= reg.entries.len() { return false }
+    let cur = candidate
+    while cur.raw != 0 {
+        if cur.raw == pattern.raw { return true }
+        cur = reg.entries[cur.raw.to_u64()].parent
+    }
+    false
+}
+
+/// Refcounted per-entity tag container so removing one of two overlapping buffs preserves the tag.
+@derive(Eq)
+pub struct TagBag {
+    pub counts: Vec<(TagId, u16)> = []
+    pub summary_bits: TagBits256 = TagBits256 {}
+}
+
+pub fn TagBag.new() -> TagBag {
+    TagBag {}
+}
+
+pub fn TagBag.add(mut bag: TagBag, tag: TagId) {
+    if tag.raw == 0 { return }
+    for i in 0..bag.counts.len() {
+        if bag.counts[i].0.raw == tag.raw {
+            if bag.counts[i].1 < std.u16.MAX {
+                bag.counts[i] = (tag, bag.counts[i].1 + 1)
+            }
+            return
+        }
+    }
+    bag.counts.push((tag, 1))
+    bag.counts.sort_by { a, b => a.0.raw.cmp(b.0.raw) }
+    bag.summary_bits.set(tag)
+}
+
+pub fn TagBag.remove(mut bag: TagBag, tag: TagId) -> bool {
+    if tag.raw == 0 { return false }
+    for i in 0..bag.counts.len() {
+        if bag.counts[i].0.raw == tag.raw {
+            let cur = bag.counts[i].1
+            if cur > 1 {
+                bag.counts[i] = (tag, cur - 1)
+                return true
+            }
+            // Shift left to preserve sorted canonical order.
+            let next: Vec<(TagId, u16)> = Vec.with_capacity< (TagId, u16) >(bag.counts.len() - 1)
+            for j in 0..bag.counts.len() {
+                if j != i { next.push(bag.counts[j]) }
+            }
+            bag.counts = move next
+            bag.summary_bits.clear(tag)
+            return true
+        }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TagBag.count_of(bag: TagBag, tag: TagId) -> u16 {
+    if tag.raw == 0 { return 0 }
+    for entry in bag.counts {
+        if entry.0.raw == tag.raw { return entry.1 }
+    }
+    0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TagBag.has_exact(bag: TagBag, tag: TagId) -> bool {
+    let idx = tag.raw.to_u64()
+    if idx == 0 { return false }
+    if idx < TAG_BITS_CAP {
+        return bag.summary_bits.contains(tag)
+    }
+    for entry in bag.counts {
+        if entry.0.raw == tag.raw { return true }
+    }
+    false
+}
+
+/// Checks whether the bag holds `pattern` or any descendant of `pattern`.
+/// Uses the O(1) 32-byte `TagBits256` fast path whenever the pattern's entire subtree
+/// fits below 256, and seamlessly falls back to an O(bag.len) Euler-tour scan otherwise.
+@budget(max_heap_allocs: 0)
+pub fn TagBag.has_tag(bag: TagBag, reg: TagRegistry, pattern: TagId) -> bool {
+    let p = pattern.raw.to_u64()
+    if p == 0 || p >= reg.entries.len() { return false }
+    let meta = reg.entries[p]
+    if bag.summary_bits.intersects(meta.subtree_mask) {
+        return true
+    }
+    if meta.subtree_end.to_u64() < TAG_BITS_CAP {
+        return false
+    }
+    for entry in bag.counts {
+        if reg.matches(pattern, entry.0) { return true }
+    }
+    false
+}
+
+pub fn TagBag.clone_checkpoint(bag: TagBag) -> TagBag {
+    let cloned: Vec<(TagId, u16)> = Vec.with_capacity< (TagId, u16) >(bag.counts.len())
+    for entry in bag.counts {
+        cloned.push(entry)
+    }
+    TagBag { counts: move cloned, summary_bits: bag.summary_bits }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TagQueryOp {
+    HasExact { tag: TagId }
+    HasTag { tag: TagId }
+    Not
+    And
+    Or
+}
+
+/// Zero-allocation RPN query evaluator over a 64-entry `u64` bitstack (`@budget(max_heap_allocs: 0)`).
+/// Falls back seamlessly from `subtree_mask` to Euler-tour scan when a pattern has descendants >= 256.
+@budget(max_heap_allocs: 0)
+pub fn eval_tag_query(ops: [TagQueryOp], reg: TagRegistry, bag: TagBag) -> bool {
+    let stack: u64 = 0
+    let sp: u64 = 0
+
+    for op in ops {
+        match op {
+            .HasExact { tag } => {
+                if sp < 64 {
+                    let bit = 1u64 << sp
+                    if bag.has_exact(tag) {
+                        stack = stack | bit
+                    } else {
+                        stack = stack & (~bit)
+                    }
+                    sp += 1
+                }
+            }
+            .HasTag { tag } => {
+                if sp < 64 {
+                    let bit = 1u64 << sp
+                    if bag.has_tag(reg, tag) {
+                        stack = stack | bit
+                    } else {
+                        stack = stack & (~bit)
+                    }
+                    sp += 1
+                }
+            }
+            .Not => {
+                if sp >= 1 {
+                    let bit = 1u64 << (sp - 1)
+                    stack = stack ^ bit
+                }
+            }
+            .And => {
+                if sp >= 2 {
+                    let b = ((stack >> (sp - 1)) & 1u64) != 0
+                    let a = ((stack >> (sp - 2)) & 1u64) != 0
+                    sp -= 1
+                    let bit = 1u64 << (sp - 1)
+                    if a && b {
+                        stack = stack | bit
+                    } else {
+                        stack = stack & (~bit)
+                    }
+                }
+            }
+            .Or => {
+                if sp >= 2 {
+                    let b = ((stack >> (sp - 1)) & 1u64) != 0
+                    let a = ((stack >> (sp - 2)) & 1u64) != 0
+                    sp -= 1
+                    let bit = 1u64 << (sp - 1)
+                    if a || b {
+                        stack = stack | bit
+                    } else {
+                        stack = stack & (~bit)
+                    }
+                }
+            }
+        }
+    }
+
+    if sp == 0 { return false }
+    ((stack >> (sp - 1)) & 1u64) != 0
+}
