@@ -74,11 +74,15 @@ myaku qa fuzz --scene platformer2d --seed 42 --runs 24 --ticks 600 \
   --minimize --out-dir /tmp/shrine-search
 ```
 
-On the original shrine controller the platform advanced one pixel into the
-airborne hero at (286, 131) on tick 155 of run 5. The 216,000-tick soak above
-also stopped on a platform overlap at tick 24,569. Setting only the scene's
-`mover.travel` to zero allowed all 108,000 suffix ticks of the hour to match.
-Replay the saved inputs after a controller fix to check for a clean result.
+Run 5 exposed two overlaps. At tick 155 the platform moved into the airborne
+hero. Once the controller swept that movement, tick 401 exposed a respawn on
+a ledge the platform had since reached. The controller now pushes or stops
+at contact and keeps respawn anchors clear of the platform's travel.
+
+Both tapes replay cleanly. With the original moving platform enabled, all
+24 runs passed. The 216,000-tick soak compared all 108,000 restored ticks
+without a mismatch. The native regression cases are in
+[the kit tests](../pkg/kits/moving_platform_tests.blood).
 
 ## Reproduce and shrink a failure
 
