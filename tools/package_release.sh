@@ -93,8 +93,8 @@ fi
 nm "$player_symbols" > "$scratch/symbols"
 grep -Eq '_blood\$player_player\.main\$' "$scratch/symbols" ||
     die "missing expected player symbol in --symbols build (nm gate would be vacuous)"
-if grep -E '_blood\$(codemode|myaku_mcp|mcp([._]stdio)?|lua|jsonrpc|http)_' "$scratch/symbols"; then
-    die "MCP/CodeMode/Lua/HTTP symbols in shipping executable"
+if grep -E '_blood\$(lab|lab_app|observe|codemode|myaku_mcp|mcp([._]stdio)?|lua|jsonrpc|http)_' "$scratch/symbols"; then
+    die "Lab/observe/MCP/CodeMode/Lua/HTTP symbols in shipping executable"
 fi
 nm "$player" > "$scratch/shipped-symbols"
 if grep -E '_blood_(ui|mac)_' "$scratch/shipped-symbols" "$scratch/symbols"; then
@@ -107,7 +107,7 @@ fi
 # Catches a dependency even when dead code removal hides its symbols.
 blood pkg why ui.authority > "$scratch/why" 2>&1 || die "dependency query failed"
 grep -Eq '^ *player -> gameui -> ui\.authority$' "$scratch/why" || die "dependency gate would be vacuous"
-for dep in studio studio_app studio_bloodui studio_sdl_gameui ui ui.app; do
+for dep in lab lab_app observe codemode myaku_mcp studio studio_app studio_bloodui studio_sdl_gameui ui ui.app; do
     blood pkg why "$dep" > "$scratch/why" 2>&1 || true
     if grep -E '^ *player -> ' "$scratch/why"; then die "player depends on $dep"; fi
 done

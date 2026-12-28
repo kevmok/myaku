@@ -185,8 +185,9 @@ cd myaku
 # Type-check and lint (0 errors, 0 lint findings)
 blood check && blood lint
 
-# Run native Apple Metal test suites
-MTL_DEBUG_LAYER=1 blood test --engine native
+# Run Apple Metal and native tests, then the std.Tape cases that require the VM
+MTL_DEBUG_LAYER=1 blood test --engine native --skip-tag fuzz
+blood test --engine vm --tag fuzz pkg/codemode pkg/myaku_mcp
 
 # Build standalone lab/MCP binary & check environment health
 blood build --release apps/lab -o .myaku/bin/myaku
