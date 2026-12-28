@@ -22,11 +22,26 @@ myaku mcp --print-client-config vscode --allow-writes
 ```
 
 - **Claude Desktop (zero terminal):** Download `myaku-v0.3.0-macos-arm64.mcpb` → drag into **Settings → Extensions** → accept `~/MyakuGames`.
-- **From source (custom `.blood` gameplay / Linux / contributors):** Blood `0.0.25` + SDL3 + Clang 16+ → `blood check && blood lint && blood test --release`.
+- **From source (custom `.blood` gameplay / Linux / contributors):** Use Blood `0.0.25`, SDL3 and Clang 16+. The [source build](../README.md#build-test--verify) runs native and VM-only tests separately.
 
 ---
 
 ## 2. CLI Commands (`myaku` / `myaku-studio` / `tools/`)
+
+For the [v0.3.5 showcases](playable-showcases.md) use the lab binary from this checkout. The examples use `myaku` for `.myaku/bin/myaku`.
+
+| Task | Command | What to check |
+| --- | --- | --- |
+| Play the Crypt | `myaku crypt --seed 3 --route --save run.msav` | Use P to inspect the satchel. Add `--tour --lag 120ms` for scripted co-op. |
+| Inspect a map | `myaku crypt --atlas --seed 3` | Replay the verified controller inputs. |
+| Hear the shelter | `myaku outpost --tour --preset captions --wav walk.wav` | Compare with `--dry`. |
+| Inspect a rival | `myaku ai why --counterfactual hp=0.2` | Hold the token, tick and prior decision fixed. |
+| Check a seed range | `myaku pcg verify --seed 0 --count 1024` | Graph, navigation, physical traversal and replay. |
+| Test handheld menus | `myaku ui audit --steam-deck` | Focus, glyphs, scroll reveals, contrast and text size. |
+| Play two clients | `myaku net play --clients 2 --lag 120ms --trace link.json` | Use P for a partition and R to reconnect. |
+| Search for faults | `myaku qa fuzz --seed 42 --runs 24 --ticks 600 --minimize --out-dir qa` | A failing tape and its verified reduction are saved on a finding. |
+
+### General commands
 
 | Task | Command | Notes |
 |---|---|---|

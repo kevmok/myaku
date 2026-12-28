@@ -1,0 +1,263 @@
+namespace myaku_net
+
+priv fn delta_fixture(count: u64) -> NetSnapshot {
+    let s = NetSnapshot { server_tick: 1, revision: 3, ack_seq: [1, 1] }
+    for i in 0..count {
+        s.entities.push(NetEntityState { net_id: core.NetId { raw: i + 1 }, pos_x: i.to_i32() * 1000 })
+    }
+    s
+}
+
+test "v2 keyframes and baseline-relative changes cover spawn, despawn and wide deltas" {
+    let out: [u8; 1400] = [0; 1400]
+    let batch = DeltaBatch.new(8)
+    let base = delta_fixture(4)
+    base.entities[2].vel_x = std.i32.MIN
+    base.entities[2].vel_y = std.i32.MAX
+    let empty = NetSnapshot.keyframe_base()
+    let n = batch.encode(mut out, empty, base, ClockNudge {})?
+    assert decode_delta(out[0..n], empty)? == base
+    assert (try WireReader.decode(out[0..n])) is .Err(.VersionMismatch)
+    let current = base.clone()
+    current.server_tick = 4
+    current.ack_seq = [3, std.u32.MAX]
+    current.entities[2].vel_x = std.i32.MAX
+    current.entities[2].vel_y = std.i32.MIN
+    current.entities[2].flags = 65535
+    current.entities[2].owner_seat = core.SeatId.local()
+    current.entities[3].quat_w = 1000
+    let _ = current.entities.try_remove(1)
+    current.entities.push(NetEntityState { net_id: core.NetId { raw: std.u64.MAX } })
+    let nudge = ClockNudge { delta_ppm: -20000 }
+    let size = batch.encode(mut out, base, current, nudge)?
+    let frame = out[0..size]
+    let header = DeltaHeader.read(frame)?
+    assert header.baseline_tick == 1 && header.clock == nudge && batch.len() == 4
+    assert (try decode_delta(frame, empty)) is .Err(.MissingBaseline)
+    assert decode_delta(frame, base)? == current
+    for i in 0..size {
+        assert (try decode_delta(frame[0..i], base)).is_err()
+    }
+    assert (try decode_delta(out[0..size + 1], base)).is_err()
+    let stale = base.clone()
+    stale.revision += 1
+    assert (try decode_delta(frame, stale)) is .Err(.MissingBaseline)
+    let short: [u8; 4] = [0; 4]
+    assert (try batch.encode(mut short, base, current, nudge)) is .Err(.PayloadTooLarge)
+}
+
+test "v2 measured payload budgets omit sleeping rows and fit 96 moving 3D bodies per MTU" {
+    let out: [u8; 1400] = [0; 1400]
+    let batch = DeltaBatch.new(96)
+    let legacy = delta_fixture(20)
+    let legacy_size = WireWriter.encode(.Snapshot { snapshot: legacy })?.len()
+    assert legacy_size == 30 + 20 * 59
+    let base = delta_fixture(96)
+    let current = base.clone()
+    current.server_tick += 1
+    let idle = batch.encode(mut out, base, current, ClockNudge {})?
+    assert batch.len() == 0 && idle == 11
+    assert decode_delta(out[0..idle], base)? == current
+    for e in mut current.entities {
+        e.pos_x += 14
+        e.pos_y -= 12
+        e.rot = 7
+        e.vel_x = 3
+        e.vel_y = -2
+    }
+    let planar = batch.encode(mut out, base, current, ClockNudge {})?
+    assert planar - idle == 96 * 8 + 24
+    assert decode_delta(out[0..planar], base)? == current
+    for e in mut current.entities {
+        e.rot = 0
+        e.pos_z = 12
+        e.vel_z = 1
+        e.quat_z = 600
+        e.quat_w = 800
+    }
+    let spatial = batch.encode(mut out, base, current, ClockNudge {})?
+    assert spatial - idle == 96 * 13 + 24
+    assert spatial <= 1400
+    let decoded = decode_delta(out[0..spatial], base)?
+    assert decoded.entities.len() == 96
+    for e in decoded.entities { assert e.quat_w >= 799 && e.quat_w <= 801 && e.pos_z == 12 }
+}
+
+test "dirty SoA staging visits touched slots and clears only the active list" {
+    let batch = DeltaBatch.new(512)
+    let base = delta_fixture(3)
+    let b = NetEntityState { vel_x: 7, ..base.entities[1] }
+    batch.stage(72, .Some(base.entities[0]), .Some(base.entities[0]))?
+    batch.stage(471, .Some(base.entities[1]), .Some(b))?
+    assert batch.len() == 1 && batch.dirty_mask(471) == .Some(16)
+    assert (try batch.stage(471, .Some(b), .None)) is .Err(.InvalidSequence)
+    let out: [u8; 1400] = [0; 1400]
+    let n = batch.write(mut out, DeltaHeader { server_tick: 2, baseline_tick: 1, revision: 3 }, [])?
+    let s = decode_delta(out[0..n], base)?
+    assert s.entities[1] == b
+    batch.clear()
+    assert batch.len() == 0 && batch.dirty_mask(471) == .Some(0)
+}
+
+test "seeded sparse snapshots reconstruct every scalar through dropped and acknowledged samples" {
+    let sender = BaselineWindow.new()
+    let receiver = BaselineWindow.new()
+    let current = delta_fixture(24)
+    let out: [u8; 1400] = [255; 1400]
+    let batch = DeltaBatch.new(24)
+    let rng = core.SeededRng.fork_stream(42, 123)
+    let ack: u64 = 0
+    for tick in 1..=256 {
+        current.server_tick = tick
+        current.ack_seq[0] = tick.to_u32()
+        for i in 0..current.entities.len() {
+            if rng.next_u64() % 4 != 0 { continue }
+            let field = rng.next_u64() % 12
+            let value = rng.next_u64()
+            if field < 10 { set_field(mut current.entities[i], field, value.to_i32().to_i64())? }
+            else if field == 10 { current.entities[i].flags = value.to_u16() }
+            else { current.entities[i].owner_seat.raw = value.to_u8() }
+        }
+        let n = sender.encode(mut batch, mut out, ack, current, ClockNudge {})?
+        sender.store(current.clone())?
+        if (tick >= 80 && tick < 120) || rng.next_u64() % 5 == 0 { continue }
+        let s = receiver.decode(out[0..n])?
+        assert s == current
+        receiver.store(move s)?
+        ack = tick
+    }
+    assert ack >= 250
+}
+
+test "delta decoder refuses impossible change kinds, ID gaps and partial rotations" {
+    let base = delta_fixture(1)
+    let out: [u8; 1400] = [0; 1400]
+    let cases: Vec<(u64, u64, u64, i64)> = [(0, 1, 1, 1), (2, 1, 1, 1), (1, 0, 1, 1), (1, 2, 1, 1),
+        (1, 1, 0, 0), (1, 1, 1024, 0), (1, 1, 1, std.i64.MAX), (1, 1, 32768, 1), (1, 1, 1, 0)]
+    let header: [u64; 9] = [2, 0, 5, 2, 1, 3, 0, 0, 1]
+    for (gap, kind, mask, value) in cases {
+        let w = BitWriter {}
+        for x in header { w.write_bits(mut out, x, 8)? }
+        w.write_varint(mut out, gap)?
+        w.write_bits(mut out, kind, 2)?
+        w.write_bits(mut out, mask, 16)?
+        w.write_zigzag(mut out, value)?
+        assert (try decode_delta(out[0..w.byte_len()], base)).is_err()
+    }
+}
+
+test "clock nudge tracks EWMA jitter and never shifts the authority tick rate" {
+    let e = LeadEstimator {}
+    let clock = InputClock { nudge: e.observe(0) }
+    assert clock.nudge.delta_ppm == 20000
+    let ticks: u64 = 0
+    for _ in 0..100 { ticks += clock.advance() }
+    assert ticks == 102
+    for _ in 0..100 { clock.nudge = e.observe(10) }
+    assert clock.nudge.delta_ppm == -20000
+    for _ in 0..100 { ticks += clock.advance() }
+    assert ticks == 200
+    let _ = e.observe(std.i32.MIN)
+    let _ = e.observe(std.i32.MAX)
+    assert e.jitter_q8 > 0
+}
+
+test "acknowledged baseline eviction and missing client history both recover by keyframe" {
+    let sender = BaselineWindow {}
+    let receiver = BaselineWindow {}
+    let current = delta_fixture(4)
+    let out: [u8; 1400] = [0; 1400]
+    let batch = DeltaBatch.new(4)
+    sender.store(current.clone())?
+    current.server_tick = 4
+    let n = sender.encode(mut batch, mut out, 1, current, ClockNudge {})?
+    assert DeltaHeader.read(out[0..n])?.baseline_tick == 1
+    assert (try receiver.decode(out[0..n])) is .Err(.MissingBaseline)
+    let recovered = sender.encode(mut batch, mut out, 0, current, ClockNudge {})?
+    assert DeltaHeader.read(out[0..recovered])?.baseline_tick == 0
+    let full = receiver.decode(out[0..recovered])?
+    assert full == current
+    receiver.store(move full)?
+    for i in 0..32 {
+        current.server_tick += 6
+        sender.store(current.clone())?
+    }
+    current.server_tick += 6
+    let stale = sender.encode(mut batch, mut out, 1, current, ClockNudge {})?
+    assert DeltaHeader.read(out[0..stale])?.baseline_tick == 0
+    assert receiver.decode(out[0..stale])? == current
+}
+
+test "a delta exceeding the MTU falls back to a complete frame when both keyframes fit" {
+    let previous = delta_fixture(96)
+    let current = previous.clone()
+    current.server_tick = 2
+    for i in 0..96 {
+        let fast = NetEntityState { vel_x: std.i32.MAX, vel_y: std.i32.MIN, vel_z: std.i32.MAX, ..previous.entities[i] }
+        if i < 48 { previous.entities[i] = fast } else { current.entities[i] = fast }
+    }
+    let sender = BaselineWindow.new()
+    let batch = DeltaBatch.new(96)
+    let buf: [u8; 1400] = [0; 1400]
+    let clock = ClockNudge {}
+    let _ = sender.encode(mut batch, mut buf, 0, previous, clock)?
+    assert (try batch.encode(mut buf, previous, current, clock)) is .Err(.PayloadTooLarge)
+    sender.store(move previous)?
+    let n = sender.encode(mut batch, mut buf, 1, current, clock)?
+    assert DeltaHeader.read(buf[0..n])?.baseline_tick == 0
+    assert decode_delta(buf[0..n], NetSnapshot.keyframe_base())? == current
+}
+
+test "input bundle compresses twelve held ticks including ack and preserves changing input edges" {
+    let inputs: Vec<SeatInputWire> = []
+    for i in 0..INPUT_REDUNDANCY {
+        inputs.push(SeatInputWire {
+            tick: i + 12, seq: i.to_u32() + 1, epoch: ConnEpoch { raw: 2 }
+            seat: core.SeatId.local(), move_x: -500, buttons: 7
+        })
+    }
+    let bytes = InputBundle.encode(8, inputs)?
+    assert bytes.len() == 39
+    let packet = InputBundle.decode(bytes)?
+    assert packet.snapshot_ack == 8 && packet.inputs == inputs
+    for i in 0..bytes.len() { assert (try InputBundle.decode(bytes[0..i])).is_err() }
+    for input in mut inputs {
+        input.action_bits = 0x80000000
+        input.prev_action_bits = 0x80000000
+    }
+    let extended = InputBundle.encode(8, inputs)?
+    assert extended.len() == 52 && InputBundle.decode(extended)?.inputs == inputs
+    for input in mut inputs {
+        input.action_bits = 0
+        input.prev_action_bits = 0
+    }
+    inputs[7].action = true
+    inputs[7].action_bits = 0x80000000
+    inputs[8].prev_action_bits = 0x80000000
+    inputs[9].action_tap_bits = 0x80000000
+    inputs[5].grab = true
+    inputs[5].aim_x = -200
+    assert InputBundle.decode(InputBundle.encode(0, inputs)?)?.inputs == inputs
+    inputs[4].seat.raw = 1
+    assert (try InputBundle.encode(8, inputs)) is .Err(.InvalidSequence)
+}
+
+test "input bundle rejects invalid masks, sequence overflow and redundant rows" {
+    let first = SeatInputWire { tick: 9, seq: 3, epoch: ConnEpoch { raw: 1 }, seat: core.SeatId.local() }
+    let next = SeatInputWire { tick: 10, seq: 4, ..first }
+    let bytes = InputBundle.encode(0, [first, next])?
+    assert bytes[4] == 18 && bytes[5] == 0
+    for invalid in [2u8, 16, 29, 50, 82] {
+        bytes[4] = invalid
+        assert (try InputBundle.decode(bytes)).is_err()
+    }
+    let redundant: Vec<u8> = [2, 0, 4, 0, 50, 0]
+    redundant.push_bytes(WireWriter.encode(.InputBatch { inputs: [first, next] })?)
+    assert (try InputBundle.decode(redundant)) is .Err(.DecodeError)
+    let overflow = InputBundle.encode(0, [SeatInputWire { seq: std.u32.MAX, ..first }])?
+    overflow[4] = 18
+    assert (try InputBundle.decode(overflow)) is .Err(.InvalidSequence)
+    let oversized: [u8; 1401] = [0; 1401]
+    assert (try InputBundle.decode(oversized)) is .Err(.PayloadTooLarge)
+    assert (try decode_delta(oversized, NetSnapshot.keyframe_base())) is .Err(.PayloadTooLarge)
+}

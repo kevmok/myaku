@@ -1,5 +1,6 @@
 // The live window around the shipping 3D sandbox: SDL3 input through the HUD, a free camera, fixed
-// ticks, positioned impact and scrape audio, and the shipping 3D pipelines.
+// ticks, positioned impact and scrape audio, and the shipping PbrRenderer3D pipeline (HDR sky,
+// bloom, CSM shadows, SSAO, StylePreset, ArtDirection, terrain, scatter, and cooked stages).
 namespace player
 
 /// A stalled frame moves the camera at most this far in time.
@@ -17,6 +18,7 @@ priv struct Play3D {
     camera: draw.Camera3D
     ui: gameui.UiState
     nav: gameui.NavLatch
+    controls: PlayerControls = PlayerControls {}
     latched: core.InputFrame
     /// The right button went down on the world, so the pointer turns the camera until it lifts.
     looking: bool = false
@@ -28,12 +30,14 @@ priv struct Play3D {
 }
 
 priv struct Live3D {
+    effects: procgen.StagePlayer
     window: platform.Window
     win: draw.WindowHandle
     dev: draw.DeviceHandle
     format: draw.TextureFormat
-    renderer: draw.Renderer3D
-    meshes: Meshes3D
+    renderer: draw.PbrRenderer3D
+    assets: SceneAssets3D
+    uploaded: UploadedScene3D
     play: Play3D
     resize_pending: bool = false
     /// Frames presented by renderers replaced after a display-scale change.
@@ -58,13 +62,13 @@ priv fn new_play_3d(move sb: Sandbox3D, move overlay: draw.TextOverlay, metrics:
 }
 
 priv fn hud_tree_3d(play: Play3D) -> gameui.UiTree {
-    let (char_w, line_h) = play.overlay.ui_metrics()
-    let t = gameui.UiTree.new(gameui.UiTheme { char_w, line_h })
+    let t = gameui.UiTree.new(hud_theme_for(play.overlay, play.controls))
     gameui.build_localized_hud(mut t, gameui.HudModel {
         title: hud_title_for_scene(play.catalog, play.sb.scene.name)
         fps: play.fps
         paused: play.sb.paused
-        hints: hud_hints_3d(play.catalog, play.camera.mode)
+        hints: sandbox_hints(play.controls, play.catalog, .Some(play.camera.mode))
+        viewport_width: play.metrics.pixel_width.to_f32() / play.overlay.scale
     }, play.catalog)
     t.layout(gameui.Rect {
         x: 0.0
@@ -77,7 +81,9 @@ priv fn hud_tree_3d(play: Play3D) -> gameui.UiTree {
 
 /// The camera that drawing, the pointer's ray and the audio listener share.
 priv fn play_camera_3d(play: Play3D) -> draw.Camera3D {
-    draw.Camera3D { viewport_w: play.metrics.pixel_width.to_f32(), viewport_h: play.metrics.pixel_height.to_f32(), ..play.camera }
+    let lens = play.controls.settings.fov_override_deg
+    let fov_y_rad = if lens > 0.0 { lens * DEG_TO_RAD } else { play.camera.fov_y_rad }
+    draw.Camera3D { viewport_w: play.metrics.pixel_width.to_f32(), viewport_h: play.metrics.pixel_height.to_f32(), fov_y_rad, ..play.camera }
 }
 
 priv fn listener_3d(cam: draw.Camera3D) -> myaku_audio.AudioListener3D {
@@ -123,6 +129,8 @@ priv fn steer_camera(mut play: Play3D, polled: core.InputFrame, frame: core.Inpu
         zoom_camera(mut play.camera, frame.wheel_y)
     }
     let seconds = std.num.min((dt.to_f64() / 1000000000.0).to_f32(), MAX_CAMERA_DT)
+    let look = play.controls.look
+    turn_camera(mut play.camera, -look.x * 2.5 * seconds, look.y * 2.5 * seconds)
     move_camera(mut play.camera, frame.move_x, frame.move_y, seconds)
 }
 
@@ -136,8 +144,9 @@ priv fn route_input_3d(mut play: Play3D, polled: core.InputFrame) -> (core.Input
         pointer_y: py / play.overlay.scale
         ..gameui.UiInput.from_frame(frame)
     }
-    play.nav.apply(frame, play.sb.paused, mut input)
-    let out = play.ui.update(hud_tree_3d(play), input)
+    play.nav.apply_dt(frame, play.sb.paused, play.controls.nav_seconds, mut input)
+    let tree = hud_tree_3d(play)
+    let out = play.ui.update(tree, input)
     // Escape opens and closes the menu. The window's close button is handled before routing.
     frame.action_pause = frame.action_pause || frame.quit_requested
     for action in out.actions {
@@ -168,7 +177,7 @@ priv fn route_input_3d(mut play: Play3D, polled: core.InputFrame) -> (core.Input
 
 priv fn advance_3d(mut play: Play3D, frame: core.InputFrame, ui_owns_pointer: bool, dt: u64) fails { LiveError } {
     play.latched.latch_actions(frame)
-    let steps = play.clock.advance(dt)
+    let steps = play.clock.advance(simulation_elapsed(dt, play.controls))
     for s in 0..steps {
         let cam = play_camera_3d(play)
         let (origin, dir) = cam.screen_ray(frame.pointer_x, frame.pointer_y)
@@ -213,21 +222,113 @@ priv fn update_time_3d(mut live: Live3D) -> u64 needs { platform.Native } {
     dt
 }
 
-/// Uploads `meshes` in order, so an index there is the renderer's.
-priv fn new_renderer_3d(dev: draw.DeviceHandle, format: draw.TextureFormat, m: platform.WindowMetrics, overlay: draw.TextOverlay, meshes: Meshes3D)
-    -> draw.Renderer3D needs { draw.Gpu, platform.Native } fails { LiveError } {
-    let renderer = draw.Renderer3D.init(dev, format, m.pixel_width, m.pixel_height, shaders_3d(), overlay.upload()) catch {
-        e => fail gpu_fail("renderer init", e)
+/// Uploads the shipping PBR scene, terrain, sky/IBL, glTF models, scatter, joint materials, and
+/// any cooked `generated/stage.json` ONCE at renderer load time.
+priv fn new_renderer_3d(dev: draw.DeviceHandle, format: draw.TextureFormat, m: platform.WindowMetrics,
+    overlay: draw.TextOverlay, sb: Sandbox3D, assets: SceneAssets3D)
+    -> (draw.PbrRenderer3D, UploadedScene3D) needs { draw.Gpu, platform.Native } fails { LiveError } {
+    let r = draw.PbrRenderer3D.init(dev, format, m.pixel_width, m.pixel_height,
+        pbr_base_shaders_3d(), pbr_graphics_shaders_3d(), overlay.upload()) catch {
+        e => fail gpu_fail("PBR renderer init", e)
     }
-    for mesh in meshes.meshes {
-        let _ = renderer.upload_mesh(mesh) catch {
-            e => {
-                renderer.destroy()
-                fail gpu_fail("upload mesh '${mesh.name}'", e)
+    errdefer r.destroy()
+
+    let style = scene_style_3d(sb.scene, assets.stage)
+    if style != .PbrDefault {
+        r.prewarm_style(style) catch { e => fail gpu_fail("prewarm style", e) }
+    }
+    if sb.terrain is .Some(grid) {
+        let terrain = r.upload_terrain(grid, assets.terrain_maps) catch { e => fail gpu_fail("upload terrain", e) }
+        r.set_terrain(terrain, sb.terrain_look) catch { e => fail gpu_fail("bind terrain", e) }
+    }
+    let ripple_tex: Option<u64> = .None
+    if assets.ripple is .Some(tex) {
+        ripple_tex = .Some(r.upload_texture(tex) catch { e => fail gpu_fail("upload ripples", e) })
+    }
+    let hdr_haze: Option<[f32; 3]> = .None
+    let hdr_sun: Option<[f32; 3]> = .None
+    if assets.sky_hdr is .Some(img) && sb.scene.sky_hdr is .Some(h) {
+        r.update_sky_hdr(img, h.rotation_deg, h.exposure_scale, h.sun_tint) catch { e => fail gpu_fail("HDR sky", e) }
+        let haze = draw.horizon_radiance(img)
+        for k in 0..3 { haze[k] *= h.exposure_scale * h.sun_tint[k] * HAZE_SCATTER }
+        hdr_haze = .Some(haze)
+        let has_pres_sun = sb.scene.presentation is .Some(p) && p.sun_color.is_some()
+        if h.sun_tint == [1.0, 1.0, 1.0] && !has_pres_sun {
+            hdr_sun = .Some(draw.pictured_sun(img))
+        }
+    } else {
+        r.update_sky_ibl(scene_sky_3d(sb.scene, 0.0)) catch { e => fail gpu_fail("procedural sky", e) }
+    }
+
+    let first_shape = procgen.upload_unit_shapes(mut r) catch { e => fail gpu_fail("upload unit shapes", e) }
+    let models: Vec<draw.PbrModelGpu> = []
+    for model in assets.models {
+        models.push(r.upload_model(model.scene) catch { e => fail gpu_fail("upload model '${model.path}'", e) })
+    }
+
+    let entity_draws: Vec<UploadedEntityDraw3D> = []
+    for i in 0..sb.entities.len() {
+        let ent = sb.entities[i]
+        if !ent.visible { continue }
+        let body = sb.bodies[i]
+        if assets.by_path.lookup(ent.mesh_path) is .Some(model_idx) {
+            let uploaded_model = models[model_idx]
+            let src_scene = assets.models[model_idx].scene
+            for inst in uploaded_model.instances {
+                let material_index = inst.material_index
+                let base = draw.PbrMaterialGpu.from_gltf(src_scene.materials[material_index - uploaded_model.material_base], uploaded_model.texture_base)
+                let (look, overridden) = draw.apply_gltf_surface_overrides(base, ent.visual, true)
+                if overridden { material_index = r.upload_material(look) }
+                entity_draws.push(UploadedEntityDraw3D {
+                    entity_index: i
+                    mesh_index: inst.mesh_index
+                    material_index
+                    local: inst.model
+                    using_model: true
+                    casts_shadow: ent.shape != "plane"
+                    body
+                })
             }
+        } else if shape_has_extent(ent) {
+            let material_index = r.upload_material(draw.shape_material_gpu(ent.visual))
+            entity_draws.push(UploadedEntityDraw3D {
+                entity_index: i
+                mesh_index: first_shape + unit_shape_offset(ent.shape)
+                material_index
+                local: math.Mat4.IDENTITY
+                using_model: false
+                casts_shadow: ent.shape != "plane"
+                body
+            })
         }
     }
-    renderer
+
+    let scatter_items: Vec<draw.PbrItem3D> = []
+    for s in sb.scatter {
+        let .Some(model_idx) = assets.by_path.lookup(s.mesh_path) else { continue }
+        let start = scatter_items.len()
+        models[model_idx].append_items(mut scatter_items, s.model, 0)
+        for idx in start..scatter_items.len() {
+            scatter_items[idx].wind_sway = s.wind_sway
+            scatter_items[idx].cast_shadow = s.cast_shadow
+        }
+    }
+
+    let joints = JointMaterials3D {
+        cap: r.upload_material(plain_material_gpu("anchor_cap", (0.90, 0.65, 0.20), 0.60, 0.35, false))
+        strut: r.upload_material(plain_material_gpu("spring_strut", (0.78, 0.80, 0.84), 0.85, 0.25, false))
+        rod: r.upload_material(plain_material_gpu("pendulum_rod", (0.30, 0.33, 0.38), 0.90, 0.30, false))
+        tether: r.upload_material(plain_material_gpu("grab_tether", (0.05, 0.75, 0.90), 0.0, 1.0, true))
+    }
+
+    let stage_items: Vec<draw.PbrItem3D> = []
+    if assets.stage is .Some(st) {
+        procgen.Stage.upload(st, mut r, mut stage_items) catch {
+            e => fail LiveError { detail: "generated stage upload failed: $e" }
+        }
+    }
+
+    (move r, UploadedScene3D { first_shape, entity_draws, scatter_items, stage_items, joints, ripple_tex, hdr_haze, hdr_sun })
 }
 
 /// Adopts new drawable metrics. The atlas texture is fixed at init, so a new display scale needs
@@ -239,13 +340,14 @@ priv fn refresh_drawable_3d(mut live: Live3D) needs { platform.Native, draw.Gpu,
     }
     live.resize_pending = false
     live.play.metrics = m
-    let rebuilt = live.play.overlay.rescale(m.ui_scale()) catch { e => fail atlas_fail(e) }
+    let rebuilt = live.play.overlay.rescale(m.ui_scale() * live.play.controls.settings.ui_scale) catch { e => fail atlas_fail(e) }
     if rebuilt {
-        let next = new_renderer_3d(live.dev, live.format, m, live.play.overlay, live.meshes)?
+        let (next, uploaded) = new_renderer_3d(live.dev, live.format, m, live.play.overlay, live.play.sb, live.assets)?
         wait_idle(live.dev)
         live.retired_presented += live.renderer.presented_frames
         live.renderer.destroy()
         live.renderer = next
+        live.uploaded = uploaded
     }
 }
 
@@ -263,29 +365,38 @@ priv fn frame_3d(mut live: Live3D, mut input: platform.InputState, sequence: u32
         refresh_drawable_3d(mut live)?
     }
     let dt = update_time_3d(mut live)
-    play_poll_3d(mut live.play, poll.frame, dt)?
+    let sample = player_frame(mut live.play.controls, poll.frame, input.device.active, input.pad_controls(core.SeatId.local()),
+        live.play.metrics, dt, live.play.sb.paused, true)
+    play_poll_3d(mut live.play, sample, dt)?
     if live.play.quit {
         return false
     }
 
     // A paused world shows its latest tick instead of drifting between the last two.
     let alpha: f32 = if live.play.sb.paused { 1.0 } else { live.play.clock.alpha() }
-    let items = draw_items_3d(live.play.sb, live.meshes, alpha)
+    let cam = play_camera_3d(live.play)
+    let desc = scene_desc_3d(live.play.sb, cam, live.uploaded, live.assets.stage, alpha)
+    live.effects.sample(live.play.sb.physics.tick(), cam)
+    std.mem.swap(mut desc.vfx_batches, mut live.effects.batches)
+    let items = draw_items_3d(live.play.sb, live.uploaded, alpha)
+    live.renderer.display_matrix = live.play.controls.settings.display_matrix()
     let ui = draw.Batch2D.new()
+    player_reticle(mut ui, live.play.controls, live.play.metrics, live.play.sb.paused)
     let quads = push_ui(mut ui, live.play.ui.draw(hud_tree_3d(live.play)), live.play.overlay)
-    let sky = draw.Color2D.srgba(122, 138, 158, 255)
-    live.renderer.render_frame(live.win, play_camera_3d(live.play), scene_lights(live.play.sb.scene), items, [], ui, quads, (sky.r, sky.g, sky.b, 1.0)) catch {
+    live.renderer.render_frame(live.win, desc, items, [], [], [], [], ui, quads) catch {
         e => fail gpu_fail("render frame", e)
     }
+    std.mem.swap(mut desc.vfx_batches, mut live.effects.batches)
     true
 }
 
 priv fn run_sandbox_3d(
     move sb: Sandbox3D
-    move meshes: Meshes3D
+    move assets: SceneAssets3D
     manifest: core.GameManifest
     move f: font.Font
     move catalog: i18n.Catalog
+    move controls: PlayerControls
     max_frames: Option<u64>
 ) -> FrameStats needs { platform.Native, draw.Gpu, myaku_audio.AudioSink, std.sys.Stdio } fails { LiveError } {
     let session = platform.Session.open() catch { e => fail platform_fail("SDL init", e) }
@@ -301,6 +412,7 @@ priv fn run_sandbox_3d(
     defer platform.destroy_window(window)
     let input = platform.InputState.new()
     defer input.close()
+    apply_controls(mut input, controls)?
     let win = platform.window_gpu_handle(window)
 
     let dev = draw.Gpu.create_device(false) catch { e => fail gpu_fail("create GPU device", e) }
@@ -314,11 +426,19 @@ priv fn run_sandbox_3d(
     // A window minimized or unmapped at launch has no drawable yet.
     let measured = platform.window_metrics(window)
     let metrics = measured.or_requested(manifest.window_width, manifest.window_height)
-    let overlay = draw.TextOverlay.new_unicode(move f, UI_FONT_PX, metrics.ui_scale()) catch { e => fail atlas_fail(e) }
+    let overlay = draw.TextOverlay.new_unicode(move f, UI_FONT_PX, metrics.ui_scale() * controls.settings.ui_scale) catch { e => fail atlas_fail(e) }
     let play = new_play_3d(move sb, move overlay, metrics, manifest.audio_sample_rate, move catalog)?
-    let renderer = new_renderer_3d(dev, format, metrics, play.overlay, meshes)?
+    play.audio.set_accessibility(controls.settings)
+    play.controls = move controls
+    let effects = if assets.stage is .Some(stage) {
+        stage.player(play.sb.scene.tick_rate) catch { e => fail LiveError { detail: "generated effects: $e" } }
+    } else { procgen.StagePlayer.empty() }
+    let (renderer, uploaded) = new_renderer_3d(dev, format, metrics, play.overlay, play.sb, assets)?
     let now = platform.ticks_ns()
-    let live = Live3D { window, win, dev, format, renderer, meshes: move meshes, play, resize_pending: !measured.has_drawable(), last_ns: now, fps_since: now }
+    let live = Live3D {
+        effects, window, win, dev, format, renderer, assets: move assets, uploaded: move uploaded, play
+        resize_pending: !measured.has_drawable(), last_ns: now, fps_since: now
+    }
     defer live.renderer.destroy()
     defer wait_idle(dev)
     defer stop_audio(mut live.play.audio)

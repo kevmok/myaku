@@ -7,7 +7,7 @@ struct SsaoBlurUniform
 {
     float2 texel_dir;
     float depth_sigma;
-    float pad;
+    float near_z;
 };
 
 struct fs_main_out
@@ -20,28 +20,52 @@ struct fs_main_in
     float2 uv [[user(locn0)]];
 };
 
-fragment fs_main_out fs_main(fs_main_in in [[stage_in]], constant SsaoBlurUniform& _51 [[buffer(0)]], texture2d<float> ao_tex [[texture(0)]], texture2d<float> depth_tex [[texture(1)]], sampler ao_samp [[sampler(0)]], sampler depth_samp [[sampler(1)]])
+fragment fs_main_out fs_main(fs_main_in in [[stage_in]], constant SsaoBlurUniform& _89 [[buffer(0)]], texture2d<float> ao_tex [[texture(0)]], texture2d<float> depth_tex [[texture(1)]], sampler ao_samp [[sampler(0)]], sampler depth_samp [[sampler(1)]], float4 gl_FragCoord [[position]])
 {
     fs_main_out out = {};
-    float4 _167 = depth_tex.sample(depth_samp, in.uv, level(0.0));
-    float _168 = _167.x;
-    float4 _246;
-    float _247;
-    _247 = 0.0;
-    _246 = float4(0.0);
-    float4 _212;
-    float _215;
-    for (int _245 = -4; _245 <= 4; _247 = _215, _246 = _212, _245++)
+    float4 _497;
+    do
     {
-        float2 _180 = in.uv + (_51.texel_dir * float(_245));
-        float _192 = (depth_tex.sample(depth_samp, _180, level(0.0)).x - _168) / fast::max(_51.depth_sigma, 1.0000000116860974230803549289703e-07);
-        float _203 = exp((-0.5) * ((float(_245 * _245) * 0.25) + (_192 * _192)));
-        _212 = _246 + (ao_tex.sample(ao_samp, _180, level(0.0)) * _203);
-        _215 = _247 + _203;
-    }
-    float4 _223 = _246 / float4(_247);
-    float4 _159 = _223;
-    float3 _228 = (_223.xyz * 2.0) - float3(1.0);
-    out._entryPointOutput = float4(float3(0.5) + ((_228 * 0.5) * rsqrt(fast::max(dot(_228, _228), 9.9999999392252902907785028219223e-09))), _159.w);
+        uint2 _281 = uint2(depth_tex.get_width(), depth_tex.get_height());
+        float2 _320 = float2(float(_281.x), float(_281.y));
+        float2 _323 = floor(gl_FragCoord.xy);
+        float2 _326 = sign(_89.texel_dir);
+        bool _329 = _89.near_z == 0.0;
+        float4 _336 = depth_tex.sample(depth_samp, ((fast::clamp((_323 * 2.0) + float2(1.0), float2(0.0), _320 - float2(1.0)) + float2(0.5)) / _320), level(0.0));
+        float _337 = _336.x;
+        if (_329 ? (_337 == 1.0) : (_337 == 0.0))
+        {
+            _497 = float4(0.5, 0.5, 1.0, 1.0);
+            break;
+        }
+        float _349 = _329 ? _337 : (_89.near_z / _337);
+        float4 _494;
+        float _495;
+        _495 = 0.0;
+        _494 = float4(0.0);
+        float4 _498;
+        float _499;
+        for (int _493 = -4; _493 <= 4; _495 = _499, _494 = _498, _493++)
+        {
+            float4 _373 = depth_tex.sample(depth_samp, ((fast::clamp(((_323 + (_326 * float(_493))) * 2.0) + float2(1.0), float2(0.0), _320 - float2(1.0)) + float2(0.5)) / _320), level(0.0));
+            float _374 = _373.x;
+            if (_329 ? (_374 == 1.0) : (_374 == 0.0))
+            {
+                _499 = _495;
+                _498 = _494;
+                continue;
+            }
+            float _392 = ((_329 ? _374 : (_89.near_z / _374)) - _349) / fast::max(_89.depth_sigma, 1.0000000116860974230803549289703e-07);
+            float _403 = exp((-0.5) * ((float(_493 * _493) * 0.25) + (_392 * _392)));
+            _499 = _495 + _403;
+            _498 = _494 + (ao_tex.sample(ao_samp, (in.uv + (_89.texel_dir * float(_493))), level(0.0)) * _403);
+        }
+        float4 _423 = _494 / float4(_495);
+        float4 _305 = _423;
+        float3 _428 = (_423.xyz * 2.0) - float3(1.0);
+        _497 = float4(float3(0.5) + ((_428 * 0.5) * rsqrt(fast::max(dot(_428, _428), 9.9999999392252902907785028219223e-09))), _305.w);
+        break;
+    } while(false);
+    out._entryPointOutput = _497;
     return out;
 }

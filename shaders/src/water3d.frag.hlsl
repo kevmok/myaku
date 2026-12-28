@@ -1,3 +1,4 @@
+#include "camera_depth.hlsli"
 #include "water_waves.hlsli"
 
 // The scene's camera depth is read here, never attached, so there is no feedback loop.
@@ -27,17 +28,13 @@ cbuffer WaterFragUniform : register(b0, space3) {
 
 #include "pbr_scene.hlsli"
 
-float eye_distance(float z) {
-    return depth_wave.z > 0.5 ? (depth_wave.y - z) / depth_wave.x : depth_wave.y / (z + depth_wave.x);
-}
-
 float4 fs_main(float4 sv_pos : SV_Position, float3 world_pos : TEXCOORD0, float2 wave_meta : TEXCOORD1) : SV_Target0 {
     float scene_z = scene_depth.SampleLevel(scene_depth_samp, sv_pos.xy * inv_screen, 0).r;
     // Cleared depth means that nothing lies below, not that a floor lies at the far plane. Only the
     // exact value counts, because distant ground comes very close to it.
-    bool open_water = scene_z == 1.0;
-    float scene_eye_z = eye_distance(scene_z);
-    float water_eye_z = eye_distance(sv_pos.z);
+    bool open_water = camera_empty(scene_z, depth_wave.z > 0.5);
+    float scene_eye_z = camera_distance(scene_z, depth_wave.xyz);
+    float water_eye_z = camera_distance(sv_pos.z, depth_wave.xyz);
     if (!open_water && scene_eye_z < water_eye_z - 1e-4) discard;
 
     float3 eye = camera_pos.xyz - world_pos;
@@ -60,6 +57,8 @@ float4 fs_main(float4 sv_pos : SV_Position, float3 world_pos : TEXCOORD0, float2
     WaveOut gw = eval_gerstner(world_pos.xz, depth_wave.w, ripple.z);
     float2 wave_slope = float2(gw.normal.x, gw.normal.z) / max(gw.normal.y, 0.25);
     float2 slope = float2(r1.x, -r1.y) + r2_xy + wave_slope;
+    float3 dx = ddx(world_pos), dy = ddy(world_pos);
+    if (weather.y > 0.0) slope += rain_slope(world_pos.xz, max(length(dx), length(dy)));
     float3 n = normalize(float3(slope.x, max(r1.z * r2.z, 0.2), slope.y));
     float3 up = float3(0, 1, 0);
     if (view.y < 0.0) {
@@ -67,7 +66,6 @@ float4 fs_main(float4 sv_pos : SV_Position, float3 world_pos : TEXCOORD0, float2
         up = -up;
     }
 
-    float3 dx = ddx(world_pos), dy = ddy(world_pos);
     float3 nx = ddx(n), ny = ddy(n);
     float rough = sqrt(sqrt(saturate(2e-4 + min(0.3 * (dot(nx,nx) + dot(ny,ny)), 0.18))));
     float rotation = screen_rotation(sv_pos.xy);
@@ -93,7 +91,7 @@ float4 fs_main(float4 sv_pos : SV_Position, float3 world_pos : TEXCOORD0, float2
     mirror.y = abs(mirror.y);
     float3 env;
     if ((flags & 16u) != 0u) {
-        env = env_tex.SampleLevel(env_samp, mirror, rough * max_lod).rgb * ibl_strength;
+        env = overcast_radiance(env_tex.SampleLevel(env_samp, mirror, rough * max_lod).rgb, weather.w) * ibl_strength;
         lit += irradiance(up) * ibl_strength / PI;
     } else {
         env = hemisphere(mirror);

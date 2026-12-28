@@ -9,7 +9,7 @@ struct DebugLineGpu {
 StructuredBuffer<DebugLineGpu> strokes : register(t0, space0);
 cbuffer DebugView : register(b0, space1) {
     column_major float4x4 view_proj;
-    float4 viewport;  // drawable width, height, hidden pass, software sRGB
+    float4 viewport;  // target width, height, flags (1 hidden, 2 reverse Z), software sRGB
 };
 struct Varyings {
     float4 pos : SV_Position;
@@ -27,13 +27,17 @@ Varyings vs_main(uint vid : SV_VertexID) {
     float4 a = mul(view_proj, float4(stroke.start_width.xyz, 1));
     float4 b = mul(view_proj, float4(stroke.end_mode.xyz, 1));
     Varyings o = (Varyings)0;
-    // Clip before dividing. The near plane is z = 0 in a zero-to-one projection.
-    if ((a.z < 0 && b.z < 0) || (viewport.z > 0 && stroke.end_mode.w <= 0)) {
+    // Clip against the near plane before expanding a segment that crosses the eye.
+    bool reverse_z = viewport.z >= 2;
+    float hidden = viewport.z - (reverse_z ? 2 : 0);
+    float da = reverse_z ? a.w - a.z : a.z;
+    float db = reverse_z ? b.w - b.z : b.z;
+    if ((da < 0 && db < 0) || (hidden > 0 && stroke.end_mode.w <= 0)) {
         o.pos = float4(0, 0, -1, 1);
         return o;
     }
-    if (a.z < 0) a = lerp(a, b, a.z / (a.z - b.z));
-    if (b.z < 0) b = lerp(b, a, b.z / (b.z - a.z));
+    if (da < 0) a = lerp(a, b, da / (da - db));
+    if (db < 0) b = lerp(b, a, db / (db - da));
 
     float2 half_view = viewport.xy * 0.5;
     float2 span = (b.xy / b.w - a.xy / a.w) * half_view;
@@ -49,7 +53,10 @@ Varyings vs_main(uint vid : SV_VertexID) {
     o.pos = lerp(a, b, corner.x);
     o.pos.xy += (tangent * pad.x + normal * pad.y) * o.pos.w / half_view;
     // Use the same small pull in both complementary tests so a pixel can blend only once.
-    o.pos.z = stroke.end_mode.w < 0 ? 0 : max(0, o.pos.z - 1e-6 * o.pos.w);
-    o.color = float4(display_rgb(stroke.tint.rgb, viewport.w), stroke.tint.a * lerp(1, 0.27, viewport.z));
+    if (reverse_z)
+        o.pos.z = stroke.end_mode.w < 0 ? o.pos.w : min(o.pos.w, o.pos.z + 1e-6 * o.pos.w);
+    else
+        o.pos.z = stroke.end_mode.w < 0 ? 0 : max(0, o.pos.z - 1e-6 * o.pos.w);
+    o.color = float4(display_rgb(stroke.tint.rgb, viewport.w), stroke.tint.a * lerp(1, 0.27, hidden));
     return o;
 }

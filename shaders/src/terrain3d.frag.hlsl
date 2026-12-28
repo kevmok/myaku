@@ -2,7 +2,11 @@ struct Varyings {
     float4 sv_pos : SV_Position;
     float3 world_pos : TEXCOORD0;
     float3 world_normal : TEXCOORD1;
+#ifdef STYLE_RETRO
+    noperspective float2 uv : TEXCOORD2;
+#else
     float2 uv : TEXCOORD2;
+#endif
     float4 splat : TEXCOORD3;
 };
 
@@ -14,7 +18,9 @@ Texture2DArray<float> sun_depth : register(t3, space2);
 Texture2D<float> spot_depth : register(t4, space2);
 TextureCube<float4> env_tex : register(t5, space2);
 Texture2D<float4> ao_tex : register(t6, space2);
+#ifndef STYLE_SURFACE
 Texture2D<float2> dfg_tex : register(t7, space2);
+#endif
 SamplerState albedo_samp : register(s0, space2);
 SamplerState normal_samp : register(s1, space2);
 SamplerState orm_samp : register(s2, space2);
@@ -22,11 +28,22 @@ SamplerState sun_samp : register(s3, space2);
 SamplerState spot_samp : register(s4, space2);
 SamplerState env_samp : register(s5, space2);
 SamplerState ao_samp : register(s6, space2);
+#ifndef STYLE_SURFACE
 SamplerState dfg_samp : register(s7, space2);
+#endif
+
+#ifdef STYLE_SURFACE
+Texture2D<float> contact_tex : register(t7, space2);
+SamplerState contact_samp : register(s7, space2);
+#else
+Texture2D<float> contact_tex : register(t8, space2);
+SamplerState contact_samp : register(s8, space2);
+#endif
 
 cbuffer TerrainFragUniform : register(b0, space3) {
     // Texture repeats per metre.
     float4 uv_scales;
+    // Linear RGB tint and water absorption.
     float4 tints[4];
     // (layer, slope start, slope end, repeats per metre). A layer past 3 has no cliffs.
     float4 cliff_params;
@@ -34,9 +51,15 @@ cbuffer TerrainFragUniform : register(b0, space3) {
     float4 wet_params;
     // (normal scale, occlusion strength, hex weight exponent, hex rotation strength).
     float4 detail;
+#ifdef STYLE_SURFACE
+    float4 style_art;
+#endif
 };
 
 #include "pbr_scene.hlsli"
+#ifdef STYLE_SURFACE
+#include "style_lighting.hlsli"
+#endif
 
 struct Ground {
     float3 albedo;
@@ -127,6 +150,15 @@ float4 fs_main(Varyings v) : SV_Target0 {
     float3 geom = normalize(v.world_normal);
     float2 uv_dx = ddx(v.uv), uv_dy = ddy(v.uv);
 
+#ifndef STYLE_SURFACE
+    float3 nx = ddx(geom), ny = ddy(geom);
+#endif
+    // Uploaded splats sum to one, so every covered fragment has a contributing
+    // layer. Keep the coverage test *after* the quad derivatives. On Apple GPUs
+    // this also keeps depth rejection from changing the texture gradients at
+    // partially covered edges between a still and a sequence capture.
+    if (!any(v.splat > 0.0)) discard;
+
     int cliff_layer = int(cliff_params.x + 0.5);
     float slope = 1.0 - saturate(geom.y);
     float cliff = cliff_layer < 4 ? smoothstep(cliff_params.y, cliff_params.z, slope) : 0.0;
@@ -164,15 +196,30 @@ float4 fs_main(Varyings v) : SV_Target0 {
     float metallic = saturate(g.orm.b);
 
     // Ground just above the waterline stays damp. Ground below it is fully wet.
+    float exposed = 1.0;
     if (wet_params.w > 0.5) {
         float wet = 1.0 - smoothstep(0.0, max(wet_params.y, 1e-3), v.world_pos.y - wet_params.x);
+        // The receding wave washes away snow and already wets the lower part of the beach.
+        exposed = 1.0 - wet;
         albedo *= lerp(1.0, 0.68, wet);
         rough *= lerp(1.0, wet_params.z, wet);
     }
 
-    float3 nx = ddx(geom), ny = ddy(geom);
-    float variance = 0.15 * (dot(nx,nx) + dot(ny,ny));
     float perceptual = clamp(rough, 0.045, 1.0);
+    float pixel_size = max(length(dx), length(dy));
+    float2 cover = 0.0;
+    if (any(weather.xyz > 0.0) && exposed > 0.0) {
+        // Splat already excludes the cliff. Its three projections share a single layer.
+        float4 pores = float4(tints[0].w, tints[1].w, tints[2].w, tints[3].w);
+        float porosity = dot(splat, pores) + cliff * pores[min(cliff_layer, 3)];
+        cover = surface_weather(v.world_pos, geom, pixel_size, saturate(porosity), exposed, albedo, perceptual, metallic, n);
+    }
+    art_apply_moss(v.world_pos, geom, metallic, albedo, perceptual);
+#ifdef STYLE_SURFACE
+    float ao = lerp(1.0, saturate(g.orm.r), saturate(detail.y));
+    return illustrate(v,geom,n,dx,dy,albedo,metallic,perceptual,ao,float4(1,0.5,1,0),-1,0,false,false,false);
+#else
+    float variance = 0.15 * (dot(nx,nx) + dot(ny,ny));
     float alpha_ggx = perceptual * perceptual;
     float roughness = sqrt(sqrt(saturate(alpha_ggx * alpha_ggx + min(2 * variance, 0.18))));
 
@@ -180,6 +227,8 @@ float4 fs_main(Varyings v) : SV_Target0 {
     float3 view = normalize(eye);
     float nv = saturate(dot(n, view));
     float3 f0 = lerp(float3(0.04, 0.04, 0.04), albedo, metallic);
+    // The exposed dielectric reflects 4% head-on, a water film about 2%.
+    if (cover.x > 0.0) f0 -= 0.02 * (1.0 - metallic) * cover.x;
     float3 diffuse = albedo * (1.0 - metallic);
     float2 ab = dfg_tex.SampleLevel(dfg_samp, float2(roughness,nv), 0);
     float ess = clamp(ab.x + ab.y, 1e-4, 1);
@@ -199,12 +248,15 @@ float4 fs_main(Varyings v) : SV_Target0 {
     }
 
     float rotation = screen_rotation(v.sv_pos.xy);
-    float sun_vis = 1.0;
+    float sun_shadow = 1.0;
     if ((flags & 2u) != 0u)
-        sun_vis = sunlight_visibility(v.world_pos, geom, dx, dy, rotation);
-    sun_vis *= compute_micro_shadow(ao, saturate(dot(n, sun_dir_and_intensity.xyz)), 0.75);
+        sun_shadow = sunlight_visibility(v.world_pos, geom, dx, dy, rotation);
+    if ((flags & 32u) != 0u) sun_shadow *= contact_tex.SampleLevel(contact_samp, v.sv_pos.xy * inv_screen, 0);
+    float sun_vis = sun_shadow * compute_micro_shadow(ao, saturate(dot(n, sun_dir_and_intensity.xyz)), 0.75);
     float3 direct = direct_light(n, view, sun_dir_and_intensity.xyz, f0, diffuse, roughness, energy, compensation)
         * sun_color.rgb * sun_dir_and_intensity.w * sun_vis;
+    if (cover.y > 0.0)
+        direct += snow_light(v.world_pos, n, view, pixel_size, cover.y) * sun_color.rgb * sun_dir_and_intensity.w * sun_shadow;
     if ((flags & 8u) != 0u) {
         for (uint i = 0; i < min(6u, lamp_count); ++i) {
             float3 l;
@@ -219,13 +271,19 @@ float4 fs_main(Varyings v) : SV_Target0 {
     float3 reflected = reflect(-view, n);
     float3 ambient;
     if ((flags & 16u) != 0u) {
-        float3 env = env_tex.SampleLevel(env_samp, reflected, roughness * max_lod).rgb * ibl_strength;
+        float3 env = overcast_radiance(env_tex.SampleLevel(env_samp, reflected, roughness * max_lod).rgb, weather.w) * ibl_strength;
         float3 diffuse_light = irradiance(bent) * ibl_strength / PI;
         ambient = diffuse_light * eon(diffuse,roughness,nv,0,0,true) * (1-energy) * bounce
                 + (env * single + diffuse_light * max(0,energy-single)) * spec_ao;
     } else {
         ambient = hemisphere(bent) * diffuse * bounce
-                + 0.25 * metallic * hemisphere(reflected) * fresnel(f0, nv) * spec_ao;
+                + lerp(0.25 * metallic, 1.0, cover.x) * hemisphere(reflected) * fresnel(f0, nv) * spec_ao;
     }
-    return float4(height_fog(direct + ambient, eye, view, 1.0), 1.0);
+    ambient *= art_shadow_multiplier(dot(n, sun_dir_and_intensity.xyz), sun_vis);
+    float is_veg = smoothstep(0.04, 0.16, albedo.g - max(albedo.r, albedo.b));
+    float3 rgb = direct + ambient
+        + art_rim_light(n, view, sun_dir_and_intensity.xyz, ao, sun_vis, 0.0) * 0.55
+        + art_foliage_light(n, view, sun_dir_and_intensity.xyz, albedo, is_veg, sun_vis) * 0.45;
+    return float4(height_fog(rgb, eye, view, 1.0), 1.0);
+#endif
 }

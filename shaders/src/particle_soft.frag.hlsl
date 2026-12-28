@@ -1,3 +1,4 @@
+#include "camera_depth.hlsli"
 Texture2D<float4> scene_depth : register(t0, space2);
 SamplerState scene_depth_samp : register(s0, space2);
 cbuffer SoftParticleFragUniform : register(b0, space3) {
@@ -7,10 +8,6 @@ cbuffer SoftParticleFragUniform : register(b0, space3) {
     // (emissive, additive, shape, fade_contrast; 0 = linear, 2 = C1 Lorach smooth contrast).
     float4 look;
 };
-
-float eye_distance(float z) {
-    return depth.z > 0.5 ? (depth.y - z) / depth.x : depth.y / (z + depth.x);
-}
 
 float4 fs_main(float4 pos : SV_Position, float2 local : TEXCOORD0, float4 color : TEXCOORD1,
                float soft_fade : TEXCOORD2) : SV_Target0 {
@@ -22,7 +19,9 @@ float4 fs_main(float4 pos : SV_Position, float2 local : TEXCOORD0, float4 color 
     float alpha = saturate(color.a * (look.z < 0.5 ? glow : (look.z < 1.5 ? spark : ring)));
     if (depth.w > 0.5) {
         float z = scene_depth.SampleLevel(scene_depth_samp, pos.xy * inv_screen.xy, 0).r;
-        float gap = eye_distance(z) - eye_distance(pos.z);
+        bool forward_depth = depth.z > 0.5 || depth.x < 0.0;
+        float gap = camera_empty(z, forward_depth) ? max(soft_fade, 1.0)
+            : camera_distance(z, depth.xyz) - camera_distance(pos.z, depth.xyz);
         float sx = saturate(gap / max(soft_fade, 1e-5));
         float p = look.w > 0.0 ? look.w : 1.0;
         float c1 = 0.5 * pow(saturate(2.0 * (sx <= 0.5 ? sx : 1.0 - sx)), p);

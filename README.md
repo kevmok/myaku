@@ -67,6 +67,22 @@ Most engines treat pixels as their only output, forcing engineers and AI agents 
 
 ---
 
+## Try the v0.3.5 showcases from source
+
+Follow two knights through a verified dungeon in **Lantern Crypt**, walk from a rain-soaked pier into shelter in **Outpost**, or cut the link between two local UDP clients. The [play and verification guide](docs/playable-showcases.md) includes controls, recording commands and reproducible checks for saves, audio, accessibility and network recovery.
+
+Run these commands from this checkout after installing the [build prerequisites](#prerequisites).
+
+```sh
+mkdir -p .myaku/bin
+blood build --release apps/lab -o .myaku/bin/myaku
+.myaku/bin/myaku crypt --seed 3 --route --tour --lag 120ms
+.myaku/bin/myaku outpost --tour --preset captions
+.myaku/bin/myaku net play --clients 2 --lag 120ms
+```
+
+Omit `--tour` to take control. Use `crypt --atlas` to browse seeds and watch the physical replay. These commands use the lab built from source. The downloadable release below remains v0.3.0.
+
 ## What's New in `v0.3.0`
 
 - **Out-of-the-Box Locomotion &amp; State Machines:** Zero-mocap V2 procedural bipedal gait (spring-mass flight, heel-kick recovery, soft IK, 9 moods, `2.46 µs/char`), `pkg/fsm` `clz`-LCA hierarchical statecharts (`0.06 ms` / 1,000 FSMs, Mermaid/DOT export, 11-check static linter), and Hybrid `LocomotionFsm` + **128-joint GPU skinning** with Quaternius UAL1 / KayKit CC0 retargeting.
@@ -134,15 +150,17 @@ myaku-studio --scene ~/.myaku/starter/scenes/cozy_iso3d.json
 
 <a id="code-mode-mcp"></a>
 
-## Code Mode MCP with three tools and 64 built-in operations
+## Code Mode MCP with three tools and 73 built-in operations
 
 The three tools also expose enabled local extensions under `myaku.ext.<id>.*`.
 
 | Tool | Purpose |
 |---|---|
-| `search` | Find `myaku.*` operations by keyword, synonym, or namespace, including `scene`, `level`, `gameplay` and `ext`. |
+| `search` | Find `myaku.*` operations by keyword, synonym, or namespace (`scene`, `level`, `gameplay`, `sim`, `physics`, `nav`, `observe`, `render`, `procgen`, `vfx`, `net`, `ui`, `assets`, `studio`, `ext`). |
 | `describe` | Read exact parameter types, concrete return shapes, error recovery hints, and Lua 5.1 examples before running code. |
 | `execute` | Run sandboxed Lua 5.1 inside a bit-exact rollback transaction (dry-run by default), or transactionally verify &amp; reload a compiled Blood module (`language: "blood"`). |
+
+See [Stylized procedural scenes](docs/stylized-procgen.md) for a Lua sweep, a Metal contact sheet, and a shipping player build from the same scene.
 
 ### Example: Zero-Coordinate Spawn &amp; Speculative A/B Sweep in One Turn
 
@@ -170,6 +188,16 @@ return best.found and { stable_friction = best.candidate } or { failed_trials = 
 All media calls (`myaku.render.shot`, `contact_sheet`, `compare_lighting`, `record_clip`) return compact metrics plus a `myaku://artifacts/...` `ResourceLink` by default so image bytes never flood agent context.
 
 ---
+
+## Interactive lab worlds
+
+Open [the guide to all 13 lab worlds](docs/worlds.md) for controls, repeatable Metal captures and a checkpoint example. In Foxfire Crossing you can run across a bridge, break a support, watch the deck fall into the waves and carve the shoreline. Switch styles with **Q / E** and weather with **F**.
+
+```sh
+blood run apps/lab -- worlds crossing --style anime-cel
+```
+
+For engine integration, see [destruction and fracture packs](pkg/destruct/README.md), [modular VFX](docs/vfx.md) and [editable terrain](pkg/procgen/SCULPT.md).
 
 ## 11 Built-In Native Worlds (2D + 3D)
 
@@ -212,8 +240,9 @@ cd myaku
 # Type-check and lint (0 errors, 0 lint findings)
 blood check && blood lint
 
-# Run native Apple Metal test suites
-MTL_DEBUG_LAYER=1 blood test --engine native
+# Run Apple Metal and native tests, then the std.Tape cases that require the VM
+MTL_DEBUG_LAYER=1 blood test --engine native --skip-tag fuzz
+blood test --engine vm --tag fuzz pkg/codemode pkg/myaku_mcp
 
 # Build standalone lab/MCP binary & check environment health
 mkdir -p .myaku/bin
@@ -262,6 +291,7 @@ Myaku is **pre-1.0** and intentionally narrow. It is probably **not** the right 
 - [**Animation, game feel and gameplay cameras**](docs/animation-and-feel.md) — v0.3.2 branch controls, recording commands and Blood integration guides
 - [**`docs/cheatsheet.md`**](docs/cheatsheet.md) — CLI, MCP, and `pkg/` developer reference
 - [Playable kits](docs/playable-kits.md), [gameplay primitives](docs/gameplay.md), [action maps](docs/action-map.md), and [prefab variants](docs/prefab-variants.md)
+- [Playable showcases](docs/playable-showcases.md) — Lantern Crypt, Outpost, network play and QA
 - [`docs/architecture.md`](docs/architecture.md) — Engine architecture, subsystems, and invariant blueprint
 - [`skills/myaku-game/SKILL.md`](skills/myaku-game/SKILL.md) — Agent skill guide for Code Mode MCP &amp; CLI workflows
 - [`AGENTS.md`](AGENTS.md) — Engineering constraints and invariants

@@ -3,8 +3,8 @@
 // Keeps soft bodies, ropes, cloth, and jelly blobs completely decoupled from the rigid SI
 // solver while providing deterministic one-way coupling against rigid `phys3.World3D`
 // static/dynamic colliders (`Plane`, `Sphere`, `Box`, `Capsule`).
-// Supports: Distance, Bend (next-nearest & dihedral), tetrahedral Volume, ShapeMatching
-// (pure IEEE-754 Müller polar decomposition — zero libm!), and Pin constraints.
+// Distance, next-nearest Bend, tetrahedral Volume, shape matching, Pin and unilateral
+// Tether constraints. See XPBD.md for moving capsule inputs and break events.
 namespace phys3
 
 @derive(Copy, std.SoA)
@@ -32,6 +32,8 @@ pub enum SoftKind3D {
     Volume
     /// Pin particle `a` to a fixed world point (or rigid body local anchor when `body` is `.Some`).
     Pin
+    /// Long-range attachment between `a` and `b`. The maximum separation is `rest`.
+    Tether
 }
 
 @derive(Copy, Eq)
@@ -46,6 +48,22 @@ pub struct SoftConstraint3D {
     pub compliance: f32 = 0.0
     pub body: Option<core.EntityId> = .None
     pub anchor: math.Vec3 = math.Vec3 {}
+    /// Force limit in newtons for Distance, Bend and Tether. Zero disables breakage.
+    pub break_force: f32 = 0.0
+    /// Broken constraints retain their index and no longer participate in the solve.
+    pub broken: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct SoftBreakEvent3D {
+    pub occurrence: core.EventOccurrenceId
+    pub substep: u32
+    pub constraint_id: u32
+    pub kind: SoftKind3D
+    pub a: u32
+    pub b: u32
+    pub force: f32
+    pub midpoint: math.Vec3
 }
 
 /// Shape-matching blob group storing rest-space offsets relative to rest COM.
@@ -77,6 +95,7 @@ pub struct XpbdWorld3D {
     pub constraints: Vec<SoftConstraint3D>
     pub shape_groups: Vec<ShapeMatchGroup3D>
     priv lambdas: Vec<f32>
+    priv breaks: Vec<SoftBreakEvent3D>
     pub config: XpbdConfig3D
     pub tick: u64
 }
@@ -87,6 +106,7 @@ pub fn XpbdWorld3D.new(config: XpbdConfig3D) -> XpbdWorld3D {
         constraints: []
         shape_groups: []
         lambdas: []
+        breaks: []
         config: XpbdConfig3D {
             substeps: if config.substeps < 1 { 1 } else if config.substeps > 32 { 32 } else { config.substeps }
             iterations: if config.iterations < 1 { 1 } else { config.iterations }
@@ -132,6 +152,25 @@ pub fn XpbdWorld3D.add_particle(mut w: XpbdWorld3D, pos: math.Vec3, inv_mass: f3
 pub fn XpbdWorld3D.add_constraint(mut w: XpbdWorld3D, c: SoftConstraint3D) {
     w.constraints.push(c)
     w.lambdas.push(0.0)
+    // At most one break per slot, even if every threshold is enabled after setup.
+    w.breaks.reserve(w.constraints.len() - w.breaks.len())
+}
+
+/// The last tick's breaks, in (substep, constraint index) order.
+pub fn XpbdWorld3D.break_events(w: XpbdWorld3D) -> [SoftBreakEvent3D] {
+    w.breaks.view_of()
+}
+
+priv fn XpbdConfig3D.substep_seconds(config: XpbdConfig3D) -> f32 {
+    (1.0 / config.tick_rate_hz.to_f32()) / config.substeps.to_f32()
+}
+
+/// Magnitude in newtons on a length constraint in the last solved substep.
+/// For a link broken earlier in the tick, read the force from its break event.
+pub fn XpbdWorld3D.constraint_force(w: XpbdWorld3D, i: u64) -> f32 {
+    if w.constraints[i].kind == .Volume { return 0.0 }
+    let h = w.config.substep_seconds()
+    w.lambdas[i].abs() / (h * h)
 }
 
 /// Builds a hanging rope anchored at `start`, stepping `links` times by `step_vec`.
@@ -264,27 +303,69 @@ pub fn XpbdWorld3D.add_shape_match_group(mut w: XpbdWorld3D, particle_ids: [u32]
 /// Steps the soft-body lane standalone (no rigid world colliders). Zero-alloc once warmed.
 @budget(max_heap_allocs: 0)
 pub fn XpbdWorld3D.step_standalone(mut w: XpbdWorld3D) {
-    let h = (1.0 / w.config.tick_rate_hz.to_f32()) / w.config.substeps.to_f32()
-    for _ in 0..w.config.substeps {
+    w.step_with_capsules([])
+}
+
+/// One fixed tick with caller-owned kinematic capsule inputs, independent of World3D.
+@budget(max_heap_allocs: 0)
+pub fn XpbdWorld3D.step_with_capsules(mut w: XpbdWorld3D, capsules: [SoftCapsule3D], interpolate_pins: bool = false) {
+    w.breaks.clear()
+    let h = w.config.substep_seconds()
+    for substep in 0..w.config.substeps {
         xpbd_predict(mut w, h)
-        xpbd_solve_constraints_only(mut w, h)
+        xpbd_solve_constraints_only(mut w, h, if interpolate_pins { w.config.substeps-substep } else { 1 })
         xpbd_solve_shape_matching(mut w)
-        xpbd_update_velocities(mut w, h)
+        xpbd_finish_substep(mut w, capsules, substep, h)
     }
     w.tick += 1
 }
 
 /// Steps the soft-body lane with one-way collision and pin coupling against `rigid`.
+@budget(max_heap_allocs: 0)
 pub fn XpbdWorld3D.step_coupled(mut w: XpbdWorld3D, rigid: World3D) {
-    let h = (1.0 / w.config.tick_rate_hz.to_f32()) / w.config.substeps.to_f32()
-    for _ in 0..w.config.substeps {
+    w.step_coupled_with_capsules(rigid, [])
+}
+
+@budget(max_heap_allocs: 0)
+pub fn XpbdWorld3D.step_coupled_with_capsules(mut w: XpbdWorld3D, rigid: World3D, capsules: [SoftCapsule3D],
+    interpolate_pins: bool = false) {
+    w.breaks.clear()
+    let h = w.config.substep_seconds()
+    for substep in 0..w.config.substeps {
         xpbd_predict(mut w, h)
-        xpbd_solve_constraints_with_rigid(mut w, rigid, h)
+        xpbd_solve_constraints_with_rigid(mut w, rigid, h, if interpolate_pins { w.config.substeps-substep } else { 1 })
         xpbd_solve_shape_matching(mut w)
         xpbd_collide_rigid_one_way(mut w, rigid)
-        xpbd_update_velocities(mut w, h)
+        xpbd_finish_substep(mut w, capsules, substep, h)
     }
     w.tick += 1
+}
+
+priv fn xpbd_finish_substep(mut w: XpbdWorld3D, capsules: [SoftCapsule3D], substep: u32, h: f32) {
+    xpbd_collide_capsules(mut w, capsules, substep)
+    xpbd_update_velocities(mut w, h)
+    // Inspect the final multiplier once. Removing a link mid-iteration would
+    // change its neighbours' solutions and could break a link that unloads later.
+    for i in 0..w.constraints.len() {
+        let c = w.constraints[i]
+        if c.broken || !(c.break_force > 0.0) { continue }
+        let force = w.constraint_force(i)
+        if force > c.break_force {
+            w.constraints[i].broken = true
+            let a = w.particle_pos(c.a.to_u64())
+            let b = w.particle_pos(c.b.to_u64())
+            w.breaks.push(SoftBreakEvent3D {
+                occurrence: core.EventOccurrenceId { tick: w.tick, seq: i.to_u32() }
+                substep
+                constraint_id: i.to_u32()
+                kind: c.kind
+                a: c.a
+                b: c.b
+                force
+                midpoint: a.lerp(b, 0.5)
+            })
+        }
+    }
 }
 
 priv fn xpbd_predict(mut w: XpbdWorld3D, h: f32) {
@@ -312,18 +393,18 @@ priv fn xpbd_predict(mut w: XpbdWorld3D, h: f32) {
     }
 }
 
-priv fn xpbd_solve_constraints_only(mut w: XpbdWorld3D, h: f32) {
+priv fn xpbd_solve_constraints_only(mut w: XpbdWorld3D, h: f32, remaining: u32) {
     let inv_h2 = 1.0 / (h * h)
     for _ in 0..w.config.iterations {
         for ci in 0..w.constraints.len() {
             let c = w.constraints[ci]
             let target: Option<math.Vec3> = if c.kind == .Pin { .Some(c.anchor) } else { .None }
-            solve_one_xpbd_constraint(mut w.particles, c, mut w.lambdas[ci], inv_h2, target)
+            solve_one_xpbd_constraint(mut w.particles, c, mut w.lambdas[ci], inv_h2, target, remaining)
         }
     }
 }
 
-priv fn xpbd_solve_constraints_with_rigid(mut w: XpbdWorld3D, rigid: World3D, h: f32) {
+priv fn xpbd_solve_constraints_with_rigid(mut w: XpbdWorld3D, rigid: World3D, h: f32, remaining: u32) {
     let inv_h2 = 1.0 / (h * h)
     for _ in 0..w.config.iterations {
         for ci in 0..w.constraints.len() {
@@ -337,7 +418,7 @@ priv fn xpbd_solve_constraints_with_rigid(mut w: XpbdWorld3D, rigid: World3D, h:
             } else {
                 .None
             }
-            solve_one_xpbd_constraint(mut w.particles, c, mut w.lambdas[ci], inv_h2, target)
+            solve_one_xpbd_constraint(mut w.particles, c, mut w.lambdas[ci], inv_h2, target, remaining)
         }
     }
 }
@@ -348,35 +429,56 @@ priv fn solve_one_xpbd_constraint(
     mut lambda: f32
     inv_h2: f32
     pin_target: Option<math.Vec3>
+    remaining: u32
 ) {
+    if c.broken { return }
     let p = particles.view_of_mut()
     let alpha_tilde = c.compliance * inv_h2
     match c.kind {
         .Pin => {
             let .Some(target) = pin_target else { return }
             let ia = c.a.to_u64()
-            p.pos_x[ia] = target.x
-            p.pos_y[ia] = target.y
-            p.pos_z[ia] = target.z
+            // The previous substep's start is fixed through every solver
+            // iteration. Consume one equal share of the remaining motion
+            // and land exactly on the target on the final substep.
+            let at = if remaining <= 1 { target } else {
+                let start = math.Vec3.new(p.prev_x[ia],p.prev_y[ia],p.prev_z[ia])
+                start.lerp(target,1.0/remaining.to_f32())
+            }
+            p.pos_x[ia] = at.x
+            p.pos_y[ia] = at.y
+            p.pos_z[ia] = at.z
         }
-        .Distance | .Bend => {
+        .Distance | .Bend | .Tether => {
             let ia = c.a.to_u64()
             let ib = c.b.to_u64()
             let wa = p.inv_mass[ia]
             let wb = p.inv_mass[ib]
             let w_sum = wa + wb + alpha_tilde
-            if w_sum <= 1e-12 {
+            if w_sum <= 1e-12 || (wa == 0.0 && wb == 0.0) {
                 return
             }
             let dx = p.pos_x[ib] - p.pos_x[ia]
             let dy = p.pos_y[ib] - p.pos_y[ia]
             let dz = p.pos_z[ib] - p.pos_z[ia]
             let len = (dx * dx + dy * dy + dz * dz).sqrt()
-            if len <= 1e-6 {
+            if c.kind == .Tether {
+                if !c.rest.is_finite() || c.rest < 0.0 || !alpha_tilde.is_finite() || alpha_tilde < 0.0 { return }
+                if len == 0.0 {
+                    if c.rest > 0.0 { lambda = 0.0 }
+                    return
+                }
+            } else if len <= 1e-6 {
                 return
             }
             let err = len - c.rest
+            if c.kind == .Tether && err <= 0.0 && lambda == 0.0 { return }
             let dlam = (-err - alpha_tilde * lambda) / w_sum
+            // C = length - rest <= 0. Clamp the accumulated impulse, allowing
+            // later iterations to give back excess tension, never to compress.
+            if c.kind == .Tether && lambda + dlam > 0.0 {
+                dlam = -lambda
+            }
             lambda += dlam
             let scale = dlam / len
             p.pos_x[ia] -= wa * scale * dx
@@ -514,6 +616,12 @@ priv fn xpbd_collide_rigid_one_way(mut w: XpbdWorld3D, rigid: World3D) {
             let rpos = position_of(b, r)
             let rrot = rotation_of(b, r)
             let push: Option<(math.Vec3, math.Vec3)> = match c.shape[r] {
+                .Hull { id } => {
+                    let local = to_local(rrot.to_mat3(), pos.sub(rpos))
+                    let (_, outward, distance, _) = hull_distance(rigid.hulls[id.to_u64()], local)
+                    let n = rrot.mul_vec3(outward)
+                    if distance < pr { .Some((n.scale(pr - distance), n)) } else { .None }
+                }
                 .Heightfield { id } => {
                     let hf = rigid.heightfields[id.to_u64()]
                     let local = pos.sub(rpos)
@@ -551,7 +659,9 @@ priv fn xpbd_collide_rigid_one_way(mut w: XpbdWorld3D, rigid: World3D) {
                     let d2 = gap.length_sq()
                     if d2 < reach * reach {
                         let d = d2.sqrt()
-                        let n = if d > 1e-6 { gap.scale(1.0 / d) } else { math.Vec3.Y }
+                        let n = if d > 1e-6 { gap.scale(1.0 / d) } else {
+                            soft_axis_normal(a1.sub(a0), math.Vec3.ZERO)
+                        }
                         .Some((n.scale(reach - d), n))
                     } else { .None }
                 }
@@ -584,16 +694,8 @@ priv fn xpbd_collide_rigid_one_way(mut w: XpbdWorld3D, rigid: World3D) {
                 }
             }
             if push is .Some((delta, nrm)) {
-                pos = pos.add(delta)
-                // Simple tangential friction against previous substep position.
-                let disp = math.Vec3 { x: pos.x - p.prev_x[i], y: pos.y - p.prev_y[i], z: pos.z - p.prev_z[i] }
-                let tang = add_scaled(disp, nrm, -disp.dot(nrm))
-                let tlen = tang.length()
-                let max_t = delta.length() * fric
-                if tlen > 1e-6 && max_t > 0.0 {
-                    let drop = std.f32.min(tlen, max_t)
-                    pos = add_scaled(pos, tang, -drop / tlen)
-                }
+                let prev = math.Vec3 { x: p.prev_x[i], y: p.prev_y[i], z: p.prev_z[i] }
+                pos = soft_contact_friction(pos.add(delta), prev, nrm, delta.length() * fric)
             }
         }
         p.pos_x[i] = pos.x
@@ -631,11 +733,14 @@ pub fn XpbdWorld3D.clone_checkpoint(w: XpbdWorld3D) -> XpbdWorld3D {
             rot_q: g.rot_q
         })
     }
+    let breaks = w.breaks.clone()
+    breaks.reserve(w.constraints.len() - breaks.len())
     XpbdWorld3D {
         particles: w.particles.clone()
         constraints: w.constraints.clone()
         shape_groups: groups
         lambdas: w.lambdas.clone()
+        breaks
         config: w.config
         tick: w.tick
     }
@@ -658,11 +763,15 @@ pub fn XpbdWorld3D.state_hash(w: XpbdWorld3D) -> u64 {
     }
     h = hash_u64(h, w.constraints.len())
     for c in w.constraints {
-        h = hash_u32(h, match c.kind { .Distance => 0, .Bend => 1, .Volume => 2, .Pin => 3 })
+        h = hash_u32(h, match c.kind { .Distance => 0, .Bend => 1, .Volume => 2, .Pin => 3, .Tether => 4 })
         h = hash_u32(hash_u32(hash_u32(hash_u32(h, c.a), c.b), c.c), c.d)
         h = hash_f32(hash_f32(h, c.rest), c.compliance)
         h = hash_id(h, c.body ?? core.EntityId.invalid())
         h = hash_vec3(h, c.anchor)
+        // Keep pre-breakage scene hashes unchanged for legacy constraints.
+        if c.break_force != 0.0 || c.broken {
+            h = hash_bool(hash_f32(hash_u32(h, 0x42524B), c.break_force), c.broken)
+        }
     }
     h = hash_u64(h, w.shape_groups.len())
     for g in w.shape_groups {

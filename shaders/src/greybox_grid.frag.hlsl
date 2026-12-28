@@ -6,7 +6,7 @@ Texture2D<float> depth_tex : register(t0, space2);
 SamplerState nearest_depth : register(s0, space2);
 cbuffer GreyboxView : register(b0, space3) {
     column_major float4x4 inv_view_proj;
-    float4 settings;  // software sRGB, walkable normal.y, padding
+    float4 settings;  // software sRGB, walkable normal.y, depth clear value, padding
 };
 
 // Analytical coverage in each world coordinate, following the Pristine Grid approach.
@@ -47,7 +47,7 @@ float4 fs_main(float2 uv : TEXCOORD0) : SV_Target0 {
     // Drawable Y increases downwards. Take all derivatives before rejecting sky.
     float3 footprint = fwidth(p);
     float2 pixel = fwidth(uv);
-    if (depth >= 1) return 0;
+    if (depth == settings.z) return 0;
     float3 dx = same_surface(uv, float2(pixel.x,0), depth, p);
     float3 dy = same_surface(uv, float2(0,pixel.y), depth, p);
     float3 face = cross(dy, dx);

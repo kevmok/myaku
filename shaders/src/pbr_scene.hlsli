@@ -3,7 +3,8 @@
 cbuffer PbrSceneUniform : register(b1, space3) {
     float4 camera_pos;
     float4 sun_dir_and_intensity;
-    float4 sun_color;
+    float4 sun_color;   // .w = rain clock in seconds
+    // .w = X and Z components of the windward snow tilt.
     float4 hemi_sky;
     float4 hemi_ground;
     float4 fog_color_density;
@@ -21,12 +22,20 @@ cbuffer PbrSceneUniform : register(b1, space3) {
     float4 lamp_color_intensity[6];
     float4 lamp_dir_outer[6];
     float4 lamp_inner_spot[6];
+    float4 weather; // accumulated wetness, rain intensity, snow amount, overcast
+    float4 art_shadow_rim;  // shadow tint rgb, rim strength
+    float4 art_haze_amount; // haze tint rgb, haze strength
+    float4 art_rim_foliage; // rim tint rgb, foliage strength
+    float4 art_moss_amount; // moss tint rgb, moss strength
 };
 
 static const float PI = 3.14159265;
 
 #include "eon.hlsli"
 #include "shadow_filter.hlsli"
+#include "coverage.hlsli"
+#include "weather_light.hlsli"
+#include "weather.hlsli"
 
 float3 fresnel(float3 f0, float cosine) {
     return f0 + (1.0 - f0) * pow(1.0 - saturate(cosine), 5.0);
@@ -58,15 +67,16 @@ float compute_micro_shadow(float ao, float nl, float strength) {
 
 // Real SH, bands 0..2 in increasing m order. Coefficients include cosine convolution.
 float3 irradiance(float3 n) {
-    return max(0.0, 0.282095 * sh[0].rgb
+    float3 rgb = max(0.0, 0.282095 * sh[0].rgb
         + 0.488603 * (sh[1].rgb * n.y + sh[2].rgb * n.z + sh[3].rgb * n.x)
         + 1.092548 * (sh[4].rgb * n.x * n.y + sh[5].rgb * n.y * n.z + sh[7].rgb * n.x * n.z)
         + 0.315392 * sh[6].rgb * (3.0 * n.z * n.z - 1.0)
         + 0.546274 * sh[8].rgb * (n.x * n.x - n.y * n.y));
+    return overcast_radiance(rgb, weather.w);
 }
 
 float3 hemisphere(float3 n) {
-    return lerp(hemi_ground.rgb, hemi_sky.rgb, n.y * 0.5 + 0.5);
+    return overcast_radiance(lerp(hemi_ground.rgb, hemi_sky.rgb, n.y * 0.5 + 0.5), weather.w);
 }
 
 // Inverse-square falloff of lamp i, with its range window, cone and shadow. Returns the direction in l.
@@ -88,9 +98,67 @@ float lamp_falloff(uint i, float3 pos, float3 geom, float3 dx, float3 dy, float 
     return falloff;
 }
 
+float3 art_shadow_multiplier(float nl, float sun_vis) {
+    return lerp(art_shadow_rim.rgb, float3(1.0, 1.0, 1.0), saturate(nl * 2.5) * saturate(sun_vis));
+}
+
+float3 art_rim_light(float3 n, float3 view, float3 sun_dir, float ao, float sun_vis, float is_toon) {
+    float base_rim = is_toon > 0.5 ? 0.18 : 0.0;
+    float strength = base_rim + art_shadow_rim.w;
+    if (strength <= 0.0) return 0.0;
+    float nv = saturate(dot(n, view));
+    float f = 1.0 - nv;
+    float fresnel_edge = is_toon > 0.5 ? smoothstep(0.58, 0.76, f) : f * f * f;
+    float light_wrap = 0.25 + 0.75 * saturate(dot(n, sun_dir) * 0.5 + 0.5);
+    float sky_mask = 0.45 + 0.55 * saturate(n.y * 0.5 + 0.5);
+    float sun_scale = min(max(sun_dir_and_intensity.w, 0.0), 4.0) * 0.35 + 0.35;
+    float vis_mask = lerp(0.45, 1.0, saturate(sun_vis));
+    return art_rim_foliage.rgb * (strength * fresnel_edge * light_wrap * sky_mask * sun_scale * vis_mask * lerp(0.4, 1.0, saturate(ao)));
+}
+
+void art_apply_moss(float3 pos, float3 geom, float metallic, inout float3 albedo, inout float rough) {
+    float amount = art_moss_amount.w;
+    if (amount <= 0.0 || metallic >= 1.0) return;
+    float up = smoothstep(0.32, 0.82, geom.y);
+    if (up <= 0.0) return;
+    float patch = 0.55 + 0.45 * weather_noise(pos.xz * 0.45 + pos.y * 0.17);
+    float mask = saturate(amount * up * patch * (1.0 - saturate(metallic)));
+    albedo = lerp(albedo, art_moss_amount.rgb, mask * 0.72);
+    rough = lerp(rough, max(rough, 0.78), mask);
+}
+
+float3 art_foliage_light(float3 n, float3 view, float3 sun_dir, float3 albedo, float is_foliage, float sun_vis) {
+    float amount = art_rim_foliage.w;
+    if (amount <= 0.0 || is_foliage <= 0.0) return 0.0;
+    float nl = dot(n, sun_dir);
+    float wrap_extra = max(saturate((nl + 0.45) / 1.45) - saturate(nl), 0.0);
+    float b = saturate(dot(view, -sun_dir));
+    float backlit = b * b * sqrt(b);
+    float3 sun_rad = min(max(sun_color.rgb * max(sun_dir_and_intensity.w, 0.0), 0.0), 6.0);
+    float3 warm = max(albedo, 0.0) * float3(1.08, 1.04, 0.72);
+    return warm * sun_rad * (amount * is_foliage * (0.28 * wrap_extra + 0.42 * backlit) * lerp(0.35, 1.0, saturate(sun_vis)) / PI);
+}
+
 // Blends toward the analytic height fog over the eye ray. coverage scales the scattered
 // light for premultiplied colors.
 float3 height_fog(float3 rgb, float3 eye, float3 view, float coverage) {
+    float haze = saturate(art_haze_amount.w);
+    if (haze > 0.0) {
+        float k = max(forward_falloff.w, 0.0);
+        float x = clamp(-eye.y * k, -40.0, 40.0);
+        float integral = abs(x) < 0.001 ? 1.0 - x * 0.5 : (1.0 - exp(-x)) / x;
+        float base_d = (flags & 1u) != 0u ? max(fog_color_density.w, 0.0) : 0.0;
+        float density = (base_d * (1.0 + 0.5 * haze) + haze * 0.022)
+            * exp(clamp((right_base.w - camera_pos.y) * k, -40.0, 40.0));
+        float3 base_rgb = (flags & 1u) != 0u ? fog_color_density.rgb : art_haze_amount.rgb;
+        float3 fog_rgb = lerp(base_rgb, art_haze_amount.rgb, haze);
+        float s = saturate(dot(-view, sun_dir_and_intensity.xyz));
+        float s2 = s * s;
+        float s4 = s2 * s2;
+        float3 scatter = fog_rgb + sun_color.rgb * min(max(sun_dir_and_intensity.w, 0.0), 8.0) * 0.12 * (s4 * s4);
+        rgb = lerp(scatter * coverage, rgb, exp(-clamp(density * length(eye) * integral, 0.0, 60.0)));
+        return rgb;
+    }
     if ((flags & 1u) != 0u && fog_color_density.w > 0.0) {
         float k = max(forward_falloff.w, 0);
         float x = clamp(-eye.y*k, -40, 40);
@@ -104,5 +172,5 @@ float3 height_fog(float3 rgb, float3 eye, float3 view, float coverage) {
 }
 
 float screen_rotation(float2 pixel) {
-    return 2*PI*frac(52.9829189*frac(dot(floor(pixel),float2(0.06711056,0.00583715))));
+    return 2 * PI * coverage_ign(pixel);
 }

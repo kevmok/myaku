@@ -62,7 +62,7 @@ struct DebugView
     float4 viewport;
 };
 
-constant spvUnsafeArray<float2, 6> _229 = spvUnsafeArray<float2, 6>({ float2(0.0, -1.0), float2(1.0, -1.0), float2(1.0), float2(0.0, -1.0), float2(1.0), float2(0.0, 1.0) });
+constant spvUnsafeArray<float2, 6> _251 = spvUnsafeArray<float2, 6>({ float2(0.0, -1.0), float2(1.0, -1.0), float2(1.0), float2(0.0, -1.0), float2(1.0), float2(0.0, 1.0) });
 
 struct vs_main_out
 {
@@ -75,72 +75,86 @@ struct vs_main_out
 vertex vs_main_out vs_main(constant DebugView& _96 [[buffer(0)]], const device strokes& strokes_1 [[buffer(1)]], uint gl_VertexIndex [[vertex_id]])
 {
     vs_main_out out = {};
-    float4 _687;
-    float2 _688;
-    float2 _689;
-    float4 _690;
+    float4 _773;
+    float2 _774;
+    float2 _775;
+    float4 _776;
     do
     {
-        uint _389 = gl_VertexIndex / 6u;
-        float4 _645 = strokes_1._data[_389].start_width;
-        float4 _646 = strokes_1._data[_389].end_mode;
-        float4 _647 = strokes_1._data[_389].tint;
-        float4 _371 = _96.view_proj * float4(strokes_1._data[_389].start_width.xyz, 1.0);
-        float4 _372 = _96.view_proj * float4(strokes_1._data[_389].end_mode.xyz, 1.0);
-        float4 _652 = float4(0.0);
-        if (((_371.z < 0.0) && (_372.z < 0.0)) || ((_96.viewport.z > 0.0) && (_646.w <= 0.0)))
+        uint _432 = gl_VertexIndex / 6u;
+        float4 _723 = strokes_1._data[_432].start_width;
+        float4 _724 = strokes_1._data[_432].end_mode;
+        float4 _725 = strokes_1._data[_432].tint;
+        float4 _410 = _96.view_proj * float4(strokes_1._data[_432].start_width.xyz, 1.0);
+        float4 _411 = _96.view_proj * float4(strokes_1._data[_432].end_mode.xyz, 1.0);
+        float4 _731 = float4(0.0);
+        bool _463 = _96.viewport.z >= 2.0;
+        float _469 = _96.viewport.z - float(_463 ? 2 : 0);
+        float _472 = _410.w;
+        float _474 = _410.z;
+        float _477 = _410.z;
+        float _478 = _463 ? (_472 - _474) : _477;
+        float _487 = _463 ? (_411.w - _411.z) : _411.z;
+        if (((_478 < 0.0) && (_487 < 0.0)) || ((_469 > 0.0) && (_724.w <= 0.0)))
         {
-            _652 = float4(0.0, 0.0, -1.0, 1.0);
-            _690 = float4(0.0, 0.0, -1.0, 1.0);
-            _689 = float2(0.0);
-            _688 = float2(0.0);
-            _687 = float4(0.0);
+            _731 = float4(0.0, 0.0, -1.0, 1.0);
+            _776 = float4(0.0, 0.0, -1.0, 1.0);
+            _775 = float2(0.0);
+            _774 = float2(0.0);
+            _773 = float4(0.0);
             break;
         }
-        if (_371.z < 0.0)
+        if (_478 < 0.0)
         {
-            _371 = mix(_371, _372, float4(_371.z / (_371.z - _372.z)));
+            _410 = mix(_410, _411, float4(_478 / (_478 - _487)));
         }
-        if (_372.z < 0.0)
+        if (_487 < 0.0)
         {
-            _372 = mix(_372, _371, float4(_372.z / (_372.z - _371.z)));
+            _411 = mix(_411, _410, float4(_487 / (_487 - _478)));
         }
-        float2 _474 = _96.viewport.xy * 0.5;
-        float2 _489 = ((_372.xy / float2(_372.w)) - (_371.xy / float2(_371.w))) * _474;
-        float _491 = length(_489);
-        float2 _499 = select(float2(1.0, 0.0), _489 / float2(_491), bool2(_491 > 9.9999997473787516355514526367188e-06));
-        float2 _377 = _499;
-        float2 _379 = _229[gl_VertexIndex % 6u];
-        float _512 = 0.5 * _645.w;
-        float2 _382 = float2((_379.x * 2.0) - 1.0, _379.y) * (_512 + 1.0);
-        float4 _543 = mix(_371, _372, float4(_379.x));
-        _652 = _543;
-        float _555 = _652.w;
-        float2 _562 = _543.xy + ((((_499 * _382.x) + (float2(-_377.y, _377.x) * _382.y)) * _555) / _474);
-        _652.x = _562.x;
-        _652.y = _562.y;
-        _652.z = (_646.w < 0.0) ? 0.0 : fast::max(0.0, _652.z - (9.9999999747524270787835121154785e-07 * _652.w));
-        float3 _684;
+        float2 _533 = _96.viewport.xy * 0.5;
+        float2 _548 = ((_411.xy / float2(_411.w)) - (_410.xy / float2(_410.w))) * _533;
+        float _550 = length(_548);
+        float2 _558 = select(float2(1.0, 0.0), _548 / float2(_550), bool2(_550 > 9.9999997473787516355514526367188e-06));
+        float2 _420 = _558;
+        float2 _422 = _251[gl_VertexIndex % 6u];
+        float _571 = 0.5 * _723.w;
+        float2 _425 = float2((_422.x * 2.0) - 1.0, _422.y) * (_571 + 1.0);
+        float4 _602 = mix(_410, _411, float4(_422.x));
+        _731 = _602;
+        float _614 = _731.w;
+        float2 _621 = _602.xy + ((((_558 * _425.x) + (float2(-_420.y, _420.x) * _425.y)) * _614) / _533);
+        _731.x = _621.x;
+        _731.y = _621.y;
+        if (_463)
+        {
+            _731.z = (_724.w < 0.0) ? _731.w : fast::min(_731.w, _731.z + (9.9999999747524270787835121154785e-07 * _731.w));
+        }
+        else
+        {
+            _731.z = (_724.w < 0.0) ? 0.0 : fast::max(0.0, _731.z - (9.9999999747524270787835121154785e-07 * _731.w));
+        }
+        float3 _768;
         do
         {
             if (_96.viewport.w < 0.5)
             {
-                _684 = strokes_1._data[_389].tint.xyz;
+                _768 = strokes_1._data[_432].tint.xyz;
                 break;
             }
-            float3 _614 = fast::clamp(strokes_1._data[_389].tint.xyz, float3(0.0), float3(1.0));
-            _684 = mix(_614 * 12.9200000762939453125, (powr(_614, float3(0.4166666567325592041015625)) * 1.05499994754791259765625) - float3(0.054999999701976776123046875), step(float3(0.003130800090730190277099609375), _614));
+            float3 _692 = fast::clamp(strokes_1._data[_432].tint.xyz, float3(0.0), float3(1.0));
+            _768 = mix(_692 * 12.9200000762939453125, (powr(_692, float3(0.4166666567325592041015625)) * 1.05499994754791259765625) - float3(0.054999999701976776123046875), step(float3(0.003130800090730190277099609375), _692));
             break;
         } while(false);
-        _690 = _652;
-        _689 = float2((_379.x * _491) + _382.x, _382.y);
-        _688 = float2(_491, _512);
-        _687 = float4(_684, _647.w * mix(1.0, 0.2700000107288360595703125, _96.viewport.z));
+        _776 = _731;
+        _775 = float2((_422.x * _550) + _425.x, _425.y);
+        _774 = float2(_550, _571);
+        _773 = float4(_768, _725.w * mix(1.0, 0.2700000107288360595703125, _469));
         break;
     } while(false);
-    out.gl_Position = _690;
-    out._entryPointOutput_pixel = _689;
-    out._entryPointOutput_size = _688;
-    out._entryPointOutput_color = _687;
+    out.gl_Position = _776;
+    out._entryPointOutput_pixel = _775;
+    out._entryPointOutput_size = _774;
+    out._entryPointOutput_color = _773;
     return out;
 }

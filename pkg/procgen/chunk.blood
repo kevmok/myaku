@@ -1,0 +1,160 @@
+// Grid coordinates, mesh ownership and rebuild scheduling are presentation
+// state. Only the field belongs in gameplay checkpoints.
+namespace procgen
+
+@derive(Copy, Eq)
+pub enum ContourMethod { SurfaceNets, DualContour }
+
+/// A chunk owns the three positive-axis edges starting at each of its lattice
+/// sites. Chunks are numbered x-fast, then y, then z. Leave one empty cell
+/// around a solid when the outermost boundary should also be closed.
+@derive(Copy, Eq)
+pub struct ChunkGrid {
+    pub origin: math.Vec3
+    pub cell_size: f32
+    pub cells: u32 = 16
+    pub chunks: [u32; 3] = [1, 1, 1]
+    pub method: ContourMethod = .SurfaceNets
+    /// Keep a revisioned distance lattice if it fits. Eight bytes per site,
+    /// capped at 4M sites. Set to zero for streaming with chunk scratch only.
+    pub cache_limit: u64 = 1048576
+}
+
+pub fn ChunkGrid.island() -> ChunkGrid {
+    ChunkGrid { origin: math.Vec3.new(-12.0, -4.0, -8.0), cell_size: 0.25, chunks: [6, 3, 4] }
+}
+
+priv fn ChunkGrid.valid(grid: ChunkGrid) -> bool {
+    if grid.cells == 0 || grid.cells > 64 || !sdf_size(grid.cell_size) || !sdf_coord(grid.origin) {
+        return false
+    }
+    let count: u64 = 1
+    let origin = [grid.origin.x, grid.origin.y, grid.origin.z]
+    for axis in 0u64..3 {
+        let n = grid.chunks[axis]
+        if n == 0 || n > 65536 { return false }
+        count *= n.to_u64()
+        let end = origin[axis] + (grid.cells * n).to_f32() * grid.cell_size
+        // Avoid lattices so far from the origin that f32 collapses adjacent samples.
+        let magnitude = std.f32.max(origin[axis].abs() + grid.cell_size, end.abs())
+        if magnitude > 1000000.0 || grid.cell_size < magnitude * 0.000001 { return false }
+    }
+    count <= 65536
+}
+
+priv fn net_offset(grid: ChunkGrid, index: u64) -> [i32; 3] {
+    let nx = grid.chunks[0].to_u64()
+    let ny = grid.chunks[1].to_u64()
+    let n = grid.cells.to_i32()
+    [(index % nx).to_i32() * n, (index / nx % ny).to_i32() * n, (index / (nx * ny)).to_i32() * n]
+}
+
+// Round only once from a global integer coordinate. Forming a chunk origin
+// in f32 first would make duplicate halo cells disagree at non-binary pitches.
+priv fn net_point(grid: ChunkGrid, base: [i32; 3], x: i32, y: i32, z: i32) -> math.Vec3 {
+    let p = math.Vec3.new((base[0] + x).to_f32(), (base[1] + y).to_f32(), (base[2] + z).to_f32())
+    grid.origin.add(p.scale(grid.cell_size))
+}
+
+pub struct SculptWorld {
+    priv field_data: SdfField
+    priv grid_spec: ChunkGrid
+    priv buffer: NetBuffer
+    priv dirty: Vec<bool>
+    priv pending: u64
+    priv cursor: u64
+}
+
+priv fn new_sculpt_world(move field: SdfField, grid: ChunkGrid) -> SculptWorld {
+    let count = grid.chunks[0].to_u64() * grid.chunks[1].to_u64() * grid.chunks[2].to_u64()
+    SculptWorld { field_data: field, grid_spec: grid, buffer: new_net_buffer(grid),
+        dirty: Vec.filled<bool>(count, true), pending: count, cursor: 0 }
+}
+
+pub fn SculptWorld.new(move field: SdfField, grid: ChunkGrid) -> Option<SculptWorld> {
+    if !grid.valid() { return .None }
+    .Some(new_sculpt_world(move field, grid))
+}
+
+/// Ready to drain into per-chunk draw buffers. Holds up to 512 brush strokes.
+pub fn SculptWorld.island(seed: u64) -> SculptWorld {
+    let r = SdfRecipe.island(seed)
+    let slope = sdf_slope(r) ?? 0.0
+    assert slope > 0.0
+    let field = compile_field(r, 512, slope)
+    new_sculpt_world(move field, ChunkGrid.island())
+}
+
+pub fn SculptWorld.field(w: SculptWorld) -> view SdfField { w.field_data }
+pub fn SculptWorld.grid(w: SculptWorld) -> ChunkGrid { w.grid_spec }
+pub fn SculptWorld.chunk_count(w: SculptWorld) -> u64 { w.dirty.len() }
+pub fn SculptWorld.dirty_count(w: SculptWorld) -> u64 { w.pending }
+pub fn SculptWorld.is_dirty(w: SculptWorld, i: u64) -> bool { i < w.dirty.len() && w.dirty[i] }
+pub fn SculptWorld.state_hash(w: SculptWorld) -> u64 { w.field_data.state_hash() }
+pub fn SculptWorld.checkpoint(w: SculptWorld) -> SculptCheckpoint { w.field_data.checkpoint() }
+
+pub fn SculptWorld.restore(cp: SculptCheckpoint, grid: ChunkGrid) -> Option<SculptWorld> {
+    let field = SdfField.restore(cp)?
+    SculptWorld.new(move field, grid)
+}
+
+/// Cold authoring transaction. Validate the candidate and replay all accepted
+/// strokes before swapping the field or invalidating any renderer caches.
+pub fn SculptWorld.replace_recipe(mut w: SculptWorld, recipe: SdfRecipe) -> bool {
+    let .Some(candidate) = SdfField.new(recipe, w.field_data.limit) else { return false }
+    for b in w.field_data.edits {
+        if !candidate.brush(b) { return false }
+    }
+    w.field_data = candidate
+    for sample in mut w.buffer.lattice { sample.revision = std.u32.MAX }
+    w.buffer.mesh.vertices.clear()
+    w.buffer.mesh.indices.clear()
+    for dirty in mut w.dirty { dirty = true }
+    w.pending = w.dirty.len()
+    w.cursor = 0
+    true
+}
+
+/// Transient view of the last rebuilt chunk. Copy or upload before the next
+/// rebuild. An empty mesh means any previous geometry for this chunk is gone.
+pub fn SculptWorld.mesh(w: SculptWorld) -> view SdfMesh { w.buffer.mesh }
+
+/// Mark affected chunks once, including shared corners, halo and blend zone.
+/// For an active cell, any sample is at most a cell diagonal from a zero.
+/// Beyond L * diagonal + blend, a sphere cannot alter even the interpolation
+/// weights or the materials in such a cell. The margin includes DC normal taps.
+@budget(max_heap_allocs: 0)
+pub fn SculptWorld.brush(mut w: SculptWorld, b: Brush) -> bool {
+    if !w.field_data.brush(b) { return false }
+    let grid = w.grid_spec
+    let n = grid.cells.to_i32()
+    let r = b.radius + b.blend + 2.1 * w.field_data.lipschitz * grid.cell_size
+    for i in 0..w.dirty.len() {
+        if w.dirty[i] { continue }
+        let base = net_offset(grid, i)
+        let low = net_point(grid, base, -1, -1, -1)
+        let high = net_point(grid, base, n, n, n)
+        if b.center.distance_sq(b.center.clamp(low, high)) <= r * r {
+            w.dirty[i] = true
+            w.pending += 1
+            w.cursor = std.num.min(w.cursor, i)
+        }
+    }
+    true
+}
+
+pub fn SculptWorld.apply_edit(mut w: SculptWorld, edit: SculptEdit) -> bool {
+    edit.sequence == w.field_data.revision() + 1 && w.brush(edit.brush())
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SculptWorld.rebuild_next(mut w: SculptWorld) -> Option<u64> {
+    if w.pending == 0 { return .None }
+    while !w.dirty[w.cursor] { w.cursor += 1 }
+    let i = w.cursor
+    extract_chunk(mut w.buffer, w.field_data, w.grid_spec, i)
+    w.dirty[i] = false
+    w.pending -= 1
+    w.cursor += 1
+    .Some(i)
+}

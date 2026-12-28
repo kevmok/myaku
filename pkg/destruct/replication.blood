@@ -1,0 +1,196 @@
+// Per-peer go-back-N over the graph's immutable decision tape. An application
+// drains next_record() on its network tick, sends the returned records and
+// feeds back only acknowledgements from the bound peer/session. No transport
+// or wall clock is polled inside the simulation.
+namespace destruct
+
+@derive(Copy, Eq)
+pub struct CommandAck {
+    pub stream: u64
+    pub through: u64
+}
+
+@derive(Copy)
+pub struct CommandSender {
+    priv stream: u64
+    priv window: u64
+    priv retry_ticks: u64
+    priv confirmed: u64 = 0
+    priv cursor: u64 = 0
+    priv sent: u64 = 0
+    priv oldest: u64 = 0
+    priv now: u64 = 0
+}
+
+pub fn CommandSender.new(g: StructGraph, window: u32, retry_ticks: u32) -> CommandSender fails { DestructionError } {
+    if window == 0 || window > 256 || retry_ticks == 0 { fail .BadConfig }
+    CommandSender { stream: g.stream_id(), window: window.to_u64(), retry_ticks: retry_ticks.to_u64() }
+}
+
+pub fn CommandSender.acknowledged(s: CommandSender) -> u64 { s.confirmed }
+
+/// Retransmit from the first gap after a timeout. Packets from the same
+/// window may be drained at the same tick, without unbounded duplicate sends.
+@budget(max_heap_allocs: 0)
+pub fn CommandSender.next_record(mut s: CommandSender, g: StructGraph, now: u64) -> Option<CommandRecord> fails { DestructionError } {
+    if g.stream_id() != s.stream { fail .WrongStream }
+    if now < s.now || g.journal().len() < s.sent { fail .BadSequence }
+    s.now = now
+    if s.sent > s.confirmed && now - s.oldest >= s.retry_ticks {
+        s.cursor = s.confirmed
+        s.oldest = now
+    }
+    if s.cursor >= g.journal().len() || s.cursor - s.confirmed >= s.window { return .None }
+    if s.sent == s.confirmed { s.oldest = now }
+    let record = g.journal()[s.cursor]
+    s.cursor += 1
+    s.sent = std.num.max(s.cursor, s.sent)
+    .Some(record)
+}
+
+pub fn CommandSender.confirm(mut s: CommandSender, ack: CommandAck) fails { DestructionError } {
+    if ack.stream != s.stream { fail .WrongStream }
+    if ack.through > s.sent { fail .BadSequence }
+    s.confirmed = std.num.max(s.confirmed, ack.through)
+    s.cursor = std.num.max(s.cursor, s.confirmed)
+}
+
+/// Never commit past a gap. Echo the highest contiguous sequence on gaps
+/// AND duplicates, so a lost acknowledgement cannot deadlock the sender.
+@budget(max_heap_allocs: 0)
+pub fn StructGraph.receive(mut g: StructGraph, record: CommandRecord) -> CommandAck fails { DestructionError } {
+    if record.stream != g.stream_id() { fail .WrongStream }
+    if !valid_record(record) { fail .BadPacket }
+    if record.sequence <= g.journal().len() + 1 { let _ = g.apply(record)? }
+    CommandAck { stream: g.stream_id(), through: g.journal().len() }
+}
+
+@derive(Copy, Eq)
+pub enum ShardMotion {
+    Planar { position: math.Vec2, angle: f32, velocity: math.Vec2, spin: f32 }
+    Spatial { position: math.Vec3, rotation: math.Quat, velocity: math.Vec3, angular: math.Vec3 }
+}
+
+@derive(Copy, Eq)
+pub struct ShardPose {
+    pub stream: u64
+    pub tick: u64
+    pub shard: u32
+    pub motion: ShardMotion
+}
+
+priv fn finite_motion3(v: math.Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+priv fn valid_pose(p: ShardPose) -> bool {
+    if p.stream == 0 || p.tick == 0 || p.shard == 0 { return false }
+    match p.motion {
+        .Planar { position, angle, velocity, spin } => position.x.is_finite() && position.y.is_finite()
+            && angle.is_finite() && velocity.x.is_finite() && velocity.y.is_finite() && spin.is_finite()
+        .Spatial { position, rotation, velocity, angular } => {
+            let q = rotation
+            let norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+            norm >= 0.999 && norm <= 1.001 && finite_motion3(position) && finite_motion3(velocity)
+                && finite_motion3(angular)
+        }
+    }
+}
+
+/// An unreliable, per-shard presentation cache. Never affects decisions,
+/// checkpoints, deterministic event IDs or the replicated topology digest.
+pub struct ShardPoses {
+    priv stream: u64
+    priv latest: Vec<Option<ShardPose>>
+}
+
+pub fn ShardPoses.new(g: StructGraph) -> ShardPoses {
+    ShardPoses { stream: g.stream_id(), latest: Vec.filled<Option<ShardPose>>(g.shards().len(), .None) }
+}
+
+/// An early pose cannot release a shard. If it beats the reliable decision
+/// it is harmlessly superseded by a later pose.
+@budget(max_heap_allocs: 0)
+pub fn ShardPoses.accept(mut poses: ShardPoses, g: StructGraph, p: ShardPose) -> bool fails { DestructionError } {
+    if poses.stream != g.stream_id() || p.stream != poses.stream { fail .WrongStream }
+    if !valid_pose(p) || ((p.motion is .Planar { .. }) != (g.space() == .Planar)) { fail .BadPacket }
+    let .Some(i) = node_index(g.shards(), p.shard) else { fail .UnknownShard }
+    if g.status[i].island == 0 || p.tick < g.status[i].released_tick { return false }
+    if poses.latest[i] is .Some(old) {
+        if p.tick == old.tick && p != old { fail .Conflict }
+        if p.tick <= old.tick { return false }
+    }
+    poses.latest[i] = .Some(p)
+    true
+}
+
+pub fn ShardPoses.get(poses: ShardPoses, g: StructGraph, shard: u32) -> Option<ShardPose> {
+    if g.stream_id() != poses.stream { return .None }
+    let i = node_index(g.shards(), shard)?
+    let pose = poses.latest[i]?
+    if g.status[i].island == 0 || pose.tick < g.status[i].released_tick { return .None }
+    .Some(pose)
+}
+
+// Net diagnostics use standard sorted snapshots. Keep edge/shard IDs useful
+// in diff_world_digests, and encode a full u64 digest as four flag words so
+// no state is rounded or passed through a transport float.
+priv fn destruction_pool(name: str, tick: u64, revision: u64,
+    move rows: Vec<myaku_net.NetEntityState>) -> myaku_net.PoolDigest fails { myaku_net.Error } {
+    let snapshot = myaku_net.NetSnapshot.new(tick, revision, [], move rows)?
+    myaku_net.PoolDigest.from_snapshot(name, snapshot)?
+}
+
+priv fn hash_pool(name: str, tick: u64, revision: u64, hash: u64) -> myaku_net.PoolDigest fails { myaku_net.Error } {
+    let rows = Vec.with_capacity<myaku_net.NetEntityState>(4)
+    for i in 0u64..4 {
+        rows.push(myaku_net.NetEntityState {
+            net_id: core.NetId { raw: i + 1 }, flags: ((hash >> (i * 16)) & 0xffff).to_u16()
+        })
+    }
+    destruction_pool(name, tick, revision, move rows)?
+}
+
+/// Comparable on authority, replay and client at the same server tick.
+/// Supply this system alongside physics when composing a larger WorldDigest.
+pub fn StructGraph.system_digest(g: StructGraph, tick: u64, revision: u64) -> myaku_net.SystemDigest fails { myaku_net.Error } {
+    if tick < g.last_tick() { fail .TickRegression }
+    let edges = Vec.with_capacity<myaku_net.NetEntityState>(g.bonds.len())
+    for i in 0..g.bonds.len() {
+        let e = g.ends[i]
+        let flags: u16 = if g.broken[i] is .Some(cause) { cause_tag(cause).to_u16() }
+            else if g.status[e.a].fracture.is_some() || g.status[e.b].fracture.is_some() { 5 }
+            else { 0 }
+        edges.push(myaku_net.NetEntityState { net_id: core.NetId { raw: g.bonds[i].id.to_u64() }, flags })
+    }
+    let shards = Vec.with_capacity<myaku_net.NetEntityState>(g.nodes.len())
+    for i in 0..g.nodes.len() {
+        let state = g.status[i]
+        let flags: u16 = if state.fracture.is_some() { 3 } else if state.island != 0 { 2 }
+            else if g.nodes[i].anchor { 1 } else { 0 }
+        let raw = (state.island.to_u64() << 32) | g.nodes[i].id.to_u64()
+        shards.push(myaku_net.NetEntityState { net_id: core.NetId { raw }, flags })
+    }
+    myaku_net.SystemDigest.new("Destruction", [
+        destruction_pool("Bonds", tick, revision, move edges)?
+        destruction_pool("Shards", tick, revision, move shards)?
+        hash_pool("Topology", tick, revision, g.state_hash())?
+    ])?
+}
+
+pub fn StructGraph.world_digest(g: StructGraph, tick: u64, revision: u64) -> myaku_net.WorldDigest fails { myaku_net.Error } {
+    myaku_net.WorldDigest.new(tick, revision, [g.system_digest(tick, revision)?])?
+}
+
+/// Full authority/checkpoint comparison also includes timers, damage, debris
+/// and configuration. A command-only replica compares graph().world_digest.
+pub fn DestructState.system_digest(s: DestructState, revision: u64) -> myaku_net.SystemDigest fails { myaku_net.Error } {
+    let topology = s.graph().system_digest(s.tick(), revision)?
+    let pools = std.mem.take(mut topology.pools)
+    pools.push(hash_pool("WorldState", s.tick(), revision, s.state_hash())?)
+    myaku_net.SystemDigest.new("Destruction", move pools)?
+}
+
+pub fn DestructState.world_digest(s: DestructState, revision: u64) -> myaku_net.WorldDigest fails { myaku_net.Error } {
+    myaku_net.WorldDigest.new(s.tick(), revision, [s.system_digest(revision)?])?
+}

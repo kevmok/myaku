@@ -1,0 +1,238 @@
+// Double-sided transient meshes in HDR. Multiple layers share an upload and a render pass.
+// Sampling the opaque scene depth requires leaving it detached from this pass.
+namespace draw
+
+pub fn vfx_view_3d(cam: Camera3D) -> world.VfxView3D {
+    world.VfxView3D { eye: cam.eye_position(), right: cam.right(), up: cam.up(), orthographic: cam.ortho_half_height > 0.0 }
+}
+
+@repr(C)
+@align(16)
+@derive(abi.C)
+pub struct VfxVertUniform {
+    pub view_proj: [f32; 16]
+    pub offsets: [f32; 4]
+}
+
+@budget(max_heap_allocs: 0)
+pub fn VfxVertUniform.to_bytes(u: VfxVertUniform) -> [u8; 80] {
+    let bytes = [0u8; 80]
+    store_floats(mut bytes, 0, u.view_proj)
+    store_floats(mut bytes, 64, u.offsets)
+    bytes
+}
+
+@repr(C)
+@align(16)
+@derive(abi.C)
+pub struct VfxFragUniform {
+    pub flags: [u32; 4]
+    pub projection: [f32; 4]
+    pub screen_fade: [f32; 4]
+    pub look: [f32; 4]
+    pub erode: [f32; 4]
+    pub burn: [f32; 4]
+    pub polar: [f32; 4]
+    pub uv_transform: [f32; 4]
+    pub animation: [f32; 4]
+}
+
+pub fn VfxFragUniform.new(m: world.VfxMaterial, proj: math.Mat4, w: u32, h: u32) -> VfxFragUniform {
+    VfxFragUniform {
+        flags: [m.features, m.columns, m.rows, 0]
+        projection: [proj.z_axis.z, proj.w_axis.z, proj.z_axis.w, proj.w_axis.w]
+        screen_fade: [1.0 / std.num.max(1, w).to_f32(), 1.0 / std.num.max(1, h).to_f32(), m.soft_fade, m.fade_contrast]
+        look: [m.emissive, m.additive, m.opacity, m.frame]
+        erode: [m.threshold, m.band, m.distortion, m.noise_scale]
+        burn: [m.burn[0], m.burn[1], m.burn[2], m.posterize]
+        polar: m.polar
+        uv_transform: [m.uv_scale[0], m.uv_scale[1], m.uv_offset[0], m.uv_offset[1]]
+        animation: [m.noise_offset[0], m.noise_offset[1], m.polar_softness, m.max_displacement_px]
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn VfxFragUniform.to_bytes(u: VfxFragUniform) -> [u8; 144] {
+    let bytes = [0u8; 144]
+    store_words(mut bytes, 0, u.flags)
+    store_floats(mut bytes, 16, u.projection)
+    store_floats(mut bytes, 32, u.screen_fade)
+    store_floats(mut bytes, 48, u.look)
+    store_floats(mut bytes, 64, u.erode)
+    store_floats(mut bytes, 80, u.burn)
+    store_floats(mut bytes, 96, u.polar)
+    store_floats(mut bytes, 112, u.uv_transform)
+    store_floats(mut bytes, 128, u.animation)
+    bytes
+}
+
+// One cycled buffer, 4096 triangles. Larger jobs split only on triangle boundaries.
+priv const VFX_PAGE_VERTICES: u64 = 12288
+
+priv struct VfxRenderer {
+    dev: DeviceHandle
+    pipe: PipelineHandle
+    nearest: SamplerHandle
+    gradient: GpuTextureSlot
+    buffer: BufferHandle
+    staging: TransferBufferHandle
+    bytes: Vec<u8>
+}
+
+priv fn init_vfx_renderer(dev: DeviceHandle, mut tracker: PsoCacheTracker)
+    -> VfxRenderer needs { Gpu } fails { GpuError } {
+    let shaders = embedded_shipping_msl_shaders_vfx()
+    let vs = stage_from(dev, shaders, shaders.entries[0])?
+    defer Gpu.release_shader(dev, vs)
+    let fs = stage_from(dev, shaders, shaders.entries[1])?
+    defer Gpu.release_shader(dev, fs)
+    let pipe = create_tracked_pipeline(dev, mut tracker, GraphicsPipelineDesc {
+        vertex_shader: vs, fragment_shader: fs
+        vertex_buffers: [VertexBufferLayout { slot: 0, pitch: world.VFX_VERTEX_BYTES }]
+        vertex_attrs: [attr(0, .Float3, 0), attr(1, .Float3, 12), attr(2, .Float2, 24), attr(3, .Float4, 32), attr(4, .Float4, 48)]
+        primitive: .TriangleList, cull_mode: .None, front_face: .CounterClockwise
+        color_format: .Rgba16Float, blend_mode: .Premultiplied
+        has_depth: false, depth_format: .D32Float, depth_test: false, depth_write: false, depth_compare: .Always
+    }, shaders.entries[0])?
+    errdefer Gpu.release_pipeline(dev, pipe)
+    let nearest = sampler(dev, .Nearest)?
+    errdefer Gpu.release_sampler(dev, nearest)
+    // A neutral contrast ramp for procedural looks. Callers may bind any linear RGB LUT.
+    let rgba = Vec.with_capacity<u8>(1024)
+    for i in 0..256 {
+        let t = i.to_f32() / 255.0
+        let c = (t * t * (3.0 - 2.0 * t) * 255.0).to_u8()
+        for _ in 0..3 { rgba.push(c) }
+        rgba.push(255)
+    }
+    let gradient = upload_chain(dev, .Rgba8Unorm, [CpuMipLevel { width: 256, height: 1, rgba }], [], .ClampToEdge, .ClampToEdge)?
+    errdefer release_slots(dev, [gradient])
+    let size = VFX_PAGE_VERTICES.to_u32() * world.VFX_VERTEX_BYTES
+    let buffer = Gpu.create_buffer(dev, .Vertex, size)?
+    errdefer Gpu.release_buffer(dev, buffer)
+    let staging = Gpu.create_transfer_buffer(dev, .Upload, size)?
+    VfxRenderer { dev, pipe, nearest, gradient, buffer, staging, bytes: Vec.filled(size.to_u64(), 0) }
+}
+
+priv fn destroy_vfx_renderer(r: VfxRenderer) needs { Gpu } {
+    Gpu.release_transfer_buffer(r.dev, r.staging)
+    Gpu.release_buffer(r.dev, r.buffer)
+    release_slots(r.dev, [r.gradient])
+    Gpu.release_sampler(r.dev, r.nearest)
+    Gpu.release_pipeline(r.dev, r.pipe)
+}
+
+@derive(Copy)
+priv struct VfxCursor {
+    batch: u64 = 0
+    vertex: u64 = 0
+}
+
+/// Visit the next span in draw order, skipping empty layers. The upload and draw use the
+/// same iterator so a layer spanning two pages retains its material on the second one.
+priv fn vfx_span(batches: [world.VfxBatch], mut cursor: VfxCursor, remaining: u64) -> u64 {
+    while cursor.batch < batches.len() {
+        let n = batches[cursor.batch].count()
+        if cursor.vertex < n {
+            let span = std.num.min(n - cursor.vertex, remaining)
+            cursor.vertex += span
+            return span
+        }
+        cursor.batch += 1
+        cursor.vertex = 0
+    }
+    0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pack_vfx_page(batches: [world.VfxBatch], start: VfxCursor, mut bytes: [u8]) -> u64 {
+    let cursor = start
+    let limit = bytes.len() / world.VFX_VERTEX_BYTES.to_u64() / 3 * 3
+    let count: u64 = 0
+    while count < limit {
+        let n = vfx_span(batches, mut cursor, limit - count)
+        if n == 0 { break }
+        let vertices = batches[cursor.batch].vertices
+        for j in (cursor.vertex - n)..cursor.vertex {
+            let v = vertices[j]
+            let at = count * world.VFX_VERTEX_BYTES.to_u64()
+            store_floats(mut bytes, at, xyz(v.position))
+            store_floats(mut bytes, at + 12, xyz(v.normal))
+            store_floats(mut bytes, at + 24, v.uv)
+            store_floats(mut bytes, at + 32, v.tangent)
+            store_floats(mut bytes, at + 48, v.color)
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn draw_vfx_span(r: PbrRenderer3D, cmd: CmdHandle, pass: RenderPassHandle, batch: world.VfxBatch,
+    proj: math.Mat4, first: u32, count: u32) needs { Gpu } {
+    let m = batch.material
+    if batch.motion_vectors.is_none() { m.features &= ~world.VFX_MOTION_VECTORS }
+    let vertex = VfxVertUniform { view_proj: columns(r.camera_vp), offsets: [m.normal_offset, m.tangent_offset, 0.0, 0.0] }
+    let frag = VfxFragUniform.new(m, proj, r.post.width, r.post.height)
+    let base = r.textures[batch.texture ?? WHITE_SRGB]
+    let gradient = if batch.gradient_lut is .Some(idx) { r.textures[idx] } else { r.vfx.gradient }
+    let motion = r.textures[batch.motion_vectors ?? FLAT_NORMAL]
+    let clamp = r.vfx.gradient.sampler
+    Gpu.push_vertex_uniform(cmd, 0, vertex.to_bytes())
+    Gpu.push_fragment_uniform(cmd, 0, frag.to_bytes())
+    Gpu.bind_fragment_sampler(pass, 1, base.texture, if (m.features & world.VFX_SCROLL) != 0 { clamp } else { base.sampler })
+    Gpu.bind_fragment_sampler(pass, 2, gradient.texture, clamp)
+    Gpu.bind_fragment_sampler(pass, 3, motion.texture, clamp)
+    Gpu.draw_primitives(pass, count, 1, first, 0)
+}
+
+priv fn record_vfx(mut r: PbrRenderer3D, cmd: CmdHandle, desc: PbrSceneDesc, cam: Camera3D)
+    -> Option<TextureHandle> needs { Gpu } fails { GpuError } {
+    if desc.vfx_batches.is_empty() { return .None }
+    let layer: Option<TextureHandle> = .None
+    let batches = desc.vfx_batches.view_of()
+    for batch in batches {
+        if batch.count() == 0 { continue }
+        for index in [batch.texture, batch.gradient_lut, batch.motion_vectors] {
+            if index is .Some(i) && i >= r.textures.len() { fail .TextureCreationFailed }
+        }
+    }
+    let projection = cam.proj_matrix()
+    let cursor = VfxCursor {}
+    while cursor.batch < batches.len() {
+        let count = pack_vfx_page(batches, cursor, mut r.vfx.bytes)
+        if count == 0 { break }
+        let size = count.to_u32() * world.VFX_VERTEX_BYTES
+        Gpu.write_transfer_bytes(r.dev, r.vfx.staging, 0, r.vfx.bytes[0..size.to_u64()], true)?
+        let copy = Gpu.begin_copy_pass(cmd)?
+        Gpu.upload_to_buffer(copy, r.vfx.staging, 0, r.vfx.buffer, 0, size, true)
+        Gpu.end_copy_pass(copy)
+        let target = pbr_target(r.post.hdr_texture(), .Load)
+        if style_lines(desc) {
+            if layer is .Some(tex) { target = pbr_target(tex, .Load) }
+            else {
+                let tex = style_effects(mut r)?
+                layer = .Some(tex)
+                target = ColorTarget { texture: tex, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 0.0,
+                    load_op: .Clear, store_op: .Store }
+            }
+        }
+        let pass = Gpu.begin_render_pass(cmd, target, .None)?
+        Gpu.bind_pipeline(pass, r.vfx.pipe)
+        let _ = r.pso_tracker.record_bind(r.vfx.pipe)
+        Gpu.bind_vertex_buffer(pass, 0, r.vfx.buffer, 0)
+        Gpu.bind_fragment_sampler(pass, 0, r.targets.main_depth, r.vfx.nearest)
+        let first: u64 = 0
+        let draws: u32 = 0
+        while first < count {
+            let n = vfx_span(batches, mut cursor, count - first)
+            draw_vfx_span(r, cmd, pass, batches[cursor.batch], projection, first.to_u32(), n.to_u32())
+            first += n
+            draws += 1
+        }
+        Gpu.end_render_pass(pass)
+        r.last_frame.record_pass(.Particles, draws, count.to_u32(), 0)
+        if count < VFX_PAGE_VERTICES { break }
+    }
+    if layer is .Some(tex) { blend_style_effects(mut r,cmd,tex)? }
+    layer
+}

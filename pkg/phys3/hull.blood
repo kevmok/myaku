@@ -1,0 +1,333 @@
+// A registered hull is a point-cloud support map plus its closed, oriented
+// boundary. Build that boundary once. Every consumer, including CCD, sees the
+// same input ordering and the same immutable geometry.
+namespace phys3
+
+/// Outward triangle on a registered hull. Indices refer to Hull3D.vertices().
+@derive(Copy)
+pub struct HullFace3D {
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub normal: math.Vec3
+}
+
+@derive(Copy)
+priv struct HullEdge {
+    a: u32
+    b: u32
+}
+
+priv const NO_HULL_FACE: HullFace3D = HullFace3D {
+    a: 0, b: 0, c: 0, normal: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+priv const NO_HULL_EDGE: HullEdge = HullEdge { a: 0, b: 0 }
+
+/// For V <= 32 a triangulated convex surface has at most 2V - 4 faces
+/// and 3V - 6 edges. The large arrays stay out of the collider SoA.
+pub struct Hull3D {
+    priv count: u64
+    priv verts: [math.Vec3; 32]
+    priv face_count: u64 = 0
+    priv faces: [HullFace3D; 60] = [NO_HULL_FACE; 60]
+    priv edge_count: u64 = 0
+    priv edges: [HullEdge; 90] = [NO_HULL_EDGE; 90]
+    priv volume: f32 = 0.0
+    priv centroid: math.Vec3 = math.Vec3.ZERO
+    priv principal: math.Quat = math.Quat.IDENTITY
+    priv inertia: math.Vec3 = math.Vec3.ZERO
+    priv inner: f32 = 0.0
+    priv outer: f32 = 0.0
+}
+
+pub fn Hull3D.vertices(h: Hull3D) -> [math.Vec3] { h.verts[..h.count] }
+pub fn Hull3D.faces(h: Hull3D) -> [HullFace3D] { h.faces[..h.face_count] }
+pub fn Hull3D.volume(h: Hull3D) -> f32 { h.volume }
+pub fn Hull3D.centroid(h: Hull3D) -> math.Vec3 { h.centroid }
+
+/// Volume and full inertia tensor about the supplied local origin, at unit density.
+pub fn Hull3D.mass_properties(h: Hull3D) -> (f32, math.Mat3) {
+    (h.volume, rotate_diagonal_tensor(h.principal.to_mat3(), h.inertia))
+}
+
+pub fn Hull3D.convex(h: Hull3D) -> ConvexShape3D {
+    .Hull { count: h.count.to_u32(), verts: h.verts, convex_radius: 0.0 }
+}
+
+/// Reserve space before registering fragment geometry during a simulation.
+pub fn World3D.reserve_hulls(mut w: World3D, additional: u64) {
+    w.hulls.reserve(additional)
+}
+
+/// Register 4..32 distinct, finite, non-coplanar points in arbitrary order.
+/// The convex envelope is taken in body-local coordinates. For dynamic shards
+/// supply points relative to the center of mass. A rejected input consumes no ID.
+pub fn World3D.register_hull(mut w: World3D, vertices: [math.Vec3]) -> u32 fails { InvalidBody3D } {
+    if vertices.len() < 4 || vertices.len() > MAX_HULL_VERTS || w.hulls.len() >= std.u32.MAX.to_u64() {
+        fail InvalidBody3D { reason: "a solid hull needs 4 to 32 vertices and a free registry slot" }
+    }
+    let .Some(.Hull { count, verts, .. }) = ConvexShape3D.hull(vertices, 0.0) else {
+        fail InvalidBody3D { reason: "hull vertices must be finite" }
+    }
+    let h = Hull3D { count: count.to_u64(), verts }
+    if !build_hull_surface(mut h) || !integrate_hull(mut h) {
+        fail InvalidBody3D { reason: "hull needs distinct vertices enclosing a finite, non-degenerate volume" }
+    }
+    let id = w.hulls.len().to_u32()
+    let hash = hash_u32(w.hull_hash, count)
+    for v in vertices { hash = hash_vec3(hash, v) }
+    w.hull_hash = hash
+    w.hulls.push(move h)
+    id
+}
+
+pub fn World3D.hull(w: World3D, id: u32) -> Option<view Hull3D> {
+    w.hulls.get_view(id.to_u64())
+}
+
+pub fn World3D.hull_count(w: World3D) -> u64 { w.hulls.len() }
+
+/// Resolves a finite convex collider, including a Hull handle owned by this world.
+pub fn World3D.convex_shape(w: World3D, shape: Shape3D) -> Option<ConvexShape3D> {
+    registered_convex(w.hulls, shape)
+}
+
+priv fn registered_convex(hulls: [Hull3D], shape: Shape3D) -> Option<ConvexShape3D> {
+    if shape is .Hull { id } {
+        if id.to_u64() >= hulls.len() { return .None }
+        return .Some(hulls[id.to_u64()].convex())
+    }
+    ConvexShape3D.from_shape(shape)
+}
+
+priv fn hull_delta(h: Hull3D, a: u32, b: u32) -> [f64; 3] {
+    along(wide(h.verts[a.to_u64()]), wide(h.verts[b.to_u64()]), -1.0)
+}
+
+priv fn hull_face_normal(h: Hull3D, a: u32, b: u32, c: u32) -> [f64; 3] {
+    cross3(hull_delta(h, b, a), hull_delta(h, c, a))
+}
+
+priv fn append_hull_face(mut h: Hull3D, a: u32, b: u32, c: u32, inside: [f64; 3]) -> bool {
+    let raw = hull_face_normal(h, a, b, c)
+    let len = dot3(raw, raw).sqrt()
+    if !(len > 0.0) || h.face_count >= h.faces.len() { return false }
+    let n = narrow([raw[0] / len, raw[1] / len, raw[2] / len])
+    let backwards = dot3(raw, along(inside, wide(h.verts[a.to_u64()]), -1.0)) > 0.0
+    h.faces[h.face_count] = if backwards {
+        HullFace3D { a, b: c, c: b, normal: n.neg() }
+    } else {
+        HullFace3D { a, b, c, normal: n }
+    }
+    h.face_count += 1
+    true
+}
+
+// Edges shared by two visible triangles cancel, leaving the directed horizon.
+priv fn hull_horizon_edge(mut h: Hull3D, a: u32, b: u32) -> bool {
+    for i in 0..h.edge_count {
+        if h.edges[i].a == b && h.edges[i].b == a {
+            h.edge_count -= 1
+            h.edges[i] = h.edges[h.edge_count]
+            return true
+        }
+    }
+    if h.edge_count >= h.edges.len() { return false }
+    h.edges[h.edge_count] = HullEdge { a, b }
+    h.edge_count += 1
+    true
+}
+
+// Deterministic incremental convex hull. Use f64 face tests on the original
+// f32 coordinates, retaining the first supporting feature on exact ties.
+priv fn build_hull_surface(mut h: Hull3D) -> bool {
+    let a: u32 = 0
+    let b: u32 = 0
+    let longest = 0.0f64
+    for i in 0..h.count {
+        let v = h.verts[i]
+        for j in 0..i { if h.verts[j] == v { return false } }
+        h.outer = std.f32.max(h.outer, v.length())
+        let e = hull_delta(h, i.to_u32(), a)
+        let d2 = dot3(e, e)
+        if d2 > longest { longest = d2; b = i.to_u32() }
+    }
+    if !(longest > 0.0) || !h.outer.is_finite() { return false }
+    let c: u32 = 0
+    let widest = 0.0f64
+    for i in 0..h.count {
+        let n = hull_face_normal(h, a, b, i.to_u32())
+        let area2 = dot3(n, n)
+        if area2 > widest { widest = area2; c = i.to_u32() }
+    }
+    if widest <= longest * longest * 1e-14 { return false }
+    let normal = hull_face_normal(h, a, b, c)
+    let d: u32 = 0
+    let largest = 0.0f64
+    for i in 0..h.count {
+        let volume = dot3(normal, hull_delta(h, i.to_u32(), a)).abs()
+        if volume > largest { largest = volume; d = i.to_u32() }
+    }
+    if largest * largest <= widest * longest * 1e-14 { return false }
+    let inside: [f64; 3] = [0.0; 3]
+    for i in [a, b, c, d] { inside = along(inside, wide(h.verts[i.to_u64()]), 0.25) }
+    if !append_hull_face(mut h, a, b, c, inside) || !append_hull_face(mut h, a, d, b, inside)
+        || !append_hull_face(mut h, a, c, d, inside) || !append_hull_face(mut h, b, d, c, inside) {
+        return false
+    }
+    let tolerance = longest.sqrt() * 1e-12
+    for i in 0..h.count {
+        let v = i.to_u32()
+        if v == a || v == b || v == c || v == d { continue }
+        h.edge_count = 0
+        let kept: u64 = 0
+        for j in 0..h.face_count {
+            let f = h.faces[j]
+            let n = hull_face_normal(h, f.a, f.b, f.c)
+            if dot3(n, hull_delta(h, v, f.a)) > tolerance * dot3(n, n).sqrt() {
+                if !hull_horizon_edge(mut h, f.a, f.b) || !hull_horizon_edge(mut h, f.b, f.c)
+                    || !hull_horizon_edge(mut h, f.c, f.a) { return false }
+            } else {
+                h.faces[kept] = f
+                kept += 1
+            }
+        }
+        h.face_count = kept
+        for j in 0..h.edge_count {
+            let edge = h.edges[j]
+            if !append_hull_face(mut h, edge.a, edge.b, v, inside) { return false }
+        }
+    }
+    // Check closure and keep unique edges for casts. Internal triangulation
+    // diagonals are harmless for SAT and lie entirely inside a face.
+    h.edge_count = 0
+    for j in 0..h.face_count {
+        let f = h.faces[j]
+        let idx = [f.a, f.b, f.c]
+        for k in 0u64..3 {
+            let start = idx[k]
+            let end = idx[(k + 1) % 3]
+            if start > end { continue }
+            let opposite = for t in h.faces() {
+                if (t.a == end && t.b == start) || (t.b == end && t.c == start) || (t.c == end && t.a == start) {
+                    break true
+                }
+            } else { false }
+            if !opposite || h.edge_count >= h.edges.len() { return false }
+            h.edges[h.edge_count] = HullEdge { a: start, b: end }
+            h.edge_count += 1
+        }
+    }
+    h.edge_count * 2 == h.face_count * 3
+}
+
+// A tetrahedron of volume V and vertices p_i contributes
+// V / 20 * (sum(p_i p_i^T) + sum(p_i) sum(p_i)^T) to the second moment.
+// Split from an interior point to avoid subtracting large signed volumes.
+priv fn integrate_hull(mut h: Hull3D) -> bool {
+    let center: [f64; 3] = [0.0; 3]
+    for v in h.vertices() { center = along(center, wide(v), 1.0 / h.count.to_f64()) }
+    let volume = 0.0f64
+    let first: [f64; 3] = [0.0; 3]
+    let second: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    for f in h.faces() {
+        let a = wide(h.verts[f.a.to_u64()])
+        let b = wide(h.verts[f.b.to_u64()])
+        let c = wide(h.verts[f.c.to_u64()])
+        let n = hull_face_normal(h, f.a, f.b, f.c)
+        let dv = dot3(n, along(a, center, -1.0)) / 6.0
+        if !(dv > 0.0) { return false }
+        volume += dv
+        let sum = along(along(along(center, a, 1.0), b, 1.0), c, 1.0)
+        first = along(first, sum, dv * 0.25)
+        for i in 0u64..3 {
+            for j in 0u64..3 {
+                second[i][j] += dv * (center[i] * center[j] + a[i] * a[j] + b[i] * b[j]
+                    + c[i] * c[j] + sum[i] * sum[j]) / 20.0
+            }
+        }
+    }
+    if !is_positive(volume.to_f32()) { return false }
+    h.volume = volume.to_f32()
+    h.centroid = narrow([first[0] / volume, first[1] / volume, first[2] / volume])
+    let inner = std.f32.MAX
+    for f in h.faces() {
+        inner = std.f32.min(inner, f.normal.dot(h.verts[f.a.to_u64()].sub(h.centroid)))
+    }
+    if !is_positive(inner) { return false }
+    h.inner = inner
+    let tensor: [[f64; 3]; 3] = [
+        [second[1][1] + second[2][2], -second[0][1], -second[0][2]]
+        [-second[0][1], second[0][0] + second[2][2], -second[1][2]]
+        [-second[0][2], -second[1][2], second[0][0] + second[1][1]]
+    ]
+    let (inertia, rotation) = principal_inertia(tensor)
+    if !is_positive(inertia.x) || !is_positive(inertia.y) || !is_positive(inertia.z) { return false }
+    h.inertia = inertia
+    h.principal = rotation
+    true
+}
+
+// Jacobi rotations diagonalize the full symmetric tensor without trigonometry.
+// The existing gyroscopic integrator can then run in the body's principal frame.
+priv fn principal_inertia(tensor: [[f64; 3]; 3]) -> (math.Vec3, math.Quat) {
+    let a = tensor
+    let axes: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    let tolerance = 1e-14 * (a[0][0] + a[1][1] + a[2][2])
+    for _ in 0..10 {
+        let changed = false
+        for i in 0u64..3 {
+            let j = (i + 1) % 3
+            let k = (i + 2) % 3
+            let off = a[i][j]
+            if off.abs() <= tolerance { continue }
+            changed = true
+            let tau = (a[j][j] - a[i][i]) / (2.0 * off)
+            let t = (if tau < 0.0 { -1.0f64 } else { 1.0f64 }) / (tau.abs() + (1.0 + tau * tau).sqrt())
+            let c = 1.0 / (1.0 + t * t).sqrt()
+            let s = t * c
+            a[i][i] -= t * off
+            a[j][j] += t * off
+            a[i][j] = 0.0
+            a[j][i] = 0.0
+            let x = a[k][i]
+            let y = a[k][j]
+            a[i][k] = c * x - s * y
+            a[j][k] = s * x + c * y
+            a[k][i] = a[i][k]
+            a[k][j] = a[j][k]
+            for r in 0u64..3 {
+                let u = axes[i][r]
+                let v = axes[j][r]
+                axes[i][r] = c * u - s * v
+                axes[j][r] = s * u + c * v
+            }
+        }
+        if !changed { break }
+    }
+    let basis = math.Mat3 { x_axis: narrow(axes[0]), y_axis: narrow(axes[1]), z_axis: narrow(axes[2]) }
+    (narrow([a[0][0], a[1][1], a[2][2]]), mat3_to_quat_local(math.Mat3.IDENTITY, basis).canon())
+}
+
+priv fn principal_axes(hulls: [Hull3D], shape: Shape3D) -> math.Quat {
+    if shape is .Hull { id } { hulls[id.to_u64()].principal } else { math.Quat.IDENTITY }
+}
+
+priv fn inertia_in_world(rot: math.Mat3, inv: math.Vec3, axes: math.Quat) -> math.Mat3 {
+    if axes == math.Quat.IDENTITY { return rotate_diagonal_tensor(rot, inv) }
+    let basis = axes.to_mat3()
+    rotate_diagonal_tensor(math.Mat3 {
+        x_axis: rot.mul_vec3(basis.x_axis)
+        y_axis: rot.mul_vec3(basis.y_axis)
+        z_axis: rot.mul_vec3(basis.z_axis)
+    }, inv)
+}
+
+priv fn advance_in_principal_frame(q: math.Quat, spin: math.Vec3, inv: math.Vec3, h: f32, axes: math.Quat)
+    -> (math.Quat, math.Vec3, bool) {
+    if axes == math.Quat.IDENTITY || spin == math.Vec3.ZERO || h <= 0.0 || inv == math.Vec3.ZERO {
+        return advance_orientation_gyro_3d(q, spin, inv, h)
+    }
+    let (next, updated, gyro) = advance_orientation_gyro_3d(canonical_rotation(q.mul(axes)), spin, inv, h)
+    (canonical_rotation(next.mul(axes.conjugate())), updated, gyro)
+}

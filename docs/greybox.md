@@ -84,6 +84,10 @@ up to 512 bodies.
 | `carve` | Smooth a stroke into the heightfield. Negative depth raises it. |
 | `scatter` | Place rocks, trees or grass using a seed and minimum spacing. |
 
+### Use the geometry library
+
+Add `Dep { name: "greybox", source: .Path { path: "../greybox" } }` to a sibling package. Its authoring parameters support `std.Json` and `std.JsonSchema`. A host can decode a recipe with `std.json.decode<greybox.CsgParams>(text)?` or inspect `greybox.CsgParams.json_schema()`.
+
 ## Check a level
 
 Run these commands from the project root.
