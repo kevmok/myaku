@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Package portable macOS Apple Silicon distribution artifacts for Myaku:
-#   1. myaku-v<VER>-macos-arm64.tar.gz   (CLI + MCP server + libSDL3 + starter pack + SKILL.md)
+#   1. myaku-v<VER>-macos-arm64.tar.gz   (CLI + MCP server + myaku-studio + libSDL3 + starter pack + SKILL.md)
 #   2. myaku-v<VER>-macos-arm64.mcpb     (One-click Claude Desktop binary extension, Manifest 0.3)
 #   3. install.sh                        (SHA-256 verified macOS one-line installer)
 #   4. SHA256SUMS.txt                    (Checksums for release archives)
@@ -8,10 +8,10 @@ set -euo pipefail
 export PATH="$HOME/.blood/bin:$PATH"
 export LC_ALL=C
 
-usage() { echo "usage: tools/package_dist.sh [--version 0.1.0] [--out DIR] [--verify]"; }
+usage() { echo "usage: tools/package_dist.sh [--version 0.2.0] [--out DIR] [--verify]"; }
 die() { echo "package_dist: $*" >&2; exit 1; }
 
-version="0.1.0"
+version="0.2.0"
 out=""
 verify=false
 while (($#)); do
@@ -48,38 +48,47 @@ trap 'rm -rf "$scratch"' EXIT
 sdl="libSDL3.0.dylib"
 link="@executable_path/$sdl"
 
-echo "Building portable release myaku binary (apps/lab)..."
+echo "Building portable release myaku (apps/lab) and myaku-studio (apps/studio)..."
 mkdir -p "$scratch/bin"
 myaku_bin="$scratch/bin/myaku"
+studio_bin="$scratch/bin/myaku-studio"
 blood build --release apps/lab -o "$myaku_bin"
+blood build --release apps/studio -o "$studio_bin"
 
 original=$(otool -L "$myaku_bin" | awk '/\/libSDL3[.]0[.]dylib / {print $1}')
 [[ "$original" == /* && -f "$original" ]] || die "cannot locate linked SDL3 ($original)"
 cp "$original" "$scratch/bin/$sdl"
 chmod u+w "$scratch/bin/$sdl"
 install_name_tool -id "$link" "$scratch/bin/$sdl"
-install_name_tool -change "$original" "$link" "$myaku_bin"
-for binary in "$scratch/bin/$sdl" "$myaku_bin"; do
+for binary in "$myaku_bin" "$studio_bin"; do
+    install_name_tool -change "$original" "$link" "$binary"
+done
+for binary in "$scratch/bin/$sdl" "$myaku_bin" "$studio_bin"; do
     codesign --force --sign - "$binary"
     codesign --verify --strict "$binary"
 done
 
-otool -L "$myaku_bin" | tail -n +2 > "$scratch/links"
-grep -Fq "$link " "$scratch/links" || die "missing bundled SDL3 link"
-if grep -E '/opt/homebrew|/usr/local' "$scratch/links"; then
-    die "nonportable Homebrew/usr-local dependency in myaku binary"
-fi
+for binary in "$myaku_bin" "$studio_bin"; do
+    otool -L "$binary" | tail -n +2 > "$scratch/links"
+    grep -Fq "$link " "$scratch/links" || die "missing bundled SDL3 link in $binary"
+    if grep -E '/opt/homebrew|/usr/local' "$scratch/links"; then
+        die "nonportable Homebrew/usr-local dependency in $binary"
+    fi
+done
 
 ver_out=$("$myaku_bin" --version)
 [[ "$ver_out" == "myaku $version" ]] || die "expected 'myaku $version', got '$ver_out'"
+studio_ver_out=$("$studio_bin" --version)
+[[ "$studio_ver_out" == "myaku-studio $version" ]] || die "expected 'myaku-studio $version', got '$studio_ver_out'"
+"$studio_bin" --help >/dev/null || die "myaku-studio --help failed"
 
 # Assemble self-contained starter workspace (2D + 3D scenes, prefabs, models, font, locales).
 starter="$scratch/starter"
 mkdir -p "$starter/scenes" "$starter/prefabs" "$starter/assets/fonts" "$starter/assets/models" "$starter/locales"
-cat > "$starter/game.json" <<'GAMEJSON'
+cat > "$starter/game.json" <<GAMEJSON
 {
   "name": "Myaku Starter",
-  "version": "0.1.0",
+  "version": "$version",
   "tick_rate": 60,
   "window_width": 1280,
   "window_height": 720,
@@ -115,23 +124,25 @@ Start with `search({ query: "load scene" })` or load a scene directly in Lua:
 STARTER_AGENTS
 
 # ---------------------------------------------------------------------------
-# Artifact 1: CLI + MCP macOS arm64 tarball
+# Artifact 1: CLI + MCP + Studio macOS arm64 tarball
 # ---------------------------------------------------------------------------
 tar_stage="$scratch/tarball/myaku"
 mkdir -p "$tar_stage/bin" "$tar_stage/skills/myaku-game"
-cp -p "$myaku_bin" "$scratch/bin/$sdl" "$tar_stage/bin/"
+cp -p "$myaku_bin" "$studio_bin" "$scratch/bin/$sdl" "$tar_stage/bin/"
 cp -R "$starter" "$tar_stage/starter"
 cp "$root/skills/myaku-game/SKILL.md" "$tar_stage/skills/myaku-game/SKILL.md"
 cp "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$tar_stage/"
 cat > "$tar_stage/README.txt" <<README
 Myaku v$version (macOS Apple Silicon)
 
-Keep bin/myaku and bin/libSDL3.0.dylib together.
+Keep bin/myaku, bin/myaku-studio, and bin/libSDL3.0.dylib together.
 
 Quickstart:
   ./bin/myaku --version
   ./bin/myaku mcp --stdio --workspace ./starter --allow-writes
   ./bin/myaku dev ./starter --mcp-http --allow-writes
+  ./bin/myaku-studio --mode scene --scene ./starter/scenes/sandbox3d.json --mcp-http 127.0.0.1:7788 --token-file /tmp/myaku-studio.token
+  ./bin/myaku-studio --mode workbench --model ./starter/assets/models/hero_explorer.glb
   ./bin/myaku mcp --print-client-config claude --allow-writes
 
 Full guide: https://github.com/kevmok/myaku
@@ -239,11 +250,15 @@ if $verify; then
     test_home="$scratch/test_install_home"
     MYAKU_HOME="$test_home" MYAKU_VERSION="v$version" MYAKU_ARCHIVE_DIR="$out" MYAKU_NO_PATH=1 sh "$out/install.sh"
     [[ "$("$test_home/bin/myaku" --version)" == "myaku $version" ]] || die "installed myaku --version mismatch"
+    [[ "$("$test_home/bin/myaku-studio" --version)" == "myaku-studio $version" ]] || die "installed myaku-studio --version mismatch"
+    "$test_home/bin/myaku-studio" --help >/dev/null || die "installed myaku-studio --help failed"
 
-    # 2. Verify symlink dyld @executable_path resolution.
+    # 2. Verify symlink dyld @executable_path resolution for both binaries.
     mkdir -p "$scratch/symlink_bin"
     ln -sf "$test_home/bin/myaku" "$scratch/symlink_bin/myaku"
+    ln -sf "$test_home/bin/myaku-studio" "$scratch/symlink_bin/myaku-studio"
     [[ "$("$scratch/symlink_bin/myaku" --version)" == "myaku $version" ]] || die "symlinked myaku failed"
+    [[ "$("$scratch/symlink_bin/myaku-studio" --version)" == "myaku-studio $version" ]] || die "symlinked myaku-studio failed"
 
     # 3. Verify .mcpb unzip, manifest.json validity, empty workspace auto-seeding,
     #    Code Mode MCP initialize -> tools/list -> execute + real Apple Metal render_shot!
@@ -276,7 +291,7 @@ reqs = [
     {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": "2025-11-25",
         "capabilities": {},
-        "clientInfo": {"name": "mcpb-verify", "version": "0.1.0"}
+        "clientInfo": {"name": "mcpb-verify", "version": "0.2.0"}
     }},
     {"jsonrpc": "2.0", "method": "notifications/initialized"},
     {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},

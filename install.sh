@@ -5,13 +5,13 @@
 #
 # Environment overrides:
 #   MYAKU_HOME        Install directory (default: $HOME/.myaku)
-#   MYAKU_VERSION     Release tag to install, e.g. v0.1.0 (default: v0.1.0)
+#   MYAKU_VERSION     Release tag to install, e.g. v0.2.0 (default: v0.2.0)
 #   MYAKU_ARCHIVE_DIR Local directory holding release tarballs + SHA256SUMS.txt (for offline tests)
 #   MYAKU_NO_PATH     Set to 1 to skip editing shell rc files
 set -eu
 
 REPO="kevmok/myaku"
-VERSION="${MYAKU_VERSION:-v0.1.0}"
+VERSION="${MYAKU_VERSION:-v0.2.0}"
 INSTALL_DIR="${MYAKU_HOME:-$HOME/.myaku}"
 
 say() { printf '%s\n' "$*"; }
@@ -82,7 +82,7 @@ for doc in LICENSE THIRD_PARTY_NOTICES.md README.txt; do
 done
 rm -rf "$INSTALL_DIR/.staging"
 
-# Symlink into /opt/homebrew/bin when writable so GUI apps and shells find `myaku` immediately.
+# Symlink into /opt/homebrew/bin when writable so GUI apps and shells find `myaku` and `myaku-studio` immediately.
 LINKED_GLOBAL=""
 if [ "${MYAKU_NO_PATH:-0}" != "1" ]; then
   for dir in /opt/homebrew/bin /usr/local/bin; do
@@ -90,6 +90,10 @@ if [ "${MYAKU_NO_PATH:-0}" != "1" ]; then
       if [ ! -e "$dir/myaku" ] || [ -L "$dir/myaku" ]; then
         ln -sf "$INSTALL_DIR/bin/myaku" "$dir/myaku"
         LINKED_GLOBAL="$dir/myaku"
+        if [ -x "$INSTALL_DIR/bin/myaku-studio" ] && { [ ! -e "$dir/myaku-studio" ] || [ -L "$dir/myaku-studio" ]; }; then
+          ln -sf "$INSTALL_DIR/bin/myaku-studio" "$dir/myaku-studio"
+          LINKED_GLOBAL="$dir/myaku, $dir/myaku-studio"
+        fi
         break
       fi
     fi
@@ -120,5 +124,8 @@ say "  Codex:        codex mcp add myaku -- \"$INSTALL_DIR/bin/myaku\" mcp --all
 say "  Cursor:       \"$INSTALL_DIR/bin/myaku\" mcp --print-client-config cursor --allow-writes"
 say "  VS Code:      \"$INSTALL_DIR/bin/myaku\" mcp --print-client-config vscode --allow-writes"
 say "  Live window:  \"$INSTALL_DIR/bin/myaku\" dev \"$INSTALL_DIR/starter\" --mcp-http --allow-writes"
+if [ -x "$INSTALL_DIR/bin/myaku-studio" ]; then
+  say "  Myaku Studio: \"$INSTALL_DIR/bin/myaku-studio\" --mode scene --scene \"$INSTALL_DIR/starter/scenes/sandbox3d.json\" --mcp-http 127.0.0.1:7788 --token-file /tmp/myaku-studio.token"
+fi
 say ""
 say "Open a new terminal (or run: export PATH=\"$INSTALL_DIR/bin:\$PATH\") and run: myaku --version"
