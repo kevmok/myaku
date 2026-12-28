@@ -42,6 +42,22 @@ Most engines treat pixels as their only output, forcing engineers and AI agents 
 
 ---
 
+## Try the v0.3.5 showcases from source
+
+Follow two knights through a verified dungeon in **Lantern Crypt**, walk from a rain-soaked pier into shelter in **Outpost**, or cut the link between two local UDP clients. The [play and verification guide](docs/playable-showcases.md) includes controls, recording commands and reproducible checks for saves, audio, accessibility and network recovery.
+
+Run these commands from this checkout after installing the [build prerequisites](#prerequisites).
+
+```sh
+mkdir -p .myaku/bin
+blood build --release apps/lab -o .myaku/bin/myaku
+.myaku/bin/myaku crypt --seed 3 --route --tour --lag 120ms
+.myaku/bin/myaku outpost --tour --preset captions
+.myaku/bin/myaku net play --clients 2 --lag 120ms
+```
+
+Omit `--tour` to take control. Use `crypt --atlas` to browse seeds and watch the physical replay. These commands use the lab built from source. The downloadable release below remains v0.3.0.
+
 ## What's New in `v0.3.0`
 
 - **Out-of-the-Box Locomotion &amp; State Machines:** Zero-mocap V2 procedural bipedal gait (spring-mass flight, heel-kick recovery, soft IK, 9 moods, `2.46 µs/char`), `pkg/fsm` `clz`-LCA hierarchical statecharts (`0.06 ms` / 1,000 FSMs, Mermaid/DOT export, 11-check static linter), and Hybrid `LocomotionFsm` + **128-joint GPU skinning** with Quaternius UAL1 / KayKit CC0 retargeting.
@@ -232,6 +248,7 @@ Myaku is **pre-1.0** and intentionally narrow. It is probably **not** the right 
 ## Architecture &amp; Docs
 
 - [**`docs/cheatsheet.md`**](docs/cheatsheet.md) — One-page CLI, 56-op MCP, and `pkg/` developer reference
+- [Playable showcases](docs/playable-showcases.md) — Lantern Crypt, Outpost, network play and QA
 - [`docs/architecture.md`](docs/architecture.md) — Engine architecture, subsystems, and invariant blueprint
 - [`skills/myaku-game/SKILL.md`](skills/myaku-game/SKILL.md) — Agent skill guide for Code Mode MCP &amp; CLI workflows
 - [`AGENTS.md`](AGENTS.md) — Engineering constraints and invariants

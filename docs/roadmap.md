@@ -88,13 +88,24 @@ Surgical P0 bug fixes and wiring gaps audited directly against `v0.3.0`:
 
 ## `v0.3.5` — Audio, Game UI, Decision AI, Verifiable PCG, Narrative/Saves & Net DX (`SYN-4`)
 
-*Recommended execution: dedicated T3 orchestrator thread using `SYN-4-audio-ui-ai-release.md`.*
+**Integrated in the v0.3.5 source branch.** The [play and verification guide](playable-showcases.md) covers the two scenes, route browser, network lab and automated QA. Use Blood 0.0.25. This milestone leaves public distribution and platform signing to v0.4.0.
+
+| Check | Reproducible result on macOS arm64 |
+| --- | --- |
+| [Lantern Crypt](playable-showcases.md#check-a-mid-dialogue-save) | A save with the choice pending at tick 1,247 resumes to byte-identical MSAV at tick 1,533. |
+| [Decision AI](decision-ai.md) | Three guardians share a two-token budget. In the drill, changing only HP to 0.2 changes the tick 10 decision from melee to retreat. |
+| [Dungeon generation](pcg.md) | Seeds 0–9,999 pass all three gates. Corpus hash `16689796727935703985`. |
+| [Handheld preflight](controls-accessibility.md#handheld-audit) | 24 accessibility views and 132 playable menus at 1280×800. Hardware checks and Valve certification remain separate. |
+| [Network play](net-play.md) | The 600-tick partition and reconnect recording matches the memory reference. The 96-entity fixtures measure 8.25 B per 2D update and 13.25 B per 3D update, excluding the shared header. |
+| [Automated QA](automated-qa.md) | A 216,000-tick soak agrees with a restored twin for every remaining tick. A planted failure shrinks from 338 ticks to 36 and disappears with injection disabled. |
+
+### Implemented systems
 
 - **Procedural Audio, Acoustics & HDR Mix (`pkg/audio/`):** Zero-asset foley/retro synth (`TptSvf`, `ShuffleBag8`, 20-clip footsteps, `ScrapeSynth`, wind/rain/fire/creak, `SfxrParams`), sparse 6/8-ray 10–15 Hz occlusion + 64 KB `HadamardFdn4` Eyring reverb, authored HDR loudness window (`hdr.blood`, `-24 LUFS` cook normalization) + bus snapshots (`normal`, `underwater`, `pause_menu`, `low_health`), declarative `MusicGraph` JSON + sample-accurate `BeatHook` cursors + `BeatAutocalibration`.
 - **Juicy UI, Action Input & Accessibility (`pkg/gameui/`, `pkg/core/`, `pkg/platform/`, `pkg/draw/`):** Clay zero-clone `child_pool` + `Grow` layout, Fleury `UiAnimCache` driven by Holden half-life springs, 2D spatial gamepad navigation (cone + edge + W3C overlap + DAS/ARR), brace rich text (`{wave}`, 30 Hz `{shake}`, `{glyph:action}`), behind-camera-safe world waypoints; tick-quantized `TriggerKind`, priority `ContextStack`, 9-tick `InputBuffer`, auto-glyph swapping (`0.50` gate), 8-channel `HapticMixer` (rollback-deduped + focus-loss stop), multi-seat hold-to-join co-op; `core.AccessibilitySettings` + Machado linear-RGB CVD simulation / Fidaner Daltonization + occurrence-deduped closed captions + 360° sound radar + `UiAuditOptions.steam_deck()`.
 - **Decision AI & Verifiable PCG (`pkg/ai/`, `pkg/pcg/`):** Attack-Token Coordinator + Q16 `TacticalGrid` influence maps + 256-entry Q16 LUT IAUS + closure-free `BtTree` + explicit-stack forward HTN + 3-stage perception + `myaku ai why --counterfactual`; Dormans lock-and-key mission DAG + Quilez biomes + Spelunky critical-path rooms + 64-bit Bitset AC-3 WFC with Tarjan articulation-point path constraint + trig-free Bridson scatter + 3-level `myaku pcg verify` solvability gate.
 - **Narrative, Quests, Sequencer & Crash-Safe Saves (`pkg/narrative/`, `pkg/quest/`, `pkg/sequencer/`, `pkg/save/`):** Ruskin specificity-bucketed barks, flat bytecode dialogue VM (`i18n` `LineKeyId`s), event-sourced out-of-order-safe Quest DAG, `24,000` ticks/s rational timeline sequencer (`1 tick == 2 samples @ 48 kHz`), and chunked atomic `MSAV` saves (`.tmp` → `F_FULLFSYNC` → `.bak` → `rename` → parent `dir_fd` `fsync`).
-- **Effortless Multiplayer DX & Automated QA (`pkg/net/`, `pkg/lab/`):** Live `FaultyTransport<T>` + 1-click `myaku net play --clients 2 --lag 120ms`, declarative `NetSchema` + SoA `dirty_mask` + 32-bit Smallest-Three delta bitpacking (`59 B → 8–16 B/entity`), `ClockNudge`, `CoopTopology`, plus 4-channel state-novelty playtest fuzzing & Zeller `ddmin` tape shrinking.
+- **Effortless Multiplayer DX & Automated QA (`pkg/net/`, `pkg/lab/`):** Live `FaultyTransport` over the `NetTransport` service + 1-click `myaku net play --clients 2 --lag 120ms`, declarative `NetSchema` + SoA `dirty_mask` + 32-bit Smallest-Three delta bitpacking (`59 B → 8–16 B/entity`), `ClockNudge`, `CoopTopology`, plus 4-channel state-novelty playtest fuzzing & Zeller `ddmin` tape shrinking.
 
 ---
 
