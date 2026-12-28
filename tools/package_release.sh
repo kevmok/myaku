@@ -87,27 +87,30 @@ fi
 if grep -E 'myaku-studio-contract/|NeutralStudio|ModelWorkbench|ui metal:|blood_ui_|ui_app|studio_app|studio_bloodui|studio_sdl_gameui' "$scratch/strings"; then
     die "Studio or Blood UI strings in shipping executable"
 fi
+if grep -E 'myaku\.plugin\.abi@|myaku\.ext\.|__myaku_extensions' "$scratch/strings"; then
+    die "local plugin host in shipping executable"
+fi
 if awk '{print $1}' "$scratch/links" | grep -Fvx -e "$link" -e /usr/lib/libSystem.B.dylib; then
     die "unexpected linked library in shipping executable"
 fi
 nm "$player_symbols" > "$scratch/symbols"
-grep -Eq '_blood\$player_player\.main\$' "$scratch/symbols" ||
+grep -Eq '_blood[$]player_player\.main[$]' "$scratch/symbols" ||
     die "missing expected player symbol in --symbols build (nm gate would be vacuous)"
-if grep -E '_blood\$(codemode|myaku_mcp|mcp([._]stdio)?|lua|jsonrpc|http)_' "$scratch/symbols"; then
-    die "MCP/CodeMode/Lua/HTTP symbols in shipping executable"
+if grep -E '_blood[$](plugin|codemode|myaku_mcp|mcp([._]stdio)?|lua|jsonrpc|http)_' "$scratch/symbols"; then
+    die "plugin/MCP/CodeMode/Lua/HTTP symbols in shipping executable"
 fi
 nm "$player" > "$scratch/shipped-symbols"
 if grep -E '_blood_(ui|mac)_' "$scratch/shipped-symbols" "$scratch/symbols"; then
     die "Blood UI native host in shipping executable"
 fi
 # ui.authority, ui.tokens and ui.doc are allowed: gameui depends on them.
-if grep -E '_blood\$(studio[a-z0-9_]*|ui|ui[._](app|engine|desktop|handoff|inbox|render_plan|terminal|web|smoke|kit|motion|canvas)[a-z0-9_.]*)_' "$scratch/symbols"; then
+if grep -E '_blood[$](studio[a-z0-9_]*|ui|ui[._](app|engine|desktop|handoff|inbox|render_plan|terminal|web|smoke|kit|motion|canvas)[a-z0-9_.]*)_' "$scratch/symbols"; then
     die "Studio or Blood UI symbols in shipping executable"
 fi
 # Catches a dependency even when dead code removal hides its symbols.
 blood pkg why ui.authority > "$scratch/why" 2>&1 || die "dependency query failed"
 grep -Eq '^ *player -> gameui -> ui\.authority$' "$scratch/why" || die "dependency gate would be vacuous"
-for dep in studio studio_app studio_bloodui studio_sdl_gameui ui ui.app; do
+for dep in plugin studio studio_app studio_bloodui studio_sdl_gameui ui ui.app; do
     blood pkg why "$dep" > "$scratch/why" 2>&1 || true
     if grep -E '^ *player -> ' "$scratch/why"; then die "player depends on $dep"; fi
 done
