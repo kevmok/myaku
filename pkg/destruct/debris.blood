@@ -1,0 +1,286 @@
+// A physics host submits a fresh speed sample after its solver step. The pool
+// owns admission, collider lifetime and visual fade, never solver handles.
+namespace destruct
+
+@derive(Copy, Eq, Show)
+pub struct DebrisBudget {
+    pub max_slots: u32 = 256
+    /// Counts enabled colliders, including settling bodies. Zero routes all
+    /// fragments to the granular/particle sink.
+    pub max_active: u32 = 128
+    pub min_volume: f32 = 0.001
+    pub settle_ticks: u32 = 90
+    pub fade_ticks: u32 = 24
+    pub linear_threshold: f32 = 0.05
+    pub angular_threshold: f32 = 0.1
+    pub max_breaks_per_tick: u32 = 64
+}
+
+@derive(Copy, Eq, Show)
+pub enum DebrisState {
+    Active
+    Settling
+    Shrinking
+    Free
+}
+
+@derive(Copy, Eq, Show)
+pub struct DebrisHandle {
+    pub slot: u32
+    pub generation: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct DebrisSlot {
+    pub handle: DebrisHandle
+    pub shard: u32
+    pub state: DebrisState
+    pub collider_enabled: bool
+    pub scale: f32
+}
+
+@derive(Copy, Eq, Show)
+pub enum DebrisAdmission {
+    Admitted { handle: DebrisHandle, evicted: Option<DebrisSlot> }
+    Granular
+}
+
+@derive(Copy, Eq, Show)
+pub struct DebrisTransition {
+    pub handle: DebrisHandle
+    pub shard: u32
+    pub from: DebrisState
+    pub to: DebrisState
+}
+
+@derive(Copy, std.SoA)
+priv struct DebrisRow {
+    shard: u32 = 0
+    generation: u64 = 0
+    state: DebrisState = .Free
+    ticks: u32 = 0
+    quiet: bool = false
+}
+
+pub struct DebrisPool {
+    priv budget: DebrisBudget
+    priv rows: DebrisRow.SoA
+    priv cursor: u64 = 0
+    priv issued: u64 = 0
+    priv colliders: u32 = 0
+    priv live: u32 = 0
+    priv evictions: u64 = 0
+    priv changes: Vec<DebrisTransition>
+}
+
+pub fn DebrisPool.new(budget: DebrisBudget) -> DebrisPool fails { DestructionError } {
+    let n = budget.max_slots.to_u64()
+    if n == 0 || n > MAX_SUPPORT_NODES || budget.max_active > budget.max_slots
+        || budget.settle_ticks == 0 || budget.fade_ticks == 0
+        || budget.max_breaks_per_tick == 0 || budget.max_breaks_per_tick.to_u64() > MAX_SUPPORT_BONDS + MAX_SUPPORT_NODES
+        || !budget.min_volume.is_finite() || budget.min_volume < 0.0
+        || !(budget.linear_threshold >= 0.0 && budget.linear_threshold <= 1000000.0)
+        || !(budget.angular_threshold >= 0.0 && budget.angular_threshold <= 1000000.0) {
+        fail .BadConfig
+    }
+    let rows = DebrisRow.SoA.with_capacity(n)
+    for _ in 0..n { rows.push(DebrisRow {}) }
+    DebrisPool { budget, rows, changes: Vec.with_capacity<DebrisTransition>(n) }
+}
+
+pub fn DebrisPool.budget(p: DebrisPool) -> DebrisBudget { p.budget }
+pub fn DebrisPool.live_count(p: DebrisPool) -> u32 { p.live }
+pub fn DebrisPool.collider_count(p: DebrisPool) -> u32 { p.colliders }
+pub fn DebrisPool.eviction_count(p: DebrisPool) -> u64 { p.evictions }
+pub fn DebrisPool.changes(p: DebrisPool) -> [DebrisTransition] { p.changes.view_of() }
+
+priv fn collider_enabled(state: DebrisState) -> bool {
+    state == .Active || state == .Settling
+}
+
+pub fn DebrisPool.slot(p: DebrisPool, index: u64) -> Option<DebrisSlot> {
+    if index >= p.rows.len() { return .None }
+    let r = p.rows.view_of()
+    let state = r.state[index]
+    let scale: f32 = match state {
+        .Free => 0.0
+        .Shrinking => (p.budget.fade_ticks - r.ticks[index]).to_f32() / p.budget.fade_ticks.to_f32()
+        _ => 1.0
+    }
+    .Some(DebrisSlot {
+        handle: DebrisHandle { slot: index.to_u32(), generation: r.generation[index] }
+        shard: r.shard[index], state, collider_enabled: collider_enabled(state), scale
+    })
+}
+
+pub fn DebrisPool.lookup(p: DebrisPool, handle: DebrisHandle) -> Option<DebrisSlot> {
+    let slot = p.slot(handle.slot.to_u64())?
+    if slot.state == .Free || slot.handle != handle { return .None }
+    .Some(slot)
+}
+
+priv fn eviction_rank(state: DebrisState) -> u8 {
+    match state {
+        .Free => 0
+        .Shrinking => 1
+        .Settling => 2
+        .Active => 3
+    }
+}
+
+// Once the collider cap is hit, only another collider can make room. Otherwise
+// use ring order for free slots, then oldest sleeping rubble, then oldest awake.
+priv fn admission_slot(p: DebrisPool, shard: u32) -> u64 fails { DestructionError } {
+    let r = p.rows.view_of()
+    let n = p.rows.len()
+    let best = n
+    let best_rank: u8 = 4
+    for step in 0..n {
+        let i = (p.cursor + step) % n
+        if r.shard[i] == shard { fail .DuplicateId }
+        if p.colliders == p.budget.max_active && !collider_enabled(r.state[i]) { continue }
+        let rank = eviction_rank(r.state[i])
+        if rank < best_rank || (rank == best_rank && rank > 0 && r.generation[i] < r.generation[best]) {
+            best = i
+            best_rank = rank
+        }
+    }
+    if best == n { fail .Exhausted }
+    best
+}
+
+/// Consume the evicted handle before creating a body for the replacement.
+/// Tiny fragments never claim a slot or evict an existing collider.
+@budget(max_heap_allocs: 0)
+pub fn DebrisPool.acquire(mut p: DebrisPool, shard: u32, volume: f32) -> DebrisAdmission fails { DestructionError } {
+    if shard == 0 || !valid_positive(volume) { fail .BadShard }
+    if p.budget.max_active == 0 || volume < p.budget.min_volume { return .Granular }
+    if p.issued == std.u64.MAX { fail .Exhausted }
+    let i = admission_slot(p, shard)?
+    let .Some(old) = p.slot(i) else { fail .Exhausted }
+    let evicted: Option<DebrisSlot> = if old.state == .Free { .None } else { .Some(old) }
+    if old.state == .Free { p.live += 1 } else { p.evictions += 1 }
+    if !old.collider_enabled { p.colliders += 1 }
+    p.issued += 1
+    p.cursor = (i + 1) % p.rows.len()
+    let r = p.rows.view_of_mut()
+    r.shard[i] = shard
+    r.generation[i] = p.issued
+    r.state[i] = .Active
+    r.ticks[i] = 0
+    r.quiet[i] = false
+    .Admitted { handle: DebrisHandle { slot: i.to_u32(), generation: p.issued }, evicted }
+}
+
+priv fn observe_motion(mut p: DebrisPool, handle: DebrisHandle, v2: f32, w2: f32) fails { DestructionError } {
+    let .Some(slot) = p.lookup(handle) else { fail .StaleHandle }
+    if !slot.collider_enabled { fail .Inactive }
+    if !v2.is_finite() || !w2.is_finite() { fail .BadInput }
+    let linear = p.budget.linear_threshold
+    let angular = p.budget.angular_threshold
+    let r = p.rows.view_of_mut()
+    r.quiet[handle.slot.to_u64()] = v2 <= linear * linear && w2 <= angular * angular
+}
+
+pub fn DebrisPool.observe_2d(mut p: DebrisPool, handle: DebrisHandle,
+    velocity: math.Vec2, angular: f32) fails { DestructionError } {
+    observe_motion(mut p, handle, velocity.x * velocity.x + velocity.y * velocity.y, angular * angular)?
+}
+
+pub fn DebrisPool.observe_3d(mut p: DebrisPool, handle: DebrisHandle,
+    velocity: math.Vec3, angular: math.Vec3) fails { DestructionError } {
+    observe_motion(mut p, handle, velocity.dot(velocity), angular.dot(angular))?
+}
+
+/// Missing samples interrupt the consecutive quiet interval. On the very tick
+/// settling completes the collider is gone, although scale is still 1.
+@budget(max_heap_allocs: 0)
+pub fn DebrisPool.tick_lifecycle(mut p: DebrisPool) {
+    p.changes.clear()
+    let n = p.rows.len()
+    let r = p.rows.view_of_mut()
+    for i in 0..n {
+        let from = r.state[i]
+        let shard = r.shard[i]
+        match from {
+            .Free => continue
+            .Active | .Settling => {
+                if r.quiet[i] {
+                    r.ticks[i] += 1
+                    r.state[i] = .Settling
+                    if r.ticks[i] == p.budget.settle_ticks {
+                        r.state[i] = .Shrinking
+                        r.ticks[i] = 0
+                        p.colliders -= 1
+                    }
+                } else {
+                    r.state[i] = .Active
+                    r.ticks[i] = 0
+                }
+                r.quiet[i] = false
+            }
+            .Shrinking => {
+                r.ticks[i] += 1
+                if r.ticks[i] == p.budget.fade_ticks {
+                    r.state[i] = .Free
+                    r.ticks[i] = 0
+                    r.shard[i] = 0
+                    p.live -= 1
+                }
+            }
+        }
+        if from != r.state[i] {
+            p.changes.push(DebrisTransition {
+                handle: DebrisHandle { slot: i.to_u32(), generation: r.generation[i] }
+                shard, from, to: r.state[i]
+            })
+        }
+    }
+}
+
+pub fn DebrisPool.clone_checkpoint(p: DebrisPool) -> DebrisPool {
+    // Rebuild writable columns. In Blood 0.0.25 the VM traps on the first
+    // view_of_mut() of a derived SoA clone during rollback.
+    let rows = DebrisRow.SoA.with_capacity(p.rows.len())
+    let r = p.rows.view_of()
+    for i in 0..p.rows.len() {
+        rows.push(DebrisRow {
+            shard: r.shard[i], generation: r.generation[i], state: r.state[i]
+            ticks: r.ticks[i], quiet: r.quiet[i]
+        })
+    }
+    DebrisPool {
+        budget: p.budget, rows, cursor: p.cursor, issued: p.issued
+        colliders: p.colliders, live: p.live, evictions: p.evictions
+        changes: Vec.with_capacity<DebrisTransition>(p.rows.len())
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DebrisPool.hash_into(p: DebrisPool, h: u64) -> u64 {
+    let b = p.budget
+    let v = core.fnv1a_u32(h, b.max_slots)
+    v = core.fnv1a_u32(v, b.max_active)
+    v = core.fnv1a_f32(v, b.min_volume)
+    v = core.fnv1a_u32(v, b.settle_ticks)
+    v = core.fnv1a_u32(v, b.fade_ticks)
+    v = core.fnv1a_f32(v, b.linear_threshold)
+    v = core.fnv1a_f32(v, b.angular_threshold)
+    v = core.fnv1a_u32(v, b.max_breaks_per_tick)
+    v = core.fnv1a_u64(v, p.cursor)
+    v = core.fnv1a_u64(v, p.issued)
+    v = core.fnv1a_u32(v, p.colliders)
+    v = core.fnv1a_u32(v, p.live)
+    v = core.fnv1a_u64(v, p.evictions)
+    let r = p.rows.view_of()
+    for i in 0..p.rows.len() {
+        v = core.fnv1a_u32(v, r.shard[i])
+        v = core.fnv1a_u64(v, r.generation[i])
+        v = core.fnv1a_u8(v, eviction_rank(r.state[i]))
+        v = core.fnv1a_u32(v, r.ticks[i])
+        v = core.fnv1a_bool(v, r.quiet[i])
+    }
+    v
+}
+
+pub fn DebrisPool.state_hash(p: DebrisPool) -> u64 { p.hash_into(core.FNV1A_OFFSET_BASIS) }
