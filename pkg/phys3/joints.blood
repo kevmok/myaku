@@ -126,6 +126,9 @@ pub struct HingeJoint3D {
     pub frame_a: JointFrame3D = JointFrame3D {}
     pub frame_b: JointFrame3D = JointFrame3D {}
     pub angle: JointRange = JointRange {}
+    /// Keep both stop rows available to react to motor and contact impulses
+    /// generated during the solve, including when a limp knee rests at a stop.
+    pub speculative_limits: bool = false
     pub motor: Motor3D = Motor3D {}
     pub breakable: BreakRule3D = BreakRule3D {}
     pub collide_connected: bool = false
@@ -917,6 +920,31 @@ priv fn swing_drives(st: SwingTwistJoint3D, sy: f32, sz: f32) -> (Motor3D, Motor
     (y, z)
 }
 
+/// Gradients of (swing Y, swing Z, twist) with respect to relative angular
+/// velocity in A. The swung X axis lies in the fixed Y/Z plane at
+/// a 90-degree swing. Inverting the swing exponential map avoids that loss of
+/// control, e.g. when a shoulder must come back down from above the head.
+priv fn swing_drive_axes(q: math.Quat, sy: f32, sz: f32) -> (math.Vec3, math.Vec3, math.Vec3) {
+    let length_sq = q.y * q.y + q.z * q.z
+    if length_sq < 1e-12 { return (math.Vec3.Y, math.Vec3.Z, math.Vec3.X) }
+    let length = length_sq.sqrt()
+    let tangent = math.Vec3 { y: q.z / length, z: -q.y / length }
+    let theta = (sy * sy + sz * sz).sqrt()
+    // The swing cone is bounded at 2.95 rad. An initially out-of-cone joint
+    // may be arbitrarily close to pi before the first projection.
+    let w = std.f32.max(q.w, 0.08)
+    let theta_cot = theta * (1.0 - 2.0 * length_sq) / (2.0 * length * w)
+    let change = tangent.scale(theta_cot - 1.0).sub(math.Vec3.X.scale(theta))
+    (
+        math.Vec3.Y.add(change.scale(tangent.y)),
+        math.Vec3.Z.add(change.scale(tangent.z)),
+        math.Vec3.X.add(tangent.scale(length / w))
+    )
+}
+
+@derive(Copy, Eq)
+priv enum DriveAxis { Unit, Swing, Twist }
+
 priv fn prepare_motor_angular(
     mut rows: Vec<JointRow>
     slot_idx: u64
@@ -927,13 +955,19 @@ priv fn prepare_motor_angular(
     axis: math.Vec3
     cur_angle: f32
     motor: Motor3D
+    coordinate: DriveAxis
     frames: Vec<BodyFrame>
     h: f32
 ) {
     if motor.mode == .Off {
         return
     }
-    let lim = if motor.max_effort > 0.0 { motor.max_effort * h } else { std.f32.MAX }
+    // A coordinate gradient need not be unit length. Bound physical torque.
+    let norm = if coordinate == .Unit { 1.0 } else { std.f32.max(1.0, axis.length()) }
+    let lim = if motor.max_effort > 0.0 { motor.max_effort * h / norm } else { std.f32.MAX }
+    let delta = cur_angle - motor.target
+    // Swing coordinates are components of a vector in a bounded disk.
+    let err = if coordinate == .Swing { delta } else { wrap_pi(delta) }
     match motor.mode {
         .Velocity => {
             push_scalar_angular_row(
@@ -942,7 +976,6 @@ priv fn prepare_motor_angular(
             )
         }
         .Position => {
-            let err = wrap_pi(cur_angle - motor.target)
             let (bias_rate, ms, imps) = harmonic_softness(motor.harmonic, h)
             push_scalar_angular_row(
                 mut rows, slot_idx, warm_idx, warm_val, ia, ib, axis, frames
@@ -950,7 +983,6 @@ priv fn prepare_motor_angular(
             )
         }
         .PositionAndVelocity => {
-            let err = wrap_pi(cur_angle - motor.target)
             let (bias_rate, ms, imps) = harmonic_softness(motor.harmonic, h)
             let rate = clamp_f32(motor.target_rate, -MAX_MOTOR_RATE, MAX_MOTOR_RATE)
             push_scalar_angular_row(
@@ -1079,13 +1111,14 @@ priv fn prepare_joints(
                 } else {
                     hg.motor
                 }
-                prepare_motor_angular(mut rows, at, 2, slots[at].warm[2], ia, ib, ax_x, ang, hg_motor, frames, h)
+                prepare_motor_angular(mut rows, at, 2, slots[at].warm[2], ia, ib, ax_x, ang, hg_motor, .Unit, frames, h)
                 if hg.angle.limited {
                     let rel_w = if ib != NO_BODY { motions[ib].w.sub(motions[ia].w).dot(ax_x) } else { -motions[ia].w.dot(ax_x) }
-                    if ang - hg.angle.lower + rel_w * h < 0.0 {
+                    if hg.speculative_limits || ang - hg.angle.lower + rel_w * h < 0.0 {
                         let bias = std.f32.max((ang - hg.angle.lower) / h, -2.0)
                         push_scalar_angular_row(mut rows, at, 3, slots[at].warm[3], ia, ib, ax_x, frames, bias, 1.0, 0.0, 0.0, std.f32.MAX, .Limit)
-                    } else if hg.angle.upper - ang - rel_w * h < 0.0 {
+                    }
+                    if hg.speculative_limits || hg.angle.upper - ang - rel_w * h < 0.0 {
                         let bias = std.f32.min((ang - hg.angle.upper) / h, 2.0)
                         push_scalar_angular_row(mut rows, at, 4, slots[at].warm[4], ia, ib, ax_x, frames, bias, 1.0, 0.0, -std.f32.MAX, 0.0, .Limit)
                     }
@@ -1179,9 +1212,16 @@ priv fn prepare_joints(
                 } else {
                     st.twist_motor
                 }
-                prepare_motor_angular(mut rows, at, 0, slots[at].warm[0], ia, ib, swing_y_axis, sy_ang, sw_motor_y, frames, h)
-                prepare_motor_angular(mut rows, at, 1, slots[at].warm[1], ia, ib, swing_z_axis, sz_ang, sw_motor_z, frames, h)
-                prepare_motor_angular(mut rows, at, 2, slots[at].warm[2], ia, ib, swung_twist_axis, twist_ang, tw_motor, frames, h)
+                let independent = st.swing_motor_z.is_some()
+                let (drive_y, drive_z, drive_twist) = if independent {
+                    let (y, z, x) = swing_drive_axes(q_sw, sy_ang, sz_ang)
+                    (qa.mul_vec3(y), qa.mul_vec3(z), qa.mul_vec3(x))
+                } else { (swing_y_axis, swing_z_axis, swung_twist_axis) }
+                let swing_axis: DriveAxis = if independent { .Swing } else { .Unit }
+                let twist_axis: DriveAxis = if independent { .Twist } else { .Unit }
+                prepare_motor_angular(mut rows, at, 0, slots[at].warm[0], ia, ib, drive_y, sy_ang, sw_motor_y, swing_axis, frames, h)
+                prepare_motor_angular(mut rows, at, 1, slots[at].warm[1], ia, ib, drive_z, sz_ang, sw_motor_z, swing_axis, frames, h)
+                prepare_motor_angular(mut rows, at, 2, slots[at].warm[2], ia, ib, drive_twist, twist_ang, tw_motor, twist_axis, frames, h)
                 // Elliptical swing cone limit (with explicit single-axis locks when a limit is zero).
                 if st.swing_y <= 1e-5 && st.swing_z <= 1e-5 {
                     push_scalar_angular_row(mut rows, at, 3, slots[at].warm[3], ia, ib, swing_y_axis, frames, sy_ang / h * 0.2, 1.0, 0.0, -std.f32.MAX, std.f32.MAX, .Limit)
