@@ -132,7 +132,5 @@ let obs = ui.observe(tree)
 - `UiTree.draw` keeps non-animated exact positions/colors for deterministic pixel-exact tests; call `UiState.draw_animated` to render spring-interpolated hover, press squash, focus fade, and smooth scroll offsets.
 - `spatial_nav_enabled`, `remember_root_focus`, and `strict_prev_hit_test` default to `false` to preserve compatibility with existing linear pre-order focus tests and frame-1 click tests.
 - `GlyphMap` resolves `{glyph:action}` from caller-supplied data only; automatic device-class tracking and SDL gamepad label queries belong to the separate glyph/platform track.
-- `rich_text_draw_cmds` emits one `UiDrawCmd.Text` per visible code point (suitable for short tooltips/dialogue lines with per-glyph wave/shake offsets), not shaped RTL/HarfBuzz runs.
+- `rich_text_draw_cmds` emits a `UiDrawCmd.Glyph` with a code point and scale for each visible glyph. Player, Studio and lab apply the scaled bearings, baseline and dimensions from the same atlas. Complex script shaping and RTL reordering are outside this path.
 - `ui_sin_approx` and `ui_atan2_approx` are lightweight pure-IEEE approximations (`< 0.0012` / `< 0.004 rad` error), keeping `pkg/gameui` free of `libm` calls.
-- `UiState.draw_animated` does not yet apply per-glyph `scale` (`{big}` / `{small}`) in `UiDrawCmd.Text` because `UiDrawCmd.Text` has no font-size field; `layout_rich_text` computes scaled advances and baseline offsets so a richer renderer can consume `RichGlyph.scale` directly.
-- `snapshot_prev_geometry` allocates a fresh `Map<WidgetId, PrevGeom>` each `update()` call; keeping it updated in-place can reduce GC/alloc churn if profiling shows pressure on very large trees.
