@@ -30,7 +30,7 @@ batches = std.mem.take(mut desc.vfx_batches)
 
 If the scene description persists, append and write directly into `desc.vfx_batches`. Each effect owns a contiguous range starting at its returned index. Keep those indices stable. A draw uses only the populated prefix of each buffer. `step` and `write_batches` have zero-allocation budgets after setup. `count` is the number of triangle vertices written for the effect.
 
-Call `fx.release()` to stop trail samples, attached sprites, pending layers and new births. Keep stepping until `fx.finished()` so trails and particles can fade. One-shot layers expire on their own. Games that cache compiled layers can use `library.resolve(request)?` and `world.VfxEffect3D.new(layers, origin, tick_rate, seed)`.
+Call `fx.release()` to stop trail samples, attached sprites, pending layers and new births. Keep stepping until `fx.finished()` so trails and particles can fade. One-shot layers expire on their own. Call `fx.restart(origin, event_seed)` on a prewarmed slot to replace the previous history, pending births and targets. Its batch range and texture bindings stay intact. Games that cache compiled layers can use `library.resolve(request)?` and `world.VfxEffect3D.new(layers, origin, tick_rate, seed)`.
 
 ## Authoring
 
@@ -44,9 +44,11 @@ The placement form decodes as `author.VfxPlay`.
 {"preset":"fire.campfire","at":[3,4.35,9.65],"look":"ember","seed":488}
 ```
 
-The optional stage is `system` for an arc, sprite or trail, `particle` for a burst, or `emitter` for a continuous source. Unknown fields, incompatible stages, absent slots, ambiguous rules and invalid feature combinations fail validation. A recipe can allocate at most 32 layers and 131,072 transient vertices (8 MiB). Trail history accepts 2–256 points, 1–8 subdivisions per gap and 3–16 tube sides.
+The optional stage is `system` for an arc, bolt, sprite or trail, `particle` for a burst, or `emitter` for a continuous source. Unknown fields, incompatible stages, absent slots, ambiguous rules and invalid feature combinations fail validation. A recipe can allocate at most 32 layers and 131,072 transient vertices (8 MiB). Trail history accepts 2–256 points, 1–8 subdivisions per gap and 3–16 tube sides.
 
 ## Geometry and shading
+
+For lightning, play `magic.lightning` and call `fx.aim(.Some(hit_position))` as a target moves. `fx.aim(.None)` restores the authored `bolt.offset` from the moving source. A bolt uses 8, 16, 32 or 64 segments and up to eight forks. Set `width` in metres, `roughness` in fractions of the span from 0 to 0.5 and `hold_ticks` to the number of ticks between shape changes. A luminous core and its halo can share the same spine by using the same subdivision and cadence. A zero-length span writes no triangles.
 
 `world.TrailPool3D.new(max_trails, history)` owns preallocated SoA rings. Use `start`, `push_point`, `world.step_trails_3d` and `release` with a generational handle. The history records world positions independently of the camera. A teleport starts a new strip. Set `tip_length` in metres to taper width and coverage toward the leading point, including the last point left behind when a projectile hits. Camera strips face the eye per point or use the orthographic view direction. The fixed axis is the strip plane normal. Tubes transport their radial basis by double reflection. Set tessellation to 1 for straight segments or increase it for centripetal Catmull–Rom interpolation.
 
