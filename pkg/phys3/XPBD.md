@@ -15,7 +15,7 @@ let lamp = w.add_hanging_lantern(math.Vec3 { x: 2.0, y: 2.0 },
 	phys3.SoftLanternConfig3D { length: 1.2, links: 6, mass: 0.45, break_force: 18.0 })
 ```
 
-For each tick, supply world-space collar points and a hook position. Here `before` and `after` are the previous and current world poses of the chest joint.
+For each tick, supply world-space collar points and a hook position. Pass `true` as the final argument of `step_with_capsules` or `step_coupled_with_capsules` for moving anchors. The solver interpolates from each pin’s last position across the substeps, matching the capsule motion. The default applies the final target immediately for fixed anchors or teleports. Here `before` and `after` are the previous and current world poses of the chest joint.
 
 ```blood
 w.constraints[scarf.left_pin].anchor = collar_left
@@ -23,7 +23,7 @@ w.constraints[scarf.right_pin].anchor = collar_right
 w.constraints[lamp.pin].anchor = hook
 let chest = phys3.SoftCapsule3D.from_poses(before, after,
 	math.Vec3 { y: -0.25 }, math.Vec3 { y: 0.25 }, 0.12)
-w.step_with_capsules([chest])
+w.step_with_capsules([chest],true)
 let bob = w.particle_pos(lamp.bob.to_u64())
 let tail_left = w.particle_pos(scarf.particles[16].to_u64())
 ```
