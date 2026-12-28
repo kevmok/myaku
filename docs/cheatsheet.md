@@ -29,7 +29,7 @@ myaku mcp --print-client-config vscode --allow-writes
 |---|---|---|
 | **Scaffold** | `myaku new river-run --template 2d\|3d` | Creates starter `game.json`, `scenes/`, `src/` |
 | **Live Dev** | `myaku dev [DIR] [--mcp-http --allow-writes]` | Live Metal window + hardened `127.0.0.1` MCP HTTP |
-| **Studio** | `myaku-studio --scene PATH` | Live 3D Scene & `--mode workbench --model PATH.glb` (optional `--mcp-http 127.0.0.1:7788`) |
+| **Studio** | `myaku studio [PATH]` | [Edit a 2D scene or kit](studio-2d.md), open a 3D scene or use `--mode workbench --model PATH.glb`. |
 | **Doctor** | `myaku doctor` / `myaku --headless` | Toolchain, SDL3, shader cook, workspace health |
 | **Step & Gate** | `myaku step 60` · `myaku expect 'pos-within crate 0 0 0 0.05'` | Headless tick advance + deterministic snapshot assertions |
 | **Why (Causal)** | `myaku why crate --tick 60` · `myaku why --collapse --ticks 120` | `[Structural]` / `[Observed]` / `[Causal]` root-cause proof |

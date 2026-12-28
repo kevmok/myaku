@@ -1,0 +1,34 @@
+# Editing 2D scenes in Studio
+
+Run `myaku studio` in a project to open the entry scene from `game.json`, or
+run `myaku studio scenes/main.json` to choose a file. The scene starts paused.
+
+- Click a sprite, shape, label or hierarchy row to select it. The Inspector
+  shows its position in metres and, for a kit, logical pixels.
+- Drag to preview a move. Green means it passes the layout checks. Red shows
+  a problem in the Inspector. Release to commit one move or press Esc to cancel.
+  The Inspector’s X and Y buttons nudge the selection by one snap step.
+- Click **Snap** to cycle increments. Kit displacements use whole pixels
+  (16 px per metre). Crypt navigation uses five-pixel cells. Ordinary scenes
+  offer 0.25 m, 1 m and free dragging. With snapping off, nudges move 0.01 m.
+- Scroll to zoom, right-drag to pan, press **F** to frame the selection and
+  click **Fit** to restore the full view.
+- **Art** shows the starter game. **Markers** shows the whole authored layout,
+  including patrol endpoints. On a tall enough window the platformer also
+  shows a clickable overview below the camera. Both views support dragging.
+- **Preview** runs the kit with idle controls. **Space** pauses or resumes,
+  **Step +1** advances a tick and **To start** rewinds with edits intact.
+  Use the player for gameplay input. An ordinary scene runs its 2D physics.
+- **Undo** and **Redo** step through authored changes. **Save Scene** writes
+  the current starting layout to the loaded file. Simulation alone never
+  changes those starting positions. A changed or deleted file blocks saving.
+
+Studio prints a local MCP address on startup. To choose a port, run
+`myaku studio --mcp-http 127.0.0.1:7788`. The default token file is
+`.myaku/studio.token` inside the project.
+
+Studio follows committed edits from its connected agent. A new edit during a
+drag cancels that preview. Use **Before** and **After** in Agent Activity to
+inspect a revision and **Live** to resume editing. If a kit layout is invalid,
+Studio keeps its markers editable and explains what needs fixing. A local
+save does not grant the agent permission to write files.
