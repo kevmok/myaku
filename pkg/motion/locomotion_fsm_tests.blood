@@ -294,3 +294,176 @@ test "transition_synced reduces supporting-foot discontinuity on Walk->Run vs le
     assert synced_err < legacy_err
     assert legacy_err - synced_err > 0.10
 }
+
+priv fn proc_ramp_input_at(tick: u64, z_pos: f32) -> LocomotionInput {
+    let speed: f32 = if tick < 40 {
+        1.2
+    } else if tick < 80 {
+        1.2 + 1.6 * ((tick - 40).to_f32() / 40.0)
+    } else if tick < 120 {
+        2.8 + 2.2 * ((tick - 80).to_f32() / 40.0)
+    } else if tick < 180 {
+        5.0
+    } else if tick < 210 {
+        5.0 - 3.8 * ((tick - 180).to_f32() / 30.0)
+    } else {
+        1.2
+    }
+    LocomotionInput {
+        speed
+        input_mag: 1.0
+        grounded: true
+        sprint: speed >= 4.2
+        dt_s: LOCO_DT
+        root_pos: math.Vec3 { x: 0.0, y: 0.0, z: z_pos }
+        root_rot: math.Quat.IDENTITY
+        left_ground: flat_ground()
+        right_ground: flat_ground()
+    }
+}
+
+test "locomotion runtime 1-line switch between BakedClips and ProceduralGait on hero_explorer" {
+    let (skel, clips, ik_cfg) = provide { std.sys.Host } { loco_test_rig_and_clips()? }
+    let loco = LocomotionFsm.build(LocomotionConfig {})?
+    let rt = LocomotionRuntime.new(loco, skel, loco_test_bindings(), .BakedClips)
+
+    let r_baked = rt.step(loco, skel, clips, ik_cfg, LocomotionInput {
+        speed: 1.4, input_mag: 0.9, grounded: true, dt_s: LOCO_DT, left_ground: flat_ground(), right_ground: flat_ground()
+    })
+    assert rt.backend == .BakedClips
+    assert r_baked.leaf == .Start
+    let baked_hash = r_baked.combined_hash
+
+    // 1-line switch to V2 ProceduralGait (works even with empty clips slice).
+    rt.set_backend(.ProceduralGait)
+    let r_proc = rt.step(loco, skel, [], ik_cfg, LocomotionInput {
+        speed: 1.4, input_mag: 0.9, grounded: true, dt_s: LOCO_DT, root_pos: math.Vec3 { x: 0.0, y: 0.0, z: 1.4 * LOCO_DT }, left_ground: flat_ground(), right_ground: flat_ground()
+    })
+    assert rt.backend == .ProceduralGait
+    assert r_proc.plant_intent.preserve_rocker_pivots
+    assert r_proc.combined_hash != baked_hash
+    assert r_proc.motion_hash == rt.gait.state_hash()
+
+    // 1-line switch back to BakedClips preserves FSM continuity.
+    rt.set_backend(.BakedClips)
+    let r_back = rt.step(loco, skel, clips, ik_cfg, LocomotionInput {
+        speed: 1.4, input_mag: 0.9, grounded: true, task_done: true, dt_s: LOCO_DT, left_ground: flat_ground(), right_ground: flat_ground()
+    })
+    assert rt.backend == .BakedClips
+    assert r_back.leaf == .Walk
+}
+
+test "locomotion runtime ProceduralGait 240-tick ramp passes clearance, flight, rollback and zero-alloc" {
+    let (skel, _, ik_cfg) = provide { std.sys.Host } { loco_test_rig_and_clips()? }
+    let loco = LocomotionFsm.build(LocomotionConfig {})?
+    let map = BipedJointMap.from_skeleton(skel)
+    let rt = LocomotionRuntime.with_procedural_gait(loco, skel, map.clone(), GaitStyle.from_mood(.Natural), 42)
+    let pal = JointPalette.from_skeleton(skel)
+
+    let checkpoint = rt.clone_checkpoint()
+    let checkpoint_z: f32 = 0.0
+    let hashes: Vec<u64> = []
+    let z_pos: f32 = 0.0
+    let worst_pen_m: f32 = 0.0
+    let flight_ticks: u64 = 0
+    let max_flight_drop: f32 = 0.0
+    let seen_walk = false
+    let seen_jog = false
+    let seen_sprint = false
+
+    for tick in 0..240u64 {
+        if tick == 90 {
+            checkpoint = rt.clone_checkpoint()
+            checkpoint_z = z_pos
+        }
+        let inp = proc_ramp_input_at(tick, z_pos)
+        let r = run_warmed_loco_tick(mut rt, loco, skel, [], ik_cfg, inp)
+        match r.leaf {
+            .Walk => { seen_walk = true }
+            .JogRun => { seen_jog = true }
+            .Sprint => { seen_sprint = true }
+            _ => {}
+        }
+        compute_palette(skel, rt.solved_pose, math.Mat4.from_translation(inp.root_pos), mut pal)
+        let yl = hero_boot_sole_min_y(pal, map.left_leg.tip.to_u64(), 0.11)
+        let yr = hero_boot_sole_min_y(pal, map.right_leg.tip.to_u64(), 0.11)
+        assert yl.is_finite() && yr.is_finite()
+        if tick >= 15 {
+            let pen = std.f32.max(0.0, std.f32.max(-yl, -yr))
+            if pen > worst_pen_m { worst_pen_m = pen }
+            if !r.plant_intent.left && !r.plant_intent.right {
+                flight_ticks += 1
+                if r.ik_report.pelvis_drop_applied > max_flight_drop {
+                    max_flight_drop = r.ik_report.pelvis_drop_applied
+                }
+            }
+        }
+        if tick >= 90 {
+            hashes.push(r.combined_hash)
+        }
+        z_pos += inp.speed * LOCO_DT
+    }
+
+    assert seen_walk && seen_jog && seen_sprint
+    assert worst_pen_m <= 0.003
+    assert flight_ticks >= 10
+    assert max_flight_drop < 0.010
+
+    // Bit-exact checkpoint/restore rollback across ticks 90..240 including GaitController hash.
+    let replay_z = checkpoint_z
+    for tick in 90..240u64 {
+        let inp = proc_ramp_input_at(tick, replay_z)
+        let rr = checkpoint.step(loco, skel, [], ik_cfg, inp)
+        assert rr.combined_hash == hashes[tick - 90]
+        replay_z += inp.speed * LOCO_DT
+    }
+}
+
+test "locomotion runtime ProceduralGait live mood switching changes silhouette cleanly" {
+    let (skel, _, ik_cfg) = provide { std.sys.Host } { loco_test_rig_and_clips()? }
+    let loco = LocomotionFsm.build(LocomotionConfig {})?
+    let map = BipedJointMap.from_skeleton(skel)
+    let rt = LocomotionRuntime.with_procedural_gait(loco, skel, map.clone(), GaitStyle.from_mood(.Natural), 11)
+    let pal = JointPalette.from_skeleton(skel)
+    let moods: [GaitMood; 4] = [.Natural, .Sneak, .Proud, .Heavy]
+    let mean_pelvis_y: [f32; 4] = [0.0; 4]
+    let z_pos: f32 = 0.0
+    let prev_pelvis_y: f32 = 0.0
+    let max_step_dy: f32 = 0.0
+
+    for mi in 0u64..4u64 {
+        rt.set_gait_mood(moods[mi])
+        assert rt.gait_mood == moods[mi]
+        let sum_y: f32 = 0.0
+        for local_t in 0u64..60u64 {
+            let speed: f32 = 1.6
+            z_pos += speed * LOCO_DT
+            let inp = LocomotionInput {
+                speed, input_mag: 1.0, grounded: true, dt_s: LOCO_DT
+                root_pos: math.Vec3 { x: 0.0, y: 0.0, z: z_pos }
+                root_rot: math.Quat.IDENTITY
+                left_ground: flat_ground()
+                right_ground: flat_ground()
+            }
+            let _ = run_warmed_loco_tick(mut rt, loco, skel, [], ik_cfg, inp)
+            compute_palette(skel, rt.solved_pose, math.Mat4.from_translation(inp.root_pos), mut pal)
+            let py = pal.joint_position(map.pelvis.to_u64()).y
+            assert py.is_finite()
+            if mi > 0 || local_t > 0 {
+                let dy = (py - prev_pelvis_y).abs()
+                if dy > max_step_dy { max_step_dy = dy }
+            }
+            prev_pelvis_y = py
+            if local_t >= 20 {
+                sum_y += py
+            }
+        }
+        mean_pelvis_y[mi] = sum_y / 40.0
+    }
+
+    // Sneak crouches significantly lower than Natural and Proud, with no spike or NaN.
+    assert mean_pelvis_y[1] < mean_pelvis_y[0] - 0.05
+    assert mean_pelvis_y[2] > mean_pelvis_y[1] + 0.05
+    assert mean_pelvis_y[3] != mean_pelvis_y[2]
+    assert max_step_dy < 0.05
+}
