@@ -7,7 +7,7 @@ The [controller test](field_controller_tests.blood) runs an input tape through a
 
 1. Spawn the dynamic rider on layer 2. Put hookable solids on layer 1.
 2. At the structural barrier, call `toys.FieldBody3D.bind(scene,id,catalog)` for each participant. Keep the returned values in entity slot order. Rebind after a shape, material, or catalog change.
-3. Use one `toys.FieldController3D {}` per rider and portal pair. Keep that value across ticks.
+3. Use one `toys.FieldController3D {}` per rider and portal pair. Keep that value across ticks. A host that schedules the components separately can use `toys.Grapple3D.new()` and `toys.PortalTransit3D.new()`.
 4. Place the openings in clear space. Build the surrounding wall from separate colliders. A gate cannot cut a hole through an existing solid.
 
 The binding caches mass, inverse inertia, collision filters, and the catalog's `.Metal` tag. A missing catalog ID disables magnetism. All motion reads check the entity generation.
@@ -17,7 +17,7 @@ The binding caches mass, inverse inertia, collision filters, and the catalog's `
 In this example, `input` is a latched `core.InputFrame` and `aim` is the camera ray direction in world space. Left press fires from the rider's center. Left release or right press drops the hook. The wheel reels in or pays out. For a gamepad, write the trigger difference to `GrappleInput3D.reel` each tick.
 
 ```blood
-let events = toys.FieldEvents { tick: scene.tick(), next_seq: first_seq }
+let events = toys.FieldEvents.new(scene.tick(),first_seq)
 let command = toys.GrappleInput3D.from_frame(input,aim)
 let .Some(sample) = toys.apply_fields3d(mut scene,rider,zones,vortices,magnets) else { return }
 let pull = controller.before_physics(mut scene,rider,solids,sample,
