@@ -66,4 +66,14 @@ Equal positive `i16` groups admit a pair despite the masks. Equal negative group
 
 Read the group through `w.group_index(id)` or the body snapshot. A stale handle returns `.None` from the getter and false from the setter. Apply edits at tick boundaries. The next step emits any contact changes. Checkpoints retain group values, and group zero preserves existing state hashes.
 
-Report `FilterReason` as **Structural** evidence in `myaku why`. A mask mismatch includes both directional decisions. Group overrides carry the signed index. Use the contact event stream for **Observed** evidence.
+A Scene2D body can specify `layer` and `mask` as unsigned 32-bit integers and `group_index` as a signed 16-bit integer. Their defaults are 1, 4294967295 and 0. A zero mask rejects all ordinary pairs. A positive group can still admit an eligible pair with matching nonzero indices. Visual-only entities have no collider. Leave all three fields unset on them.
+
+```sh
+myaku why --filter floor crate_wood_1 --tick 0
+myaku patch crate_wood_1 '{"mask":0,"group_index":-7}' --dry-run
+myaku inspect crate_wood_1
+```
+
+Pass `--scene PATH` for a different scene. A patch containing `null` clears the corresponding optional field. The lab journals changes under `filter` and reapplies them on undo, redo and reset. Code can update all three values at a tick boundary with `w.set_collision_filter(id, layer, mask, group_index)`.
+
+`why --filter` shows the two current filters and their decision as **Structural** evidence. A mask mismatch includes both directional decisions. The **Observed** line reports the contact manifold from the last completed step, including its point count and sensor status. A filter edit can change eligibility before the next step updates that manifold. An admitted pair can still have no contact. A rejected pair is a successful query.
