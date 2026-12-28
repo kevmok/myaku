@@ -1,0 +1,207 @@
+// Obstruction handling after framing. All positions and distances are in metres.
+// The query callbacks borrow their world. See world3d.blood for the phys3 adapter.
+namespace myaku_cam
+
+/// Half-width and half-height per metre of depth for a 55 degree, 16:9 lens.
+/// For a different lens, compute perspective_gate once when configuring the rigs.
+pub const ACTION_GATE: Point2 = Point2 { x: 0.92545253, y: 0.52056706 }
+
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct SpringArmConfig {
+    pub target_distance: f32 = 4.5
+    pub probe_radius: f32 = 0.22
+    pub hit_padding: f32 = 0.055
+    pub fade_distance: f32 = 1.05
+    pub extend_delay_s: f32 = 0.10
+    pub return_smooth_s: f32 = 0.21
+    pub gate: Point2 = ACTION_GATE
+    /// Minimum corner guard band. The near plane itself is always covered, even
+    /// when these dimensions are smaller than its actual half-extents.
+    pub whisker_half: Point2 = Point2 { x: 0.34, y: 0.19 }
+    pub layer_mask: u32 = 0xFFFFFFFF
+}
+
+/// A free-orbit goal. Supply the chest or head anchor and direction from anchor to
+/// eye. Use an input-derived direction to keep angle conversion outside fixed ticks.
+@budget(max_heap_allocs: 0)
+pub fn SpringArmConfig.view(c: SpringArmConfig, anchor: math.Vec3, boom: math.Vec3) -> CameraSample {
+    let axis = boom.try_normalize() ?? math.Vec3.Z
+    let radius = std.f32.clamp(sanitize_nonneg(c.target_distance), 0.01, VALUE_LIMIT)
+    CameraSample.gameplay_3d(anchor.add(axis.scale(radius)), anchor, 55.0)
+}
+
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct SpringArmState {
+    pub primed: bool = false
+    pub recovering: bool = false
+    pub distance: f32 = 0.0
+    pub velocity: f32 = 0.0
+    pub hold_s: f32 = 0.0
+    pub last_eye: Point3 = Point3 {}
+}
+
+@derive(Copy, Eq)
+pub struct ArmResult {
+    pub frame: CameraSample
+    /// Travel from the recovered pivot this tick, and maximum unobstructed travel.
+    pub distance: f32
+    pub safe_distance: f32
+    pub probe_radius: f32
+    /// Inscribed translation budget after reserving the entire near plane.
+    pub shake_clearance: f32
+    pub started_overlapping: bool
+    /// False when no safe pivot could be found. Hide the view or use a fallback.
+    pub resolved: bool
+    /// Bit n is set for a hit on corner n (bit 0 of n means right, bit 1 means up).
+    pub whisker_hits: u32
+    /// Suggested subject fade, from zero at a comfortable distance to one at the pivot.
+    pub fade: f32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SpringArmState.state_hash(s: SpringArmState) -> u64 {
+    let h = core.fnv1a_bool(core.FNV1A_OFFSET_BASIS, s.primed)
+    h = core.fnv1a_bool(h, s.recovering)
+    h = core.fnv1a_f32(h, s.distance)
+    h = core.fnv1a_f32(h, s.velocity)
+    hash_point3(core.fnv1a_f32(h, s.hold_s), s.last_eye)
+}
+
+/// The sphere must fit before sweeping. Resolve corners one contact at a time,
+/// always starting a retry from the real pivot, never from a failed iteration.
+priv fn recover_pivot(pivot: math.Vec3, radius: f32,
+    push_out: (math.Vec3, f32) -> Option<math.Vec3>) -> Option<math.Vec3> {
+    let p = pivot
+    for _ in 0..8 {
+        let .Some(push) = push_out(p, radius) else { return .Some(p) }
+        let .Some(normal) = push.try_normalize() else { return .None }
+        p = p.add(push).add(normal.scale(0.0001))
+        if !vec3_in_limits(p) { return .None }
+    }
+    if push_out(p, radius).is_none() { .Some(p) } else { .None }
+}
+
+/// `sweep(origin, radius, unit_direction, reach, padding)` returns the travel that stops
+/// short of the nearest blocker, or None for clear. Radius zero means ray. `push_out`
+/// returns the deepest solid overlap's separation vector. Both must use the same filter.
+@budget(max_heap_allocs: 0)
+pub fn SpringArmState.step(mut s: SpringArmState, config: SpringArmConfig, goal: CameraSample, tick_rate_hz: u32,
+    sweep: (math.Vec3, f32, math.Vec3, f32, f32) -> Option<f32>,
+    push_out: (math.Vec3, f32) -> Option<math.Vec3>) -> ArmResult {
+    let dt = 1.0 / std.num.max(tick_rate_hz, 1).to_f32()
+    let near = std.f32.clamp(sanitize_nonneg(goal.near), 0.001, VALUE_LIMIT)
+    let width = near * gate_extent(config.gate.x, ACTION_GATE.x)
+    let height = near * gate_extent(config.gate.y, ACTION_GATE.y)
+    let minimum = (near * near + width * width + height * height).sqrt()
+    let radius = std.f32.max(minimum, sanitize_nonneg(config.probe_radius))
+    let skin = std.f32.min(sanitize_nonneg(config.hit_padding), VALUE_LIMIT)
+    let pivot = goal.target
+    if !vec3_in_limits(goal.eye) || !vec3_in_limits(pivot) || !goal.up.is_finite() || goal.is_2d {
+        return s.blocked(goal, minimum)
+    }
+    let recovered = recover_pivot(pivot, radius, push_out)
+    let started_overlapping = if recovered is .Some(p) { p != pivot } else { true }
+    if recovered.is_none() && radius > minimum {
+        // A narrow corridor can still fit the near plane. Never shrink below its corner radius.
+        radius = minimum
+        recovered = recover_pivot(pivot, radius, push_out)
+    }
+    let .Some(origin) = recovered else { return s.blocked(goal, radius) }
+    let boom = goal.eye.sub(pivot)
+    let axis = boom.try_normalize() ?? math.Vec3.Z
+    let length = boom.length()
+    let safe = length
+    if sweep(origin, radius, axis, length, skin) is .Some(d) {
+        safe = std.f32.min(safe, sanitize_nonneg(d))
+    }
+
+    // Fan from the pivot to the four near-plane corners. Convert each oblique
+    // hit to distance along the boom before comparing it with the sphere cast.
+    let right = goal.up.cross(axis).try_normalize() ?? level_right(axis.neg())
+    let up = axis.cross(right)
+    let x = std.f32.max(width, sanitize_nonneg(config.whisker_half.x))
+    let y = std.f32.max(height, sanitize_nonneg(config.whisker_half.y))
+    let depth = std.f32.max(length - near, 0.0)
+    let hits: u32 = 0
+    for i in 0u32..4 {
+        let side = right.scale(if (i & 1) != 0 { x } else { -x })
+        let vertical = up.scale(if (i & 2) != 0 { y } else { -y })
+        let corner = axis.scale(depth).add(side).add(vertical)
+        let reach = corner.length()
+        let .Some(dir) = corner.try_normalize() else { continue }
+        if sweep(origin, 0.0, dir, reach, skin) is .Some(d) {
+            hits |= 1u32 << i
+            safe = std.f32.min(safe, sanitize_nonneg(d) * (depth / reach) + near)
+        }
+    }
+    s.constrain(safe, length, goal.is_cut_tick, config, dt)
+    let unchanged = origin == pivot && s.distance == length && length > 0.0001
+    let eye = if unchanged { goal.eye } else { origin.add(axis.scale(s.distance)) }
+    if push_out(eye, radius).is_some() {
+        // Protect the final rounded f32 position, including terrain boundaries where a
+        // query-only solid side may have no triangle facing the cast.
+        let lo: f32 = 0.0
+        let hi = s.distance
+        for _ in 0..16 {
+            let mid = (lo + hi) * 0.5
+            if push_out(origin.add(axis.scale(mid)), radius).is_some() { hi = mid } else { lo = mid }
+        }
+        safe = std.f32.max(0.0, lo - skin)
+        s.constrain(safe, length, true, config, dt)
+        eye = origin.add(axis.scale(s.distance))
+        if push_out(eye, radius).is_some() { return s.blocked(goal, radius) }
+    }
+    s.last_eye = Point3.from_vec3(eye)
+    // A wall can require a true zero-length arm. Keep a valid view direction
+    // without ever pushing the eye through the wall to enforce a minimum length.
+    let target = if s.distance > 0.0001 && eye != origin { origin } else { eye.sub(axis) }
+    let fade = if config.fade_distance > 0.0 { 1.0 - smooth_unit(s.distance / config.fade_distance) } else { 0.0 }
+    ArmResult {
+        frame: CameraSample { eye, target, up, ..goal }
+        distance: s.distance, safe_distance: safe, probe_radius: radius, shake_clearance: radius - minimum
+        started_overlapping
+        resolved: true, whisker_hits: hits, fade
+    }
+}
+
+priv fn gate_extent(v: f32, fallback: f32) -> f32 {
+    if v >= 0.001 && v <= 1000.0 { v } else { fallback }
+}
+
+priv fn SpringArmState.constrain(mut s: SpringArmState, safe: f32, length: f32, cut: bool,
+    cfg: SpringArmConfig, dt: f32) {
+    // Obstruction recovery owns the spring. In free space pass through intentional
+    // lens/lock-on moves exactly, including any urgent expansion to fit both subjects.
+    if !s.primed || !s.recovering || cut || safe <= s.distance {
+        s.distance = safe
+        s.velocity = 0.0
+        s.hold_s = if safe < length { sanitize_nonneg(cfg.extend_delay_s) } else { 0.0 }
+        s.primed = true
+    } else if s.hold_s > 0.0 {
+        s.hold_s = std.f32.max(0.0, s.hold_s - dt)
+    } else {
+        follow_axis(mut s.distance, mut s.velocity, safe, cfg.return_smooth_s, dt)
+        if safe - s.distance < 0.00001 {
+            s.distance = safe
+            s.velocity = 0.0
+        }
+    }
+    s.recovering = s.distance < length
+}
+
+priv fn SpringArmState.blocked(mut s: SpringArmState, goal: CameraSample, radius: f32) -> ArmResult {
+    let eye = if s.primed { s.last_eye.to_vec3() } else if vec3_in_limits(goal.target) { goal.target } else { math.Vec3.ZERO }
+    let dir = view_direction(goal.eye, goal.target)
+    s.distance = 0.0
+    s.velocity = 0.0
+    s.hold_s = 0.0
+    s.recovering = true
+    let frame = CameraSample.gameplay_3d(eye, eye.add(dir), 55.0)
+    ArmResult {
+        frame: CameraSample { target_resolved: false, ..frame }
+        distance: 0.0, safe_distance: 0.0, probe_radius: radius, shake_clearance: 0.0, started_overlapping: true
+        resolved: false, whisker_hits: 0, fade: 1.0
+    }
+}
