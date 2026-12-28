@@ -140,7 +140,7 @@ can pass.
 | `physics-explosion` | Speed above 1,000 px/s |
 | `pool-leak` | More than 420 sparks, 24 ghosts or 512 total entries, or an unexpected scarf, lantern, gem or spring pool size |
 | `hard-stuck` | 180 ticks of horizontal input within 2 px of the starting position, excluding passive grounded pushes into a wall |
-| `oscillation-trap` | 300 ticks in at most three cells despite left, right, jump and dash inputs with no progress |
+| `oscillation-trap` | 300 ticks in at most three cells without progress, with at least two direction reversals, a jump and a dash. Reversing once to leave a wall is an escape attempt. |
 | `logical-softlock` | 3,600 ticks without a new cell, gem, wisp or gate transition before reaching the gate |
 | `determinism-mismatch` | The restored checkpoint or a subsequent step diverges |
 
