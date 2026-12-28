@@ -102,13 +102,13 @@ myaku dev ~/.myaku/starter --mcp-http --allow-writes
 
 <a id="code-mode-mcp"></a>
 
-## Code Mode MCP: 3 Tools, 42 Engine Ops, Under 500 Tokens
+## Code Mode MCP: 3 Tools, 51 Engine Ops, Under 500 Tokens
 
 Instead of dumping 100+ individual MCP tool schemas into your agent's context window, Myaku exposes only three tools:
 
 | Tool | Purpose |
 |---|---|
-| `search` | Find `myaku.*` operations by keyword, synonym, or namespace (`scene`, `sim`, `physics`, `nav`, `observe`, `render`, `net`, `ui`, `assets`). |
+| `search` | Find `myaku.*` operations by keyword, synonym, or namespace (`scene`, `sim`, `physics`, `nav`, `observe`, `render`, `net`, `ui`, `assets`, `studio`). |
 | `describe` | Read exact parameter types, concrete return shapes, error recovery hints, and Lua 5.1 examples before running code. |
 | `execute` | Run sandboxed Lua 5.1 inside a bit-exact rollback transaction (dry-run by default), or transactionally verify & reload a compiled Blood module (`language: "blood"`). |
 
@@ -182,6 +182,10 @@ MTL_DEBUG_LAYER=1 blood test --engine native
 
 # Build standalone lab/MCP binary
 blood build --release apps/lab -o .myaku/bin/myaku
+
+# Build & launch Myaku Studio (live 3D Scene + Model Workbench over SDL3 Metal + gameui)
+blood build --release apps/studio -o .myaku/bin/myaku-studio
+.myaku/bin/myaku-studio --mode scene --scene scenes/cozy_iso3d.json --mcp-http 127.0.0.1:7788 --token-file /tmp/myaku-studio.token
 
 # Verify shipping player isolation (zero MCP/Lua/HTTP/lab symbols in myaku-player)
 tools/package_release.sh --verify

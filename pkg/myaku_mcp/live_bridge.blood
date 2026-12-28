@@ -19,6 +19,7 @@ pub enum LiveOutcome {
 priv linear struct PendingOp {
     id: u64
     op: LiveOp
+    received_ns: u64
     reply: std.sync.Sink<LiveOutcome>
 }
 
@@ -54,14 +55,14 @@ priv fn PendingOp.finish(move item: PendingOp, move outcome: LiveOutcome) {
     reply.release()
 }
 
-priv fn enqueue(bridge: LiveMcpBridge, op: LiveOp, reply: std.sync.Channel<LiveOutcome>) -> u64
+priv fn enqueue(bridge: LiveMcpBridge, op: LiveOp, received_ns: u64, reply: std.sync.Channel<LiveOutcome>) -> u64
     fails { McpTransportError } {
     let queued: Result<u64, McpTransportError> = bridge.queue.with_mutex { mut q =>
         if q.closed { return .Err(.BridgeClosed) }
         if q.pending.len_linear() >= q.limit { return .Err(.Timeout) }
         let id = q.next_id
         q.next_id += 1
-        q.pending.push_linear(PendingOp { id, op: op.clone(), reply: reply.sink() })
+        q.pending.push_linear(PendingOp { id, op: op.clone(), received_ns, reply: reply.sink() })
         .Ok(id)
     }
     queued?
@@ -81,10 +82,12 @@ priv fn cancel_pending(bridge: LiveMcpBridge, id: u64) {
     }
 }
 
-pub fn LiveMcpBridge.submit(bridge: LiveMcpBridge, op: LiveOp) -> LiveOutcome fails { McpTransportError } {
+/// Queues an operation and waits for the tick thread to answer it. `received_ns` is when the request came
+/// in, by `std.sys.Clock`; 0 means nobody measured it.
+pub fn LiveMcpBridge.submit(bridge: LiveMcpBridge, op: LiveOp, received_ns: u64 = 0) -> LiveOutcome fails { McpTransportError } {
     let reply = std.sync.Channel.new<LiveOutcome>(1)
     defer reply.release()
-    let id = enqueue(bridge, op, reply)?
+    let id = enqueue(bridge, op, received_ns, reply)?
     let received = reply.recv_timeout(bridge.timeout_ns)
     if received is .Err(.Timeout) {
         cancel_pending(bridge, id)
@@ -93,17 +96,55 @@ pub fn LiveMcpBridge.submit(bridge: LiveMcpBridge, op: LiveOp) -> LiveOutcome fa
     received.ok() ?? fail .BridgeClosed
 }
 
-/// Pop under lock, then release it before calling the engine or sending the response.
-pub fn LiveMcpBridge.drain_tick_boundary(bridge: LiveMcpBridge, max_ops: u64, config: ServerConfig) -> u64
-    needs { codemode.EngineBridge, ArtifactAccess } {
+/// One operation the tick thread answered. Times are nanoseconds by `std.sys.Clock`.
+pub struct DrainedOp {
+    pub id: u64
+    /// `search`, `describe`, `execute`, or the resource method.
+    pub tool: str
+    /// When the HTTP worker took the request, or 0 if nobody measured it.
+    pub received_ns: u64
+    pub drained_ns: u64
+    pub done_ns: u64
+    /// How the transaction ended, when this was an `execute` that ran.
+    pub execute: Option<codemode.ExecuteResult>
+}
+
+priv fn LiveOp.label(op: LiveOp) -> str {
+    match op {
+        .CallTool { name, .. } => name.clone()
+        .ListResources => "resources/list"
+        .ReadResource { .. } => "resources/read"
+    }
+}
+
+/// Answers up to `max_ops` queued operations and returns how many there were. `before` runs ahead of each
+/// one and `after` sees how it went, before the client gets its reply. The queue is unlocked while the
+/// engine works.
+pub fn LiveMcpBridge.drain_observed(
+    bridge: LiveMcpBridge, max_ops: u64, config: ServerConfig, before: () -> (), after: (DrainedOp) -> (),
+) -> u64 needs { codemode.EngineBridge, ArtifactAccess, std.sys.Clock } {
     for i in 0..max_ops {
         let next = bridge.queue.with_mutex { mut q => q.pending.try_remove(0) }
         let .Some(item) = move next else { return i }
-        let outcome = dispatch_op(item.op, config)
-        item.finish(move outcome)
+        let drained_ns = std.sys.Clock.now()
+        before()
+        let handled = dispatch_op(item.op, config)
+        after(DrainedOp {
+            id: item.id, tool: item.op.label(), received_ns: item.received_ns, drained_ns, done_ns: std.sys.Clock.now()
+            execute: move handled.execute
+        })
+        item.finish(move handled.outcome)
     }
     max_ops
 }
+
+pub fn LiveMcpBridge.drain_tick_boundary(bridge: LiveMcpBridge, max_ops: u64, config: ServerConfig) -> u64
+    needs { codemode.EngineBridge, ArtifactAccess, std.sys.Clock } {
+    bridge.drain_observed(max_ops, config, { => () }, { _ => () })
+}
+
+/// How many operations wait for the tick thread.
+pub fn LiveMcpBridge.pending(bridge: LiveMcpBridge) -> u64 { bridge.queue.with_mutex { q => q.pending.len_linear() } }
 
 pub fn LiveMcpBridge.close(bridge: LiveMcpBridge) {
     bridge.queue.with_mutex { mut q =>
@@ -124,9 +165,9 @@ pub fn LiveMcpBridge.release(move bridge: LiveMcpBridge) {
     }
 }
 
-priv layer TickDispatch(bridge: LiveMcpBridge): McpDispatch {
+priv layer TickDispatch(bridge: LiveMcpBridge): McpDispatch needs { std.sys.Clock } {
     fn run(op: LiveOp) -> LiveOutcome {
-        bridge.submit(op) catch {
+        bridge.submit(op, std.sys.Clock.now()) catch {
             McpTransportError.BridgeClosed => .Closed
             McpTransportError.Timeout => .RpcError(jsonrpc.RpcError.internal_error("Live bridge queue full or request timed out"))
             McpTransportError.Config | McpTransportError.Io | McpTransportError.Protocol |

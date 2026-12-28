@@ -1,0 +1,1527 @@
+// Myaku Studio without its panels. Both prototypes run on this file and add only input mapping, panels
+// and presentation: the window or offscreen target, the engine, MCP, picking, edits, the feed, the
+// Workbench and the benchmark are all here.
+//
+// One frame of a front end:
+//   1. `begin_frame`, before it polls anything, so that all of its work is measured
+//   2. turn its events into `pointer_*`, `wheel`, `apply`, `try_material` and `cancel`
+//   3. `update`, which steps the world, answers MCP clients and brings the pictures up to date
+//   4. build panels from `snapshot`
+//   5. `render_viewport_to_swapchain`, or `render_viewport_offscreen_rgba` and then `presented` for the
+//      image it puts on screen; clicks mean that image. `wait_offscreen_rgba` waits for the image of a frame
+//      that has to be shown now, such as the first one or one of another size
+//   6. `finish_frame`, saying whether the display got the frame, until `done`
+namespace lab_app
+
+/// Requests answered between two frames.
+priv const STUDIO_OPS_PER_FRAME: u64 = 8
+/// Points of upward drag that zoom as far as one notch of a wheel.
+priv const ZOOM_POINTS: f32 = 24.0
+/// How near a click has to come to a joint of the skeleton overlay, in points.
+priv const BONE_PICK_POINTS: f32 = 9.0
+priv const FPS_WINDOW: u64 = 60
+
+/// A button held down over the view.
+@derive(Copy)
+priv struct Press {
+    kind: studio.DragKind
+    x0: f32
+    y0: f32
+    x: f32
+    y: f32
+}
+
+priv struct StudioBench {
+    scenario: studio.BenchScenario
+    stats: studio.BenchStats = studio.BenchStats.new()
+    /// The camera's yaw as the run began, in degrees.
+    start_yaw: Option<f32> = .None
+}
+
+pub linear struct StudioHost {
+    args: StudioArgs
+    prototype: str
+    desk: GpuDesk6
+    session: myaku_mcp.EngineSession
+    bridge: myaku_mcp.LiveMcpBridge
+    signals: std.sys.SignalWatcher
+    config: myaku_mcp.ServerConfig
+    shelf: ModelShelf
+    g: Gpu6
+    windowed: bool
+    url: Option<str>
+    glyphs: draw.TextOverlay
+    /// Whether the renderers still have the glyphs of another scale.
+    stale_glyphs: bool = false
+    view: StudioViewport
+    scene: ScenePicture = ScenePicture {}
+    turntable: Vec<WorkbenchPicture> = []
+    ring: Vec<draw.AsyncColorReadbackRing> = []
+    /// Fences of presented frames that nobody waits for.
+    fences: Vec<draw.FenceHandle> = []
+    pace: LivePace
+    /// The authored camera of the scene, and the revision it was read at.
+    authored: draw.Camera3D = draw.Camera3D {}
+    authored_at: Option<(str, u64)> = .None
+    /// The frame on screen, for picking.
+    seen: SeenFrames = SeenFrames {}
+    /// The comparison on show, as of the last `update`.
+    showing: Option<(u64, studio.CompareSide)> = .None
+    /// The state it shows. Empty while the live one is on show.
+    shown: Vec<myaku_mcp.ShownState> = []
+    /// A material as someone drags its slider. Only the picture has it.
+    trial: Option<MaterialTrial> = .None
+    /// Whether the turntable's picture has a trial on it.
+    on_trial: bool = false
+    timeline: studio.SceneTimeline = studio.SceneTimeline.new()
+    /// The last reload of each model whose old copy may still be here.
+    reloads: Vec<ModelReload> = []
+    press: Option<Press> = .None
+    drag: Option<studio.GizmoDrag> = .None
+    /// The part of the view no panel covers, in physical pixels. Labels stay inside it.
+    clear: Option<draw.Rect2D> = .None
+    message: str = ""
+    /// Edits on their way to the screen.
+    edits: studio.EditLedger = studio.EditLedger.new()
+    requests: u64 = 0
+    frames: u64 = 0
+    /// Edits by MCP clients that reached the screen, after the warm-up when there is a benchmark.
+    commits: u64 = 0
+    /// The one benchmark of this run, if there is one.
+    bench: Vec<StudioBench> = []
+    stopping: bool = false
+    screenshot_taken: bool = false
+    // Clocks, in nanoseconds
+    last_update: u64
+    last_poll: u64 = 0
+    began: u64
+    /// Whether `begin_frame` ran and no `update` has used it yet.
+    begun: bool = false
+    /// When the last presented frame ended.
+    finished: Option<u64> = .None
+    /// Time this frame was blocked on the display or the GPU.
+    waited: u64 = 0
+    times: studio.FrameTimes = studio.FrameTimes {}
+    /// `times` of the last presented frame.
+    ended: studio.FrameTimes = studio.FrameTimes {}
+    drawn: Option<StudioViewport> = .None
+    recent: Vec<f32> = []
+}
+
+// Opening
+
+priv fn studio_config(a: StudioArgs) -> myaku_mcp.ServerConfig needs { std.sys.Fs } fails { LabError } {
+    let config = mcp_server_config(McpOptions { scene: .Some(a.scene.clone()) }, a.workspace)?
+    let (_, model) = myaku_mcp.canonicalize_within_root(a.workspace, a.model) catch { _ => fail LabError { detail: "--model ${a.model} must be a file inside ${a.workspace}" } }
+    if !(std.sys.Fs.exists(model) ?? false) { fail LabError { detail: "there is no model at ${a.model}" } }
+    config
+}
+
+/// Where the last run left something, checked before a long run rather than after it.
+priv fn check_outputs(a: StudioArgs) needs { std.sys.Fs } fails { LabError } {
+    for out in [a.bench_out.clone(), a.screenshot_out.clone()] {
+        let .Some(path) = out else { continue }
+        let above = std.path.parent(path) ?? ""
+        if !above.is_empty() && !(std.sys.Fs.exists(above) ?? false) { fail LabError { detail: "there is no directory $above for $path" } }
+    }
+}
+
+/// Where a Studio draws.
+@derive(Eq)
+pub enum StudioSurface {
+    /// Straight to a window that the host opens.
+    Window { title: str }
+    /// Into a target whose pixels a front end with a window of its own takes over. That window may open
+    /// before or after the Studio, on the same thread, and `set_viewport` says how large the view is.
+    Offscreen
+}
+
+/// Runs `body` with a Studio. Its frame loop belongs on the main thread. When `body` returns, the
+/// benchmark's report is written and everything is closed. `prototype` names the front end in the report.
+@inline
+pub fn run_studio(args: StudioArgs, prototype: str, surface: StudioSurface, body: (mut StudioHost) -> Result<(), LabError>) needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll
+    std.sys.Clock, std.sys.Signals, std.sys.Random, std.tasks.Tasks
+} fails { LabError } {
+    let config = studio_config(args)?
+    check_outputs(args)?
+    let bridge = myaku_mcp.LiveMcpBridge.new()
+    defer bridge.release()
+    let listener = open_studio_listener(args, config)?
+    defer close_studio_listener(move listener)
+    let url: Option<str> = if listener is .Some(l) { .Some("http://$LOOPBACK_HOST:${l.port}/mcp") } else { .None }
+    scope {
+        let server = fork { serve_studio(listener, bridge) }
+        let ran = try {
+            defer bridge.close()
+            let h = open_studio(args, prototype, surface, config, bridge, url)?
+            defer h.close()
+            body(mut h)?
+            h.write_report()?
+        }
+        let served = server.join_ok()
+        ran?
+        if served is .Err(e) { fail transport_fail("--mcp-http", e) }
+    }
+}
+
+priv fn open_studio_listener(args: StudioArgs, config: myaku_mcp.ServerConfig) -> Option<myaku_mcp.LoopbackHttp> needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Random
+} fails { LabError } {
+    match args.mcp_port {
+        .Some(port) => .Some(open_listener("studio", McpOptions { port, token_file: args.token_file.clone() }, config)?)
+        .None => .None
+    }
+}
+
+/// Serves MCP, if the arguments asked for it, until the Studio closes the bridge.
+priv fn serve_studio(listener: Option<myaku_mcp.LoopbackHttp>, bridge: myaku_mcp.LiveMcpBridge) -> Result<(), myaku_mcp.McpTransportError> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
+} {
+    if listener is .Some(l) {
+        let served = try myaku_mcp.serve_live_http_on_listener(l, bridge)
+        // A server that fails must end the Studio rather than leave it deaf.
+        bridge.close()
+        return served
+    }
+    .Ok(())
+}
+
+priv fn close_studio_listener(move listener: Option<myaku_mcp.LoopbackHttp>) needs { std.sys.Net, std.sys.Stdio } {
+    if move listener is .Some(l) { close_listener(move l) }
+}
+
+/// The view of a window. `--viewport-px` sizes the window so that its drawable is exactly that large.
+priv fn open_viewport(args: StudioArgs, g: Gpu6) -> StudioViewport needs { platform.Native } {
+    let m = platform.window_metrics(g.window).or_requested(args.width, args.height)
+    if args.viewport_px is .Some(want) {
+        let ratio = m.pixel_width.to_f32() / m.logical_width.to_f32()
+        if g.window.set_size((want.0.to_f32() / ratio + 0.5).to_u32(), (want.1.to_f32() / ratio + 0.5).to_u32()) {
+            m = platform.window_metrics(g.window).or_requested(args.width, args.height)
+        }
+    }
+    viewport_of(m)
+}
+
+priv fn viewport_of(m: platform.WindowMetrics) -> StudioViewport {
+    StudioViewport { width: m.pixel_width, height: m.pixel_height, logical_width: m.logical_width, logical_height: m.logical_height, scale: m.ui_scale() }
+}
+
+/// The view of a front end that has not yet said how large it is.
+priv fn offscreen_viewport(args: StudioArgs) -> StudioViewport {
+    let (w, h) = args.viewport_px ?? (args.width, args.height)
+    StudioViewport { width: w, height: h, logical_width: args.width, logical_height: args.height, scale: std.num.max(w.to_f32() / args.width.to_f32(), 1.0) }
+}
+
+priv fn open_studio(args: StudioArgs, prototype: str, surface: StudioSurface, config: myaku_mcp.ServerConfig, bridge: myaku_mcp.LiveMcpBridge, url: Option<str>) -> StudioHost needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals
+} fails { LabError } {
+    let (manifest, face) = game_assets_with_fallback(args.workspace, bundled_font_path((try std.sys.Process.self_path()).ok()))?
+    let desk = match surface {
+        .Window { title } => open_gpu_6(Window6 { title: title.clone(), width: args.width, height: args.height, resizable: true, hidden: args.hidden, debug: false }, manifest, if args.immediate { .Immediate } else { .Vsync })?
+        .Offscreen => open_offscreen_6()?
+    }
+    errdefer close_gpu_6(move desk)
+    let g = desk.g
+    let windowed = surface != .Offscreen
+    let view = if windowed { open_viewport(args, g) } else { offscreen_viewport(args) }
+    let glyphs = draw.TextOverlay.new_unicode(face.clone(), UI_FONT_PX, view.scale) catch { e => fail atlas_fail(e) }
+    let ring: Vec<draw.AsyncColorReadbackRing> = []
+    errdefer destroy_rings(g.dev, mut ring)
+    if !windowed { ring.push(draw.AsyncColorReadbackRing.create(g.dev, g.format, view.width, view.height) catch { e => fail gpu_fail("offscreen view", e) }) }
+    let now = std.sys.Clock.now()
+    let pace = LivePace.new(codemode.obj([("path", .Str(args.scene.clone()))]), now)?
+    let session = myaku_mcp.EngineSession.with_options(config, myaku_mcp.EngineOptions { seed: DEFAULT_SESSION_SEED })
+    errdefer session.close()
+    session.open_scene() catch { e => fail LabError { detail: "cannot open ${args.scene}: ${e.message}" } }
+    session.set_view(studio.StudioView { mode: args.mode, model_path: args.model.clone() })
+    let bench: Vec<StudioBench> = if args.bench is .Some(scenario) { [StudioBench { scenario }] } else { [] }
+    let signals = open_stop_signals()?
+    StudioHost {
+        args: args.clone(), prototype: prototype.clone(), desk: move desk, session: move session, bridge: bridge.share(), signals: move signals
+        config: config.clone(), shelf: new_shelf(config.workspace_root), g, windowed, url: url.clone(), glyphs, view, ring: move ring
+        pace, bench: move bench, last_update: now, began: now
+    }
+}
+
+priv fn destroy_rings(dev: draw.DeviceHandle, mut rings: Vec<draw.AsyncColorReadbackRing>) needs { draw.Gpu, std.sys.Stdio } {
+    wait_idle(dev)
+    for r in mut rings { r.destroy() }
+    rings.clear()
+}
+
+priv fn StudioHost.close(move h: StudioHost) needs { platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Signals } {
+    let StudioHost { desk, session, bridge, signals, shelf, scene, turntable, ring, fences, g, .. } = move h
+    wait_idle(g.dev)
+    for f in fences { draw.Gpu.release_fence(g.dev, f) }
+    destroy_rings(g.dev, mut ring)
+    for t in mut turntable { close_turntable(mut t, g) }
+    close_scene(mut scene, g)
+    close_shelf(move shelf)
+    close_stop_signals(move signals)
+    bridge.release()
+    session.close()
+    close_gpu_6(move desk)
+}
+
+// Small services
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000 }
+
+priv fn StudioHost.size(h: StudioHost) -> PictureSize { PictureSize { width: h.view.width, height: h.view.height } }
+
+/// Lends the Studio's device to whatever a script asks to have rendered.
+priv fn StudioHost.lender(h: StudioHost) -> BridgeHost { BridgeHost { workspace_root: h.config.workspace_root.clone(), gpu: .Some(h.g) } }
+
+/// Tells the person something once. The panels show it until something else happens.
+priv fn StudioHost.say(mut h: StudioHost, text: str) { h.message = studio.feed_summary(text) }
+
+/// Runs one engine operation for the person at the Studio and waits for it on screen.
+priv fn StudioHost.edit(mut h: StudioHost, op: str, args: Vec<codemode.CodeValue>) -> codemode.BridgeReply needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock
+} fails { LabError } {
+    let asked = std.sys.Clock.now()
+    let was = h.session.revision()
+    begin_models(h.shelf)
+    let done = provide { MetalRenderPort(h.lender()), myaku_mcp.MemArtifactStore, StudioModels(h.shelf) } {
+        try h.session.human_edit(op, codemode.arr(args.clone()), wall_ms())
+    }
+    let ended = std.sys.Clock.now()
+    let reloads: Vec<ModelReload> = []
+    for r in settle_models(h.shelf, done.is_ok(), h.session.view().model_path) { reloads.push(adopt_reload(h.session, h.shelf, r, wall_ms())) }
+    if done is .Err(e) { fail LabError { detail: e.message.clone() } }
+    if h.session.revision() != was {
+        let feed = h.session.feed()
+        if !feed.is_empty() && feed[0].changed {
+            h.expect_edit(feed[0].seq, studio.EditTimes { received_ns: asked, drained_ns: asked, done_ns: ended }, .Human, reloads)
+        }
+    }
+    h.remember_reloads(reloads)
+    done.ok() ?? fail LabError { detail: "$op did not run" }
+}
+
+/// Waits for a committed edit to reach the screen. Which frame can show it depends on what it changed.
+priv fn StudioHost.expect_edit(mut h: StudioHost, seq: u64, times: studio.EditTimes, by: studio.FeedOrigin, reloads: [ModelReload]) {
+    let .Some(r) = h.session.reach_of(seq) else { return }
+    let scope: studio.EditScope = if r.scene && r.models.is_empty() { .Scene } else { .Mixed }
+    // The same script may have replaced the model and so dropped overrides. No frame shows such an edit whole.
+    let torn = false
+    for x in reloads { torn = torn || x.before != x.after }
+    if !r.scene && r.models.len() == 1 && !torn && shelf_summary(h.shelf, r.models[0]) is .Some(m) {
+        scope = .Model { path: r.models[0].clone(), generation: m.generation }
+    }
+    let warm = h.bench.is_empty() || h.bench[0].stats.seen >= studio.BENCH_WARMUP_FRAMES
+    h.edits.add(studio.EditMark { seq, revision: h.session.revision(), scope, counted: by == .Agent && warm, times })
+}
+
+/// Keeps what it takes to compare a model with the copy it replaced.
+priv fn StudioHost.remember_reloads(mut h: StudioHost, reloads: [ModelReload]) {
+    for r in reloads {
+        h.say(r.summary)
+        h.reloads.retain({ x => x.path != r.path })
+        h.reloads.push(r.clone())
+        if h.reloads.len() > MODELS_KEPT { let _ = h.reloads.try_remove(0) }
+    }
+}
+
+/// The reload behind a feed entry, if both of its models are still here and one is on show.
+priv fn StudioHost.reload_of(h: StudioHost, seq: u64) -> Option<ModelReload> {
+    let path = h.session.view().model_path
+    for r in h.reloads { if r.seq == seq && r.path == path && shelf_previous(h.shelf, path).is_some() { return .Some(r.clone()) } }
+    .None
+}
+
+/// What the shelf holds of the model on show. Opens it if need be.
+priv fn StudioHost.open_model(h: StudioHost, path: str) -> studio.ModelSummary needs { std.sys.Fs } fails { LabError } {
+    match try open_shelved(h.shelf, path) {
+        .Ok(m) => m
+        .Err(e) => fail LabError { detail: e.message.clone() }
+    }
+}
+
+// The frame
+
+/// Starts a frame's clock. Call it before polling input, so that routing, picking, commands and panels all
+/// count as the frame's work. An `update` without it starts the frame itself.
+pub fn StudioHost.begin_frame(mut h: StudioHost) needs { std.sys.Clock } {
+    h.began = std.sys.Clock.now()
+    h.begun = true
+    h.waited = 0
+    h.times = studio.FrameTimes {}
+}
+
+/// Books time blocked on the swapchain or a fence. Nothing else belongs in it.
+priv fn StudioHost.note_wait(mut h: StudioHost, from: u64, to: u64) {
+    h.waited += to - from
+    h.times.gpu_wait = .Some((h.times.gpu_wait ?? 0.0) + studio.ns_to_ms(to - from))
+}
+
+/// Tells an offscreen Studio how large its view is, in physical pixels, and how many of them make a
+/// point. `--viewport-px` keeps its size and takes only the rest. Call it before `update`.
+pub fn StudioHost.set_viewport(mut h: StudioHost, v: StudioViewport) needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs
+} fails { LabError } {
+    if v.width == 0 || v.height == 0 || v.logical_width == 0 || v.logical_height == 0 { return }
+    let next = v
+    if h.args.viewport_px is .Some(fixed) && !h.windowed {
+        next.width = fixed.0
+        next.height = fixed.1
+    }
+    if next == h.view && !h.stale_glyphs { return }
+    // A step that fails is tried again by the next call, because the view keeps its old size until then.
+    for r in mut h.ring { r.resize(next.width, next.height) catch { e => fail gpu_fail("offscreen view", e) } }
+    if h.glyphs.rescale(next.scale) catch { e => fail atlas_fail(e) } { h.stale_glyphs = true }
+    h.view = next
+    if h.stale_glyphs { h.rebuild()? }
+}
+
+/// Replaces the font and glyphs. The host's labels and the front end's panels draw from one atlas, so a
+/// front end that needs other glyphs hands over the whole overlay, at the view's scale.
+pub fn StudioHost.set_glyphs(mut h: StudioHost, move glyphs: draw.TextOverlay) needs { platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs } fails { LabError } {
+    h.glyphs = move glyphs
+    h.rebuild()?
+}
+
+pub fn StudioHost.glyphs(h: StudioHost) -> draw.TextOverlay { h.glyphs.clone() }
+
+/// The atlas is fixed when a renderer is made, so new glyphs take new renderers.
+priv fn StudioHost.rebuild(mut h: StudioHost) needs { platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs } fails { LabError } {
+    let size = h.size()
+    rebuild_scene(mut h.scene, h.g, size, h.glyphs)?
+    for t in mut h.turntable { close_turntable(mut t, h.g) }
+    h.turntable.clear()
+    forget_frames(mut h.seen)
+    h.stale_glyphs = false
+}
+
+/// The part of the view no panel covers, in physical pixels.
+pub fn StudioHost.set_clear_area(mut h: StudioHost, area: draw.Rect2D) { h.clear = .Some(area) }
+
+/// Steps the world by the time that has passed, answers MCP clients and brings the pictures up to date.
+/// Fails only when the Studio cannot go on.
+pub fn StudioHost.update(mut h: StudioHost) needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals
+} fails { LabError } {
+    if !h.begun { h.begin_frame() }
+    h.begun = false
+    let now = std.sys.Clock.now()
+    if stop_asked(h.signals) { h.stopping = true }
+    h.direct_bench()?
+    if h.windowed {
+        let m = platform.window_metrics(h.g.window)
+        if m.has_drawable() { h.set_viewport(viewport_of(m))? }
+    }
+    h.advance(now)?
+    h.answer()?
+    if h.session.scene_status() is .Some(s) { h.timeline.follow(s.path, s.tick) }
+    if h.session.view().mode == .ModelWorkbench { h.watch_model(now) }
+    h.follow()?
+    h.times.engine = .Some(studio.ns_to_ms(std.sys.Clock.now() - now))
+}
+
+/// Moves the clock of whichever mode is on show. Nothing moves during a comparison.
+priv fn StudioHost.advance(mut h: StudioHost, now: u64) fails { LabError } {
+    let view = h.session.view()
+    let held = h.session.showing().is_some()
+    let due = h.pace.due(now, view.mode != .Scene || view.scene_paused || held)
+    if due > 0 { h.session.step(due) catch { e => fail LabError { detail: e.message.clone() } } }
+    let dt = studio.ns_to_ms(now - h.last_update) / 1000.0
+    h.last_update = now
+    if view.mode != .ModelWorkbench || !view.playback.playing || held { return }
+    let length = shelf_clip(h.shelf, view.model_path, view.playback.clip)
+    // A window that was hidden or stopped for a while goes on from where it was.
+    view.playback.advance(std.num.min(dt, 0.25), length)
+    h.session.set_view(view)
+}
+
+/// Answers queued MCP requests and files what the scripts among them did. It stops after one that
+/// changed something, so that each change gets a frame of its own.
+priv fn StudioHost.answer(mut h: StudioHost) needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock
+} fails { LabError } {
+    for _ in 0..STUDIO_OPS_PER_FRAME {
+        if h.bridge.pending() == 0 || h.answer_one()? { break }
+    }
+    if h.session.scene_status() is .Some(s) {
+        h.pace.follow(codemode.obj([("path", .Str(s.path)), ("tick_rate", .Int(s.tick_rate.to_i64()))]))?
+    }
+}
+
+/// Answers one request and returns whether it committed a change to the scene, the overrides or a model.
+priv fn StudioHost.answer_one(mut h: StudioHost) -> bool needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock
+} fails { LabError } {
+    let done: Vec<(FiledScript, studio.EditTimes)> = []
+    let wall = wall_ms()
+    let ran = provide { MetalRenderPort(h.lender()), myaku_mcp.DiskArtifactStore(h.config), StudioModels(h.shelf) } {
+        provide { myaku_mcp.StudioEngineHost(h.session) } {
+            h.bridge.drain_observed(1, h.config, { =>
+                begin_models(h.shelf)
+                h.session.begin_change()
+            }, { op =>
+                let times = studio.EditTimes { received_ns: op.received_ns, drained_ns: op.drained_ns, done_ns: op.done_ns }
+                done.push((file_script(h.session, h.shelf, op.execute, wall), times))
+            })
+        }
+    } catch { e => fail artifact_fail(e) }
+    h.requests += ran
+    let changed = false
+    for (f, times) in done {
+        if f.changed && f.seq is .Some(seq) { h.expect_edit(seq, times, .Agent, f.reloads) }
+        changed = changed || needs_frame(f)
+        h.remember_reloads(f.reloads)
+    }
+    changed
+}
+
+/// Reads the model on show again after its file changed.
+priv fn StudioHost.watch_model(mut h: StudioHost, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if now - h.last_poll < MODEL_POLL_NS { return }
+    h.last_poll = now
+    let path = h.session.view().model_path
+    match look_at_model(h.shelf, path) {
+        .Quiet => ()
+        .Failed { error } => {
+            let _ = h.session.record_reload(false, "kept the last good model: $error", wall_ms())
+            h.say("not reloaded: $error")
+        }
+        .Reloaded { old, new } => h.remember_reloads([adopt_reload(h.session, h.shelf, Replaced { path, old, new }, wall_ms())])
+    }
+}
+
+/// Takes up the comparison the engine has now, and ends one whose models are gone.
+priv fn StudioHost.follow_comparison(mut h: StudioHost) {
+    let showing = h.session.showing()
+    if h.is_reload() && showing is .Some((seq, _)) && h.reload_of(seq).is_none() {
+        h.end_showing()
+        return
+    }
+    if showing == h.showing { return }
+    h.showing = showing
+    h.shown.clear()
+    let .Some(s) = h.session.shown_state(STUDIO_CATCH_UP) else { return }
+    if s.entry.origin == .HotReload {
+        let .Some(r) = h.reload_of(s.entry.seq) else {
+            h.end_showing()
+            return
+        }
+        s.edits = if s.side == .Before { r.before } else { r.after }
+    }
+    h.shown.push(s)
+}
+
+/// Whether the comparison is between two copies of the model. The scene is the live one then.
+priv fn StudioHost.is_reload(h: StudioHost) -> bool { !h.shown.is_empty() && h.shown[0].entry.origin == .HotReload }
+
+/// Brings the pictures to the engine's state. A state that cannot be drawn leaves the last picture up.
+priv fn StudioHost.follow(mut h: StudioHost) needs { platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs } fails { LabError } {
+    let view = h.session.view()
+    h.follow_comparison()
+    h.on_trial = false
+    let size = h.size()
+    if view.mode == .Scene {
+        h.trial = .None
+        follow_scene(mut h.scene, h.session, h.lender(), h.g, size, h.glyphs)?
+        if h.shown.is_empty() || h.is_reload() { drop_kept(mut h.scene, h.g) } else {
+            let made = try keep_scene(mut h.scene, h.shown[0], h.lender(), h.g, size, h.glyphs)
+            if made is .Err(e) {
+                h.say("one side of #${h.shown[0].entry.seq} cannot be drawn: ${e.detail}")
+                h.end_showing()
+            }
+        }
+        h.read_authored(view)?
+        return
+    }
+    let opened = try h.open_model(view.model_path)
+    if opened is .Err(e) {
+        h.say(e.detail)
+        return
+    }
+    if h.turntable.is_empty() { h.turntable.push(new_turntable(h.g, size, h.glyphs)?) }
+    follow_model(mut h.turntable[0], h.shelf, view.model_path, h.g)?
+    light_model(mut h.turntable[0], view.lighting)?
+    let edits = if h.shown.is_empty() { h.session.material_edits() } else { h.shown[0].edits.clone() }
+    if h.trial is .Some(t) {
+        // The model may have been replaced, or a comparison begun, since the slider moved.
+        h.on_trial = h.material_refusal(t.target).is_none()
+        if h.on_trial { edits = with_trial(edits, t) } else { h.trial = .None }
+    }
+    patch_model(mut h.turntable[0], h.model_on_show(), edits)
+    h.turntable[0].revision = h.session.revision()
+    if view.model_camera.is_none() {
+        view.model_camera = .Some(shelf_camera(h.shelf, view.model_path).to_camera_focus())
+        h.session.set_view(view)
+    }
+}
+
+/// A change to a material that nobody has made yet.
+@derive(Eq)
+pub struct MaterialTrial {
+    pub target: studio.MaterialTarget
+    pub patch: studio.MaterialPatch
+}
+
+/// `edits` with one more patch over whatever they say about the material.
+priv fn with_trial(edits: [studio.MaterialEdit], t: MaterialTrial) -> Vec<studio.MaterialEdit> {
+    let (model, material) = (t.target.model_path.clone(), t.target.material_name.clone())
+    let out = [e.clone() for e in edits if e.model != model || e.material != material]
+    out.push(studio.MaterialEdit { patch: studio.patch_for(edits, model, material).merged(t.patch), model, material })
+    out
+}
+
+/// Why a change to this material has to be dropped, if it has to: the past cannot be edited, and what a panel
+/// showed may have been replaced since.
+priv fn StudioHost.material_refusal(h: StudioHost, t: studio.MaterialTarget) -> Option<str> {
+    if h.session.showing().is_some() { return .Some("go back to the live state to change a material") }
+    let gone = "'${t.material_name}' is not the material on show any more, so the change was dropped"
+    if h.session.view().model_path != t.model_path { return .Some(gone) }
+    let .Some(m) = shelf_summary(h.shelf, t.model_path) else { return .Some(gone) }
+    if m.generation != t.model_generation { return .Some(gone) }
+    for x in m.materials { if x.name == t.material_name { return .None } }
+    .Some(gone)
+}
+
+/// Draws a material as it would be with the patch, without an edit: no revision, no feed entry and nothing
+/// an agent can read. `.None` ends it. Commit the result with `PatchMaterial`. Returns whether there is a
+/// trial now. One for a material that is not on show is dropped, as is any during a comparison, and a trial
+/// ends by itself when either comes to be so.
+pub fn StudioHost.try_material(mut h: StudioHost, trial: Option<MaterialTrial>) -> bool {
+    h.trial = .None
+    let .Some(t) = trial else { return false }
+    if t.patch.problem().is_some() || h.material_refusal(t.target).is_some() { return false }
+    h.trial = .Some(t.clone())
+    true
+}
+
+/// Goes back to the live state.
+priv fn StudioHost.end_showing(mut h: StudioHost) {
+    h.session.show_live()
+    h.showing = .None
+    h.shown.clear()
+}
+
+/// Takes the scene's own camera after a load or an edit. A view nobody has moved starts from it.
+priv fn StudioHost.read_authored(mut h: StudioHost, view: studio.StudioView) fails { LabError } {
+    let .Some(s) = h.session.scene_status() else { return }
+    if h.scene.live.is_empty() { return }
+    if h.authored_at != .Some((s.path.clone(), s.revision)) {
+        let scene = h.scene.live[0].project.scene
+        h.authored = cinematic_camera(film(authored_timeline(scene, 1)?, 0, []), h.view.width, h.view.height)
+        h.authored_at = .Some((s.path.clone(), s.revision))
+    }
+    if view.scene_camera.is_none() {
+        let next = view.clone()
+        next.scene_camera = .Some(studio.OrbitCamera.from_camera_3d(h.authored, h.view.scale).to_camera_focus())
+        h.session.set_view(next)
+    }
+}
+
+/// The camera of the mode on show.
+pub fn StudioHost.camera(h: StudioHost) -> studio.OrbitCamera {
+    let view = h.session.view()
+    let c = match view.mode {
+        .Scene => studio.OrbitCamera.from_camera_3d(h.authored, h.view.scale)
+        .ModelWorkbench => shelf_camera(h.shelf, view.model_path)
+    }
+    c.display_scale = h.view.scale
+    if view.camera() is .Some(f) { c.apply_focus(f) }
+    c.set_viewport(h.view.width, h.view.height)
+    c
+}
+
+priv fn StudioHost.set_camera(h: StudioHost, c: studio.OrbitCamera) {
+    let view = h.session.view()
+    view.set_camera(c.to_camera_focus())
+    h.session.set_view(view)
+}
+
+/// The picture Scene mode shows: the live one, or one side of a feed entry.
+priv fn StudioHost.scene_on_show(h: StudioHost) -> Option<OnShow> {
+    if !h.shown.is_empty() && !h.is_reload() {
+        for k in h.scene.kept { if k.side == h.shown[0].side { return .Some(.KeptScene { id: k.id }) } }
+        return .None
+    }
+    if h.scene.live.is_empty() { .None } else { .Some(.LiveScene { id: h.scene.live_id }) }
+}
+
+/// Where a kept scene is in the list.
+priv fn kept_at(p: ScenePicture, id: u64) -> Option<u64> {
+    for i in 0..p.kept.len() { if p.kept[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Whether the picture a frame was drawn from is still there.
+priv fn StudioHost.still_here(h: StudioHost, s: OnShow) -> bool {
+    match s {
+        .LiveScene { id } => !h.scene.live.is_empty() && h.scene.live_id == id
+        .KeptScene { id } => kept_at(h.scene, id).is_some()
+        .Turntable { id, copy } => !h.turntable.is_empty() && h.turntable[0].uploads == id && copy < h.turntable[0].models.len()
+    }
+}
+
+/// What a frame of this picture tells about edits.
+priv fn StudioHost.content_of(h: StudioHost, s: OnShow) -> studio.FrameContent {
+    if !h.shown.is_empty() { return .Historical }
+    match s {
+        .LiveScene { .. } => if h.scene.refused.is_none() && h.scene.seen is .Some(w) { .Scene { revision: w.revision } } else { .Historical }
+        .KeptScene { .. } => .Historical
+        // A trial can hide what an agent changed, so no edit is measured by such a frame.
+        .Turntable { .. } if h.on_trial => .Historical
+        .Turntable { .. } => .Model { path: h.turntable[0].path.clone(), generation: h.turntable[0].generation, revision: h.turntable[0].revision }
+    }
+}
+
+/// Where an entity of the scene on show stands.
+priv fn StudioHost.entity_at(h: StudioHost, id: str) -> Option<math.Vec3> {
+    match h.scene_on_show()? {
+        .KeptScene { id: kept } => h.scene.kept[kept_at(h.scene, kept)?].view.set.demo.position(id)
+        _ => h.scene.live[0].set.demo.position(id)
+    }
+}
+
+/// What one frame draws under the panels.
+priv struct ViewContents {
+    seen: SeenFrame
+    marks: draw.Batch2D
+    text: Vec<draw.TextQuad> = []
+}
+
+priv const SELECTION_INK: (u8, u8, u8, u8) = (255, 190, 60, 230)
+
+priv fn StudioHost.compose_scene(h: StudioHost, cam: studio.OrbitCamera, selected: Option<str>) -> Option<ViewContents> {
+    let marks = draw.Batch2D.new()
+    marks.layer = -1
+    let on_show = h.scene_on_show()?
+    let live = on_show is .LiveScene { .. }
+    let v = if on_show is .KeptScene { id } { h.scene.kept[kept_at(h.scene, id)?].view } else { h.scene.live[0] }
+    let frame = v.stage.frame(v.set.demo, cam.view, .None)
+    let gizmo: Option<(str, math.Vec3)> = .None
+    if selected is .Some(id) {
+        let object = entity_object(v.stage, id)
+        let at = v.set.demo.position(id)
+        let dragged = false
+        if h.drag is .Some(d) && d.entity == id && at is .Some(p) {
+            let shift = math.Mat4.from_translation(d.preview.sub(p))
+            for item in mut frame.items { if item.object_id == object { item.model = shift.mul(item.model) } }
+            at = .Some(d.preview)
+            dragged = true
+        }
+        let (r, g, b, a) = SELECTION_INK
+        if object_box(v.stage, frame.items, object) is .Some(edges) { studio.push_world_box(mut marks, cam.view, edges.0, edges.1, 1.5 * h.view.scale, draw.Color2D.srgba(r, g, b, a)) }
+        if at is .Some(p) && live {
+            let active: Option<studio.GizmoAxis> = if h.drag is .Some(d) { .Some(d.axis) } else { .None }
+            studio.push_gizmo(mut marks, cam, p, active)
+            // A gizmo at a preview is no place to start another drag from.
+            if !dragged { gizmo = .Some((id.clone(), p)) }
+        }
+    }
+    .Some(ViewContents { seen: SeenFrame { id: h.frames, on_show, frame, cam: cam.clone(), width: h.view.width, height: h.view.height, gizmo }, marks })
+}
+
+/// The turntable's copy on show: the current model, or the one the last reload replaced.
+priv fn StudioHost.model_on_show(h: StudioHost) -> u64 {
+    if h.is_reload() && h.shown[0].side == .Before && !h.turntable.is_empty() && h.turntable[0].models.len() > 1 { 1 } else { 0 }
+}
+
+priv fn StudioHost.compose_model(h: StudioHost, cam: studio.OrbitCamera, view: studio.StudioView) -> Option<ViewContents> {
+    let copy = h.model_on_show()
+    if h.turntable.is_empty() || copy >= h.turntable[0].models.len() || h.turntable[0].path != view.model_path { return .None }
+    let marks = draw.Batch2D.new()
+    marks.layer = -1
+    let p = view.playback
+    let generation = h.turntable[0].generation
+    let bones: Vec<studio.BoneState> = []
+    let drawn: Option<(draw.PbrSceneDesc, Vec<math.Mat4>, Vec<studio.OverlayLabel>)> = h.shelf.book.with_mutex { b =>
+        let .Some(i) = shelved(b, view.model_path) else { return .None }
+        if b.models[i].generation != generation || (copy == 1 && b.models[i].previous.is_empty()) { return .None }
+        let m = if copy == 1 { b.models[i].previous[0] } else { b.models[i].model }
+        let joints: Vec<math.Mat4> = if m.pose(p.clip, p.time_s, p.looping) is .Some(pose) { pose.skin_matrices } else { [] }
+        let labels = studio.push_model_overlays(mut marks, cam, m, view)
+        if view.overlays.skeleton { bones = m.bones(p.clip, p.time_s, p.looping) }
+        .Some((view.lighting.scene_desc(cam.view, m.center(), m.radius()), joints, labels))
+    }
+    let .Some((desc, joints, labels)) = drawn else { return .None }
+    let text: Vec<draw.TextQuad> = []
+    for l in labels { h.push_label(mut text, l) }
+    let on_show = OnShow.Turntable { id: h.turntable[0].uploads, copy }
+    let frame = turntable_frame(h.turntable[0].models[copy], desc, joints)
+    .Some(ViewContents { seen: SeenFrame { id: h.frames, on_show, frame, cam: cam.clone(), width: h.view.width, height: h.view.height, bones }, marks, text })
+}
+
+/// Lays out a label unless a panel would be over it.
+priv fn StudioHost.push_label(h: StudioHost, mut quads: Vec<draw.TextQuad>, l: studio.OverlayLabel) {
+    let (w, tall) = h.glyphs.atlas.measure_text(h.glyphs.font, l.text)
+    if h.clear is .Some(c) && (l.x < c.x || l.y < c.y || l.x + w > c.x + c.w || l.y + tall > c.y + c.h) { return }
+    draw.append_text_quads(mut quads, h.glyphs.atlas.layout_text(h.glyphs.font, l.text, l.x, l.y), color.Rgb { r: 0.9, g: 0.92, b: 0.95 }, 1.0)
+}
+
+priv fn StudioHost.compose(h: StudioHost) -> Option<ViewContents> {
+    let view = h.session.view()
+    let cam = h.camera()
+    match view.mode {
+        .Scene => h.compose_scene(cam, view.selected_entity)
+        .ModelWorkbench => h.compose_model(cam, view)
+    }
+}
+
+/// Draws the view with its overlays and then `hud` and `quads` over it, straight to the window. Returns
+/// false when nothing was shown, because the window has no drawable or there is nothing to draw yet.
+pub fn StudioHost.render_viewport_to_swapchain(mut h: StudioHost, hud: draw.Batch2D, quads: [draw.TextQuad]) -> bool needs {
+    platform.Native, draw.Gpu, std.sys.Clock
+} fails { LabError } {
+    if !h.windowed { fail LabError { detail: "this Studio draws offscreen" } }
+    let start = std.sys.Clock.now()
+    h.release_done_fences()
+    let .Some(c) = h.compose() else { return false }
+    c.marks.append(hud)
+    for q in quads { c.text.push(q) }
+    let asked = std.sys.Clock.now()
+    let acquired = asked
+    let shown: Result<Option<draw.FenceHandle>, draw.GpuError> = match c.seen.on_show {
+        .LiveScene { .. } => try present_view(mut h.scene.live[0].stage.renderer, h.g, c) { => acquired = std.sys.Clock.now() }
+        .KeptScene { id } => try present_view(mut h.scene.kept[kept_at(h.scene, id) ?? 0].view.stage.renderer, h.g, c) { => acquired = std.sys.Clock.now() }
+        .Turntable { .. } => try present_view(mut h.turntable[0].renderer, h.g, c) { => acquired = std.sys.Clock.now() }
+    }
+    if shown is .Err(e) { fail gpu_fail("Studio frame", e) }
+    let submitted = std.sys.Clock.now()
+    h.note_wait(asked, acquired)
+    h.times.record_3d = .Some(studio.ns_to_ms(submitted - start - (acquired - asked)))
+    let .Some(fence) = shown.ok() ?? .None else { return false }
+    let id = c.seen.id
+    let fresh = h.edits.rendered(id, h.content_of(c.seen.on_show))
+    note_drawn(mut h.seen, move c.seen)
+    if !fresh {
+        h.fences.push(fence)
+        h.presented(id, .Some(submitted), .None)
+        return true
+    }
+    // This frame is the first to show an edit, so it is worth knowing when the GPU finished it.
+    let blocked = std.sys.Clock.now()
+    let waited = try draw.Gpu.wait_for_fence(h.g.dev, fence)
+    let done = std.sys.Clock.now()
+    h.note_wait(blocked, done)
+    draw.Gpu.release_fence(h.g.dev, fence)
+    if waited is .Err(e) { fail gpu_fail("frame fence", e) }
+    h.presented(id, .Some(submitted), .Some(done))
+    true
+}
+
+priv fn present_view(mut r: draw.PbrRenderer3D, g: Gpu6, c: ViewContents, acquired: () -> ()) -> Option<draw.FenceHandle> needs { draw.Gpu } fails { draw.GpuError } {
+    let f = c.seen.frame
+    r.render_frame_fenced(g.win, f.desc, f.items, f.skinned, f.joints, f.additive, f.alpha, c.marks, c.text, acquired)?
+}
+
+priv fn StudioHost.release_done_fences(mut h: StudioHost) needs { draw.Gpu } {
+    let flying: Vec<draw.FenceHandle> = []
+    for f in h.fences { if draw.Gpu.query_fence(h.g.dev, f) { draw.Gpu.release_fence(h.g.dev, f) } else { flying.push(f) } }
+    h.fences = move flying
+}
+
+/// Notes that an edit reached the screen as far as this process can tell. Nobody here sees the scan-out.
+priv fn StudioHost.on_glass(mut h: StudioHost, m: studio.EditMark) {
+    let end = m.times.gpu_done_ns ?? m.times.submitted_ns ?? 0
+    if end > 0 { h.session.note_glass(m.seq, studio.ns_to_ms(end - m.times.received_ns)) }
+    if !m.counted { return }
+    h.commits += 1
+    for b in mut h.bench { b.stats.record_edit(m.times) }
+}
+
+/// Counts the edits that no frame showed by themselves.
+priv fn StudioHost.count_left_out(mut h: StudioHost) {
+    let n = [m.seq for m in h.edits.take_left_out() if m.counted].len()
+    for b in mut h.bench { b.stats.edits_excluded += n }
+}
+
+/// Draws the view with its overlays into the persistent offscreen target and returns the newest pixels
+/// that have come back, tightly packed RGBA, top row first. `.None` means nothing new: show the last
+/// image again. It waits for the GPU only for a frame that carries an edit. Give the frame's ID to
+/// `presented` once it is on screen.
+pub fn StudioHost.render_viewport_offscreen_rgba(mut h: StudioHost) -> Option<draw.CompletedColorFrame> needs {
+    platform.Native, draw.Gpu, std.sys.Clock
+} fails { LabError } {
+    if h.ring.is_empty() { fail LabError { detail: "this Studio draws to a window" } }
+    let start = std.sys.Clock.now()
+    let ready = h.ring[0].poll_latest() catch { e => fail gpu_fail("reading the view", e) }
+    let read = std.sys.Clock.now()
+    let .Some(c) = h.compose() else { return ready }
+    let id = c.seen.id
+    let queued: Result<bool, draw.GpuError> = match c.seen.on_show {
+        .LiveScene { .. } => try offscreen_view(mut h.scene.live[0].stage.renderer, mut h.ring[0], id, c)
+        .KeptScene { id: kept } => try offscreen_view(mut h.scene.kept[kept_at(h.scene, kept) ?? 0].view.stage.renderer, mut h.ring[0], id, c)
+        .Turntable { .. } => try offscreen_view(mut h.turntable[0].renderer, mut h.ring[0], id, c)
+    }
+    if queued is .Err(e) { fail gpu_fail("offscreen Studio frame", e) }
+    let recorded = std.sys.Clock.now()
+    h.times.record_3d = .Some(studio.ns_to_ms(recorded - read))
+    h.times.readback = .Some(studio.ns_to_ms(read - start))
+    // The ring had no room, so there is no such frame and an edit waits for the next one.
+    if queued != .Ok(true) { return ready }
+    let fresh = h.edits.rendered(id, h.content_of(c.seen.on_show))
+    h.count_left_out()
+    note_drawn(mut h.seen, move c.seen)
+    if !fresh { return ready }
+    let edited = h.wait_offscreen_rgba()?
+    if edited.is_some() { edited } else { ready }
+}
+
+/// Waits for the newest frame that `render_viewport_offscreen_rgba` has queued and returns its pixels. It
+/// draws nothing and only adds to the frame's waiting time. `.None` when nothing is on its way. Use it when
+/// the last image will not do: for the first frame, and after a resize, which drops the images under way.
+pub fn StudioHost.wait_offscreen_rgba(mut h: StudioHost) -> Option<draw.CompletedColorFrame> needs { draw.Gpu, std.sys.Clock } fails { LabError } {
+    if h.ring.is_empty() { fail LabError { detail: "this Studio draws to a window" } }
+    let blocked = std.sys.Clock.now()
+    let image = h.ring[0].wait_latest() catch { e => fail LabError { detail: "reading the view: $e" } }
+    h.note_wait(blocked, std.sys.Clock.now())
+    image
+}
+
+priv fn offscreen_view(mut r: draw.PbrRenderer3D, mut ring: draw.AsyncColorReadbackRing, id: u64, c: ViewContents) -> bool needs { draw.Gpu } fails { draw.GpuError } {
+    let f = c.seen.frame
+    r.render_offscreen(mut ring, id, f.desc, f.items, f.skinned, f.joints, f.additive, f.alpha, c.marks, c.text)?
+}
+
+/// Says that a front end with its own window has handed offscreen frame `frame_id` to the display. From
+/// then on clicks mean that frame. Times are nanoseconds by `std.sys.Clock`: `submitted_ns` is when the
+/// front end submitted it and `gpu_done_ns` when its GPU work ended. A time the front end did not observe
+/// is `.None` and stays unmeasured. The GPU's can still follow through `mark_gpu_done`.
+pub fn StudioHost.presented(mut h: StudioHost, frame_id: u64, submitted_ns: Option<u64>, gpu_done_ns: Option<u64>) {
+    note_presented(mut h.seen, frame_id)
+    if h.edits.presented(frame_id, submitted_ns, gpu_done_ns) is .Some(m) { h.on_glass(m) }
+    h.count_left_out()
+}
+
+/// Says when the GPU finished a frame that was `presented` before. A time before its submission is refused.
+pub fn StudioHost.mark_gpu_done(mut h: StudioHost, frame_id: u64, gpu_done_ns: u64) {
+    let .Some(m) = h.edits.gpu_done(frame_id, gpu_done_ns) else { return }
+    h.session.note_glass(m.seq, studio.ns_to_ms(gpu_done_ns - m.times.received_ns))
+    if m.counted { for b in mut h.bench { b.stats.record_gpu_done(m.times) } }
+}
+
+/// How a frame ended.
+@derive(Copy)
+pub struct FrameEnd {
+    /// CPU time spent on panels, if it was measured.
+    pub ui_ns: Option<u64> = .None
+    /// Time the front end itself spent waiting for the display. It does not count as work.
+    pub waited_ns: u64 = 0
+    /// Whether the display got the frame. One it did not get is no sample: the benchmark only counts it as
+    /// dropped, and the next frame's time runs from the last one that was presented.
+    pub presented: bool = true
+}
+
+/// Ends the frame that `begin_frame` began. Call it right after the frame was presented.
+pub fn StudioHost.finish_frame(mut h: StudioHost, end: FrameEnd) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    // Frame IDs and `--auto-exit-frames` count every frame.
+    h.frames += 1
+    if !end.presented {
+        for b in mut h.bench { b.stats.record_dropped() }
+        return
+    }
+    let t = h.times
+    if h.finished is .Some(last) { t.frame = .Some(studio.ns_to_ms(now - last)) }
+    t.work = .Some(studio.ns_to_ms(std.u64.saturating_sub(now - h.began, h.waited + end.waited_ns)))
+    if end.ui_ns is .Some(ns) { t.ui = .Some(studio.ns_to_ms(ns)) }
+    t.resized = h.drawn is .Some(v) && (v.width != h.view.width || v.height != h.view.height)
+    h.drawn = .Some(h.view)
+    h.finished = .Some(now)
+    h.times = t
+    h.ended = t
+    if t.frame is .Some(ms) {
+        h.recent.push(ms)
+        if h.recent.len() > FPS_WINDOW { let _ = h.recent.try_remove(0) }
+    }
+    for b in mut h.bench { b.stats.record(t, studio.BENCH_WARMUP_FRAMES) }
+}
+
+/// Sleeps out the rest of a 60 Hz frame, for a front end whose present does not wait. Call it after
+/// `finish_frame`.
+pub fn StudioHost.rest(h: StudioHost) needs { std.sys.Clock } { rest_of_frame(h.began) }
+
+/// Whether to stop: a signal, a server that failed, `--auto-exit-frames` or a finished benchmark.
+pub fn StudioHost.done(h: StudioHost) -> bool {
+    if h.stopping || (h.url.is_some() && h.bridge.is_closed()) { return true }
+    if h.args.auto_exit_frames is .Some(n) && h.frames >= n { return true }
+    h.bench_done()
+}
+
+/// Asks the loop to end, as closing the window does.
+pub fn StudioHost.quit(mut h: StudioHost) { h.stopping = true }
+
+/// The window the host opened, for `platform.poll_input`.
+pub fn StudioHost.window(h: StudioHost) -> platform.Window { h.g.window }
+
+pub fn StudioHost.viewport(h: StudioHost) -> StudioViewport { h.view }
+
+/// Where to save the last frame, once `done`. A front end with its own window saves that window itself;
+/// the other calls `save_screenshot`.
+pub fn StudioHost.wants_screenshot(h: StudioHost) -> Option<str> {
+    if h.screenshot_taken || !h.done() { .None } else { h.args.screenshot_out.clone() }
+}
+
+/// Draws the view and the panels once more and saves them as `--screenshot-out` asks.
+pub fn StudioHost.save_screenshot(mut h: StudioHost, hud: draw.Batch2D, quads: [draw.TextQuad]) needs {
+    platform.Native, draw.Gpu, std.sys.Fs
+} fails { LabError } {
+    let .Some(path) = h.args.screenshot_out.clone() else { return }
+    let .Some(c) = h.compose() else { fail LabError { detail: "there is nothing to save in $path" } }
+    c.marks.append(hud)
+    for q in quads { c.text.push(q) }
+    let f = c.seen.frame
+    let shot = match c.seen.on_show {
+        .LiveScene { .. } => try h.scene.live[0].stage.renderer.capture_frame(f.desc, f.items, f.skinned, f.joints, f.additive, f.alpha, c.marks, c.text)
+        .KeptScene { id } => try h.scene.kept[kept_at(h.scene, id) ?? 0].view.stage.renderer.capture_frame(f.desc, f.items, f.skinned, f.joints, f.additive, f.alpha, c.marks, c.text)
+        .Turntable { .. } => try h.turntable[0].renderer.capture_frame(f.desc, f.items, f.skinned, f.joints, f.additive, f.alpha, c.marks, c.text)
+    }
+    match shot {
+        .Ok(image) => save_binary(path, lab.encode_rgba_png(image.width, image.height, image.rgba8))?
+        .Err(e) => fail gpu_fail("screenshot", e)
+    }
+    h.screenshot_taken = true
+}
+
+// Commands
+
+priv fn point_value(p: math.Vec3) -> codemode.CodeValue {
+    codemode.obj([("x", .Float(p.x.to_f64())), ("y", .Float(p.y.to_f64())), ("z", .Float(p.z.to_f64()))])
+}
+
+priv fn factor_values(p: studio.MaterialPatch) -> codemode.CodeValue {
+    let out: Vec<(str, codemode.CodeValue)> = []
+    if p.base_color is .Some(c) { out.push(("base_color", codemode.arr([.Float(x.to_f64()) for x in c]))) }
+    if p.metallic is .Some(x) { out.push(("metallic", .Float(x.to_f64()))) }
+    if p.roughness is .Some(x) { out.push(("roughness", .Float(x.to_f64()))) }
+    if p.emissive is .Some(c) { out.push(("emissive", codemode.arr([.Float(x.to_f64()) for x in c]))) }
+    codemode.obj(out)
+}
+
+/// Does what a person asked for, in either prototype. Edits go through the engine's own operations, so
+/// they reach the feed and an agent sees them. Returns false when the command was refused, and then the
+/// snapshot's `message` says why.
+pub fn StudioHost.apply(mut h: StudioHost, c: studio.StudioCommand) -> bool needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock
+} {
+    h.message = ""
+    let done = try h.carry_out(c)
+    if done is .Err(e) { h.say(e.detail) }
+    done.is_ok()
+}
+
+priv fn StudioHost.carry_out(mut h: StudioHost, c: studio.StudioCommand) needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock
+} fails { LabError } {
+    let view = h.session.view()
+    // An edit is made to the live state, so that is what has to be on show.
+    // A material is not changed during a comparison, because its sliders show the past.
+    let edits = c is .MoveEntity { .. } || c is .ResetScene || c is .Revert { .. }
+    if edits || ((c is .StepTick || c is .SeekTick { .. }) && view.mode == .Scene) { h.end_showing() }
+    match c {
+        .SetMode { mode } => {
+            if mode == .ModelWorkbench { let _ = h.open_model(view.model_path)? }
+            let _ = h.cancel()
+            view.mode = mode
+        }
+        .SelectEntity { id } => {
+            if id is .Some(name) && h.entity_at(name).is_none() { fail LabError { detail: "the scene has no entity '$name'" } }
+            view.selected_entity = id.clone()
+        }
+        .SelectBone { name } => {
+            if name is .Some(n) && !shelf_joints(h.shelf, view.model_path).contains(n) { fail LabError { detail: "the model has no bone '$n'" } }
+            view.selected_bone = name.clone()
+        }
+        .SelectMaterial { name } => {
+            if name is .Some(n) {
+                let known = false
+                for m in h.open_model(view.model_path)?.materials { if m.name == n { known = true } }
+                if !known { fail LabError { detail: "the model has no material '$n'" } }
+            }
+            view.selected_material = name.clone()
+        }
+        .SetPaused { paused } => view.set_paused(paused)
+        .StepTick => return h.step_one(view)?
+        .SeekTick { tick } => return h.seek(view, tick)?
+        .SetLighting { preset } => view.lighting = preset
+        .SetOverlay { kind, on } => view.overlays.set(kind, on)
+        .SetClip { index } => {
+            let clips = h.open_model(view.model_path)?.clips
+            if index >= clips.len() { fail LabError { detail: "the model has no clip $index" } }
+            view.playback.clip = .Some(clips[index].name.clone())
+            view.playback.time_s = 0.0
+        }
+        .SetSpeed { speed } => view.playback.speed = speed
+        .Scrub { frame } => view.playback.scrub(frame, shelf_clip(h.shelf, view.model_path, view.playback.clip))
+        .FrameSelection => return h.frame_selection(view)
+        .MoveEntity { id, to } => {
+            let _ = h.edit("myaku.scene.patch", [.Str(id.clone()), point_value(to)])?
+            return
+        }
+        .ResetScene => {
+            let s = h.session.scene_status() ?? fail LabError { detail: "no scene is loaded" }
+            let _ = h.edit("myaku.scene.load", [.Str(s.path)])?
+            h.timeline = studio.SceneTimeline.new()
+            return
+        }
+        .PatchMaterial { target, patch } => {
+            h.trial = .None
+            if patch.problem() is .Some(why) { fail LabError { detail: why } }
+            if h.material_refusal(target) is .Some(why) { fail LabError { detail: why } }
+            let _ = h.edit("myaku.studio.patch_material", [.Str(target.material_name.clone()), factor_values(patch)])?
+            return
+        }
+        .Revert { seq } => {
+            let _ = h.edit("myaku.studio.revert", [.Int(seq.to_i64())])?
+            return
+        }
+        .ShowBefore { seq, on } => return h.compare(seq, if on { .Before } else { .After })?
+        .ShowLive => {
+            h.end_showing()
+            return
+        }
+    }
+    h.session.set_view(view)
+}
+
+priv fn StudioHost.step_one(mut h: StudioHost, view: studio.StudioView) fails { LabError } {
+    let next = view.clone()
+    if view.mode == .Scene {
+        next.scene_paused = true
+        h.session.step(1) catch { e => fail LabError { detail: e.message.clone() } }
+    } else {
+        let length = shelf_clip(h.shelf, view.model_path, view.playback.clip)
+        next.playback.scrub((view.playback.frame() + 1) % studio.frame_count(length), length)
+    }
+    h.session.set_view(next)
+}
+
+/// Pauses the scene and takes it to `tick`, or as near as one seek may run.
+priv fn StudioHost.seek(mut h: StudioHost, view: studio.StudioView, tick: u64) fails { LabError } {
+    if view.mode != .Scene { fail LabError { detail: "the scene's tick can be changed in Scene mode" } }
+    let next = view.clone()
+    next.scene_paused = true
+    h.session.set_view(next)
+    let at = h.session.seek(tick, studio.SEEK_STEPS) catch { e => fail LabError { detail: e.message.clone() } }
+    h.timeline.sought(at)
+    if at != tick { h.say("stopped at tick $at, because one seek runs ${studio.SEEK_STEPS} steps at most") }
+}
+
+priv fn StudioHost.compare(mut h: StudioHost, seq: u64, side: studio.CompareSide) fails { LabError } {
+    for e in h.session.feed() {
+        // One reload back is as far as the old model is kept.
+        if e.seq == seq && e.origin == .HotReload && h.reload_of(seq).is_none() { fail LabError { detail: "the models of #$seq are no longer kept or not on show" } }
+    }
+    let _ = h.cancel()
+    h.session.compare(seq, side) catch {
+        studio.FeedError.UnknownEntry => fail LabError { detail: "the feed has no entry #$seq" }
+        _ => fail LabError { detail: "entry #$seq changed nothing that can be shown" }
+    }
+}
+
+/// Looks at the selected entity or bone, or at everything when nothing is selected.
+priv fn StudioHost.frame_selection(mut h: StudioHost, view: studio.StudioView) {
+    let c = h.camera()
+    if view.mode == .ModelWorkbench {
+        let start = shelf_camera(h.shelf, view.model_path)
+        let (center, radius) = shelf_sphere(h.shelf, view.model_path)
+        c.view.target = start.view.target
+        c.frame_bounds(center, radius)
+        for b in shelf_bones(h.shelf, view) {
+            if view.selected_bone == .Some(b.name.clone()) { c.frame_bounds(math.Vec3.new(b.position[0], b.position[1], b.position[2]), radius * 0.25) }
+        }
+        h.set_camera(c)
+        return
+    }
+    let framed = false
+    if view.selected_entity is .Some(id) && !h.seen.active.is_empty() && !is_turntable(h.seen.active[0]) && h.still_here(h.seen.active[0].on_show) {
+        let stage = h.stage_of(h.seen.active[0].on_show)
+        if object_box(stage, h.seen.active[0].frame.items, entity_object(stage, id)) is .Some(box) {
+            c.frame_bounds(box.0.add(box.1).scale(0.5), std.num.max(box.1.sub(box.0).length() * 0.5, 0.1))
+            framed = true
+        }
+    }
+    h.set_camera(if framed { c } else { studio.OrbitCamera.from_camera_3d(h.authored, h.view.scale) })
+}
+
+// The pointer, in physical pixels of the view. A front end hands over what its panels did not take.
+
+/// A button went down. The gizmo comes before anything behind it.
+pub fn StudioHost.pointer_down(mut h: StudioHost, x: f32, y: f32, buttons: studio.DragButtons) {
+    let kind = buttons.kind()
+    h.press = .Some(Press { kind, x0: x, y0: y, x, y })
+    let view = h.session.view()
+    if kind != .Click || view.mode != .Scene || !h.shown.is_empty() || h.seen.active.is_empty() { return }
+    // The gizmo is grabbed where it was on screen.
+    let f = h.seen.active[0]
+    if f.gizmo is .Some((id, at)) && view.selected_entity == .Some(id.clone()) { h.drag = studio.GizmoDrag.begin(f.cam, id, at, x, y) }
+}
+
+pub fn StudioHost.pointer_move(mut h: StudioHost, x: f32, y: f32) {
+    let .Some(p) = h.press else { return }
+    h.press = .Some(Press { x, y, ..p })
+    let c = h.camera()
+    if h.drag is .Some(d) {
+        let next = d.clone()
+        next.update(if h.seen.active.is_empty() { c } else { h.seen.active[0].cam }, x, y)
+        h.drag = .Some(next)
+        return
+    }
+    let (dx, dy) = (x - p.x, y - p.y)
+    match p.kind {
+        .Click => return
+        .Orbit => c.orbit(dx, dy)
+        .Pan => c.pan(dx, dy)
+        .Zoom => c.zoom(-dy / (ZOOM_POINTS * h.view.scale))
+    }
+    h.set_camera(c)
+}
+
+/// The button came up: commits a gizmo drag, or picks what a click landed on.
+pub fn StudioHost.pointer_up(mut h: StudioHost, x: f32, y: f32) needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock
+} fails { LabError } {
+    h.pointer_move(x, y)
+    let press = h.press
+    let drag = std.mem.replace(mut h.drag, .None)
+    h.press = .None
+    if drag is .Some(d) {
+        if d.finish() is .Some(c) { let _ = h.apply(c) }
+        return
+    }
+    let .Some(p) = press else { return }
+    if p.kind == .Click && h.camera().is_click(x - p.x0, y - p.y0) { h.select(h.pick(x, y)?) }
+}
+
+pub fn StudioHost.wheel(mut h: StudioHost, notches: f32) {
+    let c = h.camera()
+    c.zoom(notches)
+    h.set_camera(c)
+}
+
+/// Drops a drag without committing it, as Escape does. False when there was none.
+pub fn StudioHost.cancel(mut h: StudioHost) -> bool {
+    let had = h.drag.is_some()
+    h.drag = .None
+    h.press = .None
+    had
+}
+
+/// What is under a pixel.
+@derive(Eq, Show)
+pub struct StudioPick {
+    /// Scene mode: the entity to select. `.None` for the background and for what cannot be edited.
+    pub entity: Option<str> = .None
+    pub material: Option<str> = .None
+    pub bone: Option<str> = .None
+    /// The object ID drawn there, or 0.
+    pub object_id: u32 = 0
+    /// Why there is an object and nothing to select.
+    pub note: str = ""
+    /// Whether what is on screen was replaced since, so that nobody can tell any more. Ask again after the
+    /// next frame.
+    pub stale: bool = false
+}
+
+/// The stage of a scene picture that is `still_here`.
+priv fn StudioHost.stage_of(h: StudioHost, s: OnShow) -> view Showcase10Stage from { h } {
+    if s is .KeptScene { id } { h.scene.kept[kept_at(h.scene, id) ?? 0].view.stage } else { h.scene.live[0].stage }
+}
+
+/// Asks the GPU what the frame on screen has at a pixel, counted in pixels of that frame. Frames that
+/// were drawn but not `presented` do not count. Glass is found by a ray, because it leaves no ID. Blocks
+/// for as long as the GPU takes, so it is for clicks.
+pub fn StudioHost.pick(mut h: StudioHost, x: f32, y: f32) -> StudioPick needs { platform.Native, draw.Gpu } fails { LabError } {
+    let nothing = StudioPick {}
+    if h.seen.active.is_empty() { return nothing }
+    let s = h.seen.active[0].clone()
+    if x < 0.0 || y < 0.0 || x >= s.width.to_f32() || y >= s.height.to_f32() { return nothing }
+    if !h.still_here(s.on_show) { return StudioPick { stale: true, note: "the picture just changed; click again", ..nothing } }
+    if bone_near(s, x, y) is .Some(b) { return StudioPick { bone: .Some(b), ..nothing } }
+    let (px, py) = (x.to_u32(), y.to_u32())
+    let asked: Result<draw.PickHit, draw.GpuError> = match s.on_show {
+        .LiveScene { .. } => try pick_in(mut h.scene.live[0].stage.renderer, s, px, py)
+        .KeptScene { id } => try pick_in(mut h.scene.kept[kept_at(h.scene, id) ?? 0].view.stage.renderer, s, px, py)
+        .Turntable { .. } => try pick_in(mut h.turntable[0].renderer, s, px, py)
+    }
+    let id: u32 = match asked {
+        .Ok(hit) => hit.object_id
+        .Err(e) => fail gpu_fail("picking", e)
+    }
+    if s.on_show is .Turntable { copy, .. } {
+        let names = h.turntable[0].models[copy].names
+        if id == 0 || id.to_u64() > names.len() { return nothing }
+        return StudioPick { material: .Some(names[id.to_u64() - 1].clone()), object_id: id, ..nothing }
+    }
+    let stage = h.stage_of(s.on_show)
+    if id == 0 {
+        let (ro, rd) = s.frame.desc.camera.screen_ray(x, y)
+        id = glass_on_ray(stage, s.frame.items, ro, rd)
+    }
+    if id == 0 { return nothing }
+    let entity = object_entity(stage, id)
+    StudioPick { note: if entity.is_some() { "" } else { fixed_object(id) }, entity, object_id: id, ..nothing }
+}
+
+/// The renderer may have moved on to another size since the frame. The next frame sets its own.
+priv fn pick_in(mut r: draw.PbrRenderer3D, s: SeenFrame, x: u32, y: u32) -> draw.PickHit needs { draw.Gpu } fails { draw.GpuError } {
+    r.resize(s.width, s.height)?
+    let f = s.frame
+    r.pick_object(f.desc.camera, f.items, f.skinned, f.joints, f.desc.dual_quats, x, y)?
+}
+
+/// The joint of the frame's skeleton overlay nearest to a pixel, if one is near enough.
+priv fn bone_near(s: SeenFrame, x: f32, y: f32) -> Option<str> {
+    let nearest = BONE_PICK_POINTS * s.cam.display_scale
+    let best: Option<str> = .None
+    for b in s.bones {
+        let .Some((sx, sy)) = s.cam.project(math.Vec3.new(b.position[0], b.position[1], b.position[2])) else { continue }
+        let d = std.f32.sqrt((sx - x) * (sx - x) + (sy - y) * (sy - y))
+        if d < nearest {
+            nearest = d
+            best = .Some(b.name.clone())
+        }
+    }
+    best
+}
+
+/// Selects what a click found. A click on the last frame of the other mode selects nothing.
+priv fn StudioHost.select(mut h: StudioHost, p: StudioPick) {
+    let view = h.session.view()
+    if h.seen.active.is_empty() || is_turntable(h.seen.active[0]) != (view.mode == .ModelWorkbench) { return }
+    if p.stale {
+        h.message = p.note.clone()
+        return
+    }
+    if view.mode == .Scene { view.selected_entity = p.entity.clone() } else {
+        view.selected_bone = p.bone.clone()
+        if p.bone.is_none() { view.selected_material = p.material.clone() }
+    }
+    h.session.set_view(view)
+    h.message = p.note.clone()
+}
+
+// The benchmark
+
+/// Moves the camera or asks for the window size the scenario has at this frame, before anything else
+/// happens in it.
+priv fn StudioHost.direct_bench(mut h: StudioHost) needs { platform.Native, std.sys.Fs } fails { LabError } {
+    if h.bench.is_empty() { return }
+    let (scenario, seen) = (h.bench[0].scenario, h.bench[0].stats.seen)
+    let view = h.session.view()
+    if seen == 0 && scenario == .ModelTurntable {
+        view.lighting = .NeutralStudio
+        view.overlays = studio.Overlays.all()
+        view.playback = studio.Playback { clip: walk_clip(h.open_model(view.model_path)?), playing: true }
+        h.session.set_view(view)
+    }
+    if h.windowed && h.wanted_window_size() is .Some(size) { let _ = h.g.window.set_size(size.0, size.1) }
+    if scenario != .SceneOrbit && scenario != .ModelTurntable { return }
+    // The first frames only find the camera. The turn covers the frames that are measured.
+    let .Some(f) = view.camera() else { return }
+    let start = h.bench[0].start_yaw ?? f.yaw_deg
+    h.bench[0].start_yaw = .Some(start)
+    let turn = std.u64.saturating_sub(seen, studio.BENCH_WARMUP_FRAMES).to_f32() / h.args.bench_frames.to_f32()
+    view.set_camera(studio.CameraFocus { yaw_deg: start + 360.0 * turn, ..f })
+    h.session.set_view(view)
+}
+
+/// The clip to walk with, or the first one of a model that has no walk.
+priv fn walk_clip(m: studio.ModelSummary) -> Option<str> {
+    for c in m.clips { if std.text.ascii_lower_str(c.name).contains("walk") { return .Some(c.name.clone()) } }
+    if m.clips.is_empty() { .None } else { .Some(m.clips[0].name.clone()) }
+}
+
+/// The size in points the window should have in this frame of `resize_sweep`. A front end with its own
+/// window follows it; the other's window is resized for it.
+pub fn StudioHost.wanted_window_size(h: StudioHost) -> Option<(u32, u32)> {
+    if h.bench.is_empty() || h.bench[0].scenario != .ResizeSweep { .None } else { .Some(studio.resize_step(h.bench[0].stats.seen)) }
+}
+
+priv fn StudioHost.bench_done(h: StudioHost) -> bool {
+    if h.bench.is_empty() { return false }
+    let b = h.bench[0]
+    b.scenario.stop_reason(b.stats.frames, h.args.bench_frames, b.stats.edits) != .Stopped
+}
+
+/// The benchmark so far. `.None` when this run has none.
+pub fn StudioHost.bench_report(h: StudioHost) -> Option<studio.StudioBenchReport> {
+    if h.bench.is_empty() { return .None }
+    let v = h.view
+    let w = v.window ?? StudioWindow { width: v.width, height: v.height, logical_width: v.logical_width, logical_height: v.logical_height }
+    .Some(h.bench[0].stats.report(h.prototype, h.bench[0].scenario, studio.BenchResolution {
+        logical: [w.logical_width, w.logical_height], physical: [w.width, w.height], hidpi_scale: w.width.to_f32() / std.num.max(w.logical_width, 1).to_f32()
+    }, [v.width, v.height], if h.args.immediate { "immediate" } else { "vsync" }, studio.BENCH_WARMUP_FRAMES, h.args.bench_frames))
+}
+
+/// Writes the benchmark's report, if one was asked for.
+priv fn StudioHost.write_report(h: StudioHost) needs { std.sys.Fs } fails { LabError } {
+    let .Some(path) = h.args.bench_out.clone() else { return }
+    let .Some(report) = h.bench_report() else { return }
+    std.sys.Fs.write_atomic(path, "${std.json.encode(report)}\n") catch { _ => fail LabError { detail: "cannot write $path" } }
+}
+
+// What panels show
+
+pub struct StudioEntity {
+    pub id: str
+    pub kind: str
+    pub shape: str
+    pub surface: str
+    pub position: math.Vec3
+    /// Whether a click or the gizmo can reach it. An invisible collider can still be edited by an agent.
+    pub drawn: bool
+}
+
+pub struct StudioMaterial {
+    pub authored: studio.MaterialSummary
+    pub effective: studio.MaterialSummary
+    pub overridden: bool
+}
+
+pub struct StudioFeedRow {
+    pub entry: studio.RevisionEntry
+    /// Whether one click can undo it: it is the latest change.
+    pub revertible: bool
+    /// Whether the states before and after it can be shown.
+    pub comparable: bool
+}
+
+@derive(Eq, Show)
+pub struct StudioBenchProgress {
+    pub scenario: str
+    pub frames: u64
+    pub target: u64
+    pub commits: u64
+    pub done: bool
+}
+
+/// The feed entry on show instead of the live state.
+@derive(Copy, Eq, Show)
+pub struct StudioComparison {
+    pub seq: u64
+    pub side: studio.CompareSide
+}
+
+/// Everything both sets of panels are built from. It is a copy, so a front end can keep it. During a
+/// comparison the scene, its entities, the model and the materials are those of the state on show.
+/// `focus` and `feed` are always live.
+pub struct StudioSnapshot {
+    pub focus: studio.StudioFocus
+    pub scene_name: str = ""
+    pub scene_tick: u64 = 0
+    /// The last tick a scrubber offers to `SeekTick`. It is never below the live tick.
+    pub scene_tick_max: u64 = studio.TIMELINE_TICKS
+    pub tick_rate: u32 = 60
+    pub revision: u64
+    /// Why the scene on show is not the engine's latest.
+    pub scene_problem: Option<str> = .None
+    pub entities: Vec<StudioEntity>
+    pub selected: Option<StudioEntity> = .None
+    pub dragging: bool
+    /// The Workbench's model, once one was opened.
+    pub model: Option<studio.ModelSummary> = .None
+    /// Which copy of the model's file this is. `material_target` puts it into what `PatchMaterial` takes.
+    pub model_generation: u64 = 0
+    pub bones: Vec<studio.BoneState> = []
+    pub materials: Vec<StudioMaterial> = []
+    pub lighting: studio.LightingPreset
+    pub overlays: studio.Overlays
+    pub playback: studio.Playback
+    pub clip_index: Option<u64> = .None
+    pub frame: u64
+    pub frame_count: u64 = 1
+    /// Edges the wireframe draws and edges there are. They differ past the cap, and a panel says so.
+    pub wireframe_edges: (u64, u64)
+    /// Newest first.
+    pub feed: Vec<StudioFeedRow>
+    /// `.None` while the live state is on show.
+    pub comparing: Option<StudioComparison> = .None
+    pub viewport: StudioViewport
+    pub mcp_url: Option<str>
+    pub mcp_requests: u64
+    pub message: str
+    pub bench: Option<StudioBenchProgress> = .None
+    /// The parts of the last whole frame. Observed on the CPU.
+    pub times: studio.FrameTimes
+    pub fps: Option<f32>
+}
+
+/// The material in a slot of `materials`, as `PatchMaterial` and `try_material` take it. Ask the snapshot the
+/// panel was built from, so that a change to a replaced model is noticed.
+pub fn StudioSnapshot.material_target(s: StudioSnapshot, slot: u64) -> Option<studio.MaterialTarget> {
+    let .Some(m) = s.model else { return .None }
+    if slot >= s.materials.len() { return .None }
+    .Some(studio.MaterialTarget { model_path: m.path.clone(), model_generation: s.model_generation, material_name: s.materials[slot].authored.name.clone() })
+}
+
+priv fn studio_entity(r: myaku_mcp.SceneRow, drawn: bool) -> StudioEntity {
+    StudioEntity { id: r.id.clone(), kind: r.kind.clone(), shape: r.shape.clone(), surface: r.surface.clone(), position: r.position, drawn }
+}
+
+/// The state after the latest `update`.
+pub fn StudioHost.snapshot(h: StudioHost) -> StudioSnapshot {
+    let view = h.session.view()
+    let live = h.session.scene_status()
+    let (status, rows) = (live.clone(), h.session.scene_rows())
+    if !h.shown.is_empty() && h.shown[0].scene is .Some(old) {
+        status = .Some(old.status.clone())
+        rows = old.rows.clone()
+    }
+    let on_show = h.scene_on_show()
+    let entities: Vec<StudioEntity> = []
+    let selected: Option<StudioEntity> = .None
+    for r in rows {
+        let drawn = on_show is .Some(s) && entity_object(h.stage_of(s), r.id) != 0
+        if view.selected_entity == .Some(r.id.clone()) { selected = .Some(studio_entity(r, drawn)) }
+        entities.push(studio_entity(r, drawn))
+    }
+    let feed: Vec<StudioFeedRow> = []
+    for e in h.session.feed() {
+        let kept = if e.origin == .HotReload { h.reload_of(e.seq).is_some() } else { e.before_snapshot.is_some() && e.after_snapshot.is_some() }
+        feed.push(StudioFeedRow { revertible: h.session.can_revert(e.seq), comparable: kept, entry: e.clone() })
+    }
+    let s = StudioSnapshot {
+        focus: view.focus(if live is .Some(x) { x.path } else { h.args.scene.clone() }, if live is .Some(x) { x.tick } else { 0 }, h.camera().to_camera_focus())
+        revision: h.session.revision(), entities, selected, dragging: h.drag.is_some(), lighting: view.lighting, overlays: view.overlays
+        playback: view.playback.clone(), frame: view.playback.frame(), wireframe_edges: (0, 0), feed, viewport: h.view
+        mcp_url: h.url.clone(), mcp_requests: h.requests, message: h.message.clone(), times: h.ended, fps: h.recent_fps()
+    }
+    if !h.shown.is_empty() { s.comparing = .Some(StudioComparison { seq: h.shown[0].entry.seq, side: h.shown[0].side }) }
+    s.scene_tick_max = std.num.max(h.timeline.end(), if live is .Some(x) { x.tick } else { 0 })
+    if status is .Some(x) {
+        s.scene_name = x.name
+        s.scene_tick = x.tick
+        s.tick_rate = x.tick_rate
+        s.revision = x.revision
+    }
+    if h.shown.is_empty() && h.scene.refused is .Some(r) { s.scene_problem = .Some(r.1.clone()) }
+    let copy = if h.is_reload() && h.shown[0].side == .Before { 1u64 } else { 0 }
+    if shelf_look(h.shelf, view, copy) is .Some(l) {
+        let m = l.summary
+        s.bones = l.bones
+        s.wireframe_edges = l.edges
+        let edits = if h.shown.is_empty() { h.session.material_edits() } else { h.shown[0].edits.clone() }
+        for x in m.materials {
+            let patch = studio.patch_for(edits, m.path, x.name)
+            s.materials.push(StudioMaterial { authored: x.clone(), effective: x.patched(patch), overridden: !patch.is_empty() })
+        }
+        for i in 0..m.clips.len() {
+            if view.playback.clip == .Some(m.clips[i].name.clone()) {
+                s.clip_index = .Some(i)
+                s.frame_count = m.clips[i].frame_count
+            }
+        }
+        s.model_generation = m.generation
+        s.model = .Some(m)
+    }
+    if !h.bench.is_empty() {
+        s.bench = .Some(StudioBenchProgress {
+            scenario: h.bench[0].scenario.label(), frames: h.bench[0].stats.frames, target: h.args.bench_frames, commits: h.commits, done: h.bench_done()
+        })
+    }
+    s
+}
+
+priv fn StudioHost.recent_fps(h: StudioHost) -> Option<f32> {
+    let sum: f32 = 0.0
+    for ms in h.recent { sum += ms }
+    if sum > 0.0 { .Some(h.recent.len().to_f32() * 1000.0 / sum) } else { .None }
+}
