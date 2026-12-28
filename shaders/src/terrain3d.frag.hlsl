@@ -205,9 +205,10 @@ float4 fs_main(Varyings v) : SV_Target0 {
         float porosity = dot(splat, pores) + cliff * pores[min(cliff_layer, 3)];
         cover = surface_weather(v.world_pos, geom, pixel_size, saturate(porosity), exposed, albedo, perceptual, metallic, n);
     }
+    art_apply_moss(v.world_pos, geom, metallic, albedo, perceptual);
 #ifdef STYLE_SURFACE
     float ao = lerp(1.0, saturate(g.orm.r), saturate(detail.y));
-    return illustrate(v,geom,n,dx,dy,albedo,metallic,perceptual,ao,float4(1,0.5,1,0),-1,0,false);
+    return illustrate(v,geom,n,dx,dy,albedo,metallic,perceptual,ao,float4(1,0.5,1,0),-1,0,false,false,false);
 #else
     float3 nx = ddx(geom), ny = ddy(geom);
     float variance = 0.15 * (dot(nx,nx) + dot(ny,ny));
@@ -270,6 +271,11 @@ float4 fs_main(Varyings v) : SV_Target0 {
         ambient = hemisphere(bent) * diffuse * bounce
                 + lerp(0.25 * metallic, 1.0, cover.x) * hemisphere(reflected) * fresnel(f0, nv) * spec_ao;
     }
-    return float4(height_fog(direct + ambient, eye, view, 1.0), 1.0);
+    ambient *= art_shadow_multiplier(dot(n, sun_dir_and_intensity.xyz), sun_vis);
+    float is_veg = smoothstep(0.04, 0.16, albedo.g - max(albedo.r, albedo.b));
+    float3 rgb = direct + ambient
+        + art_rim_light(n, view, sun_dir_and_intensity.xyz, ao, sun_vis, 0.0) * 0.55
+        + art_foliage_light(n, view, sun_dir_and_intensity.xyz, albedo, is_veg, sun_vis) * 0.45;
+    return float4(height_fog(rgb, eye, view, 1.0), 1.0);
 #endif
 }

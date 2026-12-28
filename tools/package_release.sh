@@ -93,8 +93,8 @@ fi
 nm "$player_symbols" > "$scratch/symbols"
 grep -Eq '_blood\$player_player\.main\$' "$scratch/symbols" ||
     die "missing expected player symbol in --symbols build (nm gate would be vacuous)"
-if grep -E '_blood\$(codemode|myaku_mcp|mcp([._]stdio)?|lua|jsonrpc|http)_' "$scratch/symbols"; then
-    die "MCP/CodeMode/Lua/HTTP symbols in shipping executable"
+if grep -E '_blood\$(lab|lab_app|codemode|myaku_mcp|mcp([._]stdio)?|lua|jsonrpc|http)_' "$scratch/symbols"; then
+    die "Lab/MCP/CodeMode/Lua/HTTP symbols in shipping executable"
 fi
 nm "$player" > "$scratch/shipped-symbols"
 if grep -E '_blood_(ui|mac)_' "$scratch/shipped-symbols" "$scratch/symbols"; then
@@ -107,7 +107,7 @@ fi
 # Catches a dependency even when dead code removal hides its symbols.
 blood pkg why ui.authority > "$scratch/why" 2>&1 || die "dependency query failed"
 grep -Eq '^ *player -> gameui -> ui\.authority$' "$scratch/why" || die "dependency gate would be vacuous"
-for dep in studio studio_app studio_bloodui studio_sdl_gameui ui ui.app; do
+for dep in lab lab_app myaku_mcp codemode mcp lua jsonrpc http studio studio_app studio_bloodui studio_sdl_gameui ui ui.app; do
     blood pkg why "$dep" > "$scratch/why" 2>&1 || true
     if grep -E '^ *player -> ' "$scratch/why"; then die "player depends on $dep"; fi
 done
@@ -129,7 +129,7 @@ for file in myaku-player "$sdl" assets.mpak README.txt; do
 done
 if $verify; then
     player_ver=$("$player" --version)
-    [[ "$player_ver" == "myaku-player 0.3.0" ]] || die "expected 'myaku-player 0.3.0', got '$player_ver'"
+    [[ "$player_ver" == "myaku-player 0.3.6" ]] || die "expected 'myaku-player 0.3.6', got '$player_ver'"
     verify_scene() {
         local empty
         empty=$(mktemp -d "$scratch/empty.XXXXXX")
@@ -143,5 +143,22 @@ if $verify; then
     verify_scene --sandbox3d --locale pseudo
     verify_scene --pak "$pak" --locale fr
     verify_scene --sandbox3d --pak "$pak" --locale pseudo
+
+    # Exercise the authoring-to-player boundary without leaving files in the checkout.
+    project="$scratch/project"
+    mkdir -p "$project"/{scenes,assets/models,assets/fonts}
+    cp game.json "$project/"
+    cp -R prefabs "$project/"
+    cp scenes/sandbox3d.json "$project/scenes/"
+    cp assets/models/{crate_beveled,pedestal}.glb "$project/assets/models/"
+    cp assets/fonts/JetBrainsMono-Regular.ttf "$project/assets/fonts/"
+    "$lab" mcp --stdio --allow-writes --workspace "$project" --scene scenes/sandbox3d.json > "$scratch/cook.log" <<'MCP'
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"execute","arguments":{"commit":true,"dry_run":false,"code":"myaku.procgen.tree({id='tree',preset='autumn'}) myaku.procgen.rock({id='rock',toon=true}) myaku.procgen.tile({id='ground'}) myaku.procgen.prop({id='box'}) myaku.render.art_direction({palette='stylized',style='anime-cel'}) myaku.vfx.play({preset='slash.arc_quick'}) return myaku.procgen.cook('build/stage.mpak')"}}}
+MCP
+    [[ -s "$project/build/stage.mpak" ]] || { cat "$scratch/cook.log" >&2; die "MCP stage cook failed"; }
+    verify_scene --sandbox3d --scene scenes/sandbox3d.json --pak "$project/build/stage.mpak"
+    if grep -E 'not found|cannot read|fallback|drawing plain shapes|skipping scatter' "$scratch/player.log"; then
+        die "cooked scene needed an asset fallback"
+    fi
 fi
 echo "Release verified at $out"

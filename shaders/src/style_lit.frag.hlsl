@@ -63,5 +63,7 @@ float4 fs_main(Varyings v, bool front : SV_IsFrontFace) : SV_Target0 {
     float ao = lerp(1.0,orm.r,saturate(occlusion_strength));
     if (any(weather.xyz > 0.0) && shading_mode != 0 && ext_pbr.w <= 0.0)
         surface_weather(v.world_pos,geom,max(length(dx),length(dy)),porosity,1.0,base.rgb,rough,metal,mapped);
-    return illustrate(v,geom,mapped,dx,dy,base.rgb,metal,rough,ao,ilm,face,emission,shading_mode == 0);
+    if (alpha_mode == 0 && shading_mode != 0 && ext_pbr.w <= 0.0)
+        art_apply_moss(v.world_pos, geom, metal, base.rgb, rough);
+    return illustrate(v,geom,mapped,dx,dy,base.rgb,metal,rough,ao,ilm,face,emission,shading_mode == 0,shading_mode == 3,alpha_mode == 1);
 }

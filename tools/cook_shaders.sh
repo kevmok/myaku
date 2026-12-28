@@ -11,11 +11,14 @@ case "${1:-}" in
     --reindex) cook=reindex ;;
     --spirv-cross) cook=spirv-cross ;;
     "")
-        if ! command -v shadercross >/dev/null; then
-            echo "Offline cook skipped. Install SDL_shadercross (shadercross CLI with DXC and SPIRV-Cross). Checked-in MSL remains usable." >&2
+        if command -v shadercross >/dev/null; then
+            cook=shadercross
+        elif command -v glslang >/dev/null && command -v spirv-val >/dev/null && command -v spirv-cross >/dev/null; then
+            cook=spirv-cross
+        else
+            echo "Offline cook skipped. Install glslang, spirv-val and spirv-cross. Checked-in MSL remains usable." >&2
             exit 0
-        fi
-        cook=shadercross ;;
+        fi ;;
     *) echo "usage: $0 [--reindex | --spirv-cross | --graphics-only]" >&2; exit 2 ;;
 esac
 
@@ -93,6 +96,7 @@ pub fn embedded_msl_shaders() -> CookedShaderSet {
     style_post_msl(mut set.blobs)
     style_paint_msl(mut set.blobs)
     vfx_msl(mut set.blobs)
+    particle_analytic_msl(mut set.blobs)
     set
 }
 
@@ -307,6 +311,13 @@ pub fn embedded_shipping_msl_shaders_vfx() -> CookedShaderSet {
     CookedShaderSet { blobs: move blobs, entries: vfx_shader_indices().to_vec() }
 }
 
+/// GPU-evaluated analytic decorative particle vertex and fragment pair.
+pub fn embedded_shipping_msl_shaders_analytic_particles() -> CookedShaderSet {
+    let blobs: Vec<Vec<u8>> = []
+    particle_analytic_msl(mut blobs)
+    CookedShaderSet { blobs: move blobs, entries: analytic_particle_shader_indices().to_vec() }
+}
+
 priv fn graphics_ids_msl(mut blobs: Vec<Vec<u8>>) {
     id_cutout_msl(mut blobs)
     skinned_id_cutout_msl(mut blobs)
@@ -345,7 +356,7 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
     depth_cutout_instanced:vert depth_cutout_wind_instanced:vert "${contact_stages[@]}" \
     style_lit:frag style_terrain:frag style_retro style_retro_lbs:vert style_retro_dqs:vert \
     style_retro_instanced:vert style_retro_wind:vert style_retro_depth:frag style_retro_terrain \
-    style_resolve:frag style_point:frag style_tensor:frag style_tensor_blur:frag style_oil:frag vfx; do
+    style_resolve:frag style_point:frag style_tensor:frag style_tensor_blur:frag style_oil:frag vfx particle_analytic; do
     name=${program%%:*}
     exts="vert frag"
     if [[ $program == *:* ]]; then exts=${program#*:}; fi
@@ -378,8 +389,8 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
             outline.frag) uniforms=0 ;;
             depth_cutout.frag|id_cutout.frag|post_bright.frag|post_downsample.frag|post_upsample.frag|ssao.frag) samplers=1 ;;
             post_tonemap.frag|ssao_blur.frag) samplers=2 ;;
-            skinned_pbr3d.vert|skinned_depth_cutout.vert|skinned_id_cutout.vert|particle.vert) storage=1 ;;
-            fullscreen.vert|particle.frag) uniforms=0 ;;
+            skinned_pbr3d.vert|skinned_depth_cutout.vert|skinned_id_cutout.vert|particle.vert|particle_analytic.vert) storage=1 ;;
+            fullscreen.vert|particle.frag|particle_analytic.frag) uniforms=0 ;;
             jfa_sdf2d.frag|radiance_resolve2d.frag) samplers=2 ;;
             radiance_cascade2d.frag) samplers=5 ;;
             lighting2d.frag) uniforms=2 samplers=5 ;;
@@ -425,7 +436,7 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
             glslang -D -V ${shift_args[@]+"${shift_args[@]}"} -e "$entry" -Ishaders/src -o "$tmp/$stem.spv" "$src"
             spirv-val "$tmp/$stem.spv"
             case "$stem" in
-                pbr3d.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 0 256 272 288 304 320 336 0 16 32 48 64 68 72 76 80 84 88 92 96 752 352 112" ;;
+                pbr3d.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 752 768 784 800 0 256 272 288 304 320 336 0 16 32 48 64 68 72 76 80 84 88 92 96 816 352 112" ;;
                 depth_cutout.frag|id_cutout.frag) layout="0 16 32 36 40 44 48" ;;
                 contact_shadow.frag|contact_filter.frag) layout="0 16 32 48" ;;
                 morphology.frag) layout="0 16 32 96" ;;
@@ -437,6 +448,7 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
                 post_tonemap.frag) layout="0 4 8 12 16" ;;
                 ssao.frag) layout="0 64 128 144 148 152 156 160" ;;
                 particle.vert) layout="0 16 32 0 0 64 80 96 0 112" ;;
+                particle_analytic.vert) layout="0 16 32 48 64 80 96 0 0 64 80 96 0 112" ;;
                 quad.vert|cube.frag) layout="0 16 32" ;;
                 cube.vert) layout="0 64 128" ;;
                 mesh3d.vert|pbr3d.vert) layout="0 64 128 192" ;;
@@ -446,7 +458,7 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
                 sprite_lit2d.frag) layout="0 16 32 96 160" ;;
                 object_id.vert|mesh3d_id.vert|shadow.vert|depth_cutout.vert|id_cutout.vert) layout="0 64" ;;
                 uniform_pattern.frag) layout="0 16 32 48 64" ;;
-                uniform_pattern.vert|batch2d_id.frag|shadow.frag|fullscreen.vert|particle.frag) layout="" ;;
+                uniform_pattern.vert|batch2d_id.frag|shadow.frag|fullscreen.vert|particle.frag|particle_analytic.frag) layout="" ;;
                 jfa_sdf2d.frag) layout="0 16 32" ;;
                 radiance_cascade2d.frag|radiance_resolve2d.frag) layout="0 16 32 48 64 80 96 112" ;;
                 lighting2d.frag) layout="0 16 32 48 0 16 272 528 64 784" ;;
@@ -460,16 +472,16 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
                 vfx.vert) layout="0 64 80" ;;
                 vfx.frag) layout="0 16 32 48 64 80 96 112 128 144" ;;
                 terrain3d.vert) layout="0 64" ;;
-                terrain3d.frag|style_retro_terrain.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 0 256 272 288 304 320 336 0 16 80 96 112 752 352 128" ;;
+                terrain3d.frag|style_retro_terrain.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 752 768 784 800 0 256 272 288 304 320 336 0 16 80 96 112 816 352 128" ;;
                 water3d.vert) layout="0 64 80 96 112" ;;
-                water3d.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 0 256 272 288 304 320 336 0 16 32 48 64 752 352 80" ;;
+                water3d.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 752 768 784 800 0 256 272 288 304 320 336 0 16 32 48 64 816 352 80" ;;
                 sky_hdr.frag) layout="0 64 80 96" ;;
                 depth_cutout_instanced.vert) layout="0 64 128 192 0 0 64 0 80" ;;
                 pbr3d_wind_instanced.vert|depth_wind_instanced.vert|depth_cutout_wind_instanced.vert) layout="0 64 80 96 112 128 0 64 128 192 0 0 192" ;;
-                style_lit.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 0 256 272 288 304 320 336 0 16 32 48 64 68 72 76 80 84 88 92 96 112 128 752 352 144" ;;
-                style_terrain.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 0 256 272 288 304 320 336 0 16 80 96 112 128 752 352 144" ;;
+                style_lit.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 752 768 784 800 0 256 272 288 304 320 336 0 16 32 48 64 68 72 76 80 84 88 92 96 112 128 816 352 144" ;;
+                style_terrain.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 752 768 784 800 0 256 272 288 304 320 336 0 16 80 96 112 128 816 352 144" ;;
                 style_retro.vert) layout="0 64 128 0 16 192 32" ;;
-                style_retro.frag) layout="0 16 32 48 64 68 72 76 80 84 88 92 96 0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 0 256 272 288 304 320 336 112 752 352" ;;
+                style_retro.frag) layout="0 16 32 48 64 68 72 76 80 84 88 92 96 0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 752 768 784 800 0 256 272 288 304 320 336 112 816 352" ;;
                 style_retro_lbs.vert) layout="0 0 0 64 128 192 0 16 0 208 32" ;;
                 style_retro_dqs.vert) layout="0 16 0 0 64 128 192 0 16 0 208 32" ;;
                 style_retro_instanced.vert) layout="0 64 128 192 0 0 64 0 16 0 80 32" ;;

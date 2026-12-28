@@ -8,10 +8,10 @@ set -euo pipefail
 export PATH="$HOME/.blood/bin:$PATH"
 export LC_ALL=C
 
-usage() { echo "usage: tools/package_dist.sh [--version 0.3.0] [--out DIR] [--verify]"; }
+usage() { echo "usage: tools/package_dist.sh [--version 0.3.6] [--out DIR] [--verify]"; }
 die() { echo "package_dist: $*" >&2; exit 1; }
 
-version="0.3.0"
+version="0.3.6"
 out=""
 verify=false
 while (($#)); do
@@ -365,7 +365,7 @@ reqs = [
     {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": "2025-11-25",
         "capabilities": {},
-        "clientInfo": {"name": "mcpb-verify", "version": "0.3.0"}
+        "clientInfo": {"name": "mcpb-verify", "version": "0.3.6"}
     }},
     {"jsonrpc": "2.0", "method": "notifications/initialized"},
     {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},

@@ -48,10 +48,16 @@ float4 fs_main(RetroVaryings v) : SV_Target0 {
     float3 dx = ddx(v.world_pos), dy = ddy(v.world_pos);
     clip_coverage(v.sv_pos.xy, base.a, base_color_factor.a, alpha_mode == 1 ? alpha_cutoff : 0.0, uv_rot.zw);
     float3 n = normalize(v.world_normal);
-    if (any(weather.xyz > 0.0) && alpha_mode != 2 && shading_mode == 1 && ext_pbr.w <= 0.0) {
+    if (any(weather.xyz > 0.0) && alpha_mode != 2 && (shading_mode == 1 || shading_mode == 3) && ext_pbr.w <= 0.0) {
         float rough = roughness_factor, metal = metallic_factor;
         float3 geom = n;
         surface_weather(v.world_pos,geom,max(length(dx),length(dy)),porosity,1.0,base.rgb,rough,metal,n);
+    }
+    bool toon = shading_mode == 3;
+    bool lit = shading_mode == 1 || toon;
+    if (lit && alpha_mode == 0 && ext_pbr.w <= 0.0) {
+        float rough = roughness_factor;
+        art_apply_moss(v.world_pos,n,metallic_factor,base.rgb,rough);
     }
     float rotation = screen_rotation(v.sv_pos.xy);
     float vis = (flags & 2u) != 0u ? sunlight_visibility(v.world_pos,n,dx,dy,rotation) : 1;
@@ -60,7 +66,11 @@ float4 fs_main(RetroVaryings v) : SV_Target0 {
     if ((flags & 4u) != 0u)
         ao = lerp(1.0,ao_tex.SampleLevel(ao_samp,v.sv_pos.xy*inv_screen,0).w,saturate(ao_strength));
     float3 hemi = (flags & 16u) != 0u ? irradiance(n)*ibl_strength/PI : hemisphere(n);
-    float3 light = (0.10 + 0.48*hemi)*ao + sun_color.rgb * (0.36*sun_dir_and_intensity.w*vis*v.gouraud.w);
+    // Band the interpolated Gouraud key so the retro preset keeps its vertex lighting.
+    float key = v.gouraud.w;
+    if (toon) key = 0.52*smoothstep(0.06,0.14,key) + 0.48*smoothstep(0.52,0.60,key);
+    float3 light = (0.10 + 0.48*hemi)*ao*art_shadow_multiplier(dot(n,sun_dir_and_intensity.xyz),vis)
+                 + sun_color.rgb * (0.36*sun_dir_and_intensity.w*vis*key);
     if ((flags & 8u) != 0u) {
         for (uint i = 0; i < min(6u,lamp_count); ++i) {
             float3 l;
@@ -73,6 +83,12 @@ float4 fs_main(RetroVaryings v) : SV_Target0 {
     float alpha = alpha_mode == 2 || shading_mode == 2 ? saturate(base.a) : 1.0;
     alpha *= 1.0-saturate(ext_pbr.w)*(1.0-saturate(metallic_factor));
     float3 eye = camera_pos.xyz - v.world_pos;
-    return float4(height_fog(rgb,eye,normalize(eye),1.0),alpha);
+    float3 view = eye * rsqrt(max(dot(eye,eye),1e-8));
+    if (lit) {
+        float leaves = alpha_mode == 1 ? 1.0 : smoothstep(0.04,0.16,base.g - max(base.r,base.b));
+        rgb += art_rim_light(n,view,sun_dir_and_intensity.xyz,ao,vis,toon ? 1.0 : 0.0);
+        rgb += art_foliage_light(n,view,sun_dir_and_intensity.xyz,base.rgb,leaves,vis);
+    }
+    return float4(height_fog(rgb,eye,view,1.0),alpha);
 }
 #endif

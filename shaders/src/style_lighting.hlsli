@@ -116,7 +116,7 @@ float3 style_light(float4 art, float3 pos, float3 n, float3 view, float3 albedo,
 // cascades, SSAO and lamps. Only their material sampling differs.
 float4 illustrate(Varyings v, float3 geom, float3 mapped, float3 dx, float3 dy,
                   float3 base, float metal, float rough, float ao, float4 ilm,
-                  float face, float3 emission, bool unlit) {
+                  float face, float3 emission, bool unlit, bool toon, bool cutout) {
     float3 n = style_normal(int(style_art.x),geom,mapped,dx,dy);
     float3 eye = camera_pos.xyz-v.world_pos;
     float3 view = style_art.w > 0.5 ? -forward_falloff.xyz : style_safe_unit(eye);
@@ -145,5 +145,15 @@ float4 illustrate(Varyings v, float3 geom, float3 mapped, float3 dx, float3 dy,
     }
     float3 rgb = style_light(style_art,v.world_pos,n,view,base,metal,rough,ao,visibility,
                              ambient,reflection,lamps,ilm,face);
-    return float4(height_fog(rgb + emission,eye,view,1),1);
+    float3 sun_dir = sun_dir_and_intensity.xyz;
+    // Keep the preset's palette, face field and outlines. Quantize the key on toon materials.
+    if (toon) {
+        float key = dot(n, sun_dir) * visibility;
+        rgb *= 0.76 + 0.18 * style_line(key, 0.08, 0.025) + 0.14 * style_line(key, 0.62, 0.025);
+    }
+    rgb *= art_shadow_multiplier(dot(n, sun_dir), visibility);
+    rgb += art_rim_light(n, view, sun_dir, ao, visibility, toon ? 1.0 : 0.0);
+    float is_veg = cutout ? 1.0 : smoothstep(0.04, 0.16, base.g - max(base.r, base.b));
+    rgb += art_foliage_light(n, view, sun_dir, base, is_veg, visibility);
+    return float4(height_fog(max(0.0, rgb + emission),eye,view,1),1);
 }
