@@ -150,6 +150,15 @@ float4 fs_main(Varyings v) : SV_Target0 {
     float3 geom = normalize(v.world_normal);
     float2 uv_dx = ddx(v.uv), uv_dy = ddy(v.uv);
 
+#ifndef STYLE_SURFACE
+    float3 nx = ddx(geom), ny = ddy(geom);
+#endif
+    // Uploaded splats sum to one, so every covered fragment has a contributing
+    // layer. Keep the coverage test *after* the quad derivatives. On Apple GPUs
+    // this also keeps depth rejection from changing the texture gradients at
+    // partially covered edges between a still and a sequence capture.
+    if (!any(v.splat > 0.0)) discard;
+
     int cliff_layer = int(cliff_params.x + 0.5);
     float slope = 1.0 - saturate(geom.y);
     float cliff = cliff_layer < 4 ? smoothstep(cliff_params.y, cliff_params.z, slope) : 0.0;
@@ -209,7 +218,6 @@ float4 fs_main(Varyings v) : SV_Target0 {
     float ao = lerp(1.0, saturate(g.orm.r), saturate(detail.y));
     return illustrate(v,geom,n,dx,dy,albedo,metallic,perceptual,ao,float4(1,0.5,1,0),-1,0,false);
 #else
-    float3 nx = ddx(geom), ny = ddy(geom);
     float variance = 0.15 * (dot(nx,nx) + dot(ny,ny));
     float alpha_ggx = perceptual * perceptual;
     float roughness = sqrt(sqrt(saturate(alpha_ggx * alpha_ggx + min(2 * variance, 0.18))));
