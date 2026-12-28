@@ -146,6 +146,16 @@ All media calls (`myaku.render.shot`, `contact_sheet`, `compare_lighting`, `reco
 
 ---
 
+## Interactive lab worlds
+
+Open [the guide to all 13 lab worlds](docs/worlds.md) for controls, repeatable Metal captures and a checkpoint example. In Foxfire Crossing you can run across a bridge, break a support, watch the deck fall into the waves and carve the shoreline. Switch styles with **Q / E** and weather with **F**.
+
+```sh
+blood run apps/lab -- worlds crossing --style anime-cel
+```
+
+For engine integration, see [destruction and fracture packs](pkg/destruct/README.md), [modular VFX](docs/vfx.md) and [editable terrain](pkg/procgen/SCULPT.md).
+
 ## 11 Built-In Native Worlds (2D + 3D)
 
 All 11 worlds ship inside the portable starter pack and render natively on Apple Metal at 1080p60 with synced procedural audio. Watch them live on the [**Showcase Site**](https://myaku.kevinmok.com).
