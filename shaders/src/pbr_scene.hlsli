@@ -49,6 +49,13 @@ float3 direct_light(float3 n, float3 v, float3 l, float3 f0, float3 diffuse, flo
     return nl * ((1 - energy) * eon(diffuse,roughness,nv,nl,dot(v,l),false) + ndf * visibility * f * compensation);
 }
 
+// Brinck & Maximov (Uncharted 4) / Jimenez 2016 direct-light micro-shadowing.
+// Exact 1.0 identity whenever ao >= 0.7071 (preserves unit-radiance white furnace).
+float compute_micro_shadow(float ao, float nl, float strength) {
+    float aperture = 2.0 * ao * ao;
+    return lerp(1.0, saturate(nl + aperture - 1.0), strength);
+}
+
 // Real SH, bands 0..2 in increasing m order. Coefficients include cosine convolution.
 float3 irradiance(float3 n) {
     return max(0.0, 0.282095 * sh[0].rgb
