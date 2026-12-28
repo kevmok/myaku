@@ -54,12 +54,23 @@ Surgical P0 bug fixes and wiring gaps audited directly against `v0.3.0`:
 
 *Recommended execution: dedicated T3 orchestrator thread using `SYN-1-motion-fsm-feel.md`.*
 
+Build 2D feel and 3D character motion in parallel. Default to responsive, stylized movement with readable weight, quick camera recovery, restrained shake, and active balance with recoverable falls. Compare identical input tapes on Metal after each playable slice. Keep the [3D follow-up](#3d-follow-up-after-v032) separate so its tuning can be selected independently.
+
 - **Out-of-the-Box Feel Kit (`pkg/feel/`):** Pittman `JumpTuning` (derive gravity & impulse from exact jump height/time) + 4 platformer presets, `ForgivenessState` (coyote time + jump buffer + corner correction with `JumpTrigger` provenance in `why`), and `ImpactFeel` weight table wired to `cam.TraumaState` + hitstop.
 - **Gameplay Camera Brain & Rigs (`pkg/cam/`):** Cinemachine-style priority `CameraBrain` reusing `SwingPlan`, `FramingZone2D` (deadzone + platform snap + dual-forward-focus), 3D `SpringArmConfig` (spherecast + 4 whiskers + fast-in/slow-out), and `LockOnConfig`.
 - **5-Line `AnimStack` & Locomotion Warping (`pkg/motion/`):** 128-bit `JointMask { lo: u64, hi: u64 }`, marker-based `SyncGroup`, Local/Mesh masked & additive layers, per-layer `DeadBlendState`, Stride Warping, Orientation Warping (90° anti-flip), and Root Yaw Offset (`locomotion_warp.blood`).
 - **Universal Humanoid Retargeting (`pkg/motion/humanoid.blood`, `pkg/observe/retarget.blood`):** 56-slot heuristic auto-mapper (Mixamo/UE5/VRM/Godot/Rigify/Quaternius/KayKit) + rest-pose silhouette canonicalization (`a_j = shortest_arc(d_dst, r_face * d_src)` curing T-pose↔A-pose & `-Z`↔`+Z` flips).
 - **Upper-Body Life, Multi-Leg IK & Active Ragdolls (`pkg/motion/`, `pkg/phys3/`):** Hierarchical look-at (soft cone clamp + top-down half-life lead), asymmetric breathing, hit-reaction springs, weapon sway/recoil, hand-on-wall IK (`upper_body.blood`); Hildebrand quadruped / hexapod / arachnid / $N$-leg lockout IK (`multi_gait.blood`); 16-body active ragdoll + capture-point stumble/balance ladder + chordal get-up (`ragdoll.blood`, `balance.blood`, `getup.blood`).
 - **Stylized Face/Lip-Sync & 2D Procedural Animation (`pkg/motion/face.blood`, `pkg/audio/viseme.blood`, `pkg/anim2/`):** Decoupled 2D UV-atlas face tiles + integer-tick blinks/saccades + 4-biquad formant lip-sync; separate 2D `pkg/anim2` (unit-complex transcendental-free 2-bone IK + FABRIK, tick-counter `FlipSheet2D` + Aseprite import, Celeste `chain2.blood` hair/scarves, `GhostTrail2D`/`Ribbon2D`, `Batch2D` extensions).
+
+### 3D follow-up after v0.3.2
+
+Schedule this as a separate track once the default feel has been reviewed. Start with a 3D character course covering acceleration, braking, reversal, target changes, wall clearance and combat impacts. Reuse the same course, character, inputs and simulation rate for both takes.
+
+- **Heavier movement.** Add an opt-in profile with slower acceleration, longer braking distances, momentum through turns and stronger weight transfer. Match foot plants to actual travel.
+- **Cinematic camera.** Add independently selectable follow inertia, longer framing transitions and stronger impact kicks. Keep collision pull-in immediate, support reduced shake, and keep presentation offsets out of aiming and simulation hashes.
+- **Simple knockdown and death.** Add a low-cost response that skips active balance. A knockdown settles before a clearance-checked get-up. A death stays limp and can sleep. Allow each character to choose its response independently of camera and movement.
+- **Review.** Compare side-by-side Metal clips and a playable A/B toggle. Record stopping distance, camera recovery time, foot slip, wall clipping, ragdoll cost and replay hashes. Changing one option must leave the other defaults intact.
 
 ---
 
