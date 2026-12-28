@@ -66,6 +66,17 @@ priv struct RunHistory {
     steps: u64 = 0
     origins: Vec<RunOrigin> = []
     tape: RunTape = RunTape {}
+    /// Exact start of a tape or a new edit branch. Kept even after the diagnosis window moves.
+    anchor: Vec<RunOrigin> = []
+    /// The last input step at a tick that paused. Usually empty.
+    held_until: Map<u64, u64> = Map.new()
+    /// World that owns a changed layout when a recorded action edits a collider.
+    /// Unlike the branch anchor, this is only needed by the current ring.
+    layout: Vec<RunOrigin> = []
+    /// One exact loop start, independent of tier eviction. Editing drops this cache too.
+    pinned: Vec<RunOrigin> = []
+    /// Derived cache. Never clone the arena into every transaction and feed snapshot.
+    ring: Vec<lab.CheckpointRing> = []
 }
 
 priv struct SceneSource {
@@ -517,102 +528,37 @@ priv fn world_name(w: World) -> str { w.scene_name() }
 
 priv fn world_rate(w: World) -> u32 { w.tick_rate() }
 
-/// Gives bodies the velocities a scene schedules for this tick. The renderer's own runner does the
-/// same, so a diorama topples here as it does on screen.
-priv fn apply_strikes(mut sb: lab.Sandbox3D) {
-    let .Some(p) = sb.session.authored.presentation else { return }
-    let due = [s.clone() for s in p.impulse_strikes if s.tick == sb.tick_count]
-    for s in due {
-        if sb.name_to_entity.lookup(s.entity_id) is .Some(id) && sb.physics.body(id) is .Some(body) {
-            let _ = sb.physics.set_velocity(id, math.Vec3.new(s.vx, s.vy, s.vz), body.angular_velocity)
-        }
-    }
-}
-
-/// Advances one tick and returns how many physics events it emitted. `step` counts from the start of
-/// the run and picks the tape's input.
-priv fn advance(mut w: World, tape: RunTape, step: u64) -> u64 fails { lab.SandboxError } {
+/// Input step and physical tick differ when a tape pauses or resets. Both the live and
+/// silent paths consume exactly the same recorded actions and scheduled strikes.
+priv fn advance(mut w: World, tape: RunTape, step: u64, mode: lab.ReplayMode = .Live) -> u64 fails { lab.SandboxError } {
     let events: u64 = 0
     for sb in mut w.solid {
-        apply_strikes(mut sb)
-        match tape.solid {
-            .Some(t) if step < t.total_ticks => step_tape_3d(mut sb, t, step)?
-            _ => sb.step_tick_forced(core.InputFrame.empty(sb.tick_count, core.SeatId.local()), false)
-        }
+        sb.advance_recorded(tape.solid, step, mode)?
         events += sb.physics.events().len
     }
     for sb in mut w.flat {
-        match tape.flat {
-            .Some(t) if step < t.total_ticks => {
-                let (input, x, y) = lab.tape_input_for_tick(t, step)
-                let _ = sb.step_tick(input, x, y, false)
-            }
-            _ => {
-                let _ = sb.step_tick_forced(core.InputFrame.empty(sb.tick_count, core.SeatId.local()), 0.0, 0.0, false)
-            }
-        }
+        sb.advance_recorded(tape.flat, step, mode)
         events += sb.physics.events().len
     }
     events
 }
 
-priv fn action_tick(a: lab.TapeAction3D) -> u64 {
-    match a {
-        .Input { tick, .. } => tick
-        .SelectEntity { tick, .. } => tick
-        .CycleSurface { tick, .. } => tick
-        .SetCameraMode { tick, .. } => tick
-        .SetInteractionMode { tick, .. } => tick
-        .Undo { tick } => tick
-        .Redo { tick } => tick
-        .PatchEntity { tick, .. } => tick
-    }
-}
-
-/// One tick of a 3D tape, with the same meaning as `lab.replay_sandbox3d`.
-priv fn step_tape_3d(mut sb: lab.Sandbox3D, tape: lab.InputTape3D, tick: u64) fails { lab.SandboxError } {
-    let input = core.InputFrame.empty(tick, core.SeatId.local())
-    input.sequence = (tick & 0xFFFF_FFFF).to_u32()
-    let ui_consumed = false
-    for action in tape.actions {
-        if action_tick(action) != tick { continue }
-        match action {
-            .Input { .. } => ui_consumed = action.apply_input(mut input)
-            .SelectEntity { entity, .. } => sb.selected_entity = .Some(entity.clone())
-            .CycleSurface { entity, .. } => {
-                let selected = sb.selected_entity.clone()
-                sb.selected_entity = .Some(entity.clone())
-                let _ = sb.apply_inspector_command(.CycleSurface)
-                sb.selected_entity = selected
-            }
-            .SetCameraMode { mode, .. } => {
-                let _ = sb.apply_inspector_command(.SetCameraMode { mode: if mode == "fly" { .Fly } else { .Orbit } })
-            }
-            .SetInteractionMode { mode, .. } => {
-                let _ = sb.apply_inspector_command(.SetInteractionMode { mode: if mode == "gizmo" { .GizmoTranslate } else { .Grab } })
-            }
-            .Undo { .. } => {
-                let _ = sb.apply_inspector_command(.Undo)
-            }
-            .Redo { .. } => {
-                let _ = sb.apply_inspector_command(.Redo)
-            }
-            .PatchEntity { entity, patch_json, .. } => {
-                let patch = author.EntityPatch3D.decode(patch_json) catch { e => fail .Author(e) }
-                let base = sb.session.revision
-                let _ = sb.apply_author_edit(base, .PatchEntity { id: entity.clone(), patch }, false)?
-            }
-        }
-    }
-    sb.step_tick(input, ui_consumed)
-}
-
 priv fn RunOrigin.duplicate(o: RunOrigin) -> RunOrigin { RunOrigin { step: o.step, world: o.world.duplicate() } }
 
-priv fn RunHistory.duplicate(h: RunHistory) -> RunHistory {
+/// A feed entry needs the input history that was in force when it was filed.
+/// It need not retain the rolling diagnosis snapshots or any checkpoint arenas.
+priv fn replay_history(h: RunHistory) -> RunHistory {
     RunHistory {
-        slow_since: h.slow_since.clone(), steps: h.steps, origins: [o.duplicate() for o in h.origins], tape: h.tape.clone()
+        steps: h.steps, tape: h.tape.clone(), anchor: [o.duplicate() for o in h.anchor]
+        held_until: h.held_until.clone()
     }
+}
+
+priv fn RunHistory.duplicate(h: RunHistory) -> RunHistory {
+    let copy = replay_history(h)
+    copy.slow_since = h.slow_since.clone()
+    copy.origins = [o.duplicate() for o in h.origins]
+    copy
 }
 
 priv fn note_origin(mut h: RunHistory, w: World) {
@@ -718,7 +664,14 @@ priv fn load_prefabs(root: str, scene_path: str, surfaces: surface.Registry) -> 
     (library, paths)
 }
 
-priv fn reset_history(mut st: EngineState) { st.history = RunHistory {} }
+/// An edit invalidates every cached solver layout. Keep the input cursor and the
+/// exact post-edit state, including bodies already in flight and accumulated impulses.
+priv fn reset_history(mut st: EngineState) {
+    let steps = st.history.steps
+    let tape = std.mem.replace(mut st.history.tape, RunTape {})
+    let held_until = std.mem.replace(mut st.history.held_until, Map.new<u64, u64>())
+    st.history = RunHistory { steps, tape, held_until, anchor: [RunOrigin { step: steps, world: st.world.duplicate() }] }
+}
 
 priv fn install_scene(mut st: EngineState, move loaded: LoadedScene) {
     let LoadedScene { world, source, auto_framed } = move loaded
@@ -733,7 +686,7 @@ priv fn install_scene(mut st: EngineState, move loaded: LoadedScene) {
     for id in st.world.entity_names() {
         st.entity_revs.insert(id.clone(), st.revision)
     }
-    reset_history(mut st)
+    st.history = RunHistory {}
     st.note = if auto_framed { author.FRAME1_NOTE } else { "loaded ${st.source.path}" }
     drop_stale_selection(mut st)
 }
@@ -2162,22 +2115,70 @@ priv fn sim_meta(st: EngineState) -> codemode.BridgeReply fails { codemode.Bridg
     ]))
 }
 
-/// Runs `ticks` more steps of `h`, keeping the worlds a later diagnosis replays from.
-priv fn run_steps(mut w: World, mut h: RunHistory, ticks: u64) -> u64 fails { lab.SandboxError } {
+priv fn open_history(mut h: RunHistory, w: World) {
+    h.ring.clear()
+    for sb in w.solid { h.ring.push(lab.CheckpointRing.for_3d(sb, h.steps)) }
+    for sb in w.flat { h.ring.push(lab.CheckpointRing.for_2d(sb, h.steps)) }
+}
+
+priv fn capture_history(mut h: RunHistory, w: World) {
+    if h.ring.is_empty() || w.tick() < h.ring[0].first_tick() { return }
+    let ok = true
+    for sb in w.solid { ok = h.ring[0].capture_3d(sb, h.steps) }
+    for sb in w.flat { ok = h.ring[0].capture_2d(sb, h.steps) }
+    // A tape can itself change a surface or commit a gizmo edit.
+    if !ok {
+        h.layout = [RunOrigin { step: h.steps, world: w.duplicate() }]
+        open_history(mut h, w)
+    }
+}
+
+/// Run at most `ticks` input steps. A seek stops at a physical tick, including any
+/// subsequent input that held the simulation there. Ordinary play counts input steps.
+priv fn run_steps(mut w: World, mut h: RunHistory, ticks: u64, target: Option<u64> = .None) -> u64 fails { lab.SandboxError } {
     let events: u64 = 0
     for _ in 0..ticks {
+        let before = w.tick()
+        if target is .Some(t) && before >= t && h.steps >= (h.held_until.lookup(t) ?? 0) { break }
         note_origin(mut h, w)
         if h.steps == 0 { note_motion(mut h, w) }
-        events += advance(mut w, h.tape, h.steps)?
+        events += advance(mut w, h.tape, h.steps, if target.is_some() { .Seek } else { .Live })?
         h.steps += 1
+        if before == w.tick() && target.is_none() { h.held_until.insert(before, h.steps) }
+        if before > w.tick() {
+            // A reset starts a new physical timeline. Never reuse a key from before it.
+            h.held_until = Map.new<u64, u64>()
+            h.pinned.clear()
+            h.layout.clear()
+            h.origins.clear()
+            h.slow_since = Map.new<core.EntityId, u64>()
+            if !h.ring.is_empty() {
+                h.anchor = [RunOrigin { step: h.steps, world: w.duplicate() }]
+                open_history(mut h, w)
+            }
+        }
+        // Reaching the edit boundary from the authored prefix resumes the live edit,
+        // exactly as it happened, rather than treating a teleported pose as a spawn.
+        if !h.anchor.is_empty() && before < h.anchor[0].world.tick() && w.tick() == h.anchor[0].world.tick() {
+            w = h.anchor[0].world.duplicate()
+            h.steps = h.anchor[0].step
+            h.origins.clear()
+            h.slow_since = Map.new<core.EntityId, u64>()
+        }
         note_motion(mut h, w)
+        capture_history(mut h, w)
     }
     events
 }
 
 priv fn step_world(mut st: EngineState, ticks: u64) -> u64 fails { codemode.BridgeError } {
     require_world(st)?
-    run_steps(mut st.world, mut st.history, ticks) catch { e => fail op_error("engine_error", sandbox_detail(e)) }
+    if st.history.ring.is_empty() { open_history(mut st.history, st.world) }
+    let events = run_steps(mut st.world, mut st.history, ticks) catch { e => fail op_error("engine_error", sandbox_detail(e)) }
+    if !st.history.anchor.is_empty() && st.history.anchor[0].world.tick() > 0 && st.world.tick() >= st.history.anchor[0].world.tick() {
+        st.pristine = false
+    }
+    events
 }
 
 priv fn sim_step(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
@@ -2205,9 +2206,9 @@ priv fn prune_saved(mut st: EngineState) {
     st.writes = [w.clone() for w in st.writes if w.seq >= oldest]
 }
 
-priv fn save_state(st: EngineState, id: u64, history: RunHistory) -> SavedState {
+priv fn save_state(st: EngineState, id: u64, history: RunHistory, feed: bool = false) -> SavedState {
     SavedState {
-        id, state_hash: engine_hash(st), world: st.world.duplicate(), history: history.duplicate(), source: st.source.clone()
+        id, state_hash: engine_hash(st), world: st.world.duplicate(), history: if feed { replay_history(history) } else { history.duplicate() }, source: st.source.clone()
         tuning: st.tuning, pristine: st.pristine, revision: st.revision, seed: st.seed, rng: st.rng, next_write: st.next_write
         view: st.view.clone(), edits: st.edits.clone(), entity_revs: st.entity_revs.clone()
     }
@@ -2449,6 +2450,10 @@ priv fn sim_replay(mut st: EngineState, args: codemode.CodeValue) -> codemode.Br
             if tape.solid is .Some(t) { sb.set_viewport(t.viewport_w, t.viewport_h, t.view_inset_right_frac) }
         }
         history = RunHistory { tape: tape.clone() }
+        if !hashes.is_empty() {
+            history.anchor.push(RunOrigin { step: 0, world: world.duplicate() })
+            open_history(mut history, world)
+        }
         let _ = run_steps(mut world, mut history, ticks) catch { e => fail tape_error(sandbox_detail(e)) }
         hashes.push(world.state_hash())
     }

@@ -246,7 +246,7 @@ priv fn studio_revert(mut st: EngineState, args: codemode.CodeValue) -> codemode
     let base = st.revision
     install_state(mut st, st.snapshots[i])
     st.revision = base + 1
-    reset_history(mut st)
+    st.history = replay_history(st.snapshots[i].history)
     drop_stale_selection(mut st)
     let tick = world_tick(st.world)
     let what = match st.feed.entry(seq) {
@@ -552,7 +552,7 @@ priv fn push_revision(mut st: EngineState, outcome: studio.FeedOutcome, origin: 
     if (try st.before.pop()) is .Ok(old) && outcome == .Committed && old.state_hash != engine_hash(st) {
         changed = true
         before = .Some(keep_snapshot(mut st, move old))
-        let now = save_state(st, 0, RunHistory {})
+        let now = save_state(st, 0, st.history, true)
         after = .Some(keep_snapshot(mut st, move now))
     }
     let seq = st.feed.push(studio.NewRevision {
@@ -564,7 +564,7 @@ priv fn push_revision(mut st: EngineState, outcome: studio.FeedOutcome, origin: 
 }
 
 priv fn begin_revision(mut st: EngineState) {
-    let now = save_state(st, 0, RunHistory {})
+    let now = save_state(st, 0, st.history, true)
     st.before.clear()
     st.before.push(move now)
     st.note = ""
@@ -652,41 +652,113 @@ priv fn copied_world(w: World) -> World {
     World { flat: [sb.clone_checkpoint() for sb in w.flat], solid: [sb.clone_checkpoint() for sb in w.solid] }
 }
 
-/// A world behind `tick` to run on from. The scene as it is authored now, at tick 0, unless the timeline is
-/// unedited and a world that was kept along the way is nearer.
-priv fn seek_start(st: EngineState, tick: u64) -> (World, RunHistory) fails { lab.SandboxError } {
+/// An exact branch anchor survives the ring rolling over or a transaction restoring an
+/// earlier checkpoint. Before a live edit, replay the new authored prefix as Studio always did.
+priv fn cold_start(st: EngineState, tick: u64) -> RunOrigin fails { lab.SandboxError } {
     let near: Option<u64> = .None
-    if st.pristine { for i in 0..st.history.origins.len() { if world_tick(st.history.origins[i].world) <= tick { near = .Some(i) } } }
-    if near is .Some(i) { return (copied_world(st.history.origins[i].world), RunHistory { steps: st.history.origins[i].step }) }
-    let w = copied_world(st.world)
-    for sb in mut w.solid { sb.reset_from_authored()? }
-    for sb in mut w.flat { sb.reset_from_authored()? }
-    apply_tuning(mut w, st.tuning)
-    (w, RunHistory {})
+    for i in 0..st.history.origins.len() {
+        if world_tick(st.history.origins[i].world) <= tick { near = .Some(i) }
+    }
+    if near is .Some(i) {
+        let o = st.history.origins[i]
+        return RunOrigin { world: copied_world(o.world), step: o.step }
+    }
+    for o in st.history.anchor {
+        if world_tick(o.world) <= tick { return RunOrigin { world: copied_world(o.world), step: o.step } }
+    }
+    RunOrigin { world: restarted(st, st.seed)?, step: 0 }
+}
+
+priv fn restore_key(mut ring: lab.CheckpointRing, mut w: World, at: lab.CheckpointAt) -> bool {
+    for sb in mut w.solid { return ring.restore_3d(mut sb, at) }
+    for sb in mut w.flat { return ring.restore_2d(mut sb, at) }
+    false
 }
 
 priv fn seek_world(mut st: EngineState, tick: u64, max_steps: u64) -> u64 fails { codemode.BridgeError } {
     require_world(st)?
     let now = world_tick(st.world)
-    if tick >= now {
-        let _ = step_world(mut st, std.num.min(tick - now, max_steps))?
-        return world_tick(st.world)
+    // A previous capped seek may have reached this physical tick partway
+    // through a recorded pause. Finish consuming the held input on retry.
+    if tick == now && st.history.steps >= (st.history.held_until.lookup(tick) ?? 0) { return now }
+    if st.history.ring.is_empty() { open_history(mut st.history, st.world) }
+    let resume: Option<u64> = .None
+    // The loop start may have fallen out of the sliding window or between two keys.
+    for o in st.history.pinned {
+        if world_tick(o.world) == tick {
+            st.world = copied_world(o.world)
+            resume = .Some(o.step)
+        }
     }
-    // The live world stays until the other one is there.
-    let (w, history) = seek_start(st, tick) catch { e => fail op_error("engine_error", sandbox_detail(e)) }
-    let ticks = std.num.min(tick - world_tick(w), max_steps)
-    let _ = run_steps(mut w, mut history, ticks) catch { e => fail op_error("engine_error", sandbox_detail(e)) }
-    st.world = move w
-    st.history = move history
-    st.pristine = true
-    world_tick(st.world)
+    if resume.is_none() {
+        // Crossing a revision from its authored prefix first restores the owner
+        // of the checkpoint columns. Never put a new collider's data in an old one.
+        for o in st.history.anchor {
+            if now < world_tick(o.world) && world_tick(o.world) <= tick {
+                st.world = copied_world(o.world)
+                resume = .Some(o.step)
+            }
+        }
+        for o in st.history.layout {
+            if now < world_tick(o.world) && world_tick(o.world) <= tick {
+                st.world = copied_world(o.world)
+                resume = .Some(o.step)
+            }
+        }
+        // A forward drag after a rewind can reuse the recorded future.
+        if st.history.ring[0].nearest(tick) is .Some(at) && (tick < now || at.tick > world_tick(st.world)) {
+            if restore_key(mut st.history.ring[0], mut st.world, at) { resume = .Some(at.step) }
+        }
+    }
+    if resume.is_none() && tick < now {
+        let from = cold_start(st, tick) catch { e => fail op_error("engine_error", sandbox_detail(e)) }
+        st.world = move from.world
+        resume = .Some(from.step)
+    }
+    if resume is .Some(step) {
+        st.history.steps = step
+        st.history.origins.clear()
+        st.history.slow_since = Map.new<core.EntityId, u64>()
+        note_motion(mut st.history, st.world)
+    }
+    let _ = run_steps(mut st.world, mut st.history, max_steps, .Some(tick)) catch { e => fail op_error("engine_error", sandbox_detail(e)) }
+    let reached = world_tick(st.world)
+    st.pristine = st.history.tape.solid.is_none() && st.history.tape.flat.is_none()
+    for o in st.history.anchor { if world_tick(o.world) > 0 && reached >= world_tick(o.world) { st.pristine = false } }
+    reached
 }
 
-/// Takes the world to `tick` and returns the tick it reached, after at most `max_steps` steps. Going back
-/// starts the scene over as it is authored now, edits included, and runs it forward, so a tick always has
-/// the same state. Like `step` it is no edit: the revision, the feed and the overrides stay.
+/// Restores the closest retained tick and replays at most max_steps recorded inputs.
+/// A seek never creates a revision or changes the camera, selection or material overrides.
 pub fn EngineSession.seek(s: EngineSession, tick: u64, max_steps: u64) -> u64 fails { codemode.BridgeError } {
     let r = s.state.with_mutex { mut st => try seek_world(mut st, tick, max_steps) }
+    r?
+}
+
+/// Keep one exact loop start and its tape cursor. Calling this at a loop wrap
+/// repins the edited branch once. The derived copy never goes into the feed.
+pub fn EngineSession.pin_loop(s: EngineSession, tick: Option<u64>) {
+    s.state.with_mutex { mut st =>
+        if tick.is_none() { st.history.pinned.clear() }
+        if tick is .Some(at) && world_ready(st.world) && world_tick(st.world) == at {
+            if st.history.pinned.is_empty() || world_tick(st.history.pinned[0].world) != at {
+                st.history.pinned = [RunOrigin { world: copied_world(st.world), step: st.history.steps }]
+            }
+        }
+    }
+}
+
+/// A paused preview borrows the exact run and its tape. All mutable state belongs to the caller.
+pub fn EngineSession.ghost(s: EngineSession, mut preview: lab.GhostPreview, entity: str, lift: f32) fails { codemode.BridgeError } {
+    let r = s.state.with_mutex { st => try {
+        require_world(st)?
+        for sb in st.world.solid {
+            preview.update_3d(sb, st.history.tape.solid, st.history.steps, st.revision, entity, lift) catch { e => fail op_error("preview", sandbox_detail(e)) }
+        }
+        for sb in st.world.flat {
+            preview.update_2d(sb, st.history.tape.flat, st.history.steps, st.revision, entity, lift) catch { e => fail op_error("preview", sandbox_detail(e)) }
+        }
+    } }
     r?
 }
 
