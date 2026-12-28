@@ -1,0 +1,471 @@
+// Lab-only two-seat host. Transport selection is a boundary effect. No
+// authority read is used to present, acknowledge, or predict a client frame.
+namespace lab
+
+@derive(Copy)
+pub struct NetPlayConfig {
+    pub seed: u64 = 42
+    pub clients: u8 = 2
+    pub profile: myaku_net.LinkFaultProfile = myaku_net.LinkFaultProfile {}
+    pub port: u16 = 0
+    /// Test hook. Perturb one transmitted sample before the client sees it.
+    pub corrupt_at: Option<u64> = .None
+}
+
+@derive(Copy)
+pub struct NetPlayStats {
+    pub keyframes: u64 = 0
+    pub deltas: u64 = 0
+    pub updates: u64 = 0
+    pub snapshot_bytes: u64 = 0
+    pub delta_bytes: u64 = 0
+    pub missing_baselines: u64 = 0
+    pub reconnects: u64 = 0
+    pub partitions: u64 = 0
+    pub compared: u64 = 0
+    pub rejected: u64 = 0
+}
+
+// The two ends do not share ack state. Only a successfully decoded *input*
+// can advance the authority's notion of a client's available baseline.
+@derive(Copy)
+priv struct PlaySender {
+    ack: u64 = 0
+    last_seq: u32 = 0
+    lead: myaku_net.LeadEstimator = myaku_net.LeadEstimator.new()
+    nudge: myaku_net.ClockNudge = myaku_net.ClockNudge {}
+}
+
+priv struct PlayReceiver {
+    bases: myaku_net.BaselineWindow = myaku_net.BaselineWindow.new()
+    ack: u64 = 0
+    input_tick: u64 = 0
+    clock: myaku_net.InputClock = myaku_net.InputClock.new()
+    edges: core.InputFrame
+}
+
+pub struct NetPlay2D {
+    pub server: AuthorityWorld2D
+    pub clients: Vec<ClientNode2D>
+    pub transport: myaku_net.FaultyTransport
+    pub topology: myaku_net.CoopSession
+    pub stats: NetPlayStats = NetPlayStats {}
+    pub repro: Option<NetPlayRepro> = .None
+    pub config: NetPlayConfig
+    priv senders: Vec<PlaySender> = []
+    priv receivers: Vec<PlayReceiver> = []
+    priv cut_until: Vec<u64> = []
+    priv info: myaku_net.HandshakeInfo
+    priv bases: myaku_net.BaselineWindow = myaku_net.BaselineWindow.new()
+    priv batch: myaku_net.DeltaBatch
+    priv input_delay: u64
+    priv now: u64 = 0
+    priv interval: u64
+    priv draining: bool = false
+}
+
+pub fn NetPlay2D.tick(p: NetPlay2D) -> u64 { p.server.sim.physics.tick() }
+
+pub fn NetPlay2D.new(scene: author.Scene2D, config: NetPlayConfig) -> NetPlay2D fails { SandboxError } {
+    if config.clients == 0 || config.clients > 2 { fail link_error(.InvalidSeat) }
+    let server = new_authority_2d(scene, config.seed)?
+    let profile = config.profile
+    let transport = myaku_net.FaultyTransport.new(config.seed, config.clients.to_u32() + 1, profile) catch { err => fail link_error(err) }
+    let topology = myaku_net.CoopSession.new(.DedicatedHeadless { port: config.port, max_peers: config.clients }) catch { err => fail link_error(err) }
+    let info = handshake_2d(scene, 0)
+    info.build_tag = "myaku-net-play-delta2"
+    let interval = std.num.max(1, scene.tick_rate.to_u64() / 20)
+    let input_delay = profile.latency_ticks.to_u64() + profile.jitter_ticks.to_u64() + 1
+    if input_delay > 96 { fail link_error(.InvalidProfile) }
+    let p = NetPlay2D {
+        server: move server, clients: [], transport: move transport, topology: move topology
+        config, info: move info, interval, input_delay, batch: myaku_net.DeltaBatch.new(scene.entities.len())
+    }
+    // All peers start from the authored scene. The first gameplay state
+    // arrives as a full v2 packet after the versioned handshake.
+    let initial = p.server.snapshot() catch { err => fail link_error(err) }
+    // Check the authored state before opening any client windows. Tick 0
+    // identifies an empty baseline and is reserved on the v2 wire.
+    let probe = initial.clone()
+    probe.server_tick = 1
+    let out: [u8; 1400] = [0; 1400]
+    let _ = p.bases.encode(mut p.batch, mut out, 0, probe, myaku_net.ClockNudge {}) catch {
+        myaku_net.Error.PayloadTooLarge => fail .Physics { reason: "net play initial keyframe exceeds 1400 bytes" }
+        err => fail link_error(err)
+    }
+    for i in 0..config.clients.to_u64() {
+        let session = p.server.sessions[i]
+        p.topology.attach(session.seat, session.peer) catch { err => fail link_error(err) }
+        let client = new_client_2d(scene, session, initial)?
+        client.handshake.build_tag = p.info.build_tag.clone()
+        client.interpolation.interp_delay_ticks = (input_delay + interval).to_u32()
+        p.clients.push(move client)
+        p.senders.push(PlaySender {})
+        p.receivers.push(PlayReceiver { edges: core.InputFrame.empty(0, session.seat) })
+        p.cut_until.push(0)
+    }
+    p
+}
+
+priv fn NetPlay2D.set_cut(mut p: NetPlay2D, i: u64, until: u64) fails { myaku_net.Error } {
+    let peer = p.server.sessions[i].peer
+    let profile = p.config.profile
+    profile.partitioned = until != 0
+    p.transport.profile(peer, SERVER_2D, profile)?
+    p.transport.profile(SERVER_2D, peer, profile)?
+    p.cut_until[i] = until
+}
+
+pub fn NetPlay2D.partition(mut p: NetPlay2D, seat: u8, duration: u64) fails { myaku_net.Error } {
+    let i = seat.to_u64()
+    if i >= p.clients.len() { fail .InvalidSeat }
+    if duration == 0 || duration > std.u64.MAX - p.now { fail .InvalidProfile }
+    let until = p.now + duration
+    p.set_cut(i, until)?
+    p.stats.partitions += 1
+}
+
+pub fn NetPlay2D.partitioned(p: NetPlay2D, seat: u8) -> bool {
+    seat.to_u64() < p.clients.len() && p.cut_until[seat.to_u64()] != 0
+}
+
+pub fn NetPlay2D.reconnect(mut p: NetPlay2D, seat: u8) needs { myaku_net.NetTransport } fails { myaku_net.Error } {
+    let i = seat.to_u64()
+    if i >= p.clients.len() { fail .InvalidSeat }
+    let session = p.server.sessions[i]
+    let _ = p.transport.disconnect(session.peer)?
+    let epoch = p.transport.reconnect(session.peer)?
+    p.server.sessions[i].reconnect(epoch)?
+    p.server.waiting.retain { input => input.seat.raw != seat }
+    release_control_2d(mut p.server.controls[i], mut p.server.sim.physics)
+    p.server.authenticated[i] = false
+    p.senders[i] = PlaySender {}
+    p.receivers[i] = PlayReceiver { edges: core.InputFrame.empty(0, session.seat) }
+    p.clients[i].epoch = epoch
+    p.clients[i].connected = false
+    p.clients[i].rejected = .None
+    p.clients[i].frames.clear()
+    p.clients[i].history = myaku_net.InputHistory.new(session.seat, epoch, WINDOW_2D)
+    p.clients[i].seq = 0
+    p.clients[i].last_ack = p.now
+    p.clients[i].predictions.clear()
+    p.clients[i].audio.forget_events()
+    p.clients[i].interpolation = myaku_net.InterpolationBuffer.new(32, (p.input_delay + p.interval).to_u32(), 2)?
+    p.stats.reconnects += 1
+}
+
+priv fn NetPlay2D.send(mut p: NetPlay2D, i: u64, from_server: bool, bytes: [u8]) fails { myaku_net.Error } {
+    let peer = p.server.sessions[i].peer
+    let src = if from_server { SERVER_2D } else { peer }
+    let dst = if from_server { peer } else { SERVER_2D }
+    let before = p.transport.stats.dropped
+    p.clients[i].sent += 1
+    let _ = p.transport.send(src, dst, bytes) catch {
+        myaku_net.Error.QueueOverflow => { p.clients[i].lost += 1; return }
+        err => fail err
+    }
+    if before != p.transport.stats.dropped { p.clients[i].lost += 1 }
+}
+
+priv fn NetPlay2D.control(mut p: NetPlay2D, i: u64, server: bool, message: myaku_net.WireMessage) fails { myaku_net.Error } {
+    let bytes = myaku_net.WireWriter.encode(message)?
+    p.send(i, server, bytes)?
+}
+
+priv fn NetPlay2D.request_join(mut p: NetPlay2D, i: u64) fails { myaku_net.Error } {
+    let info = p.clients[i].handshake.clone()
+    p.control(i, false, .HandshakeReq { info })?
+}
+
+priv fn NetPlay2D.input_bundle(mut p: NetPlay2D, i: u64, payload: [u8]) fails { myaku_net.Error } {
+    if !p.server.authenticated[i] { return }
+    let bundle = myaku_net.InputBundle.decode(payload)?
+    let latest = bundle.inputs[bundle.inputs.len() - 1]
+    let session = p.server.sessions[i]
+    if p.topology.owner(latest.seat) != .Some(session.peer) || latest.epoch != session.epoch
+        || latest.tick > p.now + 8 || bundle.snapshot_ack > p.tick() { fail .InvalidPacket }
+    if latest.seq <= p.senders[i].last_seq { return }
+    p.senders[i].last_seq = latest.seq
+    p.senders[i].ack = bundle.snapshot_ack
+    let lead = latest.tick.to_i64() + p.input_delay.to_i64() - p.now.to_i64()
+    p.senders[i].nudge = p.senders[i].lead.observe(std.num.clamp(lead, -256, 256).to_i32())
+    if !p.draining {
+        for input in bundle.inputs { enqueue_input_2d(mut p.server, i, input, p.now + 8) }
+    }
+}
+
+priv fn NetPlay2D.server_receive(mut p: NetPlay2D) needs { myaku_net.NetTransport } fails { myaku_net.Error } {
+    loop {
+        let .Some(d) = p.transport.recv(SERVER_2D)? else { break }
+        if d.src.raw == 0 || d.src.raw.to_u64() > p.clients.len() { continue }
+        let i = d.src.raw.to_u64() - 1
+        p.server.sessions[i].validate_epoch(d.src_epoch) ?? continue
+        if !d.payload.is_empty() && d.payload[0] == myaku_net.DELTA_VERSION.to_u8() {
+            if (try p.input_bundle(i, d.payload)).is_err() { p.stats.rejected += 1 }
+            continue
+        }
+        let message = myaku_net.WireReader.decode(d.payload) ?? continue
+        match message {
+            .HandshakeReq { info } => {
+                if myaku_net.validate_handshake(p.info, info) is .Some(reason) {
+                    p.control(i, true, .HandshakeReject { reason })?
+                } else {
+                    p.server.authenticated[i] = true
+                    let session = p.server.sessions[i]
+                    let tick = p.tick()
+                    p.control(i, true, .HandshakeAck { seat: session.seat, epoch: session.epoch, server_tick: tick })?
+                }
+            }
+            .Ping { tick } => {
+                let server_tick = p.tick()
+                p.control(i, true, .Pong { tick, server_tick })?
+            }
+            _ => { p.stats.rejected += 1 }
+        }
+    }
+}
+
+priv fn NetPlay2D.submit(mut p: NetPlay2D, i: u64, frame: core.InputFrame) fails { myaku_net.Error } {
+    if !p.clients[i].connected { return }
+    let session = p.server.sessions[i]
+    p.receivers[i].edges.latch_actions(frame)
+    if p.receivers[i].input_tick == 0 { p.receivers[i].input_tick = p.now - 1 }
+    let count = p.receivers[i].clock.advance()
+    if p.receivers[i].input_tick + count > p.now + 8 { count = 1 }
+    if p.receivers[i].input_tick + 8 < p.now { count = 2 }
+    for j in 0..count {
+        p.receivers[i].input_tick += 1
+        let tick = p.receivers[i].input_tick
+        let next = core.InputFrame.for_tick(frame, p.receivers[i].edges, tick, j == 0)
+        let input = seat_wire(next, session, tick, p.clients[i].seq + 1)
+        p.clients[i].history.push(input)?
+        p.clients[i].seq = input.seq
+        predict_input_2d(mut p.clients[i], input, p.input_delay)
+    }
+    if count != 0 { p.receivers[i].edges = core.InputFrame.empty(0, session.seat) }
+    let pending = p.clients[i].history.unacknowledged()
+    if pending.is_empty() { return }
+    let n = pending.len()
+    let start = n - std.num.min(n, myaku_net.INPUT_REDUNDANCY)
+    let bytes = myaku_net.InputBundle.encode(p.receivers[i].ack, pending[start..n])?
+    p.send(i, false, bytes)?
+    if p.now % 15 == 1 {
+        let tick = p.now
+        p.control(i, false, .Ping { tick })?
+    }
+}
+
+priv fn NetPlay2D.receive_delta(mut p: NetPlay2D, i: u64, bytes: [u8]) fails { SandboxError } {
+    let h = myaku_net.DeltaHeader.read(bytes) catch {
+        myaku_net.Error.DecodeError | myaku_net.Error.VersionMismatch
+        | myaku_net.Error.PayloadTooLarge | myaku_net.Error.InvalidPacket => { p.stats.rejected += 1; return }
+        err => fail link_error(err)
+    }
+    if !p.clients[i].connected || h.server_tick > p.tick() || h.revision != p.clients[i].handshake.revision { return }
+    let n = p.clients[i].frames.len()
+    if n > 0 && p.clients[i].frames[n - 1].server_tick >= h.server_tick {
+        p.clients[i].duplicate_downstream += 1
+        return
+    }
+    let snapshot = p.receivers[i].bases.decode(bytes) catch {
+        myaku_net.Error.MissingBaseline => {
+            p.receivers[i].ack = 0
+            p.stats.missing_baselines += 1
+            return
+        }
+        myaku_net.Error.DecodeError | myaku_net.Error.VersionMismatch
+        | myaku_net.Error.PayloadTooLarge | myaku_net.Error.InvalidPacket => { p.stats.rejected += 1; return }
+        err => fail link_error(err)
+    }
+    if snapshot.ack_seq.len() != 2 || snapshot.ack_seq[i] > p.clients[i].seq {
+        p.stats.rejected += 1
+        return
+    }
+    // Only this observer sees both endpoints. Compare the received authority
+    // tick, never a predicted pose or the server's more recent state.
+    if p.bases.find(h.server_tick) is .Some(expected) {
+        p.stats.compared += 1
+        if expected.entities != snapshot.entities && p.repro.is_none() {
+            let repro = capture_net_repro(p.config, i, p.transport.transcript_hash(), p.receivers[i].bases,
+                expected, bytes) catch { err => fail link_error(err) }
+            p.repro = .Some(move repro)
+            return
+        }
+    }
+    if snapshot.entities.len() != p.clients[i].prediction.sim.session.authored.entities.len() {
+        p.stats.rejected += 1
+        return
+    }
+    receive_snapshot_2d(mut p.clients[i], snapshot, [], p.now, p.input_delay)?
+    p.receivers[i].bases.store(move snapshot) catch { err => fail link_error(err) }
+    p.receivers[i].clock.nudge = h.clock
+    p.receivers[i].ack = h.server_tick
+}
+
+priv fn NetPlay2D.pump(mut p: NetPlay2D) needs { myaku_net.NetTransport } fails { SandboxError } {
+    p.transport.poll(p.now) catch { err => fail link_error(err) }
+    p.server_receive() catch { err => fail link_error(err) }
+    p.transport.poll(p.now) catch { err => fail link_error(err) }
+    for i in 0..p.clients.len() {
+        let peer = p.server.sessions[i].peer
+        loop {
+            let packet = p.transport.recv(peer) catch { err => fail link_error(err) }
+            let .Some(d) = packet else { break }
+            if d.src != SERVER_2D || d.dst_epoch != p.clients[i].epoch {
+                p.clients[i].stale_downstream += 1
+                continue
+            }
+            if !d.payload.is_empty() && d.payload[0] == myaku_net.DELTA_VERSION.to_u8() {
+                p.receive_delta(i, d.payload)?
+                continue
+            }
+            let message = myaku_net.WireReader.decode(d.payload) ?? continue
+            match message {
+                .HandshakeAck { seat, epoch, .. } => {
+                    if seat == p.clients[i].seat && epoch == p.clients[i].epoch { p.clients[i].connected = true }
+                }
+                .HandshakeReject { reason } => {
+                    if !p.clients[i].connected {
+                        p.clients[i].rejected = .Some(reason)
+                        fail .Physics { reason: "net play handshake rejected: $reason" }
+                    }
+                }
+                .Pong { tick, .. } => {
+                    if tick <= p.now { p.clients[i].stats.rtt_ticks = (p.now - tick).to_u32() }
+                }
+                _ => { p.stats.rejected += 1 }
+            }
+        }
+    }
+}
+
+priv fn NetPlay2D.broadcast(mut p: NetPlay2D, force_full: bool) fails { myaku_net.Error } {
+    let snapshot = p.server.snapshot()?
+    if p.bases.find(snapshot.server_tick).is_none() { p.bases.store(snapshot.clone())? }
+    let out: [u8; 1400] = [0; 1400]
+    for i in 0..p.clients.len() {
+        if !p.server.authenticated[i] { continue }
+        let ack = if force_full { 0 } else { p.senders[i].ack }
+        let clock = p.senders[i].nudge
+        // Deliberately wrong egress is opt-in for exercising the replay path.
+        let corrupt = i == 0 && p.config.corrupt_at == .Some(snapshot.server_tick) && !snapshot.entities.is_empty()
+        if corrupt { snapshot.entities[0].pos_x ^= 1 }
+        let size = p.bases.encode(mut p.batch, mut out, ack, snapshot, clock)?
+        if corrupt { snapshot.entities[0].pos_x ^= 1 }
+        let h = myaku_net.DeltaHeader.read(out[0..size])?
+        if h.baseline_tick == 0 {
+            p.stats.keyframes += 1
+        } else {
+            p.stats.deltas += 1
+            p.stats.delta_bytes += size
+            p.stats.updates += p.batch.len()
+        }
+        p.stats.snapshot_bytes += size
+        p.send(i, true, out[0..size])?
+    }
+}
+
+priv fn NetPlay2D.start_tick(mut p: NetPlay2D) needs { myaku_net.NetTransport } fails { myaku_net.Error } {
+    p.now += 1
+    for i in 0..p.clients.len() {
+        if p.cut_until[i] != 0 && p.now > p.cut_until[i] { p.set_cut(i, 0)? }
+        if !p.draining && p.clients[i].history.unacknowledged().len() > WINDOW_2D - 2 {
+            p.reconnect(i.to_u8())?
+        }
+    }
+    p.transport.poll(p.now)?
+    for i in 0..p.clients.len() {
+        if !p.clients[i].connected && ((p.now - 1) % p.interval == 0 || p.draining) {
+            p.request_join(i)?
+        }
+    }
+}
+
+pub fn NetPlay2D.step_tick(mut p: NetPlay2D, a: core.InputFrame, b: core.InputFrame)
+    needs { myaku_net.NetTransport } fails { SandboxError } {
+    if p.draining { fail link_error(.TickRegression) }
+    p.start_tick() catch { err => fail link_error(err) }
+    p.pump()?
+    for i in 0..p.clients.len() {
+        let frame = if i == 0 { a } else { b }
+        p.submit(i, frame) catch { err => fail link_error(err) }
+    }
+    p.pump()?
+    if p.now > p.input_delay {
+        process_inputs_2d(mut p.server, p.now - p.input_delay) catch { err => fail link_error(err) }
+    }
+    p.server.sim.physics.step()
+    p.server.sim.tick_count = p.now
+    if p.now % p.interval == 0 || p.config.corrupt_at == .Some(p.now) {
+        p.broadcast(false) catch { err => fail link_error(err) }
+        p.pump()?
+    }
+    for i in 0..p.clients.len() {
+        let session = p.server.sessions[i]
+        let up = p.transport.depth(session.peer, SERVER_2D) catch { err => fail link_error(err) }
+        let down = p.transport.depth(SERVER_2D, session.peer) catch { err => fail link_error(err) }
+        p.clients[i].stats.queue_depth = (up + down).to_u32()
+        let sent = p.clients[i].sent
+        p.clients[i].stats.loss_ppm_est = if sent == 0 { 0 } else { (p.clients[i].lost * 1000000 / sent).to_u32() }
+        p.clients[i].stats.ack_age_ticks = (p.now - std.num.min(p.clients[i].last_ack, p.now)).to_u32()
+        p.clients[i].stats.correction_count = p.clients[i].reconciler.correction_count
+        p.clients[i].stats.duplicate_drops = p.clients[i].duplicate_downstream + session.duplicate_drops
+        p.clients[i].stats.stale_epoch_drops = p.clients[i].stale_downstream + session.stale_epoch_drops
+        p.clients[i].stats.interp_delay_ticks = p.clients[i].interpolation.interp_delay_ticks
+        p.clients[i].reconciler.decay(800000) catch { err => fail link_error(err) }
+    }
+}
+
+pub fn NetPlay2D.converged(p: NetPlay2D) -> bool {
+    if p.repro.is_some() { return false }
+    let .Some(expected) = p.bases.find(p.tick()) else { return false }
+    for c in p.clients {
+        if !c.connected || c.frames.is_empty() || c.frames[c.frames.len() - 1] != expected { return false }
+    }
+    true
+}
+
+// Freeze the authority at exactly N. Poll and retry the final sample over the
+// same faulty link. No hidden extra simulation steps or clean-link overrides.
+pub fn NetPlay2D.finish(mut p: NetPlay2D, max_wait: u64) -> bool
+    needs { myaku_net.NetTransport } fails { SandboxError } {
+    p.draining = true
+    if p.tick() == 0 || p.repro.is_some() { return false }
+    if p.converged() { return true }
+    for j in 0..max_wait {
+        p.start_tick() catch { err => fail link_error(err) }
+        p.pump()?
+        if j % p.interval == 0 {
+            p.broadcast(j >= p.input_delay * 2) catch { err => fail link_error(err) }
+            p.pump()?
+        }
+        if p.repro.is_some() { return false }
+        if p.converged() { return true }
+    }
+    false
+}
+
+/// Update a separate draw-only world so a render never changes prediction or
+/// simulation. The local body is predicted, all other poses are interpolated.
+pub fn ClientNode2D.present(c: ClientNode2D, mut view_world: Sandbox2D, tick: u64) {
+    if c.frames.is_empty() { return }
+    let entities = c.frames[c.frames.len() - 1].entities
+    if entities.len() != view_world.session.authored.entities.len() { return }
+    for i in 0..entities.len() {
+        let net_id = entities[i].net_id
+        let .Some(body) = c.presentation_body(net_id, tick) else { continue }
+        let name = view_world.session.authored.entities[i].id
+        let .Some(id) = view_world.entity_id(name) else { continue }
+        let _ = view_world.physics.set_pose(id, phys2.Pose2D {
+            x: myaku_net.dequantize_mm(body.pos_x), y: myaku_net.dequantize_mm(body.pos_y)
+            angle: myaku_net.dequantize_mm(body.rot)
+        })
+    }
+    view_world.selected_entity = .None
+    if c.predicted_body() is .Some(local) {
+        for i in 0..entities.len() {
+            if entities[i].net_id == local.net_id { view_world.selected_entity = .Some(view_world.session.authored.entities[i].id.clone()) }
+        }
+    }
+    view_world.tick_count = tick
+}
