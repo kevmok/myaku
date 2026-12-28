@@ -1,0 +1,252 @@
+// Beat callbacks are data, never stored closures. Dispatch to the ring only
+// for boundaries in (old_playhead, new_playhead], then drain on the heard clock.
+namespace myaku_audio
+
+pub const MAX_BEAT_HOOKS: u64 = 8
+pub const BEAT_EVENT_RING: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum BeatHookKind {
+    Subdivision
+    Beat
+    Bar
+    Phrase
+}
+
+@derive(Copy, Eq, Show)
+pub struct BeatHook {
+    pub active: bool = false
+    pub kind: BeatHookKind = .Beat
+    pub period_beats: f64 = 1.0
+    pub next_index: u64 = 1
+    pub next_frame: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct BeatEvent {
+    pub hook: u64 = 0
+    pub kind: BeatHookKind = .Beat
+    /// Musical frame, independent of the device queue and pause duration.
+    pub frame: u64 = 0
+    /// Absolute frame in the engine's AudioClock domain.
+    pub mixed_frame: u64 = 0
+    pub index: u64 = 0
+    pub bar: u64 = 0
+    pub beat_in_bar: u32 = 0
+}
+
+pub struct BeatHooks {
+    pub slots: [BeatHook; 8] = [BeatHook {}; 8]
+    pub dropped: u64 = 0
+    pub pending: u64 = 0
+    priv ring: [BeatEvent; 64] = [BeatEvent {}; 64]
+    priv read: u64 = 0
+    priv count: u64 = 0
+}
+
+priv fn hook_frame(fpb: f64, period_beats: f64, ordinal: u64) -> u64 {
+    round_frame_u64((ordinal.to_f64() * period_beats) * fpb)
+}
+
+/// The first event is strictly after the current position. Use 1 beat for Beat,
+/// 0.5 for eighth notes, beats_per_bar for Bar, and N bars for Phrase.
+@budget(max_heap_allocs: 0)
+pub fn MusicTransport.add_beat_hook(mut t: MusicTransport, kind: BeatHookKind, period_beats: f64) -> Option<u64> {
+    let fpb = frames_per_beat_f64(t.grid, t.sample_rate)
+    if !period_beats.is_finite() || period_beats < 0.015625 || period_beats > 4096.0 || fpb * period_beats < 1.0 {
+        return .None
+    }
+    for slot in 0..MAX_BEAT_HOOKS {
+        if t.hooks.slots[slot].active { continue }
+        let i = (t.playhead_frame.to_f64() / (period_beats * fpb)).to_u64()
+        if hook_frame(fpb, period_beats, i) <= t.playhead_frame { i += 1 }
+        t.hooks.slots[slot] = BeatHook {
+            active: true, kind, period_beats, next_index: i, next_frame: hook_frame(fpb, period_beats, i)
+        }
+        t.hooks.count += 1
+        return .Some(slot)
+    }
+    .None
+}
+
+pub fn MusicTransport.remove_beat_hook(mut t: MusicTransport, slot: u64) {
+    if slot < MAX_BEAT_HOOKS && t.hooks.slots[slot].active {
+        t.hooks.slots[slot].active = false
+        t.hooks.count -= 1
+    }
+}
+
+priv fn reset_beat_hooks(mut t: MusicTransport) {
+    t.hooks.pending = 0
+    t.hooks.read = 0
+    t.hooks.dropped = 0
+    t.timeline = ScoreTimeline {}
+    t.mixed_frame = 0
+    let fpb = frames_per_beat_f64(t.grid, t.sample_rate)
+    for h in mut t.hooks.slots {
+        if h.active {
+            h.next_index = 1
+            h.next_frame = hook_frame(fpb, h.period_beats, 1)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dispatch_beats(
+    mut h: BeatHooks, grid: audio.BeatGrid, sample_rate: u32, from: u64, to: u64, mixed: u64
+) {
+    if h.count == 0 { return }
+    let fpb = frames_per_beat_f64(grid, sample_rate)
+    let bpb = std.num.max(1, grid.beats_per_bar.to_u64())
+    loop {
+        // Earlier frames first, stable hook-slot order on a shared downbeat.
+        let slot = MAX_BEAT_HOOKS
+        for i in 0..MAX_BEAT_HOOKS {
+            if h.slots[i].active && h.slots[i].next_frame <= to &&
+                (slot == MAX_BEAT_HOOKS || h.slots[i].next_frame < h.slots[slot].next_frame) {
+                slot = i
+            }
+        }
+        if slot == MAX_BEAT_HOOKS { break }
+        let hook = h.slots[slot]
+        let beat = (hook.next_index.to_f64() * hook.period_beats).to_u64()
+        if hook.next_frame > from {
+            if h.pending == BEAT_EVENT_RING {
+                h.read = (h.read + 1) % BEAT_EVENT_RING
+                h.pending -= 1
+                h.dropped += 1
+            }
+            let write = (h.read + h.pending) % BEAT_EVENT_RING
+            h.ring[write] = BeatEvent {
+                hook: slot, kind: hook.kind, frame: hook.next_frame
+                mixed_frame: mixed + (hook.next_frame - from)
+                index: beat, bar: beat / bpb, beat_in_bar: (beat % bpb).to_u32()
+            }
+            h.pending += 1
+        }
+        // Accumulate the ordinal, never a rounded samples-per-beat increment.
+        h.slots[slot].next_index += 1
+        h.slots[slot].next_frame = hook_frame(fpb, hook.period_beats, hook.next_index + 1)
+    }
+}
+
+priv fn drain_beats(mut h: BeatHooks, cutoff: u64, heard: bool, mut out: [BeatEvent]) -> u64 {
+    let n: u64 = 0
+    while h.pending > 0 && n < out.len() {
+        let e = h.ring[h.read]
+        if (if heard { e.mixed_frame } else { e.frame }) > cutoff { break }
+        out[n] = e
+        n += 1
+        h.read = (h.read + 1) % BEAT_EVENT_RING
+        h.pending -= 1
+    }
+    n
+}
+
+/// Offline transport-time drain. A small destination retains unread events.
+@budget(max_heap_allocs: 0)
+pub fn MusicTransport.poll_beat_events(mut t: MusicTransport, through_frame: u64, mut out: [BeatEvent]) -> u64 {
+    drain_beats(mut t.hooks, through_frame, false, mut out)
+}
+
+/// Live presentation drain. Wait for the stream queue and device latency.
+@budget(max_heap_allocs: 0)
+pub fn AudioEngine.poll_heard_beats(mut e: AudioEngine, mut out: [BeatEvent]) -> u64 {
+    let heard = std.num.max(0i64, e.clock.heard_frame()).to_u64()
+    drain_beats(mut e.music.hooks, heard, true, mut out)
+}
+
+// Map stamped input through pauses and late music attachment. Adjacent spans of
+// the same state coalesce, so capacity depends on state changes, not block size.
+@derive(Copy)
+priv struct ScoreSpan {
+    mixed: u64 = 0
+    score: u64 = 0
+    running: bool = false
+}
+
+priv struct ScoreTimeline {
+    spans: [ScoreSpan; 32] = [ScoreSpan {}; 32]
+    write: u64 = 0
+    len: u64 = 0
+}
+
+priv fn record_score_span(mut timeline: ScoreTimeline, mixed: u64, score: u64, running: bool) {
+    if timeline.len > 0 {
+        let last = timeline.spans[(timeline.write + 31) % 32]
+        if last.running == running && mixed >= last.mixed {
+            let expected = if running { last.score + (mixed - last.mixed) } else { last.score }
+            if score == expected { return }
+        }
+    }
+    timeline.spans[timeline.write] = ScoreSpan { mixed, score, running }
+    timeline.write = (timeline.write + 1) % 32
+    timeline.len = std.num.min(32, timeline.len + 1)
+}
+
+/// Resolve a heard-frame stamp into the running score. Reject taps before
+/// attachment, in paused spans, or older than the last 32 transport changes.
+pub fn AudioEngine.music_frame_at(e: AudioEngine, heard_frame: i64) -> Option<u64> {
+    if heard_frame < 0 { return .None }
+    let mixed = heard_frame.to_u64()
+    for i in 0..e.music.timeline.len {
+        let span = e.music.timeline.spans[(e.music.timeline.write + 31 - i) % 32]
+        if span.mixed > mixed { continue }
+        if !span.running { return .None }
+        return .Some(span.score + (mixed - span.mixed))
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct BeatAutocalibration {
+    pub offset_frames: f64 = 0.0
+    pub max_offset_frames: f64
+    priv alpha: f64
+}
+
+pub fn BeatAutocalibration.new(sample_rate: u32, bpm: f64) -> BeatAutocalibration {
+    let interval = 60.0 / clamp_bpm(bpm)
+    BeatAutocalibration {
+        max_offset_frames: 0.5 * interval * effective_sample_rate(sample_rate).to_f64()
+        alpha: 1.0 - std.f64.exp(-interval / 8.0)
+    }
+}
+
+/// One observation per tap. The integrator tracks the raw player deviation
+/// from the speaker-aligned grid, limited to half a beat in either direction.
+@budget(max_heap_allocs: 0)
+pub fn BeatAutocalibration.observe(mut cal: BeatAutocalibration, deviation_frames: f64) -> f64 {
+    if !deviation_frames.is_finite() { return cal.offset_frames }
+    let next = cal.offset_frames + cal.alpha * (deviation_frames - cal.offset_frames)
+    cal.offset_frames = std.f64.clamp(next, -cal.max_offset_frames, cal.max_offset_frames)
+    cal.offset_frames
+}
+
+@derive(Copy, Eq, Show)
+pub struct BeatJudgment {
+    pub index: u64
+    pub boundary_frame: u64
+    pub heard_frame: i64
+    pub error_frames: f64
+    pub hit: bool
+}
+
+/// The host converts the result to an action locally. Never feed wall time,
+/// hardware latency or the player's calibration into simulation or replay.
+@budget(max_heap_allocs: 0)
+pub fn AudioEngine.judge_beat(
+    e: AudioEngine, mut cal: BeatAutocalibration, anchor_ticks_ns: u64, event_ticks_ns: u64, window_ms: f32
+) -> Option<BeatJudgment> {
+    let heard = e.clock.frame_of_ticks_ns(anchor_ticks_ns, e.heard_frame(), event_ticks_ns)
+    let .Some(score) = e.music_frame_at(heard) else { return .None }
+    let fpb = frames_per_beat_f64(e.music.grid, e.music.sample_rate)
+    let corrected = score.to_f64() - cal.offset_frames
+    let index = round_frame_u64(corrected / fpb)
+    let boundary = e.music.beat_boundary_frame(index)
+    let error = corrected - boundary.to_f64()
+    let tolerance = sanitize_f32(window_ms, 0.0, 1000.0, 0.0).to_f64() * e.music.sample_rate.to_f64() / 1000.0
+    let hit = error.abs() <= std.f64.min(tolerance, 0.5 * fpb)
+    if hit { let _ = cal.observe(score.to_f64() - boundary.to_f64()) }
+    .Some(BeatJudgment { index, boundary_frame: boundary, heard_frame: heard, error_frames: error, hit })
+}

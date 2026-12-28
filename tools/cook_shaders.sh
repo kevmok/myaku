@@ -445,14 +445,14 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
                 pbr3d_instanced.vert|depth_instanced.vert) layout="0 64 128 192 0 0 64 0 80" ;;
                 sky.frag) layout="0 64 80 96 112 128 144 160 176" ;;
                 post_bright.frag|post_downsample.frag|post_upsample.frag|ssao_blur.frag) layout="0 8 12 16" ;;
-                post_tonemap.frag) layout="0 4 8 12 16" ;;
+                post_tonemap.frag) layout="0 4 8 12 16 32 48 64" ;;
                 ssao.frag) layout="0 64 128 144 148 152 156 160" ;;
                 particle.vert) layout="0 16 32 0 0 64 80 96 0 112" ;;
                 particle_analytic.vert) layout="0 16 32 48 64 80 96 0 0 64 80 96 0 112" ;;
                 quad.vert|cube.frag) layout="0 16 32" ;;
                 cube.vert) layout="0 64 128" ;;
                 mesh3d.vert|pbr3d.vert) layout="0 64 128 192" ;;
-                mesh3d.frag) layout="0 16 32 48 64 80 96 112 128" ;;
+                mesh3d.frag) layout="0 16 32 48 64 80 96 112 128 144 160 176" ;;
                 skinned3d.vert|skinned_pbr3d.vert) layout="0 0 0 64 128 192 0 208" ;;
                 skinned3d_shadow.vert|skinned3d_id.vert|skinned_depth_cutout.vert|skinned_id_cutout.vert) layout="0 0 0 64 0 80" ;;
                 sprite_lit2d.frag) layout="0 16 32 96 160" ;;
@@ -463,7 +463,7 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
                 radiance_cascade2d.frag|radiance_resolve2d.frag) layout="0 16 32 48 64 80 96 112" ;;
                 lighting2d.frag) layout="0 16 32 48 0 16 272 528 64 784" ;;
                 bloom_extract2d.frag) layout="0 16 32 48 64" ;;
-                composite2d.frag) layout="0 16 32 48 0 64 16" ;;
+                composite2d.frag) layout="0 16 32 48 0 16 32 48 64 64" ;;
                 skinned_pbr3d_dqs.vert) layout="0 16 0 0 64 128 192 0 208" ;;
                 skinned3d_dqs_shadow.vert|skinned_dqs_depth_cutout.vert) layout="0 16 0 0 64 0 80" ;;
                 outline_dqs.vert) layout="0 16 0 0 64 80 96 0 112" ;;

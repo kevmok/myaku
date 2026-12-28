@@ -1,9 +1,21 @@
-// Flat per-frame UI tree builder with two-pass measure-and-arrange layout.
-// Nodes are stored in pre-order, so every parent precedes its children: measure walks the
-// array backwards (children first) and arrange walks it forwards (parents first).
+// Flat per-frame UI tree builder with Clay-style 6-pass layout over a zero-clone `child_pool`:
+//   0. Compact intrusive sibling links into contiguous `child_pool`
+//   1. Fit X (bottom-up intrinsic widths)
+//   2. Grow/Shrink X (root widths + top-down weighted water-filling in Rows)
+//   3. Text Wrap (UTF-8 word-wrapping into flat `wrap_lines` byte spans)
+//   4. Fit Y (bottom-up intrinsic heights including wrapped line counts)
+//   5. Grow/Shrink Y + Arrange & Clip (root anchor placement + top-down Scroll/Col/Row/Stack)
+// Nodes are stored in pre-order so every parent precedes its children.
 namespace gameui
 
 pub const NO_PARENT: u32 = std.u32.MAX
+
+/// Byte span into a node's own `text` produced by the wrapping pass (zero String clones).
+@derive(Copy, Eq, Show)
+pub struct WrapLine {
+    pub start: u32
+    pub end: u32
+}
 
 pub struct UiNode {
     pub id: WidgetId
@@ -11,12 +23,19 @@ pub struct UiNode {
     pub kind: WidgetKind
     pub parent: u32
     pub root: u32
-    pub children: Vec<u32>
+    pub first_child: u32
+    pub child_count: u32
+    pub pool_start: u32
+    priv last_child: u32
+    priv next_sibling: u32
     pub width: SizeSpec
     pub height: SizeSpec
     pub padding: f32
     pub gap: f32
     pub text: str
+    pub wrap_text: bool = false
+    pub wrap_start: u32 = 0
+    pub wrap_count: u32 = 0
     pub value: f32
     pub min_value: f32
     pub max_value: f32
@@ -43,19 +62,48 @@ pub struct UiNode {
 pub struct UiTree {
     pub nodes: Vec<UiNode>
     pub roots: Vec<u32>
+    /// Flat contiguous child-index arena compacted at the start of `layout`.
+    pub child_pool: Vec<u32>
+    /// Flat byte spans for wrapped text nodes (zero per-line String clones).
+    pub wrap_lines: Vec<WrapLine>
     pub theme: UiTheme
     pub viewport: Rect
     priv stack: Vec<u32>
     priv indices: Map<WidgetId, u64>
     priv scrolls: Vec<u32>
+    priv grow_scratch: Vec<f32>
+    priv frozen_scratch: Vec<u8>
 }
 
 pub fn UiTree.new(move theme: UiTheme) -> UiTree {
-    UiTree { nodes: [], roots: [], theme, viewport: Rect.zero(), stack: [], indices: Map.new(), scrolls: [] }
+    UiTree {
+        nodes: []
+        roots: []
+        child_pool: []
+        wrap_lines: []
+        theme
+        viewport: Rect.zero()
+        stack: []
+        indices: Map.new()
+        scrolls: []
+        grow_scratch: []
+        frozen_scratch: []
+    }
 }
 
 pub fn UiTree.len(t: UiTree) -> u64 {
     t.nodes.len()
+}
+
+/// Returns child index `k` (`0 <= k < n.child_count`) from the flat `child_pool`.
+pub fn UiTree.child_at(t: UiTree, n: UiNode, k: u32) -> u32 {
+    t.child_pool[(n.pool_start + k).to_u64()]
+}
+
+/// Returns the wrapped slice for line `k` (`0 <= k < n.wrap_count`) of node `n`.
+pub fn UiTree.wrap_line_text(t: UiTree, n: UiNode, k: u32) -> str {
+    let wl = t.wrap_lines[(n.wrap_start + k).to_u64()]
+    n.text[wl.start.to_u64()..wl.end.to_u64()].clone()
 }
 
 pub fn UiTree.index_of(t: UiTree, id: WidgetId) -> Option<u64> {
@@ -88,7 +136,11 @@ priv fn blank_node(tag: str, kind: WidgetKind) -> UiNode {
         kind
         parent: NO_PARENT
         root: 0
-        children: []
+        first_child: NO_PARENT
+        child_count: 0
+        pool_start: 0
+        last_child: NO_PARENT
+        next_sibling: NO_PARENT
         width: .Intrinsic
         height: .Intrinsic
         padding: 0.0
@@ -121,11 +173,19 @@ priv fn push_node(mut t: UiTree, move node: UiNode) -> u32 {
         t.roots.push(idx)
     } else {
         let parent = t.stack[t.stack.len() - 1]
+        let pi = parent.to_u64()
         n.parent = parent
-        n.root = t.nodes[parent.to_u64()].root
-        n.in_scroll = t.nodes[parent.to_u64()].in_scroll || t.nodes[parent.to_u64()].kind == .Scroll
-        n.in_modal = n.modal || t.nodes[parent.to_u64()].in_modal
-        t.nodes[parent.to_u64()].children.push(idx)
+        n.root = t.nodes[pi].root
+        n.in_scroll = t.nodes[pi].in_scroll || t.nodes[pi].kind == .Scroll
+        n.in_modal = n.modal || t.nodes[pi].in_modal
+        let last = t.nodes[pi].last_child
+        if last == NO_PARENT {
+            t.nodes[pi].first_child = idx
+        } else {
+            t.nodes[last.to_u64()].next_sibling = idx
+        }
+        t.nodes[pi].last_child = idx
+        t.nodes[pi].child_count += 1
     }
     // Preserve first-match semantics for duplicate tags.
     if !t.indices.contains(n.id) {
@@ -188,7 +248,7 @@ pub fn UiTree.begin_stack(mut t: UiTree, tag: str) {
     open_container(mut t, move n)
 }
 
-/// Vertical list. Use .Fill for remaining panel space or .Fixed for a bounded list.
+/// Vertical list. Use .Fill/.Grow for remaining panel space or .Fixed for a bounded list.
 /// Child rects stay in content coordinates. UiState.rect_of includes the live offset.
 pub fn UiTree.begin_scroll(mut t: UiTree, tag: str, height: SizeSpec) {
     let n = blank_node(tag, .Scroll)
@@ -211,6 +271,15 @@ pub fn UiTree.end(mut t: UiTree) {
 pub fn UiTree.label(mut t: UiTree, tag: str, text: str) {
     let n = blank_node(tag, .Label)
     n.text = text.clone()
+    let _ = push_node(mut t, move n)
+}
+
+/// Word-wrapped label that fills its parent's width and expands vertically during layout pass 3/4.
+pub fn UiTree.wrapped_label(mut t: UiTree, tag: str, text: str) {
+    let n = blank_node(tag, .Label)
+    n.width = .Fill
+    n.text = text.clone()
+    n.wrap_text = true
     let _ = push_node(mut t, move n)
 }
 
@@ -325,87 +394,357 @@ pub fn UiTree.set_margin(mut t: UiTree, margin: f32) {
     t.nodes[i].margin = margin
 }
 
-// Pass 1: measure.
+pub fn UiTree.set_wrap(mut t: UiTree, wrap: bool) {
+    let .Some(i) = last_index(t) else { return }
+    t.nodes[i].wrap_text = wrap
+}
 
-priv fn intrinsic_leaf(theme: UiTheme, n: UiNode) -> (f32, f32) {
-    let tw = theme.text_width(n.text)
-    let pad = theme.control_pad
-    match n.kind {
-        .Label => (tw, theme.line_h)
-        .Selectable => (tw + n.indent + badge_width(theme, n) + 2.0 * pad, theme.line_h + 2.0 * pad)
-        .Button | .Tab => (tw + 4.0 * pad, theme.line_h + 2.0 * pad)
-        .Toggle => (theme.toggle_box + pad + tw + 2.0 * pad, theme.line_h + 2.0 * pad)
-        .Slider => {
-            let readout = theme.char_w * 8.0
-            (std.num.max(theme.slider_min_w, tw + readout + 4.0 * pad), theme.line_h + 2.0 * pad)
+// Pass 0: flatten intrusive sibling lists into contiguous `child_pool`.
+
+priv fn build_child_pool(mut t: UiTree) {
+    t.child_pool.clear()
+    let count = t.nodes.len()
+    for i in 0..count {
+        let start = t.child_pool.len().to_u32()
+        t.nodes[i].pool_start = start
+        let cur = t.nodes[i].first_child
+        while cur != NO_PARENT {
+            t.child_pool.push(cur)
+            cur = t.nodes[cur.to_u64()].next_sibling
         }
-        _ => (0.0, 0.0)
     }
 }
 
-priv fn intrinsic_container(t: UiTree, n: UiNode) -> (f32, f32) {
-    let count = n.children.len()
-    let main: f32 = 0.0
-    let cross: f32 = 0.0
-    let dir = n.kind.dir()
-    for c in n.children {
-        let child = t.nodes[c.to_u64()]
-        match dir {
-            .Row => {
-                main += child.desired_w
-                cross = std.num.max(cross, child.desired_h)
-            }
-            .Col => {
-                main += child.desired_h
-                cross = std.num.max(cross, child.desired_w)
-            }
-            .Stack => {
-                main = std.num.max(main, child.desired_w)
-                cross = std.num.max(cross, child.desired_h)
-            }
+// Shared Grow/Fill helpers.
+
+priv fn is_flex_spec(spec: SizeSpec) -> bool {
+    spec is .Fill | .Grow { .. }
+}
+
+priv fn flex_params(spec: SizeSpec) -> (f32, f32, f32) {
+    match spec {
+        .Fill => (1.0, 0.0, std.f32.INFINITY)
+        .Grow { weight, min_px, max_px } => {
+            let w = if std.f32.is_finite(weight) && weight > 0.0 { weight } else { 0.0 }
+            let lo = if std.f32.is_finite(min_px) && min_px > 0.0 { min_px } else { 0.0 }
+            let hi = if max_px.is_nan() || max_px < lo { lo } else { max_px }
+            (w, lo, hi)
         }
-    }
-    let gaps = if count > 1 && dir != .Stack { n.gap * (count - 1).to_f32() } else { 0.0 }
-    let pad2 = 2.0 * n.padding
-    match dir {
-        .Row => (main + gaps + pad2, cross + pad2)
-        .Col => (cross + pad2, main + gaps + pad2)
-        .Stack => (main + pad2, cross + pad2)
+        _ => (0.0, 0.0, std.f32.INFINITY)
     }
 }
 
 priv fn resolve_desired(spec: SizeSpec, intrinsic: f32) -> f32 {
     match spec {
         .Fixed { px } => px
+        .Grow { min_px, max_px, .. } => {
+            let lo = if std.f32.is_finite(min_px) && min_px > 0.0 { min_px } else { 0.0 }
+            let hi = if max_px.is_nan() || max_px < lo { lo } else { max_px }
+            std.num.clamp(std.num.max(intrinsic, lo), lo, hi)
+        }
         _ => intrinsic
     }
 }
-
-priv fn measure(mut t: UiTree) {
-    let n = t.nodes.len()
-    for k in 0..n {
-        let idx = n - 1 - k
-        let size = if t.nodes[idx].kind.is_container() {
-            intrinsic_container(t, t.nodes[idx])
-        } else {
-            intrinsic_leaf(t.theme, t.nodes[idx])
-        }
-        let w = resolve_desired(t.nodes[idx].width, size.0)
-        let h = resolve_desired(t.nodes[idx].height, size.1)
-        t.nodes[idx].desired_w = w
-        t.nodes[idx].desired_h = h
-    }
-}
-
-// Pass 2: arrange.
 
 priv fn cross_size(spec: SizeSpec, desired: f32, available: f32) -> f32 {
     match spec {
         .Fill => available
         .Fixed { px } => px
+        .Grow { min_px, max_px, .. } => {
+            let lo = if std.f32.is_finite(min_px) && min_px > 0.0 { min_px } else { 0.0 }
+            let hi = if max_px.is_nan() || max_px < lo { lo } else { max_px }
+            std.num.clamp(available, lo, hi)
+        }
         .Intrinsic => std.num.min(desired, available)
     }
 }
+
+/// Distributes `main_avail` across a container's children using iterative min/max water-filling.
+/// Writes each child's allocated main-axis size into `t.grow_scratch[0..count]` with zero clones.
+priv fn solve_flex_axis(mut t: UiTree, pool_start: u32, count: u32, gap: f32, main_avail: f32, horizontal: bool) -> f32 {
+    t.grow_scratch.clear()
+    t.frozen_scratch.clear()
+    let fixed_total: f32 = 0.0
+    let flex_count: u32 = 0
+    for k in 0..count {
+        let ci = t.child_pool[(pool_start + k).to_u64()].to_u64()
+        let spec = if horizontal { t.nodes[ci].width } else { t.nodes[ci].height }
+        if is_flex_spec(spec) {
+            let (w, lo, hi) = flex_params(spec)
+            t.grow_scratch.push(lo)
+            // Zero-weight Grow items stay fixed at their clamped minimum.
+            if w <= 0.0 || hi <= lo {
+                t.frozen_scratch.push(1)
+                fixed_total += lo
+            } else {
+                t.frozen_scratch.push(0)
+                flex_count += 1
+            }
+        } else {
+            let sz = if horizontal { t.nodes[ci].desired_w } else { t.nodes[ci].desired_h }
+            t.grow_scratch.push(sz)
+            t.frozen_scratch.push(1)
+            fixed_total += sz
+        }
+    }
+    let gaps = if count > 1 { gap * (count - 1).to_f32() } else { 0.0 }
+    if flex_count == 0 {
+        return fixed_total + gaps
+    }
+    let remaining = std.num.max(main_avail - fixed_total - gaps, 0.0)
+    // Iterative water-filling: freeze any child hitting its min_px/max_px and redistribute.
+    for _ in 0..count {
+        let total_w: f32 = 0.0
+        for k in 0..count {
+            if t.frozen_scratch[k.to_u64()] != 0 { continue }
+            let ci = t.child_pool[(pool_start + k).to_u64()].to_u64()
+            let spec = if horizontal { t.nodes[ci].width } else { t.nodes[ci].height }
+            let (w, _, _) = flex_params(spec)
+            total_w += w
+        }
+        if total_w <= 0.0 {
+            break
+        }
+        let clamped_any = false
+        for k in 0..count {
+            if t.frozen_scratch[k.to_u64()] != 0 { continue }
+            let ci = t.child_pool[(pool_start + k).to_u64()].to_u64()
+            let spec = if horizontal { t.nodes[ci].width } else { t.nodes[ci].height }
+            let (w, lo, hi) = flex_params(spec)
+            let share = remaining * (w / total_w)
+            if share < lo {
+                t.grow_scratch[k.to_u64()] = lo
+                t.frozen_scratch[k.to_u64()] = 1
+                remaining = std.num.max(remaining - lo, 0.0)
+                clamped_any = true
+            } else if share > hi {
+                t.grow_scratch[k.to_u64()] = hi
+                t.frozen_scratch[k.to_u64()] = 1
+                remaining = std.num.max(remaining - hi, 0.0)
+                clamped_any = true
+            } else {
+                t.grow_scratch[k.to_u64()] = share
+            }
+        }
+        if !clamped_any {
+            break
+        }
+    }
+    fixed_total + gaps
+}
+
+// Pass 1: Fit X (bottom-up).
+
+priv fn intrinsic_leaf_w(theme: UiTheme, n: UiNode) -> f32 {
+    let tw = theme.text_width(n.text)
+    let pad = theme.control_pad
+    match n.kind {
+        .Label => tw
+        .Selectable => tw + n.indent + badge_width(theme, n) + 2.0 * pad
+        .Button | .Tab => tw + 4.0 * pad
+        .Toggle => theme.toggle_box + pad + tw + 2.0 * pad
+        .Slider => {
+            let readout = theme.char_w * 8.0
+            std.num.max(theme.slider_min_w, tw + readout + 4.0 * pad)
+        }
+        _ => 0.0
+    }
+}
+
+priv fn measure_x(mut t: UiTree) {
+    let n = t.nodes.len()
+    for k in 0..n {
+        let idx = n - 1 - k
+        let intrinsic: f32 = 0.0
+        if t.nodes[idx].kind.is_container() {
+            let dir = t.nodes[idx].kind.dir()
+            let count = t.nodes[idx].child_count
+            let start = t.nodes[idx].pool_start
+            let gap = t.nodes[idx].gap
+            let pad2 = 2.0 * t.nodes[idx].padding
+            let acc: f32 = 0.0
+            for j in 0..count {
+                let ci = t.child_pool[(start + j).to_u64()].to_u64()
+                let cw = t.nodes[ci].desired_w
+                if dir == .Row {
+                    acc += cw
+                } else {
+                    acc = std.num.max(acc, cw)
+                }
+            }
+            let gaps = if count > 1 && dir == .Row { gap * (count - 1).to_f32() } else { 0.0 }
+            intrinsic = acc + gaps + pad2
+        } else {
+            intrinsic = intrinsic_leaf_w(t.theme, t.nodes[idx])
+        }
+        t.nodes[idx].desired_w = resolve_desired(t.nodes[idx].width, intrinsic)
+    }
+}
+
+// Pass 2: Grow/Shrink X (top-down).
+
+priv fn arrange_x(mut t: UiTree, viewport: Rect) {
+    for r in t.roots {
+        let ri = r.to_u64()
+        let margin = t.nodes[ri].margin
+        let avail_w = std.num.max(viewport.w - 2.0 * margin, 0.0)
+        let w = cross_size(t.nodes[ri].width, t.nodes[ri].desired_w, avail_w)
+        t.nodes[ri].rect.w = w
+    }
+    for idx in 0..t.nodes.len() {
+        if !t.nodes[idx].kind.is_container() { continue }
+        let parent_w = t.nodes[idx].rect.w
+        let pad = t.nodes[idx].padding
+        let inner_w = std.num.max(parent_w - 2.0 * pad, 0.0)
+        let dir = t.nodes[idx].kind.dir()
+        let start = t.nodes[idx].pool_start
+        let count = t.nodes[idx].child_count
+        let gap = t.nodes[idx].gap
+        if dir == .Row {
+            let _ = solve_flex_axis(mut t, start, count, gap, inner_w, true)
+            for k in 0..count {
+                let ci = t.child_pool[(start + k).to_u64()].to_u64()
+                t.nodes[ci].rect.w = t.grow_scratch[k.to_u64()]
+            }
+        } else {
+            // Wrapped labels inside a scroll container reserve scrollbar width up front.
+            let reserve = if t.nodes[idx].kind == .Scroll { TRACK_WIDTH } else { 0.0 }
+            for k in 0..count {
+                let ci = t.child_pool[(start + k).to_u64()].to_u64()
+                let avail = if t.nodes[ci].wrap_text { std.num.max(inner_w - reserve, 0.0) } else { inner_w }
+                t.nodes[ci].rect.w = cross_size(t.nodes[ci].width, t.nodes[ci].desired_w, avail)
+            }
+        }
+    }
+}
+
+// Pass 3: Text Wrap (UTF-8 word wrapping into flat `wrap_lines` byte spans).
+
+priv fn wrap_available_width(th: UiTheme, n: UiNode) -> f32 {
+    let pad = th.control_pad
+    let overhead = match n.kind {
+        .Selectable => n.indent + badge_width(th, n) + 2.0 * pad
+        .Button | .Tab => 2.0 * pad
+        .Toggle => th.toggle_box + 2.0 * pad
+        .Slider => 2.0 * pad + th.char_w * 6.0
+        _ => 0.0
+    }
+    std.num.max(n.rect.w - overhead, th.char_w)
+}
+
+priv fn push_wrap_range(mut t: UiTree, start: u64, end: u64) {
+    t.wrap_lines.push(WrapLine { start: start.to_u32(), end: end.to_u32() })
+}
+
+priv fn wrap_node_text(mut t: UiTree, idx: u64) {
+    let wrap_start = t.wrap_lines.len().to_u32()
+    t.nodes[idx].wrap_start = wrap_start
+    t.nodes[idx].wrap_count = 0
+    if !t.nodes[idx].wrap_text || t.nodes[idx].text.is_empty() {
+        return
+    }
+    let text = t.nodes[idx].text.clone()
+    let len = text.len()
+    let char_w = if t.theme.char_w > 0.0 { t.theme.char_w } else { 8.0 }
+    let max_cols = std.num.max(std.f32.floor(wrap_available_width(t.theme, t.nodes[idx]) / char_w + 0.001).to_u64(), 1)
+    let line_start: u64 = 0
+    let col: u64 = 0
+    let last_space_end: Option<u64> = .None
+    let last_space_pos: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        let b = text.byte(i)
+        if b == '\n' {
+            push_wrap_range(mut t, line_start, i)
+            i += 1
+            line_start = i
+            col = 0
+            last_space_end = .None
+            continue
+        }
+        let decoded = std.text.decode_char(text, i)
+        let w = std.num.max(decoded.len, 1)
+        if b == ' ' && col > 0 {
+            last_space_pos = i
+            last_space_end = .Some(i + 1)
+        }
+        if col >= max_cols {
+            if last_space_end is .Some(sp_next) && last_space_pos > line_start {
+                push_wrap_range(mut t, line_start, last_space_pos)
+                line_start = sp_next
+                i = sp_next
+                col = 0
+                last_space_end = .None
+                continue
+            } else {
+                push_wrap_range(mut t, line_start, i)
+                line_start = i
+                col = 0
+                last_space_end = .None
+                continue
+            }
+        }
+        col += 1
+        i += w
+    }
+    if line_start < len || t.wrap_lines.len().to_u32() == wrap_start {
+        push_wrap_range(mut t, line_start, len)
+    }
+    t.nodes[idx].wrap_count = t.wrap_lines.len().to_u32() - wrap_start
+}
+
+priv fn wrap_texts(mut t: UiTree) {
+    t.wrap_lines.clear()
+    for idx in 0..t.nodes.len() {
+        if t.nodes[idx].wrap_text {
+            wrap_node_text(mut t, idx)
+        }
+    }
+}
+
+// Pass 4: Fit Y (bottom-up).
+
+priv fn intrinsic_leaf_h(theme: UiTheme, n: UiNode) -> f32 {
+    let lines = if n.wrap_text && n.wrap_count > 0 { n.wrap_count.to_f32() } else { 1.0 }
+    let pad = theme.control_pad
+    match n.kind {
+        .Label => theme.line_h * lines
+        .Selectable | .Button | .Tab | .Toggle | .Slider => theme.line_h * lines + 2.0 * pad
+        _ => 0.0
+    }
+}
+
+priv fn measure_y(mut t: UiTree) {
+    let n = t.nodes.len()
+    for k in 0..n {
+        let idx = n - 1 - k
+        let intrinsic: f32 = 0.0
+        if t.nodes[idx].kind.is_container() {
+            let dir = t.nodes[idx].kind.dir()
+            let count = t.nodes[idx].child_count
+            let start = t.nodes[idx].pool_start
+            let gap = t.nodes[idx].gap
+            let pad2 = 2.0 * t.nodes[idx].padding
+            let acc: f32 = 0.0
+            for j in 0..count {
+                let ci = t.child_pool[(start + j).to_u64()].to_u64()
+                let ch = t.nodes[ci].desired_h
+                if dir == .Col {
+                    acc += ch
+                } else {
+                    acc = std.num.max(acc, ch)
+                }
+            }
+            let gaps = if count > 1 && dir == .Col { gap * (count - 1).to_f32() } else { 0.0 }
+            intrinsic = acc + gaps + pad2
+        } else {
+            intrinsic = intrinsic_leaf_h(t.theme, t.nodes[idx])
+        }
+        t.nodes[idx].desired_h = resolve_desired(t.nodes[idx].height, intrinsic)
+    }
+}
+
+// Pass 5: Grow/Shrink Y + Arrange & Clip (top-down).
 
 priv fn place_root(t: UiTree, idx: u64, viewport: Rect) -> Rect {
     let n = t.nodes[idx]
@@ -431,68 +770,60 @@ priv fn arrange_children(mut t: UiTree, idx: u64) {
     let inner = parent_rect.inset(t.nodes[idx].padding)
     let gap = t.nodes[idx].gap
     let dir = t.nodes[idx].kind.dir()
-    let children = t.nodes[idx].children.clone()
-    let count = children.len()
-    let fixed_total: f32 = 0.0
-    let fills: u64 = 0
-    for c in children {
-        let child = t.nodes[c.to_u64()]
-        let spec = if dir == .Row { child.width } else { child.height }
-        if spec == .Fill {
-            fills += 1
-        } else if dir == .Row {
-            fixed_total += child.desired_w
-        } else {
-            fixed_total += child.desired_h
+    let start = t.nodes[idx].pool_start
+    let count = t.nodes[idx].child_count
+    let is_scroll = t.nodes[idx].kind == .Scroll
+
+    if dir == .Row {
+        let _ = solve_flex_axis(mut t, start, count, gap, inner.w, true)
+        let clip = t.nodes[idx].clip.intersect(inner)
+        let cursor = inner.x
+        for k in 0..count {
+            let ci = t.child_pool[(start + k).to_u64()].to_u64()
+            let w = t.grow_scratch[k.to_u64()]
+            let h = cross_size(t.nodes[ci].height, t.nodes[ci].desired_h, inner.h)
+            t.nodes[ci].rect = Rect { x: cursor, y: inner.y, w, h }
+            t.nodes[ci].clip = clip
+            cursor += w + gap
         }
-    }
-    let gaps = if count > 1 { gap * (count - 1).to_f32() } else { 0.0 }
-    let main_avail = if dir == .Row { inner.w } else { inner.h }
-    if t.nodes[idx].kind == .Scroll {
-        t.nodes[idx].max_scroll = std.num.max(fixed_total + gaps - inner.h, 0.0)
-        inner = content_rect(t.nodes[idx], parent_rect)
-    }
-    let clip = t.nodes[idx].clip.intersect(inner)
-    let remaining = std.num.max(main_avail - fixed_total - gaps, 0.0)
-    let fill_each = if fills > 0 { remaining / fills.to_f32() } else { 0.0 }
-    let cursor = if dir == .Row { inner.x } else { inner.y }
-    for c in children {
-        let ci = c.to_u64()
-        let child = t.nodes[ci]
-        let rect = match dir {
-            .Row => {
-                let w = if child.width == .Fill { fill_each } else { child.desired_w }
-                let h = cross_size(child.height, child.desired_h, inner.h)
-                Rect { x: cursor, y: inner.y, w, h }
-            }
-            .Col => {
-                let h = if child.height == .Fill { fill_each } else { child.desired_h }
-                let w = cross_size(child.width, child.desired_w, inner.w)
-                Rect { x: inner.x, y: cursor, w, h }
-            }
-            .Stack => {
-                let w = cross_size(child.width, child.desired_w, inner.w)
-                let h = cross_size(child.height, child.desired_h, inner.h)
-                Rect { x: inner.x, y: inner.y, w, h }
-            }
+    } else if dir == .Col {
+        let non_flex_total = solve_flex_axis(mut t, start, count, gap, inner.h, false)
+        if is_scroll {
+            t.nodes[idx].max_scroll = std.num.max(non_flex_total - inner.h, 0.0)
+            inner = content_rect(t.nodes[idx], parent_rect)
         }
-        if dir == .Row {
-            cursor += rect.w + gap
-        } else if dir == .Col {
-            cursor += rect.h + gap
+        let clip = t.nodes[idx].clip.intersect(inner)
+        let cursor = inner.y
+        for k in 0..count {
+            let ci = t.child_pool[(start + k).to_u64()].to_u64()
+            let h = t.grow_scratch[k.to_u64()]
+            let w = cross_size(t.nodes[ci].width, t.nodes[ci].desired_w, inner.w)
+            t.nodes[ci].rect = Rect { x: inner.x, y: cursor, w, h }
+            t.nodes[ci].clip = clip
+            cursor += h + gap
         }
-        t.nodes[ci].rect = rect
-        t.nodes[ci].clip = clip
+    } else {
+        let clip = t.nodes[idx].clip.intersect(inner)
+        for k in 0..count {
+            let ci = t.child_pool[(start + k).to_u64()].to_u64()
+            let w = cross_size(t.nodes[ci].width, t.nodes[ci].desired_w, inner.w)
+            let h = cross_size(t.nodes[ci].height, t.nodes[ci].desired_h, inner.h)
+            t.nodes[ci].rect = Rect { x: inner.x, y: inner.y, w, h }
+            t.nodes[ci].clip = clip
+        }
     }
 }
 
-/// Measures every node bottom-up, places roots in `viewport`, then arranges children top-down.
+/// Runs the 6-pass Clay-style layout (`child_pool -> Fit X -> Grow X -> Wrap -> Fit Y -> Arrange Y`).
 pub fn UiTree.layout(mut t: UiTree, viewport: Rect) {
     t.viewport = viewport
-    measure(mut t)
-    let roots = t.roots.clone()
-    for r in roots {
-        let ri = r.to_u64()
+    build_child_pool(mut t)
+    measure_x(mut t)
+    arrange_x(mut t, viewport)
+    wrap_texts(mut t)
+    measure_y(mut t)
+    for k in 0..t.roots.len() {
+        let ri = t.roots[k].to_u64()
         let rect = place_root(t, ri, viewport)
         t.nodes[ri].rect = rect
         t.nodes[ri].clip = viewport

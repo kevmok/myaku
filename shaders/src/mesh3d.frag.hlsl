@@ -1,4 +1,5 @@
 #include "display.hlsli"
+#include "display_matrix.hlsli"
 
 struct Varyings {
     float4 pos : SV_Position;
@@ -18,6 +19,9 @@ cbuffer Mesh3DFragUniform : register(b0, space3) {
     float4 hemi_sky_pad;
     float4 hemi_ground_cam;
     float4 camera_pos_pad;
+    float4 red;
+    float4 green;
+    float4 blue;
 };
 
 float visibility(float4 clip) {
@@ -62,5 +66,6 @@ float4 fs_main(Varyings v, bool front : SV_IsFrontFace) : SV_Target0 {
             rgb = ambient * base + sun * nl * (diffuse + spec * F);
         }
     }
-    return float4(display_rgb(rgb + emissive_shading.rgb, pbr_params.w), base_color_opacity.a);
+    float3 world = transform_display(saturate(rgb + emissive_shading.rgb), red, green, blue);
+    return float4(display_rgb(world, pbr_params.w), base_color_opacity.a);
 }

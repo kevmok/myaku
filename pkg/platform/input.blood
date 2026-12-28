@@ -1,7 +1,7 @@
 // Turns the native event queue into core.InputFrame values.
 //
 // Movement and the pointer are level-triggered: they hold until the release event arrives.
-// Actions are edge-triggered: each press sets its flag in exactly one frame.
+// Mapped actions expose held levels and both edges. Legacy flags fire once per press.
 //
 //   Move         WASD, arrow keys, left stick, d-pad
 //   Chime        Space, M, gamepad south
@@ -13,7 +13,7 @@
 // `poll_input` merges every device into one seat. `poll_input_seats` splits them:
 //
 //   1 seat       Seat 0: whole keyboard, mouse, gamepad 0. Other gamepads are ignored.
-//   2-4 seats    Seat 0: WASD, every action key, mouse. No gamepad.
+//   2-4 seats    Seat 0: keyboard except arrows, mouse. No gamepad.
 //                Seat 1: arrow keys, gamepad 0.
 //                Seat n: gamepad n-1. Gamepads past the last seat share the last seat, so
 //                with 2 seats every gamepad drives Seat 1.
@@ -54,6 +54,8 @@ priv enum NativeEvent {
     Ignored
     Quit
     CloseRequested
+    Focus { gained: bool }
+    Text { window_id: u32, address: u64 }
     WindowChanged { window_id: u32 }
     Key { scancode: u32, down: bool, repeat: bool }
     PointerMoved { x: f32, y: f32 }
@@ -70,7 +72,14 @@ priv struct GamepadSlot {
     instance: u32
     handle: u64
     held: u32
+    buttons_down: u32 = 0
     raw_stick: core.StickVec2 = core.StickVec2 {}
+    raw_right: core.StickVec2 = core.StickVec2 {}
+    triggers: [core.ButtonLatch; 2] = [core.ButtonLatch {}; 2]
+    profile: core.PromptDevice = core.PromptDevice { device: .GenericPad }
+    identity: u64 = 0
+    motor: MotorOutput = MotorOutput {}
+    calibration: StickCalibration = StickCalibration {}
     /// Stable gamepad number used for seat routing; see the table at the top of this file.
     index: u64 = 0
 }
@@ -83,6 +92,23 @@ pub struct InputState {
     priv pointer_held: u8
     priv gamepads: Vec<GamepadSlot>
     priv modifiers: u32 = 0
+    priv bindings: ActionBindings
+    priv keys_down: [bool; 256] = [false; 256]
+    priv last_actions: [u32; 4] = [0; 4]
+    pub device: core.DeviceTracker = core.DeviceTracker {}
+    pub focused: bool = true
+    priv settings: core.AccessibilitySettings = core.AccessibilitySettings {}
+    priv paused: bool = false
+    priv seat_count: Option<u64> = .None
+    priv roster: Option<core.SeatRoster> = .None
+    priv samples: Vec<core.SeatSample> = []
+    priv mixers: Vec<HapticMixer>
+    priv toggles: [core.ToggleLatch; 4] = [core.ToggleLatch.new(); 4]
+    priv text_window: u32 = 0
+    priv text_edits: Vec<TextEdit> = []
+    priv rebinding: bool = false
+    priv rebind_cancelled: bool = false
+    priv captured: Option<core.RebindControl> = .None
 }
 
 /// The keyboard as a desktop tool reads it. Nothing here comes from a gamepad or from a second key bound
@@ -166,18 +192,24 @@ pub struct MultiSeatPollResult {
 }
 
 pub fn InputState.new() -> InputState {
+    let mixers: Vec<HapticMixer> = []
+    for _ in 0..MAX_SEATS { mixers.push(HapticMixer.new()) }
     InputState {
         held: 0
         pointer_x: 0.0
         pointer_y: 0.0
         pointer_held: 0
         gamepads: []
+        bindings: compile_action_bindings(core.ActionMap.defaults())
+        mixers
     }
 }
 
 pub fn InputState.close(mut state: InputState) needs { Native } {
+    state.stop_text_input()
+    state.stop_all()
     for pad in state.gamepads {
-        SdlRaw.close_gamepad(pad.handle)
+        if pad.handle != 0 { SdlRaw.close_gamepad(pad.handle) }
     }
     state = InputState.new()
 }
@@ -190,8 +222,8 @@ pub fn poll_input(
     seat: core.SeatId
     sequence: u32
 ) -> PollResult needs { Native } {
-    let frame = core.InputFrame.empty(tick, seat)
-    frame.sequence = sequence
+    state.seat_count = .None
+    let frame = begin_poll(state, tick, seat, sequence, .None)
     let keys = ToolKeys {}
     let primary = PrimaryEdges {}
     let close_requested = false
@@ -200,18 +232,28 @@ pub fn poll_input(
     let raw = SdlEvent { words: [0; 16] }
     while SdlRaw.poll_event(mut raw) {
         let event = decode_event(raw)
+        if event is .Focus { gained: false } {
+            clear_frame(mut frame)
+            keys = ToolKeys {}
+            primary = PrimaryEdges {}
+        }
+        if handle_device_event(mut state, event) { continue }
         note_tool_event(mut state, mut keys, mut primary, event)
         match event {
             .Quit => { close_requested = true }
             .CloseRequested => { close_requested = true }
             .WindowChanged(window_id) => { changed_window = window_id }
             .GamepadAdded(instance) => { open_gamepad(mut state, instance) }
-            .GamepadRemoved(instance) => { close_gamepad(mut state, instance) }
-            _ => { apply_event(mut state, mut frame, event) }
+            .GamepadRemoved(instance) => {
+                close_gamepad(mut state, instance)
+                update_actions(state, mut frame, .None)
+            }
+            _ => { apply_event(mut state, mut frame, event, .None) }
         }
     }
 
-    finish_frame(state, mut frame)
+    calibrate_pads(mut state)
+    finish_frame(mut state, mut frame)
     if close_requested { frame.quit_requested = true }
     keys.space_held = state.modifiers & HELD_SPACE != 0
     keys.shift = state.modifiers & (HELD_LSHIFT | HELD_RSHIFT) != 0
@@ -267,24 +309,35 @@ pub fn poll_input_seats(
     seat_count: u8
     sequence: u32
 ) -> MultiSeatPollResult needs { Native } {
-    let frames = empty_seat_frames(tick, seat_count, sequence)
+    let frames = begin_seat_frames(state, tick, seat_count, sequence)
+    state.seat_count = .Some(frames.len())
     let close_requested = false
     let changed_window: u32 = 0
 
     let raw = SdlEvent { words: [0; 16] }
     while SdlRaw.poll_event(mut raw) {
         let event = decode_event(raw)
+        if event is .Focus { gained: false } {
+            for frame in mut frames { clear_frame(mut frame) }
+        }
+        if handle_device_event(mut state, event) { continue }
         match event {
             .Quit => { close_requested = true }
             .CloseRequested => { close_requested = true }
             .WindowChanged(window_id) => { changed_window = window_id }
             .GamepadAdded(instance) => { open_gamepad(mut state, instance) }
-            .GamepadRemoved(instance) => { close_gamepad(mut state, instance) }
+            .GamepadRemoved(instance) => {
+                let count = frames.len()
+                let seat = seat_of_instance(state, instance, count)
+                close_gamepad(mut state, instance)
+                if seat is .Some(i) { update_actions(state, mut frames[i], .Some(count)) }
+            }
             _ => { apply_event_to_seats(mut state, mut frames, event) }
         }
     }
 
-    finish_seat_frames(state, mut frames, close_requested)
+    calibrate_pads(mut state)
+    finish_seat_frames(mut state, mut frames, close_requested)
     MultiSeatPollResult {
         frames
         resized: resize_of(changed_window)
@@ -292,12 +345,11 @@ pub fn poll_input_seats(
     }
 }
 
-priv fn empty_seat_frames(tick: u64, seat_count: u8, sequence: u32) -> Vec<core.InputFrame> {
-    let frames: Vec<core.InputFrame> = []
-    for i in 0..std.num.clamp(seat_count.to_u64(), 1, MAX_SEATS) {
-        let frame = core.InputFrame.empty(tick, core.SeatId { raw: i.to_u8() })
-        frame.sequence = sequence
-        frames.push(frame)
+priv fn begin_seat_frames(state: InputState, tick: u64, seat_count: u8, sequence: u32) -> Vec<core.InputFrame> {
+    let count = std.num.clamp(seat_count.to_u64(), 1, MAX_SEATS)
+    let frames = Vec.with_capacity<core.InputFrame>(count)
+    for i in 0..count {
+        frames.push(begin_poll(state, tick, core.SeatId { raw: i.to_u8() }, sequence, .Some(count)))
     }
     frames
 }
@@ -320,35 +372,49 @@ priv fn keys_of_seat(seat: u64, seat_count: u64) -> u32 {
 
 priv fn seat_of_instance(state: InputState, instance: u32, seat_count: u64) -> Option<u64> {
     for pad in state.gamepads {
-        if pad.instance == instance { return seat_of_pad(pad.index, seat_count) }
+        if pad.instance == instance { return routed_seat(state.roster, pad, .Some(seat_count)) }
     }
     .None
 }
 
+priv fn routed_seat(roster: Option<core.SeatRoster>, pad: GamepadSlot, count: Option<u64>) -> Option<u64> {
+    if roster is .Some(r) {
+        let seat = r.seat_of(pad.instance)?
+        if count is .Some(n) && seat >= n { return .None }
+        return .Some(seat)
+    }
+    if count is .Some(n) { seat_of_pad(pad.index, n) } else { .Some(0) }
+}
+
 /// Folds one device event into the retained state and the edges of the one seat that owns the
-/// device. Keys and pointer edges go to Seat 0; arrow keys have no edges, so
-/// `finish_seat_frames` alone decides whose movement they are.
+/// device. Mapped arrow keys follow the same routing as arrow movement.
 priv fn apply_event_to_seats(mut state: InputState, mut frames: Vec<core.InputFrame>, event: NativeEvent) {
+    let count = frames.len()
     let seat: Option<u64> = match event {
-        .GamepadButton { instance, .. } => seat_of_instance(state, instance, frames.len())
-        .GamepadAxis { instance, .. } => seat_of_instance(state, instance, frames.len())
+        .Key { scancode, .. } => routed_key(state.roster, scancode, count)
+        .GamepadButton { instance, .. } => seat_of_instance(state, instance, count)
+        .GamepadAxis { instance, .. } => seat_of_instance(state, instance, count)
+        .PointerMoved { .. } | .PointerButton { .. } | .PointerWheel { .. } => routed_key(state.roster, 0, count)
         _ => .Some(0)
     }
     if seat is .Some(i) {
-        apply_event(mut state, mut frames[i], event)
+        apply_event(mut state, mut frames[i], event, .Some(count))
     } else {
         // No seat sees this gamepad now, but its held state must stay right for later polls.
         let unseen = core.InputFrame.empty(0, core.SeatId.local())
-        apply_event(mut state, mut unseen, event)
+        apply_event(mut state, mut unseen, event, .Some(count))
     }
 }
 
-priv fn finish_seat_frames(state: InputState, mut frames: Vec<core.InputFrame>, close_requested: bool) {
+priv fn finish_seat_frames(mut state: InputState, mut frames: Vec<core.InputFrame>, close_requested: bool) {
     let seat_count = frames.len()
+    state.last_actions = [0; 4]
     for seat in 0..seat_count {
+        finish_actions(mut state, mut frames[seat], seat)
         finish_movement(state, mut frames[seat], .Some(seat_count))
         if close_requested { frames[seat].quit_requested = true }
     }
+    if state.roster is .Some(r) && r.slots[0].status != .Keyboard { return }
     finish_pointer(state, mut frames[0])
 }
 
@@ -371,6 +437,12 @@ priv fn open_gamepad(mut state: InputState, instance: u32) needs { Native } {
     let handle = SdlRaw.open_gamepad(instance)
     if handle == 0 { return }
     attach_gamepad(mut state, instance, handle)
+    let i = state.gamepads.len() - 1
+    let vendor = SdlRaw.gamepad_vendor(handle)
+    let product = SdlRaw.gamepad_product(handle)
+    state.gamepads[i].profile = prompt_profile(SdlRaw.gamepad_type(handle), vendor, product)
+    state.gamepads[i].identity = pad_identity(handle, vendor, product)
+    if state.roster.is_some() { set_player(handle, .None) }
 }
 
 /// Gives the gamepad the lowest number no connected gamepad holds.
@@ -380,32 +452,51 @@ priv fn attach_gamepad(mut state: InputState, instance: u32, handle: u64) {
         index += 1
     }
     state.gamepads.push(GamepadSlot { instance, handle, held: 0, index })
+    state.samples.clear()
+    state.samples.reserve(state.gamepads.len())
 }
 
 priv fn close_gamepad(mut state: InputState, instance: u32) needs { Native } {
-    for pad in state.gamepads {
-        if pad.instance == instance { SdlRaw.close_gamepad(pad.handle) }
+    for pad in mut state.gamepads {
+        if pad.instance != instance { continue }
+        stop_pad(mut pad)
+        if pad.handle != 0 { SdlRaw.close_gamepad(pad.handle) }
     }
     detach_gamepad(mut state, instance)
 }
 
 /// Forgets the gamepad along with anything it was still holding.
 priv fn detach_gamepad(mut state: InputState, instance: u32) {
+    for pad in state.gamepads {
+        if pad.instance == instance && routed_seat(state.roster, pad, state.seat_count) is .Some(seat) {
+            state.toggles[seat].release()
+            state.mixers[seat].stop_all()
+        }
+    }
+    if state.device.instance == instance { state.device.keyboard() }
     state.gamepads.retain { pad => pad.instance != instance }
 }
 
 /// Folds one keyboard, pointer, or gamepad event into the retained state and this frame's edges.
-priv fn apply_event(mut state: InputState, mut frame: core.InputFrame, event: NativeEvent) {
+@budget(max_heap_allocs: 0)
+priv fn apply_event(mut state: InputState, mut frame: core.InputFrame, event: NativeEvent, seat_count: Option<u64>) {
     match event {
         .Key { scancode, down, repeat } => {
+            if down && !repeat { state.device.keyboard() }
             state.held = with_bits(state.held, movement_bit_of_key(scancode), down)
+            if !repeat && scancode <= SDL_SCANCODE_RALT {
+                state.keys_down[scancode.to_u64()] = down
+                update_actions(state, mut frame, seat_count)
+            }
             if down && !repeat { press_key(mut frame, scancode) }
         }
         .PointerMoved { x, y } => {
+            if x != state.pointer_x || y != state.pointer_y { state.device.keyboard() }
             state.pointer_x = x
             state.pointer_y = y
         }
         .PointerButton { button, down, x, y } => {
+            if down { state.device.keyboard() }
             state.pointer_x = x
             state.pointer_y = y
             let bit = pointer_bit_of_button(button)
@@ -420,6 +511,7 @@ priv fn apply_event(mut state: InputState, mut frame: core.InputFrame, event: Na
             }
         }
         .PointerWheel { x, y, mouse_x, mouse_y } => {
+            if x != 0.0 || y != 0.0 { state.device.keyboard() }
             state.pointer_x = mouse_x
             state.pointer_y = mouse_y
             if std.f32.is_finite(x) {
@@ -432,20 +524,35 @@ priv fn apply_event(mut state: InputState, mut frame: core.InputFrame, event: Na
             }
         }
         .GamepadButton { instance, button, down } => {
+            let connected = false
             for pad in mut state.gamepads {
                 if pad.instance == instance {
+                    connected = true
+                    if down { state.device.use_device(pad.profile, instance) }
                     pad.held = with_bits(pad.held, movement_bit_of_button(button), down)
+                    if button <= SDL_GAMEPAD_BUTTON_DPAD_RIGHT {
+                        pad.buttons_down = with_bits(pad.buttons_down, 1 << button.to_u32(), down)
+                    }
                 }
             }
+            if !connected { return }
+            update_actions(state, mut frame, seat_count)
             if down && button == SDL_GAMEPAD_BUTTON_SOUTH { frame.action_chime = true }
-            if down && button == SDL_GAMEPAD_BUTTON_START { frame.action_pause = true }
+            if down && button == SDL_GAMEPAD_BUTTON_START && state.roster.is_none() { frame.action_pause = true }
         }
         .GamepadAxis { instance, axis, value } => {
             let amount = core.raw_axis_to_unit(value)
             for pad in mut state.gamepads {
                 if pad.instance == instance {
+                    if axis > SDL_GAMEPAD_AXIS_RIGHT_TRIGGER { continue }
+                    let level = if axis >= SDL_GAMEPAD_AXIS_LEFT_TRIGGER { core.raw_trigger_to_unit(value) } else { amount }
+                    state.device.axis(pad.profile, instance, level)
                     if axis == SDL_GAMEPAD_AXIS_LEFTX { pad.raw_stick.x = amount }
                     if axis == SDL_GAMEPAD_AXIS_LEFTY { pad.raw_stick.y = amount }
+                    if axis == SDL_GAMEPAD_AXIS_RIGHTX { pad.raw_right.x = amount }
+                    if axis == SDL_GAMEPAD_AXIS_RIGHTY { pad.raw_right.y = amount }
+                    if axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER { let _ = pad.triggers[0].update(level) }
+                    if axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER { let _ = pad.triggers[1].update(level) }
                 }
             }
         }
@@ -455,11 +562,15 @@ priv fn apply_event(mut state: InputState, mut frame: core.InputFrame, event: Na
 
 @budget(max_heap_allocs: 0)
 priv fn movement(held: u32, raw: core.StickVec2) -> core.StickVec2 {
+    movement_with_deadzone(held, raw, core.STICK_DZ_DEFAULT)
+}
+
+priv fn movement_with_deadzone(held: u32, raw: core.StickVec2, deadzone: f32) -> core.StickVec2 {
     let digital = core.StickVec2.from_digital(
         held_axis(held, ANY_LEFT, ANY_RIGHT),
         held_axis(held, ANY_UP, ANY_DOWN)
     )
-    let analog = core.shape_stick(raw, core.StickConfig {})
+    let analog = core.shape_stick(raw, core.StickConfig { deadzone })
     core.merge_move_sources(digital, analog)
 }
 
@@ -469,23 +580,29 @@ priv fn movement(held: u32, raw: core.StickVec2) -> core.StickVec2 {
 priv fn finish_movement(state: InputState, mut frame: core.InputFrame, seat_count: Option<u64>) {
     let seat = frame.seat.raw.to_u64()
     let held = if seat_count is .Some(n) { state.held & keys_of_seat(seat, n) } else { state.held }
+    if state.roster is .Some(r) { held = if seat == 0 && r.slots[0].status == .Keyboard { state.held } else { 0 } }
     let raw = core.StickVec2 {}
+    let deadzone = state.settings.stick_deadzone
     let strongest: f32 = 0.0
     for pad in state.gamepads {
-        if seat_count is .Some(n) && seat_of_pad(pad.index, n) != .Some(seat) { continue }
+        if seat_count.is_some() && routed_seat(state.roster, pad, seat_count) != .Some(seat) { continue }
         held = held | pad.held
-        let strength = pad.raw_stick.magnitude()
+        let stick = if state.settings.binding_preset == .Southpaw { pad.raw_right } else { pad.raw_stick }
+        let strength = stick.magnitude()
         if strength > strongest {
-            raw = pad.raw_stick
+            raw = stick
+            deadzone = std.f32.max(state.settings.stick_deadzone, pad.calibration.floor)
             strongest = strength
         }
     }
-    let v = movement(held, raw)
+    let v = movement_with_deadzone(held, raw, deadzone)
     frame.move_x = v.x
     frame.move_y = v.y
 }
 
-priv fn finish_frame(state: InputState, mut frame: core.InputFrame) {
+priv fn finish_frame(mut state: InputState, mut frame: core.InputFrame) {
+    state.last_actions = [0; 4]
+    finish_actions(mut state, mut frame, 0)
     finish_movement(state, mut frame, .None)
     finish_pointer(state, mut frame)
 }
@@ -557,6 +674,9 @@ priv fn decode_event(e: SdlEvent) -> NativeEvent {
     match event_u32(e, 0) {
         SDL_EVENT_QUIT => .Quit
         SDL_EVENT_WINDOW_CLOSE_REQUESTED => .CloseRequested
+        SDL_EVENT_WINDOW_FOCUS_GAINED => .Focus { gained: true }
+        SDL_EVENT_WINDOW_FOCUS_LOST => .Focus { gained: false }
+        SDL_EVENT_TEXT_INPUT => .Text { window_id: event_u32(e, 16), address: event_bits(e, 24) }
         SDL_EVENT_WINDOW_RESIZED
         | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED
         | SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED => .WindowChanged { window_id: event_u32(e, 16) }

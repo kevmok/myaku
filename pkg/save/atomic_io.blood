@@ -1,0 +1,249 @@
+// Serialize writers per slot. The old primary stays visible until the
+// final rename, including while a verified copy replaces the old backup.
+namespace save
+
+pub bundle Native = { platform.durable.Host }
+pub bundle Disk = { std.sys.Fs, platform.durable.Barrier }
+
+pub fn supported() -> bool { platform.durable.supported() }
+
+@derive(Copy, Eq, Show)
+pub enum Source {
+    Primary
+    Backup
+}
+
+pub struct Loaded {
+    pub file: Envelope
+    pub source: Source
+}
+
+priv fn io(e: std.sys.IoError) -> Error { .Io { detail: "$e" } }
+
+priv fn open_slot(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        e => if e.kind == .NotFound { fail .Missing } else { fail io(e) }
+    }
+}
+
+priv fn read_at(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.read_exact_at(fd, at, len) catch {
+        e => if e.kind == .UnexpectedEof { fail .BadLength } else { fail io(e) }
+    }
+}
+
+priv fn read_header(fd: std.os.Fd, current: u32) -> Header needs { std.sys.Fs } fails { Error } {
+    let stat = std.sys.Fs.stat_fd(fd) catch { e => fail io(e) }
+    if stat.kind != .File { fail .Io { detail: "a save must be a regular file" } }
+    if stat.len < HEADER_BYTES { fail .BadLength }
+    let h = header(read_at(fd, 0, HEADER_BYTES)?, current)?
+    if file_len(h) != stat.len { fail .BadLength }
+    h
+}
+
+/// Reads just the header, metadata and thumbnail from a single open file.
+pub fn preview(path: str, current: u32) -> Preview needs { std.sys.Fs } fails { Error } {
+    let fd = open_slot(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = read_header(fd, current)?
+    read_preview(h, read_at(fd, HEADER_BYTES, h.meta_len + h.thumb_len)?)?
+}
+
+priv fn read_file(path: str, current: u32) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let fd = open_slot(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = read_header(fd, current)?
+    read_at(fd, 0, file_len(h))?
+}
+
+// Never reinterpret unsupported schema, format or flags as corruption.
+// Permission, lock and storage failures are also surfaced as-is.
+priv fn recoverable(e: Error) -> bool {
+    match e {
+        .Missing | .BadMagic | .BadLength | .BadHeaderCrc | .BadPayloadCrc | .BadFileCrc
+            | .BadMetadata | .BadThumbnail => true
+        _ => false
+    }
+}
+
+priv fn read_one(path: str, current: u32) -> Envelope needs { std.sys.Fs } fails { Error } {
+    decode(read_file(path, current)?, current)?
+}
+
+/// Load never writes anything. If the primary is torn, the caller can
+/// inspect the recovery source and explicitly repair the slot with restore.
+pub fn load(path: str, current: u32) -> Loaded needs { std.sys.Fs } fails { Error } {
+    let file = read_one(path, current) catch {
+        e => {
+            if !recoverable(e) { fail e }
+            let backup = read_one("$path.bak", current) catch {
+                Error.Missing => fail e
+                other => fail other
+            }
+            return Loaded { file: move backup, source: .Backup }
+        }
+    }
+    Loaded { file, source: .Primary }
+}
+
+priv fn valid_copy(path: str, current: u32) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    try {
+        let bytes = read_file(path, current)?
+        let _ = verify(bytes, header(bytes, current)?)?
+        .Some(move bytes)
+    } catch {
+        e => if recoverable(e) { .None } else { fail e }
+    }
+}
+
+// A copy which will not be rotated only needs its version checked.
+// Do not pull a third large payload into memory for that decision.
+priv fn guard_version(path: str, current: u32) needs { std.sys.Fs } fails { Error } {
+    let fd = open_slot(path) catch { Error.Missing => return, e => fail e }
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = read_header(fd, current) catch { e => if recoverable(e) { return } else { fail e } }
+}
+
+priv fn flush_error(e: platform.durable.Error, directory: bool) -> Error {
+    match e {
+        .Unsupported => .UnsupportedHost
+        .SyncFailed { code } => .SyncFailed { directory, code }
+    }
+}
+
+priv fn sync_parent(path: str) needs { Disk } fails { Error } {
+    let dir = std.path.parent(path) ?? "."
+    platform.durable.sync_directory(if dir.is_empty() { "." } else { dir }) catch {
+        std.sys.IoError { kind, path: name } => fail io(std.sys.IoError { kind, path: name })
+        e => fail flush_error(e, true)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Phase {
+    Created
+    Written
+    Synced
+    Closed
+    Renamed
+    Durable
+}
+
+// A fresh CreateNew file cannot follow a stale symlink or truncate a link
+// to a committed inode. Only these two reserved staging names are cleaned.
+priv fn clear_staging(path: str) needs { std.sys.Fs } fails { Error } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        e => if e.kind == .NotFound { return } else { fail io(e) }
+    }
+    if stat.kind != .File { fail .Io { detail: "refusing non-file staging path $path" } }
+    std.sys.Fs.remove(path) catch { e => fail io(e) }
+}
+
+priv fn stage(
+    path: str
+    bytes: [u8]
+    reached: (Phase, str) -> () fails E
+) needs { Disk } fails { Error, E } {
+    let fd = std.sys.Fs.open(path, .CreateNew) catch { e => fail io(e) }
+    defer std.sys.Fs.close(move fd) catch { e => fail io(e) }
+    reached(.Created, path)?
+    std.sys.Fs.write_all(fd, bytes) catch { e => fail io(e) }
+    reached(.Written, path)?
+    platform.durable.Barrier.sync(fd, false) catch { e => fail flush_error(e, false) }
+    reached(.Synced, path)?
+}
+
+priv fn publish(
+    path: str
+    bytes: [u8]
+    current: u32
+    reached: (Phase, str) -> () fails E
+) needs { Disk } fails { Error, E } {
+    let tmp = "$path.tmp"
+    // A mismatched/short stage must not displace the last committed copy.
+    check_stage(tmp, bytes, current)?
+    std.sys.Fs.rename(tmp, path) catch { e => fail io(e) }
+    reached(.Renamed, path)?
+    sync_parent(path)?
+    reached(.Durable, path)?
+}
+
+priv fn check_stage(path: str, bytes: [u8], current: u32) needs { std.sys.Fs } fails { Error } {
+    let fd = open_slot(path)?
+    defer std.sys.Fs.close(move fd) catch { e => fail io(e) }
+    let h = read_header(fd, current)?
+    if file_len(h) != bytes.len() { fail .StagingMismatch }
+    let page = std.bytes.Bytes.with_capacity(std.num.min(bytes.len(), 65536))
+    let at: u64 = 0
+    while at < bytes.len() {
+        page.clear()
+        let size = std.num.min(bytes.len() - at, 65536)
+        let n = std.sys.Fs.read_at(fd, at, size, mut page) catch { e => fail io(e) }
+        if n == 0 || n > size || page.view_of() != bytes[at..at + n] { fail .StagingMismatch }
+        at += n
+    }
+}
+
+priv fn commit(
+    path: str
+    bytes: [u8]
+    current: u32
+    backup: Option<Vec<u8>>
+    reached: (Phase, str) -> () fails E
+) needs { Disk } fails { Error, E } {
+    let tmp = "$path.tmp"
+    let bak = "$path.bak"
+    let bak_tmp = "$bak.tmp"
+    clear_staging(tmp)?
+    clear_staging(bak_tmp)?
+    stage(tmp, bytes, reached)?
+    reached(.Closed, tmp)?
+    if backup is .Some(previous) {
+        stage(bak_tmp, previous, reached)?
+        reached(.Closed, bak_tmp)?
+        publish(bak, previous, current, reached)?
+    }
+    publish(path, bytes, current, reached)?
+}
+
+priv fn write_slot(
+    path: str
+    file: Envelope
+    reached: (Phase, str) -> () fails E
+) needs { Disk } fails { Error, E } {
+    if !platform.durable.supported() { fail .UnsupportedHost }
+    let encoded = file.encode()?
+    let lock = std.sys.Fs.lock_path(path) catch { e => fail io(e) }
+    defer std.sys.Fs.Lock.release(move lock)
+    let current = file.schema_version
+    let previous = valid_copy(path, current)?
+    // Also protect a future backup from a game downgrade.
+    guard_version("$path.bak", current)?
+    commit(path, encoded, current, previous, reached)?
+}
+
+/// Use an existing writable directory. A failure after rename can leave
+/// the new bytes visible, so load to discover which revision is present.
+pub fn write_atomic(path: str, file: Envelope) needs { Disk } fails { Error } {
+    write_slot(path, file, { _, _ => () })?
+}
+
+/// Reinstall verified backup bytes without rotating the damaged primary
+/// over them. No migration is applied and the backup stays intact.
+pub fn restore(path: str, current: u32) needs { Disk } fails { Error } {
+    restore_slot(path, current, { _, _ => () })?
+}
+
+priv fn restore_slot(
+    path: str
+    current: u32
+    reached: (Phase, str) -> () fails E
+) needs { Disk } fails { Error, E } {
+    if !platform.durable.supported() { fail .UnsupportedHost }
+    let lock = std.sys.Fs.lock_path(path) catch { e => fail io(e) }
+    defer std.sys.Fs.Lock.release(move lock)
+    guard_version(path, current)?
+    let backup = read_file("$path.bak", current)?
+    let _ = verify(backup, header(backup, current)?)?
+    commit(path, backup, current, .None, reached)?
+}
