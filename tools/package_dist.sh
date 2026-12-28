@@ -52,23 +52,25 @@ echo "Building portable release myaku (apps/lab) and myaku-studio (apps/studio).
 mkdir -p "$scratch/bin"
 myaku_bin="$scratch/bin/myaku"
 studio_bin="$scratch/bin/myaku-studio"
+kit_player="$scratch/bin/myaku-player"
 blood build --release apps/lab -o "$myaku_bin"
 blood build --release apps/studio -o "$studio_bin"
+blood build --release apps/player -o "$kit_player"
 
 original=$(otool -L "$myaku_bin" | awk '/\/libSDL3[.]0[.]dylib / {print $1}')
 [[ "$original" == /* && -f "$original" ]] || die "cannot locate linked SDL3 ($original)"
 cp "$original" "$scratch/bin/$sdl"
 chmod u+w "$scratch/bin/$sdl"
 install_name_tool -id "$link" "$scratch/bin/$sdl"
-for binary in "$myaku_bin" "$studio_bin"; do
+for binary in "$myaku_bin" "$studio_bin" "$kit_player"; do
     install_name_tool -change "$original" "$link" "$binary"
 done
-for binary in "$scratch/bin/$sdl" "$myaku_bin" "$studio_bin"; do
+for binary in "$scratch/bin/$sdl" "$myaku_bin" "$studio_bin" "$kit_player"; do
     codesign --force --sign - "$binary"
     codesign --verify --strict "$binary"
 done
 
-for binary in "$myaku_bin" "$studio_bin"; do
+for binary in "$myaku_bin" "$studio_bin" "$kit_player"; do
     otool -L "$binary" | tail -n +2 > "$scratch/links"
     grep -Fq "$link " "$scratch/links" || die "missing bundled SDL3 link in $binary"
     if grep -E '/opt/homebrew|/usr/local' "$scratch/links"; then
@@ -113,7 +115,7 @@ showcase_scenes=(
     physics_diorama3d.json
     neon2d.json
 )
-for scene in sandbox2d.json sandbox3d.json courtyard3d.json "${showcase_scenes[@]}"; do
+for scene in sandbox2d.json sandbox3d.json courtyard3d.json metrics_zoo3d.json "${showcase_scenes[@]}"; do
     [[ -f "$root/scenes/$scene" ]] || die "missing starter scene scenes/$scene"
     cp "$root/scenes/$scene" "$starter/scenes/$scene"
 done
@@ -155,17 +157,26 @@ STARTER_AGENTS
 # ---------------------------------------------------------------------------
 tar_stage="$scratch/tarball/myaku"
 mkdir -p "$tar_stage/bin" "$tar_stage/skills/myaku-game"
-cp -p "$myaku_bin" "$studio_bin" "$scratch/bin/$sdl" "$tar_stage/bin/"
+cp -p "$myaku_bin" "$studio_bin" "$kit_player" "$scratch/bin/$sdl" "$tar_stage/bin/"
+# Use the generator's dependency closure, including its exact Blood package lock.
+"$myaku_bin" new sdk_sample --template toy2d --out "$scratch/sdk-sample" >/dev/null
+mv "$scratch/sdk-sample/engine" "$tar_stage/sdk"
+mkdir -p "$tar_stage/sdk/starters"
+cp "$scratch/sdk-sample/package.lock" "$tar_stage/sdk/starters/playable.lock"
+cp -R "$scratch/sdk-sample/assets" "$tar_stage/sdk/assets"
 cp -R "$starter" "$tar_stage/starter"
 cp "$root/skills/myaku-game/SKILL.md" "$tar_stage/skills/myaku-game/SKILL.md"
 cp "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$tar_stage/"
 cat > "$tar_stage/README.txt" <<README
 Myaku v$version (macOS Apple Silicon)
 
-Keep bin/myaku, bin/myaku-studio, and bin/libSDL3.0.dylib together.
+Keep bin/myaku, bin/myaku-player, bin/myaku-studio and bin/libSDL3.0.dylib together.
+Keep the sdk directory next to bin to create playable projects.
 
 Quickstart:
   ./bin/myaku doctor
+  ./bin/myaku new lantern --template topdown2d
+  ./bin/myaku play lantern
   ./bin/myaku --version
   ./bin/myaku mcp --stdio --workspace ./starter --allow-writes
   ./bin/myaku dev ./starter --mcp-http --allow-writes
@@ -280,6 +291,18 @@ if $verify; then
     [[ "$("$test_home/bin/myaku" --version)" == "myaku $version" ]] || die "installed myaku --version mismatch"
     [[ "$("$test_home/bin/myaku-studio" --version)" == "myaku-studio $version" ]] || die "installed myaku-studio --version mismatch"
     "$test_home/bin/myaku-studio" --help >/dev/null || die "installed myaku-studio --help failed"
+
+    # Exercise the installed SDK without access to a source checkout.
+    mkdir -p "$scratch/games"
+    (
+        cd "$scratch/games"
+        for kit in toy2d arcade2d topdown2d platformer2d cozy3d sandbox3d character3d; do
+            "$test_home/bin/myaku" new "$kit" --template "$kit"
+            "$test_home/bin/myaku" play "$kit" --headless
+            "$test_home/bin/myaku" play "$kit" --frames 2
+        done
+        (cd topdown2d && blood run game)
+    ) >"$scratch/starter-runs.log" 2>&1 || { tail -40 "$scratch/starter-runs.log"; die "installed starter verification failed"; }
 
     # 1b. Verify all 11 built-in showcase scenes are bundled in starter/scenes/.
     for scene in "${showcase_scenes[@]}"; do

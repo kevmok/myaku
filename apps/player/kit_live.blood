@@ -1,0 +1,154 @@
+// The player consumes only normal project assets, simulation and display
+// packages. Recording and readback live in the Lab executable.
+namespace player
+
+priv struct KitWindow {
+    dev: draw.DeviceHandle
+    win: draw.WindowHandle
+    format: draw.TextureFormat
+    metrics: platform.WindowMetrics
+}
+
+priv struct KitSession {
+    world: kits.Game
+    start: kits.Game
+    paused: bool = false
+    clock: core.TickClock
+    latch: core.InputFrame
+    poll_tick: u64 = 0
+    audio: myaku_audio.AudioEngine
+    warned: bool = false
+}
+
+priv fn kit_file(mut pak: PakBundle, key: str, disk: str) -> str needs { std.sys.Fs } fails { LiveError } {
+    if pak_read_text_opt(mut pak, key)? is .Some(text) { return move text }
+    std.sys.Fs.read_text(disk) catch { _ => fail LiveError { detail: "cannot read $disk" } }
+}
+
+priv fn kit_session(move world: kits.Game, manifest: core.GameManifest) -> KitSession fails { LiveError } {
+    let clock = core.TickClock.new(manifest.tick_rate) catch { e => fail LiveError { detail: "tick clock $e" } }
+    let start = world.clone_checkpoint()
+    KitSession {
+        world: move world, start: move start, clock, latch: core.InputFrame.empty(0, core.SeatId.local())
+        audio: myaku_audio.AudioEngine.new(manifest.audio_sample_rate)
+    }
+}
+
+priv fn cue_hz(event: kits.Event) -> f32 {
+    match event {
+        .Victory => 880.0
+        .Loot | .Scored => 698.0
+        .Activated | .Respawned | .Wave => 587.0
+        .Jump | .Bounce => 523.0
+        .Dash | .Attack => 330.0
+        .Hit => 294.0
+        .Damaged | .Died => 165.0
+        .Moved | .Focused => 0.0
+    }
+}
+
+priv fn update_kit(mut session: KitSession, frame: core.InputFrame, elapsed_ns: u64) fails { LiveError } {
+    session.latch.latch_actions(frame)
+    let due = session.clock.advance_live(elapsed_ns)
+    for index in 0..due {
+        let input = core.InputFrame.for_tick(frame, session.latch, session.poll_tick, index == 0)
+        session.poll_tick += 1
+        if input.action_pressed(core.ACTION_RESTART) {
+            session.world = session.start.clone_checkpoint()
+            session.paused = false
+            continue
+        }
+        if input.action_pressed(core.ACTION_PAUSE) { session.paused = !session.paused }
+        if session.paused { continue }
+        let events = session.world.step(kits.Controls.from_input(input))
+        if events.overflow { fail LiveError { detail: "too many events at tick ${events.tick}" } }
+        for i in 0..events.count {
+            let e = events.get(i)
+            let hz = cue_hz(e.kind)
+            if hz <= 0.0 { continue }
+            // Audio deduplication spans restarts, so use the monotone host tick.
+            session.audio.handle_events([core.SimEvent.new(session.poll_tick, e.id.seq, .ChimeTriggered { pitch_hz: hz, seed: e.id.tick })])
+        }
+    }
+    if due > 0 { session.latch = core.InputFrame.empty(session.poll_tick, core.SeatId.local()) }
+}
+
+priv fn kit_loop(mut session: KitSession, mut input: platform.InputState, max_frames: Option<u64>,
+    display: (kits.Game, bool) -> bool fails E)
+    -> FrameStats needs { platform.Native, myaku_audio.AudioSink, std.sys.Stdio } fails { LiveError, E } {
+    let last = platform.ticks_ns()
+    let frames: u64 = 0
+    let presented: u64 = 0
+    while max_frames.is_none() || frames < (max_frames ?? 0) {
+        let poll = platform.poll_input(mut input, session.poll_tick, core.SeatId.local(), (frames & 0xFFFFFFFF).to_u32())
+        if poll.close_requested || poll.frame.quit_requested { break }
+        let now = platform.ticks_ns()
+        update_kit(mut session, poll.frame, now - last)?
+        last = now
+        if (try session.audio.pump()) is .Err(e) && !session.warned {
+            std.sys.Stdio.eprintln("myaku-player: audio pump failed $e")
+            session.warned = true
+        }
+        if display(session.world, session.paused)? { presented += 1 }
+        frames += 1
+    }
+    FrameStats { frames, presented }
+}
+
+priv fn play_pixels(g: KitWindow, mut live: KitSession, mut input: platform.InputState, frames: Option<u64>)
+    -> FrameStats needs { platform.Native, draw.Gpu, myaku_audio.AudioSink, std.sys.Stdio } fails { LiveError } {
+    let scale = std.num.max(1, std.num.min(g.metrics.pixel_width / 320, g.metrics.pixel_height / 180))
+    let look = kitview.look_2d(live.world.pixel[0], scale)
+    let art = kitview.Art2D.new(live.world.pixel[0])
+    let r = draw.Radiance2DRenderer.init(g.dev, g.format, 320, 180, light2d.CascadeConfig {}, look,
+        draw.embedded_shipping_msl_shaders_radiance2d()) catch { e => fail gpu_fail("pixel lighting", e) }
+    defer r.destroy()
+    defer wait_idle(g.dev)
+    kit_loop(mut live, mut input, frames) { world, paused =>
+        let (buffer, sources) = art.frame(world.pixel[0], paused)
+        let cmd = draw.Gpu.acquire_command_buffer(g.dev) catch { e => fail gpu_fail("kit command buffer", e) }
+        let shown = try {
+            let dst = draw.Gpu.wait_and_acquire_swapchain(cmd, g.win)?
+            if dst.valid { r.render(cmd, dst.texture, buffer, sources)? }
+            dst.valid
+        }
+        draw.Gpu.submit(cmd) catch { e => fail gpu_fail("kit submit", e) }
+        match shown {
+            .Ok(valid) => valid
+            .Err(e) => fail gpu_fail("kit frame", e)
+        }
+    }?
+}
+
+priv fn run_kit(manifest: core.GameManifest, root: str, opts: Options, mut pak: PakBundle)
+    -> FrameStats needs { std.sys.Fs, std.sys.Stdio, platform.Native, draw.Gpu, myaku_audio.AudioSink } fails { LiveError } {
+    let .Some(k) = kits.Kind.parse(manifest.kit) else { fail LiveError { detail: "unknown game kit '${manifest.kit}'" } }
+    if manifest.tick_rate != 60 { fail LiveError { detail: "kit manifests require 60 ticks per second" } }
+    let key = if opts.scene_explicit { opts.scene_path.clone() } else { manifest.entry_scene.clone() }
+    let disk = if opts.scene_explicit { key.clone() } else { std.path.join(root, key) }
+    let raw = kit_file(mut pak, key, disk)?
+    let actions = kit_file(mut pak, "actions.json", std.path.join(root, "actions.json"))?
+    let world = kits.Game.load(k, raw) catch { e => fail LiveError { detail: "$disk ${e.detail}" } }
+    let session = platform.Session.open() catch { e => fail platform_fail("platform init", e) }
+    defer platform.Session.close(move session)
+    let window = platform.create_window(platform.WindowDesc {
+        title: manifest.window_title.clone(), width: manifest.window_width, height: manifest.window_height
+        resizable: false, high_dpi: true, hidden: opts.max_frames.is_some()
+    }) catch { e => fail platform_fail("create kit window", e) }
+    defer platform.destroy_window(window)
+    let input = platform.InputState.new()
+    defer input.close()
+    input.load_action_map(actions) catch { e => fail LiveError { detail: "invalid actions.json $e" } }
+    let win = platform.window_gpu_handle(window)
+    let dev = draw.Gpu.create_device(false) catch { e => fail gpu_fail("create kit GPU", e) }
+    defer draw.Gpu.destroy_device(dev)
+    draw.Gpu.claim_window(dev, win) catch { e => fail gpu_fail("claim kit window", e) }
+    defer draw.Gpu.release_window(dev, win)
+    let format = draw.Gpu.configure_swapchain(dev, win, swapchain_mode(manifest), .Vsync) catch { e => fail gpu_fail("kit swapchain", e) }
+    let metrics = platform.window_metrics(window).or_requested(manifest.window_width, manifest.window_height)
+    let g = KitWindow { dev, win, format, metrics }
+    let live = kit_session(move world, manifest)?
+    live.audio.start() catch { e => std.sys.Stdio.eprintln("myaku-player: audio unavailable ($e), running silent") }
+    defer stop_audio(mut live.audio)
+    play_pixels(g, mut live, mut input, opts.max_frames)?
+}
