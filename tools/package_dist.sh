@@ -8,10 +8,10 @@ set -euo pipefail
 export PATH="$HOME/.blood/bin:$PATH"
 export LC_ALL=C
 
-usage() { echo "usage: tools/package_dist.sh [--version 0.2.0] [--out DIR] [--verify]"; }
+usage() { echo "usage: tools/package_dist.sh [--version 0.3.0] [--out DIR] [--verify]"; }
 die() { echo "package_dist: $*" >&2; exit 1; }
 
-version="0.2.0"
+version="0.3.0"
 out=""
 verify=false
 while (($#)); do
@@ -82,9 +82,9 @@ studio_ver_out=$("$studio_bin" --version)
 [[ "$studio_ver_out" == "myaku-studio $version" ]] || die "expected 'myaku-studio $version', got '$studio_ver_out'"
 "$studio_bin" --help >/dev/null || die "myaku-studio --help failed"
 
-# Assemble self-contained starter workspace (2D + 3D scenes, prefabs, models, font, locales).
+# Assemble self-contained starter workspace (all 11 showcase worlds + sandboxes, cams, prefabs, assets, font, locales).
 starter="$scratch/starter"
-mkdir -p "$starter/scenes" "$starter/prefabs" "$starter/assets/fonts" "$starter/assets/models" "$starter/locales"
+mkdir -p "$starter/scenes/cams" "$starter/prefabs" "$starter/assets/fonts" "$starter/assets/models" "$starter/locales"
 cat > "$starter/game.json" <<GAMEJSON
 {
   "name": "Myaku Starter",
@@ -100,12 +100,29 @@ cat > "$starter/game.json" <<GAMEJSON
 }
 GAMEJSON
 
-for scene in sandbox2d.json sandbox3d.json neon2d.json courtyard3d.json; do
+showcase_scenes=(
+    cozy_iso3d.json
+    platformer2d.json
+    courtyard_stylized3d.json
+    topdown_rpg2d.json
+    dungeon3d.json
+    cyberpunk3d.json
+    arcane_library2d.json
+    outpost3d.json
+    outpost3d_arid.json
+    physics_diorama3d.json
+    neon2d.json
+)
+for scene in sandbox2d.json sandbox3d.json courtyard3d.json "${showcase_scenes[@]}"; do
+    [[ -f "$root/scenes/$scene" ]] || die "missing starter scene scenes/$scene"
     cp "$root/scenes/$scene" "$starter/scenes/$scene"
 done
+cp "$root"/scenes/cams/*.cam.json "$starter/scenes/cams/"
 cp "$root"/prefabs/*.json "$starter/prefabs/"
 cp "$root/assets/fonts/JetBrainsMono-Regular.ttf" "$root/assets/fonts/OFL.txt" "$starter/assets/fonts/"
 cp "$root"/assets/models/*.glb "$starter/assets/models/"
+cp -R "$root/assets/outdoor" "$starter/assets/outdoor"
+cp -R "$root/assets/showcase" "$starter/assets/showcase"
 cp "$root/locales/en.json" "$root/locales/fr.json" "$starter/locales/"
 cat > "$starter/AGENTS.md" <<'STARTER_AGENTS'
 # Myaku Starter Workspace
@@ -113,10 +130,20 @@ cat > "$starter/AGENTS.md" <<'STARTER_AGENTS'
 Use Myaku's 3-tool Code Mode MCP server (`search`, `describe`, `execute`) to inspect, edit,
 simulate, and render scenes in this workspace.
 
-Included starter scenes:
-- `scenes/sandbox3d.json` — 3D physics diorama with crates, ramp, steel ball, pendulum, and spring
-- `scenes/sandbox2d.json` — 2D physics sandbox with wooden crates, ramp, and bouncing balls
-- `scenes/neon2d.json` — 2D HDR neon arcade scene with emissive bloom
+Included showcase worlds (11) & sandboxes:
+- `scenes/cozy_iso3d.json` — Cozy Miniature Isometric (orthographic 3D, PCSS shadows, 6 lanterns, lilypad pond)
+- `scenes/platformer2d.json` — Moonlit Shrine Platformer (2D pixel art + live GPU 2D Radiance Cascades GI)
+- `scenes/courtyard_stylized3d.json` — Stylized Sky-Shrine (3D ink outlines over PBR stone & mist)
+- `scenes/topdown_rpg2d.json` — Lantern Crypt RPG (2D top-down + moving JFA SDF torch shadows)
+- `scenes/dungeon3d.json` — Dark Dungeon (isometric ARPG, 5 lamps, PCSS, XeGTAO, low floor fog)
+- `scenes/cyberpunk3d.json` — Cyberpunk Neon (wet clearcoat asphalt, Karis bloom, AgX tone map)
+- `scenes/arcane_library2d.json` — Arcane Library 2D (pixel 2D GI + swaying lanterns & bloom)
+- `scenes/outpost3d.json` — Coastal Outpost (golden-hour HDR sky, terrain layers, Gerstner water & foam)
+- `scenes/outpost3d_arid.json` — Desert Canyon (data-only biome swap of Coastal Outpost)
+- `scenes/physics_diorama3d.json` — Physics Diorama (CCD marble strike, stacked oak, XPBD cloth)
+- `scenes/neon2d.json` — Neon Arcade 2D (HDR emissive vector primitives, hitstop, GPU sparks)
+- `scenes/sandbox3d.json` — 3D physics sandbox (crates, ramp, steel ball, pendulum, spring)
+- `scenes/sandbox2d.json` — 2D physics sandbox (wooden crates, ramp, bouncing balls)
 - `scenes/courtyard3d.json` — 3D PBR courtyard with textured stone, lanterns, and shadows
 
 Start with `search({ query: "load scene" })` or load a scene directly in Lua:
@@ -138,10 +165,11 @@ Myaku v$version (macOS Apple Silicon)
 Keep bin/myaku, bin/myaku-studio, and bin/libSDL3.0.dylib together.
 
 Quickstart:
+  ./bin/myaku doctor
   ./bin/myaku --version
   ./bin/myaku mcp --stdio --workspace ./starter --allow-writes
   ./bin/myaku dev ./starter --mcp-http --allow-writes
-  ./bin/myaku-studio --mode scene --scene ./starter/scenes/sandbox3d.json --mcp-http 127.0.0.1:7788 --token-file /tmp/myaku-studio.token
+  ./bin/myaku-studio --scene ./starter/scenes/cozy_iso3d.json
   ./bin/myaku-studio --mode workbench --model ./starter/assets/models/hero_explorer.glb
   ./bin/myaku mcp --print-client-config claude --allow-writes
 
@@ -253,12 +281,58 @@ if $verify; then
     [[ "$("$test_home/bin/myaku-studio" --version)" == "myaku-studio $version" ]] || die "installed myaku-studio --version mismatch"
     "$test_home/bin/myaku-studio" --help >/dev/null || die "installed myaku-studio --help failed"
 
+    # 1b. Verify all 11 built-in showcase scenes are bundled in starter/scenes/.
+    for scene in "${showcase_scenes[@]}"; do
+        [[ -s "$test_home/starter/scenes/$scene" ]] || die "missing bundled showcase scene $scene"
+    done
+
+    # 1c. Verify `myaku doctor` (TTY and JSON) from the installed starter workspace.
+    (cd "$test_home/starter" && "$test_home/bin/myaku" doctor) >/dev/null || die "installed myaku doctor failed"
+    doctor_json=$(cd "$test_home/starter" && "$test_home/bin/myaku" doctor --json)
+    python3 - "$doctor_json" "$version" <<'PYEOF'
+import json, sys
+doc = json.loads(sys.argv[1])
+assert doc["version"] == sys.argv[2], doc
+assert doc["passed"] is True, doc
+print("myaku doctor --json verified OK:", doc["version"])
+PYEOF
+
     # 2. Verify symlink dyld @executable_path resolution for both binaries.
     mkdir -p "$scratch/symlink_bin"
     ln -sf "$test_home/bin/myaku" "$scratch/symlink_bin/myaku"
     ln -sf "$test_home/bin/myaku-studio" "$scratch/symlink_bin/myaku-studio"
     [[ "$("$scratch/symlink_bin/myaku" --version)" == "myaku $version" ]] || die "symlinked myaku failed"
     [[ "$("$scratch/symlink_bin/myaku-studio" --version)" == "myaku-studio $version" ]] || die "symlinked myaku-studio failed"
+
+    # 2b. Verify `myaku-player --version` and foreign-CWD auto-.mpak discovery.
+    player_dir="$scratch/player_release"
+    bash "$root/tools/package_release.sh" --out "$player_dir"
+    player_ver_out=$("$player_dir/myaku-player" --version)
+    [[ "$player_ver_out" == "myaku-player $version" ]] || die "expected 'myaku-player $version', got '$player_ver_out'"
+    foreign_cwd="$scratch/foreign_player_cwd"
+    mkdir -p "$foreign_cwd"
+    (cd "$foreign_cwd" && "$player_dir/myaku-player" --frames 3) 2>&1 | tee "$scratch/player_auto.log"
+    grep -Eq '^myaku-player: presented=[1-3] \(frames=3\); exiting cleanly$' "$scratch/player_auto.log" ||
+        die "myaku-player foreign-CWD auto-.mpak 2D presentation failed"
+    (cd "$foreign_cwd" && "$player_dir/myaku-player" --sandbox3d --frames 3) 2>&1 | tee "$scratch/player_auto3d.log"
+    grep -Eq '^myaku-player: presented=[1-3] \(frames=3\); exiting cleanly$' "$scratch/player_auto3d.log" ||
+        die "myaku-player foreign-CWD auto-.mpak 3D presentation failed"
+    # Confirm auto-discovery actually opens and verifies the sibling assets.mpak (tampered copy exits 3).
+    tampered_dir="$scratch/player_tampered"
+    cp -R "$player_dir" "$tampered_dir"
+    python3 - "$tampered_dir/assets.mpak" <<'PYEOF'
+import sys
+p = sys.argv[1]
+data = bytearray(open(p, "rb").read())
+data[-1] ^= 0x01
+open(p, "wb").write(data)
+PYEOF
+    set +e
+    (cd "$foreign_cwd" && "$tampered_dir/myaku-player" --frames 1) >/dev/null 2>&1
+    tamper_rc=$?
+    set -e
+    [[ "$tamper_rc" -eq 3 ]] || die "expected exit 3 on tampered sibling assets.mpak, got $tamper_rc"
+    echo "myaku-player --version & foreign-CWD auto-.mpak discovery verified OK"
 
     # 3. Verify .mcpb unzip, manifest.json validity, empty workspace auto-seeding,
     #    Code Mode MCP initialize -> tools/list -> execute + real Apple Metal render_shot!
@@ -291,7 +365,7 @@ reqs = [
     {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": "2025-11-25",
         "capabilities": {},
-        "clientInfo": {"name": "mcpb-verify", "version": "0.2.0"}
+        "clientInfo": {"name": "mcpb-verify", "version": "0.3.0"}
     }},
     {"jsonrpc": "2.0", "method": "notifications/initialized"},
     {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},

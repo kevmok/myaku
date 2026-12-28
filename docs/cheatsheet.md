@@ -1,7 +1,7 @@
-# Myaku (脈) Developer Cheatsheet — v0.2.0
+# Myaku (脈) Developer Cheatsheet — v0.3.0
 
 > **100% Pure Blood (`0.0.25`) · SDL3 GPU (Metal · Vulkan · D3D12) · MIT License · 0% Royalties · Zero Telemetry**
-> `~6.7 MB` native macOS arm64 bundle · `~220 KB gz` 2D / `~423 KB gz` 3D zero-import WASM · `<500` token Code Mode MCP · bit-exact rollback (`post_hash == pre_hash`) · symbol-gated `myaku-player`
+> Portable native macOS arm64 bundle (all 11 showcase worlds) · `~220 KB gz` 2D / `~423 KB gz` 3D zero-import WASM · `<500` token 56-op Code Mode MCP · bit-exact rollback (`post_hash == pre_hash`) · symbol-gated `myaku-player`
 
 ---
 
@@ -18,7 +18,7 @@ myaku mcp --print-client-config cursor --allow-writes
 myaku mcp --print-client-config vscode --allow-writes
 ```
 
-- **Claude Desktop (zero terminal):** Download `myaku-v0.2.0-macos-arm64.mcpb` → drag into **Settings → Extensions** → accept `~/MyakuGames`.
+- **Claude Desktop (zero terminal):** Download `myaku-v0.3.0-macos-arm64.mcpb` → drag into **Settings → Extensions** → accept `~/MyakuGames`.
 - **From source (custom `.blood` gameplay / Linux / contributors):** Blood `0.0.25` + SDL3 + Clang 16+ → `blood check && blood lint && blood test --release`.
 
 ---
@@ -29,7 +29,7 @@ myaku mcp --print-client-config vscode --allow-writes
 |---|---|---|
 | **Scaffold** | `myaku new river-run --template 2d\|3d` | Creates starter `game.json`, `scenes/`, `src/` |
 | **Live Dev** | `myaku dev [DIR] [--mcp-http --allow-writes]` | Live Metal window + hardened `127.0.0.1` MCP HTTP |
-| **Studio** | `myaku-studio --mode scene --scene PATH --mcp-http 127.0.0.1:7788` | Live 3D Scene & `--mode workbench --model PATH.glb` |
+| **Studio** | `myaku-studio --scene PATH` | Live 3D Scene & `--mode workbench --model PATH.glb` (optional `--mcp-http 127.0.0.1:7788`) |
 | **Doctor** | `myaku doctor` / `myaku --headless` | Toolchain, SDL3, shader cook, workspace health |
 | **Step & Gate** | `myaku step 60` · `myaku expect 'pos-within crate 0 0 0 0.05'` | Headless tick advance + deterministic snapshot assertions |
 | **Why (Causal)** | `myaku why crate --tick 60` · `myaku why --collapse --ticks 120` | `[Structural]` / `[Observed]` / `[Causal]` root-cause proof |
@@ -43,7 +43,7 @@ myaku mcp --print-client-config vscode --allow-writes
 
 ---
 
-## 3. Code Mode MCP: 3 Tools (`<500` Tokens) & Lua 5.1 Recipes
+## 3. Code Mode MCP: 3 Tools, 56 Ops (`<500` Tokens) & Lua 5.1 Recipes
 
 | Tool | Role | Key Rules |
 |---|---|---|
@@ -93,7 +93,7 @@ return { segments = digest.segments, missing = vis.missing_expected, uri = shot.
 
 ### `myaku.*` Operation Index (Core Namespaces)
 
-- **`scene`:** `load` `entities` `inspect` `spawn` `place_on` `align_flush` `patch` `set_light` `set_presentation` `validate` `save` `reload`
+- **`scene`:** `load` `entities` `digest` `inspect` `spawn` `place_on` `align_flush` `patch` `set_light` `set_presentation` `validate` `save` `reload`
 - **`sim`:** `meta` `step` `checkpoint` `restore` `hash` `replay` `compare` `expect` `sweep` `random`
 - **`physics`:** `why` `why_collapse` `impulses` `raycast`
 - **`nav`:** `path` `why` `audit` `obstacles`
@@ -113,15 +113,15 @@ All gameplay and engine modules are 100% pure Blood (`0.0.25`), using `@derive(s
 | **`pkg/core`** | Fixed-tick `SimClock`, `EntityId`, `EventOccurrenceId`, `SeededRng`, `InputFrame`, `EvidenceLevel` (`.Structural` / `.Observed` / `.Causal`) |
 | **`pkg/phys2`** | Dedicated 2D rigid-body physics: dynamic AABB tree, SAT/GJK, TOI CCD, PGS solver, internal-edge fix, causal impulse & collapse chains |
 | **`pkg/phys3`** | Dedicated 3D rigid-body physics (strictly separate from `phys2`): GJK/EPA, heightfields, joints, XPBD cloth, causal collapse replay |
-| **`pkg/motion`** | Skeletons, ACL clip codec, DQS/LBS skinning, inertial blending, 2D blend spaces, motion matching, slope IK, `MotionLedger` slip tracking |
-| **`pkg/fsm`** | Deterministic data-driven state machines: typed states/transitions, tick-exact dwell timers, hierarchical substates, trace emission |
-| **`pkg/tags`** | Hierarchical gameplay tags & bitset tag queries (zero-alloc tag matching, status effects, interaction gates) |
-| **`pkg/plugin`** | Composable module registration: named schedule phases, typed resource wiring, cleanly compiled out when unused |
-| **`pkg/tilemap`** | Chunked 2D tile grids, autotiling bitmasks, merged tile-collider generation for `phys2`, pixel-perfect camera snapping |
+| **`pkg/motion`** | 128-joint skeletons, V2 zero-mocap bipedal gait (`2.46 µs/char`, spring-mass flight, soft IK, 9 moods), Hybrid `LocomotionFsm`, UAL1/KayKit retargeting, ACL codec, DQS/LBS skinning, `MotionLedger` |
+| **`pkg/fsm`** | `clz`-LCA hierarchical statecharts (`0.06 ms` / 1,000 FSMs), pushdown stack, cancel windows, 11-check static linter, Mermaid/DOT export |
+| **`pkg/tags`** | `O(1)` Euler-tour hierarchical gameplay tags, bitset tag queries, 5-stage `DamageContainer` hook pipeline |
+| **`pkg/plugin`** | Two-tier plugins: static Blood DAG plugins + deterministic sandboxed Lua 5.1 mods (BLAKE3 `SipKey`, isolated RNG, capability guards, atomic rollback quarantine) |
+| **`pkg/tilemap`** | Dual-Grid 16→6 tilemaps wired to `phys2` ghost-vertex chains, autotiling bitmasks, pixel-perfect camera snapping |
 | **`pkg/audio`** | 48 kHz pure-Blood mixer: buses, sidechain ducker, beat-grid adaptive music, procedural synth/footsteps/impact/scrape, rollback dedup ledger |
 | **`pkg/cam`** | 2D/3D camera rigs, Catmull-Rom splines, presets, damped follow/swing, camera timelines (`*.cam.json`) |
 | **`pkg/nav`** | 2D grids, 3D navgrids, A* + funnel smoothing, flow fields, ORCA local avoidance, `nav why` causal obstacle diagnostics |
-| **`pkg/draw` & `pkg/light2d`** | SDL3 GPU PBR 3D (PCSS, XeGTAO, IBL, Karis bloom, AgX/Filmic), 2D Radiance Cascades GI, JFA SDF shadows, 16-byte `std140` pushed uniforms |
+| **`pkg/draw` & `pkg/light2d`** | 128-joint GPU skinning, SDL3 GPU PBR 3D (PCSS, micro-shadowing, XeGTAO, 4-wave Gerstner/Beer-Lambert water, 1-slider ToD, Mikkelsen hex-tiling, curl-noise streaks, AgX/Filmic), 2D Radiance Cascades GI, JFA SDF shadows |
 | **`pkg/gameui` & `pkg/i18n`** | Layout + theme + gamepad focus UI, HUD/pause/inspector widgets, JSON locale tables + pseudo-localization |
 | **`pkg/observe`** | 4-dimension `TraceLog`, temporal pop/slip analyzer, `128×72` object-ID visibility, trajectory `digest`, `ui audit`, `look compare`, **CPU LDR-FLIP** (`flip.blood`) |
 | **`pkg/net`** | Authoritative snapshot replication, prediction/reconciliation, `MemoryNet` + `UdpNet`, `Tear` deterministic fault-injection & shrinking |
@@ -138,12 +138,12 @@ All gameplay and engine modules are 100% pure Blood (`0.0.25`), using `@derive(s
 
 ---
 
-## 6. Honest Non-Goals & Current Limitations (v0.2.0)
+## 6. Honest Non-Goals & Current Limitations (v0.3.0)
 
 Myaku is **pre-1.0** and intentionally narrow. It is probably **not** the right engine if you need:
 
 - **A mature GUI-first editor with an asset store today:** Use Godot, Unity, or Unreal. (`myaku-studio` is an early live scene/model workbench.)
 - **AAA photoreal open-world streaming or console certification:** Out of scope. Myaku targets crisp, deterministic indie 2D/3D worlds.
 - **Guaranteed API stability across minor versions:** Pre-1.0 APIs will break as we learn from real games; every release includes migration notes.
-- **Prebuilt Windows / Linux binaries on day one:** `v0.2.0` prebuilt bundles are macOS Apple Silicon (Metal) only. Non-Mac users can run the zero-import WebAssembly demos in the browser immediately; Vulkan (SPIR-V) and D3D12 (DXIL) cross-platform binaries are next on the roadmap.
+- **Prebuilt Windows / Linux binaries on day one:** `v0.3.0` prebuilt bundles are macOS Apple Silicon (Metal) only. Non-Mac users can run the zero-import WebAssembly demos in the browser immediately; Vulkan (SPIR-V) and D3D12 (DXIL) cross-platform binaries are next on the roadmap.
 - **A bet that hides the language:** The engine is 100% pure Blood (`0.0.25`), which is a young language. You do **not** need Blood to build games with the Lua 5.1 sandbox or declarative JSON scenes, and the entire repo is MIT-licensed.

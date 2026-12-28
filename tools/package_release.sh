@@ -115,10 +115,10 @@ done
 cat > "$scratch/README.txt" <<'README'
 Myaku for macOS
 Keep the executable, assets.mpak and libSDL3.0.dylib together.
-Run from this directory with one of these commands.
+assets.mpak is discovered automatically next to myaku-player from any working directory.
 
-    ./myaku-player --pak assets.mpak --locale fr
-    ./myaku-player --sandbox3d --pak assets.mpak --locale en
+    ./myaku-player --locale fr
+    ./myaku-player --sandbox3d --locale en
 
 Esc opens the pause menu.
 README
@@ -128,6 +128,8 @@ for file in myaku-player "$sdl" assets.mpak README.txt; do
     [[ -s "$out/$file" ]] || die "missing $file"
 done
 if $verify; then
+    player_ver=$("$player" --version)
+    [[ "$player_ver" == "myaku-player 0.3.0" ]] || die "expected 'myaku-player 0.3.0', got '$player_ver'"
     verify_scene() {
         local empty
         empty=$(mktemp -d "$scratch/empty.XXXXXX")
@@ -136,6 +138,9 @@ if $verify; then
             die "no presentation evidence"
         rmdir "$empty"
     }
+    # Foreign-CWD auto-.mpak discovery (no --pak flag) and explicit --pak verification.
+    verify_scene --locale fr
+    verify_scene --sandbox3d --locale pseudo
     verify_scene --pak "$pak" --locale fr
     verify_scene --sandbox3d --pak "$pak" --locale pseudo
 fi
