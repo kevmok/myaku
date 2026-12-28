@@ -194,6 +194,23 @@ tools/package_release.sh --verify
 tools/package_dist.sh --verify
 ```
 
+### Export to the Browser
+
+`tools/export_web.sh` compiles `core`, `world`, `phys2` and `author` to WebAssembly (`brew install lld`) and
+bundles them with a zero-dependency player. Serve the folder from any static host.
+
+```sh
+tools/export_web.sh                                              # three arcade games, into dist/web-export
+tools/export_web.sh --scene scenes/neon2d.json --out /tmp/neon   # one Scene2D
+```
+
+To embed a game in your own page or a Three.js `CanvasTexture`:
+
+```js
+import { createMyakuWebPlayer } from "./myaku-web-player.mjs"
+const player = createMyakuWebPlayer(canvas, { wasmUrl: "myaku_web.wasm", gameId: 0, attractMode: true })
+```
+
 ---
 
 ## Architecture & Docs
