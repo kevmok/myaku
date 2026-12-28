@@ -92,6 +92,7 @@ pub fn embedded_msl_shaders() -> CookedShaderSet {
     style_retro_meshes_msl(mut set.blobs)
     style_post_msl(mut set.blobs)
     style_paint_msl(mut set.blobs)
+    vfx_msl(mut set.blobs)
     set
 }
 
@@ -299,6 +300,13 @@ pub fn embedded_shipping_msl_shaders_style_paint() -> CookedShaderSet {
     CookedShaderSet { blobs: move blobs, entries: [FULLSCREEN_VS, STYLE_TENSOR_FS, STYLE_TENSOR_BLUR_FS, STYLE_OIL_FS] }
 }
 
+/// The independent, double-sided VFX vertex and fragment pair.
+pub fn embedded_shipping_msl_shaders_vfx() -> CookedShaderSet {
+    let blobs: Vec<Vec<u8>> = []
+    vfx_msl(mut blobs)
+    CookedShaderSet { blobs: move blobs, entries: vfx_shader_indices().to_vec() }
+}
+
 priv fn graphics_ids_msl(mut blobs: Vec<Vec<u8>>) {
     id_cutout_msl(mut blobs)
     skinned_id_cutout_msl(mut blobs)
@@ -337,7 +345,7 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
     depth_cutout_instanced:vert depth_cutout_wind_instanced:vert "${contact_stages[@]}" \
     style_lit:frag style_terrain:frag style_retro style_retro_lbs:vert style_retro_dqs:vert \
     style_retro_instanced:vert style_retro_wind:vert style_retro_depth:frag style_retro_terrain \
-    style_resolve:frag style_point:frag style_tensor:frag style_tensor_blur:frag style_oil:frag; do
+    style_resolve:frag style_point:frag style_tensor:frag style_tensor_blur:frag style_oil:frag vfx; do
     name=${program%%:*}
     exts="vert frag"
     if [[ $program == *:* ]]; then exts=${program#*:}; fi
@@ -381,6 +389,7 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
             contact_shadow.frag) samplers=1 contact_shadow_fs=$index ;;
             contact_filter.frag) samplers=2 contact_filter_fs=$index ;;
             terrain3d.frag) uniforms=3 samplers=9 ;;
+            vfx.frag) samplers=4 ;;
             water3d.frag) uniforms=3 samplers=5 ;;
             sky_hdr.frag) samplers=1 ;;
             pbr3d_wind_instanced.vert|depth_wind_instanced.vert) storage=1 ;;
@@ -448,6 +457,8 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
                 outline_dqs.vert) layout="0 16 0 0 64 80 96 0 112" ;;
                 particle_soft.vert) layout="0 16 32 0 0 64 80 96 0 112" ;;
                 particle_soft.frag) layout="0 16 32 48" ;;
+                vfx.vert) layout="0 64 80" ;;
+                vfx.frag) layout="0 16 32 48 64 80 96 112 128 144" ;;
                 terrain3d.vert) layout="0 64" ;;
                 terrain3d.frag|style_retro_terrain.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 0 256 272 288 304 320 336 0 16 80 96 112 752 352 128" ;;
                 water3d.vert) layout="0 64 80 96 112" ;;
