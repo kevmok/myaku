@@ -1,0 +1,676 @@
+// Pure-Blood CPU LDR-FLIP perceptual image differ (Andersson et al., HPG 2020 / NVlabs/flip).
+// Evaluates human-perceived difference when alternating between reference and test frames at
+// `ppd` pixels-per-degree (default 67.0206). Zero GPU calls, zero FFI, zero new package deps.
+// Every emitted check carries `.Observed` evidence (Invariant #8).
+namespace observe
+
+/// Default pixels-per-degree for a 3840 px wide 0.7 m display viewed from 0.7 m.
+pub const FLIP_DEFAULT_PPD: f32 = 67.0206
+/// Per-pixel FLIP error threshold above which differences are clearly noticeable on flip.
+pub const FLIP_VISIBLE_THRESHOLD: f32 = 0.25
+priv const FLIP_MAX_RADIUS: u64 = 32
+
+// D65 reference white for CIE XYZ (standard sRGB primaries).
+priv const D65_XN: f32 = 0.95047
+priv const D65_YN: f32 = 1.00000
+priv const D65_ZN: f32 = 1.08883
+
+// Psychophysical redistribution and feature exponents from Andersson et al. (2020).
+priv const FLIP_PC: f32 = 0.4
+priv const FLIP_PT: f32 = 0.95
+priv const FLIP_QC: f32 = 0.7
+priv const FLIP_GW: f32 = 0.082
+
+priv const FLIP_MAGMA_STOPS: [(f32, f32, f32); 8] = [
+    (2.0, 2.0, 12.0)
+    (43.0, 17.0, 95.0)
+    (104.0, 28.0, 129.0)
+    (165.0, 49.0, 125.0)
+    (221.0, 74.0, 105.0)
+    (248.0, 126.0, 92.0)
+    (254.0, 192.0, 133.0)
+    (252.0, 253.0, 191.0)
+]
+
+@derive(Copy, Eq, Show)
+pub struct FlipOptions {
+    pub ppd: f32 = FLIP_DEFAULT_PPD
+    pub encoding: PixelEncoding = .Srgb
+    /// Default tolerances tuned for same-backend golden checks; use `cross_backend()` for Metal vs Lavapipe/WARP.
+    pub mean_limit: f32 = 0.005
+    pub p95_limit: f32 = 0.020
+    pub p99_limit: f32 = 0.050
+    pub max_limit: f32 = 0.250
+    pub visible_pct_limit: f32 = 0.05
+}
+
+pub fn FlipOptions.same_backend() -> FlipOptions {
+    FlipOptions {
+        ppd: FLIP_DEFAULT_PPD
+        encoding: .Srgb
+        mean_limit: 0.002
+        p95_limit: 0.010
+        p99_limit: 0.030
+        max_limit: 0.150
+        visible_pct_limit: 0.0
+    }
+}
+
+pub fn FlipOptions.cross_backend() -> FlipOptions {
+    FlipOptions {
+        ppd: FLIP_DEFAULT_PPD
+        encoding: .Srgb
+        mean_limit: 0.015
+        p95_limit: 0.040
+        p99_limit: 0.100
+        max_limit: 0.300
+        visible_pct_limit: 0.05
+    }
+}
+
+pub struct FlipReport {
+    pub label_a: str
+    pub label_b: str
+    pub width: u32
+    pub height: u32
+    pub ppd: f32
+    pub mean: f32
+    pub p50: f32
+    pub p95: f32
+    pub p99: f32
+    pub max: f32
+    /// Percentage of pixels with FLIP error >= 0.25 (clearly noticeable on flip).
+    pub over_0_25_pct: f32
+    pub identical: bool
+    pub passed: bool
+    pub checks: Vec<core.EvidenceCheck>
+}
+
+pub fn FlipReport.format(r: FlipReport) -> str {
+    let verdict = if r.passed { "PASS" } else { "FAIL" }
+    let out: str = "flip compare ${r.label_a} -> ${r.label_b} (${r.width}x${r.height} @ ${format_fixed3(r.ppd)} ppd): $verdict\n"
+    out.push("  mean ${format_fixed3(r.mean)} p50 ${format_fixed3(r.p50)} p95 ${format_fixed3(r.p95)} p99 ${format_fixed3(r.p99)} max ${format_fixed3(r.max)} >=0.25 ${format_fixed3(r.over_0_25_pct)}%\n")
+    out.push(format_checks(r.checks))
+    out
+}
+
+/// Precomputed 1D separable spatial CSF and Gaussian-derivative feature kernels for a given `ppd`.
+pub struct FlipKernels {
+    pub ppd: f32
+    pub r_y: u64
+    pub k_y: Vec<f32>
+    pub r_cx: u64
+    pub k_cx: Vec<f32>
+    pub r_cz: u64
+    pub k_cz: Vec<f32>
+    pub r_feat: u64
+    pub k_g: Vec<f32>
+    pub k_dg: Vec<f32>
+    pub k_ddg: Vec<f32>
+    /// Hunt-adjusted HyAB max reference distance (green vs blue) raised to `FLIP_QC`.
+    pub cmax_pow: f32
+}
+
+/// Reusable planar workspace so repeated golden-frame evaluations run with `@budget(max_heap_allocs: 0)`.
+pub struct FlipWorkspace {
+    pub width: u32
+    pub height: u32
+    pub ay: Vec<f32>
+    pub acx: Vec<f32>
+    pub acz: Vec<f32>
+    pub by: Vec<f32>
+    pub bcx: Vec<f32>
+    pub bcz: Vec<f32>
+    pub tmp: Vec<f32>
+    pub fy_a: Vec<f32>
+    pub fcx_a: Vec<f32>
+    pub fcz_a: Vec<f32>
+    pub fy_b: Vec<f32>
+    pub fcx_b: Vec<f32>
+    pub fcz_b: Vec<f32>
+    pub gx_a: Vec<f32>
+    pub gy_a: Vec<f32>
+    pub px_a: Vec<f32>
+    pub py_a: Vec<f32>
+    pub gx_b: Vec<f32>
+    pub gy_b: Vec<f32>
+    pub px_b: Vec<f32>
+    pub py_b: Vec<f32>
+    pub err_map: Vec<f32>
+}
+
+pub fn FlipWorkspace.new(width: u32, height: u32) -> FlipWorkspace fails { Error } {
+    if width == 0 || height == 0 {
+        fail .EmptyFrame
+    }
+    let n = width.to_u64() * height.to_u64()
+    FlipWorkspace {
+        width
+        height
+        ay: Vec.filled<f32>(n, 0.0)
+        acx: Vec.filled<f32>(n, 0.0)
+        acz: Vec.filled<f32>(n, 0.0)
+        by: Vec.filled<f32>(n, 0.0)
+        bcx: Vec.filled<f32>(n, 0.0)
+        bcz: Vec.filled<f32>(n, 0.0)
+        tmp: Vec.filled<f32>(n, 0.0)
+        fy_a: Vec.filled<f32>(n, 0.0)
+        fcx_a: Vec.filled<f32>(n, 0.0)
+        fcz_a: Vec.filled<f32>(n, 0.0)
+        fy_b: Vec.filled<f32>(n, 0.0)
+        fcx_b: Vec.filled<f32>(n, 0.0)
+        fcz_b: Vec.filled<f32>(n, 0.0)
+        gx_a: Vec.filled<f32>(n, 0.0)
+        gy_a: Vec.filled<f32>(n, 0.0)
+        px_a: Vec.filled<f32>(n, 0.0)
+        py_a: Vec.filled<f32>(n, 0.0)
+        gx_b: Vec.filled<f32>(n, 0.0)
+        gy_b: Vec.filled<f32>(n, 0.0)
+        px_b: Vec.filled<f32>(n, 0.0)
+        py_b: Vec.filled<f32>(n, 0.0)
+        err_map: Vec.filled<f32>(n, 0.0)
+    }
+}
+
+priv fn build_csf_1d(ppd: f32, a1: f32, b1: f32, a2: f32, b2: f32) -> (u64, Vec<f32>) {
+    let pi = std.f32.PI
+    let pi2 = pi * pi
+    let b_max = if a2 > 0.0 && b2 > b1 { b2 } else { b1 }
+    let sigma_deg = std.f32.sqrt(b_max / (2.0 * pi2))
+    let rad_raw = (3.0 * sigma_deg * ppd + 0.9999).to_u64()
+    let r = std.num.clamp(rad_raw, 1, FLIP_MAX_RADIUS)
+    let len = r * 2 + 1
+    let taps = Vec.filled<f32>(len, 0.0)
+    let s1 = a1 * std.f32.sqrt(pi / b1)
+    let s2 = if a2 > 0.0 { a2 * std.f32.sqrt(pi / b2) } else { 0.0 }
+    let sum: f32 = 0.0
+    for i in 0..len {
+        let dx = i.to_i64() - r.to_i64()
+        let delta = dx.to_f32() / ppd
+        let d2 = pi2 * delta * delta
+        let w = s1 * std.f32.exp(-d2 / b1) + (if a2 > 0.0 { s2 * std.f32.exp(-d2 / b2) } else { 0.0 })
+        taps[i] = w
+        sum += w
+    }
+    let inv = if sum > 0.0 { 1.0 / sum } else { 1.0 }
+    for i in 0..len {
+        taps[i] = taps[i] * inv
+    }
+    (r, move taps)
+}
+
+pub fn FlipKernels.build(ppd_in: f32) -> FlipKernels {
+    let ppd = if std.f32.is_finite(ppd_in) && ppd_in >= 4.0 { ppd_in } else { FLIP_DEFAULT_PPD }
+    // NVlabs/flip xGaussianConstants: Y(1, 0.0047), Cx(1, 0.0053), Cz(34.1, 0.04 + 13.5, 0.025).
+    let (r_y, k_y) = build_csf_1d(ppd, 1.0, 0.0047, 0.0, 0.00001)
+    let (r_cx, k_cx) = build_csf_1d(ppd, 1.0, 0.0053, 0.0, 0.00001)
+    let (r_cz, k_cz) = build_csf_1d(ppd, 34.1, 0.04, 13.5, 0.025)
+
+    let sigma_f = std.f32.max(0.5 * FLIP_GW * ppd, 0.5)
+    let r_feat = std.num.clamp((3.0 * sigma_f + 0.9999).to_u64(), 1, FLIP_MAX_RADIUS)
+    let flen = r_feat * 2 + 1
+    let k_g = Vec.filled<f32>(flen, 0.0)
+    let k_dg = Vec.filled<f32>(flen, 0.0)
+    let k_ddg = Vec.filled<f32>(flen, 0.0)
+    let s2 = sigma_f * sigma_f
+    let s4 = s2 * s2
+    let g_sum: f32 = 0.0
+    for i in 0..flen {
+        let x = (i.to_i64() - r_feat.to_i64()).to_f32()
+        let g = std.f32.exp(-(x * x) / (2.0 * s2))
+        k_g[i] = g
+        g_sum += g
+    }
+    let inv_g = if g_sum > 0.0 { 1.0 / g_sum } else { 1.0 }
+    let dg_pos: f32 = 0.0
+    let ddg_sum: f32 = 0.0
+    for i in 0..flen {
+        let x = (i.to_i64() - r_feat.to_i64()).to_f32()
+        let g = k_g[i] * inv_g
+        k_g[i] = g
+        let dg = (-x / s2) * g
+        k_dg[i] = dg
+        if dg > 0.0 {
+            dg_pos += dg
+        }
+        let ddg = ((x * x) / s4 - (1.0 / s2)) * g
+        k_ddg[i] = ddg
+        ddg_sum += ddg
+    }
+    // Enforce zero DC response on truncated 2nd-derivative kernel, then normalize positive lobes
+    // so edge and point feature responses stay in [0, 1] across viewing distances.
+    let ddg_mean = ddg_sum / flen.to_f32()
+    let ddg_pos: f32 = 0.0
+    for i in 0..flen {
+        k_ddg[i] = k_ddg[i] - ddg_mean
+        if k_ddg[i] > 0.0 {
+            ddg_pos += k_ddg[i]
+        }
+    }
+    let inv_dg = if dg_pos > 0.0 { 1.0 / dg_pos } else { 1.0 }
+    let inv_ddg = if ddg_pos > 0.0 { 1.0 / ddg_pos } else { 1.0 }
+    for i in 0..flen {
+        k_dg[i] = k_dg[i] * inv_dg
+        k_ddg[i] = k_ddg[i] * inv_ddg
+    }
+
+    // Reference Hunt-adjusted HyAB max distance between linear green (0,1,0) and blue (0,0,1).
+    let (lg, ag, bg) = linear_rgb_to_hunt_lab(0.0, 1.0, 0.0)
+    let (lb, ab, bb) = linear_rgb_to_hunt_lab(0.0, 0.0, 1.0)
+    let cmax = std.f32.abs(lg - lb) + std.f32.hypot(ag - ab, bg - bb)
+
+    FlipKernels {
+        ppd
+        r_y
+        k_y
+        r_cx
+        k_cx
+        r_cz
+        k_cz
+        r_feat
+        k_g
+        k_dg
+        k_ddg
+        cmax_pow: std.f32.pow(std.f32.max(cmax, 1.0), FLIP_QC)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn linear_rgb_to_ycxcz(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / D65_XN
+    let y = (0.2126729 * r + 0.7151522 * g + 0.0721750 * b) / D65_YN
+    let z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / D65_ZN
+    (116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ycxcz_to_clamped_linear_rgb(yy: f32, cx: f32, cz: f32) -> (f32, f32, f32) {
+    let yr = (yy + 16.0) / 116.0
+    let xr = yr + cx / 500.0
+    let zr = yr - cz / 200.0
+    let x = xr * D65_XN
+    let y = yr * D65_YN
+    let z = zr * D65_ZN
+    let r = std.f32.clamp(3.2404542 * x - 1.5371385 * y - 0.4985314 * z, 0.0, 1.0)
+    let g = std.f32.clamp(-0.9692660 * x + 1.8760108 * y + 0.0415560 * z, 0.0, 1.0)
+    let b = std.f32.clamp(0.0556434 * x - 0.2040259 * y + 1.0572252 * z, 0.0, 1.0)
+    (r, g, b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lab_f(t: f32) -> f32 {
+    // (6/29)^3 = 0.008856452, (1/3)*(29/6)^2 = 7.787037, 4/29 = 0.13793103
+    if t > 0.008856452 {
+        std.f32.cbrt(t)
+    } else {
+        7.787037 * t + 0.13793103
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn linear_rgb_to_hunt_lab(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let xr = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / D65_XN
+    let yr = (0.2126729 * r + 0.7151522 * g + 0.0721750 * b) / D65_YN
+    let zr = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / D65_ZN
+    let fx = lab_f(xr)
+    let fy = lab_f(yr)
+    let fz = lab_f(zr)
+    let l = 116.0 * fy - 16.0
+    // Hunt effect scales opponent chroma proportionally with lightness L*.
+    let hunt = 0.01 * l
+    (l, hunt * 500.0 * (fx - fy), hunt * 200.0 * (fy - fz))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn convolve_separable_clamp(
+    src: [f32]
+    mut tmp: [f32]
+    mut dst: [f32]
+    w: u64
+    h: u64
+    r_x: u64
+    kx: [f32]
+    r_y: u64
+    ky: [f32]
+) {
+    if w == 0 || h == 0 {
+        return
+    }
+    let max_x = (w - 1).to_i64()
+    let max_y = (h - 1).to_i64()
+    let rx_i = r_x.to_i64()
+    let ry_i = r_y.to_i64()
+    let klen_x = r_x * 2 + 1
+    let klen_y = r_y * 2 + 1
+    let has_inner_x = w > r_x * 2
+    let has_inner_y = h > r_y * 2
+
+    for y in 0..h {
+        let row = y * w
+        if has_inner_x {
+            for x in 0..r_x {
+                let acc: f32 = 0.0
+                let xi = x.to_i64()
+                for t in 0..klen_x {
+                    let sx = std.num.clamp(xi + t.to_i64() - rx_i, 0, max_x).to_u64()
+                    acc += src[row + sx] * kx[t]
+                }
+                tmp[row + x] = acc
+            }
+            for x in r_x..(w - r_x) {
+                let acc: f32 = 0.0
+                let start = row + x - r_x
+                for t in 0..klen_x {
+                    acc += src[start + t] * kx[t]
+                }
+                tmp[row + x] = acc
+            }
+            for x in (w - r_x)..w {
+                let acc: f32 = 0.0
+                let xi = x.to_i64()
+                for t in 0..klen_x {
+                    let sx = std.num.clamp(xi + t.to_i64() - rx_i, 0, max_x).to_u64()
+                    acc += src[row + sx] * kx[t]
+                }
+                tmp[row + x] = acc
+            }
+        } else {
+            for x in 0..w {
+                let acc: f32 = 0.0
+                let xi = x.to_i64()
+                for t in 0..klen_x {
+                    let sx = std.num.clamp(xi + t.to_i64() - rx_i, 0, max_x).to_u64()
+                    acc += src[row + sx] * kx[t]
+                }
+                tmp[row + x] = acc
+            }
+        }
+    }
+
+    if has_inner_y {
+        for y in 0..r_y {
+            let yi = y.to_i64()
+            let row = y * w
+            for x in 0..w {
+                dst[row + x] = 0.0
+            }
+            for t in 0..klen_y {
+                let kt = ky[t]
+                let sy = std.num.clamp(yi + t.to_i64() - ry_i, 0, max_y).to_u64() * w
+                for x in 0..w {
+                    dst[row + x] += tmp[sy + x] * kt
+                }
+            }
+        }
+        for y in r_y..(h - r_y) {
+            let row = y * w
+            let y_base = y - r_y
+            for x in 0..w {
+                dst[row + x] = 0.0
+            }
+            for t in 0..klen_y {
+                let kt = ky[t]
+                let sy = (y_base + t) * w
+                for x in 0..w {
+                    dst[row + x] += tmp[sy + x] * kt
+                }
+            }
+        }
+        for y in (h - r_y)..h {
+            let yi = y.to_i64()
+            let row = y * w
+            for x in 0..w {
+                dst[row + x] = 0.0
+            }
+            for t in 0..klen_y {
+                let kt = ky[t]
+                let sy = std.num.clamp(yi + t.to_i64() - ry_i, 0, max_y).to_u64() * w
+                for x in 0..w {
+                    dst[row + x] += tmp[sy + x] * kt
+                }
+            }
+        }
+    } else {
+        for y in 0..h {
+            let yi = y.to_i64()
+            let row = y * w
+            for x in 0..w {
+                dst[row + x] = 0.0
+            }
+            for t in 0..klen_y {
+                let kt = ky[t]
+                let sy = std.num.clamp(yi + t.to_i64() - ry_i, 0, max_y).to_u64() * w
+                for x in 0..w {
+                    dst[row + x] += tmp[sy + x] * kt
+                }
+            }
+        }
+    }
+}
+
+/// Core zero-allocation LDR-FLIP evaluation pass writing per-pixel error in [0, 1] into `ws.err_map`.
+/// Returns `true` when the two RGB inputs are byte-identical (short-circuiting all convolutions).
+@budget(max_heap_allocs: 0)
+pub fn compute_flip_map_in_place(
+    rgba_a: [u8]
+    rgba_b: [u8]
+    encoding: PixelEncoding
+    k: FlipKernels
+    mut ws: FlipWorkspace
+) -> bool {
+    let w = ws.width.to_u64()
+    let h = ws.height.to_u64()
+    let n = w * h
+    if n == 0 || rgba_a.len() < n * 4 || rgba_b.len() < n * 4 || ws.err_map.len() < n {
+        return false
+    }
+    let identical = true
+    for i in 0..n {
+        let base = i * 4
+        if rgba_a[base] != rgba_b[base] || rgba_a[base + 1] != rgba_b[base + 1] || rgba_a[base + 2] != rgba_b[base + 2] {
+            identical = false
+        }
+        let ra = decode(rgba_a[base], encoding)
+        let ga = decode(rgba_a[base + 1], encoding)
+        let ba = decode(rgba_a[base + 2], encoding)
+        let (ya, cxa, cza) = linear_rgb_to_ycxcz(ra, ga, ba)
+        ws.ay[i] = ya
+        ws.acx[i] = cxa
+        ws.acz[i] = cza
+
+        let rb = decode(rgba_b[base], encoding)
+        let gb = decode(rgba_b[base + 1], encoding)
+        let bb = decode(rgba_b[base + 2], encoding)
+        let (yb, cxb, czb) = linear_rgb_to_ycxcz(rb, gb, bb)
+        ws.by[i] = yb
+        ws.bcx[i] = cxb
+        ws.bcz[i] = czb
+    }
+    if identical {
+        for i in 0..n {
+            ws.err_map[i] = 0.0
+        }
+        return true
+    }
+
+    // 1. Spatial CSF filtering on Y, Cx, Cz.
+    convolve_separable_clamp(ws.ay, mut ws.tmp, mut ws.fy_a, w, h, k.r_y, k.k_y, k.r_y, k.k_y)
+    convolve_separable_clamp(ws.acx, mut ws.tmp, mut ws.fcx_a, w, h, k.r_cx, k.k_cx, k.r_cx, k.k_cx)
+    convolve_separable_clamp(ws.acz, mut ws.tmp, mut ws.fcz_a, w, h, k.r_cz, k.k_cz, k.r_cz, k.k_cz)
+
+    convolve_separable_clamp(ws.by, mut ws.tmp, mut ws.fy_b, w, h, k.r_y, k.k_y, k.r_y, k.k_y)
+    convolve_separable_clamp(ws.bcx, mut ws.tmp, mut ws.fcx_b, w, h, k.r_cx, k.k_cx, k.r_cx, k.k_cx)
+    convolve_separable_clamp(ws.bcz, mut ws.tmp, mut ws.fcz_b, w, h, k.r_cz, k.k_cz, k.r_cz, k.k_cz)
+
+    // Normalize achromatic channel to [0, 1] into ay/by for the feature pipeline.
+    for i in 0..n {
+        ws.ay[i] = (ws.ay[i] + 16.0) / 116.0
+        ws.by[i] = (ws.by[i] + 16.0) / 116.0
+    }
+
+    // 2. Feature pipeline: 1st-order edges (dg * g) and 2nd-order points (ddg * g).
+    let rf = k.r_feat
+    convolve_separable_clamp(ws.ay, mut ws.tmp, mut ws.gx_a, w, h, rf, k.k_dg, rf, k.k_g)
+    convolve_separable_clamp(ws.ay, mut ws.tmp, mut ws.gy_a, w, h, rf, k.k_g, rf, k.k_dg)
+    convolve_separable_clamp(ws.ay, mut ws.tmp, mut ws.px_a, w, h, rf, k.k_ddg, rf, k.k_g)
+    convolve_separable_clamp(ws.ay, mut ws.tmp, mut ws.py_a, w, h, rf, k.k_g, rf, k.k_ddg)
+
+    convolve_separable_clamp(ws.by, mut ws.tmp, mut ws.gx_b, w, h, rf, k.k_dg, rf, k.k_g)
+    convolve_separable_clamp(ws.by, mut ws.tmp, mut ws.gy_b, w, h, rf, k.k_g, rf, k.k_dg)
+    convolve_separable_clamp(ws.by, mut ws.tmp, mut ws.px_b, w, h, rf, k.k_ddg, rf, k.k_g)
+    convolve_separable_clamp(ws.by, mut ws.tmp, mut ws.py_b, w, h, rf, k.k_g, rf, k.k_ddg)
+
+    // 3. Per-pixel Hunt-CIELAB HyAB color difference + feature amplification.
+    let p_inflect = FLIP_PC * k.cmax_pow
+    let inv_sqrt2: f32 = 0.70710678
+    for i in 0..n {
+        let (ra, ga, ba) = ycxcz_to_clamped_linear_rgb(ws.fy_a[i], ws.fcx_a[i], ws.fcz_a[i])
+        let (rb, gb, bb) = ycxcz_to_clamped_linear_rgb(ws.fy_b[i], ws.fcx_b[i], ws.fcz_b[i])
+        let (la, aa, b_a) = linear_rgb_to_hunt_lab(ra, ga, ba)
+        let (lb, ab, b_b) = linear_rgb_to_hunt_lab(rb, gb, bb)
+
+        let hyab = std.f32.abs(la - lb) + std.f32.hypot(aa - ab, b_a - b_b)
+        let d_pow = if hyab > 0.0 { std.f32.pow(hyab, FLIP_QC) } else { 0.0 }
+        let de_c = if d_pow < p_inflect {
+            (FLIP_PT / std.f32.max(p_inflect, 0.000001)) * d_pow
+        } else {
+            FLIP_PT + (1.0 - FLIP_PT) * ((d_pow - p_inflect) / std.f32.max(k.cmax_pow - p_inflect, 0.000001))
+        }
+        let c_err = std.f32.clamp(de_c, 0.0, 1.0)
+
+        let edge_a = std.f32.hypot(ws.gx_a[i], ws.gy_a[i])
+        let edge_b = std.f32.hypot(ws.gx_b[i], ws.gy_b[i])
+        let pt_a = std.f32.hypot(ws.px_a[i], ws.py_a[i])
+        let pt_b = std.f32.hypot(ws.px_b[i], ws.py_b[i])
+        let feat_raw = std.f32.max(std.f32.abs(edge_a - edge_b), std.f32.abs(pt_a - pt_b)) * inv_sqrt2
+        let f_err = if feat_raw > 0.0 {
+            // FLIP_QF is 0.5, so x^q_f == sqrt(x).
+            std.f32.clamp(std.f32.sqrt(feat_raw), 0.0, 1.0)
+        } else {
+            0.0
+        }
+
+        ws.err_map[i] = if c_err <= 0.0 {
+            0.0
+        } else if f_err <= 0.0 {
+            c_err
+        } else {
+            std.f32.clamp(std.f32.pow(c_err, 1.0 - f_err), 0.0, 1.0)
+        }
+    }
+    false
+}
+
+/// Maps FLIP error `e` in [0, 1] onto FLIP's canonical 8-stop Magma colormap (RGBA8).
+@budget(max_heap_allocs: 0)
+pub fn flip_magma_rgba(e: f32) -> (u8, u8, u8, u8) {
+    let t = if std.f32.is_finite(e) { std.f32.clamp(e, 0.0, 1.0) } else { 1.0 }
+    let scaled = t * 7.0
+    let idx = std.num.min(scaled.to_u64(), 6)
+    let frac = scaled - idx.to_f32()
+    let (r0, g0, b0) = FLIP_MAGMA_STOPS[idx]
+    let (r1, g1, b1) = FLIP_MAGMA_STOPS[idx + 1]
+    let r = (r0 + (r1 - r0) * frac + 0.5).to_u8()
+    let g = (g0 + (g1 - g0) * frac + 0.5).to_u8()
+    let b = (b0 + (b1 - b0) * frac + 0.5).to_u8()
+    (r, g, b, 255)
+}
+
+/// Writes an RGBA8 Magma heatmap from a per-pixel FLIP error map without allocating.
+@budget(max_heap_allocs: 0)
+pub fn write_flip_heatmap_in_place(err_map: [f32], mut out_rgba: [u8]) {
+    let n = std.num.min(err_map.len(), out_rgba.len() / 4)
+    for i in 0..n {
+        let (r, g, b, a) = flip_magma_rgba(err_map[i])
+        out_rgba[i * 4] = r
+        out_rgba[i * 4 + 1] = g
+        out_rgba[i * 4 + 2] = b
+        out_rgba[i * 4 + 3] = a
+    }
+}
+
+/// Evaluates LDR-FLIP and returns both the `.Observed` EvidenceCheck report and an RGBA8 Magma
+/// heatmap buffer ready to encode via `pkg/lab/png.blood`.
+pub fn compare_flip_with_heatmap(
+    label_a: str
+    rgba_a: [u8]
+    label_b: str
+    rgba_b: [u8]
+    width: u32
+    height: u32
+    options: FlipOptions
+) -> (FlipReport, Vec<u8>) fails { Error } {
+    let n = check_frame(rgba_a, width, height)?
+    let _ = check_frame(rgba_b, width, height)?
+    let kernels = FlipKernels.build(options.ppd)
+    let ws = FlipWorkspace.new(width, height)?
+    let identical = compute_flip_map_in_place(rgba_a, rgba_b, options.encoding, kernels, mut ws)
+
+    let sorted = Vec.with_capacity<f32>(n)
+    let heatmap = Vec.filled<u8>(n * 4, 0)
+    let sum: f64 = 0.0
+    let max_e: f32 = 0.0
+    let over_025: u64 = 0
+    for i in 0..n {
+        let e = ws.err_map[i]
+        sorted.push(e)
+        sum += e.to_f64()
+        if e > max_e {
+            max_e = e
+        }
+        if e >= FLIP_VISIBLE_THRESHOLD {
+            over_025 += 1
+        }
+    }
+    write_flip_heatmap_in_place(ws.err_map, mut heatmap)
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+    let mean = (sum / n.to_f64()).to_f32()
+    let p50 = percentile(sorted, 50)
+    let p95 = percentile(sorted, 95)
+    let p99 = percentile(sorted, 99)
+    let over_pct = (over_025.to_f64() * 100.0 / n.to_f64()).to_f32()
+
+    let checks: Vec<core.EvidenceCheck> = []
+    let mean_st = if mean <= options.mean_limit { core.CheckStatus.Pass } else { core.CheckStatus.Fail }
+    checks.push(core.EvidenceCheck.new(.Observed, mean_st, "flip.mean", "mean ${format_fixed3(mean)} (limit ${format_fixed3(options.mean_limit)})"))
+    let p95_st = if p95 <= options.p95_limit { core.CheckStatus.Pass } else { core.CheckStatus.Fail }
+    checks.push(core.EvidenceCheck.new(.Observed, p95_st, "flip.p95", "p95 ${format_fixed3(p95)} (limit ${format_fixed3(options.p95_limit)})"))
+    let p99_st = if p99 <= options.p99_limit { core.CheckStatus.Pass } else { core.CheckStatus.Fail }
+    checks.push(core.EvidenceCheck.new(.Observed, p99_st, "flip.p99", "p99 ${format_fixed3(p99)} (limit ${format_fixed3(options.p99_limit)})"))
+    let max_st = if max_e <= options.max_limit { core.CheckStatus.Pass } else { core.CheckStatus.Warn }
+    checks.push(core.EvidenceCheck.new(.Observed, max_st, "flip.max", "max ${format_fixed3(max_e)} (limit ${format_fixed3(options.max_limit)})"))
+    let vis_st = if over_pct <= options.visible_pct_limit { core.CheckStatus.Pass } else { core.CheckStatus.Fail }
+    checks.push(core.EvidenceCheck.new(.Observed, vis_st, "flip.visible_area", "${format_fixed3(over_pct)}% px >= 0.25 (limit ${format_fixed3(options.visible_pct_limit)}%)"))
+
+    let report = FlipReport {
+        label_a: label_a.clone()
+        label_b: label_b.clone()
+        width
+        height
+        ppd: kernels.ppd
+        mean
+        p50
+        p95
+        p99
+        max: max_e
+        over_0_25_pct: over_pct
+        identical
+        passed: checks_pass(checks)
+        checks: move checks
+    }
+    (move report, move heatmap)
+}
+
+pub fn compare_flip(
+    label_a: str
+    rgba_a: [u8]
+    label_b: str
+    rgba_b: [u8]
+    width: u32
+    height: u32
+    options: FlipOptions
+) -> FlipReport fails { Error } {
+    let (report, _) = compare_flip_with_heatmap(label_a, rgba_a, label_b, rgba_b, width, height, options)?
+    report
+}
