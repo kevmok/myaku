@@ -307,10 +307,10 @@ const VSCODE_DEEPLINK = "vscode:mcp/install?%7B%22name%22%3A%22myaku%22%2C%22typ
 
 const MCP_SNIPPETS = {
   desktop: {
-    lead: "No terminal needed. Download the Claude Desktop extension and drop it into Settings > Extensions:",
+    lead: "No terminal needed. Download the Claude Desktop extension (6.9 MB) and drop it into Settings > Extensions:",
     actions: [
-      { label: "Download for Claude Desktop (.mcpb)", href: `${RELEASE_BASE}/myaku-v0.1.0-macos-arm64.mcpb`, primary: true, download: true },
-      { label: "View v0.1.0 release notes", href: "https://github.com/kevmok/myaku/releases/latest", primary: false }
+      { label: "Download for Claude Desktop (.mcpb)", href: `${RELEASE_BASE}/myaku-v0.2.0-macos-arm64.mcpb`, primary: true, download: true },
+      { label: "View v0.2.0 release notes", href: "https://github.com/kevmok/myaku/releases/latest", primary: false }
     ],
     sub: "Then paste this first prompt into Claude:",
     code: "Load scenes/sandbox3d.json, render a Metal screenshot, and build a taller crate tower under warm twilight lighting.",
@@ -320,8 +320,8 @@ const MCP_SNIPPETS = {
     lead: "Paste this into Claude Code, Codex, Cursor, or OpenCode to let your AI handle setup:",
     actions: [],
     sub: "",
-    code: `Install Myaku with \`curl -fsSL ${RELEASE_BASE}/install.sh | sh\`, register ~/.myaku/bin/myaku mcp --allow-writes as an MCP server, open the starter 3D scene in ~/.myaku/starter, render a Metal screenshot, and launch the live window so I can see it.`,
-    note: "Exposes 3 Code Mode tools (search, describe, execute) under 500 tokens with bit-exact rollback transactions."
+    code: `Install Myaku with \`curl -fsSL ${RELEASE_BASE}/install.sh | sh\`, register ~/.myaku/bin/myaku mcp --allow-writes as an MCP server, open the starter 3D scene in ~/.myaku/starter, render a Metal screenshot, and launch Myaku Studio so I can watch live edits.`,
+    note: "Exposes 3 Code Mode tools (51 engine and Studio ops under 500 tokens) with bit-exact rollback transactions."
   },
   ide: {
     lead: "Run the one-line installer once, then click your editor to register Myaku:",
@@ -329,16 +329,16 @@ const MCP_SNIPPETS = {
       { label: "Open in Cursor", href: CURSOR_DEEPLINK, primary: true },
       { label: "Open in VS Code", href: VSCODE_DEEPLINK, primary: false }
     ],
-    sub: "Step 1: install ~/.myaku/bin/myaku in Terminal:",
+    sub: "Step 1: install ~/.myaku/bin/myaku and myaku-studio in Terminal:",
     code: `curl -fsSL ${RELEASE_BASE}/install.sh | sh`,
-    note: "SHA-256 verified install into ~/.myaku/bin/myaku with bundled libSDL3.0.dylib. No Homebrew or Blood compiler required."
+    note: "SHA-256 verified install into ~/.myaku/bin/ (myaku + myaku-studio + libSDL3.0.dylib). No Homebrew or Blood compiler required."
   },
   cli: {
-    lead: "Install Myaku and register MCP in Claude Code or Codex:",
+    lead: "Install Myaku (CLI + Studio) and register MCP in Claude Code or Codex:",
     actions: [],
     sub: "",
     code: `curl -fsSL ${RELEASE_BASE}/install.sh | sh\n\n# Claude Code\nclaude mcp add myaku -- "$HOME/.myaku/bin/myaku" mcp --allow-writes\n\n# Codex\ncodex mcp add myaku -- "$HOME/.myaku/bin/myaku" mcp --allow-writes`,
-    note: "Run `myaku mcp --print-client-config cursor --allow-writes` (or claude, codex, vscode) anytime for exact local config."
+    note: "Run `myaku-studio --help` or `myaku mcp --print-client-config cursor --allow-writes` anytime after installing."
   }
 };
 
@@ -949,8 +949,8 @@ document.querySelectorAll("#lighting-presets button").forEach((btn) => {
 const cutawayVisual = document.getElementById("cutaway-visual");
 const cutawayReadout = document.getElementById("cutaway-readout");
 const CUTAWAY_COPY = {
-  dev: "Development build: Pure-Blood Code Mode MCP, causal collapse ledgers, 128x72 AI vision, and Tear chaos testing.",
-  ship: "Shipping binary (myaku-player): MCP, Lua, HTTP, and lab inspectors stripped at compile time and verified via symbol gates."
+  dev: "Development build: Pure-Blood Code Mode MCP (51 ops), 120 fps Myaku Studio, causal collapse ledgers, 128x72 AI vision, and Tear chaos testing.",
+  ship: "Shipping binary (myaku-player) or zero-import WebAssembly: MCP, Studio, Lua, HTTP, and lab inspectors stripped at compile time and verified via symbol gates."
 };
 
 function setCutaway(state) {
@@ -1012,14 +1012,15 @@ function openLightbox(items, idx) {
   lbIdx = idx;
   lbView = "video";
   document.querySelectorAll("main video").forEach((v) => v.pause());
+  if (wasmPlayer) wasmPlayer.pause();
   renderLightbox();
   lightbox.showModal();
 }
 
-function closeLightbox() { lbStage.innerHTML = ""; lightbox.close(); }
+function closeLightbox() { lbStage.innerHTML = ""; lightbox.close(); updateWasmPlayback(); }
 document.getElementById("lb-close").addEventListener("click", closeLightbox);
 lightbox.addEventListener("click", (e) => { if (e.target === lightbox) closeLightbox(); });
-lightbox.addEventListener("close", () => { lbStage.innerHTML = ""; });
+lightbox.addEventListener("close", () => { lbStage.innerHTML = ""; updateWasmPlayback(); });
 document.getElementById("lb-prev").addEventListener("click", () => { lbIdx = (lbIdx - 1 + lbItems.length) % lbItems.length; renderLightbox(); });
 document.getElementById("lb-next").addEventListener("click", () => { lbIdx = (lbIdx + 1) % lbItems.length; renderLightbox(); });
 lbMode.querySelectorAll("button").forEach((btn) => btn.addEventListener("click", () => { lbView = btn.dataset.mode; renderLightbox(); }));
@@ -1075,9 +1076,14 @@ function selectMcpClient(key) {
 }
 
 document.querySelectorAll("#mcp-client-tabs button").forEach((btn) => btn.addEventListener("click", () => selectMcpClient(btn.dataset.client)));
-document.querySelectorAll("[data-open-mcp]").forEach((btn) => btn.addEventListener("click", () => { selectMcpClient("desktop"); mcpDialog.showModal(); }));
+document.querySelectorAll("[data-open-mcp]").forEach((btn) => btn.addEventListener("click", () => {
+  selectMcpClient("desktop");
+  if (wasmPlayer) wasmPlayer.pause();
+  mcpDialog.showModal();
+}));
 document.getElementById("mcp-close").addEventListener("click", () => mcpDialog.close());
 mcpDialog.addEventListener("click", (e) => { if (e.target === mcpDialog) mcpDialog.close(); });
+mcpDialog.addEventListener("close", () => updateWasmPlayback());
 
 function copyText(text, btn) {
   if (!navigator.clipboard) return;
@@ -1091,6 +1097,216 @@ mcpCopy.addEventListener("click", () => copyText(mcpSnippet.textContent, mcpCopy
 document.querySelectorAll("[data-copy-text]").forEach((btn) => btn.addEventListener("click", () => copyText(btn.dataset.copyText, btn)));
 
 /* ============================================================================
+   ACT 3: PLAY MYAKU IN YOUR BROWSER — EMBEDDED PURE-BLOOD 3D WASM STAGE
+   ============================================================================ */
+const wasmSection = document.getElementById("play-wasm");
+const wasmTheatre = document.getElementById("wasm3d-theatre");
+const wasmCanvas = document.getElementById("wasm3d-canvas");
+const wasmStatus = document.getElementById("wasm3d-status");
+const wasmSubline = document.getElementById("wasm3d-subline");
+const wasmActions = document.getElementById("wasm3d-actions");
+const wasmSoundBtn = document.getElementById("wasm3d-sound");
+const wasmAttractPill = document.getElementById("wasm3d-attract-pill");
+const wasmStick = document.getElementById("wasm3d-stick");
+const wasmFault = document.getElementById("wasm3d-fault");
+const wasmTabBtns = Array.from(document.querySelectorAll("#wasm3d-tabs button"));
+
+let wasmPlayer = null;
+let wasmMod = null;
+let wasmInitPromise = null;
+let wasmInView = false;
+let wasmActiveGame = 0;
+let wasmSoundOn = false;
+
+function formatWasmHud(hud) {
+  if (!hud) return ["Pure-Blood 3D physics ready", "phys3 · 60 Hz · zero-import wasm32"];
+  const shortHash = hud.state_hash ? `hash ${hud.state_hash.slice(0, 10)}` : "";
+  if (hud.game_id === 0) {
+    const primary = `${hud.toppled} of ${hud.total_blocks} fell · ${hud.shots} ${hud.shots === 1 ? "shot" : "shots"} · friction ${hud.friction.toFixed(2)}`;
+    const secondary = hud.sweep_summary
+      ? `${hud.sweep_summary} · ${shortHash}`
+      : `Click tower to fire CCD marble · drag to orbit · ${shortHash}`;
+    return [primary, secondary];
+  }
+  if (hud.game_id === 1) {
+    const note = hud.status ? hud.status.charAt(0) + hud.status.slice(1).toLowerCase() : "Roll to the shrine";
+    return [
+      `${hud.collected}/${hud.total_orbs} lanterns · ${hud.elapsed_s.toFixed(1)} s · ${hud.speed_mps.toFixed(1)} m/s`,
+      `${note} · WASD or Arrows to steer · ${shortHash}`
+    ];
+  }
+  return [
+    `${hud.dynamic_count} physics props · next: ${hud.spawn_kind} · light: ${hud.lighting}`,
+    `Click courtyard to toss props · drag to orbit · ${shortHash}`
+  ];
+}
+
+function renderWasmActions(gameId) {
+  if (!wasmMod || !wasmActions) return;
+  const A = wasmMod.ACTION;
+  const specs = {
+    0: [
+      { label: "Fire", action: A.PRIMARY, primary: true, aimCenter: true },
+      { label: "Friction", action: A.TOGGLE_FRICTION },
+      { label: "Agent sweep", action: A.AGENT_SWEEP },
+      { label: "Rebuild", action: A.RESET }
+    ],
+    1: [
+      { label: "Restart", action: A.RESET }
+    ],
+    2: [
+      { label: "Toss", action: A.PRIMARY, primary: true, aimCenter: true },
+      { label: "Item", action: A.CYCLE_KIND },
+      { label: "Light", action: A.CYCLE_LIGHTING },
+      { label: "Reset", action: A.RESET }
+    ]
+  }[gameId] || [];
+
+  wasmActions.innerHTML = "";
+  specs.forEach((spec) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = spec.primary ? "oak-auto-btn wasm-primary-btn" : "oak-expand";
+    btn.textContent = spec.label;
+    btn.addEventListener("click", () => {
+      if (!wasmPlayer) return;
+      if (wasmPlayer.attract) wasmPlayer.setAttractMode(false);
+      if (wasmSoundOn) wasmPlayer.enableAudio();
+      wasmPlayer.triggerAction(spec.action, spec.aimCenter ? { u: 0.5, v: 0.5 } : {});
+    });
+    wasmActions.appendChild(btn);
+  });
+}
+
+function syncWasmTabs(gameId) {
+  wasmActiveGame = gameId;
+  if (wasmTheatre) wasmTheatre.dataset.game = String(gameId);
+  wasmTabBtns.forEach((b) => {
+    b.setAttribute("aria-selected", String(Number(b.dataset.wasmGame) === gameId));
+  });
+  renderWasmActions(gameId);
+}
+
+function updateWasmPlayback() {
+  if (!wasmPlayer) return;
+  const shouldRun = wasmInView && !lightbox.open && !mcpDialog.open;
+  if (shouldRun) wasmPlayer.play();
+  else wasmPlayer.pause();
+}
+
+function initWasm3D(initialGameId = wasmActiveGame) {
+  if (wasmInitPromise) return wasmInitPromise;
+  if (!wasmCanvas) return Promise.resolve(null);
+
+  wasmInitPromise = import("./wasm/myaku-web3d-player.mjs")
+    .then((mod) => {
+      wasmMod = mod;
+      const startAttract = !isScreenshotMode && !prefersReduced;
+      const player = mod.createMyakuWeb3DPlayer(wasmCanvas, {
+        wasmUrl: "wasm/myaku_web3d.wasm",
+        gameId: initialGameId,
+        keyboard: "auto",
+        autoAudio: false,
+        attractMode: startAttract,
+        wakeOnInput: true,
+        maxPixelRatio: 2,
+        onAttractChange: (on) => {
+          if (wasmAttractPill) wasmAttractPill.classList.toggle("is-hidden", !on);
+        },
+        onHudUpdate: (hud) => {
+          const [primary, secondary] = formatWasmHud(hud);
+          if (wasmStatus) wasmStatus.textContent = primary;
+          if (wasmSubline) wasmSubline.textContent = secondary;
+          if (hud.game_id !== wasmActiveGame) syncWasmTabs(hud.game_id);
+        },
+        onFrame: ({ hud }) => {
+          if (hud && hud.tick % 15 === 0) {
+            const [, secondary] = formatWasmHud(hud);
+            if (wasmSubline) wasmSubline.textContent = secondary;
+          }
+        },
+        onError: (err) => {
+          console.error("Myaku WASM3D error:", err);
+          if (wasmFault) {
+            wasmFault.textContent = `3D WebAssembly preview unavailable in this browser: ${err.message || err}`;
+            wasmFault.classList.remove("is-hidden");
+          }
+        }
+      });
+      player.setMuted(true);
+      wasmPlayer = player;
+      if (wasmAttractPill) wasmAttractPill.classList.toggle("is-hidden", !startAttract);
+      syncWasmTabs(initialGameId);
+      window.__MYAKU_WASM3D__ = { player, mod };
+      return player.ready.then(() => {
+        if (wasmInView) player.play();
+        return player;
+      });
+    })
+    .catch((err) => {
+      console.error("Failed to load Myaku WASM3D:", err);
+      if (wasmFault) {
+        wasmFault.textContent = `Could not load 3D WebAssembly preview (${err.message || err}).`;
+        wasmFault.classList.remove("is-hidden");
+      }
+      return null;
+    });
+
+  return wasmInitPromise;
+}
+
+wasmTabBtns.forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const id = Number(btn.dataset.wasmGame) || 0;
+    syncWasmTabs(id);
+    initWasm3D(id).then((player) => {
+      if (!player) return;
+      player.loadGame(id);
+      if (wasmInView) player.play();
+    });
+  });
+});
+
+if (wasmSoundBtn) {
+  wasmSoundBtn.addEventListener("click", () => {
+    wasmSoundOn = !wasmSoundOn;
+    wasmSoundBtn.setAttribute("aria-pressed", String(wasmSoundOn));
+    wasmSoundBtn.textContent = wasmSoundOn ? "Sound on" : "Sound off";
+    initWasm3D(wasmActiveGame).then((player) => {
+      if (!player) return;
+      player.setMuted(!wasmSoundOn);
+      if (wasmSoundOn) player.enableAudio();
+    });
+  });
+}
+
+if (wasmStick) {
+  const knob = wasmStick.firstElementChild;
+  const steer = (e) => {
+    const box = wasmStick.getBoundingClientRect();
+    const x = ((e.clientX - box.left) / box.width) * 2 - 1;
+    const y = ((e.clientY - box.top) / box.height) * 2 - 1;
+    const k = 1 / Math.max(1, Math.hypot(x, y));
+    knob.style.transform = `translate(${x * k * 34}px, ${y * k * 34}px)`;
+    if (wasmPlayer) {
+      if (wasmPlayer.attract) wasmPlayer.setAttractMode(false);
+      wasmPlayer.setVirtualInput({ moveX: x * k, moveY: -y * k });
+    }
+  };
+  const release = () => {
+    knob.style.transform = "";
+    if (wasmPlayer) wasmPlayer.setVirtualInput({});
+  };
+  wasmStick.addEventListener("pointerdown", (e) => {
+    wasmStick.setPointerCapture(e.pointerId);
+    steer(e);
+  });
+  wasmStick.addEventListener("pointermove", (e) => { if (wasmStick.hasPointerCapture(e.pointerId)) steer(e); });
+  wasmStick.addEventListener("pointerup", release);
+  wasmStick.addEventListener("pointercancel", release);
+}
+
+/* ============================================================================
    VIEWPORT PLAYBACK HYGIENE, LAZY HYDRATION & BOOT
    ============================================================================ */
 if (!isScreenshotMode && "IntersectionObserver" in window) {
@@ -1100,6 +1316,9 @@ if (!isScreenshotMode && "IntersectionObserver" in window) {
       if (entry.target.id === "worlds") {
         worldsNearViewport = true;
         hydrateVideo(fanVideo);
+        preloadIo.unobserve(entry.target);
+      } else if (entry.target.id === "play-wasm") {
+        initWasm3D(wasmActiveGame);
         preloadIo.unobserve(entry.target);
       } else if (entry.target.id === "agent-stage") {
         demosNearViewport = true;
@@ -1111,10 +1330,17 @@ if (!isScreenshotMode && "IntersectionObserver" in window) {
   }, { rootMargin: "500px 0px" });
 
   preloadIo.observe(document.getElementById("worlds"));
+  if (wasmSection) preloadIo.observe(wasmSection);
   preloadIo.observe(document.getElementById("agent-stage"));
 
   const io = new IntersectionObserver((entries) => {
     entries.forEach((entry) => {
+      if (entry.target.id === "play-wasm") {
+        wasmInView = entry.isIntersecting;
+        if (wasmInView) initWasm3D(wasmActiveGame);
+        updateWasmPlayback();
+        return;
+      }
       if (entry.target.id === "agent-stage") {
         demoInView = entry.isIntersecting;
         if (demoInView) {
@@ -1137,6 +1363,7 @@ if (!isScreenshotMode && "IntersectionObserver" in window) {
     });
   }, { threshold: 0.2 });
 
+  if (wasmSection) io.observe(wasmSection);
   io.observe(document.getElementById("agent-stage"));
   document.querySelectorAll("main video").forEach((v) => {
     if (v.id !== "lighting-video" && v.id !== "demo-video-after" && v.id !== "demo-video-before" && !v.closest(".cap-tile")) {
