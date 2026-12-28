@@ -6,7 +6,7 @@ The [controller test](field_controller_tests.blood) runs an input tape through a
 ## Bind the world
 
 1. Spawn the dynamic rider on layer 2. Put hookable solids on layer 1.
-2. At the structural barrier, call `toys.FieldBody3D.bind(scene,id,catalog,fixed_rotation)` for each participant. Pass the original spawn flag. Keep the returned values in entity slot order. Rebind after a shape, material, or catalog change.
+2. At the structural barrier, call `toys.FieldBody3D.bind(scene,id,catalog)` for each participant. Keep the returned values in entity slot order. Rebind after a shape, material, or catalog change.
 3. Use one `toys.FieldController3D {}` per rider and portal pair. Keep that value across ticks.
 4. Place the openings in clear space. Build the surrounding wall from separate colliders. A gate cannot cut a hole through an existing solid.
 
