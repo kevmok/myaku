@@ -4,7 +4,7 @@
 # 2. Verifies REAL emitted LLVM IR for apps/player (covering phys2/phys3/engine code) plus
 #    a strict IEEE-754 canary has non-empty shards, zero fast-math attributes/instruction flags,
 #    zero llvm.fmuladd contractions, and zero llvm.fma contractions outside stdlib's explicit wrapper.
-# 3. Verifies physics/char packages contain zero wall-clock, Map/Set, or explicit fma calls.
+# 3. Verifies simulation packages contain zero wall-clock, Map/Set, or explicit fma calls.
 set -euo pipefail
 export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$HOME/.local/bin:$PATH"
 export LC_ALL=C
@@ -145,11 +145,11 @@ BLOOD
 fi
 
 # Verify no Map/Set imports, explicit fma calls, or wall-clock calls slipped into sim packages.
-echo "[audit] scanning pkg/phys2, pkg/phys3, pkg/char for wall-clock/Map/Set/explicit fma"
-if grep -rnE 'std\.f32\.fma|std\.f64\.fma|Instant\.|now_ns|HashMap|HashSet|BTreeMap|BTreeSet|Map\.new|Set\.new|\bMap<|\bSet<' "$root/pkg/phys2" "$root/pkg/phys3" "$root/pkg/char" \
-    --exclude='*_tests.blood' 2>/dev/null; then
-    echo "[audit] FAIL: forbidden nondeterministic primitive found in physics/char package" >&2
+echo "[audit] scanning pkg/phys2, pkg/phys3, pkg/char, pkg/destruct, pkg/toys for wall-clock/Map/Set/explicit fma"
+if grep -rnE --include='*.blood' --exclude='*_tests.blood' 'std\.f32\.fma|std\.f64\.fma|Instant\.|now_ns|HashMap|HashSet|BTreeMap|BTreeSet|Map\.new|Set\.new|\bMap<|\bSet<' \
+    "$root/pkg/phys2" "$root/pkg/phys3" "$root/pkg/char" "$root/pkg/destruct" "$root/pkg/toys"; then
+    echo "[audit] FAIL: forbidden nondeterministic primitive found in simulation package" >&2
     exit 1
 fi
-echo "[audit] ok: 0 forbidden primitives in pkg/phys2, pkg/phys3, pkg/char"
+echo "[audit] ok: 0 forbidden primitives in pkg/phys2, pkg/phys3, pkg/char, pkg/destruct, pkg/toys"
 echo "[audit] PASS: determinism audit clean"
