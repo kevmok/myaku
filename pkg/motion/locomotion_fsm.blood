@@ -1,0 +1,771 @@
+// Unified Hybrid Locomotion HFSM bridge: connects `myaku_fsm` (data-oriented clz-LCA HFSM
+// with anti-chatter dwell/cooldown, Forced airborne/landing interrupts, audit, and Mermaid export)
+// to `MotionMachine.transition_synced_scratch` (phase-synced Inertial / DeadBlend transitions)
+// and support-aware `SlopeFootIkState`. Pure Blood, zero heap allocations on warmed ticks.
+namespace myaku_motion
+
+/// Canonical state IDs inside a `LocomotionFsm` definition.
+@derive(Copy, Eq, Show)
+pub struct LocomotionStates {
+    pub root: u32
+    pub grounded: u32
+    pub airborne: u32
+    pub idle: u32
+    pub start: u32
+    pub walk: u32
+    pub jog_run: u32
+    pub sprint: u32
+    pub pivot: u32
+    pub stop: u32
+    pub jump: u32
+    pub fall: u32
+    pub land: u32
+}
+
+/// High-level semantic locomotion leaf.
+@derive(Copy, Eq, Hash, Show)
+pub enum LocomotionLeaf {
+    Idle
+    Start
+    Walk
+    JogRun
+    Sprint
+    Pivot
+    Stop
+    Jump
+    Fall
+    Land
+}
+
+/// Pose generation backend driven by the same `LocomotionFsm`.
+@derive(Copy, Eq, Show)
+pub enum LocomotionBackend {
+    /// Evaluates baked skeletal clips through `MotionMachine` with phase-synced transitions.
+    BakedClips
+    /// Leaves pose synthesis to an external procedural controller (e.g. `GaitController`),
+    /// while keeping identical FSM state, phase-landmark guards, events, and rollback hashes.
+    ProceduralExternal
+}
+
+// Parameter indices in `Definition.param_names`.
+pub const LOCO_PARAM_SPEED: u16 = 0
+pub const LOCO_PARAM_INPUT_MAG: u16 = 1
+pub const LOCO_PARAM_TURN_ANGLE: u16 = 2
+pub const LOCO_PARAM_VERTICAL_VEL: u16 = 3
+pub const LOCO_PARAM_GROUNDED: u16 = 4
+pub const LOCO_PARAM_SPRINT_INTENT: u16 = 5
+
+// Discrete event IDs consumed by `LocomotionFsm`.
+pub const LOCO_EV_JUMP: u16 = 1
+pub const LOCO_EV_FALL: u16 = 2
+pub const LOCO_EV_LAND: u16 = 3
+pub const LOCO_EV_PIVOT: u16 = 4
+
+// Named guard bit positions in `myaku_fsm.StepInput.named_guards_mask`.
+pub const LOCO_GUARD_LEFT_PLANT: u8 = 0
+pub const LOCO_GUARD_RIGHT_PLANT: u8 = 1
+pub const LOCO_GUARD_LEFT_LIFT: u8 = 2
+pub const LOCO_GUARD_RIGHT_LIFT: u8 = 3
+pub const LOCO_GUARD_SPRINT_HELD: u8 = 4
+pub const LOCO_GUARD_GROUNDED: u8 = 5
+pub const LOCO_GUARD_AIRBORNE: u8 = 6
+pub const LOCO_GUARD_PIVOT_REQUEST: u8 = 7
+
+// Canonical `MotionStateKind.Custom` IDs for leaves outside `{Idle, Walk, Run, Jump}`.
+pub const LOCO_MOTION_START_ID: u32 = 10
+pub const LOCO_MOTION_SPRINT_ID: u32 = 11
+pub const LOCO_MOTION_PIVOT_ID: u32 = 12
+pub const LOCO_MOTION_STOP_ID: u32 = 13
+pub const LOCO_MOTION_FALL_ID: u32 = 14
+pub const LOCO_MOTION_LAND_ID: u32 = 15
+
+/// Maps a semantic locomotion leaf to its canonical `MotionStateKind`.
+pub fn LocomotionLeaf.to_motion_state(leaf: LocomotionLeaf) -> MotionStateKind {
+    match leaf {
+        .Idle => .Idle
+        .Start => .Custom { id: LOCO_MOTION_START_ID }
+        .Walk => .Walk
+        .JogRun => .Run
+        .Sprint => .Custom { id: LOCO_MOTION_SPRINT_ID }
+        .Pivot => .Custom { id: LOCO_MOTION_PIVOT_ID }
+        .Stop => .Custom { id: LOCO_MOTION_STOP_ID }
+        .Jump => .Jump
+        .Fall => .Custom { id: LOCO_MOTION_FALL_ID }
+        .Land => .Custom { id: LOCO_MOTION_LAND_ID }
+    }
+}
+
+/// True when transitioning between two leaves should preserve the normalized gait cycle phase.
+pub fn locomotion_should_phase_sync(from: LocomotionLeaf, to: LocomotionLeaf) -> bool {
+    let from_cycle = from == .Walk || from == .JogRun || from == .Sprint || from == .Start
+    let to_cycle = to == .Walk || to == .JogRun || to == .Sprint
+    from_cycle && to_cycle
+}
+
+/// Thresholds and transition tuning for `LocomotionFsm`.
+@derive(Copy, Eq)
+pub struct LocomotionConfig {
+    pub input_deadzone: f32 = 0.15
+    pub stop_input_threshold: f32 = 0.10
+    pub idle_speed_mps: f32 = 0.12
+    pub walk_enter_speed_mps: f32 = 0.35
+    pub jog_enter_speed_mps: f32 = 2.05
+    pub jog_exit_speed_mps: f32 = 1.75
+    pub sprint_enter_speed_mps: f32 = 4.20
+    pub sprint_exit_speed_mps: f32 = 3.70
+    pub pivot_angle_rad: f32 = 2.094395
+    pub pivot_min_speed_mps: f32 = 0.50
+    pub walk_ref_speed_mps: f32 = 1.40
+    pub jog_ref_speed_mps: f32 = 3.20
+    pub sprint_ref_speed_mps: f32 = 5.40
+    pub transition_duration_s: f32 = 0.18
+    pub transition_mode: TransitionMode = .DeadBlend
+    pub walk_jog_dwell_ticks: u32 = 4
+    pub sprint_dwell_ticks: u32 = 6
+    pub cooldown_ticks: u32 = 4
+    pub pivot_cooldown_ticks: u32 = 8
+    pub start_duration_ticks: u32 = 18
+    pub pivot_duration_ticks: u32 = 16
+    pub stop_duration_ticks: u32 = 16
+    pub jump_duration_ticks: u32 = 24
+    pub land_duration_ticks: u32 = 12
+    pub use_marker_intent_only: bool = true
+    pub enable_foot_ik: bool = true
+    pub foot_id_left: u8 = 0
+    pub foot_id_right: u8 = 1
+}
+
+/// Built, audited locomotion HFSM definition plus typed state handles.
+pub struct LocomotionFsm {
+    pub def: myaku_fsm.Definition
+    pub states: LocomotionStates
+    pub config: LocomotionConfig
+}
+
+priv fn clause(param: u16, op: myaku_fsm.GuardOp, threshold: f32) -> myaku_fsm.Clause {
+    myaku_fsm.Clause { param, op, threshold }
+}
+
+/// Builds the canonical hierarchical locomotion state machine:
+/// `Locomotion { Grounded { Idle, Start, Walk, JogRun, Sprint, Pivot, Stop }, Airborne { Jump, Fall, Land } }`.
+pub fn LocomotionFsm.build(config: LocomotionConfig) -> LocomotionFsm fails { myaku_fsm.FsmError } {
+    let b = myaku_fsm.DefinitionBuilder.new()
+
+    // Declared read resources for `world.Schedule.lint`.
+    b.add_read("locomotion.input")
+    b.add_read("motion.phase_markers")
+
+    // Parameters matching `LOCO_PARAM_*`.
+    let _ = b.add_param("speed")
+    let _ = b.add_param("input_mag")
+    let _ = b.add_param("turn_angle_rad")
+    let _ = b.add_param("vertical_vel")
+    let _ = b.add_param("grounded")
+    let _ = b.add_param("sprint_intent")
+
+    // Hierarchy.
+    let root = b.add_state(myaku_fsm.StateSpec { name: "Locomotion", parent: myaku_fsm.NO_STATE, kind: .Compound })
+    let grounded = b.add_state(myaku_fsm.StateSpec { name: "Grounded", parent: root, kind: .Compound })
+    let airborne = b.add_state(myaku_fsm.StateSpec { name: "Airborne", parent: root, kind: .Compound })
+
+    let idle = b.add_state(myaku_fsm.StateSpec { name: "Idle", parent: grounded, kind: .Leaf })
+    let start = b.add_state(myaku_fsm.StateSpec { name: "Start", parent: grounded, kind: .Leaf, duration_ticks: config.start_duration_ticks })
+    let walk = b.add_state(myaku_fsm.StateSpec { name: "Walk", parent: grounded, kind: .Leaf })
+    let jog_run = b.add_state(myaku_fsm.StateSpec { name: "JogRun", parent: grounded, kind: .Leaf })
+    let sprint = b.add_state(myaku_fsm.StateSpec { name: "Sprint", parent: grounded, kind: .Leaf })
+    let pivot = b.add_state(myaku_fsm.StateSpec { name: "Pivot", parent: grounded, kind: .Leaf, duration_ticks: config.pivot_duration_ticks })
+    let stop = b.add_state(myaku_fsm.StateSpec { name: "Stop", parent: grounded, kind: .Leaf, duration_ticks: config.stop_duration_ticks })
+
+    let jump = b.add_state(myaku_fsm.StateSpec { name: "Jump", parent: airborne, kind: .Leaf, duration_ticks: config.jump_duration_ticks })
+    let fall = b.add_state(myaku_fsm.StateSpec { name: "Fall", parent: airborne, kind: .Leaf })
+    let land = b.add_state(myaku_fsm.StateSpec { name: "Land", parent: airborne, kind: .Leaf, duration_ticks: config.land_duration_ticks })
+
+    b.root = root
+    b.set_initial(root, grounded)
+    b.set_initial(grounded, idle)
+    b.set_initial(airborne, jump)
+
+    let g_grounded = clause(LOCO_PARAM_GROUNDED, .Ge, 0.5)
+    let g_idle_start = b.add_guard_clauses([g_grounded, clause(LOCO_PARAM_INPUT_MAG, .Ge, config.input_deadzone)])
+    let g_walk_enter = b.add_guard_clauses([g_grounded, clause(LOCO_PARAM_SPEED, .Ge, config.walk_enter_speed_mps)])
+    let g_stop_input = b.add_guard_clauses([g_grounded, clause(LOCO_PARAM_INPUT_MAG, .Lt, config.stop_input_threshold)])
+    let g_walk_stop = b.add_guard_clauses([g_grounded, clause(LOCO_PARAM_INPUT_MAG, .Lt, config.stop_input_threshold), clause(LOCO_PARAM_SPEED, .Lt, 0.80)])
+    let g_idle_settle = b.add_guard_clauses([g_grounded, clause(LOCO_PARAM_INPUT_MAG, .Lt, config.stop_input_threshold), clause(LOCO_PARAM_SPEED, .Lt, config.idle_speed_mps)])
+    let g_jog_enter = b.add_guard_clauses([g_grounded, clause(LOCO_PARAM_SPEED, .Ge, config.jog_enter_speed_mps)])
+    let g_jog_exit = b.add_guard_clauses([g_grounded, clause(LOCO_PARAM_SPEED, .Lt, config.jog_exit_speed_mps)])
+    let g_sprint_enter = b.add_guard_clauses([g_grounded, clause(LOCO_PARAM_SPEED, .Ge, config.sprint_enter_speed_mps), clause(LOCO_PARAM_SPRINT_INTENT, .Ge, 0.5)])
+    let g_sprint_no_intent = b.add_guard_clauses([g_grounded, clause(LOCO_PARAM_SPRINT_INTENT, .Lt, 0.5)])
+    let g_sprint_slow = b.add_guard_clauses([g_grounded, clause(LOCO_PARAM_SPEED, .Lt, config.sprint_exit_speed_mps)])
+    let g_pivot_walk = b.add_guard_clauses([g_grounded, clause(LOCO_PARAM_SPEED, .Ge, config.pivot_min_speed_mps)])
+    let g_pivot_jog = b.add_guard_clauses([g_grounded, clause(LOCO_PARAM_SPEED, .Ge, 1.20)])
+    let g_pivot_sprint = b.add_guard_clauses([g_grounded, clause(LOCO_PARAM_SPEED, .Ge, 1.80)])
+    let g_falling = b.add_guard_clauses([clause(LOCO_PARAM_VERTICAL_VEL, .Le, 0.0)])
+
+    let dw = config.walk_jog_dwell_ticks
+    let sp_dw = config.sprint_dwell_ticks
+    let cd = config.cooldown_ticks
+    let p_cd = config.pivot_cooldown_ticks
+
+    // Compound Forced interrupts: distinct Event triggers avoid `fsm.parent_shadowed`.
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: grounded, target: jump, trigger: .Event { kind: LOCO_EV_JUMP }, priority: 90, flags: .Forced
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: grounded, target: fall, trigger: .Event { kind: LOCO_EV_FALL }, priority: 80, flags: .Forced
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: airborne, target: land, trigger: .Event { kind: LOCO_EV_LAND }, priority: 90, flags: .Forced, forget_history: true
+    })
+
+    // Idle
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: idle, target: start, trigger: .Tick, guard: g_idle_start, priority: 20
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: idle, target: walk, trigger: .Tick, guard: g_walk_enter, priority: 10, min_dwell_ticks: 2, cooldown_ticks: 2
+    })
+
+    // Start
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: start, target: walk, trigger: .Tick, guard: g_walk_enter, priority: 20, min_dwell_ticks: 3
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: start, target: walk, trigger: .Done, guard: g_idle_start, priority: 15
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: start, target: stop, trigger: .Tick, guard: g_stop_input, priority: 10, min_dwell_ticks: 2, cooldown_ticks: 2
+    })
+
+    // Walk
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: walk, target: pivot, trigger: .Event { kind: LOCO_EV_PIVOT }, guard: g_pivot_walk, priority: 50, min_dwell_ticks: dw, cooldown_ticks: p_cd
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: walk, target: jog_run, trigger: .Tick, guard: g_jog_enter, priority: 30, min_dwell_ticks: dw, cooldown_ticks: cd
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: walk, target: stop, trigger: .Tick, guard: g_walk_stop, priority: 20, min_dwell_ticks: dw, cooldown_ticks: cd
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: walk, target: idle, trigger: .Tick, guard: g_idle_settle, priority: 10, min_dwell_ticks: dw + 2, cooldown_ticks: cd
+    })
+
+    // JogRun
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: jog_run, target: pivot, trigger: .Event { kind: LOCO_EV_PIVOT }, guard: g_pivot_jog, priority: 50, min_dwell_ticks: dw, cooldown_ticks: p_cd
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: jog_run, target: sprint, trigger: .Tick, guard: g_sprint_enter, priority: 30, min_dwell_ticks: sp_dw, cooldown_ticks: cd
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: jog_run, target: walk, trigger: .Tick, guard: g_jog_exit, priority: 20, min_dwell_ticks: dw, cooldown_ticks: cd
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: jog_run, target: stop, trigger: .Tick, guard: g_stop_input, priority: 10, min_dwell_ticks: dw, cooldown_ticks: cd
+    })
+
+    // Sprint
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: sprint, target: pivot, trigger: .Event { kind: LOCO_EV_PIVOT }, guard: g_pivot_sprint, priority: 50, min_dwell_ticks: dw, cooldown_ticks: p_cd
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: sprint, target: jog_run, trigger: .Tick, guard: g_sprint_no_intent, priority: 30, min_dwell_ticks: sp_dw, cooldown_ticks: cd
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: sprint, target: jog_run, trigger: .Tick, guard: g_sprint_slow, priority: 25, min_dwell_ticks: sp_dw, cooldown_ticks: cd
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: sprint, target: stop, trigger: .Tick, guard: g_stop_input, priority: 10, min_dwell_ticks: dw, cooldown_ticks: cd
+    })
+
+    // Pivot
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: pivot, target: jog_run, trigger: .Done, guard: g_jog_enter, priority: 30
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: pivot, target: walk, trigger: .Done, guard: g_idle_start, priority: 20
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: pivot, target: stop, trigger: .Done, guard: g_stop_input, priority: 10
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: pivot, target: walk, trigger: .Tick, guard: g_walk_enter, priority: 5, min_dwell_ticks: 8, cooldown_ticks: cd
+    })
+
+    // Stop
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: stop, target: idle, trigger: .Tick, guard: g_idle_settle, priority: 30, min_dwell_ticks: 4, cooldown_ticks: 2
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: stop, target: idle, trigger: .Done, guard: g_stop_input, priority: 25
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: stop, target: start, trigger: .Tick, guard: g_idle_start, priority: 20, min_dwell_ticks: 2, cooldown_ticks: 2
+    })
+
+    // Jump
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: jump, target: fall, trigger: .Tick, guard: g_falling, priority: 30, min_dwell_ticks: 2
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: jump, target: fall, trigger: .Done, priority: 10
+    })
+
+    // Land
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: land, target: jog_run, trigger: .Done, guard: g_jog_enter, priority: 30
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: land, target: walk, trigger: .Done, guard: g_idle_start, priority: 20
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: land, target: idle, trigger: .Done, priority: 10
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: land, target: idle, trigger: .Tick, guard: g_stop_input, priority: 8, min_dwell_ticks: 6
+    })
+    let _ = b.add_transition(myaku_fsm.TransitionSpec {
+        source: land, target: walk, trigger: .Tick, guard: g_idle_start, priority: 6, min_dwell_ticks: 6
+    })
+
+    let def = b.build()?
+    LocomotionFsm {
+        def: move def
+        states: LocomotionStates {
+            root, grounded, airborne
+            idle, start, walk, jog_run, sprint, pivot, stop
+            jump, fall, land
+        }
+        config
+    }
+}
+
+/// Static structural audit of the locomotion HFSM definition.
+pub fn LocomotionFsm.audit(fsm: LocomotionFsm) -> Vec<core.EvidenceCheck> {
+    fsm.def.audit()
+}
+
+/// Deterministic Mermaid `stateDiagram-v2` export of the locomotion HFSM.
+pub fn LocomotionFsm.to_mermaid(fsm: LocomotionFsm) -> str {
+    fsm.def.to_mermaid()
+}
+
+/// Converts a state ID in `fsm.states` to its semantic `LocomotionLeaf`.
+pub fn LocomotionFsm.leaf_of(fsm: LocomotionFsm, state_id: u32) -> LocomotionLeaf {
+    let s = fsm.states
+    if state_id == s.idle {
+        .Idle
+    } else if state_id == s.start {
+        .Start
+    } else if state_id == s.walk {
+        .Walk
+    } else if state_id == s.jog_run {
+        .JogRun
+    } else if state_id == s.sprint {
+        .Sprint
+    } else if state_id == s.pivot {
+        .Pivot
+    } else if state_id == s.stop {
+        .Stop
+    } else if state_id == s.jump {
+        .Jump
+    } else if state_id == s.fall {
+        .Fall
+    } else if state_id == s.land {
+        .Land
+    } else {
+        .Idle
+    }
+}
+
+/// Creates default `MotionStateBinding` entries for every locomotion leaf using clip indices
+/// supplied for `[Idle, Start, Walk, JogRun, Sprint, Pivot, Stop, Jump, Fall, Land]`.
+pub fn locomotion_bindings_from_clips(clip_indices: [u64; 10]) -> Vec<MotionStateBinding> {
+    [
+        MotionStateBinding { state: LocomotionLeaf.Idle.to_motion_state(), clip_index: clip_indices[0], looping: true, default_speed: 1.0 }
+        MotionStateBinding { state: LocomotionLeaf.Start.to_motion_state(), clip_index: clip_indices[1], looping: false, default_speed: 1.0 }
+        MotionStateBinding { state: LocomotionLeaf.Walk.to_motion_state(), clip_index: clip_indices[2], looping: true, default_speed: 1.0 }
+        MotionStateBinding { state: LocomotionLeaf.JogRun.to_motion_state(), clip_index: clip_indices[3], looping: true, default_speed: 1.0 }
+        MotionStateBinding { state: LocomotionLeaf.Sprint.to_motion_state(), clip_index: clip_indices[4], looping: true, default_speed: 1.0 }
+        MotionStateBinding { state: LocomotionLeaf.Pivot.to_motion_state(), clip_index: clip_indices[5], looping: false, default_speed: 1.0 }
+        MotionStateBinding { state: LocomotionLeaf.Stop.to_motion_state(), clip_index: clip_indices[6], looping: false, default_speed: 1.0 }
+        MotionStateBinding { state: LocomotionLeaf.Jump.to_motion_state(), clip_index: clip_indices[7], looping: false, default_speed: 1.0 }
+        MotionStateBinding { state: LocomotionLeaf.Fall.to_motion_state(), clip_index: clip_indices[8], looping: true, default_speed: 1.0 }
+        MotionStateBinding { state: LocomotionLeaf.Land.to_motion_state(), clip_index: clip_indices[9], looping: false, default_speed: 1.0 }
+    ]
+}
+
+/// Per-tick input fed to `LocomotionRuntime.step`.
+@derive(Copy, Eq)
+pub struct LocomotionInput {
+    pub speed: f32 = 0.0
+    pub input_mag: f32 = 0.0
+    pub turn_angle_rad: f32 = 0.0
+    pub vertical_vel: f32 = 0.0
+    pub grounded: bool = true
+    pub sprint: bool = false
+    pub jump_pressed: bool = false
+    pub pivot_pressed: bool = false
+    pub task_done: bool = false
+    pub dt_s: f32 = 0.016666668
+    pub root_pos: math.Vec3 = math.Vec3.ZERO
+    pub root_rot: math.Quat = math.Quat.IDENTITY
+    pub left_ground: FootGroundSample = FootGroundSample {}
+    pub right_ground: FootGroundSample = FootGroundSample {}
+}
+
+/// Output of one deterministic `LocomotionRuntime.step`.
+@derive(Eq)
+pub struct LocomotionStepResult {
+    pub leaf: LocomotionLeaf
+    pub prev_leaf: LocomotionLeaf
+    pub leaf_id: u32
+    pub transitioned: bool
+    pub phase_synced: bool
+    pub entry_phase: f32
+    pub phase: f32
+    pub named_guards_mask: u64
+    pub plant_intent: FootPlantIntent
+    pub fsm_hash: u64
+    pub motion_hash: u64
+    pub combined_hash: u64
+    pub ik_report: SlopeIkReport
+}
+
+/// Pre-allocated deterministic runtime uniting `myaku_fsm.Machine`, phase-synced `MotionMachine`,
+/// and support-aware `SlopeFootIkState`.
+pub struct LocomotionRuntime {
+    pub fsm: myaku_fsm.Machine
+    pub machine: MotionMachine
+    pub ik: SlopeFootIkState
+    pub backend: LocomotionBackend
+    pub current_pose: LocalPose
+    pub previous_pose: LocalPose
+    pub solved_pose: LocalPose
+    pub scratch_a: LocalPose
+    pub scratch_b: LocalPose
+    pub events: Vec<myaku_fsm.FsmEvent>
+    pub journal: myaku_fsm.TransitionJournal
+    pub prev_left_planted: bool
+    pub prev_right_planted: bool
+    pub tick: u64
+}
+
+pub fn LocomotionRuntime.new(
+    loco: LocomotionFsm,
+    skel: Skeleton,
+    move bindings: Vec<MotionStateBinding>,
+    backend: LocomotionBackend,
+    journal_capacity: u64 = 32
+) -> LocomotionRuntime {
+    let m = MotionMachine.new(LocomotionLeaf.Idle.to_motion_state(), move bindings)
+    m.prepare_buffers(skel)
+    LocomotionRuntime {
+        fsm: myaku_fsm.Machine.new(loco.def, 6)
+        machine: move m
+        ik: SlopeFootIkState.new(skel)
+        backend
+        current_pose: LocalPose.from_skeleton(skel)
+        previous_pose: LocalPose.from_skeleton(skel)
+        solved_pose: LocalPose.from_skeleton(skel)
+        scratch_a: LocalPose.from_skeleton(skel)
+        scratch_b: LocalPose.from_skeleton(skel)
+        events: Vec.with_capacity<myaku_fsm.FsmEvent>(32)
+        journal: myaku_fsm.TransitionJournal.with_capacity(journal_capacity)
+        prev_left_planted: true
+        prev_right_planted: true
+        tick: 0
+    }
+}
+
+/// Deep copy suitable for bit-exact rollback checkpoints.
+pub fn LocomotionRuntime.clone_checkpoint(rt: LocomotionRuntime) -> LocomotionRuntime {
+    let events: Vec<myaku_fsm.FsmEvent> = Vec.with_capacity<myaku_fsm.FsmEvent>(std.num.max(rt.events.len(), 32))
+    for e in rt.events {
+        events.push(e)
+    }
+    let j_entries: Vec<myaku_fsm.JournalEntry> = Vec.with_capacity<myaku_fsm.JournalEntry>(std.num.max(rt.journal.entries.len(), rt.journal.cap))
+    for e in rt.journal.entries {
+        j_entries.push(e)
+    }
+    let journal = myaku_fsm.TransitionJournal {
+        entries: move j_entries
+        cap: rt.journal.cap
+        head: rt.journal.head
+        len: rt.journal.len
+        total_recorded: rt.journal.total_recorded
+    }
+    LocomotionRuntime {
+        fsm: rt.fsm
+        machine: rt.machine.clone_checkpoint()
+        ik: SlopeFootIkState {
+            pelvis_offset_y: rt.ik.pelvis_offset_y
+            left: rt.ik.left.clone_lock()
+            right: rt.ik.right.clone_lock()
+            left_miss_m: rt.ik.left_miss_m
+            right_miss_m: rt.ik.right_miss_m
+            left_planted: rt.ik.left_planted
+            right_planted: rt.ik.right_planted
+            pelvis_drop_applied: rt.ik.pelvis_drop_applied
+            cumulative_slip_l: rt.ik.cumulative_slip_l
+            cumulative_slip_r: rt.ik.cumulative_slip_r
+            pelvis_smoother: rt.ik.pelvis_smoother
+            palette: rt.ik.palette.clone_palette()
+        }
+        backend: rt.backend
+        current_pose: rt.current_pose.clone_pose()
+        previous_pose: rt.previous_pose.clone_pose()
+        solved_pose: rt.solved_pose.clone_pose()
+        scratch_a: rt.scratch_a.clone_pose()
+        scratch_b: rt.scratch_b.clone_pose()
+        events: move events
+        journal: move journal
+        prev_left_planted: rt.prev_left_planted
+        prev_right_planted: rt.prev_right_planted
+        tick: rt.tick
+    }
+}
+
+priv fn playback_rate_for(leaf: LocomotionLeaf, speed: f32, cfg: LocomotionConfig) -> f32 {
+    let s = if speed.is_finite() && speed > 0.0 { speed } else { 0.0 }
+    match leaf {
+        .Walk => if cfg.walk_ref_speed_mps > 0.0 { clamp_f32(s / cfg.walk_ref_speed_mps, 0.35, 2.0) } else { 1.0 }
+        .JogRun => if cfg.jog_ref_speed_mps > 0.0 { clamp_f32(s / cfg.jog_ref_speed_mps, 0.50, 2.0) } else { 1.0 }
+        .Sprint => if cfg.sprint_ref_speed_mps > 0.0 { clamp_f32(s / cfg.sprint_ref_speed_mps, 0.65, 2.0) } else { 1.0 }
+        _ => 1.0
+    }
+}
+
+priv fn phase_guard_mask(
+    left_planted: bool,
+    right_planted: bool,
+    prev_left_planted: bool,
+    prev_right_planted: bool,
+    input: LocomotionInput,
+    pivot_req: bool
+) -> u64 {
+    let mask: u64 = 0
+    if left_planted {
+        mask = mask | (1u64 << LOCO_GUARD_LEFT_PLANT.to_u64())
+    }
+    if right_planted {
+        mask = mask | (1u64 << LOCO_GUARD_RIGHT_PLANT.to_u64())
+    }
+    if prev_left_planted && !left_planted {
+        mask = mask | (1u64 << LOCO_GUARD_LEFT_LIFT.to_u64())
+    }
+    if prev_right_planted && !right_planted {
+        mask = mask | (1u64 << LOCO_GUARD_RIGHT_LIFT.to_u64())
+    }
+    if input.sprint {
+        mask = mask | (1u64 << LOCO_GUARD_SPRINT_HELD.to_u64())
+    }
+    if input.grounded {
+        mask = mask | (1u64 << LOCO_GUARD_GROUNDED.to_u64())
+    } else {
+        mask = mask | (1u64 << LOCO_GUARD_AIRBORNE.to_u64())
+    }
+    if pivot_req {
+        mask = mask | (1u64 << LOCO_GUARD_PIVOT_REQUEST.to_u64())
+    }
+    mask
+}
+
+/// Combined deterministic FNV-1a hash covering FSM configuration, MotionMachine layer/blend state,
+/// and SlopeFootIkState anchors for bit-exact rollback verification.
+@budget(max_heap_allocs: 0)
+pub fn LocomotionRuntime.state_hash(rt: LocomotionRuntime, loco: LocomotionFsm) -> u64 {
+    let h = myaku_fsm.fnv_u64(myaku_fsm.FNV_OFFSET_BASIS, rt.fsm.state_hash(loco.def.states.len()))
+    h = myaku_fsm.fnv_u64(h, rt.machine.state_hash())
+    h = myaku_fsm.fnv_u64(h, rt.ik.state_hash())
+    myaku_fsm.fnv_u64(h, rt.tick)
+}
+
+/// Executes one deterministic zero-allocation tick:
+/// 1. Evaluates phase-landmark guards from the active clip's foot markers.
+/// 2. Steps `myaku_fsm.Machine` (with `Forced` jump/fall/land interrupts & anti-chatter dwell).
+/// 3. In `.BakedClips` mode, triggers phase-synced `MotionMachine.transition_synced_scratch`,
+///    advances & evaluates into `current_pose` (keeping pre-IK history for `.DeadBlend`),
+///    and applies support-aware `SlopeFootIkState`.
+/// 4. Returns combined rollback `state_hash` and diagnostics.
+@budget(max_heap_allocs: 0)
+pub fn LocomotionRuntime.step(
+    mut rt: LocomotionRuntime,
+    loco: LocomotionFsm,
+    skel: Skeleton,
+    clips: [AnimClip],
+    ik_config: SlopeIkConfig,
+    input: LocomotionInput
+) -> LocomotionStepResult {
+    let prev_id = rt.fsm.leaf()
+    let prev_leaf = loco.leaf_of(prev_id)
+
+    let active_left = prev_leaf == .Idle || prev_leaf == .Stop
+    let active_right = active_left
+    if rt.machine.active_layer.clip_index < clips.len {
+        let clip = clips[rt.machine.active_layer.clip_index]
+        if prev_leaf == .Jump || prev_leaf == .Fall {
+            active_left = false
+            active_right = false
+        } else if prev_leaf != .Idle {
+            active_left = foot_planted_at_phase(clip, loco.config.foot_id_left, rt.machine.phase)
+            active_right = foot_planted_at_phase(clip, loco.config.foot_id_right, rt.machine.phase)
+        }
+    }
+
+    let pivot_req = input.pivot_pressed || input.turn_angle_rad.abs() >= loco.config.pivot_angle_rad
+    let guards_mask = phase_guard_mask(
+        active_left
+        active_right
+        rt.prev_left_planted
+        rt.prev_right_planted
+        input
+        pivot_req
+    )
+
+    let evs: [u16; 8] = [0; 8]
+    let ev_count: u8 = 0
+    let in_grounded = rt.fsm.is_in(loco.states.grounded)
+    let in_airborne = rt.fsm.is_in(loco.states.airborne)
+    let in_land = rt.fsm.is_in(loco.states.land)
+    if input.jump_pressed && in_grounded {
+        evs[ev_count.to_u64()] = LOCO_EV_JUMP
+        ev_count += 1
+    } else if !input.grounded && in_grounded {
+        evs[ev_count.to_u64()] = LOCO_EV_FALL
+        ev_count += 1
+    } else if input.grounded && in_airborne && !in_land {
+        evs[ev_count.to_u64()] = LOCO_EV_LAND
+        ev_count += 1
+    } else if pivot_req && in_grounded && input.speed >= loco.config.pivot_min_speed_mps {
+        evs[ev_count.to_u64()] = LOCO_EV_PIVOT
+        ev_count += 1
+    }
+
+    let params: [f32; 16] = [0.0; 16]
+    params[LOCO_PARAM_SPEED.to_u64()] = if input.speed.is_finite() { input.speed } else { 0.0 }
+    params[LOCO_PARAM_INPUT_MAG.to_u64()] = if input.input_mag.is_finite() { input.input_mag } else { 0.0 }
+    params[LOCO_PARAM_TURN_ANGLE.to_u64()] = if input.turn_angle_rad.is_finite() { input.turn_angle_rad } else { 0.0 }
+    params[LOCO_PARAM_VERTICAL_VEL.to_u64()] = if input.vertical_vel.is_finite() { input.vertical_vel } else { 0.0 }
+    params[LOCO_PARAM_GROUNDED.to_u64()] = if input.grounded { 1.0 } else { 0.0 }
+    params[LOCO_PARAM_SPRINT_INTENT.to_u64()] = if input.sprint { 1.0 } else { 0.0 }
+
+    let step_in = myaku_fsm.StepInput {
+        events: evs
+        event_count: ev_count
+        params
+        named_guards_mask: guards_mask
+        task_done: input.task_done
+        frozen: false
+    }
+
+    rt.events.clear()
+    rt.fsm.step(loco.def, step_in, rt.tick, mut rt.events, mut rt.journal)
+
+    let next_id = rt.fsm.leaf()
+    let next_leaf = loco.leaf_of(next_id)
+    let transitioned = next_id != prev_id
+    let phase_synced = false
+    let entry_phase: f32 = 0.0
+
+    let ik_report = SlopeIkReport {
+        left_foot_world: math.Vec3.ZERO
+        right_foot_world: math.Vec3.ZERO
+        left_normal: math.Vec3.Y
+        right_normal: math.Vec3.Y
+        left_miss_m: 0.0
+        right_miss_m: 0.0
+        left_planted: false
+        right_planted: false
+        pelvis_drop_applied: 0.0
+        left_slip_delta_m: 0.0
+        right_slip_delta_m: 0.0
+        cumulative_slip_l: rt.ik.cumulative_slip_l
+        cumulative_slip_r: rt.ik.cumulative_slip_r
+    }
+    let intent = FootPlantIntent {
+        left: active_left
+        right: active_right
+        use_intent_only: loco.config.use_marker_intent_only
+    }
+
+    if rt.backend == .BakedClips {
+        let dt = if input.dt_s.is_finite() && input.dt_s > 0.0 { input.dt_s } else { 0.0 }
+        if transitioned {
+            phase_synced = locomotion_should_phase_sync(prev_leaf, next_leaf)
+            entry_phase = if phase_synced { rt.machine.phase } else { 0.0 }
+            let _ = rt.machine.transition_synced_scratch(
+                next_leaf.to_motion_state()
+                entry_phase
+                loco.config.transition_duration_s
+                loco.config.transition_mode
+                skel
+                clips
+                rt.previous_pose
+                rt.current_pose
+                dt
+                mut rt.scratch_a
+                mut rt.scratch_b
+            )
+        }
+        rt.machine.set_speed(playback_rate_for(next_leaf, input.speed, loco.config))
+        copy_pose(rt.current_pose, mut rt.previous_pose)
+        rt.machine.advance(clips, dt)
+        rt.machine.evaluate(skel, clips, mut rt.scratch_a, mut rt.scratch_b, mut rt.current_pose)
+        copy_pose(rt.current_pose, mut rt.solved_pose)
+
+        let post_left = next_leaf == .Idle || next_leaf == .Stop
+        let post_right = post_left
+        if rt.machine.active_layer.clip_index < clips.len {
+            let clip = clips[rt.machine.active_layer.clip_index]
+            if next_leaf == .Jump || next_leaf == .Fall {
+                post_left = false
+                post_right = false
+            } else if next_leaf != .Idle {
+                post_left = foot_planted_at_phase(clip, loco.config.foot_id_left, rt.machine.phase)
+                post_right = foot_planted_at_phase(clip, loco.config.foot_id_right, rt.machine.phase)
+            }
+        }
+        intent = FootPlantIntent {
+            left: post_left
+            right: post_right
+            use_intent_only: loco.config.use_marker_intent_only
+        }
+        if loco.config.enable_foot_ik {
+            ik_report = rt.ik.apply(
+                ik_config
+                skel
+                input.root_pos
+                input.root_rot
+                mut rt.solved_pose
+                input.left_ground
+                input.right_ground
+                intent
+                dt
+            )
+        }
+    }
+
+    rt.prev_left_planted = intent.left
+    rt.prev_right_planted = intent.right
+    rt.tick += 1
+
+    let fsm_hash = rt.fsm.state_hash(loco.def.states.len())
+    let motion_hash = rt.machine.state_hash()
+    let combined_hash = rt.state_hash(loco)
+    LocomotionStepResult {
+        leaf: next_leaf
+        prev_leaf
+        leaf_id: next_id
+        transitioned
+        phase_synced
+        entry_phase
+        phase: rt.machine.phase
+        named_guards_mask: guards_mask
+        plant_intent: intent
+        fsm_hash
+        motion_hash
+        combined_hash
+        ik_report
+    }
+}
