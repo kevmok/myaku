@@ -28,6 +28,11 @@ pub struct ActiveVoice {
     pub bus: AudioBus
     pub clip_index: u64
     pub cursor_frame: u64
+    pub playback_rate: f32 = 1.0
+    pub loudness_db: f32 = 0.0
+    priv phase: f64 = 0.0
+    priv filter: OcclusionFilter = OcclusionFilter {}
+    priv hdr: HdrRamp = HdrRamp {}
     pub gain: f32
     pub gain_l: f32
     pub gain_r: f32
@@ -85,6 +90,11 @@ pub struct AudioEngine {
     pub footsteps: FootstepScheduler
     pub dialogue_ducker: DialogueDucker
     pub clock: AudioClock
+    pub environment: EnvironmentMix
+    pub reverb: RoomReverb
+    pub hdr: HdrWindow
+    pub snapshot: SnapshotBlend
+    priv impact_bags: [ShuffleBag8; 5] = material_bags(0x494D_5041_4354, IMPACT_VARIANTS_PER_MATERIAL)
 }
 
 priv fn palette_pitch_hz(slot: u64) -> f32 {
@@ -135,429 +145,153 @@ priv fn soft_limit(x: f32) -> f32 {
     if x < 0.0 { -clamped } else { clamped }
 }
 
-priv fn has_bus_activity(
-    voices: [ActiveVoice],
-    tails: [ActiveVoice],
-    scrapes: [ScrapeChannel],
-    music: MusicTransport,
-    footsteps: FootstepScheduler,
-    bus: AudioBus,
-) -> bool {
-    for i in 0..voices.len() {
-        if voices[i].active && voices[i].bus == bus {
-            return true
-        }
-    }
-    for i in 0..tails.len() {
-        if tails[i].active && tails[i].bus == bus {
-            return true
-        }
-    }
-    if bus == .Sfx {
-        for i in 0..scrapes.len() {
-            if scrapes[i].active {
-                return true
-            }
-        }
-        if footsteps.has_active() {
-            return true
-        }
-    }
-    if bus == .Music && music.has_audio() {
-        return true
-    }
-    false
-}
-
-// Mixes one chunk of a voice that reconciliation cancelled: a linear ramp from its current
-// level to silence, then retirement, so it never cuts off mid-waveform.
-priv fn mix_fading_voice(
-    mut voice: ActiveVoice,
-    bank: [PcmClip],
-    mut sub: [f32],
-    chunk_frames: u64,
-    eff_gain: f32,
-) {
-    if voice.clip_index >= bank.len() {
-        voice = ActiveVoice.idle()
+// Normal voices, reconciliation fades and stolen tails all use the same
+// resampler and filter history. A cancellation continues from the current phase.
+priv fn mix_voice(mut v: ActiveVoice, bank: [PcmClip], mut sub: [f32], frames: u64) {
+    if v.clip_index >= bank.len() || v.cursor_frame >= bank[v.clip_index].frames() {
+        v = ActiveVoice.idle()
         return
     }
-    let clip_frames = bank[voice.clip_index].frames()
-    let cursor = voice.cursor_frame
-    if cursor >= clip_frames {
-        voice = ActiveVoice.idle()
-        return
-    }
-    let fade_left = voice.fade_remaining_frames.to_u64()
-    let to_mix = std.num.min(std.num.min(chunk_frames, clip_frames - cursor), fade_left)
-    if eff_gain > 0.0 {
-        let inv_total = 1.0 / voice.fade_total_frames.to_f32()
-        let gain_l = voice.gain_l
-        let gain_r = voice.gain_r
-        for f in 0..to_mix {
-            let env = (fade_left - f).to_f32() * inv_total
-            let src_base = (cursor + f) * 2
-            let dst_base = f * 2
-            sub[dst_base] = sub[dst_base] + bank[voice.clip_index].samples[src_base] * gain_l * env
-            sub[dst_base + 1] = sub[dst_base + 1] + bank[voice.clip_index].samples[src_base + 1] * gain_r * env
+    let length = bank[v.clip_index].frames()
+    for f in 0..frames {
+        let (l, r) = sample_stereo(bank[v.clip_index], v.cursor_frame, v.phase.to_f32())
+        let (fl, fr) = occluded_sample(mut v.filter, l, r)
+        let env = next_hdr_gain(mut v.hdr)
+        if v.fade_total_frames > 0 {
+            env *= v.fade_remaining_frames.to_f32() / v.fade_total_frames.to_f32()
+            v.fade_remaining_frames -= 1
         }
-    }
-    let next_cursor = cursor + to_mix
-    if to_mix >= fade_left || next_cursor >= clip_frames {
-        voice = ActiveVoice.idle()
-    } else {
-        voice.cursor_frame = next_cursor
-        voice.fade_remaining_frames = (fade_left - to_mix).to_u32()
+        sub[2 * f] += fl * v.gain_l * env
+        sub[2 * f + 1] += fr * v.gain_r * env
+        v.phase += v.playback_rate.to_f64()
+        let step = v.phase.to_u64()
+        v.cursor_frame += step
+        v.phase -= step.to_f64()
+        if v.cursor_frame >= length || (v.fade_total_frames > 0 && v.fade_remaining_frames == 0) {
+            v = ActiveVoice.idle()
+            break
+        }
     }
 }
 
-priv fn mix_bus_sources_into(
-    bus: AudioBus,
-    clips: [PcmClip],
-    impact_clips: [PcmClip],
-    scrape_clips: [PcmClip],
-    mut voices: [ActiveVoice],
-    mut tails: [ActiveVoice],
-    mut scrapes: [ScrapeChannel],
-    mut footsteps: FootstepScheduler,
-    mut sub: [f32],
-    chunk_frames: u64,
-    eff_gain: f32,
+priv fn mix_voices(
+    mut voices: [ActiveVoice], clips: [PcmClip], impacts: [PcmClip], mut sub: [[f32; 512]; 6], frames: u64
 ) {
-    for tail in mut tails {
-        if !tail.active || tail.bus != bus { continue }
-        let tail_bank = if tail.is_impact { impact_clips } else { clips }
-        mix_fading_voice(mut tail, tail_bank, mut sub, chunk_frames, eff_gain)
+    for v in mut voices {
+        if !v.active { continue }
+        let bank = if v.is_impact { impacts } else { clips }
+        let idx = v.bus.index()
+        mix_voice(mut v, bank, mut sub[idx], frames)
     }
+}
 
-    for voice in mut voices {
-        if !voice.active || voice.bus != bus { continue }
-        let bank = if voice.is_impact { impact_clips } else { clips }
-        if voice.clip_index >= bank.len() {
-            voice = ActiveVoice.idle()
-            continue
-        }
-        let clip_frames = bank[voice.clip_index].frames()
-        let cursor = voice.cursor_frame
-        if cursor >= clip_frames {
-            voice = ActiveVoice.idle()
-            continue
-        }
-        let remaining = clip_frames - cursor
-        if voice.fade_total_frames > 0 {
-            mix_fading_voice(mut voice, bank, mut sub, chunk_frames, eff_gain)
-            continue
-        }
-        let to_mix = std.num.min(chunk_frames, remaining)
-        if eff_gain > 0.0 {
-            let gain_l = voice.gain_l
-            let gain_r = voice.gain_r
-            for f in 0..to_mix {
-                let src_base = (cursor + f) * 2
-                let dst_base = f * 2
-                sub[dst_base] = sub[dst_base] + bank[voice.clip_index].samples[src_base] * gain_l
-                sub[dst_base + 1] = sub[dst_base + 1] + bank[voice.clip_index].samples[src_base + 1] * gain_r
-            }
-        }
-        let next_cursor = cursor + to_mix
-        if next_cursor >= clip_frames {
-            voice = ActiveVoice.idle()
+priv fn mix_sources(mut e: AudioEngine, mut sub: [[f32; 512]; 6], frames: u64, mixed: u64) {
+    let music = AudioBus.Music.index()
+    let sfx = AudioBus.Sfx.index()
+    let ambience = AudioBus.Ambience.index()
+    if !e.music.sections.is_empty() {
+        if !e.snapshot.pause_transport && e.music.playing {
+            e.music.mixed_frame = mixed
+            e.music.mix_frames(mut sub[music], frames)
         } else {
-            voice.cursor_frame = next_cursor
+            record_score_span(mut e.music.timeline, mixed, e.music.playhead_frame, false)
         }
+        if e.music.playing { gate_music(mut e.music.gate, e.snapshot.pause_transport, mut sub[music], frames) }
     }
-
-    if bus == .Sfx {
-        for scrape in mut scrapes {
-            if !scrape.active { continue }
-            if scrape.clip_index >= scrape_clips.len() {
-                scrape = ScrapeChannel.idle()
-                continue
-            }
-            let loop_frames = scrape_clips[scrape.clip_index].frames()
-            if loop_frames == 0 {
-                scrape = ScrapeChannel.idle()
-                continue
-            }
-            let cur_l = scrape.current_gain_l
-            let cur_r = scrape.current_gain_r
-            let step_l = cur_l + (scrape.target_gain_l - cur_l) * SCRAPE_SMOOTH_ALPHA
-            let step_r = cur_r + (scrape.target_gain_r - cur_r) * SCRAPE_SMOOTH_ALPHA
-            let cursor = scrape.cursor_frame
-            if eff_gain > 0.0 && chunk_frames > 0 {
-                let inv_chunk = 1.0 / chunk_frames.to_f32()
-                let dl = step_l - cur_l
-                let dr = step_r - cur_r
-                for f in 0..chunk_frames {
-                    let frame_idx = (cursor + f) % loop_frames
-                    let src_base = frame_idx * 2
-                    let dst_base = f * 2
-                    let t = (f + 1).to_f32() * inv_chunk
-                    let gl = cur_l + dl * t
-                    let gr = cur_r + dr * t
-                    sub[dst_base] = sub[dst_base] + scrape_clips[scrape.clip_index].samples[src_base] * gl
-                    sub[dst_base + 1] = sub[dst_base + 1] + scrape_clips[scrape.clip_index].samples[src_base + 1] * gr
-                }
-            }
-            scrape.cursor_frame = (cursor + chunk_frames) % loop_frames
-            if scrape.target_gain_l == 0.0
-                && scrape.target_gain_r == 0.0
-                && step_l < SCRAPE_STOP_EPS
-                && step_r < SCRAPE_STOP_EPS
-            {
-                scrape = ScrapeChannel.idle()
-            } else {
-                scrape.current_gain_l = step_l
-                scrape.current_gain_r = step_r
-            }
-        }
-        if footsteps.has_active() {
-            let chunk_samples = chunk_frames * STEREO_CHANNELS.to_u64()
-            let fs_buf: [f32; 512] = [0.0; 512]
-            footsteps.mix_frames_add(mut fs_buf, chunk_frames)
-            if eff_gain > 0.0 {
-                for s in 0..chunk_samples {
-                    sub[s] = sub[s] + fs_buf[s]
-                }
-            }
-        }
+    if e.environment.active() { e.environment.mix_frames_add(mut sub[ambience], frames) }
+    for s in mut e.scrapes {
+        if s.active { mix_scrape(mut s, e.scrape_clips, mut sub[sfx], frames) }
     }
-}
-
-priv fn flush_bus_to_out(
-    bus: AudioBus,
-    sub: [f32],
-    mut out: [f32],
-    mut buses: BusGraph,
-    out_base: u64,
-    chunk_frames: u64,
-    gain: f32,
-) {
-    if gain <= 0.0 {
-        return
-    }
-    let bus_peak_l: f32 = 0.0
-    let bus_peak_r: f32 = 0.0
-    for f in 0..chunk_frames {
-        let s_base = f * 2
-        let l = sub[s_base] * gain
-        let r = sub[s_base + 1] * gain
-        let sl = if std.f32.is_finite(l) { l } else { 0.0 }
-        let sr = if std.f32.is_finite(r) { r } else { 0.0 }
-        out[out_base + s_base] = out[out_base + s_base] + sl
-        out[out_base + s_base + 1] = out[out_base + s_base + 1] + sr
-        let al = std.f32.abs(sl)
-        let ar = std.f32.abs(sr)
-        if al > bus_peak_l { bus_peak_l = al }
-        if ar > bus_peak_r { bus_peak_r = ar }
-    }
-    if bus != .Master {
-        buses.record_meter(bus, bus_peak_l, bus_peak_r)
-    }
-}
-
-priv fn mix_block(
-    clips: [PcmClip],
-    impact_clips: [PcmClip],
-    scrape_clips: [PcmClip],
-    mut voices: [ActiveVoice],
-    mut tails: [ActiveVoice],
-    mut scrapes: [ScrapeChannel],
-    mut music: MusicTransport,
-    mut footsteps: FootstepScheduler,
-    mut dialogue_ducker: DialogueDucker,
-    mut buses: BusGraph,
-    muted: bool,
-    mut out: [f32],
-) {
-    let frames = out.len() / STEREO_CHANNELS.to_u64()
-    for sample in mut out {
-        sample = 0.0
-    }
-    buses.reset_meters()
-
-    let music_active = music.has_audio()
-    let has_dlg = has_bus_activity(voices, tails, scrapes, music, footsteps, .Dialogue)
-    let use_adaptive = music_active || has_dlg || dialogue_ducker.is_engaged()
-
-    let sub: [f32; 512] = [0.0; 512]
-    let sub_dlg: [f32; 512] = [0.0; 512]
-    let sub_mus: [f32; 512] = [0.0; 512]
-    let sub_amb: [f32; 512] = [0.0; 512]
-    let sub_mus_gen: [f32; 512] = [0.0; 512]
-
-    let chunk_offset: u64 = 0
-    while chunk_offset < frames {
-        let chunk_frames = std.num.min(BLOCK_FRAMES.to_u64(), frames - chunk_offset)
-        let chunk_samples = chunk_frames * STEREO_CHANNELS.to_u64()
-        let out_base = chunk_offset * STEREO_CHANNELS.to_u64()
-
-        if !use_adaptive {
-            for bus_idx in 0..AUDIO_BUS_COUNT {
-                let bus = AudioBus.from_index(bus_idx)
-                if !has_bus_activity(voices, tails, scrapes, music, footsteps, bus) {
-                    continue
-                }
-                for s in 0..chunk_samples {
-                    sub[s] = 0.0
-                }
-                let eff_gain = if muted { 0.0 } else { buses.effective_gain(bus) }
-                mix_bus_sources_into(
-                    bus,
-                    clips,
-                    impact_clips,
-                    scrape_clips,
-                    mut voices,
-                    mut tails,
-                    mut scrapes,
-                    mut footsteps,
-                    mut sub,
-                    chunk_frames,
-                    eff_gain,
-                )
-                flush_bus_to_out(bus, sub, mut out, mut buses, out_base, chunk_frames, eff_gain)
-            }
-        } else {
-            for s in 0..chunk_samples {
-                sub_dlg[s] = 0.0
-                sub_mus[s] = 0.0
-                sub_amb[s] = 0.0
-            }
-
-            // 1. Dialogue (sidechain key, never ducked).
-            let eff_dlg = if muted { 0.0 } else { buses.effective_gain(.Dialogue) }
-            if has_bus_activity(voices, tails, scrapes, music, footsteps, .Dialogue) {
-                mix_bus_sources_into(
-                    .Dialogue,
-                    clips,
-                    impact_clips,
-                    scrape_clips,
-                    mut voices,
-                    mut tails,
-                    mut scrapes,
-                    mut footsteps,
-                    mut sub_dlg,
-                    chunk_frames,
-                    eff_dlg,
-                )
-                for s in 0..chunk_samples {
-                    sub_dlg[s] = sub_dlg[s] * eff_dlg
-                }
-                flush_bus_to_out(.Dialogue, sub_dlg, mut out, mut buses, out_base, chunk_frames, 1.0)
-            }
-
-            // 2. Music (voices + MusicTransport, ducked by Dialogue).
-            let eff_mus = if muted { 0.0 } else { buses.effective_gain(.Music) }
-            mix_bus_sources_into(
-                .Music,
-                clips,
-                impact_clips,
-                scrape_clips,
-                mut voices,
-                mut tails,
-                mut scrapes,
-                mut footsteps,
-                mut sub_mus,
-                chunk_frames,
-                eff_mus,
-            )
-            if music_active {
-                music.mix_frames(mut sub_mus_gen, chunk_frames)
-                if eff_mus > 0.0 {
-                    for s in 0..chunk_samples {
-                        sub_mus[s] = sub_mus[s] + sub_mus_gen[s]
-                    }
-                }
-            }
-            if eff_mus > 0.0 {
-                for s in 0..chunk_samples {
-                    sub_mus[s] = sub_mus[s] * eff_mus
-                }
-            } else {
-                for s in 0..chunk_samples {
-                    sub_mus[s] = 0.0
-                }
-            }
-
-            // 3. Ambience (ducked by Dialogue).
-            let eff_amb = if muted { 0.0 } else { buses.effective_gain(.Ambience) }
-            if has_bus_activity(voices, tails, scrapes, music, footsteps, .Ambience) {
-                mix_bus_sources_into(
-                    .Ambience,
-                    clips,
-                    impact_clips,
-                    scrape_clips,
-                    mut voices,
-                    mut tails,
-                    mut scrapes,
-                    mut footsteps,
-                    mut sub_amb,
-                    chunk_frames,
-                    eff_amb,
-                )
-                for s in 0..chunk_samples {
-                    sub_amb[s] = sub_amb[s] * eff_amb
-                }
-            }
-
-            // Apply single sidechain ducker pass to Music & Ambience only.
-            dialogue_ducker.duck_two_buses_frames(
-                sub_dlg,
-                mut sub_mus,
-                mut sub_amb,
-                chunk_frames,
-            )
-            flush_bus_to_out(.Music, sub_mus, mut out, mut buses, out_base, chunk_frames, 1.0)
-            flush_bus_to_out(.Ambience, sub_amb, mut out, mut buses, out_base, chunk_frames, 1.0)
-
-            // 4. Master, Sfx, and Ui (never ducked by Dialogue).
-            for bus_idx in 0..AUDIO_BUS_COUNT {
-                let bus = AudioBus.from_index(bus_idx)
-                if bus == .Dialogue || bus == .Music || bus == .Ambience {
-                    continue
-                }
-                if !has_bus_activity(voices, tails, scrapes, music, footsteps, bus) {
-                    continue
-                }
-                for s in 0..chunk_samples {
-                    sub[s] = 0.0
-                }
-                let eff_gain = if muted { 0.0 } else { buses.effective_gain(bus) }
-                mix_bus_sources_into(
-                    bus,
-                    clips,
-                    impact_clips,
-                    scrape_clips,
-                    mut voices,
-                    mut tails,
-                    mut scrapes,
-                    mut footsteps,
-                    mut sub,
-                    chunk_frames,
-                    eff_gain,
-                )
-                flush_bus_to_out(bus, sub, mut out, mut buses, out_base, chunk_frames, eff_gain)
-            }
-        }
-
-        chunk_offset += chunk_frames
-    }
-
-    if !muted {
-        let master_peak_l: f32 = 0.0
-        let master_peak_r: f32 = 0.0
+    if e.footsteps.has_active() { e.footsteps.mix_frames_add(mut sub[sfx], frames) }
+    // Beds share the reference level. Add individually weighted voices afterwards.
+    if e.hdr.bed.remaining > 0 || e.hdr.bed.value != 1.0 {
+        let beds: [u64; 3] = [music, sfx, ambience]
         for f in 0..frames {
-            let base = f * 2
-            let l = soft_limit(out[base])
-            let r = soft_limit(out[base + 1])
-            out[base] = l
-            out[base + 1] = r
-            let al = std.f32.abs(l)
-            let ar = std.f32.abs(r)
-            if al > master_peak_l { master_peak_l = al }
-            if ar > master_peak_r { master_peak_r = ar }
+            let gain = next_hdr_gain(mut e.hdr.bed)
+            for idx in beds {
+                sub[idx][2 * f] *= gain
+                sub[idx][2 * f + 1] *= gain
+            }
         }
-        buses.record_meter(.Master, master_peak_l, master_peak_r)
+    }
+    mix_voices(mut e.fade_tails, e.clips, e.impact_clips, mut sub, frames)
+    mix_voices(mut e.voices, e.clips, e.impact_clips, mut sub, frames)
+}
+
+priv fn meter_frame(mut meter: BusMeter, l: f32, r: f32) {
+    meter.peak_l = std.f32.max(meter.peak_l, l.abs())
+    meter.peak_r = std.f32.max(meter.peak_r, r.abs())
+}
+
+priv fn mix_outputs(mut e: AudioEngine, sub: [[f32; 512]; 6], mut out: [f32], base: u64, frames: u64) {
+    let master = if e.muted { 0.0 } else { e.buses.effective_gain(.Master) }
+    let gains: [f32; 6] = [1.0; 6]
+    for i in 1..AUDIO_BUS_COUNT {
+        let cfg = e.buses.configs[i]
+        gains[i] = if cfg.muted { 0.0 } else { clamp_bus_gain(cfg.gain) }
+    }
+    let music = AudioBus.Music.index()
+    let dialogue = AudioBus.Dialogue.index()
+    let ambience = AudioBus.Ambience.index()
+    let sfx = AudioBus.Sfx.index()
+    for f in 0..frames {
+        let i = f * 2
+        e.snapshot.advance(1)
+        let key = gains[dialogue] * master
+        let duck = e.dialogue_ducker.process_sample(sub[dialogue][i] * key, sub[dialogue][i + 1] * key)
+        let sum_l = sub[0][i]
+        let sum_r = sub[0][i + 1]
+        let send: f32 = 0.0
+        for b in 1..AUDIO_BUS_COUNT {
+            let l = sub[b][i]
+            let r = sub[b][i + 1]
+            if b == music || b == ambience || b == sfx {
+                let (fl, fr) = apply_snapshot(mut e.snapshot.buses[b], l, r)
+                l = fl
+                r = fr
+            }
+            let gain = if b == music || b == ambience { gains[b] * duck } else { gains[b] }
+            l *= gain
+            r *= gain
+            if b == sfx || b == ambience {
+                send += (l + r) * 0.5 * e.snapshot.buses[b].current.reverb_send
+            }
+            sum_l += l
+            sum_r += r
+            meter_frame(mut e.buses.meters[b], l * master, r * master)
+        }
+        if e.reverb.active() {
+            let (wet_l, wet_r) = e.reverb.process(send)
+            if gains[sfx] > 0.0 || gains[ambience] > 0.0 {
+                sum_l += wet_l * e.snapshot.room_level
+                sum_r += wet_r * e.snapshot.room_level
+            }
+        }
+        let left = soft_limit(sum_l * master)
+        let right = soft_limit(sum_r * master)
+        out[base + i] = left
+        out[base + i + 1] = right
+        meter_frame(mut e.buses.meters[0], left, right)
+    }
+}
+
+// Use one signal path for the stream producer and arbitrary offline block sizes.
+// The HDR control period continues across API calls, including one-frame renders.
+@budget(max_heap_allocs: 0)
+priv fn mix_block(mut e: AudioEngine, mut out: [f32]) {
+    let total = out.len() / 2
+    if out.len() % 2 != 0 { out[out.len() - 1] = 0.0 }
+    e.buses.reset_meters()
+    let offset: u64 = 0
+    while offset < total {
+        if e.hdr.dirty || e.hdr.elapsed == BLOCK_FRAMES.to_u64() { refresh_window(mut e) }
+        let frames = std.num.min(BLOCK_FRAMES.to_u64() - e.hdr.elapsed, total - offset)
+        let sub: [[f32; 512]; 6] = [[0.0; 512]; 6]
+        let mixed = e.clock.mixed_frames + offset
+        mix_sources(mut e, mut sub, frames, mixed)
+        mix_outputs(mut e, sub, mut out, offset * 2, frames)
+        offset += frames
+        e.hdr.elapsed += frames
     }
 }
 
@@ -603,6 +337,10 @@ pub fn AudioEngine.new(sample_rate: u32) -> AudioEngine {
         footsteps: FootstepScheduler.empty(sr)
         dialogue_ducker: DialogueDucker.default(sr)
         clock: AudioClock.new(sr, STEREO_CHANNELS)
+        environment: EnvironmentMix.new(sr, 0)
+        reverb: RoomReverb.new(sr)
+        hdr: HdrWindow.new(sr, HdrConfig {})
+        snapshot: SnapshotBlend.new(sr)
     }
 }
 
@@ -645,10 +383,12 @@ pub fn AudioEngine.active_scrape_count(eng: AudioEngine) -> u64 {
 
 pub fn AudioEngine.set_bus_gain(mut eng: AudioEngine, bus: AudioBus, gain: f32) {
     eng.buses.set_gain(bus, gain)
+    eng.hdr.dirty = true
 }
 
 pub fn AudioEngine.set_bus_muted(mut eng: AudioEngine, bus: AudioBus, muted: bool) {
     eng.buses.set_muted(bus, muted)
+    eng.hdr.dirty = true
 }
 
 pub fn AudioEngine.bus_meter(eng: AudioEngine, bus: AudioBus) -> BusMeter {
@@ -699,6 +439,17 @@ pub fn AudioEngine.schedule_footstep(
     pan: f32,
 ) -> Option<FootstepSchedule> {
     eng.footsteps.schedule_footstep(mat, target_in_ms, gain, pan)
+}
+
+/// Confirm the occurrence before advancing a material's shuffle bag. A replay,
+/// invalid gain or missing bank consumes neither a slot nor a variation.
+@budget(max_heap_allocs: 0)
+pub fn AudioEngine.schedule_footstep_event(
+    mut eng: AudioEngine, key: OccurrenceKey, mat: SurfaceMaterial, target_in_ms: f32, gain: f32, pan: f32
+) -> Option<FootstepSchedule> {
+    if !eng.footsteps.is_initialized() || clamp_gain(gain) <= 0.0 { return .None }
+    if eng.reconcile_ledger.record_confirmed(key) != .PlayNew { return .None }
+    schedule_seeded_step(mut eng.footsteps, mat, target_in_ms, gain, pan, occurrence_seed(key))
 }
 
 /// Returns the current linear attenuation applied by the dialogue sidechain ducker in `(0.0, 1.0]`.
@@ -808,11 +559,14 @@ priv fn trigger_voice_seq(
     }
     let seq = eng.next_voice_seq
     eng.next_voice_seq += 1
+    let loudness_db = if is_impact { eng.impact_clips[clip_index].loudness_db } else { eng.clips[clip_index].loudness_db }
+    if hdr_bus(bus) { eng.hdr.dirty = true }
     eng.voices[target_slot] = ActiveVoice {
         active: true
         is_impact
         bus
         clip_index
+        loudness_db
         cursor_frame: 0
         gain
         gain_l
@@ -832,6 +586,7 @@ priv fn trigger_voice(mut eng: AudioEngine, clip_index: u64, gain: f32) {
 
 priv fn check_and_record_cooldown(
     mut eng: AudioEngine,
+    producer: ProducerKind,
     body_a: u32,
     body_b: u32,
     tick: u64,
@@ -847,11 +602,12 @@ priv fn check_and_record_cooldown(
 
     for i in 0..len {
         let entry = eng.cooldowns[i]
-        if entry.active && entry.pair_lo == pair_lo && entry.pair_hi == pair_hi {
+        if entry.active && entry.producer == producer && entry.pair_lo == pair_lo && entry.pair_hi == pair_hi {
             if tick >= entry.last_tick && tick - entry.last_tick < cooldown {
                 return false
             }
             eng.cooldowns[i] = CooldownEntry {
+                producer
                 active: true
                 pair_lo
                 pair_hi
@@ -862,6 +618,7 @@ priv fn check_and_record_cooldown(
     }
 
     eng.cooldowns[eng.cooldown_write] = CooldownEntry {
+        producer
         active: true
         pair_lo
         pair_hi
@@ -898,6 +655,52 @@ pub fn AudioEngine.trigger_clip_on_bus(
     trigger_voice_raw(mut eng, false, bus, clip_index, safe_gain, gain_l, gain_r)
 }
 
+/// Update a still-playing world voice by its sequence number. A stale handle
+/// cannot affect the next voice that happens to reuse its slot.
+@budget(max_heap_allocs: 0)
+pub fn AudioEngine.set_voice_occlusion(mut eng: AudioEngine, seq: u64, state: OcclusionState) -> bool {
+    for v in mut eng.voices {
+        if v.active && v.started_seq == seq && (v.bus == .Sfx || v.bus == .Ambience) {
+            retarget_occlusion(mut v.filter, state, eng.spec.sample_rate, v.cursor_frame == 0)
+            eng.hdr.dirty = true
+            return true
+        }
+    }
+    false
+}
+
+// Prediction and confirmation both derive jitter from the full occurrence.
+// The network path uses a keyed slot, so unrelated cancelled predictions cannot
+// change the sample chosen for a later authoritative impact.
+priv fn start_varied_impact(
+    mut eng: AudioEngine, key: OccurrenceKey, slot: u64, gain: f32, gain_l: f32, gain_r: f32, occlusion: OcclusionState
+) -> u64 {
+    let jitter = variation(occurrence_seed(key), 110.0, 2.0)
+    let level = clamp_gain(gain * audio.db_to_lin(jitter.gain_db))
+    let scale = if gain > 0.0 { level / gain } else { 0.0 }
+    let seq = trigger_voice_seq(mut eng, true, .Sfx, slot, level, gain_l * scale, gain_r * scale)
+    for v in mut eng.voices {
+        if v.active && v.started_seq == seq {
+            v.playback_rate = jitter.rate
+            retarget_occlusion(mut v.filter, occlusion, eng.spec.sample_rate, true)
+            break
+        }
+    }
+    seq
+}
+
+priv fn start_local_impact(
+    mut eng: AudioEngine, key: OccurrenceKey, mat: SurfaceMaterial, gain: f32, pan: f32, occlusion: OcclusionState
+) -> bool {
+    if eng.voices.is_empty() { return false }
+    let variant = eng.impact_bags[mat.bank_index()].next()
+    let slot = impact_clip_slot(mat, variant.to_u32())
+    let (l, r) = pan_gains(gain, pan)
+    let seq = start_varied_impact(mut eng, key, slot, gain, l, r, occlusion)
+    eng.reconcile_ledger.set_voice_seq(key, seq)
+    seq != 0
+}
+
 /// Handles a physics impact cue with impulse threshold filtering, occurrence-ID deduplication,
 /// canonical body-pair cooldown aggregation, deterministic variant selection, and 2D panning.
 /// Returns `true` if a voice was triggered, or `false` if suppressed.
@@ -907,20 +710,17 @@ pub fn AudioEngine.handle_impact(mut eng: AudioEngine, cue: ImpactCue) -> bool {
         eng.impacts_suppressed += 1
         return false
     }
-    if !record_seen_id(mut eng, cue.occurrence) {
+    let key = OccurrenceKey { session_id: 0, producer: .Physics2D, id: cue.occurrence }
+    if eng.reconcile_ledger.record_confirmed(key) != .PlayNew {
         eng.impacts_suppressed += 1
         return false
     }
-    if !check_and_record_cooldown(mut eng, cue.body_a, cue.body_b, cue.tick, cue.tick_rate_hz) {
+    if !check_and_record_cooldown(mut eng, key.producer, cue.body_a, cue.body_b, cue.tick, cue.tick_rate_hz) {
         eng.impacts_suppressed += 1
         return false
     }
     let mat = dominant_impact_material(cue.surface_a, cue.surface_b)
-    let variant = select_impact_variant(cue.body_a, cue.body_b, cue.tick, mat)
-    let slot = impact_clip_slot(mat, variant)
-    let (gain_l, gain_r) = pan_gains(gain, cue.pan)
-    trigger_voice_raw(mut eng, true, .Sfx, slot, gain, gain_l, gain_r)
-    true
+    start_local_impact(mut eng, key, mat, gain, cue.pan, cue.occlusion)
 }
 
 /// Handles a 3D physics impact cue with distance attenuation and stereo panning relative to `listener`.
@@ -938,20 +738,17 @@ pub fn AudioEngine.handle_impact_3d(
         eng.impacts_suppressed += 1
         return false
     }
-    if !record_seen_id(mut eng, cue.occurrence) {
+    let key = OccurrenceKey { session_id: 0, producer: .Physics3D, id: cue.occurrence }
+    if eng.reconcile_ledger.record_confirmed(key) != .PlayNew {
         eng.impacts_suppressed += 1
         return false
     }
-    if !check_and_record_cooldown(mut eng, cue.body_a, cue.body_b, cue.tick, cue.tick_rate_hz) {
+    if !check_and_record_cooldown(mut eng, key.producer, cue.body_a, cue.body_b, cue.tick, cue.tick_rate_hz) {
         eng.impacts_suppressed += 1
         return false
     }
     let mat = dominant_impact_material(cue.surface_a, cue.surface_b)
-    let variant = select_impact_variant(cue.body_a, cue.body_b, cue.tick, mat)
-    let slot = impact_clip_slot(mat, variant)
-    let (gain_l, gain_r) = pan_gains(gain, spatial.pan)
-    trigger_voice_raw(mut eng, true, .Sfx, slot, gain, gain_l, gain_r)
-    true
+    start_local_impact(mut eng, key, mat, gain, spatial.pan, cue.occlusion)
 }
 
 /// Updates the fixed pool of continuous looping scrape/roll foley emitters relative to `listener`.
@@ -990,7 +787,6 @@ pub fn AudioEngine.update_scrapes_3d(
         let pair_lo = std.num.min(cue.body_a, cue.body_b)
         let pair_hi = std.num.max(cue.body_a, cue.body_b)
         let mat = dominant_impact_material(cue.surface_a, cue.surface_b)
-        let clip_idx = mat.bank_index()
         let (tl, tr) = pan_gains(att_gain, spatial.pan)
         let new_energy = std.f32.max(tl, tr)
 
@@ -998,9 +794,7 @@ pub fn AudioEngine.update_scrapes_3d(
             if eng.scrapes[s].active && eng.scrapes[s].pair_lo == pair_lo && eng.scrapes[s].pair_hi == pair_hi {
                 let prev_energy = std.f32.max(eng.scrapes[s].target_gain_l, eng.scrapes[s].target_gain_r)
                 if eng.scrapes[s].last_updated_seq != seq || new_energy > prev_energy {
-                    eng.scrapes[s].clip_index = clip_idx
-                    eng.scrapes[s].target_gain_l = tl
-                    eng.scrapes[s].target_gain_r = tr
+                    refresh_scrape(mut eng.scrapes[s], cue, mat, tl, tr, seq)
                 }
                 eng.scrapes[s].last_updated_seq = seq
                 break
@@ -1020,7 +814,6 @@ pub fn AudioEngine.update_scrapes_3d(
         let pair_lo = std.num.min(cue.body_a, cue.body_b)
         let pair_hi = std.num.max(cue.body_a, cue.body_b)
         let mat = dominant_impact_material(cue.surface_a, cue.surface_b)
-        let clip_idx = mat.bank_index()
         let (tl, tr) = pan_gains(att_gain, spatial.pan)
         let new_energy = std.f32.max(tl, tr)
 
@@ -1028,9 +821,7 @@ pub fn AudioEngine.update_scrapes_3d(
             if eng.scrapes[s].active && eng.scrapes[s].pair_lo == pair_lo && eng.scrapes[s].pair_hi == pair_hi {
                 let prev_energy = std.f32.max(eng.scrapes[s].target_gain_l, eng.scrapes[s].target_gain_r)
                 if eng.scrapes[s].last_updated_seq == seq && new_energy > prev_energy {
-                    eng.scrapes[s].clip_index = clip_idx
-                    eng.scrapes[s].target_gain_l = tl
-                    eng.scrapes[s].target_gain_r = tr
+                    refresh_scrape(mut eng.scrapes[s], cue, mat, tl, tr, seq)
                 }
                 break true
             }
@@ -1066,14 +857,16 @@ pub fn AudioEngine.update_scrapes_3d(
                 active: true
                 pair_lo
                 pair_hi
-                clip_index: clip_idx
+                clip_index: mat.bank_index()
                 cursor_frame: 0
                 current_gain_l: 0.0
                 current_gain_r: 0.0
                 target_gain_l: tl
                 target_gain_r: tr
                 last_updated_seq: seq
+                synth: ScrapeSynth.new(eng.spec.sample_rate, (pair_lo.to_u64() << 32) | pair_hi.to_u64())
             }
+            refresh_scrape(mut eng.scrapes[target_slot], cue, mat, tl, tr, seq)
         }
     }
 }
@@ -1102,6 +895,8 @@ pub fn AudioEngine.forget_events(mut eng: AudioEngine) {
     }
     eng.cooldown_write = 0
     eng.reconcile_ledger.reset()
+    reset_step_bags(mut eng.footsteps)
+    eng.impact_bags = material_bags(0x494D_5041_4354, IMPACT_VARIANTS_PER_MATERIAL)
 }
 
 priv fn fold_pair_u32(x: u64) -> u32 {
@@ -1134,7 +929,7 @@ priv fn start_predicted_impact(
         eng.impacts_suppressed += 1
         return false
     }
-    trigger_voice_seq(mut eng, true, .Sfx, slot, gain, gain_l, gain_r) != 0
+    start_varied_impact(mut eng, key, slot, gain, gain_l, gain_r, OcclusionState {}) != 0
 }
 
 priv fn start_confirmed_impact(
@@ -1160,7 +955,7 @@ priv fn start_confirmed_impact(
                 return false
             }
             let slot = keyed_impact_slot(material, pair_lo, pair_hi, key.id.tick)
-            let seq = trigger_voice_seq(mut eng, true, .Sfx, slot, gain, gain_l, gain_r)
+            let seq = start_varied_impact(mut eng, key, slot, gain, gain_l, gain_r, OcclusionState {})
             eng.reconcile_ledger.set_voice_seq(key, seq)
             seq != 0
         }
@@ -1318,20 +1113,7 @@ pub fn AudioEngine.handle_events(mut eng: AudioEngine, events: [core.SimEvent]) 
 
 /// Pure, zero-allocation mixing kernel writing interleaved stereo f32 frames into `out`.
 pub fn AudioEngine.render_block_into(mut eng: AudioEngine, mut out: [f32]) {
-    mix_block(
-        eng.clips,
-        eng.impact_clips,
-        eng.scrape_clips,
-        mut eng.voices,
-        mut eng.fade_tails,
-        mut eng.scrapes,
-        mut eng.music,
-        mut eng.footsteps,
-        mut eng.dialogue_ducker,
-        mut eng.buses,
-        eng.muted,
-        mut out,
-    )
+    mix_block(mut eng, mut out)
     eng.clock.advance_mixed(out.len() / STEREO_CHANNELS.to_u64())
 }
 
@@ -1339,6 +1121,14 @@ pub fn AudioEngine.render_block_into(mut eng: AudioEngine, mut out: [f32]) {
 @budget(max_heap_allocs: 0)
 pub fn AudioEngine.heard_frame(eng: AudioEngine) -> i64 {
     eng.clock.heard_frame()
+}
+
+priv fn reset_effects(mut eng: AudioEngine) {
+    eng.dialogue_ducker.reset()
+    eng.environment.reset()
+    eng.reverb.clear()
+    eng.hdr = HdrWindow.new(eng.spec.sample_rate, eng.hdr.config)
+    eng.snapshot = SnapshotBlend.new(eng.spec.sample_rate)
 }
 
 /// Opens the playback stream, queues the startup chime up to the target queue depth, and resumes.
@@ -1356,7 +1146,7 @@ pub fn AudioEngine.start(mut eng: AudioEngine) needs { AudioSink } fails { Audio
         clear_scrapes(mut eng.scrapes)
         eng.music.stop_and_reset()
         eng.footsteps.clear()
-        eng.dialogue_ducker.reset()
+        reset_effects(mut eng)
     }
     eng.trigger_startup()
     let _ = eng.pump()?
@@ -1376,20 +1166,9 @@ pub fn AudioEngine.pump(mut eng: AudioEngine) -> u32 needs { AudioSink } fails {
         if queued >= target_bytes {
             break
         }
-        mix_block(
-            eng.clips,
-            eng.impact_clips,
-            eng.scrape_clips,
-            mut eng.voices,
-            mut eng.fade_tails,
-            mut eng.scrapes,
-            mut eng.music,
-            mut eng.footsteps,
-            mut eng.dialogue_ducker,
-            mut eng.buses,
-            eng.muted,
-            mut eng.mix_buf,
-        )
+        let block = std.mem.take(mut eng.mix_buf)
+        mix_block(mut eng, mut block)
+        eng.mix_buf = move block
         AudioSink.push_f32(stream, eng.mix_buf)?
         eng.total_frames_pushed += BLOCK_FRAMES.to_u64()
         eng.clock.advance_mixed(BLOCK_FRAMES.to_u64())
@@ -1409,7 +1188,7 @@ pub fn AudioEngine.silence(mut eng: AudioEngine) needs { AudioSink } fails { Aud
     clear_scrapes(mut eng.scrapes)
     eng.music.stop_and_reset()
     eng.footsteps.clear()
-    eng.dialogue_ducker.reset()
+    reset_effects(mut eng)
     if eng.stream is .Some(stream) {
         AudioSink.clear(stream)?
     }
@@ -1442,5 +1221,5 @@ pub fn AudioEngine.stop(mut eng: AudioEngine) needs { AudioSink } {
     clear_scrapes(mut eng.scrapes)
     eng.music.stop_and_reset()
     eng.footsteps.clear()
-    eng.dialogue_ducker.reset()
+    reset_effects(mut eng)
 }
