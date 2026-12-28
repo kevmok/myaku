@@ -40,6 +40,7 @@ or resize.
 
 ```blood
 let arm = myaku_cam.SpringArmState {}
+let preview = myaku_cam.ArmPreview {}
 let lock = myaku_cam.LockOnState {}
 let cfg = myaku_cam.SpringArmConfig {}
 let aim = myaku_cam.LockOnConfig {}
@@ -47,6 +48,7 @@ let aim = myaku_cam.LockOnConfig {}
 // Per tick. Use core.EntityId.invalid() if the layer mask already excludes the hero.
 let free = cfg.view(chest, boom)
 let desired = lock.step(aim, free, opponent, hz)
+let _ = preview.approach(mut arm, world, cfg, desired, hero_id, anchor_velocity, hz)
 let result = arm.step_world(world, cfg, desired, hero_id, hz)
 let view = result.with_trauma(trauma, shake)
 ```
@@ -56,6 +58,12 @@ Collision takes priority over ideal framing. `result.distance` can be zero. Use
 near plane could not fit. Hide the view or choose a fallback camera. The result's
 `with_trauma` limits displacement to the clearance left around the near plane.
 For a different physics backend, `arm.step` takes two borrowed query callbacks.
+
+The optional preview costs an extra set of probes when moving. Supply the anchor
+velocity in world units per second, or zero it during a cut or a change of rig.
+It can only shorten the boom. Always run the current tick's obstruction check
+afterwards. The probe radius covers the near plane. Extra padding is measured
+along the cast to keep a grazing contact from collapsing the boom.
 
 ## Interruptible priorities
 
