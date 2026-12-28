@@ -1,3 +1,4 @@
+#include "camera_depth.hlsli"
 Texture2D<float> depth_tex : register(t0, space2);
 SamplerState depth_samp : register(s0, space2);
 cbuffer SsaoUniform : register(b0, space3) {
@@ -11,13 +12,16 @@ cbuffer SsaoUniform : register(b0, space3) {
 };
 
 float3 view_pos(float2 uv, float depth) {
-    float4 p = mul(inv_proj, float4(uv * float2(2, -2) + float2(-1, 1), depth, 1));
-    return p.xyz / max(p.w, 1e-7);
+    float4 p = mul(inv_proj, float4(camera_ndc(uv), depth, 1));
+    // Keep the derivative quad finite even when its neighbour is the sky.
+    return p.xyz / (p.w == 0.0 ? 1.0 : p.w);
 }
 
 float horizon(float2 uv, float3 p, float3 view, float low, float range) {
     if (any(uv < 0) || any(uv > 1)) return low;
-    float3 q = view_pos(uv, depth_tex.SampleLevel(depth_samp,uv,0));
+    float z = depth_tex.SampleLevel(depth_samp, uv, 0);
+    if (camera_empty(z, proj[3][3] > 0)) return low;
+    float3 q = view_pos(uv, z);
     float3 d = q-p;
     float len = max(1e-6,length(d));
     float fade = saturate((range-len)/(range*0.615));
@@ -30,8 +34,8 @@ float4 fs_main(float2 uv : TEXCOORD0) : SV_Target0 {
     float depth = depth_tex.SampleLevel(depth_samp, uv, 0);
     float3 p = view_pos(uv,depth);
     float3 n = cross(ddx(p),ddy(p));
-    if (depth >= 1 || dot(n,n) < 1e-20 || radius <= 0) return float4(0.5,0.5,1,1);
     bool ortho = proj[3][3] > 0;
+    if (camera_empty(depth, ortho) || dot(n,n) < 1e-20 || radius <= 0) return float4(0.5,0.5,1,1);
     float3 v = ortho ? float3(0,0,1) : normalize(-p);
     n = normalize(n);
     if (dot(n,v) < 0) n = -n;

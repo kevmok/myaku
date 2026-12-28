@@ -1,10 +1,11 @@
+#include "camera_depth.hlsli"
 Texture2D<float4> image : register(t0, space2);
 SamplerState image_sampler : register(s0, space2);
 Texture2D<float> depths : register(t1, space2);
 SamplerState nearest_sampler : register(s1, space2);
 cbuffer MorphUniform : register(b0, space3) {
     float4 axis; // pixel step, AA and outline switches
-    float4 pixel; // xy texel size, zw near/far
+    float4 pixel; // xy texel size, z near, w orthographic
     column_major float4x4 inverse_projection;
 };
 float3 sample_rgb(float2 uv) {
@@ -13,31 +14,47 @@ float3 sample_rgb(float2 uv) {
 float luma(float2 uv) {
     return dot(sample_rgb(uv),float3(0.2126,0.7152,0.0722));
 }
-float3 position(float2 uv) {
-    float z = depths.SampleLevel(nearest_sampler,uv,0);
-    float4 p = mul(inverse_projection,float4(uv*float2(2,-2)+float2(-1,1),z,1));
-    return p.xyz/max(p.w,1e-7);
+float3 position(float2 uv, float z) {
+    float4 p = mul(inverse_projection, float4(camera_ndc(uv), z, 1));
+    return p.xyz / p.w;
 }
-float4 geometry(float2 uv) {
+float3 neighbour(float2 uv, float center_z) {
+    float z = depths.SampleLevel(nearest_sampler, uv, 0);
+    // Extend the receiver across a missing normal tap. Never divide by the
+    // zero homogeneous w of a perspective sky sample.
+    return position(uv, camera_empty(z, pixel.w > 0.5) ? center_z : z);
+}
+float4 geometry(float2 uv, out bool covered) {
     // Unproject at the same pixel centre as the clamped depth sample.
     // Reverse the last row/column differences to retain a valid normal.
     uv = clamp(uv, 0.5*pixel.xy, 1-0.5*pixel.xy);
+    float z = depths.SampleLevel(nearest_sampler, uv, 0);
+    covered = !camera_empty(z, pixel.w > 0.5);
+    if (!covered) return 0;
     float2 stepUV = pixel.xy * sign(1-pixel.xy-uv);
-    float3 p = position(uv);
-    float3 n = cross(position(uv+float2(stepUV.x,0))-p,position(uv+float2(0,stepUV.y))-p)
+    float3 p = position(uv, z);
+    float3 n = cross(neighbour(uv+float2(stepUV.x,0), z)-p, neighbour(uv+float2(0,stepUV.y), z)-p)
              * sign(stepUV.x*stepUV.y);
     return float4(n*rsqrt(max(dot(n,n),1e-18)), log2(max(-p.z,1e-5)));
 }
 float sobel(float2 uv) {
     float4 gx = 0, gy = 0;
     float facing = 1;
+    int surfaces = 0;
     for (int y=-1; y<=1; ++y)
         for (int x=-1; x<=1; ++x) {
-            float4 g = geometry(uv+float2(x,y)*pixel.xy);
-            if (x == 0 && y == 0) facing = abs(dot(g.xyz, normalize(position(uv))));
+            bool covered;
+            float4 g = geometry(uv+float2(x,y)*pixel.xy, covered);
+            if (!covered) continue;
+            ++surfaces;
+            if (x == 0 && y == 0)
+                facing = pixel.w > 0.5 ? abs(g.z) : abs(dot(g.xyz, sky_direction(uv, inverse_projection, false)));
             gx += g*x*(2-abs(y));
             gy += g*y*(2-abs(x));
         }
+    // A change of coverage is a silhouette at any depth. An all-sky kernel
+    // has neither a surface normal nor a distance edge.
+    if (surfaces != 9) return surfaces == 0 ? 0.0 : 1.0;
     float4 e = sqrt(gx*gx+gy*gy);
     return max(smoothstep(0.35,1.1,e.w*max(0.04,facing)),smoothstep(2,4,length(e.xyz)));
 }

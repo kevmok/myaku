@@ -24,6 +24,9 @@ SamplerState env_samp : register(s5, space2);
 SamplerState ao_samp : register(s6, space2);
 SamplerState dfg_samp : register(s7, space2);
 
+Texture2D<float> contact_tex : register(t8, space2);
+SamplerState contact_samp : register(s8, space2);
+
 cbuffer TerrainFragUniform : register(b0, space3) {
     // Texture repeats per metre.
     float4 uv_scales;
@@ -202,6 +205,7 @@ float4 fs_main(Varyings v) : SV_Target0 {
     float sun_vis = 1.0;
     if ((flags & 2u) != 0u)
         sun_vis = sunlight_visibility(v.world_pos, geom, dx, dy, rotation);
+    if ((flags & 32u) != 0u) sun_vis *= contact_tex.SampleLevel(contact_samp, v.sv_pos.xy * inv_screen, 0);
     sun_vis *= compute_micro_shadow(ao, saturate(dot(n, sun_dir_and_intensity.xyz)), 0.75);
     float3 direct = direct_light(n, view, sun_dir_and_intensity.xyz, f0, diffuse, roughness, energy, compensation)
         * sun_color.rgb * sun_dir_and_intensity.w * sun_vis;

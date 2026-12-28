@@ -87,6 +87,7 @@ pub fn embedded_msl_shaders() -> CookedShaderSet {
     dqs_msl(mut set.blobs)
     particle_soft_msl(mut set.blobs)
     outdoor_msl(mut set.blobs)
+    contact_msl(mut set.blobs)
     set
 }
 
@@ -228,6 +229,17 @@ pub fn embedded_shipping_msl_shaders_outdoor() -> CookedShaderSet {
     CookedShaderSet { blobs: move blobs, entries: SHADER_INDICES_OUTDOOR.to_vec() }
 }
 
+priv fn contact_msl(mut blobs: Vec<Vec<u8>>) {
+    contact_shadow_msl(mut blobs)
+    contact_filter_msl(mut blobs)
+}
+
+pub fn embedded_shipping_msl_shaders_contact() -> CookedShaderSet {
+    let blobs: Vec<Vec<u8>> = []
+    contact_msl(mut blobs)
+    CookedShaderSet { blobs: move blobs, entries: SHADER_INDICES_CONTACT.to_vec() }
+}
+
 priv fn graphics_ids_msl(mut blobs: Vec<Vec<u8>>) {
     id_cutout_msl(mut blobs)
     skinned_id_cutout_msl(mut blobs)
@@ -251,6 +263,7 @@ printf '{"shaders": [\n' > "$manifest"
 separator=''
 # Append only: shader indices are positions in this order. Skinned programs link with the
 # fragment stage of their static counterpart, so they have no fragment stage of their own.
+contact_stages=(contact_shadow:frag contact_filter:frag)
 index=0
 for program in quad cube text object_id uniform_pattern batch2d batch2d_id shadow mesh3d mesh3d_id \
     skinned3d:vert skinned3d_shadow:vert skinned3d_id:vert sprite_lit2d \
@@ -262,7 +275,7 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
     composite2d:frag skinned_pbr3d_dqs:vert skinned3d_dqs_shadow:vert skinned_dqs_depth_cutout:vert \
     outline_dqs:vert particle_soft \
     terrain3d water3d sky_hdr:frag pbr3d_wind_instanced:vert depth_wind_instanced:vert \
-    depth_cutout_instanced:vert depth_cutout_wind_instanced:vert; do
+    depth_cutout_instanced:vert depth_cutout_wind_instanced:vert "${contact_stages[@]}"; do
     name=${program%%:*}
     exts="vert frag"
     if [[ $program == *:* ]]; then exts=${program#*:}; fi
@@ -281,7 +294,7 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
         fi
         stem="$name.$ext"
         case "$stem" in
-            pbr3d.frag) uniforms=3 samplers=9 ;;
+            pbr3d.frag) uniforms=3 samplers=10 ;;
             sky.frag) samplers=1 ;;
             morphology.frag) samplers=2 ;;
             layer_probe.frag) uniforms=0 samplers=2 ;;
@@ -297,7 +310,9 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
             composite2d.frag) uniforms=2 samplers=2 ;;
             bloom_extract2d.frag|particle_soft.frag) samplers=1 ;;
             skinned_pbr3d_dqs.vert|skinned_dqs_depth_cutout.vert|outline_dqs.vert|particle_soft.vert) storage=1 ;;
-            terrain3d.frag) uniforms=3 samplers=8 ;;
+            contact_shadow.frag) samplers=1 contact_shadow_fs=$index ;;
+            contact_filter.frag) samplers=2 contact_filter_fs=$index ;;
+            terrain3d.frag) uniforms=3 samplers=9 ;;
             water3d.frag) uniforms=3 samplers=5 ;;
             sky_hdr.frag) samplers=1 ;;
             pbr3d_wind_instanced.vert|depth_wind_instanced.vert) storage=1 ;;
@@ -326,8 +341,9 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
             case "$stem" in
                 pbr3d.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 0 256 272 288 304 320 336 0 16 32 48 64 68 72 76 80 84 88 92 96 736 352 112" ;;
                 depth_cutout.frag|id_cutout.frag) layout="0 16 32 36 40 48" ;;
+                contact_shadow.frag|contact_filter.frag) layout="0 16 32 48" ;;
                 morphology.frag) layout="0 16 32 96" ;;
-                outline.vert) layout="0 0 0 64 0 80" ;;
+                outline.vert) layout="0 0 0 64 80 96 0 112" ;;
                 outline.frag|layer_probe.frag) layout="" ;;
                 pbr3d_instanced.vert|depth_instanced.vert) layout="0 64 128 192 0 0 64 0 80" ;;
                 sky.frag) layout="0 64 80 96 112 128 144 160 176" ;;
@@ -351,7 +367,8 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
                 bloom_extract2d.frag) layout="0 16 32 48 64" ;;
                 composite2d.frag) layout="0 16 32 48 0 64 16" ;;
                 skinned_pbr3d_dqs.vert) layout="0 16 0 0 64 128 192 0 208" ;;
-                skinned3d_dqs_shadow.vert|skinned_dqs_depth_cutout.vert|outline_dqs.vert) layout="0 16 0 0 64 0 80" ;;
+                skinned3d_dqs_shadow.vert|skinned_dqs_depth_cutout.vert) layout="0 16 0 0 64 0 80" ;;
+                outline_dqs.vert) layout="0 16 0 0 64 80 96 0 112" ;;
                 particle_soft.vert) layout="0 16 32 0 0 64 80 96 0 112" ;;
                 particle_soft.frag) layout="0 16 32 48" ;;
                 terrain3d.vert) layout="0 64" ;;
@@ -412,6 +429,9 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
     printf '}\n' >> "$fallback"
 done
 printf '\n]}\n' >> "$manifest"
+# Name the new stages at cook time. Other groups may be appended independently.
+printf '\npriv const CONTACT_SHADOW_FS: u64 = %d\npriv const CONTACT_FILTER_FS: u64 = %d\n' \
+    "$contact_shadow_fs" "$contact_filter_fs" >> "$fallback"
 mkdir -p shaders/cooked
 if [[ $cook != reindex ]]; then cp "$tmp"/*.metal shaders/cooked/; fi
 cp "$manifest" shaders/cooked/manifest.json
