@@ -38,6 +38,8 @@ Call `fx.release()` to stop trail samples, attached sprites, pending layers and 
 - [Looks](../prefabs/vfx/looks.json) map names to linear HDR RGB triples. Override a recipe's look, scale or intensity per play. An empty look selects the recipe default.
 - [Sets](../prefabs/vfx/sets.json) map event names to recipes and semantic attachments. `library.rule("swordsman", "foot_plant", "surface.water")` selects the splash. An exact surface match takes priority over the unfiltered fallback. Resolve `rule.at` to a joint, contact or projectile in the host. Playback and event deduplication stay outside gameplay systems.
 
+To direct a particle burst, set `axis` and the limits `cos_min` and `cos_max` inside `burst`. They bound the dot product between the launch direction and the normalized axis. The defaults `[0,1,0]`, `-1` and `1` cover a sphere. A minimum of zero gives an upward hemisphere. Equal bounds form a ring. The `water.breaker` recipe combines an expanding foam ring, a crown of spray, high droplets and a delayed second ripple. Use `water.splash` for smaller footsteps.
+
 The placement form decodes as `author.VfxPlay`.
 
 ```json
