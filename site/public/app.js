@@ -309,8 +309,8 @@ const MCP_SNIPPETS = {
   desktop: {
     lead: "No terminal needed. Download the Claude Desktop extension (6.9 MB) and drop it into Settings > Extensions:",
     actions: [
-      { label: "Download for Claude Desktop (.mcpb)", href: `${RELEASE_BASE}/myaku-v0.2.0-macos-arm64.mcpb`, primary: true, download: true },
-      { label: "View v0.2.0 release notes", href: "https://github.com/kevmok/myaku/releases/latest", primary: false }
+      { label: "Download for Claude Desktop (.mcpb)", href: `${RELEASE_BASE}/myaku-v0.3.0-macos-arm64.mcpb`, primary: true, download: true },
+      { label: "View v0.3.0 release notes", href: "https://github.com/kevmok/myaku/releases/latest", primary: false }
     ],
     sub: "Then paste this first prompt into Claude:",
     code: "Load scenes/sandbox3d.json, render a Metal screenshot, and build a taller crate tower under warm twilight lighting.",

@@ -29,7 +29,12 @@ export const ROLE = {
 
 export const BODY_STRIDE = 16
 export const PARTICLE_STRIDE = 8
+export const FIXED_TICK_HZ = 60
+export const FIXED_TICK_MS = 1000 / FIXED_TICK_HZ
+export const MAX_FRAME_DELTA_MS = 100
 
+const FIXED_TICK_DT = 1 / FIXED_TICK_HZ
+const FIXED_TICK_EPS_MS = 1e-6
 const HUD_BYTES = 4096
 const SFX_SECONDS = 1.2
 const LOAD_ERRORS = {
@@ -44,26 +49,58 @@ const LOAD_ERRORS = {
 
 const compiled = new Map()
 
-/** Compiles a wasm URL once, however many cabinets share it. Also takes bytes or a Module. */
-function compileModule(source) {
-  if (source instanceof WebAssembly.Module) return Promise.resolve(source)
-  if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) return WebAssembly.compile(source)
-  const url = String(source)
-  if (!compiled.has(url)) {
-    const work = fetch(url).then(async (response) => {
-      if (!response.ok) throw new Error(`Myaku could not load ${url}: HTTP ${response.status}`)
-      return WebAssembly.compile(await response.arrayBuffer())
-    })
-    work.catch(() => compiled.delete(url))
-    compiled.set(url, work)
+/** Instantiates a wasm URL via instantiateStreaming when available, caching the compiled Module. */
+async function instantiateUrl(url, imports = {}) {
+  if (compiled.has(url)) {
+    const module = await compiled.get(url)
+    return WebAssembly.instantiate(module, imports)
   }
-  return compiled.get(url)
+  let resolveModule
+  let rejectModule
+  const modulePromise = new Promise((resolve, reject) => {
+    resolveModule = resolve
+    rejectModule = reject
+  })
+  modulePromise.catch(() => {})
+  compiled.set(url, modulePromise)
+  try {
+    const response = await fetch(url)
+    if (!response.ok) throw new Error(`Myaku could not load ${url}: HTTP ${response.status}`)
+    const contentType = response.headers?.get("content-type") ?? ""
+    if (typeof WebAssembly.instantiateStreaming === "function" && contentType.includes("application/wasm")) {
+      try {
+        const { module, instance } = await WebAssembly.instantiateStreaming(response, imports)
+        resolveModule(module)
+        return instance
+      } catch {
+        const retry = await fetch(url)
+        if (!retry.ok) throw new Error(`Myaku could not load ${url}: HTTP ${retry.status}`)
+        const { module, instance } = await WebAssembly.instantiate(await retry.arrayBuffer(), imports)
+        resolveModule(module)
+        return instance
+      }
+    }
+    const { module, instance } = await WebAssembly.instantiate(await response.arrayBuffer(), imports)
+    resolveModule(module)
+    return instance
+  } catch (error) {
+    compiled.delete(url)
+    rejectModule(error)
+    throw error
+  }
 }
 
 /** Instantiates the engine. `source` is a URL, an ArrayBuffer, or a WebAssembly.Module. */
 export async function loadMyakuEngine(source) {
-  const module = await compileModule(source)
-  const { exports: wasm } = await WebAssembly.instantiate(module, {})
+  let instance
+  if (source instanceof WebAssembly.Module) {
+    instance = await WebAssembly.instantiate(source, {})
+  } else if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
+    ({ instance } = await WebAssembly.instantiate(source, {}))
+  } else {
+    instance = await instantiateUrl(String(source), {})
+  }
+  const { exports: wasm } = instance
   wasm.__wasm_call_ctors?.()
   return new MyakuEngine(wasm)
 }
@@ -1442,6 +1479,7 @@ export class MyakuWebPlayer {
     this.virtual = { ...NO_INPUT }
     this.virtualPointer = null
     this.source = this.options.sceneJson ? { scene: this.options.sceneJson } : { gameId: this.options.gameId }
+    this.accumulatorMs = 0
     this.recoveries = 0
     this.cleanup = []
     this.tickFrame = (now) => this.loop(now)
@@ -1470,6 +1508,7 @@ export class MyakuWebPlayer {
     this.hud = this.engine.hud()
     this.pilot = createAutopilot(this.hud.game_id)
     this.renderer.reset()
+    this.accumulatorMs = 0
     this.taps = 0
   }
 
@@ -1512,6 +1551,7 @@ export class MyakuWebPlayer {
     if (this.running || this.destroyed) return
     this.running = true
     this.lastTime = null
+    this.accumulatorMs = 0
     this.request = requestAnimationFrame(this.tickFrame)
   }
 
@@ -1523,9 +1563,10 @@ export class MyakuWebPlayer {
   loop(now) {
     if (!this.running) return
     this.request = requestAnimationFrame(this.tickFrame)
-    const dt = this.lastTime === null ? 0 : (now - this.lastTime) / 1000
+    const rawMs = this.lastTime === null ? 0 : now - this.lastTime
     this.lastTime = now
-    this.frame(dt)
+    const clampedMs = Number.isFinite(rawMs) ? clamp(rawMs, 0, MAX_FRAME_DELTA_MS) : 0
+    this.frame(clampedMs / 1000)
   }
 
   /** Advances and draws one frame. Call it yourself when `autoStart` is false. */
@@ -1541,18 +1582,29 @@ export class MyakuWebPlayer {
 
   advance(dt) {
     const { engine } = this
-    const input = this.attract
-      ? this.pilot({ hud: this.hud, bodies: engine.bodies() })
-      : this.readInput()
-    engine.setInput(input)
-    const cues = engine.step(dt)
-    if (!this.attract) this.speaker.play(cues)
-    this.taps = 0
-    const hud = engine.hud()
-    const changed = hudChanged(this.hud, hud)
-    this.hud = hud
-    this.renderer.frame({ hud, bodies: engine.bodies(), particles: engine.particles() }, dt, { attract: this.attract })
-    if (changed) this.options.onHudUpdate?.(hud)
+    const frameMs = Number.isFinite(dt) ? clamp(dt * 1000, 0, MAX_FRAME_DELTA_MS) : 0
+    this.accumulatorMs += frameMs
+    let steps = 0
+    let cues = 0
+    let hud = this.hud
+    while (this.accumulatorMs + FIXED_TICK_EPS_MS >= FIXED_TICK_MS) {
+      this.accumulatorMs -= FIXED_TICK_MS
+      const input = this.attract
+        ? this.pilot({ hud, bodies: engine.bodies() })
+        : this.readInput()
+      engine.setInput(input)
+      cues |= engine.step(FIXED_TICK_DT)
+      this.taps = 0
+      hud = engine.hud()
+      steps += 1
+    }
+    if (steps > 0) {
+      if (!this.attract) this.speaker.play(cues)
+      const changed = hudChanged(this.hud, hud)
+      this.hud = hud
+      if (changed) this.options.onHudUpdate?.(hud)
+    }
+    this.renderer.frame({ hud: this.hud, bodies: engine.bodies(), particles: engine.particles() }, frameMs / 1000, { attract: this.attract })
     this.options.onFrame?.(this)
   }
 
