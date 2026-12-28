@@ -10,9 +10,9 @@
    ============================================================================ */
 
 const HERO_WORLDS = {
-  cozy: { video: "media/demos/hero_cozy_web.mp4", poster: "media/styles/cozy_isometric.webp" },
+  cozy: { video: "media/demos/hero_cozy_web.mp4?v=9a94c7f", poster: "media/styles/cozy_isometric.webp?v=9a94c7f" },
   shrine2d: { video: "media/demos/hero_shrine2d_web.mp4", poster: "media/styles/pixel_platformer_2d.webp" },
-  cyber: { video: "media/demos/hero_cyber_web.mp4", poster: "media/styles/cyberpunk_neon.webp" }
+  cyber: { video: "media/demos/hero_cyber_web.mp4?v=9a94c7f", poster: "media/styles/cyberpunk_neon.webp?v=9a94c7f" }
 };
 
 const WORLDS = [
@@ -22,8 +22,8 @@ const WORLDS = [
     category: "isometric",
     kindLabel: "Orthographic 3D",
     summary: "Sunlit cottage garden, lilypad pond, wooden bridge, and drifting petals.",
-    video: "media/styles/cozy_isometric.mp4",
-    still: "media/styles/cozy_isometric.webp",
+    video: "media/styles/cozy_isometric.mp4?v=9a94c7f",
+    still: "media/styles/cozy_isometric.webp?v=9a94c7f",
     lighting: "Afternoon HDR sun · PCSS shadows · 6 lanterns · Filmic",
     format: "1920x1080 at 60 fps, H.264 BT.709 + AAC"
   },
@@ -44,8 +44,8 @@ const WORLDS = [
     category: "stylized",
     kindLabel: "Stylized 3D",
     summary: "Depth-and-normal ink outlines layered over physically shaded stone.",
-    video: "media/styles/stylized_shrine.mp4",
-    still: "media/styles/stylized_shrine.webp",
+    video: "media/styles/stylized_shrine.mp4?v=9a94c7f",
+    still: "media/styles/stylized_shrine.webp?v=9a94c7f",
     lighting: "Ink outline pass · PBR stone · PCSS shadows · atmospheric mist",
     format: "1920x1080 at 60 fps, H.264 BT.709 + AAC"
   },
@@ -66,8 +66,8 @@ const WORLDS = [
     category: "isometric",
     kindLabel: "Isometric ARPG",
     summary: "Warm braziers cutting through dungeon fog with XeGTAO stone joints.",
-    video: "media/styles/dark_dungeon.mp4",
-    still: "media/styles/dark_dungeon.webp",
+    video: "media/styles/dark_dungeon.mp4?v=9a94c7f",
+    still: "media/styles/dark_dungeon.webp?v=9a94c7f",
     lighting: "5 point lamps · PCSS shadows · XeGTAO · low floor fog",
     format: "1920x1080 at 60 fps, H.264 BT.709 + AAC"
   },
@@ -77,8 +77,8 @@ const WORLDS = [
     category: "stylized",
     kindLabel: "3D nocturnal",
     summary: "Wet clearcoat asphalt reflecting layered Myaku neon in the rain.",
-    video: "media/styles/cyberpunk_neon.mp4",
-    still: "media/styles/cyberpunk_neon.webp",
+    video: "media/styles/cyberpunk_neon.mp4?v=9a94c7f",
+    still: "media/styles/cyberpunk_neon.webp?v=9a94c7f",
     lighting: "Wet clearcoat reflections · Karis bloom · AgX · rain and steam",
     format: "1920x1080 at 60 fps, H.264 BT.709 + AAC"
   },
@@ -99,8 +99,8 @@ const WORLDS = [
     category: "3d",
     kindLabel: "3D outdoor",
     summary: "Golden-hour coastal cliffs, shoreline surf, and warm campfire light.",
-    video: "media/styles/coastal_outpost.mp4",
-    still: "media/styles/coastal_outpost.webp",
+    video: "media/styles/coastal_outpost.mp4?v=9a94c7f",
+    still: "media/styles/coastal_outpost.webp?v=9a94c7f",
     lighting: "Golden-hour HDR sky · split-sum IBL · coastal fog",
     format: "1920x1080 at 60 fps, H.264 BT.709 + AAC"
   },
@@ -110,8 +110,8 @@ const WORLDS = [
     category: "3d",
     kindLabel: "3D biome swap",
     summary: "The coastal outpost transformed into red rock via scene data alone.",
-    video: "media/styles/desert_canyon.mp4",
-    still: "media/styles/desert_canyon.webp",
+    video: "media/styles/desert_canyon.mp4?v=9a94c7f",
+    still: "media/styles/desert_canyon.webp?v=9a94c7f",
     lighting: "High-desert HDR sky · warm bounce fill · Filmic tone map",
     format: "1920x1080 at 60 fps, H.264 BT.709 + AAC"
   },
@@ -150,10 +150,10 @@ const AGENT_DEMOS = {
     user: "\"Make the explorer bigger on the lawn and add a red Torii by the pond.\"",
     mcp: "execute · patch_entities(scale: 1.85, add: torii)",
     agent: "Scaled explorer to 1.85x and placed the red Torii clear of the lantern path.",
-    beforeVideo: "media/demos/resize_before.mp4",
-    beforePoster: "media/demos/resize_before.webp",
-    afterVideo: "media/demos/resize_after.mp4",
-    afterPoster: "media/demos/resize_after.webp",
+    beforeVideo: "media/demos/resize_before.mp4?v=9a94c7f",
+    beforePoster: "media/demos/resize_before.webp?v=9a94c7f",
+    afterVideo: "media/demos/resize_after.mp4?v=9a94c7f",
+    afterPoster: "media/demos/resize_after.webp?v=9a94c7f",
     beforeStatus: "Before · 1.0x explorer",
     afterStatus: "After · 1.85x explorer + Torii",
     note: "Auto-playing real native Apple Metal before and after recordings on the exact same camera path.",
@@ -167,10 +167,10 @@ const AGENT_DEMOS = {
     user: "\"Switch this sunny cottage to warm twilight with glowing lanterns.\"",
     mcp: "execute · set_light(sky: twilight, lamps: 2.6x)",
     agent: "Swapped to twilight sky irradiance, boosted lanterns, and enabled Karis bloom.",
-    beforeVideo: "media/demos/twilight_before.mp4",
-    beforePoster: "media/demos/twilight_before.webp",
-    afterVideo: "media/demos/twilight_after.mp4",
-    afterPoster: "media/demos/twilight_after.webp",
+    beforeVideo: "media/demos/twilight_before.mp4?v=9a94c7f",
+    beforePoster: "media/demos/twilight_before.webp?v=9a94c7f",
+    afterVideo: "media/demos/twilight_after.mp4?v=9a94c7f",
+    afterPoster: "media/demos/twilight_after.webp?v=9a94c7f",
     beforeStatus: "Before · Afternoon sun",
     afterStatus: "After · Lantern twilight",
     note: "Exact same 3D scene transformed purely via lighting data with zero code edits.",
@@ -201,10 +201,10 @@ const AGENT_DEMOS = {
     user: "\"Smooth out the traveler's walk up the slope so the boots never slide.\"",
     mcp: "execute · enable_slope_ik(blend: inertial)",
     agent: "Enabled inertial dead blending and terrain slope IK. Verified 0 foot-slip events.",
-    beforeVideo: "media/features/07_animate_characters.mp4",
-    beforePoster: "media/features/07_animate_characters.webp",
-    afterVideo: "media/features/07_animate_characters.mp4",
-    afterPoster: "media/features/07_animate_characters.webp",
+    beforeVideo: "media/features/07_animate_characters.mp4?v=9a94c7f",
+    beforePoster: "media/features/07_animate_characters.webp?v=9a94c7f",
+    afterVideo: "media/features/07_animate_characters.mp4?v=9a94c7f",
+    afterPoster: "media/features/07_animate_characters.webp?v=9a94c7f",
     beforeStatus: "Slope IK · 0 foot-slip verified",
     afterStatus: "Slope IK · 0 foot-slip verified",
     note: "Dual-quaternion skinning, XPBD cloth scarf, and automated temporal foot-slip checks on Metal.",
@@ -222,9 +222,9 @@ const CAPABILITIES = [
   {
     title: "128x72 AI vision and playtest",
     desc: "Agents read exact object visibility and foot-slip audits in a handful of tokens.",
-    proof: "211 walker pixels · 0 temporal foot-slip",
-    video: "media/features/12_playtest_and_debug.mp4",
-    still: "media/features/12_playtest_and_debug.webp",
+    proof: "230 walker pixels · 0 temporal foot-slip",
+    video: "media/features/12_playtest_and_debug.mp4?v=9a94c7f",
+    still: "media/features/12_playtest_and_debug.webp?v=9a94c7f",
     wide: true
   },
   {
@@ -238,8 +238,8 @@ const CAPABILITIES = [
   {
     title: "Build 3D worlds",
     desc: "Swap terrain, water, sky, and scatter declaratively without touching code.",
-    video: "media/features/01_build_3d_worlds.mp4",
-    still: "media/features/01_build_3d_worlds.webp"
+    video: "media/features/01_build_3d_worlds.mp4?v=9a94c7f",
+    still: "media/features/01_build_3d_worlds.webp?v=9a94c7f"
   },
   {
     title: "2D pixel games with GPU GI",
@@ -250,8 +250,8 @@ const CAPABILITIES = [
   {
     title: "Self-explaining pathfinding",
     desc: "NavMesh, JPS+, and ORCA avoidance that explain blocked corridors directly.",
-    video: "media/features/05_integrate_pathfinding.mp4",
-    still: "media/features/05_integrate_pathfinding.webp"
+    video: "media/features/05_integrate_pathfinding.mp4?v=9a94c7f",
+    still: "media/features/05_integrate_pathfinding.webp?v=9a94c7f"
   },
   {
     title: "Rollback multiplayer + Tear chaos",
@@ -265,39 +265,39 @@ const CAPABILITIES = [
     title: "Character animation and slope IK",
     desc: "Dual-quaternion skinning, dead blending, and XPBD cloth verified frame by frame.",
     proof: "DQS + Dead Blending + 0 foot-slip",
-    video: "media/features/07_animate_characters.mp4",
-    still: "media/features/07_animate_characters.webp",
+    video: "media/features/07_animate_characters.mp4?v=9a94c7f",
+    still: "media/features/07_animate_characters.webp?v=9a94c7f",
     wide: true
   },
   {
     title: "Light any scene",
     desc: "Toggle HDR sky, IBL, PCSS, XeGTAO, lamps, Karis bloom, and AgX live.",
-    video: "media/features/04_light_a_scene.mp4",
-    still: "media/features/04_light_a_scene.webp"
+    video: "media/features/04_light_a_scene.mp4?v=9a94c7f",
+    still: "media/features/04_light_a_scene.webp?v=9a94c7f"
   },
   {
     title: "Visual effects and foley",
     desc: "Rain, embers, steam, and sparks locked to synced procedural audio.",
-    video: "media/features/06_create_visual_effects.mp4",
-    still: "media/features/06_create_visual_effects.webp"
+    video: "media/features/06_create_visual_effects.mp4?v=9a94c7f",
+    still: "media/features/06_create_visual_effects.webp?v=9a94c7f"
   },
   {
     title: "Offline 3D models",
     desc: "Cook PBR props and rigs with Bloodshot and Baku with zero runtime bloat.",
-    video: "media/features/08_make_3d_models.mp4",
-    still: "media/features/08_make_3d_models.webp"
+    video: "media/features/08_make_3d_models.mp4?v=9a94c7f",
+    still: "media/features/08_make_3d_models.webp?v=9a94c7f"
   },
   {
     title: "Game UIs and cameras",
     desc: "Automated layout, contrast, and hit-target audits plus multi-shot camera splines.",
-    video: "media/features/09_build_game_uis.mp4",
-    still: "media/features/09_build_game_uis.webp"
+    video: "media/features/09_build_game_uis.mp4?v=9a94c7f",
+    still: "media/features/09_build_game_uis.webp?v=9a94c7f"
   },
   {
     title: "1080p60 proof clips",
     desc: "Deterministic BT.709 H.264 gameplay videos with synced audio in one call.",
-    video: "media/features/13_record_gameplay_clips.mp4",
-    still: "media/features/13_record_gameplay_clips.webp"
+    video: "media/features/13_record_gameplay_clips.mp4?v=9a94c7f",
+    still: "media/features/13_record_gameplay_clips.webp?v=9a94c7f"
   }
 ];
 
@@ -1030,8 +1030,8 @@ document.querySelectorAll("[data-open-reel]").forEach((btn) => {
     openLightbox([{
       title: "Myaku 54-Second Engine Reel",
       desc: "Nine native rendering styles captured straight off Apple Metal at 1080p60 with original procedural audio.",
-      video: "media/myaku_sizzle_reel.mp4",
-      still: "media/styles/cozy_isometric.webp",
+      video: "media/myaku_sizzle_reel.mp4?v=9a94c7f",
+      still: "media/styles/cozy_isometric.webp?v=9a94c7f",
       facts: [["Format", "54 seconds, 1920x1080 at 60 fps, BT.709 H.264 + AAC"]]
     }], 0);
   });
