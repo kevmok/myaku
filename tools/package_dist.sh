@@ -8,10 +8,10 @@ set -euo pipefail
 export PATH="$HOME/.blood/bin:$PATH"
 export LC_ALL=C
 
-usage() { echo "usage: tools/package_dist.sh [--version 0.3.0] [--out DIR] [--verify]"; }
+usage() { echo "usage: tools/package_dist.sh [--version 0.3.3] [--out DIR] [--verify]"; }
 die() { echo "package_dist: $*" >&2; exit 1; }
 
-version="0.3.0"
+version="0.3.3"
 out=""
 verify=false
 while (($#)); do
@@ -82,6 +82,7 @@ ver_out=$("$myaku_bin" --version)
 [[ "$ver_out" == "myaku $version" ]] || die "expected 'myaku $version', got '$ver_out'"
 studio_ver_out=$("$studio_bin" --version)
 [[ "$studio_ver_out" == "myaku-studio $version" ]] || die "expected 'myaku-studio $version', got '$studio_ver_out'"
+[[ "$("$kit_player" --version)" == "myaku-player $version" ]] || die "player version mismatch"
 "$studio_bin" --help >/dev/null || die "myaku-studio --help failed"
 
 # Assemble self-contained starter workspace (all 11 showcase worlds + sandboxes, cams, prefabs, assets, font, locales).
@@ -126,6 +127,11 @@ cp "$root"/assets/models/*.glb "$starter/assets/models/"
 cp -R "$root/assets/outdoor" "$starter/assets/outdoor"
 cp -R "$root/assets/showcase" "$starter/assets/showcase"
 cp "$root/locales/en.json" "$root/locales/fr.json" "$starter/locales/"
+mkdir -p "$starter/plugins" "$starter/.vscode"
+cp -R "$root/plugins/bounce" "$starter/plugins/"
+cp "$root/myaku.lock" "$starter/"
+cp -R "$root/schemas" "$starter/"
+cp "$root/.vscode/settings.json" "$starter/.vscode/"
 cat > "$starter/AGENTS.md" <<'STARTER_AGENTS'
 # Myaku Starter Workspace
 
@@ -147,6 +153,10 @@ Included showcase worlds (11) & sandboxes:
 - `scenes/sandbox3d.json` — 3D physics sandbox (crates, ramp, steel ball, pendulum, spring)
 - `scenes/sandbox2d.json` — 2D physics sandbox (wooden crates, ramp, bouncing balls)
 - `scenes/courtyard3d.json` — 3D PBR courtyard with textured stone, lanterns, and shadows
+- `scenes/metrics_zoo3d.json` — controller clearances for `myaku metrics audit`
+
+Review `plugins/bounce/plugin.json` before opting in with `myaku studio --plugins`.
+Use `myaku new --list` to see the seven playable projects you can create.
 
 Start with `search({ query: "load scene" })` or load a scene directly in Lua:
 `myaku.scene.load("scenes/sandbox3d.json")`.
@@ -177,6 +187,8 @@ Quickstart:
   ./bin/myaku doctor
   ./bin/myaku new lantern --template topdown2d
   ./bin/myaku play lantern
+  ./bin/myaku play lantern --headless
+  (cd lantern && ../bin/myaku studio)
   ./bin/myaku --version
   ./bin/myaku mcp --stdio --workspace ./starter --allow-writes
   ./bin/myaku dev ./starter --mcp-http --allow-writes
@@ -275,7 +287,9 @@ rm -f "$out/$mcpb_name"
 # ---------------------------------------------------------------------------
 # Artifact 3 & 4: install.sh + SHA256SUMS.txt
 # ---------------------------------------------------------------------------
-cp "$root/install.sh" "$out/install.sh"
+# The downloadable installer must default to its own release, including when
+# testing an unpublished build. Leave the checkout's public download pin alone.
+sed -E "s/v[0-9]+\\.[0-9]+\\.[0-9]+/v$version/g" "$root/install.sh" > "$out/install.sh"
 chmod +x "$out/install.sh"
 (
     cd "$out"
@@ -287,22 +301,48 @@ if $verify; then
 
     # 1. Verify install.sh end-to-end into an isolated MYAKU_HOME (no PATH edits).
     test_home="$scratch/test_install_home"
-    MYAKU_HOME="$test_home" MYAKU_VERSION="v$version" MYAKU_ARCHIVE_DIR="$out" MYAKU_NO_PATH=1 sh "$out/install.sh"
+    MYAKU_HOME="$test_home" MYAKU_VERSION="" MYAKU_ARCHIVE_DIR="$out" MYAKU_NO_PATH=1 sh "$out/install.sh"
     [[ "$("$test_home/bin/myaku" --version)" == "myaku $version" ]] || die "installed myaku --version mismatch"
     [[ "$("$test_home/bin/myaku-studio" --version)" == "myaku-studio $version" ]] || die "installed myaku-studio --version mismatch"
     "$test_home/bin/myaku-studio" --help >/dev/null || die "installed myaku-studio --help failed"
 
     # Exercise the installed SDK without access to a source checkout.
     mkdir -p "$scratch/games"
+    # The subshell must stop on the first error. Putting it on the left of
+    # || would disable errexit throughout the entire sequence.
+    set +e
     (
+        set -e
+        cli="$test_home/bin/myaku"
         cd "$scratch/games"
+        "$cli" metrics audit
         for kit in toy2d arcade2d topdown2d platformer2d cozy3d sandbox3d character3d; do
-            "$test_home/bin/myaku" new "$kit" --template "$kit"
-            "$test_home/bin/myaku" play "$kit" --headless
-            "$test_home/bin/myaku" play "$kit" --frames 2
+            "$cli" new "$kit" --template "$kit"
+            "$cli" play "$kit" --headless | tee "$scratch/$kit-headless.log"
+            (cd "$kit" && blood run game) | tee "$scratch/$kit-source.log"
+            hash=$(sed -n 's/.*state_hash=\([0-9][0-9]*\)$/\1/p' "$scratch/$kit-headless.log")
+            [[ -n "$hash" ]] || die "no replay hash for $kit"
+            grep -q " hash=$hash$" "$scratch/$kit-source.log" || die "$kit source and installed replay differ"
+            "$cli" play "$kit" --frames 2
+            (cd "$kit" && "$cli" studio --hidden --auto-exit-frames 3 --screenshot-out "$scratch/$kit.png")
+            test -s "$scratch/$kit.png"
         done
-        (cd topdown2d && blood run game)
-    ) >"$scratch/starter-runs.log" 2>&1 || { tail -40 "$scratch/starter-runs.log"; die "installed starter verification failed"; }
+        cd topdown2d
+        "$cli" plugins new torch scenes/main.json lantern
+        "$cli" plugins lock torch
+        "$cli" plugins bake myaku.ext.torch.place scenes/main.json scenes/alternate.json
+        "$cli" play --scene scenes/alternate.json --headless
+        "$cli" studio --plugins --hidden --auto-exit-frames 3
+        "$cli" level example > river.plan.json
+        "$cli" level apply --plan river.plan.json --out scenes/river.json
+        "$cli" metrics audit --scene scenes/river.json
+        "$cli" level walk --scene scenes/river.json --from 0,3 --to 0,-4
+        cd "$test_home/starter"
+        "$cli" plugins bake myaku.ext.bounce.launch scenes/sandbox3d.json scenes/bouncy3d.json
+    ) >"$scratch/starter-runs.log" 2>&1
+    result=$?
+    set -e
+    if (( result )); then tail -40 "$scratch/starter-runs.log"; die "installed starter verification failed"; fi
 
     # 1b. Verify all 11 built-in showcase scenes are bundled in starter/scenes/.
     for scene in "${showcase_scenes[@]}"; do
@@ -388,7 +428,7 @@ reqs = [
     {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": "2025-11-25",
         "capabilities": {},
-        "clientInfo": {"name": "mcpb-verify", "version": "0.3.0"}
+        "clientInfo": {"name": "mcpb-verify", "version": "0.3.3"}
     }},
     {"jsonrpc": "2.0", "method": "notifications/initialized"},
     {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},

@@ -132,7 +132,7 @@ for file in myaku-player "$sdl" assets.mpak README.txt; do
 done
 if $verify; then
     player_ver=$("$player" --version)
-    [[ "$player_ver" == "myaku-player 0.3.0" ]] || die "expected 'myaku-player 0.3.0', got '$player_ver'"
+    [[ "$player_ver" == "myaku-player 0.3.3" ]] || die "expected 'myaku-player 0.3.3', got '$player_ver'"
     verify_scene() {
         local empty
         empty=$(mktemp -d "$scratch/empty.XXXXXX")
