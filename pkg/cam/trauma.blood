@@ -1,0 +1,226 @@
+// Unified render-only camera shake and directional recoil kick (D11).
+// Combines Eiserloh's trauma^2 / trauma^3 curve with pure-IEEE 1D gradient Perlin noise
+// and Nijman's critically damped directional recoil spring. Zero heap allocations, zero libm.
+namespace myaku_cam
+
+priv const TRAUMA_TWO_LN2: f32 = 1.38629436
+/// Wraps accumulated noise time smoothly well before `f32` precision degrades.
+priv const TRAUMA_TIME_WRAP_S: f32 = 10000.0
+/// Channel phase-offset stream salt so X, Y, Z, pitch, yaw, and roll never zero-cross in lockstep.
+priv const PERLIN_PHASE_SALT: u64 = 0x9E3779B97F4A7C15
+
+/// Tuning for live trauma-based camera shake and recoil kick.
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct TraumaConfig {
+    /// Linear trauma decay per second (e.g. `1.5` clears full trauma in `~0.67 s`).
+    pub decay_per_s: f32 = 1.5
+    /// Trauma-to-shake power curve: `2` (`trauma^2`) or `3` (`trauma^3`).
+    pub exponent: u32 = 2
+    /// Maximum rotational shake in degrees at `trauma == 1.0`.
+    pub max_angle_deg: f32 = 4.0
+    /// Maximum 2D translational shake (world units or logical pixels) at `trauma == 1.0`.
+    pub max_offset_2d: f32 = 12.0
+    /// Maximum 3D translational shake (metres) at `trauma == 1.0`.
+    pub max_offset_3d: f32 = 0.25
+    /// 1D gradient Perlin noise frequency in Hz.
+    pub noise_freq_hz: f32 = 18.0
+    /// Half-life (seconds) of the critically damped recoil kick spring.
+    pub kick_halflife_s: f32 = 0.08
+}
+
+/// Render-only live shake and recoil state. Plain `Copy` data, zero heap allocations.
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct TraumaState {
+    pub trauma: f32 = 0.0
+    pub time_s: f32 = 0.0
+    pub kick_x: f32 = 0.0
+    pub kick_y: f32 = 0.0
+    pub kick_z: f32 = 0.0
+    pub kick_vx: f32 = 0.0
+    pub kick_vy: f32 = 0.0
+    pub kick_vz: f32 = 0.0
+    pub seed: u64 = 1
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TraumaState.new(seed: u64) -> TraumaState {
+    TraumaState { seed }
+}
+
+/// Adds positive trauma clamped to `[0, 1]`. Non-finite or non-positive deltas are ignored.
+@budget(max_heap_allocs: 0)
+pub fn TraumaState.add_trauma(mut s: TraumaState, delta: f32) {
+    if !delta.is_finite() || delta <= 0.0 {
+        return
+    }
+    let next = s.trauma + delta
+    s.trauma = if next >= 1.0 { 1.0 } else if next > 0.0 { next } else { 0.0 }
+}
+
+/// Applies an immediate directional recoil displacement that decays smoothly back to zero via a
+/// critically damped spring. Non-finite components are ignored.
+@budget(max_heap_allocs: 0)
+pub fn TraumaState.add_kick(mut s: TraumaState, dx: f32, dy: f32, dz: f32) {
+    if dx.is_finite() {
+        let nx = s.kick_x + dx
+        if nx.is_finite() { s.kick_x = nx }
+    }
+    if dy.is_finite() {
+        let ny = s.kick_y + dy
+        if ny.is_finite() { s.kick_y = ny }
+    }
+    if dz.is_finite() {
+        let nz = s.kick_z + dz
+        if nz.is_finite() { s.kick_z = nz }
+    }
+}
+
+/// Advances noise time, linearly decays trauma, and steps the critically damped recoil kick
+/// spring by `dt_s` seconds. Non-finite or non-positive `dt_s` is a no-op.
+@budget(max_heap_allocs: 0)
+pub fn TraumaState.step(mut s: TraumaState, dt_s: f32, config: TraumaConfig) {
+    if !dt_s.is_finite() || dt_s <= 0.0 {
+        return
+    }
+    let next_t = s.time_s + dt_s
+    s.time_s = if !next_t.is_finite() || next_t >= TRAUMA_TIME_WRAP_S {
+        next_t - std.f32.floor(next_t / TRAUMA_TIME_WRAP_S) * TRAUMA_TIME_WRAP_S
+    } else {
+        next_t
+    }
+    let decay_rate = if config.decay_per_s.is_finite() && config.decay_per_s > 0.0 { config.decay_per_s } else { 0.0 }
+    if s.trauma > 0.0 && decay_rate > 0.0 {
+        let next_trauma = s.trauma - decay_rate * dt_s
+        s.trauma = if next_trauma > 0.0 { next_trauma } else { 0.0 }
+    }
+    let hl = config.kick_halflife_s
+    if !hl.is_finite() || hl <= 1.0e-4 {
+        s.kick_x = 0.0
+        s.kick_y = 0.0
+        s.kick_z = 0.0
+        s.kick_vx = 0.0
+        s.kick_vy = 0.0
+        s.kick_vz = 0.0
+        return
+    }
+    let y = TRAUMA_TWO_LN2 / hl
+    let e = cam_fast_negexp(y * dt_s)
+    step_kick_axis(mut s.kick_x, mut s.kick_vx, y, e, dt_s)
+    step_kick_axis(mut s.kick_y, mut s.kick_vy, y, e, dt_s)
+    step_kick_axis(mut s.kick_z, mut s.kick_vz, y, e, dt_s)
+}
+
+/// Evaluates 2D shake + recoil offset: `(dx, dy, roll_deg)`.
+@budget(max_heap_allocs: 0)
+pub fn TraumaState.sample_offset_2d(s: TraumaState, config: TraumaConfig) -> (f32, f32, f32) {
+    let shake = trauma_power(s.trauma, config.exponent)
+    if shake <= 0.0 {
+        return (s.kick_x, s.kick_y, 0.0)
+    }
+    let freq = if config.noise_freq_hz.is_finite() && config.noise_freq_hz > 0.0 { config.noise_freq_hz } else { 0.0 }
+    let t = s.time_s * freq
+    let amp_pos = shake * sanitize_nonneg(config.max_offset_2d)
+    let amp_ang = shake * sanitize_nonneg(config.max_angle_deg)
+    let dx = perlin_1d(s.seed, 0, t) * amp_pos + s.kick_x
+    let dy = perlin_1d(s.seed, 1, t) * amp_pos + s.kick_y
+    let roll_deg = perlin_1d(s.seed, 2, t) * amp_ang
+    (dx, dy, roll_deg)
+}
+
+/// Evaluates 3D shake + recoil offset: `(dx, dy, dz, pitch_deg, yaw_deg, roll_deg)`.
+@budget(max_heap_allocs: 0)
+pub fn TraumaState.sample_offset_3d(s: TraumaState, config: TraumaConfig) -> (f32, f32, f32, f32, f32, f32) {
+    let shake = trauma_power(s.trauma, config.exponent)
+    if shake <= 0.0 {
+        return (s.kick_x, s.kick_y, s.kick_z, 0.0, 0.0, 0.0)
+    }
+    let freq = if config.noise_freq_hz.is_finite() && config.noise_freq_hz > 0.0 { config.noise_freq_hz } else { 0.0 }
+    let t = s.time_s * freq
+    let amp_pos = shake * sanitize_nonneg(config.max_offset_3d)
+    let amp_ang = shake * sanitize_nonneg(config.max_angle_deg)
+    let dx = perlin_1d(s.seed, 0, t) * amp_pos + s.kick_x
+    let dy = perlin_1d(s.seed, 1, t) * amp_pos + s.kick_y
+    let dz = perlin_1d(s.seed, 2, t) * amp_pos + s.kick_z
+    let pitch_deg = perlin_1d(s.seed, 3, t) * amp_ang
+    let yaw_deg = perlin_1d(s.seed, 4, t) * amp_ang
+    let roll_deg = perlin_1d(s.seed, 5, t) * amp_ang
+    (dx, dy, dz, pitch_deg, yaw_deg, roll_deg)
+}
+
+/// Deterministic zero-allocation FNV-1a hash of every field in `TraumaState`.
+@budget(max_heap_allocs: 0)
+pub fn TraumaState.state_hash(s: TraumaState) -> u64 {
+    let h = core.fnv1a_f32(core.FNV1A_OFFSET_BASIS, s.trauma)
+    h = core.fnv1a_f32(h, s.time_s)
+    h = core.fnv1a_f32(h, s.kick_x)
+    h = core.fnv1a_f32(h, s.kick_y)
+    h = core.fnv1a_f32(h, s.kick_z)
+    h = core.fnv1a_f32(h, s.kick_vx)
+    h = core.fnv1a_f32(h, s.kick_vy)
+    h = core.fnv1a_f32(h, s.kick_vz)
+    core.fnv1a_u64(h, s.seed)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn trauma_power(trauma: f32, exponent: u32) -> f32 {
+    if !trauma.is_finite() || trauma <= 0.0 {
+        return 0.0
+    }
+    let t = if trauma >= 1.0 { 1.0 } else { trauma }
+    if exponent >= 3 { t * t * t } else { t * t }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sanitize_nonneg(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_kick_axis(mut x: f32, mut v: f32, y: f32, e: f32, dt: f32) {
+    let j1 = v + x * y
+    let nx = e * (x + j1 * dt)
+    let nv = e * (v - j1 * y * dt)
+    if nx.is_finite() && nv.is_finite() {
+        x = nx
+        v = nv
+    } else {
+        x = 0.0
+        v = 0.0
+    }
+}
+
+/// Pure-IEEE 1D gradient Perlin noise in `[-1, 1]` with quintic C2 fade and a per-channel
+/// phase offset so independent axes never zero-cross in lockstep. Zero libm calls.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn perlin_1d(seed: u64, channel: u64, x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0
+    }
+    let stream = core.SeededRng.fork_stream(seed, channel).state
+    // Fractional offset in [0.15, 0.85) avoids simultaneous lattice zero crossings at t = 0.
+    let phase_rng = core.SeededRng.fork_stream(seed, channel ^ PERLIN_PHASE_SALT)
+    let phase = 0.15 + 0.70 * phase_rng.next_f32_unit()
+    let sample_x = x + phase
+    let fl = std.f32.floor(sample_x)
+    let i0 = fl.to_i64()
+    let t = sample_x - fl
+    let g0 = perlin_grad(stream, i0.cast_unsigned())
+    let g1 = perlin_grad(stream, (i0 + 1).cast_unsigned())
+    let d0 = g0 * t
+    let d1 = g1 * (t - 1.0)
+    let u = t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+    // Max magnitude of `d0 + (d1 - d0) * u` for g0, g1 in [-1, 1] is 0.5 at t = 0.5,
+    // so multiplying by 2.0 spans [-1, 1].
+    let v = 2.0 * (d0 + (d1 - d0) * u)
+    if v > 1.0 { 1.0 } else if v < -1.0 { -1.0 } else { v }
+}
+
+/// Deterministic 1D gradient in `[-1, 1]` at integer lattice knot `knot`.
+@budget(max_heap_allocs: 0)
+priv fn perlin_grad(stream: u64, knot: u64) -> f32 {
+    let rng = core.SeededRng.fork_stream(stream, knot)
+    rng.next_f32_unit() * 2.0 - 1.0
+}
