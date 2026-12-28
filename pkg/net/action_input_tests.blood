@@ -1,0 +1,166 @@
+namespace myaku_net
+
+test "mapped input batches are versioned, canonical and lossless alongside legacy frames" {
+    let legacy = input_for(0, 1)
+    let old = WireWriter.encode(.InputBatch { inputs: [legacy] })?
+    assert old == [
+        1, 0, 4, 1, 0, 0, 21, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0
+        24, 252, 250, 0, 9, 0, 236, 255, 4, 0, 3
+    ]
+    let .InputBatch { inputs } = WireReader.decode(old)? else { fail Error.InvalidPacket }
+    assert inputs[0] == legacy && !has_action_data(inputs[0])
+
+    let mapped = input_for(1, 2)
+    mapped.buttons = std.u16.MAX
+    mapped.action_bits = 0x80000001
+    mapped.prev_action_bits = 0x7fff0123
+    mapped.action_tap_bits = 0x81234567
+    roundtrip(.InputBatch { inputs: [legacy, mapped] })?
+    let bytes = WireWriter.encode(.InputBatch { inputs: [mapped] })?
+    assert bytes.len() == 46 && bytes[2] == 12 && bytes[3] == 1
+    assert bytes.slice(34, 46) == [1, 0, 0, 128, 35, 1, 255, 127, 103, 69, 35, 129]
+    bytes[3] = 2
+    assert (try WireReader.decode(bytes)).err() == .Some(.DecodeError)
+    bytes[3] = 1
+    for i in 34..46 { bytes[i] = 0 }
+    assert (try WireReader.decode(bytes)).err() == .Some(.DecodeError)
+    let release = legacy
+    release.prev_action_bits = std.u32.MAX
+    roundtrip(.InputBatch { inputs: [release] })?
+    let tap = legacy
+    tap.action_tap_bits = 0x80000000
+    roundtrip(.InputBatch { inputs: [tap] })?
+}
+
+test "legacy and mapped batches respect the packet ceiling and rollback retransmission window" {
+    let legacy = input_for(0, 1)
+    let full = Vec.filled<SeatInputWire>(MAX_BATCH_INPUTS, legacy)
+    assert WireWriter.encode(.InputBatch { inputs: full })?.len() == 1377
+    let mapped = legacy
+    mapped.action_bits = 0x80000000
+    let inputs = Vec.filled<SeatInputWire>(MAX_ACTION_BATCH_INPUTS, mapped)
+    let bytes = WireWriter.encode(.InputBatch { inputs: inputs.clone() })?
+    assert bytes.len() == 1366
+    assert WireReader.decode(bytes)? == .InputBatch { inputs: inputs.clone() }
+    inputs.push(legacy)
+    assert (try WireWriter.encode(.InputBatch { inputs })).err() == .Some(.PayloadTooLarge)
+
+    let c = RollbackController.new(RollbackConfig {
+        max_rollback_ticks: 64, input_delay_ticks: 0, max_prediction_ticks: 64, seat_count: 1
+    })?
+    for t in 0..60 {
+        let _ = c.submit_local_input(if t == 40 { mapped } else { legacy })?
+        assert c.plan_next_step() is .Advance { .. }
+    }
+    // A late extension must not push an already full legacy prefix over the MTU.
+    let prefix = c.local_inputs_from(0, 60)
+    assert prefix.len() == 40
+    let _ = WireWriter.encode(.InputBatch { inputs: prefix })?
+    let mixed = c.local_inputs_from(15, 60)
+    assert mixed.len() == MAX_ACTION_BATCH_INPUTS && mixed[25].action_bits == mapped.action_bits
+    let _ = WireWriter.encode(.InputBatch { inputs: mixed })?
+}
+
+test "rollback conversion and merged seats retain all mapped and legacy actions" {
+    let frame = core.InputFrame.empty(9, core.SeatId { raw: 1 })
+    frame.sequence = 7
+    frame.move_x = -0.5
+    frame.move_y = 0.75
+    frame.action_chime = true
+    frame.action_reset = true
+    frame.action_pause = true
+    frame.action_speed_up = true
+    frame.action_speed_down = true
+    frame.action_bits = 0x80000001
+    frame.prev_action_bits = 0x80000002
+    frame.action_tap_bits = 4
+    let wire = rollback_input_from_frame(frame, ConnEpoch { raw: 1 })?
+    assert wire.buttons == 15 && wire.action && wire.seq == 7 && wire.tick == 9
+    let decoded = rollback_input_to_frame(wire)
+    assert decoded.action_chime && decoded.action_pause && decoded.action_reset
+    assert decoded.action_speed_up && decoded.action_speed_down
+    assert decoded.move_x == -0.5 && decoded.move_y == 0.75
+    assert decoded.action_pressed(0) && decoded.action_released(1) && decoded.action_held(31)
+    assert decoded.action_pressed(2) && decoded.action_released(2)
+    let second = neutral_input(core.SeatId.local(), 9)
+    second.action_bits = 8
+    let merged = merge_seat_inputs_to_frame(9, [wire, second])
+    assert merged.action_bits == 0x80000009 && merged.prev_action_bits == 0x80000002
+    assert merged.action_tap_bits == 4 && merged.action_pressed(3)
+}
+
+test "late action corrections resimulate a press once and predict only its held level" {
+    let config = RollbackConfig { input_delay_ticks: 0 }
+    let c = RollbackController.new(config)?
+    let local = neutral_input(core.SeatId.local(), 0)
+    for t in 0..3 {
+        let _ = c.submit_local_input(local)?
+        assert c.plan_next_step() is .Advance { .. }
+        c.record_tick_hash(t, 100 + t)
+    }
+    let remote = neutral_input(core.SeatId { raw: 1 }, 0)
+    remote.action_bits = 0x80000000
+    remote.action_tap_bits = 1
+    assert c.receive_remote_input(remote)?
+    assert c.tick_hash(0).is_none() && c.tick_hash(2).is_none()
+    let .RollbackAndResim { restore_tick, per_tick_inputs, .. } = c.plan_next_step() else { fail Error.InvalidPacket }
+    assert restore_tick == 0 && per_tick_inputs.len() == 3
+    let first = rollback_input_to_frame(per_tick_inputs[0][1])
+    assert first.action_pressed(31) && first.action_pressed(0) && first.action_released(0)
+    for t in 1..3 {
+        let predicted = rollback_input_to_frame(per_tick_inputs[t][1])
+        assert predicted.action_held(31) && !predicted.action_pressed(31)
+        assert !predicted.action_pressed(0) && !predicted.action_released(0)
+    }
+    let duplicate = remote
+    duplicate.prev_action_bits = 1
+    assert (try c.receive_remote_input(duplicate)).err() == .Some(.InvalidSequence)
+    duplicate = remote
+    duplicate.action_tap_bits = 0
+    assert (try c.receive_remote_input(duplicate)).err() == .Some(.InvalidSequence)
+
+    let released = neutral_input(remote.seat, 1)
+    released.prev_action_bits = remote.action_bits
+    assert c.receive_remote_input(released)?
+    let .RollbackAndResim { per_tick_inputs: corrected, .. } = c.plan_next_step() else { fail Error.InvalidPacket }
+    assert rollback_input_to_frame(corrected[0][1]).action_released(31)
+    assert !rollback_input_to_frame(corrected[1][1]).action_released(31)
+}
+
+test "rollback hashes reflect action history before and after confirmation" {
+    let config = RollbackConfig { input_delay_ticks: 0 }
+    let baseline = RollbackController.new(config)?
+    let local = neutral_input(core.SeatId.local(), 0)
+    let remote = neutral_input(core.SeatId { raw: 1 }, 0)
+    let _ = baseline.submit_local_input(local)?
+    let pending = baseline.state_hash()
+    let _ = baseline.receive_remote_input(remote)?
+    for field in 0..3 {
+        let c = RollbackController.new(config)?
+        let input = local
+        if field == 0 { input.action_bits = 1 }
+        if field == 1 { input.prev_action_bits = 1 }
+        if field == 2 { input.action_tap_bits = 1 }
+        let _ = c.submit_local_input(input)?
+        assert c.state_hash() != pending
+        let _ = c.receive_remote_input(remote)?
+        assert c.state_hash() != baseline.state_hash()
+    }
+}
+
+test "scheduler submissions and Tear tokens retain 32-bit actions alongside legacy buttons" {
+    let s = NetScheduler.open(42, .None)
+    let action = SchedulerOp.SubmitInput {
+        seat: core.SeatId.local(), move_x_milli: -10, move_y_milli: 8, buttons: 4
+        action_bits: 0x80000001, prev_action_bits: 2, action_tap_bits: 4
+    }
+    let token = action_wire(action)
+    assert token.action_bits == .Some(0x80000001) && token.prev_action_bits == .Some(2) && token.action_tap_bits == .Some(4)
+    assert std.json.decode<TearAction>(std.json.encode(token))? == token
+    assert s.act(action).is_none()
+    let .InputBatch { inputs } = WireReader.decode(s.net.pending_packets()[0].payload)? else { fail Error.InvalidPacket }
+    assert inputs[0] == s.clients[0].history.unacknowledged()[0]
+    assert inputs[0].action_bits == 0x80000001 && inputs[0].prev_action_bits == 2 && inputs[0].action_tap_bits == 4
+    assert s.drain_and_verify_convergence(12).is_none()
+    assert s.server.entities[0].flags == 4
+}
