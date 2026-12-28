@@ -50,14 +50,14 @@ Pick the way you work. No Blood compiler, Homebrew, or Unity/Unreal install is r
 
 ### Option 1 — Claude Desktop (No Terminal)
 
-1. Download [**`myaku-v0.1.0-macos-arm64.mcpb`**](https://github.com/kevmok/myaku/releases/latest/download/myaku-v0.1.0-macos-arm64.mcpb) (6.7 MB).
+1. Download [**`myaku-v0.2.0-macos-arm64.mcpb`**](https://github.com/kevmok/myaku/releases/latest/download/myaku-v0.2.0-macos-arm64.mcpb) (6.9 MB).
 2. Open **Claude Desktop → Settings → Extensions** and drag in the `.mcpb` file (or double-click it).
 3. Accept the default `~/MyakuGames` folder (Myaku seeds 2D and 3D starter scenes automatically if it is empty).
 4. Ask Claude: *"Load `scenes/sandbox3d.json`, take a screenshot, and build a taller crate tower with glowing twilight lighting."*
 
 ### Option 2 — Claude Code, Codex, OpenCode, or Terminal (1-Line Install)
 
-Install `myaku` + `libSDL3.0.dylib` + starter worlds into `~/.myaku` (SHA-256 verified):
+Install `myaku` + `myaku-studio` + `libSDL3.0.dylib` + starter worlds into `~/.myaku` (SHA-256 verified):
 
 ```sh
 curl -fsSL https://github.com/kevmok/myaku/releases/latest/download/install.sh | sh
@@ -194,21 +194,25 @@ tools/package_release.sh --verify
 tools/package_dist.sh --verify
 ```
 
-### Export to the Browser
+### Export to the Browser (2D & 3D WebAssembly)
 
-`tools/export_web.sh` compiles `core`, `world`, `phys2` and `author` to WebAssembly (`brew install lld`) and
-bundles them with a zero-dependency player. Serve the folder from any static host.
+`tools/export_web.sh` (2D, `phys2`, ~220 KB gzipped) and `tools/export_web3d.sh` (3D, `phys3`, ~423 KB gzipped) compile Myaku's real Pure-Blood simulation packages to zero-import `wasm32-unknown-unknown` (`brew install lld`) and bundle them with zero-dependency browser players.
 
 ```sh
-tools/export_web.sh                                              # three arcade games, into dist/web-export
-tools/export_web.sh --scene scenes/neon2d.json --out /tmp/neon   # one Scene2D
+tools/export_web.sh                                                    # three 2D arcade games -> dist/web-export
+tools/export_web.sh --scene scenes/neon2d.json --out /tmp/neon         # one Scene2D
+tools/export_web3d.sh                                                  # three 3D WebGL2 demos -> dist/web3d-export
+tools/export_web3d.sh --scene scenes/sandbox3d.json --out /tmp/box3d   # one Scene3D
 ```
 
-To embed a game in your own page or a Three.js `CanvasTexture`:
+Embed either player in any page (or drive a Three.js `CanvasTexture`):
 
 ```js
 import { createMyakuWebPlayer } from "./myaku-web-player.mjs"
-const player = createMyakuWebPlayer(canvas, { wasmUrl: "myaku_web.wasm", gameId: 0, attractMode: true })
+const player2d = createMyakuWebPlayer(canvas2d, { wasmUrl: "myaku_web.wasm", gameId: 0, attractMode: true })
+
+import { createMyakuWeb3DPlayer } from "./myaku-web3d-player.mjs"
+const player3d = createMyakuWeb3DPlayer(canvas3d, { wasmUrl: "myaku_web3d.wasm", gameId: 0, attractMode: true })
 ```
 
 ---
