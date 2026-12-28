@@ -5,9 +5,11 @@ export LC_ALL=C
 
 # --spirv-cross uses glslang, spirv-val and spirv-cross instead of SDL_shadercross.
 # --graphics-only preserves every pre-Slice 6 blob and cooks stages 25 onward.
+# --studio-only preserves every previous blob and cooks the viewport stages.
 # --reindex regenerates the fallback and manifest from an existing MSL cook.
 case "${1:-}" in
     --graphics-only) cook=graphics ;;
+    --studio-only) cook=studio ;;
     --reindex) cook=reindex ;;
     --spirv-cross) cook=spirv-cross ;;
     "")
@@ -16,7 +18,7 @@ case "${1:-}" in
             exit 0
         fi
         cook=shadercross ;;
-    *) echo "usage: $0 [--reindex | --spirv-cross | --graphics-only]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--reindex | --spirv-cross | --graphics-only | --studio-only]" >&2; exit 2 ;;
 esac
 
 tmp=$(mktemp -d)
@@ -244,11 +246,20 @@ pub fn embedded_lab_msl_shaders_graphics_ids() -> CookedShaderSet {
     graphics_ids_msl(mut blobs)
     CookedShaderSet.from_loaded_graphics_ids(move blobs)
 }
+
+/// Only Studio prewarms the viewport overlays.
+pub fn embedded_studio_msl_shaders() -> Vec<Vec<u8>> {
+    let blobs: Vec<Vec<u8>> = []
+    fullscreen_msl(mut blobs)
+    debug_draw_msl(mut blobs)
+    greybox_grid_msl(mut blobs)
+    blobs
+}
 BLOOD
 
-manifest="$tmp/manifest.json"
-printf '{"shaders": [\n' > "$manifest"
-separator=''
+manifests=("$tmp/manifest.json" "$tmp/studio.json")
+separators=("" "")
+for manifest in "${manifests[@]}"; do printf '{"shaders": [\n' > "$manifest"; done
 # Append only: shader indices are positions in this order. Skinned programs link with the
 # fragment stage of their static counterpart, so they have no fragment stage of their own.
 index=0
@@ -262,8 +273,12 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
     composite2d:frag skinned_pbr3d_dqs:vert skinned3d_dqs_shadow:vert skinned_dqs_depth_cutout:vert \
     outline_dqs:vert particle_soft \
     terrain3d water3d sky_hdr:frag pbr3d_wind_instanced:vert depth_wind_instanced:vert \
-    depth_cutout_instanced:vert depth_cutout_wind_instanced:vert; do
+    depth_cutout_instanced:vert depth_cutout_wind_instanced:vert debug_draw greybox_grid:frag; do
     name=${program%%:*}
+    # The player reads the main manifest and its binding table. Keep even the
+    # names and paths of Studio's optional shaders out of both.
+    group=0
+    case "$name" in debug_draw|greybox_grid) group=1 ;; esac
     exts="vert frag"
     if [[ $program == *:* ]]; then exts=${program#*:}; fi
     printf '\npriv fn %s_msl(mut blobs: Vec<Vec<u8>>) {\n' "$name" >> "$fallback"
@@ -302,11 +317,15 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
             sky_hdr.frag) samplers=1 ;;
             pbr3d_wind_instanced.vert|depth_wind_instanced.vert) storage=1 ;;
             depth_cutout_instanced.vert|depth_cutout_wind_instanced.vert) storage=1 ;;
+            debug_draw.vert) storage=1 ;;
+            debug_draw.frag) uniforms=0 ;;
+            greybox_grid.frag) samplers=1 ;;
         esac
         # New stages always use the same validated SPIR-V route, even on a shadercross host.
         route=$cook
         if [[ $cook == graphics ]]; then route=reindex; fi
         if (( index >= 25 )) && [[ $cook != reindex ]]; then route=spirv-cross; fi
+        if [[ $cook == studio && $group == 0 ]]; then route=reindex; fi
         src="shaders/src/$stem.hlsl"
         dst="shaders/cooked/$stem.metal"
         file="$tmp/$stem.metal"
@@ -361,6 +380,9 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
                 sky_hdr.frag) layout="0 64 80 96" ;;
                 depth_cutout_instanced.vert) layout="0 64 128 192 0 0 64 0 80" ;;
                 pbr3d_wind_instanced.vert|depth_wind_instanced.vert|depth_cutout_wind_instanced.vert) layout="0 64 80 96 0 64 128 192 0 0 112" ;;
+                debug_draw.vert) layout="0 16 32 0 0 64 0 80" ;;
+                debug_draw.frag) layout="" ;;
+                greybox_grid.frag) layout="0 64 80" ;;
                 *) layout="0 16" ;;
             esac
             # Reflection lists field offsets first, then block sizes (0 for runtime arrays).
@@ -394,15 +416,15 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
             grep -Eq "constant [A-Za-z0-9_]+& [A-Za-z0-9_]+ \[\[buffer\($slot\)\]\]" "$file"
         done
         if [[ $storage == 1 ]]; then grep -Eq "const device [^,]* \[\[buffer\($uniforms\)\]\]" "$file"; fi
-        if (( index >= 25 )) && [[ $metal == true ]]; then
+        if (( index >= 25 )) && [[ $metal == true && $route != reindex ]]; then
             xcrun -sdk macosx metal -c "$file" -o "$tmp/$stem.air"
         fi
         index=$((index + 1))
         storage_field=''
         if [[ $storage == 1 ]]; then storage_field='"num_storage_buffers":1,'; fi
         printf '%s    {"name":"%s","stage":"%s","entrypoint":"%s","format":"msl","num_samplers":%d,"num_uniform_buffers":%d,%s"source":"%s","cooked":"%s","fnv1a":"%s"}' \
-            "$separator" "$name" "$stage" "$entry" "$samplers" "$uniforms" "$storage_field" "$src" "$dst" "$(fnv1a "$file")" >> "$manifest"
-        separator=$',\n'
+            "${separators[group]}" "$name" "$stage" "$entry" "$samplers" "$uniforms" "$storage_field" "$src" "$dst" "$(fnv1a "$file")" >> "${manifests[group]}"
+        separators[group]=$',\n'
         # Multiline literals strip common indentation and the final newline.
         echo '    blobs.push(std.bytes.of_str("""' >> "$fallback"
         sed '/./s/^/        /' "$file" >> "$fallback"
@@ -411,8 +433,8 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
     done
     printf '}\n' >> "$fallback"
 done
-printf '\n]}\n' >> "$manifest"
+for manifest in "${manifests[@]}"; do printf '\n]}\n' >> "$manifest"; done
 mkdir -p shaders/cooked
 if [[ $cook != reindex ]]; then cp "$tmp"/*.metal shaders/cooked/; fi
-cp "$manifest" shaders/cooked/manifest.json
+cp "${manifests[@]}" shaders/cooked/
 cp "$fallback" pkg/draw/embedded_msl.blood
