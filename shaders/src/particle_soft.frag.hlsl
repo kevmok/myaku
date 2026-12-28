@@ -4,7 +4,7 @@ cbuffer SoftParticleFragUniform : register(b0, space3) {
     // Projection z scale and offset, 1 for orthographic, then 0 ignores depth, 1 clips and 2 fades.
     float4 depth;
     float4 inv_screen;
-    // (emissive, additive, shape, 0).
+    // (emissive, additive, shape, fade_contrast; 0 = linear, 2 = C1 Lorach smooth contrast).
     float4 look;
 };
 
@@ -23,7 +23,11 @@ float4 fs_main(float4 pos : SV_Position, float2 local : TEXCOORD0, float4 color 
     if (depth.w > 0.5) {
         float z = scene_depth.SampleLevel(scene_depth_samp, pos.xy * inv_screen.xy, 0).r;
         float gap = eye_distance(z) - eye_distance(pos.z);
-        alpha *= depth.w > 1.5 && soft_fade > 0.0 ? saturate(gap / soft_fade) : step(0.0, gap);
+        float sx = saturate(gap / max(soft_fade, 1e-5));
+        float p = look.w > 0.0 ? look.w : 1.0;
+        float c1 = 0.5 * pow(saturate(2.0 * (sx <= 0.5 ? sx : 1.0 - sx)), p);
+        float sfade = sx <= 0.5 ? c1 : 1.0 - c1;
+        alpha *= depth.w > 1.5 && soft_fade > 0.0 ? sfade : step(0.0, gap);
     }
     // Premultiplied. Dropping the coverage turns the same blend additive.
     return float4(color.rgb * look.x * alpha, alpha * (1.0 - look.y));

@@ -61,11 +61,32 @@ priv fn quat_conj(q: math.Quat) -> math.Quat {
     math.Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w }
 }
 
-priv fn extract_yaw_delta(prev_q: math.Quat, cur_q: math.Quat) -> f32 {
+priv const OVERCLIP: f32 = 1.001
+
+priv fn clamp_vec3_len(v: math.Vec3, max_len: f32) -> math.Vec3 {
+    if !(max_len > 0.0) {
+        return math.Vec3.ZERO
+    }
+    let l2 = v.length_sq()
+    if l2 > max_len * max_len {
+        v.scale(max_len / l2.sqrt())
+    } else {
+        v
+    }
+}
+
+/// Y-axis swing-twist decomposition of relative rotation `cur_q * conj(prev_q)`.
+/// Isolates pure yaw without pitch/roll gimbal distortion.
+priv fn extract_yaw_swing_twist(prev_q: math.Quat, cur_q: math.Quat) -> (math.Quat, f32) {
     let dq = quat_mul(cur_q.normalize_or_identity(), quat_conj(prev_q.normalize_or_identity())).canon()
-    // Project relative rotation onto world Y axis.
-    let fwd = dq.mul_vec3(math.Vec3.Z)
-    std.f32.atan2(fwd.x, fwd.z)
+    let len_sq = dq.y * dq.y + dq.w * dq.w
+    if len_sq <= 1e-10 {
+        return (math.Quat.IDENTITY, 0.0)
+    }
+    let inv_len = 1.0 / len_sq.sqrt()
+    let q_yaw = math.Quat { x: 0.0, y: dq.y * inv_len, z: 0.0, w: dq.w * inv_len }
+    let d_yaw = 2.0 * std.f32.atan2(q_yaw.y, q_yaw.w)
+    (q_yaw, d_yaw)
 }
 
 // ===========================================================================
@@ -76,15 +97,19 @@ pub struct CharacterConfig3D {
     pub radius: f32 = 0.35
     pub half_height: f32 = 0.55
     pub skin: f32 = 0.005
-    /// Max walkable slope angle in radians (converted once to `max_slope_cos` — zero atan2 in step!).
+    /// Max walkable slope angle in radians (converted once to `max_slope_cos` & `slope_tan` — zero trig in step!).
     pub max_slope_rad: f32 = 0.8726646
     /// Derived cosine threshold (`dot(n, up) >= max_slope_cos`).
     pub max_slope_cos: f32 = 0.6427876
+    /// Derived tangent (`sin(max_slope_rad) / max(cos(max_slope_rad), 0.1)`) for slope-aware step-down snap.
+    pub slope_tan: f32 = 1.1917536
     pub max_step_height: f32 = 0.4
     pub step_forward: f32 = 0.15
     /// Strictly greater than `skin` to avoid Jolt's `minStepForward <= padding` stair miss.
     pub min_step_forward: f32 = 0.025
     pub stick_distance: f32 = 0.5
+    /// Max vertical drop snapped in one tick onto a flat surface (`normal.y > 0.99`); drops deeper than this fall naturally.
+    pub flat_drop_snap_max: f32 = 0.12
     pub max_bumps: u32 = 4
     pub gravity: f32 = 20.0
     pub move_speed: f32 = 6.0
@@ -93,13 +118,24 @@ pub struct CharacterConfig3D {
     pub jump_buffer_ticks: u32 = 6
     pub depenetrate_max: f32 = 0.1
     pub solid_mask: u32 = 0xFFFFFFFF
+    /// Fraction of moving-platform velocity inherited on jump-off or walk-off (`1.0` = full carry).
+    pub platform_carry_factor: f32 = 1.0
+    /// Speed cap on inherited moving-platform velocity (m/s).
+    pub max_carry_speed: f32 = 20.0
+    /// Effective character mass (kg) when pushing dynamic rigid bodies.
+    pub mass: f32 = 70.0
+    /// Force limit (Newtons) for pushing dynamic rigid bodies (`0.0` disables pushing).
+    pub max_push_strength: f32 = 0.0
 }
 
 pub fn CharacterConfig3D.with_slope(config: CharacterConfig3D, max_slope_rad: f32) -> CharacterConfig3D {
     let clamped = clamp_f32(max_slope_rad, 0.0, 1.55)
+    let c = std.f32.cos(clamped)
+    let s = std.f32.sin(clamped)
     CharacterConfig3D {
         max_slope_rad: clamped
-        max_slope_cos: std.f32.cos(clamped)
+        max_slope_cos: c
+        slope_tan: s / std.f32.max(c, 0.1)
         min_step_forward: std.f32.max(config.min_step_forward, config.skin * 2.0 + 0.005)
         ..config
     }
@@ -125,6 +161,8 @@ pub struct CharacterState3D {
     pub grounded: bool
     pub ground: Option<core.EntityId>
     pub ground_normal: math.Vec3
+    pub last_platform_vel: math.Vec3
+    pub air_carry_vel: math.Vec3
     pub air_ticks: u32
     pub coyote_ticks: u32
     pub jump_buffer_ticks: u32
@@ -153,6 +191,8 @@ pub fn CharacterController3D.new(
             grounded: false
             ground: .None
             ground_normal: math.Vec3.Y
+            last_platform_vel: math.Vec3.ZERO
+            air_carry_vel: math.Vec3.ZERO
             air_ticks: 0
             coyote_ticks: 0
             jump_buffer_ticks: 0
@@ -179,17 +219,20 @@ pub fn CharacterController3D.state_hash(c: CharacterController3D) -> u64 {
     let h = hash_id(FNV_OFFSET, c.body)
     let cfg = c.config
     h = hash_f32(hash_f32(hash_f32(h, cfg.radius), cfg.half_height), cfg.skin)
-    h = hash_f32(hash_f32(hash_f32(h, cfg.max_slope_rad), cfg.max_slope_cos), cfg.max_step_height)
-    h = hash_f32(hash_f32(hash_f32(h, cfg.step_forward), cfg.min_step_forward), cfg.stick_distance)
+    h = hash_f32(hash_f32(hash_f32(hash_f32(h, cfg.max_slope_rad), cfg.max_slope_cos), cfg.slope_tan), cfg.max_step_height)
+    h = hash_f32(hash_f32(hash_f32(hash_f32(h, cfg.step_forward), cfg.min_step_forward), cfg.stick_distance), cfg.flat_drop_snap_max)
     h = hash_u32(hash_f32(hash_f32(hash_f32(h, cfg.gravity), cfg.move_speed), cfg.jump_speed), cfg.max_bumps)
     h = hash_u32(hash_u32(hash_f32(h, cfg.depenetrate_max), cfg.coyote_ticks), cfg.jump_buffer_ticks)
     h = hash_u32(h, cfg.solid_mask)
+    h = hash_f32(hash_f32(hash_f32(hash_f32(h, cfg.platform_carry_factor), cfg.max_carry_speed), cfg.mass), cfg.max_push_strength)
     h = hash_vec3(h, c.state.position)
     h = hash_vec3(h, c.state.velocity)
     h = hash_f32(h, c.state.yaw)
     h = hash_bool(h, c.state.grounded)
     h = hash_id(h, c.state.ground ?? core.EntityId.invalid())
     h = hash_vec3(h, c.state.ground_normal)
+    h = hash_vec3(h, c.state.last_platform_vel)
+    h = hash_vec3(h, c.state.air_carry_vel)
     h = hash_u32(h, c.state.air_ticks)
     h = hash_u32(h, c.state.coyote_ticks)
     h = hash_u32(h, c.state.jump_buffer_ticks)
@@ -200,7 +243,14 @@ pub fn CharacterController3D.state_hash(c: CharacterController3D) -> u64 {
 /// Callers put the controller capsule on its own layer or omit its layer from `solid_mask`.
 priv fn clip_against_plane_3d(v: math.Vec3, n: math.Vec3) -> math.Vec3 {
     let d = v.dot(n)
-    if d < 0.0 { v.sub(n.scale(d)) } else { v }
+    if d < 0.0 {
+        // Quake OVERCLIP = 1.001 backoff, capped at 5e-5 m/s so f32 rounding never
+        // re-penetrates the same plane without injecting visible wall rebound.
+        let extra = std.f32.min((-d) * (OVERCLIP - 1.0), 5e-5)
+        v.sub(n.scale(d - extra))
+    } else {
+        v
+    }
 }
 
 /// Quake/Source/Jolt multi-plane crease clip handling up to 4 planes with zero corner sticking.
@@ -280,23 +330,33 @@ pub fn CharacterController3D.step(
     let skin = std.f32.max(cfg.skin, 0.001)
     let tick = world.tick()
 
-    // 1. Moving platform velocity & yaw carry (reads solver's exact `prev_pose`).
+    // 1. Moving platform swept velocity & Y-axis swing-twist yaw carry (reads solver's exact `prev_pose`).
     let platform_v = math.Vec3.ZERO
+    let carried_dp = math.Vec3.ZERO
     if was_grounded && ctrl.state.ground is .Some(gid) && !world.is_heightfield(gid) {
         if world.body(gid) is .Some(gb) && world.body_prev_pose(gid) is .Some(prev_gp) {
             let dp = gb.pose.position.sub(prev_gp.position)
-            let d_yaw = extract_yaw_delta(prev_gp.rotation, gb.pose.rotation)
+            let (q_yaw, d_yaw) = extract_yaw_swing_twist(prev_gp.rotation, gb.pose.rotation)
             if d_yaw.abs() > 1e-6 {
                 let rel = pose.sub(prev_gp.position)
-                let rotated = math.Quat.from_rotation_y(d_yaw).mul_vec3(rel)
+                let rotated = q_yaw.mul_vec3(rel)
                 let yaw_disp = rotated.sub(rel)
                 dp = dp.add(yaw_disp)
                 yaw += d_yaw
                 yaw_rot = math.Quat.from_rotation_y(yaw)
             }
-            if dp.length_sq() > 1e-10 {
-                platform_v = dp.scale(1.0 / dt)
-                pose = pose.add(dp)
+            let dp_len = dp.length()
+            if dp_len > 1e-5 {
+                let dp_dir = dp.scale(1.0 / dp_len)
+                let move_dp = match world.capsule_cast_excluding_two(
+                    pose, cfg.radius, cfg.half_height, yaw_rot, dp_dir, dp_len, skin, mask, ctrl.body, gid
+                ) {
+                    .Some(ph) => dp_dir.scale(ph.safe_distance)
+                    .None => dp
+                }
+                carried_dp = move_dp
+                platform_v = move_dp.scale(1.0 / dt)
+                pose = pose.add(move_dp)
             }
         }
     }
@@ -308,7 +368,7 @@ pub fn CharacterController3D.step(
         ctrl.state.jump_buffer_ticks -= 1
     }
 
-    // 3. Wish velocity + gravity + jump buffer/coyote execution.
+    // 3. Wish velocity + gravity + jump buffer/coyote execution + moving-platform velocity carry.
     // Track `v_cur` across every velocity stage so logged Controller deltas telescope
     // EXACTLY to `final_velocity - prev_vel` (M5 reconciliation invariant).
     let v_cur = prev_vel
@@ -322,21 +382,32 @@ pub fn CharacterController3D.step(
     let wish = math.Vec3 { x: mx * cfg.move_speed, y: 0.0, z: mz * cfg.move_speed }
     let vy = if was_grounded { 0.0 } else { prev_vel.y - cfg.gravity * dt }
     let did_jump = false
+    let air_carry = if was_grounded { math.Vec3.ZERO } else { ctrl.state.air_carry_vel }
+    let raw_plat_vel = if platform_v.length_sq() > 1e-10 {
+        platform_v
+    } else if was_grounded {
+        ctrl.state.last_platform_vel
+    } else {
+        math.Vec3.ZERO
+    }
     if ctrl.state.jump_buffer_ticks > 0 && (was_grounded || ctrl.state.coyote_ticks > 0) {
-        vy = cfg.jump_speed
+        let carry_src = if raw_plat_vel.length_sq() > 1e-10 { raw_plat_vel } else { ctrl.state.last_platform_vel }
+        let carried = clamp_vec3_len(carry_src.scale(cfg.platform_carry_factor), cfg.max_carry_speed)
+        air_carry = math.Vec3 { x: carried.x, y: 0.0, z: carried.z }
+        vy = cfg.jump_speed + carried.y
         did_jump = true
         was_grounded = false
         ctrl.state.jump_buffer_ticks = 0
         ctrl.state.coyote_ticks = 0
         ctrl.state.grounded = false
         ctrl.state.ground = .None
-        let jump_dv = math.Vec3 { y: cfg.jump_speed - v_cur.y }
+        let jump_dv = math.Vec3 { y: vy - v_cur.y }
         v_cur = v_cur.add(jump_dv)
         if jump_dv.length_sq() > 1e-10 {
             world.note_controller_impulse(ctrl.body, .Jump, jump_dv, math.Vec3.ZERO)
         }
     }
-    let vel = math.Vec3 { x: wish.x, y: vy, z: wish.z }
+    let vel = math.Vec3 { x: wish.x + air_carry.x, y: vy, z: wish.z + air_carry.z }
     let move_dv = vel.sub(v_cur)
     if move_dv.length_sq() > 1e-10 {
         world.note_controller_impulse(ctrl.body, .Move, move_dv, math.Vec3.ZERO)
@@ -357,11 +428,14 @@ pub fn CharacterController3D.step(
         vel = clipped
     }
 
-    // 5. Multi-iteration swept collide-and-slide (up to 4 planes, crease handling).
+    // 5. Multi-iteration swept collide-and-slide (up to 4 deduplicated planes, crease handling,
+    //    and opt-in force-limited dynamic rigid-body pushing).
     let v_orig = vel
     let rem_t: f32 = 1.0
     let planes: [math.Vec3; 4] = [math.Vec3.Y; 4]
     let plane_count: u64 = 0
+    let pushed: [core.EntityId; 4] = [core.EntityId.invalid(); 4]
+    let pushed_count: u64 = 0
     let grounded = false
     let ground: Option<core.EntityId> = .None
     let ground_n = math.Vec3.Y
@@ -382,6 +456,24 @@ pub fn CharacterController3D.step(
             break
         }
         pose = pose.add(dir.scale(hit.safe_distance))
+        // Opt-in force-limited impulse push onto hit dynamic rigid bodies (deduped per tick).
+        if cfg.max_push_strength > 0.0 && world.body(hit.body) is .Some(hb) && hb.kind == .Dynamic {
+            let already_pushed = for k in 0..pushed_count {
+                if pushed[k] == hit.body { break true }
+            } else {
+                false
+            }
+            if !already_pushed && pushed_count < 4 {
+                let vn = -slide_vel.dot(hit.normal)
+                if vn > 0.0 {
+                    let j_desired = cfg.mass * vn
+                    let j_clamped = std.f32.min(j_desired, cfg.max_push_strength * dt)
+                    let _ = world.apply_impulse_at(hit.body, hit.normal.neg().scale(j_clamped), hit.point)
+                }
+                pushed[pushed_count] = hit.body
+                pushed_count += 1
+            }
+        }
         // A continuous ramp needs no stair lookahead. Charge only actual
         // travel before projecting the remaining motion onto its tangent.
         let ramp = hit.normal.y >= cfg.max_slope_cos && world.is_heightfield(hit.body)
@@ -413,7 +505,12 @@ pub fn CharacterController3D.step(
                 }
             }
         }
-        if plane_count < 4 {
+        let dup_plane = for j in 0..plane_count {
+            if planes[j].dot(clip_n) > 0.9999 { break true }
+        } else {
+            false
+        }
+        if !dup_plane && plane_count < 4 {
             planes[plane_count] = clip_n
             plane_count += 1
         }
@@ -434,12 +531,13 @@ pub fn CharacterController3D.step(
         v_cur = slide_vel
     }
 
-    // 6. Stair step-up (only when blocked horizontally and grounded or falling; Jolt #2036 fix:
-    //    forward cast projected onto ground plane & `min_step_forward > skin`).
+    // 6. Stair step-up: decouple tread probe distance (`probe_dist`) from actual horizontal
+    //    advance (`commit_dist <= horiz_speed * dt`) to eliminate the 1.5x stair speed boost,
+    //    and project forward direction onto ground tangent plane when grounded.
     let horiz = math.Vec3 { x: wish.x, y: 0.0, z: wish.z }
     let horiz_speed = horiz.length()
     if blocked && !did_jump && (was_grounded || prev_vel.y <= 0.0) && horiz_speed > 1e-4 && cfg.max_step_height > 0.0 {
-        let step_base = ctrl.state.position.add(platform_v.scale(dt))
+        let step_base = ctrl.state.position.add(carried_dp)
         let up_dist = cfg.max_step_height
         let up_clear = match world.capsule_cast_excluding(step_base, cfg.radius, cfg.half_height, yaw_rot, math.Vec3.Y, up_dist, skin, mask, ctrl.body) {
             .Some(uh) => uh.safe_distance
@@ -447,29 +545,49 @@ pub fn CharacterController3D.step(
         }
         if up_clear > skin * 2.0 {
             let raised = step_base.add(math.Vec3.Y.scale(up_clear))
-            let fwd_dist = std.f32.max(std.f32.max(horiz_speed * dt, cfg.step_forward), cfg.min_step_forward)
-            let fwd_dir = horiz.scale(1.0 / horiz_speed)
-            let fwd_move = match world.capsule_cast_excluding(raised, cfg.radius, cfg.half_height, yaw_rot, fwd_dir, fwd_dist, skin, mask, ctrl.body) {
+            let raw_dir = horiz.scale(1.0 / horiz_speed)
+            let fwd_dir = if was_grounded {
+                let gn = ctrl.state.ground_normal
+                let projected = raw_dir.sub(gn.scale(raw_dir.dot(gn)))
+                if projected.length_sq() > 1e-8 { projected.normalize_or_zero() } else { raw_dir }
+            } else {
+                raw_dir
+            }
+            let max_step_travel = horiz_speed * dt
+            let probe_dist = std.f32.max(std.f32.max(max_step_travel, cfg.step_forward), cfg.min_step_forward)
+            let fwd_move = match world.capsule_cast_excluding(raised, cfg.radius, cfg.half_height, yaw_rot, fwd_dir, probe_dist, skin, mask, ctrl.body) {
                 .Some(fh) => fh.safe_distance
-                .None => fwd_dist
+                .None => probe_dist
             }
             if fwd_move > skin {
-                let fwd_pos = raised.add(fwd_dir.scale(fwd_move))
+                let probe_pos = raised.add(fwd_dir.scale(fwd_move))
                 let down_dist = up_clear + skin * 2.0
-                if world.capsule_cast_excluding(fwd_pos, cfg.radius, cfg.half_height, yaw_rot, math.Vec3.Y.neg(), down_dist, skin, mask, ctrl.body) is .Some(dh) {
+                if world.capsule_cast_excluding(probe_pos, cfg.radius, cfg.half_height, yaw_rot, math.Vec3.Y.neg(), down_dist, skin, mask, ctrl.body) is .Some(dh) {
                     if dh.normal.y >= cfg.max_slope_cos {
-                        let cand = fwd_pos.add(math.Vec3.Y.scale(-dh.safe_distance))
-                        if cand.y > pose.y + 1e-3 && cand.y - step_base.y <= cfg.max_step_height + skin {
-                            let new_vy = std.f32.max(slide_vel.y, 0.0)
-                            let step_dv = math.Vec3 { y: new_vy - v_cur.y }
-                            pose = cand
-                            slide_vel.y = new_vy
-                            grounded = true
-                            ground = .Some(dh.body)
-                            ground_n = dh.normal
-                            if step_dv.length_sq() > 1e-10 {
-                                world.note_controller_impulse(ctrl.body, .StepUp, step_dv, math.Vec3.ZERO)
-                                v_cur = slide_vel
+                        let probe_cand = probe_pos.add(math.Vec3.Y.scale(-dh.safe_distance))
+                        if probe_cand.y > pose.y + 1e-3 && probe_cand.y - step_base.y <= cfg.max_step_height + skin {
+                            let commit_dist = std.f32.min(fwd_move, max_step_travel)
+                            let commit_pos = raised.add(fwd_dir.scale(commit_dist))
+                            let (cand, hit_body, hit_n) = match world.capsule_cast_excluding(
+                                commit_pos, cfg.radius, cfg.half_height, yaw_rot, math.Vec3.Y.neg(), down_dist, skin, mask, ctrl.body
+                            ) {
+                                .Some(cdh) if cdh.normal.y >= cfg.max_slope_cos => {
+                                    (commit_pos.add(math.Vec3.Y.scale(-cdh.safe_distance)), cdh.body, cdh.normal)
+                                }
+                                _ => (math.Vec3 { x: commit_pos.x, y: probe_cand.y, z: commit_pos.z }, dh.body, dh.normal)
+                            }
+                            if cand.y > pose.y + 1e-3 && cand.y - step_base.y <= cfg.max_step_height + skin {
+                                let new_vy = std.f32.max(slide_vel.y, 0.0)
+                                let step_dv = math.Vec3 { y: new_vy - v_cur.y }
+                                pose = cand
+                                slide_vel.y = new_vy
+                                grounded = true
+                                ground = .Some(hit_body)
+                                ground_n = hit_n
+                                if step_dv.length_sq() > 1e-10 {
+                                    world.note_controller_impulse(ctrl.body, .StepUp, step_dv, math.Vec3.ZERO)
+                                    v_cur = slide_vel
+                                }
                             }
                         }
                     }
@@ -478,10 +596,13 @@ pub fn CharacterController3D.step(
         }
     }
 
-    // 7. Stair step-down snap (keep feet glued walking down stairs/ramps).
+    // 7. Slope-aware dynamic step-down snap with flat-drop guard (stays glued on ramps/stairs,
+    //    lets character fall parabolically off flat curbs > `flat_drop_snap_max`).
     if was_grounded && !grounded && !did_jump && slide_vel.y <= 0.0 && cfg.stick_distance > 0.0 {
-        if world.capsule_cast_excluding(pose, cfg.radius, cfg.half_height, yaw_rot, math.Vec3.Y.neg(), cfg.stick_distance, skin, mask, ctrl.body) is .Some(sh) {
-            if sh.normal.y >= cfg.max_slope_cos {
+        let dyn_stick = std.f32.min(cfg.stick_distance, skin * 2.0 + 0.03 + horiz_speed * dt * cfg.slope_tan)
+        if world.capsule_cast_excluding(pose, cfg.radius, cfg.half_height, yaw_rot, math.Vec3.Y.neg(), dyn_stick, skin, mask, ctrl.body) is .Some(sh) {
+            let flat_drop = sh.normal.y > 0.99 && sh.safe_distance > cfg.flat_drop_snap_max
+            if sh.normal.y >= cfg.max_slope_cos && !flat_drop {
                 pose = pose.add(math.Vec3.Y.scale(-sh.safe_distance))
                 let new_vy = std.f32.min(slide_vel.y, 0.0)
                 let snap_dv = math.Vec3 { y: new_vy - v_cur.y }
@@ -496,14 +617,27 @@ pub fn CharacterController3D.step(
         }
     }
 
-    // 8. Integer-tick coyote/air counters.
+    // 8. Integer-tick coyote/air counters & platform carry persistence.
     if grounded {
         ctrl.state.air_ticks = 0
         ctrl.state.coyote_ticks = cfg.coyote_ticks
+        ctrl.state.last_platform_vel = platform_v
+        ctrl.state.air_carry_vel = math.Vec3.ZERO
     } else {
         ctrl.state.air_ticks += 1
         if ctrl.state.coyote_ticks > 0 {
             ctrl.state.coyote_ticks -= 1
+        }
+        if was_grounded && !did_jump && raw_plat_vel.length_sq() > 1e-10 {
+            let carried = clamp_vec3_len(raw_plat_vel.scale(cfg.platform_carry_factor), cfg.max_carry_speed)
+            ctrl.state.air_carry_vel = math.Vec3 { x: carried.x, y: 0.0, z: carried.z }
+        } else if blocked && !did_jump {
+            ctrl.state.air_carry_vel = math.Vec3 { x: slide_vel.x - wish.x, y: 0.0, z: slide_vel.z - wish.z }
+        } else {
+            ctrl.state.air_carry_vel = air_carry
+        }
+        if !was_grounded {
+            ctrl.state.last_platform_vel = math.Vec3.ZERO
         }
     }
     ctrl.state.position = pose
@@ -524,17 +658,18 @@ pub fn CharacterController3D.step(
 // 2D Kinematic Collide-and-Slide Character Controller
 // ===========================================================================
 
-@derive(Copy)
 pub struct CharacterConfig2D {
     pub half_w: f32 = 0.3
     pub half_h: f32 = 0.6
     pub skin: f32 = 0.005
     pub max_slope_rad: f32 = 0.8726646
     pub max_slope_cos: f32 = 0.6427876
+    pub slope_tan: f32 = 1.1917536
     pub max_step_height: f32 = 0.35
     pub step_forward: f32 = 0.12
     pub min_step_forward: f32 = 0.025
     pub stick_distance: f32 = 0.4
+    pub flat_drop_snap_max: f32 = 0.12
     pub max_bumps: u32 = 4
     pub gravity: f32 = 20.0
     pub move_speed: f32 = 6.0
@@ -542,13 +677,20 @@ pub struct CharacterConfig2D {
     pub coyote_ticks: u32 = 6
     pub jump_buffer_ticks: u32 = 6
     pub solid_mask: u32 = 0xFFFFFFFF
+    pub platform_carry_factor: f32 = 1.0
+    pub max_carry_speed: f32 = 20.0
+    pub mass: f32 = 70.0
+    pub max_push_strength: f32 = 0.0
 }
 
 pub fn CharacterConfig2D.with_slope(config: CharacterConfig2D, max_slope_rad: f32) -> CharacterConfig2D {
     let clamped = clamp_f32(max_slope_rad, 0.0, 1.55)
+    let c = std.f32.cos(clamped)
+    let s = std.f32.sin(clamped)
     CharacterConfig2D {
         max_slope_rad: clamped
-        max_slope_cos: std.f32.cos(clamped)
+        max_slope_cos: c
+        slope_tan: s / std.f32.max(c, 0.1)
         min_step_forward: std.f32.max(config.min_step_forward, config.skin * 2.0 + 0.005)
         ..config
     }
@@ -568,6 +710,9 @@ pub struct CharacterState2D {
     pub vy: f32
     pub grounded: bool
     pub ground: Option<core.EntityId>
+    pub last_plat_vx: f32
+    pub last_plat_vy: f32
+    pub air_carry_vx: f32
     pub air_ticks: u32
     pub coyote_ticks: u32
     pub jump_buffer_ticks: u32
@@ -597,6 +742,9 @@ pub fn CharacterController2D.new(
             vy: 0.0
             grounded: false
             ground: .None
+            last_plat_vx: 0.0
+            last_plat_vy: 0.0
+            air_carry_vx: 0.0
             air_ticks: 0
             coyote_ticks: 0
             jump_buffer_ticks: 0
@@ -606,20 +754,22 @@ pub fn CharacterController2D.new(
 }
 
 pub fn CharacterController2D.clone_checkpoint(c: CharacterController2D) -> CharacterController2D {
-    CharacterController2D { body: c.body, config: c.config, state: c.state }
+    CharacterController2D { body: c.body, config: c.config.clone(), state: c.state }
 }
 
 pub fn CharacterController2D.state_hash(c: CharacterController2D) -> u64 {
     let h = hash_id(FNV_OFFSET, c.body)
     let cfg = c.config
     h = hash_f32(hash_f32(hash_f32(h, cfg.half_w), cfg.half_h), cfg.skin)
-    h = hash_f32(hash_f32(hash_f32(h, cfg.max_slope_rad), cfg.max_slope_cos), cfg.max_step_height)
-    h = hash_f32(hash_f32(hash_f32(h, cfg.step_forward), cfg.min_step_forward), cfg.stick_distance)
+    h = hash_f32(hash_f32(hash_f32(hash_f32(h, cfg.max_slope_rad), cfg.max_slope_cos), cfg.slope_tan), cfg.max_step_height)
+    h = hash_f32(hash_f32(hash_f32(hash_f32(h, cfg.step_forward), cfg.min_step_forward), cfg.stick_distance), cfg.flat_drop_snap_max)
     h = hash_u32(hash_f32(hash_f32(hash_f32(h, cfg.gravity), cfg.move_speed), cfg.jump_speed), cfg.max_bumps)
     h = hash_u32(hash_u32(hash_u32(h, cfg.coyote_ticks), cfg.jump_buffer_ticks), cfg.solid_mask)
+    h = hash_f32(hash_f32(hash_f32(hash_f32(h, cfg.platform_carry_factor), cfg.max_carry_speed), cfg.mass), cfg.max_push_strength)
     h = hash_f32(hash_f32(hash_f32(hash_f32(h, c.state.x), c.state.y), c.state.vx), c.state.vy)
     h = hash_bool(h, c.state.grounded)
     h = hash_id(h, c.state.ground ?? core.EntityId.invalid())
+    h = hash_f32(hash_f32(hash_f32(h, c.state.last_plat_vx), c.state.last_plat_vy), c.state.air_carry_vx)
     h = hash_u32(h, c.state.air_ticks)
     h = hash_u32(h, c.state.coyote_ticks)
     h = hash_u32(h, c.state.jump_buffer_ticks)
@@ -647,18 +797,36 @@ pub fn CharacterController2D.step(
     let py = ctrl.state.y
     let tick = world.tick()
 
-    // 1. Moving platform velocity carry.
+    // 1. Moving platform swept velocity + orbital rotation carry.
     let plat_vx: f32 = 0.0
     let plat_vy: f32 = 0.0
+    let carried_dx: f32 = 0.0
+    let carried_dy: f32 = 0.0
     if was_grounded && ctrl.state.ground is .Some(gid) {
         if world.body(gid) is .Some(gb) && world.body_prev_pose(gid) is .Some(prev_gp) {
             let dx = gb.pose.x - prev_gp.x
             let dy = gb.pose.y - prev_gp.y
+            let d_angle = gb.pose.angle - prev_gp.angle
+            if d_angle.abs() > 1e-6 {
+                let (sa, ca) = std.f32.sin_cos(d_angle)
+                let rx = px - prev_gp.x
+                let ry = py - prev_gp.y
+                let rot_x = ca * rx - sa * ry
+                let rot_y = sa * rx + ca * ry
+                dx += rot_x - rx
+                dy += rot_y - ry
+            }
             if dx * dx + dy * dy > 1e-10 {
-                px += dx
-                py += dy
-                plat_vx = dx / dt
-                plat_vy = dy / dt
+                let (mdx, mdy) = match world.shape_cast_excluding_two(shape, px, py, 0.0, dx, dy, skin, mask, ctrl.body, gid) {
+                    .Some(ph) => (ph.safe_dx, ph.safe_dy)
+                    .None => (dx, dy)
+                }
+                carried_dx = mdx
+                carried_dy = mdy
+                px += mdx
+                py += mdy
+                plat_vx = mdx / dt
+                plat_vy = mdy / dt
             }
         }
     }
@@ -674,21 +842,42 @@ pub fn CharacterController2D.step(
     let cvx = prev_vx
     let cvy = prev_vy
     let mx = clamp_f32(finite_or_zero(input.move_x), -1.0, 1.0)
-    let vx = mx * cfg.move_speed
+    let wish_vx = mx * cfg.move_speed
+    let air_carry_vx: f32 = if was_grounded { 0.0 } else { ctrl.state.air_carry_vx }
+    let raw_pvx = if plat_vx * plat_vx + plat_vy * plat_vy > 1e-10 {
+        plat_vx
+    } else if was_grounded {
+        ctrl.state.last_plat_vx
+    } else {
+        0.0
+    }
+    let raw_pvy = if plat_vx * plat_vx + plat_vy * plat_vy > 1e-10 {
+        plat_vy
+    } else if was_grounded {
+        ctrl.state.last_plat_vy
+    } else {
+        0.0
+    }
     let vy = if was_grounded { 0.0 } else { prev_vy - cfg.gravity * dt }
     let did_jump = false
     if ctrl.state.jump_buffer_ticks > 0 && (was_grounded || ctrl.state.coyote_ticks > 0) {
-        vy = cfg.jump_speed
+        let src_vx = if raw_pvx.abs() > 1e-5 || raw_pvy.abs() > 1e-5 { raw_pvx } else { ctrl.state.last_plat_vx }
+        let src_vy = if raw_pvx.abs() > 1e-5 || raw_pvy.abs() > 1e-5 { raw_pvy } else { ctrl.state.last_plat_vy }
+        let cvx_c = clamp_f32(src_vx * cfg.platform_carry_factor, -cfg.max_carry_speed, cfg.max_carry_speed)
+        let cvy_c = clamp_f32(src_vy * cfg.platform_carry_factor, -cfg.max_carry_speed, cfg.max_carry_speed)
+        air_carry_vx = cvx_c
+        vy = cfg.jump_speed + cvy_c
         did_jump = true
         was_grounded = false
         ctrl.state.jump_buffer_ticks = 0
         ctrl.state.coyote_ticks = 0
-        let jdv = cfg.jump_speed - cvy
-        cvy = cfg.jump_speed
+        let jdv = vy - cvy
+        cvy = vy
         if jdv.abs() > 1e-6 {
             world.note_controller_impulse(ctrl.body, .Jump, 0.0, jdv, 0.0)
         }
     }
+    let vx = wish_vx + air_carry_vx
     let mdx = vx - cvx
     let mdy = vy - cvy
     if mdx * mdx + mdy * mdy > 1e-10 {
@@ -697,7 +886,8 @@ pub fn CharacterController2D.step(
         cvy = vy
     }
 
-    // 3. Swept collide-and-slide (up to 4 planes, always excluding self).
+    // 3. Swept collide-and-slide (up to 4 deduplicated planes, OVERCLIP, 2-plane corner stop,
+    //    opt-in dynamic body push, always excluding self).
     let rem_t: f32 = 1.0
     let grounded = false
     let ground: Option<core.EntityId> = .None
@@ -708,6 +898,8 @@ pub fn CharacterController2D.step(
     let pnx: [f32; 4] = [0.0; 4]
     let pny: [f32; 4] = [0.0; 4]
     let pcount: u64 = 0
+    let pushed2: [core.EntityId; 4] = [core.EntityId.invalid(); 4]
+    let pushed2_count: u64 = 0
 
     for _ in 0..max_bumps {
         let dx = vx * dt * rem_t
@@ -722,6 +914,22 @@ pub fn CharacterController2D.step(
         }
         px += hit.safe_dx
         py += hit.safe_dy
+        if cfg.max_push_strength > 0.0 && world.body(hit.body) is .Some(hb) && hb.kind == .Dynamic {
+            let already = for k in 0..pushed2_count {
+                if pushed2[k] == hit.body { break true }
+            } else {
+                false
+            }
+            if !already && pushed2_count < 4 {
+                let vn = -(vx * hit.normal_x + vy * hit.normal_y)
+                if vn > 0.0 {
+                    let j_clamped = std.f32.min(cfg.mass * vn, cfg.max_push_strength * dt)
+                    let _ = world.apply_impulse_at(hit.body, -hit.normal_x * j_clamped, -hit.normal_y * j_clamped, px, py)
+                }
+                pushed2[pushed2_count] = hit.body
+                pushed2_count += 1
+            }
+        }
         rem_t -= rem_t * hit.t
         blocked = true
         let cnx = hit.normal_x
@@ -740,7 +948,12 @@ pub fn CharacterController2D.step(
                 cny = 0.0
             }
         }
-        if pcount < 4 {
+        let dup2 = for j in 0..pcount {
+            if pnx[j] * cnx + pny[j] * cny > 0.9999 { break true }
+        } else {
+            false
+        }
+        if !dup2 && pcount < 4 {
             pnx[pcount] = cnx
             pny[pcount] = cny
             pcount += 1
@@ -748,8 +961,22 @@ pub fn CharacterController2D.step(
         for i in 0..pcount {
             let d = vx * pnx[i] + vy * pny[i]
             if d < 0.0 {
-                vx -= pnx[i] * d
-                vy -= pny[i] * d
+                let extra = std.f32.min((-d) * (OVERCLIP - 1.0), 5e-5)
+                let backoff = d - extra
+                vx -= pnx[i] * backoff
+                vy -= pny[i] * backoff
+            }
+        }
+        // 2-plane corner stop: if any earlier plane is still violated in 2D, halt cleanly.
+        if pcount >= 2 {
+            let violated = for j in 0..pcount {
+                if vx * pnx[j] + vy * pny[j] < -1e-4 { break true }
+            } else {
+                false
+            }
+            if violated {
+                vx = 0.0
+                vy = 0.0
             }
         }
         if rising_wall_2d {
@@ -774,40 +1001,48 @@ pub fn CharacterController2D.step(
         cvy = vy
     }
 
-    // 4. Stair step-up.
-    let wish_vx = mx * cfg.move_speed
+    // 4. Stair step-up: decouple `probe_dist` from `commit_dist <= wish_vx.abs() * dt`.
     if blocked && !did_jump && (was_grounded || prev_vy <= 0.0) && wish_vx.abs() > 1e-4 && cfg.max_step_height > 0.0 {
-        let base_x = ctrl.state.x + plat_vx * dt
-        let base_y = ctrl.state.y + plat_vy * dt
+        let base_x = ctrl.state.x + carried_dx
+        let base_y = ctrl.state.y + carried_dy
         let up_clear = match world.shape_cast_excluding(shape, base_x, base_y, 0.0, 0.0, cfg.max_step_height, skin, mask, ctrl.body) {
             .Some(uh) => uh.safe_dy
             .None => cfg.max_step_height
         }
         if up_clear > skin * 2.0 {
             let dir_x: f32 = if wish_vx > 0.0 { 1.0 } else { -1.0 }
-            let fwd_dist = std.f32.max(std.f32.max(wish_vx.abs() * dt, cfg.step_forward), cfg.min_step_forward)
-            let fwd_move = match world.shape_cast_excluding(shape, base_x, base_y + up_clear, 0.0, dir_x * fwd_dist, 0.0, skin, mask, ctrl.body) {
+            let max_step_travel = wish_vx.abs() * dt
+            let probe_dist = std.f32.max(std.f32.max(max_step_travel, cfg.step_forward), cfg.min_step_forward)
+            let fwd_move = match world.shape_cast_excluding(shape, base_x, base_y + up_clear, 0.0, dir_x * probe_dist, 0.0, skin, mask, ctrl.body) {
                 .Some(fh) => fh.safe_dx
-                .None => dir_x * fwd_dist
+                .None => dir_x * probe_dist
             }
             if fwd_move.abs() > skin {
-                let fx = base_x + fwd_move
+                let probe_fx = base_x + fwd_move
                 let fy = base_y + up_clear
                 let down_dist = -(up_clear + skin * 2.0)
-                if world.shape_cast_excluding(shape, fx, fy, 0.0, 0.0, down_dist, skin, mask, ctrl.body) is .Some(dh) {
+                if world.shape_cast_excluding(shape, probe_fx, fy, 0.0, 0.0, down_dist, skin, mask, ctrl.body) is .Some(dh) {
                     if dh.normal_y >= cfg.max_slope_cos {
-                        let cand_y = fy + dh.safe_dy
-                        if cand_y > py + 1e-3 && cand_y - base_y <= cfg.max_step_height + skin {
-                            let new_vy = std.f32.max(vy, 0.0)
-                            let sdv = new_vy - cvy
-                            px = fx
-                            py = cand_y
-                            vy = new_vy
-                            grounded = true
-                            ground = .Some(dh.body)
-                            if sdv.abs() > 1e-6 {
-                                world.note_controller_impulse(ctrl.body, .StepUp, 0.0, sdv, 0.0)
-                                cvy = new_vy
+                        let probe_y = fy + dh.safe_dy
+                        if probe_y > py + 1e-3 && probe_y - base_y <= cfg.max_step_height + skin {
+                            let commit_dist = std.f32.min(fwd_move.abs(), max_step_travel)
+                            let commit_fx = base_x + dir_x * commit_dist
+                            let (cand_y, hit_body) = match world.shape_cast_excluding(shape, commit_fx, fy, 0.0, 0.0, down_dist, skin, mask, ctrl.body) {
+                                .Some(cdh) if cdh.normal_y >= cfg.max_slope_cos => (fy + cdh.safe_dy, cdh.body)
+                                _ => (probe_y, dh.body)
+                            }
+                            if cand_y > py + 1e-3 && cand_y - base_y <= cfg.max_step_height + skin {
+                                let new_vy = std.f32.max(vy, 0.0)
+                                let sdv = new_vy - cvy
+                                px = commit_fx
+                                py = cand_y
+                                vy = new_vy
+                                grounded = true
+                                ground = .Some(hit_body)
+                                if sdv.abs() > 1e-6 {
+                                    world.note_controller_impulse(ctrl.body, .StepUp, 0.0, sdv, 0.0)
+                                    cvy = new_vy
+                                }
                             }
                         }
                     }
@@ -816,10 +1051,12 @@ pub fn CharacterController2D.step(
         }
     }
 
-    // 5. Stair step-down snap.
+    // 5. Slope-aware dynamic step-down snap with flat-drop guard.
     if was_grounded && !grounded && !did_jump && vy <= 0.0 && cfg.stick_distance > 0.0 {
-        if world.shape_cast_excluding(shape, px, py, 0.0, 0.0, -cfg.stick_distance, skin, mask, ctrl.body) is .Some(sh) {
-            if sh.normal_y >= cfg.max_slope_cos {
+        let dyn_stick = std.f32.min(cfg.stick_distance, skin * 2.0 + 0.03 + wish_vx.abs() * dt * cfg.slope_tan)
+        if world.shape_cast_excluding(shape, px, py, 0.0, 0.0, -dyn_stick, skin, mask, ctrl.body) is .Some(sh) {
+            let flat_drop = sh.normal_y > 0.99 && (-sh.safe_dy) > cfg.flat_drop_snap_max
+            if sh.normal_y >= cfg.max_slope_cos && !flat_drop {
                 py += sh.safe_dy
                 let new_vy = std.f32.min(vy, 0.0)
                 let snap_dv = new_vy - cvy
@@ -836,10 +1073,24 @@ pub fn CharacterController2D.step(
     if grounded {
         ctrl.state.air_ticks = 0
         ctrl.state.coyote_ticks = cfg.coyote_ticks
+        ctrl.state.last_plat_vx = plat_vx
+        ctrl.state.last_plat_vy = plat_vy
+        ctrl.state.air_carry_vx = 0.0
     } else {
         ctrl.state.air_ticks += 1
         if ctrl.state.coyote_ticks > 0 {
             ctrl.state.coyote_ticks -= 1
+        }
+        if was_grounded && !did_jump && raw_pvx.abs() > 1e-5 {
+            ctrl.state.air_carry_vx = clamp_f32(raw_pvx * cfg.platform_carry_factor, -cfg.max_carry_speed, cfg.max_carry_speed)
+        } else if blocked && !did_jump {
+            ctrl.state.air_carry_vx = vx - wish_vx
+        } else {
+            ctrl.state.air_carry_vx = air_carry_vx
+        }
+        if !was_grounded {
+            ctrl.state.last_plat_vx = 0.0
+            ctrl.state.last_plat_vy = 0.0
         }
     }
     ctrl.state.x = px

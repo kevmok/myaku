@@ -11,6 +11,7 @@ cbuffer WaterVertUniform : register(b0, space1) {
 struct Varyings {
     float4 pos : SV_Position;
     float3 world_pos : TEXCOORD0;
+    float2 wave_meta : TEXCOORD1;
 };
 
 Varyings vs_main(uint vid : SV_VertexID) {
@@ -24,8 +25,10 @@ Varyings vs_main(uint vid : SV_VertexID) {
     if (grid.w != 0) cell.y = grid.y - 1 - cell.y;
     float2 at = float2(cell + corners[vid % 6]) / float2(grid.xy);
     float2 xz = lerp(extent.xy, extent.zw, at);
+    WaveOut w = eval_gerstner(xz, level_wave.y, level_wave.z);
     Varyings o;
-    o.world_pos = float3(xz.x, level_wave.x + swell(xz, level_wave.y, level_wave.z).x, xz.y);
+    o.world_pos = float3(xz.x + w.offset.x, level_wave.x + w.offset.y, xz.y + w.offset.z);
+    o.wave_meta = float2(w.offset.y, w.foam);
     o.pos = mul(view_proj, float4(o.world_pos, 1.0));
     return o;
 }

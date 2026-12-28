@@ -92,10 +92,25 @@ float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
     float3 single = f0 * ab.x + ab.y;
     float3 favg = f0 + (1 - f0) / 21;
     float3 energy = saturate(single / max(1 - (1 - ess)*favg, 1e-4));
+    // The depth pass contains only opaque and masked geometry. Metal lets nothing through.
+    float ao = 1.0;
+    float3 bent = n;
+    if (!glass && alpha_mode != 2 && through <= 0.0) {
+        ao = lerp(1.0, orm.r, saturate(occlusion_strength));
+        if ((flags & 4u) != 0u) {
+            float4 sample_ao = ao_tex.SampleLevel(ao_samp, v.sv_pos.xy * inv_screen, 0);
+            ao *= lerp(1.0, sample_ao.w, saturate(ao_strength));
+            float3 bview = sample_ao.xyz * 2 - 1;
+            float3 bw = right_base.xyz*bview.x + up_pcss.xyz*bview.y - forward_falloff.xyz*bview.z;
+            bent = normalize(lerp(n, bw, features.y*min(0.85,1-ao)));
+        }
+    }
+
     float rotation = screen_rotation(v.sv_pos.xy);
     float sun_vis = 1.0;
     if ((flags & 2u) != 0u)
         sun_vis = sunlight_visibility(v.world_pos, geom, dx, dy, rotation);
+    sun_vis *= compute_micro_shadow(ao, saturate(dot(n, sun_dir_and_intensity.xyz)), 0.75);
     float3 direct = direct_light(n, view, sun_dir_and_intensity.xyz, f0, diffuse, roughness, energy, compensation)
         * sun_color.rgb * sun_dir_and_intensity.w * sun_vis;
     float3 coat_light = 0.0;
@@ -114,19 +129,6 @@ float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
         }
     }
 
-    // The depth pass contains only opaque and masked geometry. Metal lets nothing through.
-    float ao = 1.0;
-    float3 bent = n;
-    if (!glass && alpha_mode != 2 && through <= 0.0) {
-        ao = lerp(1.0, orm.r, saturate(occlusion_strength));
-        if ((flags & 4u) != 0u) {
-            float4 sample_ao = ao_tex.SampleLevel(ao_samp, v.sv_pos.xy * inv_screen, 0);
-            ao *= lerp(1.0, sample_ao.w, saturate(ao_strength));
-            float3 bview = sample_ao.xyz * 2 - 1;
-            float3 bw = right_base.xyz*bview.x + up_pcss.xyz*bview.y - forward_falloff.xyz*bview.z;
-            bent = normalize(lerp(n, bw, features.y*min(0.85,1-ao)));
-        }
-    }
     float3 bounce = features.x > 0 ? ao / max(1 - saturate(diffuse)*(1-ao), 1e-5) : ao.xxx;
     float spec_ao = saturate(pow(max(nv + ao,1e-5),exp2(-16*roughness-1))-1+ao);
     float3 reflected = reflect(-view, n);

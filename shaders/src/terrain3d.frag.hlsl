@@ -32,7 +32,7 @@ cbuffer TerrainFragUniform : register(b0, space3) {
     float4 cliff_params;
     // (water level, band height, roughness scale, enabled).
     float4 wet_params;
-    // (normal scale, occlusion strength, 0, 0).
+    // (normal scale, occlusion strength, hex weight exponent, hex rotation strength).
     float4 detail;
 };
 
@@ -44,15 +44,78 @@ struct Ground {
     float3 normal;
 };
 
+float2 hex_hash2(float2 p) {
+    float2 q = float2(dot(p, float2(127.1, 311.7)), dot(p, float2(269.5, 183.3)));
+    return frac(sin(q) * 43758.5453);
+}
+
+// Mikkelsen (2022) 3-tap practical real-time hex-tiling with tangent-normal inverse rotation.
+void sample_hex_layer(int layer, float2 uv, float2 ddx_uv, float2 ddy_uv, float weight_exp, float rot_strength,
+                      out float3 out_albedo, out float3 out_orm, out float3 out_tn) {
+    // Skew UV into equilateral triangle lattice (scale ~ 1 / sqrt(3) cell size).
+    const float2x2 grid_to_skew = float2x2(1.0, -0.57735027, 0.0, 1.15470054);
+    float2 p = mul(grid_to_skew, uv * 2.0);
+    float2 v0 = floor(p);
+    float2 f = frac(p);
+    float2 v1, v2, v3;
+    float3 bw;
+    if (f.x + f.y < 1.0) {
+        v1 = v0;
+        v2 = v0 + float2(1.0, 0.0);
+        v3 = v0 + float2(0.0, 1.0);
+        bw = float3(1.0 - f.x - f.y, f.x, f.y);
+    } else {
+        v1 = v0 + float2(1.0, 1.0);
+        v2 = v0 + float2(0.0, 1.0);
+        v3 = v0 + float2(1.0, 0.0);
+        bw = float3(f.x + f.y - 1.0, 1.0 - f.x, 1.0 - f.y);
+    }
+    float3 w = pow(max(bw, 1e-4), weight_exp);
+    w /= max(w.x + w.y + w.z, 1e-5);
+
+    float2 verts[3] = { v1, v2, v3 };
+    float ws[3] = { w.x, w.y, w.z };
+    out_albedo = 0.0;
+    out_orm = 0.0;
+    out_tn = 0.0;
+    float rot_s = saturate(rot_strength);
+    for (int i = 0; i < 3; ++i) {
+        float2 h = hex_hash2(verts[i]);
+        float ang = h.x * 6.2831853 * rot_s;
+        float ca = cos(ang);
+        float sa = sin(ang);
+        float2x2 r = float2x2(ca, -sa, sa, ca);
+        float2 ruv = mul(r, uv) + h;
+        float2 rdx = mul(r, ddx_uv);
+        float2 rdy = mul(r, ddy_uv);
+        float3 at = float3(ruv, layer);
+        out_albedo += ws[i] * albedo_array.SampleGrad(albedo_samp, at, rdx, rdy).rgb;
+        out_orm += ws[i] * orm_array.SampleGrad(orm_samp, at, rdx, rdy).rgb;
+        float3 tn = normal_array.SampleGrad(normal_samp, at, rdx, rdy).xyz * 2.0 - 1.0;
+        // Inverse-rotate tangent-space normal XY by transpose(r) so lighting aligns in world space.
+        float2 rtn = float2(ca * tn.x + sa * tn.y, -sa * tn.x + ca * tn.y);
+        out_tn += ws[i] * float3(rtn, tn.z);
+    }
+}
+
 // Adds one projection of one layer. axis_u and axis_v are the world directions of growing u and
 // shrinking v, and the whiteout blend keeps the geometric slope under the texture's detail.
 void project(inout Ground g, int layer, float weight, float2 uv, float2 ddx_uv, float2 ddy_uv,
              float3 geom, float3 axis_u, float3 axis_v, float3 axis_n) {
     if (weight < 0.002) return;
-    float3 at = float3(uv, layer);
-    g.albedo += weight * tints[layer].rgb * albedo_array.SampleGrad(albedo_samp, at, ddx_uv, ddy_uv).rgb;
-    g.orm += weight * orm_array.SampleGrad(orm_samp, at, ddx_uv, ddy_uv).rgb;
-    float3 t = normal_array.SampleGrad(normal_samp, at, ddx_uv, ddy_uv).xyz * 2.0 - 1.0;
+    float3 alb;
+    float3 orm_s;
+    float3 t;
+    if (detail.z > 0.5) {
+        sample_hex_layer(layer, uv, ddx_uv, ddy_uv, detail.z, detail.w, alb, orm_s, t);
+    } else {
+        float3 at = float3(uv, layer);
+        alb = albedo_array.SampleGrad(albedo_samp, at, ddx_uv, ddy_uv).rgb;
+        orm_s = orm_array.SampleGrad(orm_samp, at, ddx_uv, ddy_uv).rgb;
+        t = normal_array.SampleGrad(normal_samp, at, ddx_uv, ddy_uv).xyz * 2.0 - 1.0;
+    }
+    g.albedo += weight * tints[layer].rgb * alb;
+    g.orm += weight * orm_s;
     t.xy *= detail.x;
     t.xy += float2(dot(geom, axis_u), dot(geom, axis_v));
     t.z *= abs(dot(geom, axis_n));
@@ -125,10 +188,21 @@ float4 fs_main(Varyings v) : SV_Target0 {
     float3 favg = f0 + (1 - f0) / 21;
     float3 energy = saturate(single / max(1 - (1 - ess)*favg, 1e-4));
 
+    float ao = lerp(1.0, saturate(g.orm.r), saturate(detail.y));
+    float3 bent = n;
+    if ((flags & 4u) != 0u) {
+        float4 sample_ao = ao_tex.SampleLevel(ao_samp, v.sv_pos.xy * inv_screen, 0);
+        ao *= lerp(1.0, sample_ao.w, saturate(ao_strength));
+        float3 bview = sample_ao.xyz * 2 - 1;
+        float3 bw = right_base.xyz*bview.x + up_pcss.xyz*bview.y - forward_falloff.xyz*bview.z;
+        bent = normalize(lerp(n, bw, features.y*min(0.85,1-ao)));
+    }
+
     float rotation = screen_rotation(v.sv_pos.xy);
     float sun_vis = 1.0;
     if ((flags & 2u) != 0u)
         sun_vis = sunlight_visibility(v.world_pos, geom, dx, dy, rotation);
+    sun_vis *= compute_micro_shadow(ao, saturate(dot(n, sun_dir_and_intensity.xyz)), 0.75);
     float3 direct = direct_light(n, view, sun_dir_and_intensity.xyz, f0, diffuse, roughness, energy, compensation)
         * sun_color.rgb * sun_dir_and_intensity.w * sun_vis;
     if ((flags & 8u) != 0u) {
@@ -140,15 +214,6 @@ float4 fs_main(Varyings v) : SV_Target0 {
         }
     }
 
-    float ao = lerp(1.0, saturate(g.orm.r), saturate(detail.y));
-    float3 bent = n;
-    if ((flags & 4u) != 0u) {
-        float4 sample_ao = ao_tex.SampleLevel(ao_samp, v.sv_pos.xy * inv_screen, 0);
-        ao *= lerp(1.0, sample_ao.w, saturate(ao_strength));
-        float3 bview = sample_ao.xyz * 2 - 1;
-        float3 bw = right_base.xyz*bview.x + up_pcss.xyz*bview.y - forward_falloff.xyz*bview.z;
-        bent = normalize(lerp(n, bw, features.y*min(0.85,1-ao)));
-    }
     float3 bounce = features.x > 0 ? ao / max(1 - saturate(diffuse)*(1-ao), 1e-5) : ao.xxx;
     float spec_ao = saturate(pow(max(nv + ao,1e-5),exp2(-16*roughness-1))-1+ao);
     float3 reflected = reflect(-view, n);
