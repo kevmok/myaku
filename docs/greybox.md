@@ -1,6 +1,88 @@
 # Level geometry and character metrics
 
-[The greybox package](../pkg/greybox) cooks Y-up geometry in metres. It needs no filesystem, renderer, scene loader or simulation state. Add `Dep { name: "greybox", source: .Path { path: "../greybox" } }` to a sibling package. Its authoring parameters support `std.Json` and `std.JsonSchema`. A host can decode a recipe with `std.json.decode<greybox.CsgParams>(text)?` or inspect `greybox.CsgParams.json_schema()`.
+[The greybox package](../pkg/greybox) builds Y-up geometry in metres. Studio,
+the CLI and Code Mode share the same level operations. They validate a proposed
+scene before replacing the current one. The geometry kernels have no filesystem
+or renderer dependency. A separate walk probe runs the character controller
+against a private copy of the collision world.
+
+## Build and walk River Gate
+
+From a project root, use new file names for both outputs.
+
+```sh
+myaku level new scenes/blank.json
+myaku level example > river.plan.json
+myaku level apply --scene scenes/blank.json --plan river.plan.json --out scenes/river.json
+myaku metrics audit --scene scenes/river.json
+myaku level walk --scene scenes/river.json --from 0,3 --to 0,-4 --ticks 120 --json
+myaku studio scenes/river.json
+```
+
+The plan cuts a doorway through a wall, carves a channel, raises a bank,
+adds stairs and a curved bridge, then scatters props. Its twelve **Structural**
+checks measure named fixtures. The **Observed** walk drives a capsule straight
+across the bridge and through the opening. It cannot jump or route around a
+wall. Success requires ground contact within 10 cm horizontally and 40 cm
+vertically of the goal. Use `X,Y,Z` coordinates on stacked floors. A blocked
+route exits with status 1. The maximum duration is 600 ticks.
+
+Omit `--scene` on `level apply` to start from a 16 m square floor. Omit
+`--out` for a preview, or use `--save` to update an explicit input file.
+`myaku level schema` prints the [plan schema](../schemas/level.schema.json).
+Plans allow 1–64 operations, up to 256 additions and 256 KiB of JSON.
+
+### Use the mouse
+
+To try the same example interactively, open `myaku studio scenes/blank.json`,
+select **Build level**, then **Build River Gate example**. For a layout of
+your own, use the tools individually.
+
+1. Pick **Wall**, set **Snap** and drag between endpoints. Click a wall
+   with **Door** to cut the opening. A red preview means it will not fit.
+   **Block** uses opposite corners. **Stairs** runs from bottom to top.
+2. Select **Convert floor to terrain**. Drag **Carve** or **Raise** across
+   the ground. Each stroke is one edit. Generated 3D game entry scenes use
+   a flat floor, so keep terrain in a separate scene.
+3. Click knots for a **Spline path** and change **Lift** for each successive
+   knot. Press **Enter** to build. Drag a patch of **Trees**, **Rocks** or
+   **Grass** and change the seed for another distribution.
+4. Check **Clearance**, then choose **Test walk** and click the ground.
+   Move with **WASD** or the arrow keys, jump with **Space** and orbit with a
+   right drag. **Esc** returns to editing with the camera and playhead intact.
+   Use **Inspect** for [transform and X-ray tools](viewport-tools.md).
+
+### Use an agent
+
+Open the blank scene in Studio or run
+`myaku mcp --stdio --scene scenes/blank.json`. Use `describe` on `level.*`
+and try this Lua with `execute` in a dry run.
+
+```lua
+local edit = myaku.level.apply(myaku.level.example())
+local audit = myaku.level.audit()
+local walk = myaku.level.walk({start = {x = 0, z = 3}, goal = {x = 0, z = -4}, ticks = 120})
+assert(audit.passed and walk.reached)
+return {revision = edit.new_revision, checks = #audit.checks, ticks = walk.ticks}
+```
+
+A dry run restores the scene. Commit the transaction to keep the edit live.
+The agent can then see the same scene in Studio. Use **Save Scene** or an
+authorized `myaku.scene.save` call to persist it. The agent walk accepts
+up to 512 bodies.
+
+### Plan operations
+
+| Operation | Meaning |
+| --- | --- |
+| `block` | A box with full dimensions, bottom centre and yaw in degrees. |
+| `door` | A through cut in the target wall's local X direction, leaving two sides and a lintel. |
+| `stairs` | A flight of up to 64 treads. |
+| `csg` | Ordered brush recipe with exact box cells for the scene collider format. The Blood cooker below also produces general convex meshes. |
+| `path` | A spline sampled into walkable slabs, with up to 64 knots and 128 segments. |
+| `terrain` | A square heightfield with up to 256 cells per side, optionally replacing a floor. |
+| `carve` | Smooth a stroke into the heightfield. Negative depth raises it. |
+| `scatter` | Place rocks, trees or grass using a seed and minimum spacing. |
 
 ## Check a level
 

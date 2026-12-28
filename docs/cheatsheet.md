@@ -1,11 +1,14 @@
-# Myaku (脈) Developer Cheatsheet — v0.3.0
+# Myaku (脈) Developer Cheatsheet — v0.3.3
 
 > **100% Pure Blood (`0.0.25`) · SDL3 GPU (Metal · Vulkan · D3D12) · MIT License · 0% Royalties · Zero Telemetry**
-> Portable native macOS arm64 bundle (all 11 showcase worlds) · `~220 KB gz` 2D / `~423 KB gz` 3D zero-import WASM · `<500` token 56-op Code Mode MCP · bit-exact rollback (`post_hash == pre_hash`) · symbol-gated `myaku-player`
+> Seven playable starters · 11 showcase worlds · 64 built-in Code Mode operations · bit-exact rollback (`post_hash == pre_hash`) · isolated `myaku-player`
 
 ---
 
 ## 1. 60-Second Install
+
+The installer selects the latest published build. For the v0.3.3 checkout,
+follow [Build from a checkout](playable-kits.md#build-from-a-checkout).
 
 ```sh
 # macOS Apple Silicon (installs myaku, myaku-studio, libSDL3.0.dylib & starter worlds to ~/.myaku)
@@ -27,7 +30,14 @@ myaku mcp --print-client-config vscode --allow-writes
 
 | Task | Command | Notes |
 |---|---|---|
-| **Scaffold** | `myaku new river-run --template 2d\|3d` | Creates starter `game.json`, `scenes/`, `src/` |
+| **Playable game** | `myaku new lantern --template topdown2d` · `myaku new --list` | [Seven kits](playable-kits.md) and their controls. The minimal `2d` and `3d` templates remain available. |
+| **Play** | `myaku play lantern` · `myaku play lantern --headless` · `myaku play lantern --capture frames` | Play live, verify a winning recording, or write PNGs to a new directory. |
+| **Edit** | `cd lantern` then `myaku studio` | Opens the project entry scene. Use [Tape and Ghost](studio-history.md) to try another jump in a platformer. |
+| **Level** | `myaku level example > river.plan.json` · `myaku level apply --plan river.plan.json --out scenes/river.json` | [Build River Gate](greybox.md) or draw it with Studio's Build tools. |
+| **Walk** | `myaku metrics audit --scene scenes/river.json` · `myaku level walk --scene scenes/river.json --from 0,3 --to 0,-4` | Structural measurements and an observed controller traversal. |
+| **Local mod** | `myaku plugins new torch scenes/main.json lantern` · `myaku plugins list` | Review the [manifest](local-plugins.md) before `myaku plugins lock torch` and `myaku studio --plugins`. |
+| **Schemas** | `myaku schema all --out schemas` | Scene, prefab, content, actions, scenario, level plan and plugin schemas. |
+| **Scene merge** | `myaku merge-scene BASE OURS THEIRS PATH` | [Semantic Git driver](prefab-variants.md) updates OURS on a clean merge. |
 | **Live Dev** | `myaku dev [DIR] [--mcp-http --allow-writes]` | Live Metal window + hardened `127.0.0.1` MCP HTTP |
 | **Studio** | `myaku studio [PATH]` | [Edit a 2D scene or kit](studio-2d.md), open a 3D scene or use `--mode workbench --model PATH.glb`. |
 | **Doctor** | `myaku doctor` / `myaku --headless` | Toolchain, SDL3, shader cook, workspace health |
@@ -43,11 +53,11 @@ myaku mcp --print-client-config vscode --allow-writes
 
 ---
 
-## 3. Code Mode MCP: 3 Tools, 56 Ops (`<500` Tokens) & Lua 5.1 Recipes
+## 3. Code Mode MCP with 3 tools, 64 built-in operations and Lua 5.1 recipes
 
 | Tool | Role | Key Rules |
 |---|---|---|
-| `search({ query, namespace?, limit? })` | Find `myaku.*` ops by keyword/synonym | Namespaces: `scene` `sim` `physics` `nav` `observe` `render` `net` `ui` `assets` `studio` |
+| `search({ query, namespace?, limit? })` | Find `myaku.*` operations by keyword or synonym | Includes `level`, `gameplay` and enabled `ext` operations. |
 | `describe({ paths })` | Exact params, concrete return shapes, Lua examples | Supports wildcards (`physics.*`, `render.*`); zero untyped `any` |
 | `execute({ language?, code, dry_run?, commit?, base_revision? })` | Sandboxed Lua 5.1 tx or `language: "blood"` reload | **Dry-run by default**; bit-exact rollback (`post_hash == pre_hash`) on any error/NaN; media returns `myaku://artifacts/...` `ResourceLink` |
 
@@ -93,7 +103,10 @@ return { segments = digest.segments, missing = vis.missing_expected, uri = shot.
 
 ### `myaku.*` Operation Index (Core Namespaces)
 
-- **`scene`:** `load` `entities` `digest` `inspect` `spawn` `place_on` `align_flush` `patch` `set_light` `set_presentation` `validate` `save` `reload`
+- **`scene`** — `load` `entities` `digest` `inspect` `spawn` `place_on` `align_flush` `patch` `apply` `frame_camera` `set_light` `set_presentation` `validate` `save` `reload`
+- **`level`** — `example` `apply` `audit` `walk`
+- **`gameplay`** — `verify` `loot_preview`
+- **`ext.<id>`** — locked project operations when the host opts in with `--plugins`
 - **`sim`:** `meta` `step` `checkpoint` `restore` `hash` `replay` `compare` `expect` `sweep` `random`
 - **`physics`:** `why` `why_collapse` `impulses` `raycast`
 - **`nav`:** `path` `why` `audit` `obstacles`
@@ -116,7 +129,10 @@ All gameplay and engine modules are 100% pure Blood (`0.0.25`), using `@derive(s
 | **`pkg/motion`** | 128-joint skeletons, V2 zero-mocap bipedal gait (`2.46 µs/char`, spring-mass flight, soft IK, 9 moods), Hybrid `LocomotionFsm`, UAL1/KayKit retargeting, ACL codec, DQS/LBS skinning, `MotionLedger` |
 | **`pkg/fsm`** | `clz`-LCA hierarchical statecharts (`0.06 ms` / 1,000 FSMs), pushdown stack, cancel windows, 11-check static linter, Mermaid/DOT export |
 | **`pkg/tags`** | `O(1)` Euler-tour hierarchical gameplay tags, bitset tag queries, 5-stage `DamageContainer` hook pipeline |
-| **`pkg/plugin`** | Two-tier plugins: static Blood DAG plugins + deterministic sandboxed Lua 5.1 mods (BLAKE3 `SipKey`, isolated RNG, capability guards, atomic rollback quarantine) |
+| **`pkg/plugin`** | Static Blood plugins, sandboxed Lua and opt-in local manifests for Studio and Code Mode |
+| **`pkg/gameplay`** | Stats, effects, inventory, targeting, flow, ledger, content tables, spawn direction and progression |
+| **`pkg/kits` and `pkg/kitview`** | Playable simulations and their player-safe rendering |
+| **`pkg/greybox`** | Brushes, splines, terrain, seeded scatter, clearance measurements and controller walks |
 | **`pkg/tilemap`** | Dual-Grid 16→6 tilemaps wired to `phys2` ghost-vertex chains, autotiling bitmasks, pixel-perfect camera snapping |
 | **`pkg/audio`** | 48 kHz pure-Blood mixer: buses, sidechain ducker, beat-grid adaptive music, procedural synth/footsteps/impact/scrape, rollback dedup ledger |
 | **`pkg/cam`** | 2D/3D camera rigs, Catmull-Rom splines, presets, damped follow/swing, camera timelines (`*.cam.json`) |

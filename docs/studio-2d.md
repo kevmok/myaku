@@ -16,9 +16,14 @@ run `myaku studio scenes/main.json` to choose a file. The scene starts paused.
 - **Art** shows the starter game. **Markers** shows the whole authored layout,
   including patrol endpoints. On a tall enough window the platformer also
   shows a clickable overview below the camera. Both views support dragging.
-- **Preview** runs the kit with idle controls. **Space** pauses or resumes,
-  **Step +1** advances a tick and **To start** rewinds with edits intact.
-  Use the player for gameplay input. An ordinary scene runs its 2D physics.
+- **Tape** starts enabled in a generated game and supplies recorded controls
+  from `scenarios/play.json`. Switch it off for neutral input. **Space**
+  pauses or resumes, **Step +1** advances a tick and **To start** rewinds
+  with edits intact. Use `myaku play` to control the character yourself.
+  An ordinary scene runs its 2D physics.
+- In `platformer2d`, [compare the next jump](studio-history.md#compare-two-jumps)
+  with **Ghost**. **Try jump** plays the changed recording in memory.
+  **Reset trial** restores the original. Neither action writes the tape.
 - **Undo** and **Redo** step through authored changes. **Save Scene** writes
   the current starting layout to the loaded file. Simulation alone never
   changes those starting positions. A changed or deleted file blocks saving.

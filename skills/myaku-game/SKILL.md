@@ -12,15 +12,48 @@ tokens), runs multi-step experiments in a single deterministic transaction,
 and rolls the world back bit-for-bit on any failure. Fall back to the
 standalone CLI only when MCP is unavailable or for CI shell scripts.
 
+## Create or change a playable game
+
+For a new playable project run `myaku new --list`, then
+`myaku new lantern --template topdown2d` or choose `platformer2d`,
+`character3d`, `arcade2d`, `toy2d`, `cozy3d` or `sandbox3d`. Work inside the
+generated directory. Open it in Studio with `myaku studio`. For stdio, pass
+`--scene scenes/main.json`. Keep the named markers in the scene. Preserve
+action indices when rebinding `actions.json`.
+
+- Read `game.json` to get the kit and entry scene. Run
+  `myaku.gameplay.verify({kit="topdown2d"})` with the project's kit after
+  a proposed edit. In a dry run this tests the edited scene and restores it.
+  The operation checks the ordered events in `scenarios/play.json`, victory
+  and a midpoint restore. It returns the hash as a decimal string.
+- For a longer recording use `myaku play --headless` in the game directory.
+  The agent operation accepts 3,600 ticks and the CLI accepts 36,000.
+  `myaku play --capture NEW_DIR --stride 3` renders the winning route.
+  Use `blood run game` to test changes to the local simulation SDK.
+  The installed player runs compiled kit code and reads the game files.
+- Use `myaku.gameplay.loot_preview` for a bounded, seeded sample of a loot
+  table. Use `myaku schema all` to regenerate the editor schemas.
+- For a 3D blockout start with `myaku level new scenes/blank.json`. Load
+  that file and dry-run `myaku.level.apply(myaku.level.example())`. Check
+  `myaku.level.audit()` for structural clearances and
+  `myaku.level.walk({start={x=0,z=3},goal={x=0,z=-4},ticks=120})` for
+  an observed crossing. The walk uses the controller with no pathfinding.
+  Keep sculpted terrain separate from a 3D kit's flat entry scene.
+- Use `myaku plugins new ID SCENE ENTITY` for a local numeric override.
+  Review the manifest and pin the whole selection with `myaku plugins lock ID...`.
+  Attach with `--plugins` to discover `myaku.ext.<id>.*` under `ext`.
+  `myaku plugins bake OP SCENE scenes/alternate.json` writes the defaults to
+  a fresh scene. Try it with `myaku play --scene scenes/alternate.json`.
+
 ## Connect via Code Mode MCP (preferred)
 
 Generate client configuration for your editor or agent:
 
 ```sh
-myaku-lab mcp --print-client-config claude
-myaku-lab mcp --print-client-config codex
-myaku-lab mcp --print-client-config cursor
-myaku-lab mcp --print-client-config vscode
+myaku mcp --print-client-config claude
+myaku mcp --print-client-config codex
+myaku mcp --print-client-config cursor
+myaku mcp --print-client-config vscode
 ```
 
 Add `--allow-writes` only when the session should be permitted to save scene
@@ -28,20 +61,20 @@ JSON files, pack `.mpak` assets, or commit `language: "blood"` module reloads.
 
 Available transports:
 
-- **Stdio (default, zero-config local agents):** `myaku-lab mcp` (or
-  `myaku-lab mcp --stdio [--workspace DIR] [--allow-writes] [--init-starter] [--scene PATH] [--reload-verify CMD]`).
+- **Stdio (default, zero-config local agents):** `myaku mcp` (or
+  `myaku mcp --stdio [--workspace DIR] [--allow-writes] [--init-starter] [--scene PATH] [--reload-verify CMD]`).
   Protocol frames go to `stdout` only; engine, Metal and SDL diagnostics stay
   on `stderr`. `--workspace DIR` (or `MYAKU_WORKSPACE`) jails file operations to
   that game directory instead of `.`; with `--init-starter` and `--allow-writes`,
   an empty or missing workspace is populated with starter scenes without ever
   overwriting existing files. `--reload-verify` applies to `mcp` only.
-- **Hardened loopback HTTP (multi-agent attachment):** `myaku-lab mcp --http`
+- **Hardened loopback HTTP (multi-agent attachment):** `myaku mcp --http`
   (optional `--workspace DIR`, `--port PORT`, `--host 127.0.0.1`, `--scene PATH`,
   `--token-file PATH` inside the workspace, `--allow-writes`, `--init-starter`,
   `--reload-verify CMD`). Binds strictly to `127.0.0.1`, requires a per-session
   256-bit `Bearer` token (`401` when missing or wrong), and rejects every
   request carrying an `Origin` header (`403`).
-- **Live Metal window co-pilot:** `myaku-lab dev [SESSION_DIR] --mcp-http`
+- **Live Metal window co-pilot:** `myaku dev [SESSION_DIR] --mcp-http`
   (optional `--port PORT`, `--host 127.0.0.1`, `--scene PATH`,
   `--token-file PATH`, `--allow-writes`, `--frames N`, `--hidden`). Runs the
   same hardened loopback HTTP server and drains inbound MCP requests at clean
