@@ -3,7 +3,8 @@
 cbuffer PbrSceneUniform : register(b1, space3) {
     float4 camera_pos;
     float4 sun_dir_and_intensity;
-    float4 sun_color;
+    float4 sun_color;   // .w = rain clock in seconds
+    // .w = X and Z components of the windward snow tilt.
     float4 hemi_sky;
     float4 hemi_ground;
     float4 fog_color_density;
@@ -21,12 +22,16 @@ cbuffer PbrSceneUniform : register(b1, space3) {
     float4 lamp_color_intensity[6];
     float4 lamp_dir_outer[6];
     float4 lamp_inner_spot[6];
+    float4 weather; // accumulated wetness, rain intensity, snow amount, overcast
 };
 
 static const float PI = 3.14159265;
 
 #include "eon.hlsli"
 #include "shadow_filter.hlsli"
+#include "coverage.hlsli"
+#include "weather_light.hlsli"
+#include "weather.hlsli"
 
 float3 fresnel(float3 f0, float cosine) {
     return f0 + (1.0 - f0) * pow(1.0 - saturate(cosine), 5.0);
@@ -58,15 +63,16 @@ float compute_micro_shadow(float ao, float nl, float strength) {
 
 // Real SH, bands 0..2 in increasing m order. Coefficients include cosine convolution.
 float3 irradiance(float3 n) {
-    return max(0.0, 0.282095 * sh[0].rgb
+    float3 rgb = max(0.0, 0.282095 * sh[0].rgb
         + 0.488603 * (sh[1].rgb * n.y + sh[2].rgb * n.z + sh[3].rgb * n.x)
         + 1.092548 * (sh[4].rgb * n.x * n.y + sh[5].rgb * n.y * n.z + sh[7].rgb * n.x * n.z)
         + 0.315392 * sh[6].rgb * (3.0 * n.z * n.z - 1.0)
         + 0.546274 * sh[8].rgb * (n.x * n.x - n.y * n.y));
+    return overcast_radiance(rgb, weather.w);
 }
 
 float3 hemisphere(float3 n) {
-    return lerp(hemi_ground.rgb, hemi_sky.rgb, n.y * 0.5 + 0.5);
+    return overcast_radiance(lerp(hemi_ground.rgb, hemi_sky.rgb, n.y * 0.5 + 0.5), weather.w);
 }
 
 // Inverse-square falloff of lamp i, with its range window, cone and shadow. Returns the direction in l.
@@ -104,5 +110,5 @@ float3 height_fog(float3 rgb, float3 eye, float3 view, float coverage) {
 }
 
 float screen_rotation(float2 pixel) {
-    return 2*PI*frac(52.9829189*frac(dot(floor(pixel),float2(0.06711056,0.00583715))));
+    return 2 * PI * coverage_ign(pixel);
 }

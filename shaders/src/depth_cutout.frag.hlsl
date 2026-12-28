@@ -1,3 +1,5 @@
+#include "coverage.hlsli"
+
 Texture2D<float4> albedo_tex : register(t0, space2);
 SamplerState albedo_samp : register(s0, space2);
 #ifdef OBJECT_ID
@@ -11,19 +13,21 @@ cbuffer DepthCutoutFragUniform : register(b0, space3) {
 #ifdef OBJECT_ID
     uint object_id;
 #else
-    float pad;
+    uint reserved;
 #endif
-    float2 pad2;
+    float base_alpha;
+    float pad;
 };
 
 #ifdef OBJECT_ID
-uint fs_main(float2 uv : TEXCOORD0) : SV_Target0 {
+uint fs_main(float4 sv_pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0 {
 #else
-void fs_main(float2 uv : TEXCOORD0) {
+void fs_main(float4 sv_pos : SV_Position, float2 uv : TEXCOORD0) {
 #endif
-    float2 p = uv * uv_transform.zw;
-    uv = uv_transform.xy + p * uv_rot.x + float2(p.y, -p.x) * uv_rot.y;
-    if (albedo_tex.Sample(albedo_samp, uv).a < alpha_cutoff) discard;
+    float alpha = base_alpha;
+    if (alpha_cutoff > 0.0)
+        alpha *= albedo_tex.Sample(albedo_samp, material_uv(uv, uv_transform, uv_rot.xy)).a;
+    clip_coverage(sv_pos.xy, alpha, base_alpha, alpha_cutoff, uv_rot.zw);
 #ifdef OBJECT_ID
     return object_id;
 #endif

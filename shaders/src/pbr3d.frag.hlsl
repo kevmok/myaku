@@ -34,8 +34,7 @@ SamplerState contact_samp : register(s9, space2);
 #include "pbr_scene.hlsli"
 
 float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
-    float2 p = v.uv * uv_transform.zw;
-    float2 uv = uv_transform.xy + p * uv_rot.x + float2(p.y, -p.x) * uv_rot.y;
+    float2 uv = material_uv(v.uv, uv_transform, uv_rot.xy);
     float4 base = albedo_tex.Sample(albedo_samp, uv) * base_color_factor * v.tint;
     float3 dx = ddx(v.world_pos), dy = ddy(v.world_pos);
     float3 geom = normalize(v.world_normal);
@@ -45,7 +44,7 @@ float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
     float3 tn = normal_tex.Sample(normal_samp, uv).xyz * 2.0 - 1.0;
     float3 emission = emissive_tex.Sample(emissive_samp, uv).rgb
         * emissive_factor_strength.rgb * emissive_factor_strength.w;
-    if (alpha_mode == 1 && base.a < alpha_cutoff) discard;
+    clip_coverage(v.sv_pos.xy, base.a, base_color_factor.a, alpha_mode == 1 ? alpha_cutoff : 0.0, uv_rot.zw);
     float3 n = geom;
     float3 t = normalize(v.world_tangent.xyz - n * dot(n, v.world_tangent.xyz));
     float3 b = cross(n, t) * v.world_tangent.w;
@@ -56,18 +55,24 @@ float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
     }
     float3 eye = camera_pos.xyz - v.world_pos;
     float3 view = normalize(eye);
-    float nv = saturate(dot(n, view));
     bool glass = shading_mode == 2;
     float metallic = glass ? 0.0 : saturate(orm.b * metallic_factor);
     float perceptual = clamp(orm.g * roughness_factor, 0.045, glass ? 0.18 : 1.0);
+    float pixel_size = max(length(dx), length(dy));
+    float2 cover = 0.0;
+    if (any(weather.xyz > 0.0) && !glass && alpha_mode != 2 && ext_pbr.w <= 0.0)
+        cover = surface_weather(v.world_pos, geom, pixel_size, porosity, 1.0, base.rgb, perceptual, metallic, n);
+    float nv = saturate(dot(n, view));
     float alpha_ggx = perceptual * perceptual;
     // Tokuyoshi-Kaplanyan: widen in slope variance space before the DFG lookup.
     float roughness = sqrt(sqrt(saturate(alpha_ggx * alpha_ggx + min(2 * variance, 0.18))));
-    float coat = saturate(ext_pbr.x);
+    float coat = saturate(ext_pbr.x) * (1.0 - cover.x) * (1.0 - cover.y);
+    emission *= 1.0 - cover.y;
     float coat_rough = clamp(ext_pbr.y, 0.045, 1.0);
     // Keep the default index of 1.5 at exactly 0.04. KHR_materials_ior reads 0 as an infinite index.
     float r0 = (ext_pbr.z - 1.0) / (ext_pbr.z + 1.0);
     float dielectric = ext_pbr.z <= 0.0 ? 1.0 : (abs(ext_pbr.z - 1.5) < 1e-5 ? 0.04 : r0 * r0);
+    dielectric = lerp(lerp(dielectric, 0.02, cover.x), 0.04, cover.y);
     // Glass carries its own opacity model, so transmission only thins the other shading modes.
     float transmission = glass ? 0.0 : saturate(ext_pbr.w);
     float through = transmission * (1.0 - metallic);
@@ -95,13 +100,15 @@ float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
     }
 
     float rotation = screen_rotation(v.sv_pos.xy);
-    float sun_vis = 1.0;
+    float sun_shadow = 1.0;
     if ((flags & 2u) != 0u)
-        sun_vis = sunlight_visibility(v.world_pos, geom, dx, dy, rotation);
-    if ((flags & 32u) != 0u) sun_vis *= contact_tex.SampleLevel(contact_samp, v.sv_pos.xy * inv_screen, 0);
-    sun_vis *= compute_micro_shadow(ao, saturate(dot(n, sun_dir_and_intensity.xyz)), 0.75);
+        sun_shadow = sunlight_visibility(v.world_pos, geom, dx, dy, rotation);
+    if ((flags & 32u) != 0u) sun_shadow *= contact_tex.SampleLevel(contact_samp, v.sv_pos.xy * inv_screen, 0);
+    float sun_vis = sun_shadow * compute_micro_shadow(ao, saturate(dot(n, sun_dir_and_intensity.xyz)), 0.75);
     float3 direct = direct_light(n, view, sun_dir_and_intensity.xyz, f0, diffuse, roughness, energy, compensation)
         * sun_color.rgb * sun_dir_and_intensity.w * sun_vis;
+    if (cover.y > 0.0)
+        direct += snow_light(v.world_pos, n, view, pixel_size, cover.y) * sun_color.rgb * sun_dir_and_intensity.w * sun_shadow;
     float3 coat_light = 0.0;
     if (coat > 0.0)
         coat_light = direct_light(geom, view, sun_dir_and_intensity.xyz, 0.04, 0.0, coat_rough, 0.0, 1.0)
@@ -124,14 +131,14 @@ float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
     float3 f = fresnel(f0, nv);
     float3 env, diffuse_light, ambient;
     if ((flags & 16u) != 0u) {
-        env = env_tex.SampleLevel(env_samp, reflected, roughness * max_lod).rgb * ibl_strength;
+        env = overcast_radiance(env_tex.SampleLevel(env_samp, reflected, roughness * max_lod).rgb, weather.w) * ibl_strength;
         diffuse_light = irradiance(bent) * ibl_strength / PI;
         ambient = diffuse_light * eon(diffuse,roughness,nv,0,0,true) * (1-energy) * bounce
                 + (env * single + diffuse_light * max(0,energy-single)) * spec_ao;
     } else {
         env = hemisphere(reflected);
         diffuse_light = hemisphere(bent);
-        ambient = diffuse_light * diffuse * bounce + 0.25 * metallic * env * f * spec_ao;
+        ambient = diffuse_light * diffuse * bounce + lerp(0.25 * metallic, 1.0, cover.x) * env * f * spec_ao;
     }
     float alpha = alpha_mode == 2 ? saturate(base.a) : 1.0;
     float3 rgb = direct + ambient;
@@ -161,7 +168,7 @@ float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
         float coat_albedo = 0.04 * coat_ab.x + coat_ab.y;
         float3 coat_dir = reflect(-view, geom);
         float3 coat_env = (flags & 16u) != 0u
-            ? env_tex.SampleLevel(env_samp, coat_dir, coat_rough * max_lod).rgb * ibl_strength : hemisphere(coat_dir);
+            ? overcast_radiance(env_tex.SampleLevel(env_samp, coat_dir, coat_rough * max_lod).rgb, weather.w) * ibl_strength : hemisphere(coat_dir);
         float coat_ao = saturate(pow(max(coat_nv + ao,1e-5),exp2(-16*coat_rough-1))-1+ao);
         coat_light = coat * (coat_light + coat_env * coat_albedo * coat_ao);
         float under = 1.0 - coat * coat_albedo;

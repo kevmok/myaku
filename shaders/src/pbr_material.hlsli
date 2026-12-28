@@ -10,7 +10,7 @@ cbuffer PbrMaterialUniform : register(b0, space3) {
     float alpha_cutoff;
     uint alpha_mode;
     uint shading_mode;
-    float pad;
+    float porosity;
     // (clearcoat, clearcoat roughness, index of refraction, transmission).
     float4 ext_pbr;
 #ifdef STYLE_SURFACE

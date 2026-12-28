@@ -416,8 +416,8 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
             glslang -D -V ${shift_args[@]+"${shift_args[@]}"} -e "$entry" -Ishaders/src -o "$tmp/$stem.spv" "$src"
             spirv-val "$tmp/$stem.spv"
             case "$stem" in
-                pbr3d.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 0 256 272 288 304 320 336 0 16 32 48 64 68 72 76 80 84 88 92 96 736 352 112" ;;
-                depth_cutout.frag|id_cutout.frag) layout="0 16 32 36 40 48" ;;
+                pbr3d.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 0 256 272 288 304 320 336 0 16 32 48 64 68 72 76 80 84 88 92 96 752 352 112" ;;
+                depth_cutout.frag|id_cutout.frag) layout="0 16 32 36 40 44 48" ;;
                 contact_shadow.frag|contact_filter.frag) layout="0 16 32 48" ;;
                 morphology.frag) layout="0 16 32 96" ;;
                 outline.vert) layout="0 0 0 64 80 96 0 112" ;;
@@ -449,20 +449,20 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
                 particle_soft.vert) layout="0 16 32 0 0 64 80 96 0 112" ;;
                 particle_soft.frag) layout="0 16 32 48" ;;
                 terrain3d.vert) layout="0 64" ;;
-                terrain3d.frag|style_retro_terrain.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 0 256 272 288 304 320 336 0 16 80 96 112 736 352 128" ;;
+                terrain3d.frag|style_retro_terrain.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 0 256 272 288 304 320 336 0 16 80 96 112 752 352 128" ;;
                 water3d.vert) layout="0 64 80 96 112" ;;
-                water3d.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 0 256 272 288 304 320 336 0 16 32 48 64 736 352 80" ;;
+                water3d.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 0 256 272 288 304 320 336 0 16 32 48 64 752 352 80" ;;
                 sky_hdr.frag) layout="0 64 80 96" ;;
                 depth_cutout_instanced.vert) layout="0 64 128 192 0 0 64 0 80" ;;
-                pbr3d_wind_instanced.vert|depth_wind_instanced.vert|depth_cutout_wind_instanced.vert) layout="0 64 80 96 0 64 128 192 0 0 112" ;;
-                style_lit.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 0 256 272 288 304 320 336 0 16 32 48 64 68 72 76 80 84 88 92 96 112 128 736 352 144" ;;
-                style_terrain.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 0 256 272 288 304 320 336 0 16 80 96 112 128 736 352 144" ;;
+                pbr3d_wind_instanced.vert|depth_wind_instanced.vert|depth_cutout_wind_instanced.vert) layout="0 64 80 96 112 128 0 64 128 192 0 0 192" ;;
+                style_lit.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 0 256 272 288 304 320 336 0 16 32 48 64 68 72 76 80 84 88 92 96 112 128 752 352 144" ;;
+                style_terrain.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 0 256 272 288 304 320 336 0 16 80 96 112 128 752 352 144" ;;
                 style_retro.vert) layout="0 64 128 0 16 192 32" ;;
-                style_retro.frag) layout="0 16 32 48 64 68 72 76 80 84 88 92 96 0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 0 256 272 288 304 320 336 112 736 352" ;;
+                style_retro.frag) layout="0 16 32 48 64 68 72 76 80 84 88 92 96 0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 0 256 272 288 304 320 336 112 752 352" ;;
                 style_retro_lbs.vert) layout="0 0 0 64 128 192 0 16 0 208 32" ;;
                 style_retro_dqs.vert) layout="0 16 0 0 64 128 192 0 16 0 208 32" ;;
                 style_retro_instanced.vert) layout="0 64 128 192 0 0 64 0 16 0 80 32" ;;
-                style_retro_wind.vert) layout="0 64 80 96 0 64 128 192 0 0 16 0 112 32" ;;
+                style_retro_wind.vert) layout="0 64 80 96 112 128 0 64 128 192 0 0 16 0 192 32" ;;
                 style_retro_depth.frag) layout="0 16 32 48 64 68 72 76 80 84 88 92 96 112" ;;
                 style_retro_terrain.vert) layout="0 0 16 64 32" ;;
                 style_resolve.frag) layout="0 16 32 96 112 128 144 160" ;;

@@ -17,8 +17,10 @@ float4 retro_base(float2 uv) {
 }
 
 #ifdef RETRO_DEPTH
-void fs_main(noperspective float2 uv : TEXCOORD0) {
-    if (alpha_mode == 1 && retro_base(transformed_uv(uv)).a < alpha_cutoff) discard;
+#include "coverage.hlsli"
+void fs_main(noperspective float2 uv : TEXCOORD0, float4 pos : SV_Position) {
+    float alpha = retro_base(transformed_uv(uv)).a;
+    clip_coverage(pos.xy, alpha, base_color_factor.a, alpha_mode == 1 ? alpha_cutoff : 0.0, uv_rot.zw);
 }
 #else
 struct RetroVaryings {
@@ -44,8 +46,13 @@ float4 fs_main(RetroVaryings v) : SV_Target0 {
     float2 uv = transformed_uv(v.uv);
     float4 base = retro_base(uv);
     float3 dx = ddx(v.world_pos), dy = ddy(v.world_pos);
-    if (alpha_mode == 1 && base.a < alpha_cutoff) discard;
+    clip_coverage(v.sv_pos.xy, base.a, base_color_factor.a, alpha_mode == 1 ? alpha_cutoff : 0.0, uv_rot.zw);
     float3 n = normalize(v.world_normal);
+    if (any(weather.xyz > 0.0) && alpha_mode != 2 && shading_mode == 1 && ext_pbr.w <= 0.0) {
+        float rough = roughness_factor, metal = metallic_factor;
+        float3 geom = n;
+        surface_weather(v.world_pos,geom,max(length(dx),length(dy)),porosity,1.0,base.rgb,rough,metal,n);
+    }
     float rotation = screen_rotation(v.sv_pos.xy);
     float vis = (flags & 2u) != 0u ? sunlight_visibility(v.world_pos,n,dx,dy,rotation) : 1;
     if ((flags & 32u) != 0u) vis *= contact_tex.SampleLevel(contact_samp, v.sv_pos.xy * inv_screen, 0);

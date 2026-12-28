@@ -37,8 +37,7 @@ SamplerState contact_samp : register(s10, space2);
 #include "style_lighting.hlsli"
 
 float4 fs_main(Varyings v, bool front : SV_IsFrontFace) : SV_Target0 {
-    float2 scaled = v.uv * uv_transform.zw;
-    float2 uv = uv_transform.xy + scaled*uv_rot.x + float2(scaled.y,-scaled.x)*uv_rot.y;
+    float2 uv = material_uv(v.uv, uv_transform, uv_rot.xy);
     float4 base = albedo_tex.Sample(albedo_samp,uv) * base_color_factor * v.tint;
     float3 dx = ddx(v.world_pos), dy = ddy(v.world_pos);
     float3 orm = orm_tex.Sample(orm_samp,uv).rgb;
@@ -53,7 +52,7 @@ float4 fs_main(Varyings v, bool front : SV_IsFrontFace) : SV_Target0 {
         float sdf = face_sdf.Sample(face_samp,field_uv).r;
         face = style_line(sdf,style_face.x,max(0.5*fwidth(sdf),style_face.z));
     }
-    if (alpha_mode == 1 && base.a < alpha_cutoff) discard;
+    clip_coverage(v.sv_pos.xy, base.a, base_color_factor.a, alpha_mode == 1 ? alpha_cutoff : 0.0, uv_rot.zw);
     float3 geom = style_safe_unit(v.world_normal);
     float3 t = style_safe_unit(v.world_tangent.xyz - geom*dot(geom,v.world_tangent.xyz));
     float3 b = cross(geom,t) * v.world_tangent.w;
@@ -62,5 +61,7 @@ float4 fs_main(Varyings v, bool front : SV_IsFrontFace) : SV_Target0 {
     float metal = saturate(orm.b * metallic_factor);
     float rough = clamp(orm.g * roughness_factor,0.045,1.0);
     float ao = lerp(1.0,orm.r,saturate(occlusion_strength));
+    if (any(weather.xyz > 0.0) && shading_mode != 0 && ext_pbr.w <= 0.0)
+        surface_weather(v.world_pos,geom,max(length(dx),length(dy)),porosity,1.0,base.rgb,rough,metal,mapped);
     return illustrate(v,geom,mapped,dx,dy,base.rgb,metal,rough,ao,ilm,face,emission,shading_mode == 0);
 }
