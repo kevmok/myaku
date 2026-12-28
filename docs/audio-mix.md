@@ -2,6 +2,8 @@
 
 Use `myaku_audio.AudioEngine` in presentation. Run `step` as usual and pass its typed events to the director. A frame here means one left/right pair. For a 48 kHz game, pass 800 frames per 60 Hz tick, 400 per 120 Hz tick, or subtract successive absolute `tick * 48_000 / tick_rate` boundaries at other rates. Use `engine.pump()?` with an open sink or `engine.render_block_into(mut stereo)` with a caller-owned interleaved `[f32]`. Both use the same mixer. Do not run both on the same timeline.
 
+Use `engine.set_accessibility(prefs)` when a player's settings change. The same mixer applies mono downmix and linked compression to live and offline output. Reduced dynamic range caps the HDR window at 18 dB, preserving any narrower authored range. Switching it off restores the authored width without restarting the release envelope or the transport. Route UI and dialogue through the master as usual.
+
 ## Outpost
 
 Prepare banks and generator streams once. `seed_environment` resets all four generators and their levels. A later `set_environment` only retargets levels. Independent streams keep the wind identical when the weather changes.
