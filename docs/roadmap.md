@@ -52,9 +52,9 @@ Surgical P0 bug fixes and wiring gaps audited directly against `v0.3.0`:
 
 ## `v0.3.2` — Animation, Game Feel & Gameplay Cameras (`SYN-1`)
 
-*Recommended execution: dedicated T3 orchestrator thread using `SYN-1-motion-fsm-feel.md`.*
+**Implemented on the v0.3.2 integration branch.** See the [playable controls, package guides and Metal review commands](animation-and-feel.md). Release and tagging are separate.
 
-Build 2D feel and 3D character motion in parallel. Default to responsive, stylized movement with readable weight, quick camera recovery, restrained shake, and active balance with recoverable falls. Compare identical input tapes on Metal after each playable slice. Keep the [3D follow-up](#3d-follow-up-after-v032) separate so its tuning can be selected independently.
+The 2D and 3D tracks share fixed ticks and event semantics. The defaults favor responsive, stylized movement, quick camera recovery, restrained shake and active balance with recoverable falls. The [3D follow-up](#3d-follow-up-after-v032) will compare the alternatives on a separate character course.
 
 - **Out-of-the-Box Feel Kit (`pkg/feel/`):** Pittman `JumpTuning` (derive gravity & impulse from exact jump height/time) + 4 platformer presets, `ForgivenessState` (coyote time + jump buffer + corner correction with `JumpTrigger` provenance in `why`), and `ImpactFeel` weight table wired to `cam.TraumaState` + hitstop.
 - **Gameplay Camera Brain & Rigs (`pkg/cam/`):** Cinemachine-style priority `CameraBrain` reusing `SwingPlan`, `FramingZone2D` (deadzone + platform snap + dual-forward-focus), 3D `SpringArmConfig` (spherecast + 4 whiskers + fast-in/slow-out), and `LockOnConfig`.
