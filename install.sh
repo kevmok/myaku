@@ -5,13 +5,13 @@
 #
 # Environment overrides:
 #   MYAKU_HOME        Install directory (default: $HOME/.myaku)
-#   MYAKU_VERSION     Release tag to install, e.g. v0.2.0 (default: v0.2.0)
+#   MYAKU_VERSION     Release tag to install, e.g. v0.3.0 (default: v0.3.0)
 #   MYAKU_ARCHIVE_DIR Local directory holding release tarballs + SHA256SUMS.txt (for offline tests)
 #   MYAKU_NO_PATH     Set to 1 to skip editing shell rc files
 set -eu
 
 REPO="kevmok/myaku"
-VERSION="${MYAKU_VERSION:-v0.2.0}"
+VERSION="${MYAKU_VERSION:-v0.3.0}"
 INSTALL_DIR="${MYAKU_HOME:-$HOME/.myaku}"
 
 say() { printf '%s\n' "$*"; }
@@ -125,7 +125,7 @@ say "  Cursor:       \"$INSTALL_DIR/bin/myaku\" mcp --print-client-config cursor
 say "  VS Code:      \"$INSTALL_DIR/bin/myaku\" mcp --print-client-config vscode --allow-writes"
 say "  Live window:  \"$INSTALL_DIR/bin/myaku\" dev \"$INSTALL_DIR/starter\" --mcp-http --allow-writes"
 if [ -x "$INSTALL_DIR/bin/myaku-studio" ]; then
-  say "  Myaku Studio: \"$INSTALL_DIR/bin/myaku-studio\" --mode scene --scene \"$INSTALL_DIR/starter/scenes/sandbox3d.json\" --mcp-http 127.0.0.1:7788 --token-file /tmp/myaku-studio.token"
+  say "  Myaku Studio: \"$INSTALL_DIR/bin/myaku-studio\" --scene \"$INSTALL_DIR/starter/scenes/cozy_iso3d.json\""
 fi
 say ""
-say "Open a new terminal (or run: export PATH=\"$INSTALL_DIR/bin:\$PATH\") and run: myaku --version"
+say "Open a new terminal (or run: export PATH=\"$INSTALL_DIR/bin:\$PATH\") and run: myaku doctor"
