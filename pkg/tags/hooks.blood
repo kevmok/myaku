@@ -1,0 +1,543 @@
+// Epoch-fenced event queue (MAX_EVENT_DEPTH = 4) and closure-free 5-stage
+// DamageContainer hook pipeline with lab-only [Causal] HookDeltaRecord provenance.
+namespace tags
+
+pub const MAX_EVENT_DEPTH: u8 = 4
+
+@derive(Copy, Eq, Ord, Show)
+pub enum HookPhase {
+    Invulnerability
+    Incoming
+    Modify
+    PreCommit
+    PostCommit
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HookPhase.rank(phase: HookPhase) -> u8 {
+    match phase {
+        .Invulnerability => 0
+        .Incoming => 1
+        .Modify => 2
+        .PreCommit => 3
+        .PostCommit => 4
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReductionChannel {
+    Base
+    BonusFlat
+    BonusMult
+    Shield
+    Armor
+    Status
+    Clamp
+    Cancel
+}
+
+@derive(Eq)
+pub struct DamageContainer {
+    pub event_id: core.EventOccurrenceId
+    pub source: core.EntityId
+    pub target: core.EntityId
+    pub damage_tag: TagId
+    pub base: f32
+    pub bonus_flat: f32 = 0.0
+    pub bonus_mult: f32 = 0.0
+    pub reduction_shield: f32 = 0.0
+    pub reduction_armor: f32 = 0.0
+    pub reduction_status: f32 = 0.0
+    pub clamp_min: f32 = 0.0
+    pub clamp_max: f32 = 1_000_000.0
+    pub final_amount: f32 = 0.0
+    pub canceled: bool = false
+    pub cancel_reason: TagId = TAG_INVALID
+}
+
+/// Fixed channelized evaluation at PreCommit entry — immune to mod registration order.
+@budget(max_heap_allocs: 0)
+pub fn DamageContainer.recompute_final(mut d: DamageContainer) {
+    if d.canceled {
+        d.final_amount = 0.0
+        return
+    }
+    let mult = 1.0 + d.bonus_mult
+    let mult_clamped: f32 = if mult < 0.0 { 0.0 } else { mult }
+    let scaled = (d.base + d.bonus_flat) * mult_clamped
+    let mitigated = scaled - (d.reduction_shield + d.reduction_armor + d.reduction_status)
+    let clamped = if mitigated < d.clamp_min {
+        d.clamp_min
+    } else if mitigated > d.clamp_max {
+        d.clamp_max
+    } else {
+        mitigated
+    }
+    d.final_amount = clamped
+}
+
+@derive(Copy, Eq, Show)
+pub struct HookEntry {
+    pub phase: HookPhase
+    pub priority: i8
+    pub handler_id: u16
+    pub required_tag: TagId
+    pub receives_canceled: bool = false
+}
+
+/// Closure-free declarative hook action executed inside the 5-stage DamagePipeline.
+@derive(Copy, Eq, Show)
+pub enum DamageHookAction {
+    Cancel { reason: TagId }
+    AddChannel { channel: ReductionChannel, amount: f32 }
+    SetClamp { min: f32, max: f32 }
+    AuditOnly
+}
+
+@derive(Copy, Eq, Show)
+pub struct DamageHookRule {
+    pub entry: HookEntry
+    pub action: DamageHookAction
+    pub emit_followup_tag: TagId = TAG_INVALID
+}
+
+@derive(Copy, Eq)
+pub struct HookDeltaRecord {
+    pub event_id: core.EventOccurrenceId
+    pub phase: HookPhase
+    pub handler_id: u16
+    pub channel: ReductionChannel
+    pub before: f32
+    pub after: f32
+    pub canceled: bool
+}
+
+pub struct DamagePipeline {
+    pub rules: Vec<DamageHookRule> = []
+}
+
+pub struct DamagePipelineResult {
+    pub container: DamageContainer
+    pub deltas: Vec<HookDeltaRecord>
+    pub executed_handlers: Vec<u16>
+    pub followup_tags: Vec<TagId>
+    pub evidence: Vec<core.EvidenceCheck>
+}
+
+pub fn DamagePipeline.new() -> DamagePipeline {
+    DamagePipeline {}
+}
+
+pub fn DamagePipeline.register(mut p: DamagePipeline, rule: DamageHookRule) {
+    p.rules.push(rule)
+}
+
+priv fn compare_hook_entries(a: HookEntry, b: HookEntry) -> Ordering {
+    let phase_ord = a.phase.rank().cmp(b.phase.rank())
+    if phase_ord != .Equal { return phase_ord }
+    let prio_ord = a.priority.cmp(b.priority)
+    if prio_ord != .Equal { return prio_ord }
+    a.handler_id.cmp(b.handler_id)
+}
+
+/// Sorts all registered hook rules by total canonical key `(phase_rank, priority, handler_id)`.
+pub fn DamagePipeline.sort_deterministic(mut p: DamagePipeline) {
+    p.rules.sort_by { a, b => compare_hook_entries(a.entry, b.entry) }
+}
+
+priv fn apply_channel_add(mut d: DamageContainer, channel: ReductionChannel, amount: f32) -> (f32, f32) {
+    match channel {
+        .BonusFlat => {
+            let before = d.bonus_flat
+            d.bonus_flat += amount
+            (before, d.bonus_flat)
+        }
+        .BonusMult => {
+            let before = d.bonus_mult
+            d.bonus_mult += amount
+            (before, d.bonus_mult)
+        }
+        .Shield => {
+            let before = d.reduction_shield
+            d.reduction_shield += amount
+            (before, d.reduction_shield)
+        }
+        .Armor => {
+            let before = d.reduction_armor
+            d.reduction_armor += amount
+            (before, d.reduction_armor)
+        }
+        .Status => {
+            let before = d.reduction_status
+            d.reduction_status += amount
+            (before, d.reduction_status)
+        }
+        .Base => {
+            let before = d.base
+            d.base += amount
+            (before, d.base)
+        }
+        .Clamp | .Cancel => (d.final_amount, d.final_amount)
+    }
+}
+
+priv fn format_delta_evidence(rec: HookDeltaRecord) -> core.EvidenceCheck {
+    core.EvidenceCheck.new(
+        .Causal
+        .Pass
+        "hook.damage.${rec.handler_id}"
+        "phase=${rec.phase} channel=${rec.channel} before=${rec.before} after=${rec.after} canceled=${rec.canceled}"
+    )
+}
+
+priv fn copy_damage(d: DamageContainer) -> DamageContainer {
+    DamageContainer {
+        event_id: d.event_id
+        source: d.source
+        target: d.target
+        damage_tag: d.damage_tag
+        base: d.base
+        bonus_flat: d.bonus_flat
+        bonus_mult: d.bonus_mult
+        reduction_shield: d.reduction_shield
+        reduction_armor: d.reduction_armor
+        reduction_status: d.reduction_status
+        clamp_min: d.clamp_min
+        clamp_max: d.clamp_max
+        final_amount: d.final_amount
+        canceled: d.canceled
+        cancel_reason: d.cancel_reason
+    }
+}
+
+/// Runs the 5-stage DamageContainer pipeline:
+/// `Invulnerability -> Incoming (cancellable) -> Modify (channelized) -> PreCommit -> PostCommit`.
+/// When `record_causal` is false (shipping player mode), no causal delta records are allocated.
+pub fn DamagePipeline.execute(
+    p: DamagePipeline
+    reg: TagRegistry
+    initial: DamageContainer
+    record_causal: bool
+) -> DamagePipelineResult {
+    let ordered: Vec<DamageHookRule> = Vec.with_capacity<DamageHookRule>(p.rules.len())
+    for rule in p.rules { ordered.push(rule) }
+    ordered.sort_by { a, b => compare_hook_entries(a.entry, b.entry) }
+
+    let d = copy_damage(initial)
+    let deltas: Vec<HookDeltaRecord> = []
+    let executed: Vec<u16> = []
+    let followups: Vec<TagId> = []
+    let evidence: Vec<core.EvidenceCheck> = []
+    let recomputed_precommit = false
+
+    for rule in ordered {
+        let entry = rule.entry
+
+        // Recompute fixed channelized total on entering PreCommit (or PostCommit if no PreCommit rules).
+        if !recomputed_precommit && entry.phase.rank() >= HookPhase.PreCommit.rank() {
+            d.recompute_final()
+            recomputed_precommit = true
+        }
+
+        // Tag filter: TAG_INVALID matches all damage tags; otherwise O(1) Euler-tour match.
+        if entry.required_tag.raw != 0 && !reg.matches(entry.required_tag, d.damage_tag) {
+            continue
+        }
+
+        // Cancel finality: once canceled in Invulnerability/Incoming, skip non-audit handlers.
+        if d.canceled && !entry.receives_canceled {
+            continue
+        }
+
+        executed.push(entry.handler_id)
+
+        match entry.phase {
+            .Invulnerability | .Incoming => {
+                match rule.action {
+                    .Cancel { reason } => {
+                        let before = d.base
+                        d.canceled = true
+                        d.cancel_reason = reason
+                        d.final_amount = 0.0
+                        if record_causal {
+                            let rec = HookDeltaRecord {
+                                event_id: d.event_id
+                                phase: entry.phase
+                                handler_id: entry.handler_id
+                                channel: .Cancel
+                                before
+                                after: 0.0
+                                canceled: true
+                            }
+                            deltas.push(rec)
+                            evidence.push(format_delta_evidence(rec))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .Modify => {
+                if !d.canceled {
+                    match rule.action {
+                        .AddChannel { channel, amount } => {
+                            let (before, after) = apply_channel_add(mut d, channel, amount)
+                            if record_causal {
+                                let rec = HookDeltaRecord {
+                                    event_id: d.event_id
+                                    phase: entry.phase
+                                    handler_id: entry.handler_id
+                                    channel
+                                    before
+                                    after
+                                    canceled: false
+                                }
+                                deltas.push(rec)
+                                evidence.push(format_delta_evidence(rec))
+                            }
+                        }
+                        .SetClamp { min, max } => {
+                            let before = d.clamp_max
+                            d.clamp_min = min
+                            d.clamp_max = max
+                            if record_causal {
+                                let rec = HookDeltaRecord {
+                                    event_id: d.event_id
+                                    phase: entry.phase
+                                    handler_id: entry.handler_id
+                                    channel: .Clamp
+                                    before
+                                    after: max
+                                    canceled: false
+                                }
+                                deltas.push(rec)
+                                evidence.push(format_delta_evidence(rec))
+                            }
+                        }
+                        .Cancel { .. } | .AuditOnly => {}
+                    }
+                }
+            }
+            .PreCommit => {
+                // Non-cancellable final adjustment/clamp stage.
+                if !d.canceled {
+                    match rule.action {
+                        .SetClamp { min, max } => {
+                            let before = d.final_amount
+                            d.clamp_min = min
+                            d.clamp_max = max
+                            d.recompute_final()
+                            if record_causal {
+                                let rec = HookDeltaRecord {
+                                    event_id: d.event_id
+                                    phase: entry.phase
+                                    handler_id: entry.handler_id
+                                    channel: .Clamp
+                                    before
+                                    after: d.final_amount
+                                    canceled: false
+                                }
+                                deltas.push(rec)
+                                evidence.push(format_delta_evidence(rec))
+                            }
+                        }
+                        .AuditOnly => {
+                            if record_causal {
+                                let rec = HookDeltaRecord {
+                                    event_id: d.event_id
+                                    phase: entry.phase
+                                    handler_id: entry.handler_id
+                                    channel: .Base
+                                    before: d.final_amount
+                                    after: d.final_amount
+                                    canceled: false
+                                }
+                                deltas.push(rec)
+                                evidence.push(format_delta_evidence(rec))
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .PostCommit => {
+                // Read-only commit/observation stage: emits follow-up events (e.g. Thorns).
+                if !d.canceled && rule.emit_followup_tag.raw != 0 {
+                    followups.push(rule.emit_followup_tag)
+                }
+                if record_causal {
+                    let rec = HookDeltaRecord {
+                        event_id: d.event_id
+                        phase: entry.phase
+                        handler_id: entry.handler_id
+                        channel: .Base
+                        before: d.final_amount
+                        after: d.final_amount
+                        canceled: d.canceled
+                    }
+                    deltas.push(rec)
+                    evidence.push(format_delta_evidence(rec))
+                }
+            }
+        }
+    }
+
+    if !recomputed_precommit {
+        d.recompute_final()
+    }
+
+    DamagePipelineResult {
+        container: d
+        deltas: move deltas
+        executed_handlers: move executed
+        followup_tags: move followups
+        evidence: move evidence
+    }
+}
+
+@derive(Eq)
+pub struct CausalEnvelope {
+    pub id: core.EventOccurrenceId
+    pub parent: Option<core.EventOccurrenceId>
+    pub root: core.EventOccurrenceId
+    pub depth: u8
+    pub tag: TagId
+    pub epoch: u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn copy_envelope(e: CausalEnvelope) -> CausalEnvelope {
+    CausalEnvelope {
+        id: e.id
+        parent: e.parent
+        root: e.root
+        depth: e.depth
+        tag: e.tag
+        epoch: e.epoch
+    }
+}
+
+priv fn empty_envelope() -> CausalEnvelope {
+    let zero = core.EventOccurrenceId { tick: 0, seq: 0 }
+    CausalEnvelope {
+        id: zero
+        parent: .None
+        root: zero
+        depth: 0
+        tag: TAG_INVALID
+        epoch: 0
+    }
+}
+
+pub struct EpochEventQueue {
+    pub items: Vec<CausalEnvelope>
+    pub head: u64 = 0
+    pub tail: u64 = 0
+    pub count: u64 = 0
+    pub cap: u64
+    pub current_epoch: u64 = 0
+    pub dropped_depth: u64 = 0
+    pub dropped_overflow: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub struct EpochDrain {
+    pub remaining: u64
+    pub epoch: u64
+}
+
+pub fn EpochEventQueue.with_capacity(cap: u64) -> EpochEventQueue {
+    let actual_cap = if cap == 0 { 1 } else { cap }
+    let items: Vec<CausalEnvelope> = Vec.with_capacity<CausalEnvelope>(actual_cap)
+    for _ in 0..actual_cap {
+        items.push(empty_envelope())
+    }
+    EpochEventQueue {
+        items: move items
+        cap: actual_cap
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn EpochEventQueue.is_empty(q: EpochEventQueue) -> bool {
+    q.count == 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn EpochEventQueue.enqueue_root(
+    mut q: EpochEventQueue
+    id: core.EventOccurrenceId
+    tag: TagId
+) -> bool {
+    if q.count >= q.cap {
+        q.dropped_overflow += 1
+        return false
+    }
+    q.items[q.tail] = CausalEnvelope {
+        id
+        parent: .None
+        root: id
+        depth: 0
+        tag
+        epoch: q.current_epoch
+    }
+    q.tail = (q.tail + 1) % q.cap
+    q.count += 1
+    true
+}
+
+/// Enqueues a follow-up event caused by `parent` into `epoch = current_epoch + 1`.
+/// Rejects chains whose depth would exceed `MAX_EVENT_DEPTH` (4), incrementing `dropped_depth`.
+@budget(max_heap_allocs: 0)
+pub fn EpochEventQueue.enqueue_child(
+    mut q: EpochEventQueue
+    parent: CausalEnvelope
+    id: core.EventOccurrenceId
+    tag: TagId
+) -> bool {
+    if parent.depth >= MAX_EVENT_DEPTH {
+        q.dropped_depth += 1
+        return false
+    }
+    if q.count >= q.cap {
+        q.dropped_overflow += 1
+        return false
+    }
+    q.items[q.tail] = CausalEnvelope {
+        id
+        parent: .Some(parent.id)
+        root: parent.root
+        depth: parent.depth + 1
+        tag
+        epoch: q.current_epoch + 1
+    }
+    q.tail = (q.tail + 1) % q.cap
+    q.count += 1
+    true
+}
+
+/// Snapshots the items queued for `current_epoch`. Children enqueued while draining
+/// land in `current_epoch + 1` and are not visited until the next epoch.
+@budget(max_heap_allocs: 0)
+pub fn EpochEventQueue.begin_epoch(q: EpochEventQueue) -> EpochDrain {
+    EpochDrain { remaining: q.count, epoch: q.current_epoch }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn EpochEventQueue.next_in_epoch(
+    mut q: EpochEventQueue
+    mut drain: EpochDrain
+) -> Option<CausalEnvelope> {
+    if drain.remaining == 0 || q.count == 0 {
+        return .None
+    }
+    let env = copy_envelope(q.items[q.head])
+    q.head = (q.head + 1) % q.cap
+    q.count -= 1
+    drain.remaining -= 1
+    .Some(env)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn EpochEventQueue.end_epoch(mut q: EpochEventQueue) {
+    q.current_epoch += 1
+}

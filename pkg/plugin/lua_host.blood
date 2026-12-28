@@ -1,0 +1,609 @@
+// Deterministic per-plugin Lua 5.1 sandbox host built on Myaku's pure-Blood `lua` VM
+// and `codemode.EngineBridge`: derived SipKey, isolated SplitMix64 SeededRng,
+// capability-filtered bindings, NaN/-0.0 canonicalization, deterministic fuel metering,
+// and atomic checkpoint/restore fault quarantine.
+namespace plugin
+
+pub const DEFAULT_PLUGIN_FUEL_STEPS: u64 = 100_000
+pub const MAX_PLUGIN_FUEL_STEPS: u64 = 1_000_000
+pub const DEFAULT_PLUGIN_MAX_HOST_CALLS: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub enum LuaPluginStatus {
+    Active
+    Faulted
+}
+
+/// Derives a collision-resistant, 100% deterministic 128-bit SipKey per `(session_key, plugin_id)`
+/// so Lua `pairs()` iteration order is bit-identical across every peer and replay while resisting
+/// hash-flooding DoS.
+pub fn derive_plugin_sip_key(session_key: [u8; 16], plugin_id: str) -> std.crypto.SipKey {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("myaku.lua.sip.v1\0")
+    buf.push_bytes(session_key)
+    buf.push_byte(0)
+    buf.push_str(plugin_id)
+    let digest = std.hash.blake3(buf.view_of())
+    let key16: [u8; 16] = [
+        digest[0], digest[1], digest[2], digest[3],
+        digest[4], digest[5], digest[6], digest[7],
+        digest[8], digest[9], digest[10], digest[11],
+        digest[12], digest[13], digest[14], digest[15],
+    ]
+    std.crypto.SipKey.from_bytes(key16)
+}
+
+/// Derives an isolated SplitMix64 stream so one mod's extra `random()` calls never shift another's.
+pub fn derive_plugin_rng(world_seed: u64, plugin_id: str) -> core.SeededRng {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("myaku.lua.rng.v1\0")
+    buf.push_str(plugin_id)
+    let digest = std.hash.blake3(buf.view_of())
+    let stream_id: u64 = 0
+    for i in 0u64..8 {
+        stream_id = stream_id | (digest[i].to_u64() << (i * 8))
+    }
+    core.SeededRng.fork_stream(world_seed, stream_id)
+}
+
+/// Canonicalizes `-0.0 -> +0.0` and any NaN bit pattern -> canonical quiet NaN (`0x7ff8_0000_0000_0000`)
+/// before hashing or persisting plugin state across x86-64 and ARM64.
+@budget(max_heap_allocs: 0)
+pub fn canonical_f64_bits(x: f64) -> u64 {
+    if !std.f64.is_finite(x) {
+        if x != x { return 0x7ff8_0000_0000_0000 }
+    }
+    if x == 0.0 { return 0 }
+    std.f64.to_bits(x)
+}
+
+pub fn canonicalize_code_value(v: codemode.CodeValue) -> codemode.CodeValue {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(i) => .Int(i)
+        .Float(x) => .Float(std.f64.from_bits(canonical_f64_bits(x)))
+        .Str(s) => .Str(s.clone())
+        .Array(items) => {
+            let out: Vec<codemode.CodeValue> = Vec.with_capacity<codemode.CodeValue>(items.len())
+            for item in items { out.push(canonicalize_code_value(item)) }
+            .Array(move out)
+        }
+        .Object(pairs) => {
+            let out: Vec<(str, codemode.CodeValue)> = Vec.with_capacity< (str, codemode.CodeValue) >(pairs.len())
+            for pair in pairs {
+                out.push((pair.0.clone(), canonicalize_code_value(pair.1)))
+            }
+            out.sort_by { a, b => a.0.cmp(b.0) }
+            .Object(move out)
+        }
+    }
+}
+
+priv fn push_code_value_bytes(mut buf: std.bytes.Bytes, v: codemode.CodeValue) {
+    match v {
+        .Null => buf.push_byte(0)
+        .Bool(b) => {
+            buf.push_byte(1)
+            buf.push_byte(if b { 1 } else { 0 })
+        }
+        .Int(i) => {
+            buf.push_byte(2)
+            buf.push_u64_le(i.to_u64())
+        }
+        .Float(x) => {
+            buf.push_byte(3)
+            buf.push_u64_le(canonical_f64_bits(x))
+        }
+        .Str(s) => {
+            buf.push_byte(4)
+            buf.push_u32_le(s.len().to_u32())
+            buf.push_str(s)
+        }
+        .Array(items) => {
+            buf.push_byte(5)
+            buf.push_u32_le(items.len().to_u32())
+            for item in items { push_code_value_bytes(mut buf, item) }
+        }
+        .Object(pairs) => {
+            let sorted: Vec<(str, codemode.CodeValue)> = Vec.with_capacity< (str, codemode.CodeValue) >(pairs.len())
+            for pair in pairs { sorted.push((pair.0.clone(), pair.1.clone())) }
+            sorted.sort_by { a, b => a.0.cmp(b.0) }
+            buf.push_byte(6)
+            buf.push_u32_le(sorted.len().to_u32())
+            for pair in sorted {
+                buf.push_u32_le(pair.0.len().to_u32())
+                buf.push_str(pair.0)
+                push_code_value_bytes(mut buf, pair.1)
+            }
+        }
+    }
+}
+
+pub fn hash_code_value(v: codemode.CodeValue) -> u64 {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("myaku.lua.val.v1\0")
+    push_code_value_bytes(mut buf, v)
+    let digest = std.hash.blake3(buf.view_of())
+    let out: u64 = 0
+    for i in 0u64..8 {
+        out = out | (digest[i].to_u64() << (i * 8))
+    }
+    out
+}
+
+pub struct LuaPluginSlot {
+    pub manifest: PluginManifest
+    pub source: str
+    pub status: LuaPluginStatus = .Active
+    pub sip_key: std.crypto.SipKey
+    pub rng: core.SeededRng
+    pub storage: codemode.CodeValue = .Object([])
+    pub fault_code: Option<str> = .None
+    pub fault_message: Option<str> = .None
+    pub fault_trace: Option<str> = .None
+    pub invocation_count: u64 = 0
+}
+
+pub fn LuaPluginSlot.new(
+    move manifest: PluginManifest
+    source: str
+    session_key: [u8; 16]
+    world_seed: u64
+) -> LuaPluginSlot {
+    let sip_key = derive_plugin_sip_key(session_key, manifest.id)
+    let rng = derive_plugin_rng(world_seed, manifest.id)
+    LuaPluginSlot {
+        manifest: move manifest
+        source: source.clone()
+        sip_key
+        rng
+    }
+}
+
+/// Deterministic state hash of this plugin's isolated RNG stream, status, and canonicalized storage.
+pub fn LuaPluginSlot.state_hash(slot: LuaPluginSlot) -> u64 {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("myaku.lua.slot.v1\0")
+    buf.push_u32_le(slot.manifest.id.len().to_u32())
+    buf.push_str(slot.manifest.id)
+    buf.push_u64_le(slot.rng.state)
+    buf.push_byte(if slot.status == .Active { 1 } else { 0 })
+    push_code_value_bytes(mut buf, slot.storage)
+    let digest = std.hash.blake3(buf.view_of())
+    let out: u64 = 0
+    for i in 0u64..8 {
+        out = out | (digest[i].to_u64() << (i * 8))
+    }
+    out
+}
+
+pub struct HookOutcome {
+    pub ok: bool = false
+    pub plugin_id: str
+    pub hook_name: str
+    pub status: LuaPluginStatus
+    pub value: codemode.CodeValue = .Null
+    pub logs: Vec<str> = []
+    pub pre_hash: u64 = 0
+    pub post_hash: u64 = 0
+    pub mutated: bool = false
+    pub rolled_back: bool = false
+    pub rollback_verified: bool = false
+    pub host_calls: u64 = 0
+    pub error_code: Option<str> = .None
+    pub error_message: Option<str> = .None
+    pub causal_trace: Option<str> = .None
+    pub evidence: Option<core.EvidenceCheck> = .None
+}
+
+/// Maps every host operation to its required capability token. Unknown ops are denied by default.
+pub fn required_capability_for_op(op: str) -> Option<str> {
+    match op {
+        "plugin.random" => .None
+        "sim.read_stat" | "myaku.sim.meta" | "myaku.sim.hash" | "myaku.scene.entities" | "myaku.scene.inspect" => .Some("sim.read")
+        "sim.write_stat" | "myaku.scene.patch" | "myaku.sim.step" => .Some("sim.write")
+        "events.emit" => .Some("events.emit")
+        "hooks.damage" => .Some("hooks.damage")
+        "audio.cue" => .Some("audio.cue")
+        "vfx.emit" => .Some("vfx.emit")
+        _ => if op.starts_with("myaku.ext.") { .Some("ext.mcp") } else { .Some("__denied__") }
+    }
+}
+
+pub fn is_mutating_sim_op(op: str) -> bool {
+    match op {
+        "sim.write_stat" | "myaku.scene.patch" | "myaku.sim.step" | "events.emit" | "hooks.damage" => true
+        _ => false
+    }
+}
+
+priv const PLUGIN_BOOTSTRAP: str = """
+    local dispatch = __plugin_dispatch
+    local plugin_id = __plugin_id
+    _G.__plugin_dispatch = nil
+    _G.__plugin_id = nil
+    os, io, dofile, loadfile, require, debug, package = nil, nil, nil, nil, nil, nil, nil
+    getfenv, setfenv, loadstring = nil, nil, nil
+    local floor, select, type, error, tostring = math.floor, select, type, error, tostring
+
+    local function draw_random(...)
+      local count = select("#", ...)
+      if count > 2 then error("plugin.random takes at most two arguments") end
+      local lo, hi = 1, 1
+      if count > 0 then
+        lo, hi = ...
+        if count == 1 then lo, hi = 1, lo end
+        if type(lo) ~= "number" or type(hi) ~= "number" then error("plugin.random takes numbers") end
+        lo, hi = floor(lo), floor(hi)
+        if not (lo <= hi and lo >= -2^52 and hi <= 2^52) then error("plugin.random invalid range") end
+      end
+      local draw = dispatch("plugin.random")
+      if count == 0 then return draw end
+      return lo + floor(draw * (hi - lo + 1))
+    end
+
+    math.random = draw_random
+    math.randomseed = function() error("math.randomseed is disabled in plugin sandbox") end
+
+    plugin = {
+      id = plugin_id,
+      random = draw_random,
+    }
+
+    ctx = {
+      read_stat = function(name) return dispatch("sim.read_stat", name) end,
+      write_stat = function(name, val) return dispatch("sim.write_stat", name, val) end,
+      meta = function() return dispatch("myaku.sim.meta") end,
+      hash = function() return dispatch("myaku.sim.hash") end,
+      entities = function() return dispatch("myaku.scene.entities") end,
+      inspect = function(id) return dispatch("myaku.scene.inspect", id) end,
+      patch = function(id, fields) return dispatch("myaku.scene.patch", id, fields) end,
+      step = function(ticks) return dispatch("myaku.sim.step", ticks) end,
+      emit_event = function(tag, data) return dispatch("events.emit", tag, data) end,
+      play_cue = function(cue, gain) return dispatch("audio.cue", cue, gain) end,
+      emit_vfx = function(vfx, pos) return dispatch("vfx.emit", vfx, pos) end,
+      invoke = function(op, ...) return dispatch(op, ...) end,
+    }
+
+    function __plugin_run(mod)
+      local hook_name = __plugin_hook_name
+      local payload = __plugin_payload
+      local storage = __plugin_storage
+      _G.__plugin_hook_name = nil
+      _G.__plugin_payload = nil
+      _G.__plugin_storage = nil
+      _G.__plugin_run = nil
+      if type(mod) ~= "table" then error("plugin entry must return a descriptor table") end
+      local fn = mod[hook_name]
+      if fn == nil then
+        return { called = false, result = nil, storage = storage }
+      end
+      if type(fn) ~= "function" then
+        error("plugin hook '" .. tostring(hook_name) .. "' is not a function")
+      end
+      local result = fn(ctx, payload, storage)
+      return { called = true, result = result, storage = storage }
+    end
+    """
+
+priv struct PluginRunState {
+    pub rng: core.SeededRng
+    pub host_calls: u64 = 0
+    pub mutated: bool = false
+    pub error_code: Option<str> = .None
+    pub error_message: Option<str> = .None
+    pub causal_trace: Option<str> = .None
+}
+
+priv fn plugin_abort(mut st: PluginRunState, code: str, message: str, trace: Option<str>) -> lua.Error {
+    st.error_code = .Some(code.clone())
+    st.error_message = .Some(message.clone())
+    st.causal_trace = trace.clone()
+    // ErrorKind.Limit cannot be caught by Lua pcall/xpcall.
+    lua.Error { kind: .Limit, message: message.clone() }
+}
+
+priv fn plugin_dispatch(
+    mut st: PluginRunState
+    manifest: PluginManifest
+    args: [lua.Value]
+) -> Vec<lua.Value> needs { codemode.EngineBridge } fails { lua.Error } {
+    if args.len() == 0 {
+        fail plugin_abort(mut st, "invalid_call", "missing host op", .None)
+    }
+    let .Some(op) = args[0].to_str() else {
+        fail plugin_abort(mut st, "invalid_call", "host op must be a string", .None)
+    }
+
+    if op == "plugin.random" {
+        // Exact 53-bit uniform draw in [0.0, 1.0) from this plugin's isolated SplitMix64 stream.
+        let bits = st.rng.next_u64() >> 11
+        let draw = bits.to_f64() / 9_007_199_254_740_992.0
+        return [.Num(draw)]
+    }
+
+    if st.host_calls >= DEFAULT_PLUGIN_MAX_HOST_CALLS {
+        fail plugin_abort(mut st, "host_call_limit_exceeded", "plugin host call limit exceeded", .Some(op))
+    }
+    st.host_calls += 1
+
+    if manifest.determinism == .Presentation && is_mutating_sim_op(op) {
+        fail plugin_abort(
+            mut st
+            "capability_denied"
+            "presentation plugin '${manifest.id}' cannot invoke mutating op '$op'"
+            .Some("realm=Presentation op=$op")
+        )
+    }
+
+    if required_capability_for_op(op) is .Some(req_cap) {
+        if !manifest.has_capability(req_cap) {
+            fail plugin_abort(
+                mut st
+                "capability_denied"
+                "plugin '${manifest.id}' lacks required capability '$req_cap' for '$op'"
+                .Some("missing_cap=$req_cap op=$op")
+            )
+        }
+    }
+
+    if op == "myaku.sim.hash" {
+        let h = codemode.EngineBridge.state_hash() catch {
+            e => fail plugin_abort(mut st, e.code, e.message, e.causal_trace)
+        }
+        return [lua.Value.from_str("$h")]
+    }
+
+    let items: Vec<codemode.CodeValue> = []
+    for i in 1..args.len() {
+        let item = codemode.lua_to_code_value(args[i]) catch {
+            codemode.ValueError { message } => fail lua.Error.host(message)
+        }
+        items.push(move item)
+    }
+
+    let reply = codemode.EngineBridge.invoke(op, codemode.arr(move items)) catch {
+        e => {
+            if e.uncatchable {
+                fail plugin_abort(mut st, e.code, e.message, e.causal_trace)
+            }
+            st.error_code = .Some(e.code.clone())
+            st.error_message = .Some(e.message.clone())
+            st.causal_trace = e.causal_trace.clone()
+            fail lua.Error.host(e.message)
+        }
+    }
+    st.mutated = st.mutated || reply.mutated
+    let out = codemode.code_value_to_lua(reply.value) catch {
+        codemode.ValueError { message } => fail plugin_abort(mut st, "invalid_reply", message, .Some(op))
+    }
+    [move out]
+}
+
+priv layer PluginSandbox(
+    manifest: view PluginManifest
+    state: view std.sync.Mutex<PluginRunState>
+): lua.Host needs { codemode.EngineBridge } {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        if name != "__plugin_dispatch" {
+            fail lua.Error { kind: .Limit, message: "unknown plugin host function '$name'" }
+        }
+        let outcome = state.with { mut st => try plugin_dispatch(mut st, manifest, args) }
+        outcome?
+    }
+
+    fn print(_line: str) {}
+}
+
+priv fn classify_lua_err(e: lua.Error) -> (str, str) {
+    if e.kind == .Limit && e.message.contains("execution steps") {
+        return ("step_limit_exceeded", e.message.clone())
+    }
+    if e.kind == .Limit {
+        return ("resource_limit_exceeded", e.message.clone())
+    }
+    ("lua_error", e.message.clone())
+}
+
+priv fn fault_and_rollback(
+    mut slot: LuaPluginSlot
+    mut outcome: HookOutcome
+    cp: codemode.CheckpointHandle
+    saved_rng: core.SeededRng
+    move saved_storage: codemode.CodeValue
+    code: str
+    message: str
+    trace: Option<str>
+) needs { codemode.EngineBridge } {
+    slot.rng = saved_rng
+    slot.storage = move saved_storage
+    slot.status = .Faulted
+    slot.fault_code = .Some(code.clone())
+    slot.fault_message = .Some(message.clone())
+    slot.fault_trace = trace.clone()
+
+    outcome.ok = false
+    outcome.status = .Faulted
+    outcome.error_code = .Some(code.clone())
+    outcome.error_message = .Some(message.clone())
+    outcome.causal_trace = trace.clone()
+
+    match try codemode.EngineBridge.restore(cp) {
+        .Ok(restored_hash) => {
+            outcome.post_hash = restored_hash
+            outcome.rolled_back = true
+            outcome.rollback_verified = restored_hash == cp.state_hash
+            if !outcome.rollback_verified {
+                outcome.error_code = .Some("rollback_mismatch")
+                outcome.error_message = .Some("restored hash $restored_hash != pre hash ${cp.state_hash}")
+            }
+        }
+        .Err(re) => {
+            outcome.rolled_back = false
+            outcome.rollback_verified = false
+            outcome.error_code = .Some("rollback_failed")
+            outcome.error_message = .Some("restore failed: ${re.message}")
+        }
+    }
+
+    let detail = "hook='${outcome.hook_name}' code='$code' rolled_back=${outcome.rolled_back} verified=${outcome.rollback_verified} msg='$message'"
+    outcome.evidence = .Some(core.EvidenceCheck.new(
+        .Causal
+        .Fail
+        "plugin.fault.${slot.manifest.id}"
+        detail
+    ))
+}
+
+/// Runs a sandboxed Lua plugin hook inside an atomic `EngineBridge.checkpoint()`/`restore()` guard.
+/// Enforces deterministic SipKey, isolated SeededRng, capability-filtered host dispatch,
+/// deterministic instruction fuel `fuel_steps`, canonicalized storage, and automatic fault quarantine.
+pub fn invoke_lua_plugin_hook(
+    mut slot: LuaPluginSlot
+    hook_name: str
+    payload: codemode.CodeValue
+    fuel_steps: u64
+) -> HookOutcome needs { codemode.EngineBridge } {
+    let outcome = HookOutcome {
+        plugin_id: slot.manifest.id.clone()
+        hook_name: hook_name.clone()
+        status: slot.status
+    }
+
+    if slot.status == .Faulted {
+        outcome.error_code = .Some("plugin_faulted")
+        outcome.error_message = slot.fault_message.clone()
+        outcome.causal_trace = slot.fault_trace.clone()
+        return move outcome
+    }
+
+    let cp = codemode.EngineBridge.checkpoint() catch {
+        e => {
+            outcome.error_code = .Some(e.code.clone())
+            outcome.error_message = .Some(e.message.clone())
+            return move outcome
+        }
+    }
+    outcome.pre_hash = cp.state_hash
+    outcome.post_hash = cp.state_hash
+
+    let saved_rng = slot.rng
+    let saved_storage = slot.storage.clone()
+
+    let effective_fuel = std.num.min(fuel_steps, MAX_PLUGIN_FUEL_STEPS)
+    let setup_limits = lua.Limits {
+        max_steps: DEFAULT_PLUGIN_FUEL_STEPS
+        max_depth: 128
+        max_tables: 16_384
+        max_mem_bytes: 16_777_216
+    }
+    let hook_limits = lua.Limits {
+        max_steps: effective_fuel
+        max_depth: 128
+        max_tables: 16_384
+        max_mem_bytes: 16_777_216
+    }
+
+    let vm = lua.Vm.with_hash_key(slot.sip_key, setup_limits) catch {
+        e => {
+            fault_and_rollback(mut slot, mut outcome, cp, saved_rng, move saved_storage, "vm_init_failed", e.message, .None)
+            return move outcome
+        }
+    }
+    let payload_lua = codemode.code_value_to_lua(payload) catch {
+        codemode.ValueError { message } => {
+            fault_and_rollback(mut slot, mut outcome, cp, saved_rng, move saved_storage, "invalid_payload", message, .None)
+            return move outcome
+        }
+    }
+    let storage_lua = codemode.code_value_to_lua(slot.storage) catch {
+        codemode.ValueError { message } => {
+            fault_and_rollback(mut slot, mut outcome, cp, saved_rng, move saved_storage, "invalid_storage", message, .None)
+            return move outcome
+        }
+    }
+
+    let setup_err: Option<str> = try {
+        vm.set_global("__plugin_id", lua.Value.from_str(slot.manifest.id))?
+        vm.set_global("__plugin_hook_name", lua.Value.from_str(hook_name))?
+        vm.set_global("__plugin_payload", payload_lua)?
+        vm.set_global("__plugin_storage", storage_lua)?
+        vm.register_fn("__plugin_dispatch")?
+        let _ = vm.eval(PLUGIN_BOOTSTRAP)?
+        Option<str>.None
+    } catch {
+        e => Option<str>.Some(e.message)
+    }
+    if setup_err is .Some(msg) {
+        fault_and_rollback(mut slot, mut outcome, cp, saved_rng, move saved_storage, "sandbox_setup_failed", msg, .None)
+        return move outcome
+    }
+
+    vm.set_limits(hook_limits)
+    let wrapper = "local __m = (function()\n${slot.source}\nend)()\nreturn __plugin_run(__m)"
+    let run_mutex = std.sync.Mutex.new(PluginRunState { rng: saved_rng })
+    let eval_res = provide { PluginSandbox(slot.manifest, run_mutex) } {
+        try vm.eval_with_host(wrapper)
+    }
+    let run = std.sync.Mutex.into_inner(move run_mutex)
+    outcome.logs = vm.take_output()
+    outcome.host_calls = run.host_calls
+    outcome.mutated = run.mutated
+
+    match eval_res {
+        .Ok(raw_val) => {
+            let envelope = codemode.lua_to_code_value(raw_val) catch {
+                codemode.ValueError { message } => {
+                    fault_and_rollback(mut slot, mut outcome, cp, saved_rng, move saved_storage, "invalid_return", message, .None)
+                    return move outcome
+                }
+            }
+            let result_val: codemode.CodeValue = if envelope.get_field("result") is .Some(rv) {
+                canonicalize_code_value(rv.clone())
+            } else {
+                .Null
+            }
+            let next_storage: codemode.CodeValue = if envelope.get_field("storage") is .Some(sv) {
+                canonicalize_code_value(sv.clone())
+            } else {
+                .Object([])
+            }
+            let post_hash = codemode.EngineBridge.state_hash() catch {
+                e => {
+                    fault_and_rollback(mut slot, mut outcome, cp, saved_rng, move saved_storage, e.code, e.message, e.causal_trace)
+                    return move outcome
+                }
+            }
+
+            // Defense-in-depth: a Presentation plugin must never alter authoritative state_hash.
+            if slot.manifest.determinism == .Presentation && post_hash != cp.state_hash {
+                fault_and_rollback(
+                    mut slot, mut outcome, cp, saved_rng, move saved_storage,
+                    "presentation_state_mutation",
+                    "presentation plugin '${slot.manifest.id}' altered world state hash ($post_hash != ${cp.state_hash})",
+                    .Some("realm=Presentation")
+                )
+                return move outcome
+            }
+
+            slot.rng = run.rng
+            slot.storage = move next_storage
+            slot.invocation_count += 1
+            outcome.ok = true
+            outcome.status = .Active
+            outcome.value = move result_val
+            outcome.post_hash = post_hash
+            move outcome
+        }
+        .Err(e) => {
+            let (code, msg) = if run.error_code is .Some(c) {
+                (c.clone(), run.error_message.clone() ?? e.message.clone())
+            } else {
+                classify_lua_err(e)
+            }
+            fault_and_rollback(mut slot, mut outcome, cp, saved_rng, move saved_storage, code, msg, run.causal_trace)
+            move outcome
+        }
+    }
+}
