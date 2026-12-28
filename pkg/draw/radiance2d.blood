@@ -385,10 +385,41 @@ priv fn wrap_origin(world: i64, period: i64) -> i64 {
     if r < 0 { r + period } else { r }
 }
 
+/// Placement of a logical pixel grid on a drawable, including letterboxing.
+/// Use the same origin and scale to anchor labels to world pixels.
+@derive(Copy)
+pub struct PixelViewport {
+    pub x: f32
+    pub y: f32
+    pub scale: f32
+}
+
+/// Keep texels square and integral whenever the grid fits at 1x.
+@budget(max_heap_allocs: 0)
+pub fn PixelViewport.fit(width: u32, height: u32, dst_w: u32, dst_h: u32) -> Option<PixelViewport> {
+    if width == 0 || height == 0 || !valid_viewport(dst_w, dst_h) { return .None }
+    let factor = std.num.min(dst_w / width, dst_h / height)
+    if factor > 0 {
+        return .Some(PixelViewport {
+            x: ((dst_w - factor * width) / 2).to_f32(), y: ((dst_h - factor * height) / 2).to_f32()
+            scale: factor.to_f32()
+        })
+    }
+    let (w, h) = (dst_w.to_f32(), dst_h.to_f32())
+    let scale = std.num.min(w / width.to_f32(), h / height.to_f32())
+    .Some(PixelViewport { x: (w - width.to_f32() * scale) * 0.5, y: (h - height.to_f32() * scale) * 0.5, scale })
+}
+
 /// Records the frame into all of `dst`, which must have the renderer's format and display size.
 /// `lights` are analytic lights in window logical pixels. `g` must have the logical size.
 pub fn Radiance2DRenderer.render(mut r: Radiance2DRenderer, cmd: CmdHandle, dst: TextureHandle,
     g: light2d.GBuffer2D, lights: [light2d.Light2D]) needs { Gpu } fails { GpuError } {
+    let view = PixelViewport { x: 0.0, y: 0.0, scale: r.scale.to_f32() }
+    record_radiance(mut r, cmd, dst, g, lights, view)?
+}
+
+priv fn record_radiance(mut r: Radiance2DRenderer, cmd: CmdHandle, dst: TextureHandle,
+    g: light2d.GBuffer2D, lights: [light2d.Light2D], view: PixelViewport) needs { Gpu } fails { GpuError } {
     if g.width != r.width || g.height != r.height { fail .TextureCreationFailed }
     let analytic = Light2DUniform.from_lights(lights)?
     // Probes repeat every top-level spacing. Wrapping the origin keeps their indices exact as floats
@@ -418,12 +449,31 @@ pub fn Radiance2DRenderer.render(mut r: Radiance2DRenderer, cmd: CmdHandle, dst:
     light2d_pass(mut r, cmd, lighting, scene, .DontCare, [albedo, emissive, normals, occluder_sdf, irradiance],
         r.nearest, uniform, analytic.to_bytes())?
     let bloom = record_bloom_2d(mut r, cmd, uniform)?
-    // The radiance composite has already received exposure and bloom in slot zero.
+    // Slot zero already holds the look. The first three lanes of the shared display
+    // block describe the fit in this pass (see Composite2DOutput).
     let output = PostTonemapUniform {
-        exposure: 0.0, bloom_intensity: 0.0, film_enabled: 0.0, encode_srgb: encode_srgb_flag(r.format)
+        exposure: view.x, bloom_intensity: view.y, film_enabled: view.scale, encode_srgb: encode_srgb_flag(r.format)
     }.with_display(r.display_matrix).to_bytes()
     // The composite reads scene texel centers, where linear and nearest filtering agree.
     light2d_pass(mut r, cmd, composite, dst, .DontCare, [scene, bloom], r.linear, uniform, output)?
+}
+
+/// The HUD's dimensions are the drawable dimensions. Resize it when the swapchain changes.
+/// Both passes share a command buffer. Display correction and bloom affect only the world.
+pub fn Radiance2DRenderer.render_with_ui(mut r: Radiance2DRenderer, cmd: CmdHandle, dst: TextureHandle,
+    g: light2d.GBuffer2D, lights: [light2d.Light2D], mut hud: Renderer2D, batch: Batch2D, quads: [TextQuad])
+    needs { Gpu } fails { GpuError } {
+    if r.dev != hud.dev || r.format != hud.format { fail .PipelineCreationFailed }
+    let .Some(view) = PixelViewport.fit(r.width, r.height, hud.width, hud.height) else { fail .TextureCreationFailed }
+    record_radiance(mut r, cmd, dst, g, lights, view)?
+    let count = prepare_overlay(mut hud, cmd, batch, quads, false)?
+    let target = ColorTarget {
+        texture: dst, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 0.0, load_op: .Load, store_op: .Store
+    }
+    let pass = Gpu.begin_render_pass(cmd, target, .None)?
+    let _ = draw_overlay(hud, cmd, pass, hud.batch_pipe, hud.width, hud.height, count, false)
+    Gpu.end_render_pass(pass)
+    record_overlay_binds(mut hud.pso_tracker, !hud.compiled.runs.is_empty(), hud.batch_pipe, hud.text_pipe, count)
 }
 
 /// An intermediate image of the last frame that was submitted.
@@ -475,20 +525,34 @@ priv fn copy_and_read(dev: DeviceHandle, cmd: CmdHandle, tex: TextureHandle, wid
 /// Diagnostic. Renders one frame offscreen and returns its pixels in the renderer's format.
 pub fn Radiance2DRenderer.capture(mut r: Radiance2DRenderer, g: light2d.GBuffer2D, lights: [light2d.Light2D])
     -> Vec<u8> needs { Gpu } fails { GpuError } {
-    let dev = r.dev
-    let texel: u32 = if r.format == .Rgba16Float { 8 } else { 4 }
-    if r.display_width.to_u64() * r.display_height.to_u64() > std.u32.MAX.to_u64() / 8 { fail .TextureCreationFailed }
+    let (dev, format, width, height) = (r.dev, r.format, r.display_width, r.display_height)
+    capture_pixels(dev, format, width, height) { cmd, target =>
+        try r.render(cmd, target, g, lights)
+    }?
+}
+
+/// Records exactly the world and overlay used by `render_with_ui`, at the HUD's size.
+pub fn Radiance2DRenderer.capture_with_ui(mut r: Radiance2DRenderer, g: light2d.GBuffer2D, lights: [light2d.Light2D],
+    mut hud: Renderer2D, batch: Batch2D, quads: [TextQuad]) -> Vec<u8> needs { Gpu } fails { GpuError } {
+    let (dev, format, width, height) = (r.dev, r.format, hud.width, hud.height)
+    capture_pixels(dev, format, width, height) { cmd, target =>
+        try r.render_with_ui(cmd, target, g, lights, mut hud, batch, quads)
+    }?
+}
+
+priv fn capture_pixels(dev: DeviceHandle, format: TextureFormat, width: u32, height: u32,
+    record: (CmdHandle, TextureHandle) -> Result<(), GpuError>) -> Vec<u8> needs { Gpu } fails { GpuError } {
+    let texel: u32 = if format == .Rgba16Float { 8 } else { 4 }
+    if !valid_viewport(width, height) || width.to_u64() * height.to_u64() > std.u32.MAX.to_u64() / 8 { fail .TextureCreationFailed }
     let target = Gpu.create_texture(dev, TextureDesc {
-        format: r.format, width: r.display_width, height: r.display_height
+        format, width, height
         usage_sampler: false, usage_color_target: true, usage_depth_target: false
     })?
     defer Gpu.release_texture(dev, target)
     let cmd = Gpu.acquire_command_buffer(dev)?
-    r.render(cmd, target, g, lights) catch {
-        e => {
-            Gpu.cancel_command_buffer(cmd)?
-            fail e
-        }
+    if record(cmd, target) is .Err(e) {
+        Gpu.cancel_command_buffer(cmd)?
+        fail e
     }
-    copy_and_read(dev, cmd, target, r.display_width, r.display_height, texel)?
+    copy_and_read(dev, cmd, target, width, height, texel)?
 }
