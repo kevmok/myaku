@@ -2,7 +2,15 @@
 
 Start with **Foxfire Crossing**. Lead a courier across the red bridge, turn around and fire at a timber pier. The deck carries the load for a moment before sections break away. Watch the pieces in the waves, then fire into the bank and hold Shift while clicking to fill the hole.
 
-From the repository root on a Mac with [Blood 0.0.25 and SDL3](../README.md#prerequisites), build the lab once.
+With the [macOS installer](../README.md#get-started), start in the bundled workspace. It contains the scene files, VFX presets and sample material used below.
+
+```sh
+cd ~/.myaku/starter
+lab=../bin/myaku
+"$lab" worlds crossing --style anime-cel
+```
+
+To work from source, build the lab once from the repository root on a Mac with [Blood 0.0.25 and SDL3](../README.md#prerequisites).
 
 ```sh
 mkdir -p .myaku/bin

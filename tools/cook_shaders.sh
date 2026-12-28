@@ -538,7 +538,7 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
             fi
             printf '%s\n' "$source_text" > "$file"
         fi
-        grep -Eq "[[:space:]]$entry[[:space:]]*\\(" "$file"
+        grep -Eq "[[:space:]]${entry}[[:space:]]*\\(" "$file"
         check_slots "$file" buffer "$((uniforms + storage))"
         check_slots "$file" texture "$samplers"
         check_slots "$file" sampler "$samplers"

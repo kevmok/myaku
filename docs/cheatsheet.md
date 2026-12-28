@@ -1,34 +1,33 @@
-# Myaku (脈) Developer Cheatsheet — v0.3.3
+# Myaku (脈) Developer Cheatsheet — v0.3.1
 
-> **100% Pure Blood (`0.0.25`) · SDL3 GPU (Metal · Vulkan · D3D12) · MIT License · 0% Royalties · Zero Telemetry**
-> Seven playable starters · 11 showcase worlds · 64 built-in Code Mode operations · bit-exact rollback (`post_hash == pre_hash`) · isolated `myaku-player`
+> **100% Pure Blood (`0.0.25`) · SDL3 GPU (Metal on Apple Silicon) · MIT License · 0% Royalties · Zero Telemetry**
+> Seven playable starters · 11 showcase scenes · 13 interactive lab worlds · 73 built-in Code Mode operations · bit-exact rollback (`post_hash == pre_hash`) · isolated `myaku-player`
 
 ---
 
 ## 1. 60-Second Install
 
-The installer selects the latest published build. For the v0.3.3 checkout,
-follow [Build from a checkout](playable-kits.md#build-from-a-checkout).
+The installer pins v0.3.1. For local development, follow [Build from a checkout](playable-kits.md#build-from-a-checkout).
 
 ```sh
-# macOS Apple Silicon (installs myaku, myaku-studio, libSDL3.0.dylib & starter worlds to ~/.myaku)
-curl -fsSL https://github.com/kevmok/myaku/releases/latest/download/install.sh | sh
+# macOS Apple Silicon (installs the CLI, Studio, player, SDK and starter scenes in ~/.myaku)
+curl -fsSL https://github.com/kevmok/myaku/releases/download/v0.3.1/install.sh | sh
 
-# Wire into your coding agent (3-tool Code Mode MCP, <500 tokens)
+# Wire into your coding agent (3-tool Code Mode MCP)
 claude mcp add myaku -- "$HOME/.myaku/bin/myaku" mcp --allow-writes
 codex  mcp add myaku -- "$HOME/.myaku/bin/myaku" mcp --allow-writes
 myaku mcp --print-client-config cursor --allow-writes
 myaku mcp --print-client-config vscode --allow-writes
 ```
 
-- **Claude Desktop (zero terminal):** Download `myaku-v0.3.0-macos-arm64.mcpb` → drag into **Settings → Extensions** → accept `~/MyakuGames`.
+- **Claude Desktop (zero terminal):** Download `myaku-v0.3.1-macos-arm64.mcpb` → drag into **Settings → Extensions** → accept `~/MyakuGames`.
 - **From source (custom `.blood` gameplay / Linux / contributors):** Use Blood `0.0.25`, SDL3 and Clang 16+. The [source build](../README.md#build-test--verify) runs native and VM-only tests separately.
 
 ---
 
 ## 2. CLI Commands (`myaku` / `myaku-studio` / `tools/`)
 
-For the [v0.3.5 showcases](playable-showcases.md) use the lab binary from this checkout. The examples use `myaku` for `.myaku/bin/myaku`.
+For the [v0.3.1 showcases](playable-showcases.md) use the lab binary from this checkout. The examples use `myaku` for `.myaku/bin/myaku`.
 
 | Task | Command | What to check |
 | --- | --- | --- |
@@ -47,6 +46,7 @@ For the [v0.3.5 showcases](playable-showcases.md) use the lab binary from this c
 |---|---|---|
 | **Playable game** | `myaku new lantern --template topdown2d` · `myaku new --list` | [Seven kits](playable-kits.md) and their controls. The minimal `2d` and `3d` templates remain available. |
 | **Play** | `myaku play lantern` · `myaku play lantern --headless` · `myaku play lantern --capture frames` | Play live, verify a winning recording, or write PNGs to a new directory. |
+| **Worlds** | `cd ~/.myaku/starter` then `myaku worlds crossing --style anime-cel` | [13 interactive demos](worlds.md) with bundled VFX and material recipes. |
 | **Edit** | `cd lantern` then `myaku studio` | Opens the project entry scene. Use [Tape and Ghost](studio-history.md) to try another jump in a platformer. |
 | **Level** | `myaku level example > river.plan.json` · `myaku level apply --plan river.plan.json --out scenes/river.json` | [Build River Gate](greybox.md) or draw it with Studio's Build tools. |
 | **Walk** | `myaku metrics audit --scene scenes/river.json` · `myaku level walk --scene scenes/river.json --from 0,3 --to 0,-4` | Structural measurements and an observed controller traversal. |
@@ -62,17 +62,17 @@ For the [v0.3.5 showcases](playable-showcases.md) use the lab binary from this c
 | **Patch / Diff** | `myaku patch crate '{"mass":2}' --dry-run\|--save` · `myaku compare` | Checked edit, A/B replay diff, `--verify-checkpoint` |
 | **Look & FLIP** | `myaku look compare A.png B.png` · `myaku ui audit --locale fr` | Luminance, RMSE, CPU LDR-FLIP (`flip.*`), WCAG/focus audit |
 | **Record** | `myaku record courtyard3d --out clip.mp4 --ticks 120` | Synced BT.709 H.264 + 48 kHz AAC (`--still T` for PNG) |
-| **Export Web** | `tools/export_web.sh [--scene PATH]` · `tools/export_web3d.sh` | Zero-import `wasm32` (`~220 KB` 2D / `~423 KB` 3D gz) |
+| **Export Web** | `tools/export_web.sh [--scene PATH]` · `tools/export_web3d.sh` | Zero-import `wasm32` (`~232 KB` 2D / `~534 KB` 3D gz) |
 | **Export Native** | `myaku asset pack out.mpak` · `tools/package_release.sh --verify` | Packs `.mpak`, proves 0 lab/MCP/Lua symbols in `myaku-player` |
 | **Export Replay** | `myaku export bloodshot OUT_DIR --ticks 45` | Deterministic frame/trace export for offline analysis |
 
 ---
 
-## 3. Code Mode MCP with 3 tools, 64 built-in operations and Lua 5.1 recipes
+## 3. Code Mode MCP with 3 tools, 73 built-in operations and Lua 5.1 recipes
 
 | Tool | Role | Key Rules |
 |---|---|---|
-| `search({ query, namespace?, limit? })` | Find `myaku.*` operations by keyword or synonym | Includes `level`, `gameplay` and enabled `ext` operations. |
+| `search({ query, namespace?, limit? })` | Find `myaku.*` operations by keyword or synonym | Includes `level`, `gameplay`, `procgen`, `vfx` and enabled `ext` operations. |
 | `describe({ paths })` | Exact params, concrete return shapes, Lua examples | Supports wildcards (`physics.*`, `render.*`); zero untyped `any` |
 | `execute({ language?, code, dry_run?, commit?, base_revision? })` | Sandboxed Lua 5.1 tx or `language: "blood"` reload | **Dry-run by default**; bit-exact rollback (`post_hash == pre_hash`) on any error/NaN; media returns `myaku://artifacts/...` `ResourceLink` |
 
@@ -126,7 +126,9 @@ return { segments = digest.segments, missing = vis.missing_expected, uri = shot.
 - **`physics`:** `why` `why_collapse` `impulses` `raycast`
 - **`nav`:** `path` `why` `audit` `obstacles`
 - **`observe`:** `visibility` `temporal` `digest` `luma_stats` `diff_frames`
-- **`render`:** `shot` `contact_sheet` `compare_lighting` `record_clip`
+- **`render`** — `shot` `contact_sheet` `compare_lighting` `record_clip` `art_direction`
+- **`procgen`** — `rock` `tree` `tile` `prop` `clear` `cook`
+- **`vfx`** — `recipes` `play`
 - **`net`:** `tear_campaign` `compare_peers` `desync` · **`ui`:** `audit` `locales` · **`assets`:** `validate` `pack`
 - **`studio`:** `focus` `feed` `revert` `model` `bones` `clip` `view` `materials` `patch_material`
 
@@ -169,12 +171,12 @@ All gameplay and engine modules are 100% pure Blood (`0.0.25`), using `@derive(s
 
 ---
 
-## 6. Honest Non-Goals & Current Limitations (v0.3.0)
+## 6. Honest Non-Goals & Current Limitations (v0.3.1)
 
 Myaku is **pre-1.0** and intentionally narrow. It is probably **not** the right engine if you need:
 
 - **A mature GUI-first editor with an asset store today:** Use Godot, Unity, or Unreal. (`myaku-studio` is an early live scene/model workbench.)
 - **AAA photoreal open-world streaming or console certification:** Out of scope. Myaku targets crisp, deterministic indie 2D/3D worlds.
 - **Guaranteed API stability across minor versions:** Pre-1.0 APIs will break as we learn from real games; every release includes migration notes.
-- **Prebuilt Windows / Linux binaries on day one:** `v0.3.0` prebuilt bundles are macOS Apple Silicon (Metal) only. Non-Mac users can run the zero-import WebAssembly demos in the browser immediately; Vulkan (SPIR-V) and D3D12 (DXIL) cross-platform binaries are next on the roadmap.
+- **Prebuilt Windows / Linux binaries on day one:** `v0.3.1` prebuilt bundles are macOS Apple Silicon (Metal) only. Non-Mac users can run the zero-import WebAssembly demos in the browser immediately; Vulkan (SPIR-V) and D3D12 (DXIL) cross-platform binaries are next on the roadmap.
 - **A bet that hides the language:** The engine is 100% pure Blood (`0.0.25`), which is a young language. You do **not** need Blood to build games with the Lua 5.1 sandbox or declarative JSON scenes, and the entire repo is MIT-licensed.

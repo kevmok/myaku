@@ -8,10 +8,10 @@ set -euo pipefail
 export PATH="$HOME/.blood/bin:$PATH"
 export LC_ALL=C
 
-usage() { echo "usage: tools/package_dist.sh [--version 0.3.3] [--out DIR] [--verify]"; }
+usage() { echo "usage: tools/package_dist.sh [--version 0.3.1] [--out DIR] [--verify]"; }
 die() { echo "package_dist: $*" >&2; exit 1; }
 
-version="0.3.3"
+version="0.3.1"
 out=""
 verify=false
 while (($#)); do
@@ -87,7 +87,7 @@ studio_ver_out=$("$studio_bin" --version)
 
 # Assemble self-contained starter workspace (all 11 showcase worlds + sandboxes, cams, prefabs, assets, font, locales).
 starter="$scratch/starter"
-mkdir -p "$starter/scenes/cams" "$starter/prefabs" "$starter/assets/fonts" "$starter/assets/models" "$starter/locales"
+mkdir -p "$starter/scenes/cams" "$starter/prefabs/vfx" "$starter/assets/fonts" "$starter/assets/models" "$starter/locales" "$starter/recipes/materials"
 cat > "$starter/game.json" <<GAMEJSON
 {
   "name": "Myaku Starter",
@@ -122,6 +122,8 @@ for scene in sandbox2d.json sandbox3d.json courtyard3d.json metrics_zoo3d.json "
 done
 cp "$root"/scenes/cams/*.cam.json "$starter/scenes/cams/"
 cp "$root"/prefabs/*.json "$starter/prefabs/"
+cp "$root"/prefabs/vfx/{recipes,looks,sets}.json "$starter/prefabs/vfx/"
+cp "$root/recipes/materials/celadon.json" "$starter/recipes/materials/"
 cp "$root/assets/fonts/JetBrainsMono-Regular.ttf" "$root/assets/fonts/OFL.txt" "$starter/assets/fonts/"
 cp "$root"/assets/models/*.glb "$starter/assets/models/"
 cp -R "$root/assets/outdoor" "$starter/assets/outdoor"
@@ -189,6 +191,7 @@ Quickstart:
   ./bin/myaku play lantern
   ./bin/myaku play lantern --headless
   (cd lantern && ../bin/myaku studio)
+  (cd starter && ../bin/myaku worlds crossing --style anime-cel)
   ./bin/myaku --version
   ./bin/myaku mcp --stdio --workspace ./starter --allow-writes
   ./bin/myaku dev ./starter --mcp-http --allow-writes
@@ -339,6 +342,11 @@ if $verify; then
         "$cli" level walk --scene scenes/river.json --from 0,3 --to 0,-4
         cd "$test_home/starter"
         "$cli" plugins bake myaku.ext.bounce.launch scenes/sandbox3d.json scenes/bouncy3d.json
+        # This world loads all three VFX libraries from the installed workspace.
+        "$cli" worlds bridge --ticks 48 --width 320 --height 180 --out "$scratch/bridge.png"
+        test -s "$scratch/bridge.png"
+        "$cli" worlds workshop --material recipes/materials/celadon.json --ticks 28 --width 320 --height 180 --out "$scratch/celadon.png"
+        test -s "$scratch/celadon.png"
     ) >"$scratch/starter-runs.log" 2>&1
     result=$?
     set -e
@@ -421,18 +429,22 @@ PYEOF
     empty_cwd="$scratch/empty_cwd"
     mkdir -p "$empty_cwd"
     # Run from an empty cwd with zero repo files — exactly how Claude Desktop launches .mcpb binaries!
-    python3 - "$mcpb_verify/bin/myaku" "$fresh_ws" "$empty_cwd" <<'PYEOF'
+    python3 - "$mcpb_verify/bin/myaku" "$fresh_ws" "$empty_cwd" "$version" <<'PYEOF'
 import json, os, subprocess, sys
-bin_path, ws, cwd = sys.argv[1], sys.argv[2], sys.argv[3]
+bin_path, ws, cwd, version = sys.argv[1:]
 reqs = [
     {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": "2025-11-25",
         "capabilities": {},
-        "clientInfo": {"name": "mcpb-verify", "version": "0.3.3"}
+        "clientInfo": {"name": "mcpb-verify", "version": version}
     }},
     {"jsonrpc": "2.0", "method": "notifications/initialized"},
     {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
     {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+        "name": "search",
+        "arguments": {"query": "", "limit": 96}
+    }},
+    {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
         "name": "execute",
         "arguments": {
             "language": "lua",
@@ -440,6 +452,8 @@ reqs = [
             "commit": True,
             "code": (
                 "myaku.scene.load('scenes/sandbox3d.json')\n"
+                "assert(#myaku.vfx.recipes().presets > 0)\n"
+                "assert(myaku.vfx.play({preset='slash.arc_quick'}).layers > 0)\n"
                 "myaku.sim.step(10)\n"
                 "local shot = myaku.render.shot({ width = 320, height = 180, inspector = true })\n"
                 "return { tick = myaku.sim.meta().tick, uri = shot.uri, width = shot.width, height = shot.height }\n"
@@ -460,14 +474,17 @@ if proc.returncode != 0:
     print("STDERR:", proc.stderr.decode(errors="replace"), file=sys.stderr)
     sys.exit(f"myaku mcp exited {proc.returncode}")
 lines = [ln for ln in proc.stdout.decode().splitlines() if ln.strip()]
-assert len(lines) == 3, f"expected 3 responses, got {len(lines)}: {lines}"
-r1, r2, r3 = [json.loads(ln) for ln in lines]
+assert len(lines) == 4, f"expected 4 responses, got {len(lines)}"
+r1, r2, catalog, execution = [json.loads(ln) for ln in lines]
 assert r1["result"]["serverInfo"]["name"] == "myaku", r1
+assert r1["result"]["serverInfo"]["version"] == version, r1
 tool_names = [t["name"] for t in r2["result"]["tools"]]
 assert tool_names == ["search", "describe", "execute"], tool_names
-res3 = r3["result"]
-assert not res3.get("isError", False), res3
-body = json.loads(res3["content"][0]["text"])
+hits = json.loads(catalog["result"]["content"][0]["text"])
+assert hits["total_ops"] == len({op["path"] for op in hits["matches"]}) == 73
+result = execution["result"]
+assert not result.get("isError", False), result
+body = json.loads(result["content"][0]["text"])
 assert body["ok"] is True and body["committed"] is True, body
 val = body["value"]
 assert val["tick"] == 10 and val["width"] == 320 and val["height"] == 180 and val["uri"].startswith("myaku://artifacts/"), val

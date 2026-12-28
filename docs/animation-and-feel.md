@@ -1,6 +1,6 @@
 # Animation, game feel and gameplay cameras
 
-The v0.3.2 branch adds reusable Blood packages, an interactive platformer and reproducible Metal review scenes. The [roadmap](roadmap.md#3d-follow-up-after-v032) tracks heavier movement, cinematic inertia and simple knockdown or death as an independent follow-up.
+Myaku v0.3.1 adds reusable Blood packages, an interactive platformer and reproducible Metal review scenes. The [roadmap](roadmap.md#character-course) tracks heavier movement, cinematic inertia and simple knockdown or death as an independent follow-up.
 
 ## Play the shrine
 

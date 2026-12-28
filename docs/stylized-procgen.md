@@ -1,4 +1,4 @@
-# Stylized procedural scenes in v0.3.6
+# Stylized procedural scenes in v0.3.1
 
 Start the lab in the project root with `myaku mcp --stdio --scene scenes/sandbox3d.json --allow-writes`.
 Use `search` with namespace `procgen` and `describe` with paths such as

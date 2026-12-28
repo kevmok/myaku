@@ -1,6 +1,6 @@
-# `pkg/gameui` Layout, Animation, Rich Text, Waypoints & Spatial Focus (`v0.3.5` Track 2)
+# `pkg/gameui` Layout, Animation, Rich Text, Waypoints & Spatial Focus (`v0.3.1`)
 
-This document covers the `v0.3.5` track 2 upgrades in `pkg/gameui/` and gives the exact call sequence for wiring them into a lab showcase or player menu.
+This document covers the `v0.3.1` upgrades in `pkg/gameui/` and gives the exact call sequence for wiring them into a lab showcase or player menu.
 
 ## Architecture Overview
 

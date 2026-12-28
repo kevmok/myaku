@@ -1,8 +1,8 @@
 # Create a playable game
 
-The v0.3.3 tools include the CLI, player, Studio and a copy of the Blood
+The v0.3.1 tools include the CLI, player, Studio and a copy of the Blood
 simulation packages used by generated games. Run `myaku --version` to check
-which build is on your path. To try the current checkout before release,
+which build is on your path. To work from a checkout,
 [build the three executables](#build-from-a-checkout) in one directory.
 
 ## First five minutes

@@ -151,8 +151,8 @@ const GATE_TEST = {
   video: "media/features/15_the_gate_test.mp4",
   still: "media/features/15_the_gate_test.webp",
   portrait: {
-    video: "media/demos/gate_portrait.mp4",
-    still: "media/demos/gate_portrait.webp"
+    video: "media/demos/gate_portrait.mp4?v=0.3.1",
+    still: "media/demos/gate_portrait.webp?v=0.3.1"
   },
   proof: "16 seconds · Procedural walk · Wooden practice swords",
   wide: true
@@ -165,8 +165,8 @@ const LANTERN_CROSSING = {
   video: "media/features/16_lantern_crossing.mp4",
   still: "media/features/16_lantern_crossing.webp",
   portrait: {
-    video: "media/demos/crossing_portrait.mp4",
-    still: "media/demos/crossing_portrait.webp"
+    video: "media/demos/crossing_portrait.mp4?v=0.3.1",
+    still: "media/demos/crossing_portrait.webp?v=0.3.1"
   },
   proof: "12 seconds · Four blade contacts · Wet reflections",
   wide: true
@@ -174,22 +174,22 @@ const LANTERN_CROSSING = {
 
 const HERO_WORLDS = {
   duel: {
-    video: "media/demos/hero_duel_web.mp4",
-    portrait: { video: "media/demos/hero_duel_portrait.mp4", still: "media/demos/hero_duel_portrait.webp" },
+    video: "media/demos/hero_duel_web.mp4?v=0.3.1",
+    portrait: { video: "media/demos/hero_duel_portrait.mp4?v=0.3.1", still: "media/demos/hero_duel_portrait.webp?v=0.3.1" },
     film: SHRINE_DUEL,
     playlist: [GATE_TEST, LANTERN_CROSSING, SHRINE_DUEL],
     seconds: 16
   },
   bridge: {
-    video: "media/demos/hero_bridge_web.mp4",
-    portrait: { video: "media/demos/hero_bridge_portrait.mp4", still: "media/demos/hero_bridge_portrait.webp" },
+    video: "media/demos/hero_bridge_web.mp4?v=0.3.1",
+    portrait: { video: "media/demos/hero_bridge_portrait.mp4?v=0.3.1", still: "media/demos/hero_bridge_portrait.webp?v=0.3.1" },
     film: LANTERN_CROSSING,
     playlist: [LANTERN_CROSSING, GATE_TEST, SHRINE_DUEL],
     seconds: 12
   },
-  cozy: { video: "media/demos/hero_cozy_web.mp4?v=23774aa", film: WORLDS.find((w) => w.id === "cozy_isometric") },
-  shrine2d: { video: "media/demos/hero_shrine2d_web.mp4?v=3", film: WORLDS.find((w) => w.id === "pixel_platformer_2d") },
-  cyber: { video: "media/demos/hero_cyber_web.mp4?v=23774aa", film: WORLDS.find((w) => w.id === "cyberpunk_neon") }
+  cozy: { video: "media/demos/hero_cozy_web.mp4?v=0.3.1", film: WORLDS.find((w) => w.id === "cozy_isometric") },
+  shrine2d: { video: "media/demos/hero_shrine2d_web.mp4?v=0.3.1", film: WORLDS.find((w) => w.id === "pixel_platformer_2d") },
+  cyber: { video: "media/demos/hero_cyber_web.mp4?v=0.3.1", film: WORLDS.find((w) => w.id === "cyberpunk_neon") }
 };
 
 const TWINS = {
@@ -205,10 +205,10 @@ const AGENT_DEMOS = {
     user: "\"Make the explorer bigger on the lawn and add a red Torii by the pond.\"",
     edit: "hero_scale × 1.85 · meadow_gate",
     agent: "I made the traveler 1.85 times taller and raised the gate so the hood clears the beam. Both takes cross the bridge at 1.82 m/s.",
-    beforeVideo: "media/demos/resize_before.mp4?v=23774aa",
-    beforePoster: "media/demos/resize_before.webp?v=23774aa",
-    afterVideo: "media/demos/resize_after.mp4?v=23774aa",
-    afterPoster: "media/demos/resize_after.webp?v=23774aa",
+    beforeVideo: "media/demos/resize_before.mp4?v=0.3.1",
+    beforePoster: "media/demos/resize_before.webp?v=0.3.1",
+    afterVideo: "media/demos/resize_after.mp4?v=0.3.1",
+    afterPoster: "media/demos/resize_after.webp?v=0.3.1",
     beforeStatus: "Before · 1.0x explorer",
     afterStatus: "After · 1.85x explorer + Torii",
     note: "Both travelers reach the same marks. The larger one takes seven steps to the smaller one’s twelve.",
@@ -222,10 +222,10 @@ const AGENT_DEMOS = {
     user: "\"Switch this sunny cottage to warm twilight with glowing lanterns.\"",
     edit: "sky_twilight.hdr · lanterns × 2.6",
     agent: "I cooled the sky and raised the lanterns to 2.6 times their afternoon intensity. Watch the light move across the traveler’s coat.",
-    beforeVideo: "media/demos/twilight_before.mp4?v=23774aa",
-    beforePoster: "media/demos/twilight_before.webp?v=23774aa",
-    afterVideo: "media/demos/twilight_after.mp4?v=23774aa",
-    afterPoster: "media/demos/twilight_after.webp?v=23774aa",
+    beforeVideo: "media/demos/twilight_before.mp4?v=0.3.1",
+    beforePoster: "media/demos/twilight_before.webp?v=0.3.1",
+    afterVideo: "media/demos/twilight_after.mp4?v=0.3.1",
+    afterPoster: "media/demos/twilight_after.webp?v=0.3.1",
     beforeStatus: "Before · Afternoon sun",
     afterStatus: "After · Lantern twilight",
     note: "The route and camera stay fixed. Look for the lantern reflections on the bridge and pond.",
@@ -239,10 +239,10 @@ const AGENT_DEMOS = {
     user: "\"Why did the wooden tower collapse? Brace the base so it holds.\"",
     edit: "block_t0_* · mass 1 → 45",
     agent: "The marble knocks the bottom row out of place. I increased the mass of those three blocks and replayed the same strike.",
-    beforeVideo: "media/demos/tower_before.mp4?v=3",
-    beforePoster: "media/demos/tower_before.webp?v=3",
-    afterVideo: "media/demos/tower_after.mp4?v=3",
-    afterPoster: "media/demos/tower_after.webp?v=3",
+    beforeVideo: "media/demos/tower_before.mp4?v=0.3.1",
+    beforePoster: "media/demos/tower_before.webp?v=0.3.1",
+    afterVideo: "media/demos/tower_after.mp4?v=0.3.1",
+    afterPoster: "media/demos/tower_after.webp?v=0.3.1",
     beforeStatus: "Before · Base collapses",
     afterStatus: "After · Base holds",
     note: "Real phys3 CCD simulation. Watch the same marble smash the tower, then bounce cleanly off the braced base.",
@@ -257,13 +257,13 @@ const AGENT_DEMOS = {
     user: "Show the new gait on the same uphill route. Keep the close-up on the boots.",
     command: "feature-clip character-ik --out climb.mp4",
     agent: "I recorded the same climb twice. Switch takes to see how the new gait plants each boot and lengthens the stride into a run.",
-    beforeVideo: "media/demos/walk_before.mp4?v=23774aa",
-    beforePoster: "media/demos/walk_before.webp?v=23774aa",
-    afterVideo: "media/demos/walk_after.mp4?v=23774aa",
-    afterPoster: "media/demos/walk_after.webp?v=23774aa",
+    beforeVideo: "media/demos/walk_before.mp4?v=0.3.1",
+    beforePoster: "media/demos/walk_before.webp?v=0.3.1",
+    afterVideo: "media/demos/walk_after.mp4?v=0.3.1",
+    afterPoster: "media/demos/walk_after.webp?v=0.3.1",
     pair: {
-      video: "media/demos/walk_pair.mp4?v=23774aa",
-      still: "media/demos/walk_pair.webp?v=23774aa",
+      video: "media/demos/walk_pair.mp4?v=0.3.1",
+      still: "media/demos/walk_pair.webp?v=0.3.1",
       desc: "The left side plays the imported walk and run clips. On the right, Myaku 0.3 generates each stride. Watch the trailing boot as the hill steepens."
     },
     beforeStatus: "Before · Baked walk and run",
@@ -286,8 +286,8 @@ const CAPABILITIES = [
     frames: CLIMB_FRAMES,
     desc: "Follow the heel and toe on the climb, then watch the traveler lean into a run.",
     proof: "Procedural gait · Slope IK · Simulated scarf",
-    video: "media/demos/walk_after.mp4?v=23774aa",
-    still: "media/demos/walk_after.webp?v=23774aa",
+    video: "media/demos/walk_after.mp4?v=0.3.1",
+    still: "media/demos/walk_after.webp?v=0.3.1",
     capture: "1280x720 at 60 fps from the native Apple Metal capture",
     wide: true
   },
@@ -296,8 +296,8 @@ const CAPABILITIES = [
     frames: [["Mask", 60], ["Grip", 150], ["Armor", 335]],
     desc: "See the gold repair on the fox mask, the woven grip and the layered armor up close.",
     proof: "Rigged character and wooden practice sword · GLB",
-    video: "media/demos/warden.mp4?v=23774aa",
-    still: "media/demos/warden.webp?v=23774aa",
+    video: "media/demos/warden.mp4?v=0.3.1",
+    still: "media/demos/warden.webp?v=0.3.1",
     wide: true
   },
   {
@@ -390,16 +390,18 @@ const CAPABILITIES = [
   }
 ];
 
-const RELEASE_BASE = "https://github.com/kevmok/myaku/releases/latest/download";
+const RELEASE_TAG = "v0.3.1";
+const RELEASES = "https://github.com/kevmok/myaku/releases";
+const RELEASE_BASE = `${RELEASES}/download/${RELEASE_TAG}`;
 const CURSOR_DEEPLINK = "cursor://anysphere.cursor-deeplink/mcp/install?name=myaku&config=eyJjb21tYW5kIjoiL2Jpbi9zaCIsImFyZ3MiOlsiLWMiLCJleGVjIFwiJEhPTUUvLm15YWt1L2Jpbi9teWFrdVwiIG1jcCAtLXN0ZGlvIC0tYWxsb3ctd3JpdGVzIl19";
 const VSCODE_DEEPLINK = "vscode:mcp/install?%7B%22name%22%3A%22myaku%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22%2Fbin%2Fsh%22%2C%22args%22%3A%5B%22-c%22%2C%22exec%20%5C%22%24HOME%2F.myaku%2Fbin%2Fmyaku%5C%22%20mcp%20--stdio%20--allow-writes%22%5D%7D";
 
 const MCP_SNIPPETS = {
   desktop: {
-    lead: "No terminal needed. Download the Claude Desktop extension (6.9 MB) and drop it into Settings > Extensions:",
+    lead: "Download the Claude Desktop extension and drop it into Settings > Extensions.",
     actions: [
-      { label: "Download for Claude Desktop (.mcpb)", href: `${RELEASE_BASE}/myaku-v0.3.0-macos-arm64.mcpb`, primary: true, download: true },
-      { label: "View v0.3.0 release notes", href: "https://github.com/kevmok/myaku/releases/latest", primary: false }
+      { label: "Download for Claude Desktop (.mcpb)", href: `${RELEASE_BASE}/myaku-${RELEASE_TAG}-macos-arm64.mcpb`, primary: true, download: true },
+      { label: `View ${RELEASE_TAG} release notes`, href: `${RELEASES}/tag/${RELEASE_TAG}`, primary: false }
     ],
     sub: "Then paste this first prompt into Claude:",
     code: "Load scenes/sandbox3d.json, render a Metal screenshot, and build a taller crate tower under warm twilight lighting.",
@@ -410,7 +412,7 @@ const MCP_SNIPPETS = {
     actions: [],
     sub: "",
     code: `Install Myaku with \`curl -fsSL ${RELEASE_BASE}/install.sh | sh\`, register ~/.myaku/bin/myaku mcp --allow-writes as an MCP server, open the starter 3D scene in ~/.myaku/starter, render a Metal screenshot, and launch Myaku Studio so I can watch live edits.`,
-    note: "Exposes 3 Code Mode tools (51 engine and Studio ops under 500 tokens) with bit-exact rollback transactions."
+    note: "Search, describe and execute cover 73 built-in operations. Dry runs restore the original simulation state."
   },
   ide: {
     lead: "Run the one-line installer once, then click your editor to register Myaku:",
@@ -420,7 +422,7 @@ const MCP_SNIPPETS = {
     ],
     sub: "Step 1: install ~/.myaku/bin/myaku and myaku-studio in Terminal:",
     code: `curl -fsSL ${RELEASE_BASE}/install.sh | sh`,
-    note: "SHA-256 verified install into ~/.myaku/bin/ (myaku + myaku-studio + libSDL3.0.dylib). No Homebrew or Blood compiler required."
+    note: "SHA-256 verified install into ~/.myaku/bin/ (myaku + myaku-studio + myaku-player + libSDL3.0.dylib). No Homebrew or Blood compiler required."
   },
   cli: {
     lead: "Install Myaku (CLI + Studio) and register MCP in Claude Code or Codex:",
@@ -1091,7 +1093,7 @@ document.querySelectorAll("#lighting-presets button").forEach((btn) => {
 const cutawayVisual = document.getElementById("cutaway-visual");
 const cutawayReadout = document.getElementById("cutaway-readout");
 const CUTAWAY_COPY = {
-  dev: "Development build: Pure-Blood Code Mode MCP (51 ops), 120 fps Myaku Studio, causal collapse ledgers, 128x72 AI vision, and Tear chaos testing.",
+  dev: "Development build: Code Mode MCP (73 operations), 120 fps Myaku Studio, causal collapse ledgers, 128x72 AI vision, and Tear chaos testing.",
   ship: "Shipping binary (myaku-player) or zero-import WebAssembly: MCP, Studio, Lua, HTTP, and lab inspectors stripped at compile time and verified via symbol gates."
 };
 
@@ -1393,12 +1395,12 @@ function initWasm3D(initialGameId = wasmActiveGame) {
   if (wasmInitPromise) return wasmInitPromise;
   if (!wasmCanvas) return Promise.resolve(null);
 
-  wasmInitPromise = import("./wasm/myaku-web3d-player.mjs")
+  wasmInitPromise = import("./wasm/myaku-web3d-player.mjs?v=0.3.1")
     .then((mod) => {
       wasmMod = mod;
       const startAttract = !isScreenshotMode && !prefersReduced;
       const player = mod.createMyakuWeb3DPlayer(wasmCanvas, {
-        wasmUrl: "wasm/myaku_web3d.wasm",
+        wasmUrl: "wasm/myaku_web3d.wasm?v=0.3.1",
         gameId: initialGameId,
         keyboard: "auto",
         autoAudio: false,

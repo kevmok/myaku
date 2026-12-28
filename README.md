@@ -6,14 +6,14 @@
 
 <p align="center">
   <strong>Deterministic 2D &amp; 3D native game engine built for systems engineers and coding agents.</strong><br/>
-  MIT · 0% royalties · Zero telemetry · 100% Pure <a href="https://github.com/anomalyco/blood">Blood</a> · SDL3 GPU (Metal · Vulkan · D3D12) · 3-tool &lt;500-token Code Mode MCP · bit-exact rollback
+  MIT · 0% royalties · Zero telemetry · 100% Pure <a href="https://github.com/anomalyco/blood">Blood</a> · Metal on Apple Silicon · 3-tool Code Mode MCP · bit-exact rollback
 </p>
 
 <p align="center">
   <a href="https://myaku.kevinmok.com">Live Showcase</a> ·
   <a href="docs/cheatsheet.md"><strong>Developer Cheatsheet</strong></a> ·
   <a href="#get-started">Get Started</a> ·
-  <a href="https://github.com/kevmok/myaku/releases/latest">Latest release</a> ·
+  <a href="https://github.com/kevmok/myaku/releases/tag/v0.3.1">Release v0.3.1</a> ·
   <a href="#code-mode-mcp">Code Mode MCP</a> ·
   <a href="docs/architecture.md">Architecture</a>
 </p>
@@ -29,11 +29,21 @@
 
 ---
 
+## What shipped in `v0.3.1`
+
+Build a playable game, edit it in Studio, and use the same input recording to check what changed. Myaku runs gameplay at fixed ticks in Blood `0.0.25`. The macOS bundle includes the tools and starter SDK.
+
+- **Start with a game.** [Seven playable starters](docs/playable-kits.md) include editable rules, controls and a recorded route to victory. [Greybox a level](docs/greybox.md), rewind a jump in Studio, or [add a local mod](docs/local-plugins.md).
+- **Tune movement.** [Jump forgiveness, impact feedback and camera rigs](docs/animation-and-feel.md) work alongside `pkg/anim2` sprite animation, 3D retargeting, layered motion and active ragdolls. Joint limits, stick input and nested focus have new regression checks.
+- **Shape the world.** Try [13 interactive labs](docs/worlds.md) with fracture, debris, grapples, vehicles and procedural terrain. Ten rendering styles, weather, trails and slash effects share the renderer with the shipping player.
+- **Play and verify.** [Lantern Crypt and Outpost](docs/playable-showcases.md) exercise co-op, dialogue, saves, spatial audio and accessible menus. Inspect AI decisions, test generated routes and replay network failures.
+- **Author through MCP.** [Three tools](#code-mode-mcp) expose 73 built-in operations. Generate props, change a palette or try an effect, then [cook the scene](docs/stylized-procgen.md) into an `.mpak` for the standalone player.
+
+See the [release roadmap](docs/roadmap.md) for the engineering details, stabilization work and cross-platform launch plan.
+
 ## Create a playable game
 
-The v0.3.3 checkout includes seven playable starters. Start with the
-[local build instructions](docs/playable-kits.md#build-from-a-checkout)
-if your installed release predates these commands.
+[Install the macOS bundle](#get-started) or [build the tools from source](docs/playable-kits.md#build-from-a-checkout). Then try Lantern Crypt.
 
 ```sh
 myaku new lantern --template topdown2d
@@ -52,22 +62,19 @@ Studio and replay the route to check your edit.
 - [Build and walk River Gate](docs/greybox.md) with Studio, the CLI or an agent.
 - [Rewind a missed jump](docs/studio-history.md#compare-two-jumps) or [transform a 3D selection](docs/viewport-tools.md).
 - [Make a local mod](docs/local-plugins.md) with a Studio slider and an agent operation.
-- [Reproduce all six demo GIFs](docs/v0.3.3-replays.md) and check the seven reference hashes.
+- [Reproduce all six demo GIFs](docs/v0.3.1-replays.md) and check the seven reference hashes.
 
-## Why Myaku?
+## Inspect a run
 
-Most engines treat pixels as their only output, forcing engineers and AI agents alike to eyeball screenshots and guess why a physics stack collapsed or a character's foot slid on a slope.
+The simulation advances through `step(mut world, inputs_for_tick) -> events`. Gameplay emits typed events, and presentation consumes them. A checkpoint and the same inputs let you replay a failure and test a change.
 
-**Myaku** (*myaku*, 脈 — "pulse") is a pure-Blood, fixed-tick 2D & 3D desktop engine whose entire simulation orbits one pure step (`step(mut world, inputs_for_tick) -> events`), paired with a **3-tool Code Mode MCP** (`search`, `describe`, `execute`) in under 500 tokens:
+- **Structural** checks inspect scene data, references and collision filters.
+- **Observed** results include contacts, visibility from the 128×72 object-ID pass, foot slip, UI audits and perceptual image differences.
+- **Causal** reports trace recorded impulses or compare a controlled change with the original run. Use `myaku.sim.sweep` to try alternatives from one checkpoint.
 
-- **Deterministic rollback transactions:** Every agent script runs inside a sandboxed Lua 5.1 VM with bit-exact rollback (`post_hash == pre_hash`) on any error, failed assertion, or NaN HDR render.
-- **Speculative A/B sweeps in one turn:** Trial multiple physics, gait, or lighting hypotheses from a single checkpoint inside one `execute` call (`myaku.sim.sweep`) and commit only the winner.
-- **Causal proofs, not blind screenshots:** Impulse collapse chains (`myaku.physics.why_collapse`), pathfinding explanations (`myaku.nav.why`), `128×72` object-ID AI vision (`myaku.observe.visibility`), planted-foot slip audits, UI contrast/overlap audits, CPU LDR-FLIP perceptual diffs, and Tear fault-injection multiplayer testing.
-- **Zero shipping bloat &amp; 0% royalties:** Shipping builds (`myaku-player`) compile out every MCP, Lua, HTTP, Studio, and inspector symbol — enforced by automated `nm`/`strings` gates (`tools/package_release.sh --verify`).
+Code Mode runs Lua 5.1 in a sandbox. Dry runs and failed transactions roll back to the original state hash. The [player isolation check](tools/package_release.sh) scans dependencies, symbols and strings for lab, MCP, Lua, HTTP, Studio and inspector code.
 
----
-
-## Try the v0.3.5 showcases from source
+## Play the showcases
 
 Follow two knights through a verified dungeon in **Lantern Crypt**, walk from a rain-soaked pier into shelter in **Outpost**, or cut the link between two local UDP clients. The [play and verification guide](docs/playable-showcases.md) includes controls, recording commands and reproducible checks for saves, audio, accessibility and network recovery.
 
@@ -81,16 +88,7 @@ blood build --release apps/lab -o .myaku/bin/myaku
 .myaku/bin/myaku net play --clients 2 --lag 120ms
 ```
 
-Omit `--tour` to take control. Use `crypt --atlas` to browse seeds and watch the physical replay. These commands use the lab built from source. The downloadable release below remains v0.3.0.
-
-## What's New in `v0.3.0`
-
-- **Out-of-the-Box Locomotion &amp; State Machines:** Zero-mocap V2 procedural bipedal gait (spring-mass flight, heel-kick recovery, soft IK, 9 moods, `2.46 µs/char`), `pkg/fsm` `clz`-LCA hierarchical statecharts (`0.06 ms` / 1,000 FSMs, Mermaid/DOT export, 11-check static linter), and Hybrid `LocomotionFsm` + **128-joint GPU skinning** with Quaternius UAL1 / KayKit CC0 retargeting.
-- **Two-Tier Plugins &amp; GameplayTags:** Static Blood DAG plugins + deterministic sandboxed Lua 5.1 mods (BLAKE3 `SipKey`, isolated RNG, capability guards, atomic rollback quarantine) paired with `O(1)` Euler-tour `pkg/tags` and 5-stage `DamageContainer` hooks.
-- **56-op Semantic MCP &amp; Onboarding DX:** Zero-coordinate `scene.spawn` / `place_on` / `align_flush`, `scene.digest` (3.16× smaller than raw entity dumps), `observe.digest`, `myaku doctor`, 23-line `--help`, and Elm-style diagnostics.
-- **Physics, Dual-Grid 2D &amp; 10× Metal Shaders:** Dual-Grid 16→6 tilemaps wired to ghost-vertex chains, analytic curl-noise velocity streaks, 59.94 Hz delta-snapped pacing, micro-shadowing, 4-wave Gerstner / RGB Beer-Lambert water, 1-slider Time-of-Day, Mikkelsen hex-tiling, and Pure-Blood CPU LDR-FLIP perceptual CI.
-
-See the [**Developer Cheatsheet (`docs/cheatsheet.md`)**](docs/cheatsheet.md) for a one-page reference of CLI commands, Lua MCP recipes, and `pkg/` modules.
+Omit `--tour` to take control. Use `crypt --atlas` to browse seeds and watch the physical replay. The [developer cheatsheet](docs/cheatsheet.md) covers CLI commands, Lua examples and engine packages.
 
 ---
 
@@ -98,21 +96,21 @@ See the [**Developer Cheatsheet (`docs/cheatsheet.md`)**](docs/cheatsheet.md) fo
 
 ## Get Started (macOS Apple Silicon)
 
-Pick the way you work. No Blood compiler, Homebrew, or Unity/Unreal install is required for the prebuilt bundle, which ships with `myaku`, `myaku-studio`, `libSDL3.0.dylib`, embedded Metal shaders, and all **11 built-in showcase worlds**.
+The portable bundle includes `myaku`, `myaku-studio`, `myaku-player`, SDL3, embedded Metal shaders, the starter SDK and **11 showcase scenes**. You can play and edit without a compiler. The smaller Claude Desktop extension bundles the MCP server and starter scenes.
 
 ### Option 1 — Claude Desktop (No Terminal)
 
-1. Download [**`myaku-v0.3.0-macos-arm64.mcpb`**](https://github.com/kevmok/myaku/releases/latest/download/myaku-v0.3.0-macos-arm64.mcpb).
+1. Download [**`myaku-v0.3.1-macos-arm64.mcpb`**](https://github.com/kevmok/myaku/releases/download/v0.3.1/myaku-v0.3.1-macos-arm64.mcpb).
 2. Open **Claude Desktop → Settings → Extensions** and drag in the `.mcpb` file (or double-click it).
 3. Accept the default `~/MyakuGames` folder (Myaku seeds starter 2D &amp; 3D scenes automatically if empty).
 4. Ask Claude: *"Load `scenes/sandbox3d.json`, spawn a crate stack flush on the floor, take a Metal shot, and check if it collapses."*
 
 ### Option 2 — Claude Code, Codex, OpenCode, or Terminal (1-Line Install)
 
-Install `myaku` + `myaku-studio` + `libSDL3.0.dylib` + all 11 showcase worlds into `~/.myaku` (SHA-256 verified):
+The installer checks the archive’s SHA-256 digest and places the portable bundle in `~/.myaku`.
 
 ```sh
-curl -fsSL https://github.com/kevmok/myaku/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/kevmok/myaku/releases/download/v0.3.1/install.sh | sh
 myaku doctor
 ```
 
@@ -193,8 +191,11 @@ All media calls (`myaku.render.shot`, `contact_sheet`, `compare_lighting`, `reco
 
 Open [the guide to all 13 lab worlds](docs/worlds.md) for controls, repeatable Metal captures and a checkpoint example. In Foxfire Crossing you can run across a bridge, break a support, watch the deck fall into the waves and carve the shoreline. Switch styles with **Q / E** and weather with **F**.
 
+Run from the repository root or the installed starter directory so the lab can load the scenes and VFX presets.
+
 ```sh
-blood run apps/lab -- worlds crossing --style anime-cel
+cd ~/.myaku/starter
+myaku worlds crossing --style anime-cel
 ```
 
 For engine integration, see [destruction and fracture packs](pkg/destruct/README.md), [modular VFX](docs/vfx.md) and [editable terrain](pkg/procgen/SCULPT.md).
@@ -242,7 +243,8 @@ blood check && blood lint
 
 # Run Apple Metal and native tests, then the std.Tape cases that require the VM
 MTL_DEBUG_LAYER=1 blood test --engine native --skip-tag fuzz
-blood test --engine vm --tag fuzz pkg/codemode pkg/myaku_mcp
+blood test pkg/codemode pkg/myaku_mcp
+bash tools/audit_determinism.sh
 
 # Build standalone lab/MCP binary & check environment health
 mkdir -p .myaku/bin
@@ -263,7 +265,7 @@ tools/package_dist.sh --verify
 
 ### Export to the Browser (2D &amp; 3D WebAssembly)
 
-`tools/export_web.sh` (2D, `phys2`, ~220 KB gzipped) and `tools/export_web3d.sh` (3D, `phys3`, ~423 KB gzipped) compile Myaku's real Pure-Blood simulation packages to zero-import `wasm32-unknown-unknown` (`brew install lld`) and bundle them with zero-dependency browser players.
+`tools/export_web.sh` (2D, `phys2`, ~232 KB gzipped) and `tools/export_web3d.sh` (3D, `phys3`, ~534 KB gzipped) compile Myaku's real Pure-Blood simulation packages to zero-import `wasm32-unknown-unknown` (`brew install lld`) and bundle them with zero-dependency browser players.
 
 ```sh
 tools/export_web.sh                                                    # three 2D arcade games -> dist/web-export
@@ -276,19 +278,17 @@ tools/export_web3d.sh --scene scenes/sandbox3d.json --out /tmp/box3d   # one Sce
 
 ## Honest Non-Goals
 
-Myaku is **pre-1.0** and intentionally narrow. It is probably **not** the right engine if you need:
-
-- **A mature GUI-first editor with an asset store today:** Use Godot, Unity, or Unreal. (`myaku-studio` is a focused live scene &amp; model workbench, not a sprawling editor suite.)
-- **AAA photoreal open-world streaming or console certification:** Out of scope. Myaku targets crisp, deterministic indie 2D &amp; 3D worlds.
-- **Frozen pre-1.0 APIs:** Minor releases may break internal Blood APIs as we learn from real games; every release ships migration notes.
-- **Prebuilt Windows / Linux binaries today:** `v0.3.0` prebuilt bundles are macOS Apple Silicon (Metal) only. Non-Mac users can run the zero-import WebAssembly demos in any browser now; Vulkan (SPIR-V) and D3D12 (DXIL) native bundles are next on the roadmap.
-- **Hiding the language bet:** The engine is 100% pure Blood (`0.0.25`), which is a young language. You do **not** need Blood to build games using the Lua 5.1 sandbox or declarative JSON scenes, and everything is MIT-licensed.
+- **Editor scope.** Studio focuses on scenes, models, levels, replay and inspection. It has no asset store or general-purpose visual scripting suite.
+- **Production scale.** Myaku targets indie 2D and 3D games. AAA open-world streaming and console certification are outside the current scope.
+- **API stability.** Pre-1.0 Blood APIs can change between releases. Check the release notes before upgrading a custom game.
+- **Native platforms.** The `v0.3.1` prebuilt bundle targets macOS on Apple Silicon with Metal. The browser demos use WebAssembly. Universal macOS, Linux, Steam Deck and Windows distribution are planned for `v0.4.0`.
+- **Toolchain.** Blood is a young language. Compiling custom engine or gameplay code requires Blood `0.0.25`. The prebuilt tools can run declarative scenes and sandboxed Lua without the compiler.
 
 ---
 
 ## Architecture &amp; Docs
 
-- [**Animation, game feel and gameplay cameras**](docs/animation-and-feel.md) — v0.3.2 branch controls, recording commands and Blood integration guides
+- [**Animation, game feel and gameplay cameras**](docs/animation-and-feel.md) — v0.3.1 controls, recording commands and Blood integration guides
 - [**`docs/cheatsheet.md`**](docs/cheatsheet.md) — CLI, MCP, and `pkg/` developer reference
 - [Playable kits](docs/playable-kits.md), [gameplay primitives](docs/gameplay.md), [action maps](docs/action-map.md), and [prefab variants](docs/prefab-variants.md)
 - [Playable showcases](docs/playable-showcases.md) — Lantern Crypt, Outpost, network play and QA
