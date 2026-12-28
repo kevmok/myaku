@@ -21,7 +21,7 @@ myaku net play --transport memory --net-profile wan120 --headless --ticks 300
 
 Headless mode supplies two scripted seat inputs and skips window, GPU and audio setup. After exactly the requested simulation ticks, the authority freezes. The host continues polling and retrying the final sample through the configured faults for at most 512 network ticks. A `MATCH` requires every client to have received the same final tick, revision, input acknowledgements and replicated entity state. A missing final sample reports `INCOMPLETE` and exits 1. A detected desync also exits 1. Invalid arguments exit 2.
 
-The observed summary includes a world digest, the scheduler transcript hash, sent and received traffic, payload bytes excluding UDP envelopes, delta and keyframe counts, repair requests, matched sample count and per-seat input acknowledgements. The transcript covers the deterministic fault schedule. For each local send batch, the coordinator makes up to 64 nonblocking polls per destination to allow the kernel to deliver the packets in the scheduled tick. Real sockets can still introduce OS delivery timing variation. Use `--transport memory` for purely virtual runs. The same packet encoders, client logic and authority run in both modes.
+The observed summary includes a world digest, the scheduler transcript hash, sent and received traffic, payload bytes excluding UDP envelopes, delta and keyframe counts, repair requests, matched sample count and per-seat input acknowledgements. The transcript covers the deterministic fault schedule. The loopback coordinator waits for the current batch of accepted sends to reach the destination socket before advancing the tick. If a packet is still missing after four retries and 32 one-millisecond waits, the run fails with `LoopbackTimeout`. Disconnecting a peer cancels only its pending sends and receives. Ordinary LAN sockets remain nonblocking. Use `--transport memory` for purely virtual runs. The same packet encoders, client logic and authority run in both modes.
 
 | Option | Meaning |
 | --- | --- |
@@ -37,6 +37,20 @@ The observed summary includes a world digest, the scheduler transcript hash, sen
 | `--reconnect-at T` | Reconnect client 1, discard stale traffic, reset input sequences and request a new keyframe. |
 | `--headless --ticks N` | Run without graphics. The default is 240 ticks. |
 | `--frames N`, `--hidden` | Bound a windowed smoke run. Hidden windows use one fixed simulation tick per frame. |
+
+## Record both clients and inspect the network trace
+
+```sh
+myaku net play --clients 2 --net-profile wan120 --seed 42 --ticks 600 \
+  --partition-at 120 --partition-ticks 180 --reconnect-at 421 \
+  --trace wire.json --out clients.mp4
+```
+
+This runs the headless input script through the selected transport. Each half of the film uses that client's predicted body and interpolated remote bodies in a separate presentation world. The upper strip shows the authority tick and latest received tick. Bars in the lower strip show the last 168 ticks of snapshot age, capped at 64 ticks for display. A red bar marks a cut link. A gold bar marks a pending connection. Panned cues indicate link changes. The final second holds the comparison after the authority stops. Draining ends when both clients have the final snapshot or the retry limit expires. Redundant packets may still be in flight. MATCH compares the received snapshots to the authority. Each view can still show a different prediction or interpolation offset.
+
+Recording needs the project font, a working GPU, FFmpeg and ffprobe. Use a 60 Hz scene and an even 2–7,200 ticks. `--out` selects offscreen rendering and accepts one or two clients. Omit `--hidden`, `--frames`, `--headless` and `--pad-to-seat`. To repeat the same input sequence with no GPU, replace `--out clients.mp4` with `--headless` and change the trace filename.
+
+`--trace PATH.json` works in all three modes. Its `samples` array stores cumulative payload and codec counters and per-seat state at the end of each simulation tick. Each seat includes its connection epoch, partition flag, latest received tick, last acknowledged input sequence at the authority, queue depth, RTT ticks and prediction corrections. The lab retains up to 72,000 samples, counts any additional ticks in `omitted_ticks`, and always writes the last observation to `after_drain`. The final `status` is `MATCH`, `INCOMPLETE`, or `DIVERGED`. The digest covers the authority's final world. The transcript hash covers the fault schedule. Treat 64-bit integers as exact values when comparing files.
 
 ## Reproduce one divergent delivery
 
