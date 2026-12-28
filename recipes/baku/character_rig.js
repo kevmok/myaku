@@ -11,6 +11,7 @@
 // We export via bpy.ops.export_scene.gltf with export_animation_mode: 'ACTIONS' (and actions
 // pushed to NLA tracks) because `ba export.glb` omits animations.
 
+import { bipedActions } from './biped_actions.js';
 import { canonicalize } from './canonical.js';
 
 const ARM_NAME = 'CharacterRig';
@@ -240,128 +241,9 @@ const armMod = meshOb.modifiers.new({name: 'Armature', type: 'ARMATURE'});
 armMod.object = armOb;
 armMod.use_vertex_groups = true;
 
-// 3. Helper to author looping actions on pose.bones ONLY (never keyframe Armature object).
-// Converts intuitive Blender world-space XYZ Euler deltas (relative to rest) and world-space
-// metre translations into each bone's local rest basis (`B^T * M_world * B`, `B^T * t_world`).
-// That way bone roll and upward/downward/forward bone orientations never invert axes.
-function rotMatXYZ(rx, ry, rz) {
-  const cx = Math.cos(rx), sx = Math.sin(rx);
-  const cy = Math.cos(ry), sy = Math.sin(ry);
-  const cz = Math.cos(rz), sz = Math.sin(rz);
-  // R = Rz * Ry * Rx
-  return [
-    [cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
-    [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
-    [-sy,     cy * sx,                cy * cx],
-  ];
-}
-
-function mat3Mul(a, b) {
-  const r = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
-  for (let i = 0; i < 3; i++) {
-    for (let j = 0; j < 3; j++) {
-      r[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
-    }
-  }
-  return r;
-}
-
-function mat3Transpose(a) {
-  return [
-    [a[0][0], a[1][0], a[2][0]],
-    [a[0][1], a[1][1], a[2][1]],
-    [a[0][2], a[1][2], a[2][2]],
-  ];
-}
-
-function mat3Vec(a, v) {
-  return [
-    a[0][0] * v[0] + a[0][1] * v[1] + a[0][2] * v[2],
-    a[1][0] * v[0] + a[1][1] * v[1] + a[1][2] * v[2],
-    a[2][0] * v[0] + a[2][1] * v[1] + a[2][2] * v[2],
-  ];
-}
-
-// Returns [x, y, z, w] Blender quaternion from a 3x3 proper rotation matrix.
-function mat3ToQuatWXYZ(m) {
-  const trace = m[0][0] + m[1][1] + m[2][2];
-  let w, x, y, z;
-  if (trace > 0) {
-    const s = Math.sqrt(trace + 1.0) * 2.0;
-    w = 0.25 * s;
-    x = (m[2][1] - m[1][2]) / s;
-    y = (m[0][2] - m[2][0]) / s;
-    z = (m[1][0] - m[0][1]) / s;
-  } else if (m[0][0] > m[1][1] && m[0][0] > m[2][2]) {
-    const s = Math.sqrt(1.0 + m[0][0] - m[1][1] - m[2][2]) * 2.0;
-    w = (m[2][1] - m[1][2]) / s;
-    x = 0.25 * s;
-    y = (m[0][1] + m[1][0]) / s;
-    z = (m[0][2] + m[2][0]) / s;
-  } else if (m[1][1] > m[2][2]) {
-    const s = Math.sqrt(1.0 + m[1][1] - m[0][0] - m[2][2]) * 2.0;
-    w = (m[0][2] - m[2][0]) / s;
-    x = (m[0][1] + m[1][0]) / s;
-    y = 0.25 * s;
-    z = (m[1][2] + m[2][1]) / s;
-  } else {
-    const s = Math.sqrt(1.0 + m[2][2] - m[0][0] - m[1][1]) * 2.0;
-    w = (m[1][0] - m[0][1]) / s;
-    x = (m[0][2] + m[2][0]) / s;
-    y = (m[1][2] + m[2][1]) / s;
-    z = 0.25 * s;
-  }
-  const n = Math.hypot(w, x, y, z) || 1.0;
-  return [w / n, x / n, y / n, z / n];
-}
-
-// Cache each bone's rest 3x3 basis matrix (columns in armature/world space).
-const boneBasis = new Map();
-for (const def of BONES) {
-  const b = armData.bones.get(def.name);
-  const ml = b.matrix_local;
-  const B = [
-    [ml[0][0], ml[0][1], ml[0][2]],
-    [ml[1][0], ml[1][1], ml[1][2]],
-    [ml[2][0], ml[2][1], ml[2][2]],
-  ];
-  boneBasis.set(def.name, {B, Bt: mat3Transpose(B)});
-}
-
-function setBonePoseWorld(boneName, rotXYZ, locXYZ) {
-  const pb = armOb.pose.bones.get(boneName);
-  const {B, Bt} = boneBasis.get(boneName);
-  pb.rotation_mode = 'QUATERNION';
-  if (rotXYZ) {
-    const Rw = rotMatXYZ(rotXYZ[0], rotXYZ[1], rotXYZ[2]);
-    const Rl = mat3Mul(Bt, mat3Mul(Rw, B));
-    pb.rotation_quaternion = mat3ToQuatWXYZ(Rl);
-  } else {
-    pb.rotation_quaternion = [1.0, 0.0, 0.0, 0.0];
-  }
-  if (locXYZ) {
-    pb.location = mat3Vec(Bt, locXYZ);
-  } else {
-    pb.location = [0.0, 0.0, 0.0];
-  }
-}
-
-function keyAllPoseBones(frame) {
-  for (const def of BONES) {
-    const pb = armOb.pose.bones.get(def.name);
-    pb.keyframe_insert('rotation_quaternion', {frame, group: def.name});
-    pb.keyframe_insert('location', {frame, group: def.name});
-  }
-}
-
-function resetPose() {
-  for (const def of BONES) {
-    const pb = armOb.pose.bones.get(def.name);
-    pb.rotation_mode = 'QUATERNION';
-    pb.rotation_quaternion = [1.0, 0.0, 0.0, 0.0];
-    pb.location = [0.0, 0.0, 0.0];
-  }
-}
+// 3. Author animation on the shared skeleton, using this boot's sole extents.
+const { resetPose, setBonePoseWorld, keyAll, strideAction } =
+  bipedActions(armOb, BONES, { toe: 0.175, heel: 0.065 });
 
 // Create Idle action: subtle breathing on Spine/Head/Arms; Root, Pelvis, Legs, Feet stay strictly planted at z = 0.0.
 const idleAction = D.actions.new('Idle');
@@ -383,77 +265,10 @@ for (const f of idleFrames) {
   setBonePoseWorld('ArmR',     [0.035 * s,  0.04 * (0.5 - 0.5 * Math.cos(phase * 2.0 * Math.PI)), 0.0], null);
   setBonePoseWorld('ForearmL', [-0.16 - 0.03 * s, 0.0, 0.0], null);
   setBonePoseWorld('ForearmR', [-0.16 - 0.03 * s, 0.0, 0.0], null);
-  keyAllPoseBones(f);
+  keyAll(f);
 }
 
-// Create Walk action: 30-frame (1.0 s @ 30 fps) opposing leg & arm swing with knee bend and ankle compensation.
-// In Blender world space (Z-up, facing -Y):
-//   - Thigh X rotation < 0 swings leg FORWARD (-Y); > 0 swings leg BACKWARD (+Y).
-//   - Shin  X rotation > 0 bends knee BACKWARD (calf lifts toward +Y).
-//   - Foot  X rotation opposes thigh+shin to keep sole flat in stance and clear ground in swing.
-const walkAction = D.actions.new('Walk');
-walkAction.use_fake_user = true;
-armOb.animation_data.action = walkAction;
-
-const THIGH_LEN = 0.42;
-const SHIN_LEN = 0.38;
-const FOOT_HEAD_Z = 0.08;
-
-function walkLegPose(u) {
-  // u in [0, 1):
-  //   [0.0, 0.5]: stance (foot sweeps smoothly backward from forward contact to push-off)
-  //   [0.5, 1.0]: swing  (knee bends and leg swings forward)
-  const twoPi = 2.0 * Math.PI;
-  const thigh = -0.44 * Math.cos(u * twoPi); // -0.44 (fwd) at u=0 -> +0.44 (back) at u=0.5 -> -0.44 at u=1
-  let knee = 0.0;
-  let foot = 0.0;
-  if (u >= 0.5) {
-    const sw = (u - 0.5) / 0.5;
-    knee = 0.78 * Math.sin(sw * Math.PI);
-    foot = -(thigh + knee * 0.65) + 0.14 * Math.sin(sw * Math.PI);
-  } else {
-    const st = u / 0.5;
-    knee = 0.05 * Math.sin(st * Math.PI);
-    foot = -(thigh + knee);
-  }
-  // Exact vertical drop of the ankle joint from hip relative to rest pose.
-  const ankleZ = (0.88 - THIGH_LEN * Math.cos(thigh) - SHIN_LEN * Math.cos(thigh + knee));
-  return {thigh, knee, foot, ankleZ};
-}
-
-for (let f = FRAME_START; f <= FRAME_END; f += 2) {
-  C.scene.frame_set(f);
-  const phase = (f - FRAME_START) / (FRAME_END - FRAME_START);
-  const pL = walkLegPose(phase % 1.0);
-  const pR = walkLegPose((phase + 0.5) % 1.0);
-  const twoPi = 2.0 * Math.PI;
-
-  resetPose();
-  // Keep lowest ankle cleanly at rest height (~0.08 m) so the stance foot stays grounded near z = 0.0.
-  const minAnkleZ = Math.min(pL.ankleZ, pR.ankleZ);
-  const pelvisDz = FOOT_HEAD_Z - minAnkleZ;
-  const yaw = 0.09 * Math.cos(phase * twoPi);
-  setBonePoseWorld('Pelvis', [0.0, 0.0, yaw], [0.0, 0.0, pelvisDz]);
-  // Counter-twist torso and add slight forward lean.
-  setBonePoseWorld('Spine', [0.08, 0.0, -yaw * 1.4], null);
-  setBonePoseWorld('Head', [-0.06, 0.0, yaw * 0.5], null);
-
-  setBonePoseWorld('ThighL', [pL.thigh, 0.0, 0.0], null);
-  setBonePoseWorld('ShinL',  [pL.knee,  0.0, 0.0], null);
-  setBonePoseWorld('FootL',  [pL.foot,  0.0, 0.0], null);
-
-  setBonePoseWorld('ThighR', [pR.thigh, 0.0, 0.0], null);
-  setBonePoseWorld('ShinR',  [pR.knee,  0.0, 0.0], null);
-  setBonePoseWorld('FootR',  [pR.foot,  0.0, 0.0], null);
-
-  // Opposing arm swing (ArmL swings backward when ThighL swings forward).
-  setBonePoseWorld('ArmL',     [0.44 * Math.cos(phase * twoPi), 0.0, 0.0], null);
-  setBonePoseWorld('ForearmL', [-0.28 - 0.20 * Math.max(0.0, -Math.cos(phase * twoPi)), 0.0, 0.0], null);
-  setBonePoseWorld('ArmR',     [-0.44 * Math.cos(phase * twoPi), 0.0, 0.0], null);
-  setBonePoseWorld('ForearmR', [-0.28 - 0.20 * Math.max(0.0, Math.cos(phase * twoPi)), 0.0, 0.0], null);
-
-  keyAllPoseBones(f);
-}
+const walkAction = strideAction('Walk');
 
 // Push both actions to NLA tracks so export_scene.gltf cleanly emits both `Idle` and `Walk`.
 armOb.animation_data.action = null;

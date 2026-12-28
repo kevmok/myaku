@@ -4,7 +4,7 @@
 
 [Lantern Crossing](../showcase/media/features/16_lantern_crossing.mp4) brings the pair back for a 12-second rematch on a rain-soaked bridge. The traveler loses footing, turns the fall into a low parry and stops the final stroke just short of the mask. Choose **Bridge** on the site, then **Watch with sound** to hear the rain, sliding boots and wooden swords. The three buttons below the film pause on **Slip** (frame 261), **Low parry** (324) and **Hold** (501).
 
-For a closer look, the [warden study](../showcase/media/features/08_make_3d_models.mp4) moves from the repaired mask to the sword grip and the full suit of armor. The [hill climb](../showcase/media/features/07_animate_characters.mp4) follows the boots as the explorer breaks into a run. The [54-second reel](../showcase/media/myaku_sizzle_reel.mp4) opens with a match cut from the shrine to the bridge. At frame 153 the warden’s downswing cuts to frame 322 of Lantern Crossing, just as the traveler blocks.
+The gallery’s [slope study](../showcase/media/features/07_animate_characters.mp4) tracks the explorer’s foot contacts. The [model turntable](../showcase/media/features/08_make_3d_models.mp4) shows the explorer and four props. The [54-second reel](../showcase/media/myaku_sizzle_reel.mp4) opens at the coastal outpost. The site also has a close study of the warden’s mask and sword and a separate pair of matched uphill takes.
 
 ## Walking scenes
 
@@ -33,6 +33,8 @@ lab=.myaku/bin/myaku-lab
 "$lab" feature-clip lantern-crossing --width 1080 --height 1920 --out .myaku/takes/crossing-portrait.mp4
 "$lab" feature-clip shrine-duel --out .myaku/takes/loop.mp4
 "$lab" feature-clip shrine-duel --width 720 --height 1536 --out .myaku/takes/portrait.mp4
+"$lab" feature-clip explorer-turntable --out .myaku/takes/models.mp4
+"$lab" feature-clip character-slope --out .myaku/takes/slope.mp4
 "$lab" feature-clip asset-turntable --out .myaku/takes/warden.mp4
 "$lab" feature-clip character-baked --out .myaku/takes/baked.mp4
 "$lab" feature-clip character-ik --out .myaku/takes/gait.mp4
@@ -70,7 +72,7 @@ bash tools/render_showcase.sh --verify
 
 The motion pass records the six walking worlds, the hill, the model study, the shrine duel, The Gate Test and Lantern Crossing. It rebuilds the related montages and the 54-second reel, verifies the gallery and exports the site. It uses the existing gallery for unchanged clips. The caption pass needs an FFmpeg build with drawtext. Set `CAPTION_FFMPEG` to select one.
 
-Use `bash tools/render_showcase.sh --only crossing` to rebuild just the bridge film, its posters and the website cuts. The reel is a separate edit. Rebuild it with `--only sizzle` before the next full website export if you change either fight. If you edit the [bridge models](../recipes/baku/lantern_bridge.js), regenerate the six GLBs with Baku before rendering.
+Use `bash tools/render_showcase.sh --only crossing` to rebuild just the bridge film, its posters and the website cuts. The `--only sizzle` edit replaces the opening chapter with a match cut from the shrine to the bridge and moves the outpost to 0:24. At frame 153 the warden’s downswing cuts to frame 322 of Lantern Crossing. Update the gallery chapters if publishing this cut. If you edit the [bridge models](../recipes/baku/lantern_bridge.js), regenerate the six GLBs with Baku before rendering.
 
 ```sh
 for prop in frame post bollard lantern tower float; do

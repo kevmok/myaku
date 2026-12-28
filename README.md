@@ -232,6 +232,7 @@ Myaku is **pre-1.0** and intentionally narrow. It is probably **not** the right 
 
 ## Architecture &amp; Docs
 
+- [**Animation, game feel and gameplay cameras**](docs/animation-and-feel.md) — v0.3.2 branch controls, recording commands and Blood integration guides
 - [**`docs/cheatsheet.md`**](docs/cheatsheet.md) — One-page CLI, 56-op MCP, and `pkg/` developer reference
 - [`docs/architecture.md`](docs/architecture.md) — Engine architecture, subsystems, and invariant blueprint
 - [`skills/myaku-game/SKILL.md`](skills/myaku-game/SKILL.md) — Agent skill guide for Code Mode MCP &amp; CLI workflows

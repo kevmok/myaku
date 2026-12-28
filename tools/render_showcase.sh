@@ -64,8 +64,8 @@ render_motion_features() {
     native_feature 14 shrine-duel 360
     native_feature 15 gate-test 960
     native_feature 16 lantern-crossing 720
-    native_feature 7 character-ik 360
-    native_feature 8 asset-turntable 360
+    native_feature 7 character-slope 360
+    native_feature 8 explorer-turntable 360
 }
 
 render_native_features() {
@@ -283,7 +283,11 @@ render_crossing_phones() {
 
 render_web_takes() {
     render_comparisons
+    # The gallery tracks the outpost route. Both sides of the comparison
+    # need the same climb camera, pace and cut points.
     "$lab" feature-clip character-baked "${size[@]}" --out "$tmp/baked.mp4" --poster "$tmp/baked.png"
+    "$lab" feature-clip character-ik "${size[@]}" --out "$tmp/gait.mp4" --poster "$tmp/gait.png"
+    "$lab" feature-clip asset-turntable "${size[@]}" --out "$tmp/warden.mp4" --poster "$tmp/warden.png"
     "$lab" feature-clip shrine-duel --width 720 --height 1536 --out "$tmp/portrait.mp4" --poster "$tmp/portrait.png"
     "$lab" feature-clip gate-test --width 1080 --height 1920 --out "$tmp/gate-portrait.mp4" --poster "$tmp/gate-portrait.png"
     render_crossing_phones
@@ -355,13 +359,15 @@ export_motion() {
     cp "$tmp/gate-portrait.mp4" "$web/demos/gate_portrait.mp4"
     cwebp -quiet -resize 720 1280 -q 84 "$tmp/gate-portrait.png" -o "$web/demos/gate_portrait.webp"
     web_loop "$tmp/baked" walk_before
-    web_loop "$features/07_animate_characters" walk_after
+    web_loop "$tmp/gait" walk_after
     web_poster "$tmp/baked" demos/walk_before
-    render_walk_pair "$tmp/baked" "$features/07_animate_characters" "$tmp/walk_pair"
+    web_poster "$tmp/gait" demos/walk_after
+    cp "$tmp/warden.mp4" "$web/demos/"
+    web_poster "$tmp/warden" demos/warden
+    render_walk_pair "$tmp/baked" "$tmp/gait" "$tmp/walk_pair"
     verify_movie "$tmp/walk_pair.mp4" 360
     cp "$tmp/walk_pair.mp4" "$web/demos/"
     web_poster "$tmp/walk_pair" demos/walk_pair
-    # The after take uses the feature's identical poster.
     export_sizzle
 }
 

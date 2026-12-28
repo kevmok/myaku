@@ -16,8 +16,8 @@ const WORLDS = [
     category: "isometric",
     kindLabel: "Orthographic 3D",
     summary: "The traveler takes a slow stroll across a lantern bridge beside the cottage garden.",
-    video: "media/styles/cozy_isometric.mp4?v=3",
-    still: "media/styles/cozy_isometric.webp?v=3",
+    video: "media/styles/cozy_isometric.mp4?v=23774aa",
+    still: "media/styles/cozy_isometric.webp?v=23774aa",
     lighting: "Afternoon HDR sun · PCSS shadows · 6 lanterns · Filmic",
     format: "1920x1080 at 60 fps, H.264 BT.709 + AAC"
   },
@@ -38,8 +38,8 @@ const WORLDS = [
     category: "stylized",
     kindLabel: "Stylized 3D",
     summary: "A proud stride across the stone terrace, with ink outlines tracing the figure against the sky.",
-    video: "media/styles/stylized_shrine.mp4?v=3",
-    still: "media/styles/stylized_shrine.webp?v=3",
+    video: "media/styles/stylized_shrine.mp4?v=23774aa",
+    still: "media/styles/stylized_shrine.webp?v=23774aa",
     lighting: "Ink outline pass · PBR stone · PCSS shadows · atmospheric mist",
     format: "1920x1080 at 60 fps, H.264 BT.709 + AAC"
   },
@@ -60,8 +60,8 @@ const WORLDS = [
     category: "isometric",
     kindLabel: "Isometric ARPG",
     summary: "The traveler creeps between two braziers toward a glowing altar.",
-    video: "media/styles/dark_dungeon.mp4?v=3",
-    still: "media/styles/dark_dungeon.webp?v=3",
+    video: "media/styles/dark_dungeon.mp4?v=23774aa",
+    still: "media/styles/dark_dungeon.webp?v=23774aa",
     lighting: "5 point lamps · PCSS shadows · XeGTAO · low floor fog",
     format: "1920x1080 at 60 fps, H.264 BT.709 + AAC"
   },
@@ -71,8 +71,8 @@ const WORLDS = [
     category: "stylized",
     kindLabel: "3D nocturnal",
     summary: "The traveler picks up the pace past neon shopfronts and rain-slick pavement.",
-    video: "media/styles/cyberpunk_neon.mp4?v=3",
-    still: "media/styles/cyberpunk_neon.webp?v=3",
+    video: "media/styles/cyberpunk_neon.mp4?v=23774aa",
+    still: "media/styles/cyberpunk_neon.webp?v=23774aa",
     lighting: "Wet clearcoat reflections · Karis bloom · AgX · rain and steam",
     format: "1920x1080 at 60 fps, H.264 BT.709 + AAC"
   },
@@ -94,8 +94,8 @@ const WORLDS = [
     category: "3d",
     kindLabel: "3D outdoor",
     summary: "A guide in a straw hat joins the traveler on the climb from the dock to the campfire.",
-    video: "media/styles/coastal_outpost.mp4?v=3",
-    still: "media/styles/coastal_outpost.webp?v=3",
+    video: "media/styles/coastal_outpost.mp4?v=23774aa",
+    still: "media/styles/coastal_outpost.webp?v=23774aa",
     lighting: "Golden-hour HDR sky · split-sum IBL · coastal fog",
     format: "1920x1080 at 60 fps, H.264 BT.709 + AAC"
   },
@@ -105,8 +105,8 @@ const WORLDS = [
     category: "3d",
     kindLabel: "3D biome swap",
     summary: "Two tired travelers crest a sand ridge. The camera pulls back to reveal the canyon.",
-    video: "media/styles/desert_canyon.mp4?v=3",
-    still: "media/styles/desert_canyon.webp?v=3",
+    video: "media/styles/desert_canyon.mp4?v=23774aa",
+    still: "media/styles/desert_canyon.webp?v=23774aa",
     lighting: "High-desert HDR sky · warm bounce fill · Filmic tone map",
     format: "1920x1080 at 60 fps, H.264 BT.709 + AAC"
   },
@@ -187,9 +187,9 @@ const HERO_WORLDS = {
     playlist: [LANTERN_CROSSING, GATE_TEST, SHRINE_DUEL],
     seconds: 12
   },
-  cozy: { video: "media/demos/hero_cozy_web.mp4?v=3", film: WORLDS.find((w) => w.id === "cozy_isometric") },
+  cozy: { video: "media/demos/hero_cozy_web.mp4?v=23774aa", film: WORLDS.find((w) => w.id === "cozy_isometric") },
   shrine2d: { video: "media/demos/hero_shrine2d_web.mp4?v=3", film: WORLDS.find((w) => w.id === "pixel_platformer_2d") },
-  cyber: { video: "media/demos/hero_cyber_web.mp4?v=3", film: WORLDS.find((w) => w.id === "cyberpunk_neon") }
+  cyber: { video: "media/demos/hero_cyber_web.mp4?v=23774aa", film: WORLDS.find((w) => w.id === "cyberpunk_neon") }
 };
 
 const TWINS = {
@@ -205,10 +205,10 @@ const AGENT_DEMOS = {
     user: "\"Make the explorer bigger on the lawn and add a red Torii by the pond.\"",
     edit: "hero_scale × 1.85 · meadow_gate",
     agent: "I made the traveler 1.85 times taller and raised the gate so the hood clears the beam. Both takes cross the bridge at 1.82 m/s.",
-    beforeVideo: "media/demos/resize_before.mp4?v=3",
-    beforePoster: "media/demos/resize_before.webp?v=3",
-    afterVideo: "media/demos/resize_after.mp4?v=3",
-    afterPoster: "media/demos/resize_after.webp?v=3",
+    beforeVideo: "media/demos/resize_before.mp4?v=23774aa",
+    beforePoster: "media/demos/resize_before.webp?v=23774aa",
+    afterVideo: "media/demos/resize_after.mp4?v=23774aa",
+    afterPoster: "media/demos/resize_after.webp?v=23774aa",
     beforeStatus: "Before · 1.0x explorer",
     afterStatus: "After · 1.85x explorer + Torii",
     note: "Both travelers reach the same marks. The larger one takes seven steps to the smaller one’s nine.",
@@ -222,10 +222,10 @@ const AGENT_DEMOS = {
     user: "\"Switch this sunny cottage to warm twilight with glowing lanterns.\"",
     edit: "sky_twilight.hdr · lanterns × 2.6",
     agent: "I cooled the sky and raised the lanterns to 2.6 times their afternoon intensity. Watch the light move across the traveler’s coat.",
-    beforeVideo: "media/demos/twilight_before.mp4?v=3",
-    beforePoster: "media/demos/twilight_before.webp?v=3",
-    afterVideo: "media/demos/twilight_after.mp4?v=3",
-    afterPoster: "media/demos/twilight_after.webp?v=3",
+    beforeVideo: "media/demos/twilight_before.mp4?v=23774aa",
+    beforePoster: "media/demos/twilight_before.webp?v=23774aa",
+    afterVideo: "media/demos/twilight_after.mp4?v=23774aa",
+    afterPoster: "media/demos/twilight_after.webp?v=23774aa",
     beforeStatus: "Before · Afternoon sun",
     afterStatus: "After · Lantern twilight",
     note: "The route and camera stay fixed. Look for the lantern reflections on the bridge and pond.",
@@ -257,13 +257,13 @@ const AGENT_DEMOS = {
     user: "Show the new gait on the same uphill route. Keep the close-up on the boots.",
     command: "feature-clip character-ik --out climb.mp4",
     agent: "I recorded the same climb twice. Switch takes to see how the new gait plants each boot and lengthens the stride into a run.",
-    beforeVideo: "media/demos/walk_before.mp4",
-    beforePoster: "media/demos/walk_before.webp",
-    afterVideo: "media/demos/walk_after.mp4",
-    afterPoster: "media/features/07_animate_characters.webp?v=3",
+    beforeVideo: "media/demos/walk_before.mp4?v=23774aa",
+    beforePoster: "media/demos/walk_before.webp?v=23774aa",
+    afterVideo: "media/demos/walk_after.mp4?v=23774aa",
+    afterPoster: "media/demos/walk_after.webp?v=23774aa",
     pair: {
-      video: "media/demos/walk_pair.mp4",
-      still: "media/demos/walk_pair.webp",
+      video: "media/demos/walk_pair.mp4?v=23774aa",
+      still: "media/demos/walk_pair.webp?v=23774aa",
       desc: "The left side plays the imported walk and run clips. On the right, Myaku 0.3 generates each stride. Watch the trailing boot as the hill steepens."
     },
     beforeStatus: "Before · Baked walk and run",
@@ -286,8 +286,9 @@ const CAPABILITIES = [
     frames: CLIMB_FRAMES,
     desc: "Follow the heel and toe on the climb, then watch the traveler lean into a run.",
     proof: "Procedural gait · Slope IK · Simulated scarf",
-    video: "media/features/07_animate_characters.mp4?v=3",
-    still: "media/features/07_animate_characters.webp?v=3",
+    video: "media/demos/walk_after.mp4?v=23774aa",
+    still: "media/demos/walk_after.webp?v=23774aa",
+    capture: "1280x720 at 60 fps from the native Apple Metal capture",
     wide: true
   },
   {
@@ -295,24 +296,24 @@ const CAPABILITIES = [
     frames: [["Mask", 60], ["Grip", 150], ["Armor", 335]],
     desc: "See the gold repair on the fox mask, the woven grip and the layered armor up close.",
     proof: "Rigged character and wooden practice sword · GLB",
-    video: "media/features/08_make_3d_models.mp4?v=3",
-    still: "media/features/08_make_3d_models.webp?v=3",
+    video: "media/demos/warden.mp4?v=23774aa",
+    still: "media/demos/warden.webp?v=23774aa",
     wide: true
   },
   {
     title: "Direct the camera",
     desc: "Move from street level to a side view of the shrine walk and an overhead shot of the bridge.",
     proof: "Target tracking · Perspective and orthographic lenses",
-    video: "media/features/10_create_cinematic_cameras.mp4?v=3",
-    still: "media/features/10_create_cinematic_cameras.webp?v=3",
+    video: "media/features/10_create_cinematic_cameras.mp4?v=23774aa",
+    still: "media/features/10_create_cinematic_cameras.webp?v=23774aa",
     wide: true
   },
   {
     title: "128x72 AI vision and playtest",
     desc: "Agents read exact object visibility and foot-slip audits in a handful of tokens.",
-    proof: "211 walker pixels · 0 temporal foot-slip",
-    video: "media/features/12_playtest_and_debug.mp4",
-    still: "media/features/12_playtest_and_debug.webp",
+    proof: "230 walker pixels · 0 temporal foot-slip",
+    video: "media/features/12_playtest_and_debug.mp4?v=23774aa",
+    still: "media/features/12_playtest_and_debug.webp?v=23774aa",
     wide: true
   },
   {
@@ -326,8 +327,8 @@ const CAPABILITIES = [
   {
     title: "Build 3D worlds",
     desc: "Swap terrain, water, sky, and scatter declaratively without touching code.",
-    video: "media/features/01_build_3d_worlds.mp4?v=3",
-    still: "media/features/01_build_3d_worlds.webp?v=3"
+    video: "media/features/01_build_3d_worlds.mp4?v=23774aa",
+    still: "media/features/01_build_3d_worlds.webp?v=23774aa"
   },
   {
     title: "2D pixel games with GPU GI",
@@ -336,10 +337,23 @@ const CAPABILITIES = [
     still: "media/features/02_make_2d_games.webp"
   },
   {
+    title: "Plant each boot on a slope",
+    desc: "Track the explorer across uneven ground and watch the foot-slip counter.",
+    proof: "Slope IK · Dead blending · XPBD scarf",
+    video: "media/features/07_animate_characters.mp4?v=23774aa",
+    still: "media/features/07_animate_characters.webp?v=23774aa"
+  },
+  {
+    title: "Inspect a rig and its props",
+    desc: "Rotate the explorer, a rock arch, a cottage, an altar and a neon sign under studio lights.",
+    video: "media/features/08_make_3d_models.mp4?v=23774aa",
+    still: "media/features/08_make_3d_models.webp?v=23774aa"
+  },
+  {
     title: "Self-explaining pathfinding",
     desc: "NavMesh, JPS+, and ORCA avoidance that explain blocked corridors directly.",
-    video: "media/features/05_integrate_pathfinding.mp4",
-    still: "media/features/05_integrate_pathfinding.webp"
+    video: "media/features/05_integrate_pathfinding.mp4?v=23774aa",
+    still: "media/features/05_integrate_pathfinding.webp?v=23774aa"
   },
   {
     title: "Rollback multiplayer + Tear chaos",
@@ -352,27 +366,27 @@ const CAPABILITIES = [
   {
     title: "Build game interfaces",
     desc: "Check how a pause menu reads over a moving scene with layout, contrast, and hit-target audits.",
-    video: "media/features/09_build_game_uis.mp4",
-    still: "media/features/09_build_game_uis.webp",
+    video: "media/features/09_build_game_uis.mp4?v=23774aa",
+    still: "media/features/09_build_game_uis.webp?v=23774aa",
     wide: true
   },
   {
     title: "Light any scene",
     desc: "Toggle HDR sky, IBL, PCSS, XeGTAO, lamps, Karis bloom, and AgX live.",
-    video: "media/features/04_light_a_scene.mp4",
-    still: "media/features/04_light_a_scene.webp"
+    video: "media/features/04_light_a_scene.mp4?v=23774aa",
+    still: "media/features/04_light_a_scene.webp?v=23774aa"
   },
   {
     title: "Visual effects and foley",
     desc: "Rain, embers, steam, and sparks locked to synced procedural audio.",
-    video: "media/features/06_create_visual_effects.mp4?v=3",
-    still: "media/features/06_create_visual_effects.webp?v=3"
+    video: "media/features/06_create_visual_effects.mp4?v=23774aa",
+    still: "media/features/06_create_visual_effects.webp?v=23774aa"
   },
   {
     title: "1080p60 proof clips",
     desc: "Deterministic BT.709 H.264 gameplay videos with synced audio in one call.",
-    video: "media/features/13_record_gameplay_clips.mp4?v=3",
-    still: "media/features/13_record_gameplay_clips.webp?v=3"
+    video: "media/features/13_record_gameplay_clips.mp4?v=23774aa",
+    still: "media/features/13_record_gameplay_clips.webp?v=23774aa"
   }
 ];
 
@@ -1005,9 +1019,10 @@ CAPABILITIES.forEach((c, idx) => {
   tile.addEventListener("click", () => {
     const items = CAPABILITIES.map((x) => ({
       ...x,
-      facts: x.proof
-        ? [["Details", x.proof], ["Capture", "1920x1080 at 60 fps on native Apple Metal"]]
-        : [["Capture", "1920x1080 at 60 fps on native Apple Metal"]]
+      facts: [
+        ...(x.proof ? [["Details", x.proof]] : []),
+        ["Capture", x.capture ?? "1920x1080 at 60 fps on native Apple Metal"]
+      ]
     }));
     openLightbox(items, idx);
   });
@@ -1209,9 +1224,9 @@ document.querySelectorAll("[data-open-reel]").forEach((btn) => {
   btn.addEventListener("click", () => {
     openLightbox([{
       title: "Myaku 54-Second Engine Reel",
-      desc: "The warden swings at the shrine. The traveler blocks on a rain-soaked bridge. Watch nine chapters captured on Apple Metal with an original score.",
-      video: "media/myaku_sizzle_reel.mp4?v=4",
-      still: SHRINE_DUEL.still,
+      desc: "From coastal cliffs to neon streets, watch nine scenes captured on Apple Metal with an original score.",
+      video: "media/myaku_sizzle_reel.mp4?v=23774aa",
+      still: findWorld("coastal_outpost").still,
       facts: [["Format", "54 seconds, 1920x1080 at 60 fps, BT.709 H.264 + AAC"]]
     }], 0);
   });

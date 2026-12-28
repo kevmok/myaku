@@ -1,0 +1,300 @@
+namespace myaku_motion
+
+priv fn multi_arc(t: f32) -> f32 {
+    let parabola = 4.0 * t * (1.0 - t)
+    parabola * parabola
+}
+
+// One de Casteljau subdivision of the *remaining* cubic. Moving the far two
+// controls preserves position and velocity at the current end. The final
+// half of the flight commits to one point, with zero velocity at touchdown.
+priv fn advance_multi_foot(mut foot: MultiFoot, hit: Option<MultiGaitHit>, cooldown: u32) {
+    if foot.remaining * 2 > foot.duration && hit is .Some(h) {
+        foot.target = h.point_world
+        foot.normal = h.normal_world
+    }
+    if foot.remaining == 1 {
+        foot.base = foot.target
+        foot.handle = foot.base
+        foot.grounded = hit.is_some()
+        foot.cooldown = if foot.grounded { cooldown } else { 0 }
+    } else {
+        let u = 1.0 / foot.remaining.to_f32()
+        let a = foot.base.lerp(foot.handle, u)
+        let b = foot.handle.lerp(foot.target, u)
+        foot.handle = b.lerp(foot.target, u)
+        foot.base = a.lerp(b, u).lerp(foot.handle, u)
+    }
+    foot.remaining -= 1
+}
+
+priv fn MultiGait.lift(mut g: MultiGait, i: u64, up: math.Vec3, hit: MultiGaitHit, mut report: MultiGaitReport) {
+    let base = g.rows.foot[i].base
+    let duration = multi_swing_ticks(g.rows.def[i], g.cycle_ticks)
+    let lift_normal = g.rows.foot[i].normal
+    g.rows.foot[i] = MultiFoot {
+        base, handle: base, target: hit.point_world, normal: hit.normal_world
+        lift_axis: up, lift_normal, duration, remaining: duration
+    }
+    report.lift_mask |= gait_bit(i)
+    report.swinging_mask |= gait_bit(i)
+}
+
+@derive(Copy)
+priv struct GaitRequest {
+    priv hit: MultiGaitHit
+    priv urgency: f32
+}
+
+priv fn MultiGait.schedule(mut g: MultiGait, f: GaitFrame, hits: [MultiGaitHits], mut report: MultiGaitReport) {
+    let n = g.leg_count()
+    let requests: [Option<GaitRequest>; 64] = [.None; 64]
+    let active: u64 = 0
+    let pending: u64 = 0
+    let center = f.pos.add(f.up.scale(g.height))
+    let rotation = if g.tick.is_some() && g.normal.dot(f.up) > 0.0 { gait_rotation(f, g.normal) } else { f.rot }
+    for i in 0..n {
+        let bit = gait_bit(i)
+        let def = g.rows.def[i]
+        let hip = center.add(rotation.mul_vec3(def.hip_local))
+        let home = f.pos.add(f.rot.mul_vec3(def.foot_local))
+        let hit = multi_foothold(g, f, i, hip, hits[i])
+        if hit.is_none() { report.miss_mask |= bit }
+        let foot = g.rows.foot[i]
+        if g.tick.is_none() {
+            let start = hit ?? MultiGaitHit { point_world: home, normal_world: f.up }
+            g.rows.foot[i] = MultiFoot {
+                grounded: hit.is_some(), base: start.point_world, normal: start.normal_world, lift_axis: f.up
+            }
+            continue
+        }
+        if foot.remaining > 0 {
+            advance_multi_foot(mut foot, hit, g.cooldown_ticks)
+            if foot.remaining > 0 {
+                report.swinging_mask |= bit
+                active += 1
+            } else if foot.grounded {
+                report.plant_mask |= bit
+            }
+            g.rows.foot[i] = foot
+            continue
+        }
+        if foot.cooldown > 0 { foot.cooldown -= 1 }
+        let .Some(to) = hit else {
+            // Loss of a prospective foothold does not drag the current plant.
+            // After a failed landing, ease an unsupported leg back under its hip.
+            if !foot.grounded {
+                let recovery = 1.0 - fast_negexp(14.0 / g.config.tick_hz.to_f32())
+                foot.base = foot.base.lerp(home, recovery)
+                foot.normal = foot.normal.lerp(f.up, recovery).try_normalize() ?? f.up
+            } else if hip.distance(foot.base) > (def.upper_m + def.lower_m) * MAX_REACH {
+                foot.grounded = false
+            }
+            g.rows.foot[i] = foot
+            continue
+        }
+        let reach = def.upper_m + def.lower_m
+        let error = foot.base.distance(to.point_world)
+        if !foot.grounded && error <= 0.0001 * reach {
+            foot.base = to.point_world
+            foot.normal = to.normal_world
+            foot.grounded = true
+            report.plant_mask |= bit
+        }
+        let stretch = hip.distance(foot.base) / reach
+        if stretch > 0.94 && error > 0.0001 * reach {
+            // Emergency steps bypass cooldown, masks and concurrency. Resolve
+            // them before any normal requests, regardless of index.
+            report.emergency_mask |= bit
+            g.lift(i, f.up, to, mut report)
+            active += 1
+            continue
+        }
+        let offset = foot.base.sub(home)
+        let drift = offset.sub(f.up.scale(offset.dot(f.up))).length()
+        let due = g.cycle_tick == multi_lift_tick(def, g.cycle_ticks)
+        foot.queued = !foot.grounded || (error > g.config.deadzone_m && (foot.queued || due || drift > g.config.trigger_m))
+        if foot.queued {
+            pending |= bit
+            if foot.cooldown == 0 {
+                requests[i] = .Some(GaitRequest { hit: to, urgency: error / reach + stretch })
+            }
+        }
+        g.rows.foot[i] = foot
+    }
+    if pending == 0 { return }
+    // A leg dangling over a gap consumes support just like a leg in flight.
+    // Reaching down with that leg costs no additional point of support.
+    let supports: u64 = 0
+    for i in 0..n {
+        if g.rows.foot[i].grounded { supports += 1 }
+    }
+    let minimum = n - g.config.max_swingers
+    // Highest urgency first, lowest index on exact ties. A successful lift
+    // immediately inhibits incompatible requests in this same tick.
+    while pending != 0 && active < g.config.max_swingers {
+        let best = n
+        let score: f32 = -1.0
+        for i in 0..n {
+            let .Some(r) = requests[i] else { continue }
+            if supports <= minimum && g.rows.foot[i].grounded { continue }
+            if r.urgency > score && (report.swinging_mask & g.rows.def[i].lockout_mask) == 0 {
+                best = i
+                score = r.urgency
+            }
+        }
+        if best == n { break }
+        let .Some(chosen) = requests[best] else { break }
+        if g.rows.foot[best].grounded { supports -= 1 }
+        g.lift(best, f.up, chosen.hit, mut report)
+        requests[best] = .None
+        pending &= ~gait_bit(best)
+        active += 1
+    }
+    report.blocked_mask = pending
+}
+
+priv fn gait_rotation(f: GaitFrame, normal: math.Vec3) -> math.Quat {
+    let heading = f.rot.mul_vec3(math.Vec3.Z)
+    let side = normal.cross(heading).try_normalize() ??
+        (perpendicular_part(f.rot.mul_vec3(math.Vec3.X), normal) ?? any_perpendicular(normal))
+    quat_from_basis(side, normal, side.cross(normal))
+}
+
+priv fn MultiGait.torso(mut g: MultiGait, f: GaitFrame, mut report: MultiGaitReport) {
+    let n = g.leg_count()
+    let count: u64 = 0
+    let sum = math.Vec3.ZERO
+    let normals = math.Vec3.ZERO
+    let area = math.Vec3.ZERO
+    let first = math.Vec3.ZERO
+    let previous = math.Vec3.ZERO
+    let bob: f32 = 0.0
+    // Newell's area vector in perimeter order, measured relative to the root
+    // to avoid cancellation at large world coordinates. Ignore airborne feet.
+    for j in 0..n {
+        let i = if j < (n + 1) / 2 { 2 * j } else { 2 * (n - j) - 1 }
+        let foot = g.rows.foot[i]
+        if foot.remaining > 0 {
+            bob += multi_arc(1.0 - foot.remaining.to_f32() / foot.duration.to_f32())
+        }
+        if !foot.grounded { continue }
+        let p = foot.base.sub(f.pos)
+        if count == 0 { first = p } else { area = area.add(previous.cross(p)) }
+        previous = p
+        sum = sum.add(p)
+        normals = normals.add(foot.normal)
+        count += 1
+    }
+    area = area.add(previous.cross(first))
+    let up = normals.try_normalize() ?? f.up
+    if area.dot(f.up) < 0.0 { area = area.neg() }
+    let ride = g.config.ride_height_m
+    if count >= 3 && area.length() > 1.0e-5 * ride * ride {
+        let fitted = area.normalize_or_zero()
+        if fitted.dot(f.up) > 0.15 {
+            up = fitted.lerp(up, 0.30).try_normalize() ?? f.up
+        }
+    }
+    if up.dot(f.up) < 0.15 { up = f.up }
+    if count > 0 {
+        g.ground_offset = clamp_f32(sum.dot(up) / (count.to_f32() * up.dot(f.up)), -0.6 * ride, 0.6 * ride)
+    } else if g.tick.is_some() && g.normal.dot(f.up) > 0.0 {
+        // During suspension retain the previous support frame.
+        up = g.normal
+    }
+    let height = ride + g.ground_offset + 0.15 * g.config.lift_m * bob / n.to_f32()
+    let dt = 1.0 / g.config.tick_hz.to_f32()
+    if g.tick.is_none() || g.normal.dot(f.up) <= 0.0 {
+        g.normal = up
+        g.height = height
+        g.height_vel = 0.0
+    } else {
+        g.normal = g.normal.lerp(up, 1.0 - fast_negexp(16.0 * dt)).try_normalize() ?? up
+        let (h, v) = step_critically_damped(g.height, g.height_vel, height, 0.0, g.config.height_half_life_s, dt)
+        g.height = h
+        g.height_vel = v
+    }
+    report.torso_world = f.pos.add(f.up.scale(g.height))
+    report.torso_rot = gait_rotation(f, g.normal)
+    report.torso_height_m = g.height
+    report.torso_normal = g.normal
+}
+
+// Position-only form of analytic two-bone IK. Copy an in-range goal directly
+// to the tip so an unchanged stance point stays bit-identical as the hip moves.
+priv fn MultiGait.solve(mut g: MultiGait, i: u64, mut report: MultiGaitReport) {
+    let def = g.rows.def[i]
+    let foot = g.rows.foot[i]
+    let hip = report.torso_world.add(report.torso_rot.mul_vec3(def.hip_local))
+    let t = if foot.remaining > 0 { 1.0 - foot.remaining.to_f32() / foot.duration.to_f32() } else { 0.0 }
+    let goal = if t > 0.0 { foot.base.add(foot.lift_axis.scale(g.config.lift_m * multi_arc(t))) } else { foot.base }
+    let offset = goal.sub(hip)
+    let distance = offset.length()
+    let aim = offset.try_normalize() ?? report.torso_normal.neg()
+    let pole = report.torso_rot.mul_vec3(def.pole_local)
+    let bend = g.rows.pole[i].resolve(aim, pole)
+    let a = def.upper_m
+    let b = def.lower_m
+    let reach = a + b
+    let nearest = (a - b).abs()
+    let aimed = clamp_f32(distance, nearest, std.f32.max(nearest, MAX_REACH * reach))
+    let along = if aimed > 0.0 { (a * a + aimed * aimed - b * b) / (2.0 * aimed) } else { 0.0 }
+    let out = std.f32.sqrt(std.f32.max(0.0, a * a - along * along))
+    let knee = hip.add(aim.scale(along)).add(bend.scale(out))
+    let reachable = distance == aimed
+    let tip = if reachable { goal } else { hip.add(aim.scale(aimed)) }
+    let bit = gait_bit(i)
+    if !reachable {
+        report.unreachable_mask |= bit
+        report.plant_mask &= ~bit
+        g.rows.foot[i].grounded = false
+    } else if foot.grounded {
+        report.contact_mask |= bit
+        report.support_count += 1
+    }
+    let miss = tip.distance(goal)
+    report.max_reach_ratio = std.f32.max(report.max_reach_ratio, distance / reach)
+    report.max_miss_m = std.f32.max(report.max_miss_m, miss)
+    let normal = if foot.remaining > 0 {
+        foot.lift_normal.lerp(foot.normal, sstep01(t)).try_normalize() ?? foot.lift_axis
+    } else { foot.normal }
+    g.rows.pose[i] = MultiLegPose {
+        hip_world: hip, knee_world: knee, tip_world: tip, normal_world: normal
+        planted: foot.grounded && reachable, swing_t: t, reach_ratio: distance / reach, miss_m: miss
+    }
+}
+
+priv fn MultiGait.advance(mut g: MultiGait, f: GaitFrame, tick: u64, hits: [MultiGaitHits]) -> MultiGaitReport {
+    g.cycle_ticks = f.cycle_ticks
+    let report = MultiGaitReport { advanced: true, tick, cycle_ticks: f.cycle_ticks }
+    g.schedule(f, hits, mut report)
+    g.torso(f, mut report)
+    for i in 0..g.leg_count() { g.solve(i, mut report) }
+    if g.tick.is_some() {
+        g.cycle_tick = (g.cycle_tick + 1) % g.cycle_ticks
+    }
+    g.tick = .Some(tick)
+    report
+}
+
+/// One triplet per leg, in leg index order. A miss is an empty triplet.
+/// Invalid frames and wrong slice lengths are rejected without mutating state.
+@budget(max_heap_allocs: 0)
+pub fn MultiGait.step(mut g: MultiGait, input: MultiGaitInput, hits: [MultiGaitHits]) -> MultiGaitReport {
+    if hits.len != g.leg_count() { return MultiGaitReport {} }
+    let .Some(f) = multi_frame(g, input) else { return MultiGaitReport {} }
+    g.advance(f, input.tick, hits)
+}
+
+/// Convenience for a single infinite plane. Its point and outward normal
+/// default to the world floor. The controller never integrates root motion.
+@budget(max_heap_allocs: 0)
+pub fn MultiGait.step_plane(
+    mut g: MultiGait, input: MultiGaitInput, point: math.Vec3 = math.Vec3.ZERO, normal: math.Vec3 = math.Vec3.Y
+) -> MultiGaitReport {
+    let .Some(f) = multi_frame(g, input) else { return MultiGaitReport {} }
+    let hits: [MultiGaitHits; 64] = [MultiGaitHits {}; 64]
+    for i in 0..g.leg_count() { hits[i] = multi_probes(g, f, i).on_plane(point, normal) }
+    g.advance(f, input.tick, hits[0..g.leg_count()])
+}
