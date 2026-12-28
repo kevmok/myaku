@@ -1,0 +1,186 @@
+// Phase remapping uses the authored ledger markers directly. Never compare joint
+// indices across clips or let cues/hit windows become gait landmarks.
+namespace myaku_motion
+
+@derive(Copy, Eq, Show)
+pub enum SyncMarkers {
+    /// Stable across gaits whose duty factors straddle 50% (walk vs run).
+    Plants
+    /// Also match lift times when the clips have the same contact order.
+    Contacts
+}
+
+priv const NO_LANDMARK: u16 = 65535
+
+priv fn landmark_id(marker: ClipMarker, markers: SyncMarkers) -> u16 {
+    if !marker.phase.is_finite() || marker.phase < 0.0 || marker.phase > 1.0 {
+        return NO_LANDMARK
+    }
+    match marker.kind {
+        .FootPlant { foot_id, .. } => foot_id.to_u16()
+        .FootLift { foot_id, .. } if markers == .Contacts => 256 + foot_id.to_u16()
+        _ => NO_LANDMARK
+    }
+}
+
+priv fn phase_distance(start: f32, end: f32) -> f32 {
+    if end >= start { end - start } else { (1.0 - start) + end }
+}
+
+@derive(Copy)
+priv struct MarkerWindow {
+    priv first: u16 = NO_LANDMARK
+    priv last: u16 = NO_LANDMARK
+    priv before: f32 = 2.0
+    priv after: f32 = 2.0
+}
+
+/// Marker lists can be unsorted. At a shared timestamp choose a plant before
+/// a lift and break ties by foot id, independent of authoring/storage order.
+priv fn marker_window(clip: AnimClip, phase: f32, markers: SyncMarkers) -> MarkerWindow {
+    let window = MarkerWindow {}
+    for m in clip.markers {
+        let id = landmark_id(m, markers)
+        if id == NO_LANDMARK {
+            continue
+        }
+        let at = if m.phase == 1.0 { 0.0 } else { m.phase }
+        let before = phase_distance(at, phase)
+        let after = if at == phase { 1.0 } else { phase_distance(phase, at) }
+        if before < window.before || (before == window.before && id < window.first) {
+            window.first = id
+            window.before = before
+        }
+        if after < window.after || (after == window.after && id < window.last) {
+            window.last = id
+            window.after = after
+        }
+    }
+    window
+}
+
+/// A repeated id at another phase cannot identify one interval unambiguously.
+/// Duplicate records at the same timestamp are harmless.
+priv fn unique_pair_start(clip: AnimClip, pair: MarkerWindow, markers: SyncMarkers) -> f32 {
+    let first: f32 = -1.0
+    let last: f32 = -1.0
+    for m in clip.markers {
+        let id = landmark_id(m, markers)
+        let at = if m.phase == 1.0 { 0.0 } else { m.phase }
+        if id == pair.first {
+            if first >= 0.0 && first != at { return -1.0 }
+            first = at
+        }
+        if id == pair.last {
+            if last >= 0.0 && last != at { return -1.0 }
+            last = at
+        }
+    }
+    if last < 0.0 { -1.0 } else { first }
+}
+
+/// Matches the fraction between consecutive semantic landmarks, including
+/// across the loop seam. Missing or ambiguous pairs preserve normalized phase.
+@budget(max_heap_allocs: 0)
+pub fn marker_sync_phase(leader: AnimClip, follower: AnimClip, phase: f32, markers: SyncMarkers = .Plants) -> f32 {
+    let p = normalize_entry_phase(phase, true)
+    let src = marker_window(leader, p, markers)
+    if src.first == NO_LANDMARK || unique_pair_start(leader, src, markers) < 0.0 {
+        return p
+    }
+    let first = unique_pair_start(follower, src, markers)
+    if first < 0.0 {
+        return p
+    }
+    let dst = marker_window(follower, first, markers)
+    if dst.first != src.first || dst.last != src.last {
+        return p
+    }
+    let fraction = src.before / (src.before + src.after)
+    normalize_entry_phase(first + fraction * dst.after, true)
+}
+
+/// A blend space elects one clock and one source of event spans. Followers
+/// have no independent clocks to drift or duplicate the leader's footfalls.
+@derive(Copy, Eq)
+pub struct SyncGroup {
+    pub leader: Option<u64> = .None
+    pub markers: SyncMarkers = .Plants
+    pub clock: SyncPhase
+}
+
+pub fn SyncGroup.new(markers: SyncMarkers = .Plants) -> SyncGroup {
+    SyncGroup { markers, clock: SyncPhase.new() }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SyncGroup.phase_for(group: SyncGroup, clips: [AnimClip], clip_index: u64) -> f32 {
+    let p = group.clock.value()
+    if group.leader is .Some(id) && id < clips.len && clip_index < clips.len && id != clip_index {
+        return marker_sync_phase(clips[id], clips[clip_index], p, group.markers)
+    }
+    p
+}
+
+/// Highest positive weight leads, lower clip index wins ties. Rebase before
+/// advancing a new leader so voting changes cannot jump to the opposite foot.
+/// Use the returned span with collect_phase_events_unwrapped on the leader.
+@budget(max_heap_allocs: 0)
+pub fn SyncGroup.advance(mut group: SyncGroup, clips: [AnimClip], weights: BlendWeights, dt_s: f32) -> PhaseSpan {
+    let best: u64 = clips.len
+    let weight: f32 = 0.0
+    for i in 0..std.num.min(weights.count, 4) {
+        let id = weights.clips[i]
+        let w = weights.weights[i]
+        if id >= clips.len || !w.is_finite() || w <= 0.0 || !(clips[id].duration_s > 0.0) {
+            continue
+        }
+        if w > weight || (w == weight && id < best) {
+            best = id
+            weight = w
+        }
+    }
+    if best == clips.len {
+        group.leader = .None
+        return group.clock.advance(0.0, 0.0)
+    }
+    if group.leader != .Some(best) {
+        let p = group.phase_for(clips, best)
+        group.clock.fraction = (p.to_f64() * PHASE_ONE).to_u32()
+        // SyncPhase exposes only the top 24 bits. A handoff exactly on a
+        // contact such as 0.2 can truncate to just before it and fire it
+        // twice. Keep that contact on the consumed side of the span.
+        if group.clock.value() < p && marker_window(clips[best], p, group.markers).before == 0.0 {
+            group.clock.fraction = (group.clock.fraction & 0xFFFF_FF00) + 256
+        }
+        group.clock.started = group.clock.started || p > 0.0
+        group.leader = .Some(best)
+    }
+    group.clock.advance(dt_s, clips[best].duration_s)
+}
+
+/// Accepts weights from either BlendSpace1D or BlendSpace2D.
+@budget(max_heap_allocs: 0)
+pub fn SyncGroup.sample(
+    group: SyncGroup,
+    skel: Skeleton,
+    clips: [AnimClip],
+    weights: BlendWeights,
+    mut anchor: LocalPose,
+    mut scratch: LocalPose,
+    mut out: LocalPose
+) {
+    let phases: [f32; 4] = [0.0; 4]
+    for i in 0..std.num.min(weights.count, 4) {
+        phases[i] = group.phase_for(clips, weights.clips[i])
+    }
+    blend_clips_at_phases(skel, clips, weights, phases, mut anchor, mut scratch, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SyncGroup.state_hash(group: SyncGroup) -> u64 {
+    let h = hash_u64(FNV_OFFSET_BASIS, group.leader ?? std.u64.MAX)
+    h = hash_bool(h, group.markers == .Contacts)
+    h = hash_u32(h, group.clock.fraction)
+    hash_bool(hash_u64(h, group.clock.cycles), group.clock.started)
+}

@@ -402,6 +402,11 @@ pub fn locomotion_bindings_from_clips(clip_indices: [u64; 10]) -> Vec<MotionStat
 @derive(Copy, Eq)
 pub struct LocomotionInput {
     pub speed: f32 = 0.0
+    /// Clip warping uses local XZ directions. Magnitude is supplied by speed.
+    pub move_dir_local: math.Vec3 = math.Vec3.Z
+    pub clip_dir_local: math.Vec3 = math.Vec3.Z
+    /// Default is accumulate at rest, hold on start, blend out in motion.
+    pub yaw_mode: Option<RootYawMode> = .None
     pub input_mag: f32 = 0.0
     pub turn_angle_rad: f32 = 0.0
     pub vertical_vel: f32 = 0.0
@@ -444,6 +449,12 @@ pub struct LocomotionRuntime {
     pub gait_mood: GaitMood
     pub ik: SlopeFootIkState
     pub backend: LocomotionBackend
+    /// Optional baked-clip stages. Procedural backends never advance them.
+    pub stack: AnimStack = empty_anim_stack()
+    pub marker_sync: Option<SyncMarkers> = .None
+    pub warp: LocomotionWarp = LocomotionWarp {}
+    /// Alternating half-cycle contacts for unmarked biped walk/run clips.
+    pub fallback_contacts: bool = false
     pub current_pose: LocalPose
     pub previous_pose: LocalPose
     pub solved_pose: LocalPose
@@ -456,6 +467,17 @@ pub struct LocomotionRuntime {
     pub tick: u64
 }
 
+/// One-time setup for an existing hybrid runtime. Stack, sync and warp may
+/// also be configured independently. The base transition history stays raw.
+pub fn LocomotionRuntime.enable_clip_stack(
+    mut rt: LocomotionRuntime, skel: Skeleton, slots: u64 = 3,
+    config: LocomotionWarpConfig = LocomotionWarpConfig {}
+) {
+    rt.stack = AnimStack.new(skel, slots)
+    rt.marker_sync = .Some(.Plants)
+    rt.warp = LocomotionWarp { enabled: true, config }
+}
+
 pub fn LocomotionRuntime.new(
     loco: LocomotionFsm,
     skel: Skeleton,
@@ -463,13 +485,26 @@ pub fn LocomotionRuntime.new(
     backend: LocomotionBackend,
     journal_capacity: u64 = 32
 ) -> LocomotionRuntime {
+    let map = BipedJointMap.from_skeleton(skel)
+    build_locomotion_runtime(loco, skel, move bindings, backend, map, GaitStyle {}, 0, journal_capacity)
+}
+
+priv fn build_locomotion_runtime(
+    loco: LocomotionFsm,
+    skel: Skeleton,
+    move bindings: Vec<MotionStateBinding>,
+    backend: LocomotionBackend,
+    map: BipedJointMap,
+    style: GaitStyle,
+    entity_seed: u64,
+    journal_capacity: u64
+) -> LocomotionRuntime {
     let m = MotionMachine.new(LocomotionLeaf.Idle.to_motion_state(), move bindings)
     m.prepare_buffers(skel)
-    let map = BipedJointMap.from_skeleton(skel)
     LocomotionRuntime {
         fsm: myaku_fsm.Machine.new(loco.def, 6)
         machine: move m
-        gait: GaitController.new(skel, map, GaitStyle {}, 0)
+        gait: GaitController.new(skel, map, style, entity_seed)
         gait_mood: .Natural
         ik: SlopeFootIkState.new(skel)
         backend
@@ -495,31 +530,16 @@ pub fn LocomotionRuntime.with_procedural_gait(
     entity_seed: u64,
     journal_capacity: u64 = 32
 ) -> LocomotionRuntime {
-    let m = MotionMachine.new(LocomotionLeaf.Idle.to_motion_state(), [])
-    m.prepare_buffers(skel)
-    LocomotionRuntime {
-        fsm: myaku_fsm.Machine.new(loco.def, 6)
-        machine: move m
-        gait: GaitController.new(skel, map, style, entity_seed)
-        gait_mood: .Natural
-        ik: SlopeFootIkState.new(skel)
-        backend: .ProceduralGait
-        current_pose: LocalPose.from_skeleton(skel)
-        previous_pose: LocalPose.from_skeleton(skel)
-        solved_pose: LocalPose.from_skeleton(skel)
-        scratch_a: LocalPose.from_skeleton(skel)
-        scratch_b: LocalPose.from_skeleton(skel)
-        events: Vec.with_capacity<myaku_fsm.FsmEvent>(32)
-        journal: myaku_fsm.TransitionJournal.with_capacity(journal_capacity)
-        prev_left_planted: true
-        prev_right_planted: true
-        tick: 0
-    }
+    build_locomotion_runtime(loco, skel, [], .ProceduralGait, map, style, entity_seed, journal_capacity)
 }
 
 /// Switches between `.BakedClips`, `.ProceduralGait`, and `.ProceduralExternal` in one call.
 @budget(max_heap_allocs: 0)
 pub fn LocomotionRuntime.set_backend(mut rt: LocomotionRuntime, backend: LocomotionBackend) {
+    if rt.backend != backend && rt.warp.enabled {
+        rt.warp.reset()
+        rt.ik.reset()
+    }
     rt.backend = backend
 }
 
@@ -610,6 +630,10 @@ pub fn LocomotionRuntime.clone_checkpoint(rt: LocomotionRuntime) -> LocomotionRu
             palette: rt.ik.palette.clone_palette()
         }
         backend: rt.backend
+        stack: rt.stack.clone_checkpoint()
+        marker_sync: rt.marker_sync
+        warp: rt.warp
+        fallback_contacts: rt.fallback_contacts
         current_pose: rt.current_pose.clone_pose()
         previous_pose: rt.previous_pose.clone_pose()
         solved_pose: rt.solved_pose.clone_pose()
@@ -668,24 +692,158 @@ priv fn phase_guard_mask(
     mask
 }
 
-/// Combined deterministic FNV-1a hash covering FSM configuration, backend, MotionMachine
-/// layer/blend state, `GaitController` state (when `.ProceduralGait` is active), and
-/// `SlopeFootIkState` anchors for bit-exact rollback verification.
-@budget(max_heap_allocs: 0)
-pub fn LocomotionRuntime.state_hash(rt: LocomotionRuntime, loco: LocomotionFsm) -> u64 {
+priv fn LocomotionRuntime.clip_hash(rt: LocomotionRuntime) -> u64 {
+    let h = rt.machine.state_hash()
+    if rt.stack.capacity() == 0 && rt.marker_sync.is_none() && !rt.warp.enabled && !rt.fallback_contacts {
+        return h
+    }
+    h = hash_u64(h, rt.stack.state_hash())
+    h = hash_u64(h, rt.warp.state_hash())
+    h = hash_bool(hash_bool(h, rt.marker_sync.is_some()), rt.marker_sync == .Some(.Contacts))
+    h = hash_bool(h, rt.fallback_contacts)
+    h = hash_bool(hash_bool(h, rt.prev_left_planted), rt.prev_right_planted)
+    // The next interrupted base transition needs both pre-layer poses.
+    hash_pose(hash_pose(h, rt.previous_pose), rt.current_pose)
+}
+
+priv fn LocomotionRuntime.combined_hash(rt: LocomotionRuntime, fsm_hash: u64, clip_hash: u64, gait_hash: u64) -> u64 {
     let backend_tag: u64 = match rt.backend {
         .BakedClips => 0
         .ProceduralGait => 1
         .ProceduralExternal => 2
     }
-    let h = myaku_fsm.fnv_u64(myaku_fsm.FNV_OFFSET_BASIS, rt.fsm.state_hash(loco.def.states.len()))
+    let h = myaku_fsm.fnv_u64(myaku_fsm.FNV_OFFSET_BASIS, fsm_hash)
     h = myaku_fsm.fnv_u64(h, backend_tag)
-    h = myaku_fsm.fnv_u64(h, rt.machine.state_hash())
+    h = myaku_fsm.fnv_u64(h, clip_hash)
     if rt.backend == .ProceduralGait {
-        h = myaku_fsm.fnv_u64(h, rt.gait.state_hash())
+        h = myaku_fsm.fnv_u64(h, gait_hash)
     }
     h = myaku_fsm.fnv_u64(h, rt.ik.state_hash())
     myaku_fsm.fnv_u64(h, rt.tick)
+}
+
+/// Hash the FSM, active and suspended players, optional layer/warp history and
+/// foot anchors. The unconfigured player retains its original hash format.
+@budget(max_heap_allocs: 0)
+pub fn LocomotionRuntime.state_hash(rt: LocomotionRuntime, loco: LocomotionFsm) -> u64 {
+    let gait_hash = if rt.backend == .ProceduralGait { rt.gait.state_hash() } else { 0 }
+    rt.combined_hash(rt.fsm.state_hash(loco.def.states.len()), rt.clip_hash(), gait_hash)
+}
+
+priv fn clip_plants(rt: LocomotionRuntime, cfg: LocomotionConfig, clips: [AnimClip], leaf: LocomotionLeaf) -> (bool, bool) {
+    if leaf == .Idle {
+        return (true, true)
+    }
+    let id = rt.machine.active_layer.clip_index
+    if id >= clips.len {
+        return (leaf == .Stop, leaf == .Stop)
+    }
+    if leaf == .Jump || leaf == .Fall {
+        return (false, false)
+    }
+    let clip = clips[id]
+    let p = rt.machine.phase
+    if rt.fallback_contacts {
+        let authored = for marker in clip.markers {
+            if marker.kind is .FootPlant { .. } || marker.kind is .FootLift { .. } {
+                break true
+            }
+        } else { false }
+        if !authored {
+            if leaf == .Stop || leaf == .Land {
+                return (true, true)
+            }
+            let stance: f32 = if leaf == .JogRun || leaf == .Sprint { 0.34 } else { 0.45 }
+            return (p < stance, p >= 0.5 && p < 0.5 + stance)
+        }
+    }
+    (foot_planted_at_phase(clip, cfg.foot_id_left, p), foot_planted_at_phase(clip, cfg.foot_id_right, p))
+}
+
+priv fn directional_cycle(
+    rt: LocomotionRuntime, clips: [AnimClip], leaf: LocomotionLeaf, input: LocomotionInput
+) -> (Option<u64>, math.Vec3) {
+    let fallback: (Option<u64>, math.Vec3) = (.None, input.clip_dir_local)
+    if !rt.warp.enabled {
+        return fallback
+    }
+    let cfg = rt.warp.config
+    let bank: Option<CardinalClips> = match leaf {
+        .Walk | .Start => cfg.walk_clips
+        .JogRun => cfg.run_clips
+        .Sprint => cfg.sprint_clips
+        _ => .None
+    }
+    let .Some(cycles) = bank else { return fallback }
+    let .Some(bound) = find_binding(rt.machine.bindings, leaf.to_motion_state()) else { return fallback }
+    if leaf == .Start {
+        // A dedicated start always wins over a cycle. Once started, let the
+        // non-looping segment finish before voting for another direction.
+        let .Some(walk) = find_binding(rt.machine.bindings, .Walk) else { return fallback }
+        if bound.clip_index != walk.clip_index || rt.machine.current_state == bound.state {
+            return fallback
+        }
+    }
+    let (id, axis) = cycles.pick(input.move_dir_local, .Some(rt.machine.active_layer.clip_index))
+    if id >= clips.len || !(clips[id].duration_s > 0.0) {
+        return (.Some(bound.clip_index), input.clip_dir_local)
+    }
+    (.Some(id), axis)
+}
+
+priv fn clip_entry_phase(rt: LocomotionRuntime, clips: [AnimClip], next: LocomotionLeaf, selected: Option<u64>) -> f32 {
+    let p = rt.machine.phase
+    let from = rt.machine.active_layer.clip_index
+    if rt.marker_sync is .Some(policy) && from < clips.len {
+        if find_binding(rt.machine.bindings, next.to_motion_state()) is .Some(binding) {
+            let id = selected ?? binding.clip_index
+            if id < clips.len && id != from {
+                return marker_sync_phase(clips[from], clips[id], p, policy)
+            }
+        }
+    }
+    p
+}
+
+/// At rest the ankle is below the hip, not a full half-stride ahead. If a
+/// cycle doubles as a start, enter midway through the first stance so that
+/// the initial lock can release before the controller outruns leg reach.
+/// A dedicated Start animation always plays from its authored beginning.
+priv fn first_stride_phase(
+    rt: LocomotionRuntime, clips: [AnimClip], prev: LocomotionLeaf, next: LocomotionLeaf, selected: Option<u64>
+) -> f32 {
+    if !rt.warp.enabled || (prev != .Idle && prev != .Stop) || (next != .Start && next != .Walk) {
+        return 0.0
+    }
+    let .Some(walk) = find_binding(rt.machine.bindings, .Walk) else { return 0.0 }
+    let .Some(entry) = find_binding(rt.machine.bindings, next.to_motion_state()) else { return 0.0 }
+    let id = selected ?? walk.clip_index
+    if walk.clip_index != entry.clip_index || id >= clips.len {
+        return 0.0
+    }
+    let clip = clips[id]
+    let first: f32 = 2.0
+    let foot: u8 = 0
+    for m in clip.markers {
+        if m.kind is .FootPlant { foot_id, .. } && m.phase >= 0.0 && m.phase < 1.0 &&
+            (m.phase < first || (m.phase == first && foot_id < foot)) {
+            first = m.phase
+            foot = foot_id
+        }
+    }
+    if first > 1.0 {
+        return if rt.fallback_contacts { 0.225 } else { 0.0 }
+    }
+    let stance: f32 = 1.0
+    for m in clip.markers {
+        if m.kind is .FootLift { foot_id, .. } && foot_id == foot && m.phase >= 0.0 && m.phase <= 1.0 {
+            let span = phase_distance(first, m.phase)
+            if span > 0.0 {
+                stance = std.f32.min(stance, span)
+            }
+        }
+    }
+    if stance < 1.0 { normalize_entry_phase(first + stance * 0.5, true) } else { 0.0 }
 }
 
 /// Executes one deterministic zero-allocation tick:
@@ -693,7 +851,7 @@ pub fn LocomotionRuntime.state_hash(rt: LocomotionRuntime, loco: LocomotionFsm) 
 /// 2. Steps `myaku_fsm.Machine` (with `Forced` jump/fall/land interrupts & anti-chatter dwell).
 /// 3. In `.BakedClips` mode, triggers phase-synced `MotionMachine.transition_synced_scratch`,
 ///    advances & evaluates into `current_pose` (keeping pre-IK history for `.DeadBlend`),
-///    and applies support-aware `SlopeFootIkState`.
+///    composes optional layers and warps, then applies support-aware `SlopeFootIkState`.
 ///    In `.ProceduralGait` mode, drives `GaitController.step` directly and feeds its pose +
 ///    `preserve_rocker_pivots: true` intent through `SlopeFootIkState.apply`.
 /// 4. Returns combined rollback `state_hash` and diagnostics.
@@ -719,15 +877,10 @@ pub fn LocomotionRuntime.step(
             active_left = rt.gait.rockers[0].planted
             active_right = rt.gait.rockers[1].planted
         }
-    } else if rt.machine.active_layer.clip_index < clips.len {
-        let clip = clips[rt.machine.active_layer.clip_index]
-        if prev_leaf == .Jump || prev_leaf == .Fall {
-            active_left = false
-            active_right = false
-        } else if prev_leaf != .Idle {
-            active_left = foot_planted_at_phase(clip, loco.config.foot_id_left, rt.machine.phase)
-            active_right = foot_planted_at_phase(clip, loco.config.foot_id_right, rt.machine.phase)
-        }
+    } else {
+        let (left, right) = clip_plants(rt, loco.config, clips, prev_leaf)
+        active_left = left
+        active_right = right
     }
 
     let pivot_req = input.pivot_pressed || input.turn_angle_rad.abs() >= loco.config.pivot_angle_rad
@@ -808,10 +961,16 @@ pub fn LocomotionRuntime.step(
 
     if rt.backend == .BakedClips {
         let dt = if input.dt_s.is_finite() && input.dt_s > 0.0 { input.dt_s } else { 0.0 }
-        if transitioned {
+        let (selected, clip_dir) = directional_cycle(rt, clips, next_leaf, input)
+        let switch_cycle = selected.is_some() && selected != .Some(rt.machine.active_layer.clip_index)
+        if transitioned || switch_cycle || (rt.warp.enabled && rt.machine.current_state != next_leaf.to_motion_state()) {
             phase_synced = locomotion_should_phase_sync(prev_leaf, next_leaf)
-            entry_phase = if phase_synced { rt.machine.phase } else { 0.0 }
-            let _ = rt.machine.transition_synced_scratch(
+            entry_phase = if phase_synced {
+                clip_entry_phase(rt, clips, next_leaf, selected)
+            } else { first_stride_phase(rt, clips, prev_leaf, next_leaf, selected) }
+            let continuing = phase_synced && rt.marker_sync.is_some() && !rt.machine.just_started
+            let _ = transition_with_phase_prepared(
+                mut rt.machine
                 next_leaf.to_motion_state()
                 entry_phase
                 loco.config.transition_duration_s
@@ -823,34 +982,41 @@ pub fn LocomotionRuntime.step(
                 dt
                 mut rt.scratch_a
                 mut rt.scratch_b
+                selected
             )
+            // A mapped zero is the contact just consumed on the previous
+            // cycle, even though the destination clip is starting at zero.
+            if continuing {
+                rt.machine.just_started = false
+            }
         }
-        rt.machine.set_speed(playback_rate_for(next_leaf, input.speed, loco.config))
+        let rate = if rt.warp.enabled {
+            let warp_input = LocomotionInput { clip_dir_local: clip_dir, ..input }
+            advance_locomotion_warp(mut rt.warp, warp_input, next_leaf, loco.config, rt.machine.active_layer.speed, active_left && active_right)
+        } else { playback_rate_for(next_leaf, input.speed, loco.config) }
+        rt.machine.set_speed(rate)
         copy_pose(rt.current_pose, mut rt.previous_pose)
         rt.machine.advance(clips, dt)
         rt.machine.evaluate(skel, clips, mut rt.scratch_a, mut rt.scratch_b, mut rt.current_pose)
         copy_pose(rt.current_pose, mut rt.solved_pose)
 
-        let post_left = next_leaf == .Idle || next_leaf == .Stop
-        let post_right = post_left
-        if rt.machine.active_layer.clip_index < clips.len {
-            let clip = clips[rt.machine.active_layer.clip_index]
-            if next_leaf == .Jump || next_leaf == .Fall {
-                post_left = false
-                post_right = false
-            } else if next_leaf != .Idle {
-                post_left = foot_planted_at_phase(clip, loco.config.foot_id_left, rt.machine.phase)
-                post_right = foot_planted_at_phase(clip, loco.config.foot_id_right, rt.machine.phase)
-            }
-        }
+        let (post_left, post_right) = clip_plants(rt, loco.config, clips, next_leaf)
         intent = FootPlantIntent {
             left: post_left
             right: post_right
             use_intent_only: loco.config.use_marker_intent_only
         }
+        if rt.warp.enabled && rt.warp.config.strip_root_joint is .Some(joint) {
+            strip_root_motion(mut rt.solved_pose, joint.to_u64(), .Planar)
+        }
+        rt.stack.step(skel, clips, dt, mut rt.solved_pose, .Some(rt.machine.active_layer))
+        let solve_config = if rt.warp.enabled {
+            apply_body_warp(rt.warp, skel, ik_config, rt.gait.map.spine, input, intent, mut rt.ik, mut rt.solved_pose)
+        } else { ik_config }
         if loco.config.enable_foot_ik {
+            let stride = if rt.warp.enabled { rt.warp.stride } else { StrideWarp {} }
             ik_report = rt.ik.apply(
-                ik_config
+                solve_config
                 skel
                 input.root_pos
                 input.root_rot
@@ -859,6 +1025,7 @@ pub fn LocomotionRuntime.step(
                 input.right_ground
                 intent
                 dt
+                stride
             )
         }
     } else if rt.backend == .ProceduralGait {
@@ -910,9 +1077,11 @@ pub fn LocomotionRuntime.step(
     rt.tick += 1
 
     let fsm_hash = rt.fsm.state_hash(loco.def.states.len())
-    let motion_hash = if rt.backend == .ProceduralGait { rt.gait.state_hash() } else { rt.machine.state_hash() }
+    let clip_hash = rt.clip_hash()
+    let gait_hash = if rt.backend == .ProceduralGait { rt.gait.state_hash() } else { 0 }
+    let motion_hash = if rt.backend == .ProceduralGait { gait_hash } else { clip_hash }
     let out_phase = if rt.backend == .ProceduralGait { rt.gait.phase.phase } else { rt.machine.phase }
-    let combined_hash = rt.state_hash(loco)
+    let combined_hash = rt.combined_hash(fsm_hash, clip_hash, gait_hash)
     LocomotionStepResult {
         leaf: next_leaf
         prev_leaf

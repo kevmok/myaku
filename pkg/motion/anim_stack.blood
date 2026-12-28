@@ -1,0 +1,391 @@
+// Ordered layers over a caller-supplied base pose. Only the base player owns
+// gameplay root motion, locomotion markers, and the grounding pass.
+namespace myaku_motion
+
+@derive(Copy, Eq)
+pub enum LayerSource {
+    Loop { clip_index: u64 }
+    /// Follows the base player's markers. Only the base fires events.
+    FollowBase { clip_index: u64 }
+    /// Sample the last frame once, then dead blend back to the live lower pose.
+    OneShot { clip_index: u64 }
+    /// Caller supplies weights from a blend space. Change them without a restart.
+    Blend { weights: BlendWeights }
+}
+
+@derive(Copy, Eq)
+pub struct AnimLayer {
+    pub source: LayerSource
+    pub blend: LayerBlend = LayerBlend {}
+    pub markers: SyncMarkers = .Plants
+    pub speed: f32 = 1.0
+    pub fade_in_s: f32 = 0.08
+    pub fade_out_s: f32 = 0.10
+}
+
+/// Pass these values to collect_phase_events_unwrapped using the final palette.
+/// Follower clips never echo footfalls from their leader.
+@derive(Copy, Eq)
+pub struct LayerPlayback {
+    pub clip_index: u64
+    pub span: PhaseSpan
+}
+
+priv struct AnimSlot {
+    priv layer: AnimLayer
+    priv group: SyncGroup
+    priv time_s: f32 = 0.0
+    priv playback: Option<LayerPlayback> = .None
+    priv pending: bool = false
+    priv releasing: bool = false
+    priv initialized: bool = false
+    priv fade_s: f32 = 0.0
+    priv previous_dt: f32 = 0.0
+    priv affected: JointMask = JointMask {}
+    priv previous: LocalPose
+    priv current: LocalPose
+    priv dead: DeadBlendState
+}
+
+/// Fixed slot count. Scratch is shared by layers, but each slot keeps its own
+/// last two composed poses and outgoing ghost for mid-transition interrupts.
+pub struct AnimStack {
+    priv slots: Vec<AnimSlot>
+    priv allowed: JointMask
+    priv sample: LocalPose
+    priv anchor: LocalPose
+    priv scratch: LocalPose
+}
+
+priv fn empty_anim_stack() -> AnimStack {
+    AnimStack {
+        slots: [], allowed: JointMask {}
+        sample: empty_local_pose(), anchor: empty_local_pose(), scratch: empty_local_pose()
+    }
+}
+
+/// By default parentless joints belong to the caller's base player. Standalone
+/// stacks can opt into whole-skeleton blending, including the root.
+pub fn AnimStack.new(skel: Skeleton, capacity: u64, include_root: bool = false) -> AnimStack {
+    if capacity == 0 {
+        return empty_anim_stack()
+    }
+    let allowed = JointMask {}
+    for i in 0..skel.joint_count() {
+        if include_root || skel.parent_of(i) >= 0 {
+            allowed = allowed.union(JointMask.one(i))
+        }
+    }
+    let slots = Vec.with_capacity<AnimSlot>(capacity)
+    for _ in 0..capacity {
+        let dead = DeadBlendState.new(skel.joint_count())
+        dead.include_root = include_root
+        slots.push(AnimSlot {
+            layer: AnimLayer { source: .Loop { clip_index: 0 } }
+            group: SyncGroup.new()
+            previous: LocalPose.from_skeleton(skel)
+            current: LocalPose.from_skeleton(skel)
+            dead: move dead
+        })
+    }
+    AnimStack {
+        slots: move slots, allowed
+        sample: LocalPose.from_skeleton(skel)
+        anchor: LocalPose.from_skeleton(skel)
+        scratch: LocalPose.from_skeleton(skel)
+    }
+}
+
+pub fn AnimStack.capacity(stack: AnimStack) -> u64 {
+    stack.slots.len()
+}
+
+pub fn AnimStack.is_active(stack: AnimStack, slot: u64) -> bool {
+    slot < stack.slots.len() && (stack.slots[slot].pending || stack.slots[slot].initialized)
+}
+
+pub fn AnimStack.in_transition(stack: AnimStack, slot: u64) -> bool {
+    slot < stack.slots.len() && (stack.slots[slot].dead.active || (stack.slots[slot].pending && stack.slots[slot].fade_s > 0.0))
+}
+
+pub fn AnimStack.playback(stack: AnimStack, slot: u64) -> Option<LayerPlayback> {
+    if slot < stack.slots.len() { stack.slots[slot].playback } else { .None }
+}
+
+/// Starts or replaces a slot on the next step. The outgoing clip can be
+/// discarded immediately. Retriggering a one-shot starts it from frame zero.
+@budget(max_heap_allocs: 0)
+pub fn AnimStack.play(mut stack: AnimStack, slot: u64, layer: AnimLayer) -> bool {
+    if slot >= stack.slots.len() || !layer.speed.is_finite() || layer.speed < 0.0 {
+        return false
+    }
+    stack.slots[slot].layer = layer
+    stack.slots[slot].group = SyncGroup.new(layer.markers)
+    stack.slots[slot].time_s = 0.0
+    stack.slots[slot].playback = .None
+    stack.slots[slot].pending = true
+    stack.slots[slot].releasing = false
+    stack.slots[slot].fade_s = positive_time(layer.fade_in_s)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn AnimStack.one_shot(
+    mut stack: AnimStack,
+    slot: u64,
+    clip_index: u64,
+    blend: LayerBlend,
+    fade_in_s: f32 = 0.08,
+    fade_out_s: f32 = 0.10
+) -> bool {
+    stack.play(slot, AnimLayer { source: .OneShot { clip_index }, blend, fade_in_s, fade_out_s })
+}
+
+priv fn AnimSlot.release(mut slot: AnimSlot, fade_s: f32) {
+    slot.playback = .None
+    slot.releasing = true
+    slot.fade_s = positive_time(fade_s)
+    slot.pending = slot.initialized && slot.fade_s > 0.0
+    if !slot.pending {
+        slot.initialized = false
+        slot.dead.active = false
+        slot.affected = JointMask {}
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn AnimStack.stop(mut stack: AnimStack, slot: u64, fade_s: f32 = 0.10) -> bool {
+    if !stack.is_active(slot) || stack.slots[slot].releasing {
+        return false
+    }
+    stack.slots[slot].release(fade_s)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn AnimStack.set_weight(mut stack: AnimStack, slot: u64, weight: f32) -> bool {
+    if !stack.is_active(slot) {
+        return false
+    }
+    stack.slots[slot].layer.blend.weight = clamp01(weight)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn AnimStack.set_weights(mut stack: AnimStack, slot: u64, weights: BlendWeights) -> bool {
+    if stack.is_active(slot) && stack.slots[slot].layer.source is .Blend { .. } {
+        stack.slots[slot].layer.source = .Blend { weights }
+        return true
+    }
+    false
+}
+
+priv fn sample_slot(
+    mut slot: AnimSlot,
+    skel: Skeleton,
+    clips: [AnimClip],
+    dt: f32,
+    base: Option<BlendLayer>,
+    mut sample: LocalPose,
+    mut anchor: LocalPose,
+    mut scratch: LocalPose
+) -> bool {
+    slot.playback = .None
+    let advance = positive_time(dt * slot.layer.speed)
+    match slot.layer.source {
+        .Blend { weights } => {
+            let span = slot.group.advance(clips, weights, advance)
+            let .Some(id) = slot.group.leader else { return false }
+            if id >= clips.len {
+                return false
+            }
+            slot.group.sample(skel, clips, weights, mut anchor, mut scratch, mut sample)
+            slot.playback = .Some(LayerPlayback { clip_index: id, span })
+        }
+        .FollowBase { clip_index } => {
+            let .Some(leader) = base else { return false }
+            if leader.clip_index >= clips.len || clip_index >= clips.len {
+                return false
+            }
+            let from = clips[leader.clip_index]
+            let to = clips[clip_index]
+            let p = from.phase_of(leader.time_s, leader.looping)
+            let phase = marker_sync_phase(from, to, p, slot.layer.markers)
+            to.sample_from_rest(skel, phase * to.duration_s, false, mut sample)
+        }
+        .Loop { clip_index } => {
+            if clip_index >= clips.len {
+                return false
+            }
+            let weights = BlendWeights { count: 1, clips: [clip_index, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] }
+            let span = slot.group.advance(clips, weights, advance)
+            let clip = clips[clip_index]
+            clip.sample_from_rest(skel, span.end_phase * clip.duration_s, false, mut sample)
+            slot.playback = .Some(LayerPlayback { clip_index, span })
+        }
+        .OneShot { clip_index } => {
+            if clip_index >= clips.len {
+                return false
+            }
+            let clip = clips[clip_index]
+            if !slot.pending && slot.time_s >= clip.duration_s {
+                return false
+            }
+            let prev = clip.phase_of(slot.time_s, false)
+            slot.time_s = std.f32.min(slot.time_s + advance, clip.duration_s)
+            let phase = clip.phase_of(slot.time_s, false)
+            let span = PhaseSpan {
+                prev_phase: prev, end_phase: phase, delta_cycles: phase - prev, full_wraps: 0
+                looping: false, include_start: prev == 0.0 && phase > 0.0
+            }
+            clip.sample_from_rest(skel, slot.time_s, false, mut sample)
+            slot.playback = .Some(LayerPlayback { clip_index, span })
+        }
+    }
+    true
+}
+
+priv fn copy_selected(from: LocalPose, mut to: LocalPose, mask: JointMask) {
+    for i in 0..std.num.min(from.joint_count(), to.joint_count()) {
+        if mask.contains(i) {
+            to.set_translation(i, from.get_translation(i))
+            to.set_rotation(i, from.get_rotation(i))
+            to.set_scale(i, from.get_scale(i))
+        }
+    }
+}
+
+priv fn AnimSlot.compose(mut slot: AnimSlot, skel: Skeleton, sample: LocalPose, allowed: JointMask, dt: f32, mut pose: LocalPose) {
+    let mask = if slot.releasing { JointMask {} } else { slot.layer.blend.mask.intersection(allowed) }
+    if !slot.initialized {
+        copy_pose(pose, mut slot.current)
+        copy_pose(pose, mut slot.previous)
+        slot.previous_dt = 0.0
+        slot.initialized = true
+    }
+    if !slot.releasing {
+        apply_masked_pose(skel, mut pose, sample, LayerBlend { mask, ..slot.layer.blend })
+    }
+    let cut = slot.pending && slot.fade_s == 0.0
+    if slot.pending {
+        // Old-only joints must also fade back if an interrupt changes mask.
+        slot.affected = slot.affected.union(mask)
+        if slot.fade_s > 0.0 {
+            slot.dead.begin(slot.previous, slot.current, pose, slot.previous_dt, slot.fade_s)
+        } else {
+            slot.dead.active = false
+        }
+        slot.pending = false
+    }
+    if dt > 0.0 {
+        copy_pose(slot.current, mut slot.previous)
+        slot.previous_dt = dt
+    }
+    // An instantaneous cut has no physical velocity to carry into an
+    // interruption on the very next tick.
+    if cut {
+        slot.previous_dt = 0.0
+    }
+    slot.dead.advance(dt)
+    if slot.dead.active {
+        slot.dead.apply(skel, pose, mut slot.current)
+        copy_selected(slot.current, mut pose, slot.affected)
+        // Keep history of the actual output for a future mask change.
+        copy_pose(pose, mut slot.current)
+    } else {
+        slot.affected = mask
+        slot.initialized = !slot.releasing
+        copy_pose(pose, mut slot.current)
+    }
+}
+
+/// Apply in increasing slot order after base sampling and before any IK.
+/// The caller supplies a fresh base pose each tick. A FollowBase slot needs
+/// the optional active BlendLayer from the base MotionMachine.
+@budget(max_heap_allocs: 0)
+pub fn AnimStack.step(
+    mut stack: AnimStack,
+    skel: Skeleton,
+    clips: [AnimClip],
+    dt_s: f32,
+    mut pose: LocalPose,
+    base: Option<BlendLayer> = .None
+) {
+    let dt = positive_time(dt_s)
+    for slot in mut stack.slots {
+        if !slot.initialized && !slot.pending {
+            continue
+        }
+        if !slot.releasing && !sample_slot(mut slot, skel, clips, dt, base, mut stack.sample, mut stack.anchor, mut stack.scratch) {
+            slot.release(slot.layer.fade_out_s)
+            if !slot.initialized {
+                continue
+            }
+        }
+        slot.compose(skel, stack.sample, stack.allowed, dt, mut pose)
+    }
+}
+
+pub fn AnimStack.clone_checkpoint(stack: AnimStack) -> AnimStack {
+    let slots = Vec.with_capacity<AnimSlot>(stack.slots.len())
+    for slot in stack.slots {
+        slots.push(AnimSlot {
+            layer: slot.layer, group: slot.group, time_s: slot.time_s, playback: slot.playback
+            pending: slot.pending, releasing: slot.releasing, initialized: slot.initialized
+            fade_s: slot.fade_s, previous_dt: slot.previous_dt, affected: slot.affected
+            previous: slot.previous.clone_pose(), current: slot.current.clone_pose()
+            dead: slot.dead.clone_state()
+        })
+    }
+    AnimStack {
+        slots: move slots, allowed: stack.allowed
+        sample: stack.sample.clone_pose(), anchor: stack.anchor.clone_pose(), scratch: stack.scratch.clone_pose()
+    }
+}
+
+priv fn hash_mask(hash: u64, mask: JointMask) -> u64 {
+    hash_u64(hash_u64(hash, mask.lo), mask.hi)
+}
+
+priv fn hash_anim_layer(hash: u64, layer: AnimLayer) -> u64 {
+    let h = hash_mask(hash, layer.blend.mask)
+    h = hash_f32(h, layer.blend.weight)
+    h = hash_u64(h, layer.blend.feather_depth.to_u64())
+    h = hash_bool(hash_bool(h, layer.blend.mode == .Additive), layer.blend.space == .Mesh)
+    h = hash_f32(hash_f32(hash_f32(h, layer.speed), layer.fade_in_s), layer.fade_out_s)
+    match layer.source {
+        .Loop { clip_index } => hash_u64(hash_u32(h, 0), clip_index)
+        .FollowBase { clip_index } => hash_u64(hash_u32(h, 1), clip_index)
+        .OneShot { clip_index } => hash_u64(hash_u32(h, 2), clip_index)
+        .Blend { weights } => {
+            h = hash_u64(hash_u32(h, 3), weights.count)
+            for i in 0..std.num.min(weights.count, 4) {
+                h = hash_f32(hash_u64(h, weights.clips[i]), weights.weights[i])
+            }
+            h
+        }
+    }
+}
+
+/// Includes pending commands, transition history and marker clocks. Inactive
+/// history and the stack's temporary sampling poses cannot affect future ticks.
+@budget(max_heap_allocs: 0)
+pub fn AnimStack.state_hash(stack: AnimStack) -> u64 {
+    let h = hash_mask(hash_u64(FNV_OFFSET_BASIS, stack.slots.len()), stack.allowed)
+    for slot in stack.slots {
+        h = hash_bool(hash_bool(h, slot.initialized), slot.pending)
+        if !slot.initialized && !slot.pending {
+            continue
+        }
+        h = hash_anim_layer(h, slot.layer)
+        h = hash_u64(h, slot.group.state_hash())
+        h = hash_f32(hash_bool(h, slot.releasing), slot.time_s)
+        h = hash_f32(h, slot.fade_s)
+        if slot.initialized {
+            h = hash_mask(hash_f32(h, slot.previous_dt), slot.affected)
+            h = hash_pose(hash_pose(h, slot.previous), slot.current)
+            h = hash_u64(h, slot.dead.state_hash())
+        }
+    }
+    h
+}
