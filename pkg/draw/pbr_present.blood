@@ -1,0 +1,322 @@
+// Ways for an editor to run PbrRenderer3D: picking by object ID, presents that report completion,
+// and a persistent offscreen target whose pixels come back without stalling the frame.
+namespace draw
+
+/// The nearest opaque or masked surface under one pixel. Zero is the background ID and one is far depth.
+@derive(Copy, Eq, Show)
+pub struct PickHit {
+    pub object_id: u32
+    pub depth: f32
+}
+
+/// Draws object IDs at the renderer's own size and reads the pixel at (x, y), counted from the top
+/// left. Pass the camera of the frame the user is looking at. Blocks until the GPU answers, so call it
+/// for a click and not for every frame. Translucent items are skipped. Needs `init_with_diagnostics`.
+pub fn PbrRenderer3D.pick_object(mut r: PbrRenderer3D, camera: Camera3D, items: [PbrItem3D],
+    skinned_items: [PbrSkinnedItem3D], joint_matrices: [math.Mat4], dual_quats: [DualQuatGpu], x: u32, y: u32)
+    -> PickHit needs { Gpu } fails { GpuError } {
+    let .Some(ids) = r.programs.ids else { fail .PipelineCreationFailed }
+    let .Some(masked) = r.programs.masked_ids else { fail .PipelineCreationFailed }
+    let (dev, width, height) = (r.dev, r.width, r.height)
+    if x >= width || y >= height { return PickHit { object_id: 0, depth: 1.0 } }
+    let target = texture(dev, .R32Uint, width, height)?
+    defer Gpu.release_texture(dev, target)
+    let depth = texture(dev, .D32Float, width, height)?
+    defer Gpu.release_texture(dev, depth)
+    let dst = Gpu.create_transfer_buffer(dev, .Download, PICK_STRIDE * 2)?
+    defer Gpu.release_transfer_buffer(dev, dst)
+    let cmd = Gpu.acquire_command_buffer(dev)?
+    let copy = try {
+        prepare_pbr(mut r, cmd, camera, items, skinned_items, joint_matrices, dual_quats, WindParams3D {})?
+        let bg = clear_color(target, color.Rgb { r: 0.0, g: 0.0, b: 0.0 }, 0.0)
+        let pass = Gpu.begin_render_pass(cmd, bg, .Some(kept_depth(depth, .Clear)))?
+        let _ = position_draws(mut r, cmd, pass, .None, true, ids, masked)
+        Gpu.end_render_pass(pass)
+        Gpu.begin_copy_pass(cmd)?
+    } catch {
+        e => {
+            Gpu.cancel_command_buffer(cmd)?
+            fail e
+        }
+    }
+    Gpu.download_from_texture(copy, target, x, y, 1, 1, dst, 0)
+    Gpu.download_from_texture(copy, depth, x, y, 1, 1, dst, PICK_STRIDE)
+    Gpu.end_copy_pass(copy)
+    let bytes = submit_and_read(dev, cmd, dst, PICK_STRIDE * 2)?
+    PickHit {
+        object_id: std.bytes.load_u32_le(bytes, 0)
+        depth: std.f32.from_bits(std.bytes.load_u32_le(bytes, PICK_STRIDE.to_u64()))
+    }
+}
+
+/// Keeps the two one-pixel copies apart by the largest offset alignment a backend asks for.
+priv const PICK_STRIDE: u32 = 512
+
+/// `render_frame` that hands back the fence of the submitted frame. `.None` means the window had no
+/// drawable, so nothing was shown. The caller owns the fence: poll it with `Gpu.query_fence`, then
+/// release it, or give it to `finish_fence`. `acquired` runs once the drawable is here, so that the
+/// caller can tell the wait for the display from the frame's own work.
+pub fn PbrRenderer3D.render_frame_fenced(mut r: PbrRenderer3D, win: WindowHandle, desc: PbrSceneDesc,
+    items: [PbrItem3D], skinned_items: [PbrSkinnedItem3D], joint_matrices: [math.Mat4],
+    additive_particles: [ParticleGpu], alpha_particles: [ParticleGpu], hud_batch: Batch2D, quads: [TextQuad],
+    acquired: () -> ()) -> Option<FenceHandle> needs { Gpu } fails { GpuError } {
+    let cmd = Gpu.acquire_command_buffer(r.dev)?
+    let swap = Gpu.wait_and_acquire_swapchain(cmd, win) catch {
+        e => {
+            Gpu.submit(cmd)?
+            fail e
+        }
+    }
+    acquired()
+    if !swap.valid || swap.width == 0 || swap.height == 0 {
+        Gpu.submit(cmd)?
+        return .None
+    }
+    let recorded = try {
+        r.resize(swap.width, swap.height)?
+        record_pbr(mut r, cmd, swap.texture, desc, items, skinned_items, joint_matrices,
+            additive_particles, alpha_particles, hud_batch, quads)?
+    }
+    let fence = Gpu.submit_and_acquire_fence(cmd)?
+    if recorded is .Err(e) {
+        Gpu.release_fence(r.dev, fence)
+        fail e
+    }
+    r.presented_frames += 1
+    .Some(fence)
+}
+
+/// Waits for a fence from `render_frame_fenced` and releases it.
+pub fn PbrRenderer3D.finish_fence(r: PbrRenderer3D, fence: FenceHandle) needs { Gpu } fails { GpuError } {
+    defer Gpu.release_fence(r.dev, fence)
+    if !Gpu.query_fence(r.dev, fence) { Gpu.wait_for_fence(r.dev, fence)? }
+}
+
+/// One finished offscreen frame, top row first.
+pub struct CompletedColorFrame {
+    pub frame_id: u64
+    pub width: u32
+    pub height: u32
+    pub rgba8: Vec<u8>
+}
+
+@derive(Copy)
+priv struct ColorSlot {
+    transfer: TransferBufferHandle
+    fence: Option<FenceHandle> = .None
+    frame_id: u64 = 0
+    seq: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct ColorRingTelemetry {
+    pub submitted: u64 = 0
+    /// Frames whose pixels were handed out.
+    pub completed: u64 = 0
+    /// Frames not drawn because every slot was still in flight.
+    pub dropped_busy: u64 = 0
+    /// Finished frames skipped because a newer one had finished too.
+    pub superseded: u64 = 0
+    /// Fences `resize` or `destroy` could not wait on.
+    pub wait_failures: u64 = 0
+    /// GPU textures and transfer buffers made so far. It stays level while the size does.
+    pub gpu_allocations: u64 = 0
+}
+
+/// A persistent colour target with READBACK_RING_SLOTS download buffers. Frames draw into the one
+/// target and the GPU runs them in order, so only the downloads need a slot each. After creation it
+/// allocates GPU memory only when it is resized.
+pub struct AsyncColorReadbackRing {
+    pub width: u32
+    pub height: u32
+    pub telemetry: ColorRingTelemetry = ColorRingTelemetry {}
+    priv dev: DeviceHandle
+    priv format: TextureFormat
+    priv target: TextureHandle
+    priv slots: Vec<ColorSlot>
+    priv next_seq: u64 = 1
+    /// The newest frame handed out. An older one that finishes later is dropped.
+    priv delivered: u64 = 0
+}
+
+priv fn color_target(dev: DeviceHandle, format: TextureFormat, width: u32, height: u32) -> TextureHandle
+    needs { Gpu } fails { GpuError } {
+    Gpu.create_texture(dev, TextureDesc {
+        format, width, height, usage_sampler: false, usage_color_target: true, usage_depth_target: false
+    })?
+}
+
+priv fn release_color_slots(dev: DeviceHandle, slots: [ColorSlot]) needs { Gpu } {
+    for s in slots { Gpu.release_transfer_buffer(dev, s.transfer) }
+}
+
+priv fn color_slots(dev: DeviceHandle, size: u32) -> Vec<ColorSlot> needs { Gpu } fails { GpuError } {
+    let slots: Vec<ColorSlot> = []
+    errdefer release_color_slots(dev, slots)
+    for _ in 0..READBACK_RING_SLOTS {
+        slots.push(ColorSlot { transfer: Gpu.create_transfer_buffer(dev, .Download, size)? })
+    }
+    slots
+}
+
+priv fn checked_color_size(width: u32, height: u32) -> u32 fails { GpuError } {
+    if !valid_viewport(width, height) || width.to_u64() * height.to_u64() > std.u32.MAX.to_u64() / 4 {
+        fail .TextureCreationFailed
+    }
+    width * height * 4
+}
+
+/// `format` must be the one the renderer was made with. `.Rgba8Unorm` needs no swizzle on the way back.
+pub fn AsyncColorReadbackRing.create(dev: DeviceHandle, format: TextureFormat, width: u32, height: u32)
+    -> AsyncColorReadbackRing needs { Gpu } fails { GpuError } {
+    let _ = is_bgra(format)?
+    let size = checked_color_size(width, height)?
+    let target = color_target(dev, format, width, height)?
+    errdefer Gpu.release_texture(dev, target)
+    let slots = color_slots(dev, size)?
+    AsyncColorReadbackRing {
+        width, height, dev, format, target, slots: move slots
+        telemetry: ColorRingTelemetry { gpu_allocations: 1 + READBACK_RING_SLOTS }
+    }
+}
+
+/// Waits for frames in flight, drops them, and moves to the new size. On failure the ring keeps the
+/// old size and stays usable.
+pub fn AsyncColorReadbackRing.resize(mut ring: AsyncColorReadbackRing, width: u32, height: u32)
+    needs { Gpu } fails { GpuError } {
+    if width == ring.width && height == ring.height { return }
+    let size = checked_color_size(width, height)?
+    let target = color_target(ring.dev, ring.format, width, height)?
+    errdefer Gpu.release_texture(ring.dev, target)
+    let slots = color_slots(ring.dev, size)?
+    ring.abandon()
+    Gpu.release_texture(ring.dev, ring.target)
+    release_color_slots(ring.dev, ring.slots)
+    ring.target = target
+    ring.slots = move slots
+    ring.width = width
+    ring.height = height
+    ring.telemetry.gpu_allocations += 1 + READBACK_RING_SLOTS
+}
+
+/// Waits for every frame in flight and forgets its pixels.
+priv fn AsyncColorReadbackRing.abandon(mut ring: AsyncColorReadbackRing) needs { Gpu } {
+    for i in 0..ring.slots.len() {
+        if ring.slots[i].fence is .Some(fence) {
+            // A lost device cannot signal. The resources go away either way.
+            let waited = try Gpu.wait_for_fence(ring.dev, fence)
+            if waited.is_err() { ring.telemetry.wait_failures += 1 }
+            Gpu.release_fence(ring.dev, fence)
+            ring.slots[i].fence = .None
+        }
+    }
+}
+
+pub fn AsyncColorReadbackRing.destroy(mut ring: AsyncColorReadbackRing) needs { Gpu } {
+    ring.abandon()
+    release_color_slots(ring.dev, ring.slots)
+    ring.slots.clear()
+    Gpu.release_texture(ring.dev, ring.target)
+}
+
+pub fn AsyncColorReadbackRing.in_flight(ring: AsyncColorReadbackRing) -> u64 {
+    let n: u64 = 0
+    for s in ring.slots { if s.fence.is_some() { n += 1 } }
+    n
+}
+
+priv fn AsyncColorReadbackRing.free_slot(ring: AsyncColorReadbackRing) -> Option<u64> {
+    for i in 0..ring.slots.len() { if ring.slots[i].fence.is_none() { return .Some(i) } }
+    .None
+}
+
+/// The slot of the newest finished frame that is newer than `delivered`. Bit `i` of `finished` is slot `i`.
+@budget(max_heap_allocs: 0)
+priv fn newest_finished(slots: [ColorSlot], finished: u64, delivered: u64) -> Option<u64> {
+    let newest: Option<u64> = .None
+    let best = delivered
+    for i in 0..slots.len() {
+        if finished & (1 << i) == 0 || slots[i].seq <= best { continue }
+        best = slots[i].seq
+        newest = .Some(i)
+    }
+    newest
+}
+
+/// The pixels of the newest frame that has finished, or `.None` when none has since the last call.
+/// Never waits, and never goes back: a frame older than one handed out before is dropped, however late it
+/// finishes.
+pub fn AsyncColorReadbackRing.poll_latest(mut ring: AsyncColorReadbackRing) -> Option<CompletedColorFrame>
+    needs { Gpu } fails { GpuError } {
+    let finished: u64 = 0
+    for i in 0..ring.slots.len() { if ring.slots[i].fence is .Some(fence) { if Gpu.query_fence(ring.dev, fence) { finished |= 1 << i } } }
+    let newest = newest_finished(ring.slots, finished, ring.delivered)
+    for i in 0..ring.slots.len() {
+        if finished & (1 << i) == 0 || newest == .Some(i) { continue }
+        ring.free(i)
+        ring.telemetry.superseded += 1
+    }
+    let .Some(i) = newest else { return .None }
+    ring.delivered = ring.slots[i].seq
+    .Some(ring.read(i)?)
+}
+
+/// Waits for the newest frame in flight and returns its pixels. For stills, not for a live loop.
+pub fn AsyncColorReadbackRing.wait_latest(mut ring: AsyncColorReadbackRing) -> Option<CompletedColorFrame>
+    needs { Gpu } fails { GpuError } {
+    for s in ring.slots {
+        if s.fence is .Some(fence) { Gpu.wait_for_fence(ring.dev, fence)? }
+    }
+    ring.poll_latest()?
+}
+
+priv fn AsyncColorReadbackRing.free(mut ring: AsyncColorReadbackRing, i: u64) needs { Gpu } {
+    if ring.slots[i].fence is .Some(fence) { Gpu.release_fence(ring.dev, fence) }
+    ring.slots[i].fence = .None
+}
+
+priv fn AsyncColorReadbackRing.read(mut ring: AsyncColorReadbackRing, i: u64) -> CompletedColorFrame
+    needs { Gpu } fails { GpuError } {
+    let slot = ring.slots[i]
+    let size = ring.width * ring.height * 4
+    ring.free(i)
+    let rgba8 = Gpu.read_transfer_bytes(ring.dev, slot.transfer, 0, size)?
+    if rgba8.len() != size.to_u64() { fail .TransferFailed }
+    if is_bgra(ring.format)? { swap_red_blue(mut rgba8) }
+    ring.telemetry.completed += 1
+    CompletedColorFrame { frame_id: slot.frame_id, width: ring.width, height: ring.height, rgba8 }
+}
+
+/// Draws a frame, with `hud_batch` and `quads` over it, into the ring's target and queues its
+/// download. Returns false, having drawn nothing, while every slot is in flight; show the last image
+/// again. The renderer takes the ring's size.
+pub fn PbrRenderer3D.render_offscreen(mut r: PbrRenderer3D, mut ring: AsyncColorReadbackRing, frame_id: u64,
+    desc: PbrSceneDesc, items: [PbrItem3D], skinned_items: [PbrSkinnedItem3D], joint_matrices: [math.Mat4],
+    additive_particles: [ParticleGpu], alpha_particles: [ParticleGpu], hud_batch: Batch2D, quads: [TextQuad])
+    -> bool needs { Gpu } fails { GpuError } {
+    if ring.format != r.format { fail .TextureCreationFailed }
+    let .Some(i) = ring.free_slot() else {
+        ring.telemetry.dropped_busy += 1
+        return false
+    }
+    r.resize(ring.width, ring.height)?
+    let cmd = Gpu.acquire_command_buffer(ring.dev)?
+    let copy = try {
+        record_pbr(mut r, cmd, ring.target, desc, items, skinned_items, joint_matrices,
+            additive_particles, alpha_particles, hud_batch, quads)?
+        Gpu.begin_copy_pass(cmd)?
+    } catch {
+        e => {
+            Gpu.cancel_command_buffer(cmd)?
+            fail e
+        }
+    }
+    Gpu.download_from_texture(copy, ring.target, 0, 0, ring.width, ring.height, ring.slots[i].transfer, 0)
+    Gpu.end_copy_pass(copy)
+    let fence = Gpu.submit_and_acquire_fence(cmd)?
+    ring.slots[i] = ColorSlot { transfer: ring.slots[i].transfer, fence: .Some(fence), frame_id, seq: ring.next_seq }
+    ring.next_seq += 1
+    ring.telemetry.submitted += 1
+    r.presented_frames += 1
+    true
+}

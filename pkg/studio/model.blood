@@ -1,0 +1,412 @@
+// A `.glb` as the Workbench needs it: every CPU copy kept, so that a reload can upload the old and the
+// new model side by side and an overlay can follow the pose without reading the GPU back.
+namespace studio
+
+/// Edges past this many are not drawn. The UI says so.
+pub const WIREFRAME_EDGE_CAP: u64 = 20000
+/// How far above its rest height a foot joint may be and still count as down.
+pub const FOOT_CONTACT_M: f32 = 0.02
+
+@derive(Copy, Eq, Show)
+pub enum ModelError {
+    Import { cause: draw.GlbImportError }
+    Rig { cause: myaku_motion.Error }
+    /// Nothing in the file can be drawn.
+    Empty
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ReloadStatus {
+    Idle
+    /// The file changed and has not settled yet.
+    Pending
+    Loaded { generation: u64 }
+    /// The last good model stays on show.
+    Failed { error: str }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct WeldKey { x: u32, y: u32, z: u32, joint: u32 }
+
+/// One corner of the wireframe. A rigid one has no weight and stays where it is.
+@derive(Copy)
+priv struct ModelPoint {
+    at: math.Vec3
+    joints: [u32; 4] = [0, 0, 0, 0]
+    weights: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+}
+
+pub struct StudioModel {
+    pub path: str
+    pub hash: u64
+    pub scene: draw.ImportedGltfScene
+    pub skinned: Vec<draw.SkinnedMeshData3D>
+    /// For each skinned mesh, its primitive in `scene.meshes`. The skinned copy is the one to draw.
+    pub skinned_sources: Vec<u64>
+    pub skeleton: Option<myaku_motion.Skeleton>
+    pub clips: Vec<myaku_motion.AnimClip>
+    pub bounds_min: math.Vec3
+    pub bounds_max: math.Vec3
+    pub vertices: u64 = 0
+    pub triangles: u64 = 0
+    /// Distinct edges, which can be more than are drawn.
+    pub edge_total: u64 = 0
+    pub warnings: Vec<str>
+    priv points: Vec<ModelPoint> = []
+    priv edges: Vec<(u32, u32)> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClipSummary {
+    pub name: str
+    pub duration_s: f32
+    pub frame_count: u64
+}
+
+@derive(Eq)
+pub struct MaterialSummary {
+    pub slot: u64
+    pub name: str
+    pub base_color: [f32; 4]
+    pub metallic: f32
+    pub roughness: f32
+    pub emissive: [f32; 3]
+    /// Distinct images. Occlusion and roughness often share one.
+    pub textures: u64
+}
+
+/// `m` with a patch over its authored factors.
+pub fn MaterialSummary.patched(m: MaterialSummary, p: MaterialPatch) -> MaterialSummary {
+    MaterialSummary {
+        base_color: p.base_color ?? m.base_color, metallic: p.metallic ?? m.metallic, roughness: p.roughness ?? m.roughness
+        emissive: p.emissive ?? m.emissive, ..m.clone()
+    }
+}
+
+/// What a model holds, without its geometry.
+@derive(Eq)
+pub struct ModelSummary {
+    pub path: str
+    pub hash: str
+    /// Counts the times the host has replaced this file since it opened.
+    pub generation: u64 = 0
+    pub meshes: u64
+    pub vertices: u64
+    pub triangles: u64
+    pub bones: u64
+    pub bounds_min: [f32; 3]
+    pub bounds_max: [f32; 3]
+    pub clips: Vec<ClipSummary>
+    pub materials: Vec<MaterialSummary>
+    pub warnings: Vec<str>
+    pub status: ReloadStatus = .Idle
+}
+
+@derive(Eq)
+pub struct BoneState {
+    pub name: str
+    pub parent: Option<str>
+    pub position: [f32; 3]
+    /// Whether a foot joint is down. `.None` for every other joint.
+    pub contact: Option<bool>
+    /// `observed` when `contact` was measured from the pose, `structural` when the clip's own markers
+    /// say so, and empty without a contact.
+    pub evidence: str
+}
+
+priv fn point_of(v: draw.SkinnedVertex3D) -> ModelPoint { ModelPoint { at: v.pos, joints: v.joints, weights: v.weights } }
+
+/// Joins vertices split for a seam, so that an edge between two of them is one edge.
+priv fn weld(mut points: Vec<ModelPoint>, mut seen: Map<WeldKey, u32>, p: ModelPoint) -> u32 {
+    let rigid = p.weights[0] + p.weights[1] + p.weights[2] + p.weights[3] == 0.0
+    let key = WeldKey { x: p.at.x.to_bits(), y: p.at.y.to_bits(), z: p.at.z.to_bits(), joint: if rigid { std.u32.MAX } else { p.joints[0] } }
+    if seen.lookup(key) is .Some(i) { return i }
+    let i = points.len().to_u32()
+    points.push(p)
+    let _ = seen.insert(key, i)
+    i
+}
+
+/// Unique edges of a triangle list whose corner `i` is point `index[i]`. Keeps the first
+/// `WIREFRAME_EDGE_CAP` in `out` and returns how many there were.
+pub fn collect_edges(mut out: Vec<(u32, u32)>, mut seen: Map<u64, bool>, corners: [u32]) -> u64 {
+    let fresh: u64 = 0
+    for t in 0..corners.len() / 3 {
+        for k in 0..3 {
+            let (a, b) = (corners[t * 3 + k], corners[t * 3 + (k + 1) % 3])
+            if a == b { continue }
+            let (lo, hi) = (std.num.min(a, b), std.num.max(a, b))
+            let key = (lo.to_u64() << 32) | hi.to_u64()
+            if seen.lookup(key).is_some() { continue }
+            let _ = seen.insert(key, true)
+            fresh += 1
+            if out.len() < WIREFRAME_EDGE_CAP { out.push((lo, hi)) }
+        }
+    }
+    fresh
+}
+
+/// Which of `scene.meshes` each skinned mesh is. Both importers keep the file's order.
+priv fn match_skinned(scene: draw.ImportedGltfScene, skinned: [draw.SkinnedMeshData3D]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    for s in skinned {
+        while at < scene.meshes.len() {
+            let m = scene.meshes[at]
+            at += 1
+            if m.name == s.name && m.vertices.len() == s.vertices.len() && m.indices.len() == s.indices.len() {
+                out.push(at - 1)
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn read_rig(bytes: [u8], skin: u64) -> (myaku_motion.Skeleton, Vec<myaku_motion.AnimClip>) fails { ModelError } {
+    let parsed = gltf.parse(bytes) catch { e => fail .Import { cause: .Invalid(e) } }
+    let buffers: Vec<Vec<u8>> = []
+    if parsed.blob is .Some(bin) { buffers.push(bin.clone()) }
+    let skeleton = myaku_motion.Skeleton.from_gltf(parsed.document, buffers, skin) catch { e => fail .Rig { cause: e } }
+    let clips: Vec<myaku_motion.AnimClip> = []
+    for i in 0..parsed.document.animations.len() {
+        clips.push(myaku_motion.AnimClip.from_gltf(parsed.document, buffers, i, skeleton) catch { e => fail .Rig { cause: e } })
+    }
+    (move skeleton, move clips)
+}
+
+/// Reads a whole `.glb`. Nothing here touches the GPU, so a bad file costs nothing that is on show.
+pub fn StudioModel.from_glb(path: str, bytes: [u8]) -> StudioModel fails { ModelError } {
+    let scene = draw.import_glb_scene(bytes) catch { e => fail .Import { cause: e } }
+    let (skinned, report) = draw.import_skinned_glb_meshes(bytes) catch { e => fail .Import { cause: e } }
+    if scene.meshes.is_empty() { fail .Empty }
+    let sources = match_skinned(scene, skinned)
+    if sources.len() != skinned.len() { fail .Import { cause: .InvalidGeometry } }
+    let warnings = scene.warnings.clone()
+    if !skinned.is_empty() { for w in report.warnings { if !warnings.contains(w) { warnings.push(w.clone()) } } }
+    let skeleton: Option<myaku_motion.Skeleton> = .None
+    let clips: Vec<myaku_motion.AnimClip> = []
+    if !skinned.is_empty() {
+        let skin = skinned[0].skin_index ?? 0
+        for s in skinned {
+            if (s.skin_index ?? 0) != skin { warnings.push("${s.name} uses another skin. The Workbench poses every mesh with the first one.") }
+        }
+        let (rig, own) = read_rig(bytes, skin)?
+        skeleton = .Some(rig)
+        clips = own
+    }
+    let m = StudioModel {
+        path: path.clone(), hash: std.hash.fnv1a(bytes), scene, skinned, skinned_sources: sources, skeleton, clips
+        bounds_min: math.Vec3.ZERO, bounds_max: math.Vec3.ZERO, warnings
+    }
+    m.measure()
+    m
+}
+
+priv fn StudioModel.measure(mut m: StudioModel) {
+    let welded: Map<WeldKey, u32> = Map.new()
+    let known: Map<u64, bool> = Map.new()
+    for mesh in m.skinned {
+        let remap = [weld(mut m.points, mut welded, point_of(v)) for v in mesh.vertices]
+        m.edge_total += collect_edges(mut m.edges, mut known, [remap[i.to_u64()] for i in mesh.indices])
+        m.vertices += mesh.vertices.len()
+        m.triangles += mesh.indices.len() / 3
+    }
+    for node in m.scene.instances {
+        for k in 0..node.primitive_count {
+            let at = (node.primitive_start + k).to_u64()
+            if m.skinned_sources.contains(at) { continue }
+            let mesh = m.scene.meshes[at]
+            let remap = [weld(mut m.points, mut welded, ModelPoint {
+                at: node.world_transform.transform_point3(math.Vec3.new(v.px, v.py, v.pz))
+            }) for v in mesh.vertices]
+            m.edge_total += collect_edges(mut m.edges, mut known, [remap[i.to_u64()] for i in mesh.indices])
+            m.vertices += mesh.vertices.len()
+            m.triangles += mesh.indices.len() / 3
+        }
+    }
+    let rest = m.pose(.None, 0.0, true)
+    let (lo, hi) = bounds_of(m.posed_points(rest))
+    m.bounds_min = lo
+    m.bounds_max = hi
+}
+
+/// The corners of the box around `points`, or two zeros without any.
+pub fn bounds_of(points: [math.Vec3]) -> (math.Vec3, math.Vec3) {
+    if points.is_empty() { return (math.Vec3.ZERO, math.Vec3.ZERO) }
+    let (lo, hi) = (points[0], points[0])
+    for p in points {
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    (lo, hi)
+}
+
+pub fn StudioModel.center(m: StudioModel) -> math.Vec3 { m.bounds_min.add(m.bounds_max).scale(0.5) }
+
+pub fn StudioModel.radius(m: StudioModel) -> f32 { std.num.max(m.bounds_max.sub(m.bounds_min).length() * 0.5, 0.01) }
+
+pub fn StudioModel.clip(m: StudioModel, name: Option<str>) -> Option<u64> {
+    let wanted = name.clone()?
+    for i in 0..m.clips.len() { if m.clips[i].name == wanted { return .Some(i) } }
+    .None
+}
+
+pub fn StudioModel.duration(m: StudioModel, clip: Option<str>) -> f32 {
+    if m.clip(clip) is .Some(i) { m.clips[i].duration_s } else { 0.0 }
+}
+
+/// The pose at a clip time. `.None` for a model without a skeleton. An unknown clip is the rest pose.
+pub fn StudioModel.pose(m: StudioModel, clip: Option<str>, time_s: f32, looping: bool) -> Option<myaku_motion.JointPalette> {
+    let .Some(skel) = m.skeleton else { return .None }
+    let local = myaku_motion.LocalPose.from_skeleton(skel)
+    if m.clip(clip) is .Some(i) { m.clips[i].sample_from_rest(skel, time_s, looping, mut local) }
+    let palette = myaku_motion.JointPalette.from_skeleton(skel)
+    myaku_motion.compute_palette(skel, local, math.Mat4.IDENTITY, mut palette)
+    .Some(palette)
+}
+
+/// The wireframe's corners in a pose, skinned as the GPU skins them.
+pub fn StudioModel.posed_points(m: StudioModel, pose: Option<myaku_motion.JointPalette>) -> Vec<math.Vec3> {
+    let .Some(p) = pose else { return [q.at for q in m.points] }
+    let out = Vec.with_capacity<math.Vec3>(m.points.len())
+    for q in m.points {
+        let (sum, weight) = (math.Vec3.ZERO, 0.0f32)
+        for k in 0..4 {
+            let j = q.joints[k].to_u64()
+            if q.weights[k] <= 0.0 || j >= p.skin_matrices.len() { continue }
+            sum = sum.add(p.skin_matrices[j].transform_point3(q.at).scale(q.weights[k]))
+            weight += q.weights[k]
+        }
+        out.push(if weight > 0.0 { sum.scale(1.0 / weight) } else { q.at })
+    }
+    out
+}
+
+pub fn StudioModel.edges_drawn(m: StudioModel) -> u64 { m.edges.len() }
+
+pub fn is_foot(joint: str) -> bool { std.text.ascii_lower_str(joint).contains("foot") }
+
+/// Whether a joint at `height` is on the ground, given where it rests.
+pub fn foot_is_down(height: f32, rest_height: f32) -> bool { height <= rest_height + FOOT_CONTACT_M }
+
+/// Which feet are down, by joint index. The clip's own markers win over the measured height.
+pub fn StudioModel.foot_contacts(m: StudioModel, clip: Option<str>, time_s: f32, looping: bool) -> Vec<(u64, bool, bool)> {
+    let out: Vec<(u64, bool, bool)> = []
+    let .Some(skel) = m.skeleton else { return out }
+    let .Some(rest) = m.pose(.None, 0.0, true) else { return out }
+    let .Some(now) = m.pose(clip, time_s, looping) else { return out }
+    for j in 0..skel.joint_count() {
+        if !is_foot(skel.names[j]) { continue }
+        let down = foot_is_down(now.joint_positions[j].y, rest.joint_positions[j].y)
+        let authored = false
+        if m.clip(clip) is .Some(i) {
+            for marker in m.clips[i].markers {
+                let foot: Option<u8> = match marker.kind {
+                    .FootPlant { foot_id, joint_index } => if joint_index.to_u64() == j { .Some(foot_id) } else { .None }
+                    .FootLift { foot_id, joint_index } => if joint_index.to_u64() == j { .Some(foot_id) } else { .None }
+                    _ => .None
+                }
+                if foot is .Some(id) {
+                    down = myaku_motion.foot_planted_at_phase(m.clips[i], id, m.clips[i].phase_of(time_s, looping))
+                    authored = true
+                    break
+                }
+            }
+        }
+        out.push((j, down, authored))
+    }
+    out
+}
+
+/// Every joint at a clip time, in the skeleton's order.
+pub fn StudioModel.bones(m: StudioModel, clip: Option<str>, time_s: f32, looping: bool) -> Vec<BoneState> {
+    let out: Vec<BoneState> = []
+    let .Some(skel) = m.skeleton else { return out }
+    let .Some(pose) = m.pose(clip, time_s, looping) else { return out }
+    let feet = m.foot_contacts(clip, time_s, looping)
+    for j in 0..skel.joint_count() {
+        let parent = skel.parent_of(j)
+        let at = pose.joint_positions[j]
+        let bone = BoneState {
+            name: skel.names[j].clone(), parent: if parent >= 0 { .Some(skel.names[parent.to_u64()].clone()) } else { .None }
+            position: [at.x, at.y, at.z], contact: .None, evidence: ""
+        }
+        for f in feet {
+            if f.0 == j {
+                bone.contact = .Some(f.1)
+                bone.evidence = if f.2 { "structural" } else { "observed" }
+            }
+        }
+        out.push(move bone)
+    }
+    out
+}
+
+priv fn material_summary(slot: u64, m: draw.ImportedPbrMaterial) -> MaterialSummary {
+    let used: Vec<u32> = []
+    for t in [m.base_color, m.normal, m.metallic_roughness, m.occlusion, m.emissive] {
+        if t is .Some(map) && !used.contains(map.texture_index) { used.push(map.texture_index) }
+    }
+    let e = m.emissive_factor
+    MaterialSummary {
+        slot, name: m.name.clone(), base_color: m.base_color_factor, metallic: m.metallic_factor, roughness: m.roughness_factor
+        emissive: [e[0] * m.emissive_strength, e[1] * m.emissive_strength, e[2] * m.emissive_strength], textures: used.len()
+    }
+}
+
+pub fn StudioModel.summary(m: StudioModel) -> ModelSummary {
+    ModelSummary {
+        path: m.path.clone(), hash: "${m.hash}", meshes: m.scene.meshes.len(), vertices: m.vertices, triangles: m.triangles
+        bones: if m.skeleton is .Some(s) { s.joint_count() } else { 0 }
+        bounds_min: [m.bounds_min.x, m.bounds_min.y, m.bounds_min.z], bounds_max: [m.bounds_max.x, m.bounds_max.y, m.bounds_max.z]
+        clips: [ClipSummary { name: c.name.clone(), duration_s: c.duration_s, frame_count: frame_count(c.duration_s) } for c in m.clips]
+        materials: [material_summary(i, m.scene.materials[i]) for i in 0..m.scene.materials.len()], warnings: m.warnings.clone()
+    }
+}
+
+/// A material with a patch over it, ready for the GPU. `authored` is what `upload_model` made. A factor
+/// that was zero and is not any more needs a white map under it, because the default maps are black there.
+pub fn patched_material(authored: draw.PbrMaterialGpu, p: MaterialPatch) -> draw.PbrMaterialGpu {
+    let out = authored.clone()
+    if p.base_color is .Some(c) { out.uniform.base_color_factor = c }
+    if p.metallic is .Some(v) {
+        out.uniform.metallic_factor = v
+        if v > 0.0 && out.orm == draw.PbrMaterialGpu.default_orm() { out.orm = draw.PbrMaterialGpu.white() }
+    }
+    if p.roughness is .Some(v) { out.uniform.roughness_factor = v }
+    if p.emissive is .Some(c) {
+        out.uniform.emissive_factor_strength = [c[0], c[1], c[2], 1.0]
+        if c != [0.0, 0.0, 0.0] && out.emissive == draw.PbrMaterialGpu.black() { out.emissive = draw.PbrMaterialGpu.white() }
+    }
+    out
+}
+
+/// A size or a time with two decimals.
+pub fn fixed2(v: f32) -> str {
+    if !std.f32.is_finite(v) { return "nan" }
+    let hundredths = (std.f32.abs(v).to_f64() * 100.0 + 0.5).to_u64()
+    let cents = hundredths % 100
+    "${if v < 0.0 && hundredths > 0 { "-" } else { "" }}${hundredths / 100}.${cents / 10}${cents % 10}"
+}
+
+/// What a reload changed, for the feed.
+pub fn reload_summary(old: ModelSummary, new: ModelSummary) -> str {
+    let parts: Vec<str> = []
+    for (name, a, b) in [("vertices", old.vertices, new.vertices), ("triangles", old.triangles, new.triangles)
+        ("materials", old.materials.len(), new.materials.len()), ("bones", old.bones, new.bones), ("clips", old.clips.len(), new.clips.len())] {
+        if a != b { parts.push("$name $a -> $b") }
+    }
+    let (a, b) = (old.bounds_max, new.bounds_max)
+    let (c, d) = (old.bounds_min, new.bounds_min)
+    let moved = false
+    let sizes: Vec<str> = []
+    for k in 0..3 {
+        let (was, is) = (a[k] - c[k], b[k] - d[k])
+        if std.f32.abs(was - is) > 0.001 { moved = true }
+        sizes.push(fixed2(is))
+    }
+    if moved { parts.push("size ${std.text.join(sizes, " x ")} m") }
+    let what = if parts.is_empty() { "same counts and size" } else { std.text.join(parts, ", ") }
+    "reloaded ${std.path.file_name(new.path) ?? new.path}: $what"
+}

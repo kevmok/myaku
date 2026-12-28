@@ -1,0 +1,391 @@
+// The Workbench's models as the host holds them: CPU copies shared with MCP scripts, and the watch over
+// the file on show. The GPU copies are in `studio_stage.blood`.
+namespace lab_app
+
+/// How often the file on show is looked at.
+priv const MODEL_POLL_NS: u64 = 250_000_000
+/// Models kept for scripts that go back and forth. The one on show is never dropped.
+priv const MODELS_KEPT: u64 = 4
+
+@derive(Copy, Eq)
+priv struct FileStamp {
+    modified_ns: i64
+    len: u64
+}
+
+priv struct ShelvedModel {
+    path: str
+    model: studio.StudioModel
+    /// The copy a reload replaced, for Before and After.
+    previous: Vec<studio.StudioModel> = []
+    generation: u64 = 0
+    status: studio.ReloadStatus = .Idle
+    /// The file as it was last read or given up on.
+    accepted: FileStamp
+    /// A change waiting to be the same twice in a row, so that a half-written file is not read.
+    settling: Option<FileStamp> = .None
+    used: u64
+}
+
+priv struct ModelBook {
+    models: Vec<ShelvedModel> = []
+    /// What the script that runs now has opened or read again. Nobody else sees it until the script commits.
+    staged: Vec<StagedModel> = []
+    clock: u64 = 0
+}
+
+priv struct StagedModel {
+    path: str
+    model: studio.StudioModel
+    stamp: FileStamp
+    /// Whether it is to replace the copy on the shelf. If not, the shelf had none.
+    replaces: bool
+}
+
+/// The models scripts and the window share. Hold its lock only for as long as a call takes.
+priv struct ModelShelf {
+    book: std.sync.Shared<std.sync.Mutex<ModelBook>>
+    root: str
+}
+
+priv fn new_shelf(root: str) -> ModelShelf { ModelShelf { book: std.sync.Shared.new_mutex(ModelBook {}), root: root.clone() } }
+
+priv fn close_shelf(move s: ModelShelf) {
+    let ModelShelf { book, .. } = move s
+    std.sync.Shared.release_mutex(move book)
+}
+
+priv fn model_error(path: str, detail: str) -> codemode.BridgeError {
+    codemode.BridgeError { code: "model_invalid", message: codemode.sanitize_untrusted_field("", "$path: $detail", 300), hint: "The Workbench opens glTF 2.0 .glb files with triangles." }
+}
+
+priv fn model_error_text(e: studio.ModelError) -> str {
+    match e {
+        .Import { cause } => "not a model this engine can import: $cause"
+        .Rig { cause } => "its skeleton or a clip cannot be read: $cause"
+        .Empty => "nothing in it can be drawn"
+    }
+}
+
+priv fn stamp_of(file: str) -> Option<FileStamp> needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat(file)).ok()?
+    .Some(FileStamp { modified_ns: st.modified.ns, len: st.len })
+}
+
+/// Reads a model by its workspace path, with the stamp the file had before it was read.
+priv fn read_model(root: str, path: str) -> (studio.StudioModel, FileStamp) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let (_, file) = myaku_mcp.canonicalize_within_root(root, path) catch { _ => fail model_error(path, "it is not a file inside the workspace") }
+    let stamp = stamp_of(file) ?? fail model_error(path, "the file is gone")
+    let bytes = std.sys.Fs.read(file) catch { _ => fail model_error(path, "the file cannot be read") }
+    let model = studio.StudioModel.from_glb(path, bytes) catch { e => fail model_error(path, model_error_text(e)) }
+    (move model, stamp)
+}
+
+priv fn ModelBook.index(b: ModelBook, path: str) -> Option<u64> {
+    for i in 0..b.models.len() { if b.models[i].path == path { return .Some(i) } }
+    .None
+}
+
+priv fn ModelBook.staged_index(b: ModelBook, path: str) -> Option<u64> {
+    for i in 0..b.staged.len() { if b.staged[i].path == path { return .Some(i) } }
+    .None
+}
+
+priv fn shelved(b: ModelBook, path: str) -> Option<u64> { b.index(path) }
+
+/// Puts a copy that was read again in the place of the one on the shelf.
+priv fn ShelvedModel.replace(mut s: ShelvedModel, move next: studio.StudioModel, stamp: FileStamp) {
+    s.accepted = stamp
+    s.settling = .None
+    if next.hash == s.model.hash {
+        s.status = .Idle
+        return
+    }
+    let old = std.mem.replace(mut s.model, move next)
+    s.previous.clear()
+    s.previous.push(move old)
+    s.generation += 1
+    s.status = .Loaded { generation: s.generation }
+}
+
+priv fn ShelvedModel.summary(s: ShelvedModel) -> studio.ModelSummary {
+    studio.ModelSummary { generation: s.generation, status: s.status.clone(), ..s.model.summary() }
+}
+
+/// Adds a model. Past `MODELS_KEPT` the ones used longest ago go, but never one in `keep`.
+priv fn ModelBook.shelve(mut b: ModelBook, path: str, move model: studio.StudioModel, stamp: FileStamp, keep: Vec<str>) {
+    b.clock += 1
+    b.models.push(ShelvedModel { path: path.clone(), model: move model, accepted: stamp, used: b.clock })
+    while b.models.len() > MODELS_KEPT {
+        let oldest: Option<u64> = .None
+        for m in b.models { if !keep.contains(m.path) { oldest = .Some(std.num.min(oldest ?? m.used, m.used)) } }
+        let .Some(used) = oldest else { return }
+        b.models.retain({ m => m.used != used })
+    }
+}
+
+/// Opens a model for the window itself, outside any script.
+priv fn open_shelved(s: ModelShelf, path: str) -> studio.ModelSummary needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let r = s.book.with_mutex { mut b => try {
+        if b.index(path).is_none() {
+            let (model, stamp) = read_model(s.root, path)?
+            b.shelve(path, move model, stamp, [path.clone()])
+        }
+        let i = b.index(path) ?? fail model_error(path, "it was dropped")
+        b.clock += 1
+        b.models[i].used = b.clock
+        b.models[i].summary()
+    } }
+    r?
+}
+
+/// Answers a script. The shelf stays as it is: a model that is new or was read again is only staged.
+priv fn ModelBook.stage(mut b: ModelBook, root: str, path: str, reload: bool) -> studio.ModelSummary
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let live = b.index(path)
+    if !reload && b.staged_index(path).is_none() && live is .Some(i) { return b.models[i].summary() }
+    if reload || b.staged_index(path).is_none() {
+        let (model, stamp) = read_model(root, path)?
+        b.staged.retain({ x => x.path != path })
+        if live is .Some(i) && b.models[i].model.hash == model.hash { return studio.ModelSummary { status: .Idle, ..b.models[i].summary() } }
+        // A script that opens many reads the first ones again if it comes back to them.
+        let fresh = [x.path.clone() for x in b.staged if !x.replaces]
+        if fresh.len() >= MODELS_KEPT { b.staged.retain({ x => x.path != fresh[0] }) }
+        b.staged.push(StagedModel { path: path.clone(), model: move model, stamp, replaces: live.is_some() })
+    }
+    let at = b.staged_index(path) ?? fail model_error(path, "it was dropped")
+    let summary = b.staged[at].model.summary()
+    if live is .Some(i) {
+        summary.generation = b.models[i].generation + 1
+        summary.status = .Loaded { generation: summary.generation }
+    }
+    summary
+}
+
+priv fn ModelBook.bones(mut b: ModelBook, root: str, path: str, clip: Option<str>, time_s: f32, looping: bool) -> Vec<studio.BoneState>
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let _ = b.stage(root, path, false)?
+    if b.staged_index(path) is .Some(i) { return b.staged[i].model.bones(clip, time_s, looping) }
+    let i = b.index(path) ?? fail model_error(path, "it was dropped")
+    b.models[i].model.bones(clip, time_s, looping)
+}
+
+/// Answers `myaku.studio.*` from the models of a running Studio. `begin_models` goes before each script or
+/// edit and `settle_models` after it.
+priv layer StudioModels(shelf: ModelShelf): myaku_mcp.StudioPort needs { std.sys.Fs } {
+    fn model(path: str, reload: bool) -> studio.ModelSummary fails { codemode.BridgeError } {
+        let r = shelf.book.with_mutex { mut b => try b.stage(shelf.root, path, reload) }
+        r?
+    }
+    fn bones(path: str, clip: Option<str>, time_s: f32, looping: bool) -> Vec<studio.BoneState> fails { codemode.BridgeError } {
+        let r = shelf.book.with_mutex { mut b => try b.bones(shelf.root, path, clip, time_s, looping) }
+        r?
+    }
+}
+
+/// A model whose copy on the shelf was replaced.
+priv struct Replaced {
+    path: str
+    old: studio.ModelSummary
+    new: studio.ModelSummary
+}
+
+priv fn begin_models(s: ModelShelf) { s.book.with_mutex { mut b => b.staged.clear() } }
+
+/// Ends what `begin_models` began. A commit puts the staged models on the shelf and returns the ones that
+/// replaced another. Anything else drops them, and the shelf is as it was.
+priv fn settle_models(s: ModelShelf, committed: bool, on_show: str) -> Vec<Replaced> {
+    s.book.with_mutex { mut b =>
+        let out: Vec<Replaced> = []
+        let staged = std.mem.replace(mut b.staged, [])
+        if !committed { return out }
+        // A new model must not push out one that this commit replaces, or the reload would go unnoticed.
+        let keep = [x.path.clone() for x in staged]
+        keep.push(on_show.clone())
+        for x in move staged {
+            let StagedModel { path, model, stamp, .. } = move x
+            let .Some(i) = b.index(path) else {
+                b.shelve(path, move model, stamp, keep)
+                continue
+            }
+            let old = b.models[i].summary()
+            b.models[i].replace(move model, stamp)
+            out.push(Replaced { path, old, new: b.models[i].summary() })
+        }
+        out
+    }
+}
+
+/// A replacement as the rest of the Studio took it, with the model's overrides around it.
+priv struct ModelReload {
+    seq: u64
+    path: str
+    summary: str
+    before: Vec<studio.MaterialEdit>
+    after: Vec<studio.MaterialEdit>
+}
+
+/// Fits the view and the overrides to a replaced model and files the reload. The watcher and a committed
+/// script both come through here. Selection and overrides are kept by name. What has no name any more
+/// goes, and is listed.
+priv fn adopt_reload(session: view myaku_mcp.EngineSession, shelf: ModelShelf, r: Replaced, wall: u64) -> ModelReload {
+    let gone: Vec<str> = []
+    let names = [m.name.clone() for m in r.new.materials]
+    let before = session.material_edits()
+    for lost in session.drop_material_edits(r.path, names) { gone.push("the override of $lost") }
+    let view = session.view()
+    if view.model_path == r.path {
+        if view.selected_material is .Some(m) && !names.contains(m) {
+            gone.push("the selected material $m")
+            view.selected_material = .None
+        }
+        if view.selected_bone is .Some(b) && !shelf_joints(shelf, r.path).contains(b) {
+            gone.push("the selected bone $b")
+            view.selected_bone = .None
+        }
+        if view.playback.clip is .Some(c) {
+            let kept = false
+            for clip in r.new.clips { if clip.name == c { kept = true } }
+            if !kept {
+                gone.push("the clip $c")
+                view.playback = studio.Playback { speed: view.playback.speed, looping: view.playback.looping }
+            }
+        }
+        session.set_view(view)
+    }
+    let summary = studio.reload_summary(r.old, r.new)
+    if !gone.is_empty() { summary = "$summary; dropped ${std.text.join(gone, ", ")}" }
+    ModelReload { seq: session.record_reload(true, summary, wall), path: r.path.clone(), summary, before, after: session.material_edits() }
+}
+
+/// What a script did, once it is filed.
+priv struct FiledScript {
+    /// Its feed entry, if it has one.
+    seq: Option<u64>
+    /// Whether it committed a change to the scene or the overrides.
+    changed: bool
+    reloads: Vec<ModelReload>
+}
+
+/// Whether a script changed what can be seen, by an edit or by a model it replaced. The next one waits for
+/// another frame then.
+priv fn needs_frame(f: FiledScript) -> bool { f.changed || !f.reloads.is_empty() }
+
+/// Files how a script ended and settles the models it opened. `.None` is a request that ran no script.
+priv fn file_script(session: view myaku_mcp.EngineSession, shelf: ModelShelf, r: Option<codemode.ExecuteResult>, wall: u64) -> FiledScript {
+    let filed = FiledScript { seq: .None, changed: false, reloads: [] }
+    let committed = false
+    if r is .Some(x) {
+        filed.seq = session.record_execute(x, wall)
+        committed = x.committed
+        filed.changed = committed && x.pre_hash != x.post_hash
+    }
+    for m in settle_models(shelf, committed, session.view().model_path) { filed.reloads.push(adopt_reload(session, shelf, m, wall)) }
+    filed
+}
+
+/// What a look at the file on show led to.
+priv enum ModelNews {
+    Quiet
+    Reloaded { old: studio.ModelSummary, new: studio.ModelSummary }
+    Failed { error: str }
+}
+
+priv fn shelf_summary(s: ModelShelf, path: str) -> Option<studio.ModelSummary> {
+    s.book.with_mutex { b =>
+        let i = b.index(path)?
+        .Some(b.models[i].summary())
+    }
+}
+
+/// Compares the file on show with what was read. A change counts once it looks the same twice in a row.
+/// A file that cannot be imported leaves the last good model in place.
+priv fn look_at_model(s: ModelShelf, path: str) -> ModelNews needs { std.sys.Fs } {
+    s.book.with_mutex { mut b =>
+        let .Some(i) = b.index(path) else { return .Quiet }
+        // An editor that saves by renaming leaves no file for a moment.
+        let .Some(now) = stamp_of(std.path.join(s.root, path)) else { return .Quiet }
+        if now == b.models[i].accepted {
+            if b.models[i].settling.is_some() {
+                b.models[i].settling = .None
+                b.models[i].status = .Idle
+            }
+            return .Quiet
+        }
+        if b.models[i].settling != .Some(now) {
+            b.models[i].settling = .Some(now)
+            b.models[i].status = .Pending
+            return .Quiet
+        }
+        match try read_model(s.root, path) {
+            .Ok((model, stamp)) => {
+                let (old, generation) = (b.models[i].summary(), b.models[i].generation)
+                b.models[i].replace(move model, stamp)
+                if b.models[i].generation == generation { .Quiet } else { .Reloaded { old, new: b.models[i].summary() } }
+            }
+            .Err(e) => {
+                b.models[i].accepted = now
+                b.models[i].settling = .None
+                b.models[i].status = .Failed { error: e.message.clone() }
+                .Failed { error: e.message.clone() }
+            }
+        }
+    }
+}
+
+priv fn shelf_clip(s: ModelShelf, path: str, clip: Option<str>) -> f32 {
+    s.book.with_mutex { b => if b.index(path) is .Some(i) { b.models[i].model.duration(clip) } else { 0.0 } }
+}
+
+priv fn shelf_joints(s: ModelShelf, path: str) -> Vec<str> {
+    s.book.with_mutex { b =>
+        let .Some(i) = b.index(path) else { return [] }
+        if b.models[i].model.skeleton is .Some(skel) { skel.names.clone() } else { [] }
+    }
+}
+
+/// The opening view of a model, with clip planes that suit its size.
+priv fn shelf_camera(s: ModelShelf, path: str) -> studio.OrbitCamera {
+    let (center, radius) = shelf_sphere(s, path)
+    let c = studio.model_camera(center, radius)
+    c.view.near_plane = std.num.min(c.view.near_plane, radius * 0.02)
+    c.view.far_plane = std.num.max(c.view.far_plane, radius * 50.0)
+    c
+}
+
+priv fn shelf_sphere(s: ModelShelf, path: str) -> (math.Vec3, f32) {
+    s.book.with_mutex { b => if b.index(path) is .Some(i) { (b.models[i].model.center(), b.models[i].model.radius()) } else { (math.Vec3.ZERO, 1.0f32) } }
+}
+
+/// The joints of the model on show, posed at the playhead.
+priv fn shelf_bones(s: ModelShelf, view: studio.StudioView) -> Vec<studio.BoneState> {
+    if shelf_look(s, view, 0) is .Some(l) { l.bones } else { [] }
+}
+
+/// What the panels say about one copy of the model on show.
+priv struct ModelLook {
+    summary: studio.ModelSummary
+    /// Posed at the playhead.
+    bones: Vec<studio.BoneState>
+    /// Edges the wireframe draws, and edges there are.
+    edges: (u64, u64)
+}
+
+/// Copy 0 is the current model and copy 1 the one the last reload replaced.
+priv fn shelf_look(s: ModelShelf, view: studio.StudioView, copy: u64) -> Option<ModelLook> {
+    s.book.with_mutex { b =>
+        let x = b.models[b.index(view.model_path)?]
+        if copy > x.previous.len() { return .None }
+        let m = if copy == 0 { x.model } else { x.previous[0] }
+        let summary = if copy == 0 { x.summary() } else { studio.ModelSummary { generation: std.u64.saturating_sub(x.generation, 1), ..m.summary() } }
+        .Some(ModelLook { summary, bones: m.bones(view.playback.clip, view.playback.time_s, view.playback.looping), edges: (m.edges_drawn(), m.edge_total) })
+    }
+}
+
+/// The hash of the copy the last reload replaced.
+priv fn shelf_previous(s: ModelShelf, path: str) -> Option<u64> {
+    s.book.with_mutex { b =>
+        let i = b.index(path)?
+        if b.models[i].previous.is_empty() { .None } else { .Some(b.models[i].previous[0].hash) }
+    }
+}
