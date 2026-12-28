@@ -96,6 +96,10 @@ Use `push(cue, displayed_chars)` on an allocation-free path, with the character 
 
 ## Handheld audit
 
+Run `myaku ui audit --steam-deck` from the project root. It tests 24 accessibility tab and preset combinations, then 132 arrangements of the Crypt and Outpost menus. The second pass loads the project's font and uses the same controller layout as play. It covers inventory scrolling, every item description, remapping and both conflict outcomes, a maximum-width seed in the map picker, confirmation dialogs, and the pause screens with and without a save slot.
+
+The live probe follows focus into scrolling lists and checks that each row becomes fully visible before activation. A clipped row with no successful reveal fails the audit. A covered panel keeps its widget IDs reserved. Only the active modal contributes on-screen geometry. A plain single-frame audit still reports all clipped rows.
+
 In the lab, call `observe.audit_accessibility_menu(menu, map, device)` for each open tab and preset. For another arranged tree use `observe.audit_gamepad_ui(tree, mut probe, map, device, observe.UiAuditOptions.steam_deck())` with a disposable `UiState` configured like the game. The profile uses 1280×800, warns below 12 px text or 44 px targets, and fails below 9 px text or 24 px targets.
 
 Observed checks follow directional navigation from initial focus, verify the focus stroke and actions, and compare tagged prompts with the active pad bindings. The observations-only `audit_ui` entry point lacks a live tree and skips those probes. Structural checks transform palette tokens in linear RGB using the [Machado matrices](https://raw.githubusercontent.com/njsmith/colorspacious/master/colorspacious/cvd.py) at full severity. Contrast floors are 4.5 for normal text and 3 for large text and focus. A simulated status luminance difference under 0.045 prompts a review of redundant labels or symbols. Hardware testing is still needed for physical text readability, Steam overlay behavior, rumble and LEDs.
