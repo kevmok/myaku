@@ -1,0 +1,365 @@
+// Optional bridge between motion and rigid-body physics. The physics step stays
+// in the caller's schedule so any number of characters can share one world.
+namespace myaku_motion.physical
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Standing, Stepping, Falling, Limp, GettingUp }
+
+@derive(Copy, Eq)
+pub struct MuscleWeights {
+    pub torso: f32 = 1.0
+    pub head: f32 = 1.0
+    pub arm_l: f32 = 1.0
+    pub arm_r: f32 = 1.0
+    pub leg_l: f32 = 1.0
+    pub leg_r: f32 = 1.0
+}
+
+pub fn MuscleWeights.weight(weights: MuscleWeights, part: phys3.RagdollPart3D) -> f32 {
+    let w = match part {
+        .Pelvis | .Spine | .Chest => weights.torso
+        .Head => weights.head
+        .ArmL | .ForearmL | .HandL => weights.arm_l
+        .ArmR | .ForearmR | .HandR => weights.arm_r
+        .ThighL | .ShinL | .FootL => weights.leg_l
+        .ThighR | .ShinR | .FootR => weights.leg_r
+    }
+    if w.is_finite() { std.f32.clamp(w, 0.0, 1.0) } else { 0.0 }
+}
+
+@derive(Copy, Eq)
+pub struct Config {
+    /// Stylized recoverable range. 350 N*s on 75 kg produces a capture point
+    /// about 1.5 m forward, outside the unassisted 0.8 m pendulum threshold.
+    pub balance: myaku_motion.BalanceConfig = myaku_motion.BalanceConfig { fall_threshold: 1.72, step_reach: 0.48 }
+    pub getup: myaku_motion.GetUpConfig = myaku_motion.GetUpConfig {}
+    pub release_seconds: f32 = 0.10
+}
+
+priv fn parameters(c: Config) -> [f32; 16] {
+    let b = c.balance
+    let g = c.getup
+    [
+        c.release_seconds, b.step_reach, b.step_threshold, b.fall_threshold, b.step_seconds,
+        b.step_height, b.dcm_gain, b.step_gain, b.trunk_torque_max,
+        g.settle_linear, g.settle_angular, g.settle_seconds, g.height_weight, g.up_weight,
+        g.blend_seconds, g.rise_seconds
+    ]
+}
+
+pub fn Config.is_valid(c: Config) -> bool {
+    for value in parameters(c) { if !value.is_finite() || value < 0.0 { return false } }
+    let b = c.balance
+    let g = c.getup
+    b.step_seconds > 0.0 && b.step_threshold <= b.fall_threshold
+        && g.stable_ticks > 0 && g.blend_seconds > 0.0 && g.rise_seconds > 0.0
+}
+
+@derive(Copy, Eq)
+pub struct Hit {
+    pub part: phys3.RagdollPart3D = .Chest
+    /// World-space impulse in newton-seconds, applied before the balance decision.
+    pub impulse: math.Vec3
+    /// Metres from the centre in the struck body's own frame.
+    pub offset: math.Vec3 = math.Vec3.ZERO
+}
+
+@derive(Copy, Eq)
+pub struct Input {
+    pub hit: Option<Hit> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum FallCause { Momentum, NoGround, Unreachable, Collapsed, Interrupted }
+
+@derive(Copy, Eq)
+pub enum EventKind {
+    LostBalance { level: myaku_motion.BalanceLevel }
+    /// Announced when a swing begins. Target is the ray-tested point on the floor.
+    StepTaken { foot: phys3.RagdollPart3D, target: math.Vec3 }
+    Recovered
+    EnteredRagdoll { cause: FallCause }
+    GetUpBegan { fallen: myaku_motion.FallenPose, clip: u64, match_score: f32 }
+    GetUpCompleted
+}
+
+@derive(Copy, Eq)
+pub struct Event {
+    pub occurrence: core.EventOccurrenceId
+    pub pelvis: core.EntityId
+    pub kind: EventKind
+}
+
+@derive(Copy)
+priv struct StepPlan {
+    foot: u64 = 0
+    start: math.Vec3 = math.Vec3.ZERO
+    end: math.Vec3 = math.Vec3.ZERO
+    other: math.Vec3 = math.Vec3.ZERO
+    origin: math.Vec3 = math.Vec3.ZERO
+    load: f32 = 0.0
+    lifted: bool = false
+}
+
+pub struct ActiveRagdoll {
+    pub rig: phys3.RagdollRig3D
+    pub config: Config
+    pub phase: Phase = .Standing
+    pub frame: phys3.RagdollFrame3D
+    pub balance: myaku_motion.BalanceState = myaku_motion.BalanceState {}
+    pub weights: MuscleWeights = MuscleWeights {}
+    pub strength: f32 = 1.0
+    /// Optional in-place animation in drive_skeleton order. Set before prepare.
+    /// The controller owns root translation and applies the character heading.
+    pub animation: myaku_motion.LocalPose
+    /// Current measured pose and target in the same canonical skeleton.
+    pub pose: myaku_motion.LocalPose
+    pub target: myaku_motion.LocalPose
+    pub skeleton: myaku_motion.Skeleton
+    priv previous: myaku_motion.LocalPose
+    priv palette: myaku_motion.JointPalette
+    priv drives: Drives = Drives {}
+    priv recovery: Recovery
+    priv heading: math.Quat
+    priv stance: math.Vec3
+    priv plan: StepPlan = StepPlan {}
+    priv since: u64
+    priv release_from: f32 = 1.0
+    priv off_balance: bool = false
+    priv stable: u32 = 0
+    priv unsupported: u32 = 0
+    priv events: Vec<Event>
+}
+
+pub fn ActiveRagdoll.spawn(
+    mut w: phys3.World3D
+    def: phys3.RagdollDef3D
+    config: Config
+) -> ActiveRagdoll fails { phys3.InvalidBody3D, myaku_motion.Error } {
+    if !config.is_valid() { fail myaku_motion.Error.InvalidBlendState }
+    let skel = drive_skeleton(def.scale)?
+    let rig = w.spawn_ragdoll(def)?
+    let .Some(frame) = w.ragdoll_frame(rig) else { fail myaku_motion.Error.InvalidJointCount }
+    let pose = myaku_motion.LocalPose.from_skeleton(skel)
+    read_pose(frame, mut pose)
+    let animation = myaku_motion.LocalPose.from_skeleton(skel)
+    let heading = myaku_motion.quat_twist(def.rotation.normalize_or_identity(), math.Vec3.Y)
+    ActiveRagdoll {
+        rig, config, frame, heading, stance: def.position, since: w.tick()
+        previous: pose.clone_pose(), pose: move pose
+        recovery: new_recovery(skel, def.scale)
+        target: animation.clone_pose(), animation: move animation
+        palette: myaku_motion.JointPalette.from_skeleton(skel), skeleton: move skel
+        events: Vec.with_capacity<Event>(8)
+    }
+}
+
+/// Valid until the next prepare. The occurrence tick is the pre-solve World3D tick.
+pub fn ActiveRagdoll.events(a: ActiveRagdoll) -> [Event] { a.events.view_of() }
+
+priv fn emit(mut a: ActiveRagdoll, tick: u64, kind: EventKind) {
+    let pelvis = a.rig.body(.Pelvis)
+    // Keep controller occurrences apart from the world's zero-based physics events.
+    let seq = 0x80000000u32 | (pelvis.slot << 3) | a.events.len().to_u32()
+    a.events.push(Event { occurrence: core.EventOccurrenceId { tick, seq }, pelvis, kind })
+}
+
+priv fn change(mut a: ActiveRagdoll, tick: u64, phase: Phase) {
+    a.since = tick
+    a.phase = phase
+}
+
+priv fn fall(mut a: ActiveRagdoll, tick: u64, cause: FallCause) {
+    a.release_from = a.strength
+    a.off_balance = false
+    a.stable = 0
+    a.recovery.settle = myaku_motion.SettleState {}
+    a.recovery.selected = .None
+    a.recovery.blend.active = false
+    a.balance.level = .Fall
+    change(mut a, tick, .Falling)
+    emit(mut a, tick, .EnteredRagdoll { cause })
+}
+
+priv fn age(a: ActiveRagdoll, w: phys3.World3D) -> f32 {
+    (w.tick() - a.since).to_f32() * w.dt()
+}
+
+priv fn ankle(frame: phys3.RagdollFrame3D, f: u64, scale: f32) -> math.Vec3 {
+    let body = frame.body(FEET[f])
+    body.center.sub(body.rotation.mul_vec3(FEET[f].segment().offset.scale(scale)))
+}
+
+priv fn start_step(mut a: ActiveRagdoll, w: phys3.World3D, s: Support) {
+    let f = a.balance.foot
+    let scale = a.rig.scale
+    let start = ankle(a.frame, f, scale)
+    let advance = flat(a.balance.step_target.sub(s.feet[f]))
+    let probe = start.add(advance).add(math.Vec3.Y.scale(0.28 * scale))
+    let .Some(landing) = floor_at(w, a.rig, probe, 0.62) else {
+        fall(mut a, w.tick(), .Unreachable)
+        return
+    }
+    let end = landing.add(math.Vec3.Y.scale(0.08 * scale))
+    let c = a.config.balance
+    let overflow = a.balance.capture.distance(a.balance.support_center) / scale - c.step_threshold
+    let load = myaku_motion.sstep01(overflow / std.f32.max(0.01, c.step_reach))
+    a.plan = StepPlan { foot: f, start, end, other: ankle(a.frame, 1 - f, scale), origin: a.stance, load }
+    a.stance = a.stance.add(advance.scale(0.40))
+    change(mut a, w.tick(), .Stepping)
+    emit(mut a, w.tick(), .StepTaken { foot: FEET[f], target: landing })
+}
+
+priv fn measure_balance(a: ActiveRagdoll, w: phys3.World3D, s: Support) -> myaku_motion.BalanceState {
+    myaku_motion.evaluate_balance(myaku_motion.BalanceSample {
+        center: a.frame.center, velocity: a.frame.velocity, feet: s.feet, planted: s.planted
+        forward: a.heading.mul_vec3(math.Vec3.Z), gravity: -w.config().gravity_y
+        head_supported: s.head_supported, scale: a.rig.scale
+    }, a.config.balance)
+}
+
+priv fn decide(mut a: ActiveRagdoll, w: phys3.World3D, s: Support) {
+    let scale = a.rig.scale
+    let pelvis = a.frame.body(.Pelvis)
+    let grounded = s.planted[0] || s.planted[1]
+    // Hold the last grounded observation during the short transfer between
+    // supports. In that interval neither foot can supply a balancing force.
+    if grounded {
+        a.unsupported = 0
+        a.balance = measure_balance(a, w, s)
+    } else {
+        a.unsupported += 1
+        a.stable = 0
+    }
+    if !s.head_supported || s.floor.is_none() || a.unsupported.to_f32() * w.dt() > 0.12 {
+        fall(mut a, w.tick(), .NoGround)
+        return
+    }
+    if grounded && (a.balance.level == .Fall || a.frame.velocity.y < -2.7 * scale) {
+        fall(mut a, w.tick(), .Momentum)
+        return
+    }
+    if pelvis.center.y < a.stance.y + 0.47 * scale || pelvis.rotation.mul_vec3(math.Vec3.Y).y < 0.36 {
+        fall(mut a, w.tick(), .Collapsed)
+        return
+    }
+    if a.phase == .Stepping {
+        let elapsed = age(a, w)
+        let f = a.plan.foot
+        if !s.planted[f] { a.plan.lifted = true }
+        if elapsed > a.config.balance.step_seconds + 0.46 && a.plan.lifted && s.planted[f]
+            && a.frame.velocity.length() < 0.42 && pelvis.rotation.mul_vec3(math.Vec3.Y).y > 0.90 {
+            change(mut a, w.tick(), .Standing)
+        } else if elapsed > a.config.balance.step_seconds + 1.18 {
+            fall(mut a, w.tick(), .Unreachable)
+        }
+        return
+    }
+    if !grounded { return }
+    if a.balance.level != .Ankle {
+        a.stable = 0
+        if !a.off_balance {
+            a.off_balance = true
+            emit(mut a, w.tick(), .LostBalance { level: a.balance.level })
+        }
+    } else if a.off_balance {
+        a.stable += 1
+        if a.stable.to_f32() * w.dt() >= 0.08 {
+            a.off_balance = false
+            a.stable = 0
+            emit(mut a, w.tick(), .Recovered)
+        }
+    }
+    if a.balance.level == .Step { start_step(mut a, w, s) }
+}
+
+priv fn stepping_pose(mut a: ActiveRagdoll, elapsed: f32) {
+    let p = a.plan
+    let c = a.config.balance
+    let u = std.f32.clamp(elapsed / std.f32.max(c.step_seconds, 0.01), 0.0, 1.0)
+    let t = myaku_motion.sstep01(u)
+    let arc = 4.0 * u * (1.0 - u)
+    let gather = std.f32.clamp((elapsed - c.step_seconds - 0.13) / 0.28, 0.0, 1.0)
+    let back = myaku_motion.sstep01(gather)
+    let lift = c.step_height * arc * arc + 0.085 * (4.0 * gather * (1.0 - gather))
+    let rest = p.start.add(a.stance.sub(p.origin))
+    let swing = p.start.lerp(p.end, t).lerp(rest, back).add(math.Vec3.Y.scale(lift * a.rig.scale))
+    let root = p.origin.lerp(a.stance, t).add(math.Vec3.Y.scale((0.90 - 0.075 * t * (1.0 - back)) * a.rig.scale))
+    let hips = a.frame.body(.Pelvis).center
+    a.target.set_translation(0, root.add(flat(hips.sub(root)).scale(0.40)))
+    // Both IK chains share the pelvis. Changes to either leg cannot move the other hip.
+    for i in 10..16u64 { a.target.set_rotation(i, math.Quat.IDENTITY) }
+    myaku_motion.compute_palette(a.skeleton, a.target, math.Mat4.IDENTITY, mut a.palette)
+    for f in 0..2u64 {
+        let j = FEET[f].index().to_u16()
+        let goal = if f == p.foot { swing } else { p.other }
+        let _ = myaku_motion.solve_two_bone_ik(mut a.target, a.palette,
+            myaku_motion.TwoBoneChain { root: j - 2, mid: j - 1, tip: j, softness: 0.01 },
+            myaku_motion.TwoBoneGoal { target: goal, pole: a.heading.mul_vec3(math.Vec3.Z) })
+    }
+    a.target.set_translation(0, root)
+    let brace = arc * 0.48
+    a.target.set_rotation(4, myaku_motion.quat_from_axis_turns(math.Vec3.Z, brace))
+    a.target.set_rotation(7, myaku_motion.quat_from_axis_turns(math.Vec3.Z, -brace))
+}
+
+priv fn upright(mut a: ActiveRagdoll, mut w: phys3.World3D, s: Support) {
+    myaku_motion.copy_pose(a.animation, mut a.target)
+    a.target.set_translation(0, a.stance.add(math.Vec3.Y.scale(0.90 * a.rig.scale)))
+    a.target.set_rotation(0, a.heading.mul(a.animation.get_rotation(0)))
+    if a.phase == .Stepping { stepping_pose(mut a, age(a, w)) }
+    if s.planted[0] || s.planted[1] {
+        if a.phase == .Stepping {
+            if a.since == w.tick() { brace(mut w, a.rig, a.frame) }
+            if s.touching && age(a, w) < 0.125 { load_stance(mut w, a) }
+        }
+        if !s.touching { return }
+        balance_torques(mut w, a.rig, s, a.balance, a.config.balance)
+        ground_response(mut w, a.rig, a.frame, a.target, 1.0)
+    }
+}
+
+/// Apply input and emit drive rows before the shared world solve. Call finish
+/// after that solve to publish the corresponding measured pose.
+@budget(max_heap_allocs: 0)
+pub fn ActiveRagdoll.prepare(mut a: ActiveRagdoll, mut w: phys3.World3D, input: Input) -> bool {
+    a.events.clear()
+    if !a.config.is_valid() || a.animation.joint_count() != 16 { return false }
+    if input.hit is .Some(hit) {
+        let .Some(current) = w.ragdoll_frame(a.rig) else { return false }
+        let body = current.body(hit.part)
+        let point = body.center.add(body.rotation.mul_vec3(hit.offset))
+        if !w.apply_impulse_at(a.rig.body(hit.part), hit.impulse, point) { return false }
+    }
+    let .Some(frame) = w.ragdoll_frame(a.rig) else { return false }
+    a.frame = frame
+    let s = support(w, a.rig, frame)
+    if a.phase == .Standing && w.tick() == a.since && !s.touching { initial_support(mut s, w, a.rig, frame) }
+    if a.phase == .Standing || a.phase == .Stepping { decide(mut a, w, s) }
+    if a.phase == .Limp {
+        // A strike to an extremity has not reached the pelvis until the solve.
+        if input.hit is .Some(hit) && hit.impulse.length_sq() > 0.0 {
+            a.recovery.settle.quiet_ticks = 0
+        } else { enter_getup(mut a, w, s) }
+    }
+    match a.phase {
+        .Standing | .Stepping => upright(mut a, mut w, s)
+        .Falling => {
+            let t = age(a, w) / std.f32.max(a.config.release_seconds, 0.001)
+            a.strength = a.release_from * (1.0 - myaku_motion.sstep01(t))
+            if t >= 1.0 { change(mut a, w.tick(), .Limp) }
+        }
+        .Limp => {}
+        .GettingUp => get_up(mut a, mut w, s, input)
+    }
+    a.drives.apply(mut w, a.rig, a.target, a.weights, a.strength)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ActiveRagdoll.finish(mut a: ActiveRagdoll, w: phys3.World3D) -> bool {
+    let .Some(frame) = w.ragdoll_frame(a.rig) else { return false }
+    a.frame = frame
+    myaku_motion.copy_pose(a.pose, mut a.previous)
+    read_pose(frame, mut a.pose)
+    true
+}
