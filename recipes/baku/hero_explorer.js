@@ -19,6 +19,7 @@
 //   ba --session myaku-hero script recipes/baku/hero_explorer.js --root "$PWD"
 //   ba --session myaku-hero session.shutdown
 
+import { bipedActions } from './biped_actions.js';
 import { canonicalize } from './canonical.js';
 import {
   allocPixels, buildPbrMaterial, clamp01, fbm2, heightToNormal,
@@ -436,90 +437,9 @@ const armMod = meshOb.modifiers.new({name: 'Armature', type: 'ARMATURE'});
 armMod.object = armOb;
 armMod.use_vertex_groups = true;
 
-// 3. Pose helpers (world-space XYZ deltas converted into bone local rest basis).
-function rotMatXYZ(rx, ry, rz) {
-  const cx = Math.cos(rx), sx = Math.sin(rx);
-  const cy = Math.cos(ry), sy = Math.sin(ry);
-  const cz = Math.cos(rz), sz = Math.sin(rz);
-  return [
-    [cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
-    [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
-    [-sy,     cy * sx,                cy * cx],
-  ];
-}
-function mat3Mul(a, b) {
-  const r = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
-  for (let i = 0; i < 3; i++) {
-    for (let j = 0; j < 3; j++) {
-      r[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
-    }
-  }
-  return r;
-}
-function mat3Transpose(a) {
-  return [[a[0][0], a[1][0], a[2][0]], [a[0][1], a[1][1], a[2][1]], [a[0][2], a[1][2], a[2][2]]];
-}
-function mat3Vec(a, v) {
-  return [
-    a[0][0] * v[0] + a[0][1] * v[1] + a[0][2] * v[2],
-    a[1][0] * v[0] + a[1][1] * v[1] + a[1][2] * v[2],
-    a[2][0] * v[0] + a[2][1] * v[1] + a[2][2] * v[2],
-  ];
-}
-function mat3ToQuatWXYZ(m) {
-  const trace = m[0][0] + m[1][1] + m[2][2];
-  let w, x, y, z;
-  if (trace > 0) {
-    const s = Math.sqrt(trace + 1.0) * 2.0;
-    w = 0.25 * s; x = (m[2][1] - m[1][2]) / s; y = (m[0][2] - m[2][0]) / s; z = (m[1][0] - m[0][1]) / s;
-  } else if (m[0][0] > m[1][1] && m[0][0] > m[2][2]) {
-    const s = Math.sqrt(1.0 + m[0][0] - m[1][1] - m[2][2]) * 2.0;
-    w = (m[2][1] - m[1][2]) / s; x = 0.25 * s; y = (m[0][1] + m[1][0]) / s; z = (m[0][2] + m[2][0]) / s;
-  } else if (m[1][1] > m[2][2]) {
-    const s = Math.sqrt(1.0 + m[1][1] - m[0][0] - m[2][2]) * 2.0;
-    w = (m[0][2] - m[2][0]) / s; x = (m[0][1] + m[1][0]) / s; y = 0.25 * s; z = (m[1][2] + m[2][1]) / s;
-  } else {
-    const s = Math.sqrt(1.0 + m[2][2] - m[0][0] - m[1][1]) * 2.0;
-    w = (m[1][0] - m[0][1]) / s; x = (m[0][2] + m[2][0]) / s; y = (m[1][2] + m[2][1]) / s; z = 0.25 * s;
-  }
-  const n = Math.hypot(w, x, y, z) || 1.0;
-  return [w / n, x / n, y / n, z / n];
-}
-
-const boneBasis = new Map();
-for (const def of BONES) {
-  const ml = armData.bones.get(def.name).matrix_local;
-  const B = [
-    [ml[0][0], ml[0][1], ml[0][2]],
-    [ml[1][0], ml[1][1], ml[1][2]],
-    [ml[2][0], ml[2][1], ml[2][2]],
-  ];
-  boneBasis.set(def.name, {B, Bt: mat3Transpose(B)});
-}
-function setBonePoseWorld(name, rotXYZ, locXYZ) {
-  const pb = armOb.pose.bones.get(name);
-  const {B, Bt} = boneBasis.get(name);
-  pb.rotation_mode = 'QUATERNION';
-  pb.rotation_quaternion = rotXYZ
-    ? mat3ToQuatWXYZ(mat3Mul(Bt, mat3Mul(rotMatXYZ(rotXYZ[0], rotXYZ[1], rotXYZ[2]), B)))
-    : [1.0, 0.0, 0.0, 0.0];
-  pb.location = locXYZ ? mat3Vec(Bt, locXYZ) : [0.0, 0.0, 0.0];
-}
-function keyAll(frame) {
-  for (const def of BONES) {
-    const pb = armOb.pose.bones.get(def.name);
-    pb.keyframe_insert('rotation_quaternion', {frame, group: def.name});
-    pb.keyframe_insert('location', {frame, group: def.name});
-  }
-}
-function resetPose() {
-  for (const def of BONES) {
-    const pb = armOb.pose.bones.get(def.name);
-    pb.rotation_mode = 'QUATERNION';
-    pb.rotation_quaternion = [1.0, 0.0, 0.0, 0.0];
-    pb.location = [0.0, 0.0, 0.0];
-  }
-}
+// 3. Author animation on the shared skeleton, using this boot's sole extents.
+const { resetPose, setBonePoseWorld, keyAll, strideAction } =
+  bipedActions(armOb, BONES, { toe: 0.183, heel: 0.067 });
 
 if (!armOb.animation_data) armOb.animation_data_create();
 
@@ -542,27 +462,8 @@ for (const f of [1, 6, 11, 16, 21, 26, 31]) {
   keyAll(f);
 }
 
-// Clip 2: Walk (frames 1..31, 1.0 s)
-const THIGH_LEN = 0.42;
-const SHIN_LEN = 0.38;
-const FOOT_HEAD_Z = 0.08;
-function legPose(u, strideAmp, kneeAmp) {
-  const twoPi = 2.0 * Math.PI;
-  const thigh = -strideAmp * Math.cos(u * twoPi);
-  let knee = 0.0;
-  let foot = 0.0;
-  if (u >= 0.5) {
-    const sw = (u - 0.5) / 0.5;
-    knee = kneeAmp * Math.sin(sw * Math.PI);
-    foot = -(thigh + knee * 0.65) + 0.14 * Math.sin(sw * Math.PI);
-  } else {
-    const st = u / 0.5;
-    knee = 0.06 * Math.sin(st * Math.PI);
-    foot = -(thigh + knee);
-  }
-  const ankleZ = 0.88 - THIGH_LEN * Math.cos(thigh) - SHIN_LEN * Math.cos(thigh + knee);
-  return {thigh, knee, foot, ankleZ};
-}
+const walkAct = strideAction('Walk');
+const runAct = strideAction('Run');
 
 function measuredEvaluatedMinZ() {
   C.view_layer.update();
@@ -574,105 +475,6 @@ function measuredEvaluatedMinZ() {
     if (z < m) m = z;
   }
   return m;
-}
-
-// Compensate Pelvis vertical world offset using the real evaluated skinned mesh min Z.
-// If plant=true, shifts boot sole strictly to z = 0.0 on every frame.
-// If plant=false, lifts whenever minZ < 0.0 so airborne frames keep their bounce.
-function compensateGroundContact(action, frameEnd, plant) {
-  armOb.animation_data.action = action;
-  const {Bt} = boneBasis.get('Pelvis');
-  const pb = armOb.pose.bones.get('Pelvis');
-  // Check integer AND half-step sub-frames so linear glTF interpolation never dips below z = 0.0.
-  const halfCorr = [];
-  for (let f = 1; f < frameEnd; f++) {
-    C.scene.frame_set(f, {subframe: 0.5});
-    const mzh = measuredEvaluatedMinZ();
-    halfCorr.push(mzh < 0.0 ? -mzh : 0.0);
-  }
-  for (let f = 1; f <= frameEnd; f++) {
-    C.scene.frame_set(f);
-    const mz = measuredEvaluatedMinZ();
-    const sub = Math.max(
-      f > 1 ? halfCorr[f - 2] : 0.0,
-      f < frameEnd ? halfCorr[f - 1] : 0.0
-    );
-    const corr = plant ? -mz + sub : Math.max(mz < 0.0 ? -mz : 0.0, sub);
-    if (Math.abs(corr) > 0.0001) {
-      const dLoc = mat3Vec(Bt, [0.0, 0.0, corr]);
-      const cur = pb.location;
-      pb.location = [cur[0] + dLoc[0], cur[1] + dLoc[1], cur[2] + dLoc[2]];
-      pb.keyframe_insert('location', {frame: f, group: 'Pelvis'});
-    } else if (f === 1 || f === frameEnd || plant) {
-      pb.keyframe_insert('location', {frame: f, group: 'Pelvis'});
-    }
-  }
-}
-
-const walkAct = D.actions.new('Walk');
-walkAct.use_fake_user = true;
-armOb.animation_data.action = walkAct;
-for (let f = 1; f <= 31; f++) {
-  C.scene.frame_set(f);
-  const phase = (f - 1) / 30;
-  const pL = legPose(phase % 1.0, 0.44, 0.78);
-  const pR = legPose((phase + 0.5) % 1.0, 0.44, 0.78);
-  const twoPi = 2.0 * Math.PI;
-  resetPose();
-  const dz = FOOT_HEAD_Z - Math.min(pL.ankleZ, pR.ankleZ);
-  const yaw = 0.09 * Math.cos(phase * twoPi);
-  setBonePoseWorld('Pelvis',   [0.0, 0.0, yaw], [0.0, 0.0, dz]);
-  setBonePoseWorld('Spine',    [0.08, 0.0, -yaw * 1.4], null);
-  setBonePoseWorld('Head',     [-0.06, 0.0, yaw * 0.5], null);
-  setBonePoseWorld('ThighL',   [pL.thigh, 0.0, 0.0], null);
-  setBonePoseWorld('ShinL',    [pL.knee, 0.0, 0.0], null);
-  setBonePoseWorld('FootL',    [pL.foot, 0.0, 0.0], null);
-  setBonePoseWorld('ThighR',   [pR.thigh, 0.0, 0.0], null);
-  setBonePoseWorld('ShinR',    [pR.knee, 0.0, 0.0], null);
-  setBonePoseWorld('FootR',    [pR.foot, 0.0, 0.0], null);
-  setBonePoseWorld('ArmL',     [0.44 * Math.cos(phase * twoPi), 0.0, 0.0], null);
-  setBonePoseWorld('ForearmL', [-0.28 - 0.18 * Math.max(0.0, -Math.cos(phase * twoPi)), 0.0, 0.0], null);
-  setBonePoseWorld('ArmR',     [-0.44 * Math.cos(phase * twoPi), 0.0, 0.0], null);
-  setBonePoseWorld('ForearmR', [-0.28 - 0.18 * Math.max(0.0, Math.cos(phase * twoPi)), 0.0, 0.0], null);
-  // Two-pass exact evaluated ground contact compensation (handles sole pitch + heel/toe corners).
-  const mz = measuredEvaluatedMinZ();
-  const dzComp = dz - mz;
-  setBonePoseWorld('Pelvis',   [0.0, 0.0, yaw], [0.0, 0.0, dzComp]);
-  keyAll(f);
-}
-
-// Clip 3: Run (frames 1..21, 0.67 s energetic stride)
-const runAct = D.actions.new('Run');
-runAct.use_fake_user = true;
-armOb.animation_data.action = runAct;
-for (let f = 1; f <= 21; f++) {
-  C.scene.frame_set(f);
-  const phase = (f - 1) / 20;
-  const pL = legPose(phase % 1.0, 0.72, 1.32);
-  const pR = legPose((phase + 0.5) % 1.0, 0.72, 1.32);
-  const twoPi = 2.0 * Math.PI;
-  resetPose();
-  const bounce = 0.045 * Math.sin(phase * 2.0 * twoPi);
-  const dz = (FOOT_HEAD_Z - Math.min(pL.ankleZ, pR.ankleZ)) + bounce;
-  const yaw = 0.16 * Math.cos(phase * twoPi);
-  setBonePoseWorld('Pelvis',   [0.06, 0.0, yaw], [0.0, 0.0, dz]);
-  setBonePoseWorld('Spine',    [0.24, 0.0, -yaw * 1.6], null);
-  setBonePoseWorld('Head',     [-0.22, 0.0, yaw * 0.6], null);
-  setBonePoseWorld('ThighL',   [pL.thigh, 0.0, 0.0], null);
-  setBonePoseWorld('ShinL',    [pL.knee, 0.0, 0.0], null);
-  setBonePoseWorld('FootL',    [pL.foot, 0.0, 0.0], null);
-  setBonePoseWorld('ThighR',   [pR.thigh, 0.0, 0.0], null);
-  setBonePoseWorld('ShinR',    [pR.knee, 0.0, 0.0], null);
-  setBonePoseWorld('FootR',    [pR.foot, 0.0, 0.0], null);
-  setBonePoseWorld('ArmL',     [0.82 * Math.cos(phase * twoPi), 0.0, 0.0], null);
-  setBonePoseWorld('ForearmL', [-0.95, 0.0, 0.0], null);
-  setBonePoseWorld('ArmR',     [-0.82 * Math.cos(phase * twoPi), 0.0, 0.0], null);
-  setBonePoseWorld('ForearmR', [-0.95, 0.0, 0.0], null);
-  // Keep airborne bounce when above ground; lift cleanly whenever boot sole dips below z = 0.0.
-  const mz = measuredEvaluatedMinZ();
-  const dzComp = mz < 0.012 ? dz + (0.012 - mz) : dz;
-  setBonePoseWorld('Pelvis',   [0.06, 0.0, yaw], [0.0, 0.0, dzComp]);
-  keyAll(f);
 }
 
 // Clip 4: Interact (frames 1..37, 1.2 s reach / warm lantern check / settle back)
@@ -695,7 +497,8 @@ for (const f of [1, 7, 13, 19, 25, 31, 37]) {
   keyAll(f);
 }
 
-// Strict per-frame evaluated-mesh ground-contact verification across ALL 4 clips.
+// Verify the actual skinned soles at 60 Hz, including glTF half frames.
+// Fail on a bad key rather than displacing the whole character to hide it.
 const clipBounds = [];
 for (const [name, act, endF, plant] of [
   ['Idle', idleAct, 31, true],
@@ -703,17 +506,19 @@ for (const [name, act, endF, plant] of [
   ['Run', runAct, 21, false],
   ['Interact', interactAct, 37, true],
 ]) {
-  compensateGroundContact(act, endF, plant);
   armOb.animation_data.action = act;
   let worstMinZ = Infinity;
   let maxMinZ = -Infinity;
-  for (let f = 1; f <= endF; f++) {
-    C.scene.frame_set(f);
+  for (let f = 1; f <= endF; f += 0.5) {
+    C.scene.frame_set(Math.floor(f), {subframe: f % 1});
     const mz = measuredEvaluatedMinZ();
     if (mz < worstMinZ) worstMinZ = mz;
     if (mz > maxMinZ) maxMinZ = mz;
   }
   clipBounds.push({name, min_z: Number(worstMinZ.toFixed(5)), max_min_z: Number(maxMinZ.toFixed(5))});
+  if (plant && maxMinZ > 0.003) {
+    throw new Error(`Floating feet in clip ${name}: min_z=${maxMinZ.toFixed(5)} m`);
+  }
   if (worstMinZ < -0.003) {
     throw new Error(`Ground penetration in clip ${name}: worst min_z=${worstMinZ.toFixed(5)} m (< -0.003 m)`);
   }
