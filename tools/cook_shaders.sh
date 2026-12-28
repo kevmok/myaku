@@ -336,6 +336,7 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
                 ssao.frag) layout="0 64 128 144 148 152 156 160" ;;
                 particle.vert) layout="0 16 32 0 0 64 80 96 0 112" ;;
                 quad.vert|cube.frag) layout="0 16 32" ;;
+                batch2d.frag) layout="0 16 32 48" ;;
                 cube.vert) layout="0 64 128" ;;
                 mesh3d.vert|pbr3d.vert) layout="0 64 128 192" ;;
                 mesh3d.frag) layout="0 16 32 48 64 80 96 112 128" ;;
