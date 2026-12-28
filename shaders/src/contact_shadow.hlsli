@@ -17,12 +17,6 @@ float2 contact_depth_size() {
     return float2(w, h);
 }
 
-// A half-resolution pixel centre can land exactly between full-size samples.
-// Use the same full-size texel for depth, position and the bilateral filter.
-float2 contact_uv(float2 uv, float2 size) {
-    return (floor(uv * size) + 0.5) / size;
-}
-
 bool contact_ortho() { return projection.z != 0.0; }
 
 float contact_depth(float z) {

@@ -10,10 +10,10 @@ float slope(float2 uv, float2 step_uv, float z) {
 
 // March toward the sun in view space. A nearby foreground depth can block the
 // ray. A large gap is a disconnected foreground layer, not a solid column.
-float4 fs_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target0 {
+float4 fs_main(float4 pos : SV_Position) : SV_Target0 {
     bool ortho = contact_ortho();
     float2 size = contact_depth_size();
-    uv = contact_uv(uv, size);
+    float2 uv = half_depth_uv(floor(pos.xy), size);
     float z = depth_tex.SampleLevel(depth_samp, uv, 0);
     if (camera_empty(z, ortho)) return 1.0;
     float2 texel = 1.0 / size;
