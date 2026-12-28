@@ -1,0 +1,168 @@
+// Opt-in v2. Keep WireWriter / WireReader and all legacy traffic at v1.
+namespace myaku_net
+
+pub const DELTA_VERSION: u16 = 2
+priv const SNAPSHOT_TAG: u64 = 5
+priv const MAX_DELTA_ENTITIES: u64 = 1024
+
+@derive(Copy)
+pub struct DeltaHeader {
+    pub server_tick: u64
+    pub baseline_tick: u64
+    pub revision: u64
+    pub clock: ClockNudge = ClockNudge {}
+}
+
+pub fn NetSnapshot.keyframe_base() -> NetSnapshot {
+    NetSnapshot { server_tick: 0, revision: 0 }
+}
+
+priv fn DeltaHeader.validate(h: DeltaHeader) fails { Error } {
+    if h.server_tick <= h.baseline_tick || h.clock.delta_ppm < -20000 || h.clock.delta_ppm > 20000 {
+        fail .InvalidPacket
+    }
+}
+
+priv fn BitWriter.write_entity_delta(mut w: BitWriter, mut out: [u8], mask: u64,
+    before: NetEntityState, after: NetEntityState) fails { Error } {
+    w.write_bits(mut out, mask, 16)?
+    for i in 0..FIELD_COUNT {
+        if mask & (1 << i) == 0 { continue }
+        if BODY_SCHEMA.fields[i].quant == .SmallestThree10 {
+            if i == 10 { w.write_bits(mut out, pack_smallest_three(after).to_u64(), 32)? }
+        } else {
+            w.write_zigzag(mut out, field_value(after, i) - field_value(before, i))?
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DeltaBatch.write(batch: DeltaBatch, mut out: [u8], h: DeltaHeader, ack: [u32]) -> u64 fails { Error } {
+    h.validate()?
+    if ack.len() > 255 || batch.count > MAX_DELTA_ENTITIES { fail .PayloadTooLarge }
+    let w = BitWriter {}
+    w.write_bits(mut out, DELTA_VERSION.to_u64(), 16)?
+    w.write_bits(mut out, SNAPSHOT_TAG, 8)?
+    w.write_varint(mut out, h.server_tick)?
+    w.write_varint(mut out, h.baseline_tick)?
+    w.write_varint(mut out, h.revision)?
+    w.write_zigzag(mut out, h.clock.delta_ppm.to_i64())?
+    w.write_varint(mut out, ack.len())?
+    for seq in ack { w.write_varint(mut out, seq.to_u64())? }
+    w.write_varint(mut out, batch.count)?
+    let last: u64 = 0
+    let v = batch.rows.view_of()
+    for i in 0..batch.count {
+        let slot = batch.dirty_indices[i].to_u64()
+        let id = v.after[slot].net_id.raw
+        let kind = v.kind[slot]
+        if h.baseline_tick == 0 && kind != SPAWN { fail .InvalidPacket }
+        w.write_varint(mut out, id - last)?
+        w.write_bits(mut out, kind.to_u64(), 2)?
+        if kind != DESPAWN {
+            w.write_entity_delta(mut out, v.dirty_mask[slot], v.before[slot], v.after[slot])?
+        }
+        last = id
+    }
+    if w.byte_len() > MAX_PACKET_BYTES.to_u64() { fail .PayloadTooLarge }
+    w.byte_len()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DeltaBatch.encode(mut batch: DeltaBatch, mut out: [u8], base: NetSnapshot,
+    current: NetSnapshot, clock: ClockNudge) -> u64 fails { Error } {
+    if (base.server_tick == 0 && !base.entities.is_empty())
+        || (base.server_tick != 0 && base.revision != current.revision) { fail .MissingBaseline }
+    if current.entities.len() > MAX_DELTA_ENTITIES { fail .PayloadTooLarge }
+    batch.prepare(base, current)?
+    batch.write(mut out, DeltaHeader {
+        server_tick: current.server_tick, baseline_tick: base.server_tick, revision: current.revision, clock
+    }, current.ack_seq)?
+}
+
+priv fn BitReader.read_delta_header(mut r: BitReader, bytes: [u8]) -> DeltaHeader fails { Error } {
+    if bytes.len() > MAX_PACKET_BYTES.to_u64() { fail .PayloadTooLarge }
+    if r.read_bits(bytes, 16)? != DELTA_VERSION.to_u64() { fail .VersionMismatch }
+    if r.read_bits(bytes, 8)? != SNAPSHOT_TAG { fail .DecodeError }
+    let tick = r.read_varint(bytes)?
+    let base = r.read_varint(bytes)?
+    let revision = r.read_varint(bytes)?
+    let ppm = r.read_zigzag(bytes)?
+    if ppm < -20000 || ppm > 20000 { fail .DecodeError }
+    let h = DeltaHeader {
+        server_tick: tick, baseline_tick: base, revision, clock: ClockNudge { delta_ppm: ppm.to_i16() }
+    }
+    h.validate()?
+    h
+}
+
+pub fn DeltaHeader.read(bytes: [u8]) -> DeltaHeader fails { Error } {
+    let r = BitReader {}
+    r.read_delta_header(bytes)?
+}
+
+priv fn BitReader.read_entity_delta(mut r: BitReader, bytes: [u8], old: NetEntityState,
+    spawn: bool) -> NetEntityState fails { Error } {
+    let mask = r.read_bits(bytes, 16)?
+    if !spawn && mask == 0 { fail .DecodeError }
+    if mask & QUAT_MASK != 0 && mask & QUAT_MASK != QUAT_MASK { fail .DecodeError }
+    let e = old
+    for i in 0..FIELD_COUNT {
+        if mask & (1 << i) == 0 { continue }
+        if BODY_SCHEMA.fields[i].quant == .SmallestThree10 {
+            if i == 10 { unpack_smallest_three(mut e, r.read_bits(bytes, 32)?.to_u32())? }
+        } else {
+            let delta = r.read_zigzag(bytes)?
+            if delta == 0 || delta < -4294967295 || delta > 4294967295 { fail .DecodeError }
+            set_field(mut e, i, field_value(old, i) + delta)?
+        }
+    }
+    e
+}
+
+// Merge into a fresh result so a malformed frame never mutates a baseline.
+// A missing baseline is recoverable: request tick zero on the next input.
+pub fn decode_delta(bytes: [u8], base: NetSnapshot) -> NetSnapshot fails { Error } {
+    let r = BitReader {}
+    let h = r.read_delta_header(bytes)?
+    if base.server_tick != h.baseline_tick || (h.baseline_tick != 0 && base.revision != h.revision)
+        || (h.baseline_tick == 0 && !base.entities.is_empty()) { fail .MissingBaseline }
+    base.validate()?
+    let seats = r.read_varint(bytes)?
+    if seats > 255 { fail .DecodeError }
+    let result = NetSnapshot { server_tick: h.server_tick, revision: h.revision }
+    for _ in 0..seats {
+        let seq = r.read_varint(bytes)?
+        if seq > std.u32.MAX.to_u64() { fail .DecodeError }
+        result.ack_seq.push(seq.to_u32())
+    }
+    let count = r.read_varint(bytes)?
+    if count > MAX_DELTA_ENTITIES || base.entities.len() > MAX_DELTA_ENTITIES { fail .DecodeError }
+    let i: u64 = 0
+    let last: u64 = 0
+    for _ in 0..count {
+        let gap = r.read_varint(bytes)?
+        if gap == 0 || gap > std.u64.MAX - last { fail .DecodeError }
+        let id = core.NetId { raw: last + gap }
+        last = id.raw
+        while i < base.entities.len() && base.entities[i].net_id.raw < id.raw {
+            result.entities.push(base.entities[i])
+            i += 1
+        }
+        let exists = i < base.entities.len() && base.entities[i].net_id == id
+        let kind = r.read_bits(bytes, 2)?.to_u8()
+        if kind == SPAWN && !exists {
+            result.entities.push(r.read_entity_delta(bytes, NetEntityState { net_id: id }, true)?)
+        } else if exists && (kind == UPDATE || kind == DESPAWN) {
+            if kind == UPDATE { result.entities.push(r.read_entity_delta(bytes, base.entities[i], false)?) }
+            i += 1
+        } else { fail .DecodeError }
+    }
+    r.finish(bytes)?
+    while i < base.entities.len() {
+        result.entities.push(base.entities[i])
+        i += 1
+    }
+    if result.entities.len() > MAX_DELTA_ENTITIES { fail .DecodeError }
+    result
+}
