@@ -88,6 +88,10 @@ pub fn embedded_msl_shaders() -> CookedShaderSet {
     particle_soft_msl(mut set.blobs)
     outdoor_msl(mut set.blobs)
     contact_msl(mut set.blobs)
+    style_surfaces_msl(mut set.blobs)
+    style_retro_meshes_msl(mut set.blobs)
+    style_post_msl(mut set.blobs)
+    style_paint_msl(mut set.blobs)
     set
 }
 
@@ -240,6 +244,61 @@ pub fn embedded_shipping_msl_shaders_contact() -> CookedShaderSet {
     CookedShaderSet { blobs: move blobs, entries: SHADER_INDICES_CONTACT.to_vec() }
 }
 
+priv fn style_surfaces_msl(mut blobs: Vec<Vec<u8>>) {
+    style_lit_msl(mut blobs)
+    style_terrain_msl(mut blobs)
+}
+
+priv fn style_retro_meshes_msl(mut blobs: Vec<Vec<u8>>) {
+    style_retro_msl(mut blobs)
+    style_retro_lbs_msl(mut blobs)
+    style_retro_dqs_msl(mut blobs)
+    style_retro_instanced_msl(mut blobs)
+    style_retro_wind_msl(mut blobs)
+    style_retro_depth_msl(mut blobs)
+    style_retro_terrain_msl(mut blobs)
+}
+
+priv fn style_post_msl(mut blobs: Vec<Vec<u8>>) {
+    style_resolve_msl(mut blobs)
+    style_point_msl(mut blobs)
+}
+
+priv fn style_paint_msl(mut blobs: Vec<Vec<u8>>) {
+    style_tensor_msl(mut blobs)
+    style_tensor_blur_msl(mut blobs)
+    style_oil_msl(mut blobs)
+}
+
+pub fn embedded_shipping_msl_shaders_style_surfaces() -> CookedShaderSet {
+    let blobs: Vec<Vec<u8>> = []
+    style_surfaces_msl(mut blobs)
+    CookedShaderSet { blobs: move blobs, entries: [STYLE_LIT_FS, STYLE_TERRAIN_FS] }
+}
+
+pub fn embedded_shipping_msl_shaders_style_retro() -> CookedShaderSet {
+    let blobs: Vec<Vec<u8>> = []
+    style_retro_meshes_msl(mut blobs)
+    CookedShaderSet { blobs: move blobs, entries: [
+        STYLE_RETRO_VS, STYLE_RETRO_FS, STYLE_RETRO_LBS_VS, STYLE_RETRO_DQS_VS, STYLE_RETRO_INSTANCED_VS,
+        STYLE_RETRO_WIND_VS, STYLE_RETRO_DEPTH_FS, STYLE_RETRO_TERRAIN_VS, STYLE_RETRO_TERRAIN_FS
+    ] }
+}
+
+pub fn embedded_shipping_msl_shaders_style_post() -> CookedShaderSet {
+    let blobs: Vec<Vec<u8>> = []
+    fullscreen_msl(mut blobs)
+    style_post_msl(mut blobs)
+    CookedShaderSet { blobs: move blobs, entries: [FULLSCREEN_VS, STYLE_RESOLVE_FS, STYLE_POINT_FS] }
+}
+
+pub fn embedded_shipping_msl_shaders_style_paint() -> CookedShaderSet {
+    let blobs: Vec<Vec<u8>> = []
+    fullscreen_msl(mut blobs)
+    style_paint_msl(mut blobs)
+    CookedShaderSet { blobs: move blobs, entries: [FULLSCREEN_VS, STYLE_TENSOR_FS, STYLE_TENSOR_BLUR_FS, STYLE_OIL_FS] }
+}
+
 priv fn graphics_ids_msl(mut blobs: Vec<Vec<u8>>) {
     id_cutout_msl(mut blobs)
     skinned_id_cutout_msl(mut blobs)
@@ -275,7 +334,10 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
     composite2d:frag skinned_pbr3d_dqs:vert skinned3d_dqs_shadow:vert skinned_dqs_depth_cutout:vert \
     outline_dqs:vert particle_soft \
     terrain3d water3d sky_hdr:frag pbr3d_wind_instanced:vert depth_wind_instanced:vert \
-    depth_cutout_instanced:vert depth_cutout_wind_instanced:vert "${contact_stages[@]}"; do
+    depth_cutout_instanced:vert depth_cutout_wind_instanced:vert "${contact_stages[@]}" \
+    style_lit:frag style_terrain:frag style_retro style_retro_lbs:vert style_retro_dqs:vert \
+    style_retro_instanced:vert style_retro_wind:vert style_retro_depth:frag style_retro_terrain \
+    style_resolve:frag style_point:frag style_tensor:frag style_tensor_blur:frag style_oil:frag; do
     name=${program%%:*}
     exts="vert frag"
     if [[ $program == *:* ]]; then exts=${program#*:}; fi
@@ -293,6 +355,12 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
             storage=1
         fi
         stem="$name.$ext"
+        # New art programs are identified by name in Blood, wherever the group lands.
+        if [[ $name == style_* ]]; then
+            suffix=VS
+            if [[ $ext == frag ]]; then suffix=FS; fi
+            printf 'priv const %s_%s: u64 = %d\n' "$(echo "$name" | tr '[:lower:]' '[:upper:]')" "$suffix" "$index" >> "$tmp/style_indices"
+        fi
         case "$stem" in
             pbr3d.frag) uniforms=3 samplers=10 ;;
             sky.frag) samplers=1 ;;
@@ -317,6 +385,15 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
             sky_hdr.frag) samplers=1 ;;
             pbr3d_wind_instanced.vert|depth_wind_instanced.vert) storage=1 ;;
             depth_cutout_instanced.vert|depth_cutout_wind_instanced.vert) storage=1 ;;
+            style_lit.frag) uniforms=3 samplers=11 ;;
+            style_terrain.frag) uniforms=3 samplers=8 ;;
+            style_retro.vert|style_retro_terrain.vert) uniforms=2 ;;
+            style_retro_lbs.vert|style_retro_dqs.vert|style_retro_instanced.vert|style_retro_wind.vert) uniforms=2 storage=1 ;;
+            style_retro.frag) uniforms=3 samplers=6 ;;
+            style_retro_terrain.frag) uniforms=3 samplers=9 ;;
+            style_retro_depth.frag|style_point.frag|style_tensor.frag|style_tensor_blur.frag) samplers=1 ;;
+            style_resolve.frag) samplers=3 ;;
+            style_oil.frag) samplers=2 ;;
         esac
         # New stages always use the same validated SPIR-V route, even on a shadercross host.
         route=$cook
@@ -372,12 +449,23 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
                 particle_soft.vert) layout="0 16 32 0 0 64 80 96 0 112" ;;
                 particle_soft.frag) layout="0 16 32 48" ;;
                 terrain3d.vert) layout="0 64" ;;
-                terrain3d.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 0 256 272 288 304 320 336 0 16 80 96 112 736 352 128" ;;
+                terrain3d.frag|style_retro_terrain.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 0 256 272 288 304 320 336 0 16 80 96 112 736 352 128" ;;
                 water3d.vert) layout="0 64 80 96 112" ;;
                 water3d.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 0 256 272 288 304 320 336 0 16 32 48 64 736 352 80" ;;
                 sky_hdr.frag) layout="0 64 80 96" ;;
                 depth_cutout_instanced.vert) layout="0 64 128 192 0 0 64 0 80" ;;
                 pbr3d_wind_instanced.vert|depth_wind_instanced.vert|depth_cutout_wind_instanced.vert) layout="0 64 80 96 0 64 128 192 0 0 112" ;;
+                style_lit.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 0 256 272 288 304 320 336 0 16 32 48 64 68 72 76 80 84 88 92 96 112 128 736 352 144" ;;
+                style_terrain.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 0 256 272 288 304 320 336 0 16 80 96 112 128 736 352 144" ;;
+                style_retro.vert) layout="0 64 128 0 16 192 32" ;;
+                style_retro.frag) layout="0 16 32 48 64 68 72 76 80 84 88 92 96 0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 0 256 272 288 304 320 336 112 736 352" ;;
+                style_retro_lbs.vert) layout="0 0 0 64 128 192 0 16 0 208 32" ;;
+                style_retro_dqs.vert) layout="0 16 0 0 64 128 192 0 16 0 208 32" ;;
+                style_retro_instanced.vert) layout="0 64 128 192 0 0 64 0 16 0 80 32" ;;
+                style_retro_wind.vert) layout="0 64 80 96 0 64 128 192 0 0 16 0 112 32" ;;
+                style_retro_depth.frag) layout="0 16 32 48 64 68 72 76 80 84 88 92 96 112" ;;
+                style_retro_terrain.vert) layout="0 0 16 64 32" ;;
+                style_resolve.frag) layout="0 16 32 96 112 128 144 160" ;;
                 *) layout="0 16" ;;
             esac
             # Reflection lists field offsets first, then block sizes (0 for runtime arrays).
@@ -428,6 +516,8 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
     done
     printf '}\n' >> "$fallback"
 done
+echo >> "$fallback"
+cat "$tmp/style_indices" >> "$fallback"
 printf '\n]}\n' >> "$manifest"
 # Name the new stages at cook time. Other groups may be appended independently.
 printf '\npriv const CONTACT_SHADOW_FS: u64 = %d\npriv const CONTACT_FILTER_FS: u64 = %d\n' \

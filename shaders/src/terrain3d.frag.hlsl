@@ -2,7 +2,11 @@ struct Varyings {
     float4 sv_pos : SV_Position;
     float3 world_pos : TEXCOORD0;
     float3 world_normal : TEXCOORD1;
+#ifdef STYLE_RETRO
+    noperspective float2 uv : TEXCOORD2;
+#else
     float2 uv : TEXCOORD2;
+#endif
     float4 splat : TEXCOORD3;
 };
 
@@ -14,7 +18,9 @@ Texture2DArray<float> sun_depth : register(t3, space2);
 Texture2D<float> spot_depth : register(t4, space2);
 TextureCube<float4> env_tex : register(t5, space2);
 Texture2D<float4> ao_tex : register(t6, space2);
+#ifndef STYLE_SURFACE
 Texture2D<float2> dfg_tex : register(t7, space2);
+#endif
 SamplerState albedo_samp : register(s0, space2);
 SamplerState normal_samp : register(s1, space2);
 SamplerState orm_samp : register(s2, space2);
@@ -22,10 +28,17 @@ SamplerState sun_samp : register(s3, space2);
 SamplerState spot_samp : register(s4, space2);
 SamplerState env_samp : register(s5, space2);
 SamplerState ao_samp : register(s6, space2);
+#ifndef STYLE_SURFACE
 SamplerState dfg_samp : register(s7, space2);
+#endif
 
+#ifdef STYLE_SURFACE
+Texture2D<float> contact_tex : register(t7, space2);
+SamplerState contact_samp : register(s7, space2);
+#else
 Texture2D<float> contact_tex : register(t8, space2);
 SamplerState contact_samp : register(s8, space2);
+#endif
 
 cbuffer TerrainFragUniform : register(b0, space3) {
     // Texture repeats per metre.
@@ -37,9 +50,15 @@ cbuffer TerrainFragUniform : register(b0, space3) {
     float4 wet_params;
     // (normal scale, occlusion strength, hex weight exponent, hex rotation strength).
     float4 detail;
+#ifdef STYLE_SURFACE
+    float4 style_art;
+#endif
 };
 
 #include "pbr_scene.hlsli"
+#ifdef STYLE_SURFACE
+#include "style_lighting.hlsli"
+#endif
 
 struct Ground {
     float3 albedo;
@@ -173,6 +192,10 @@ float4 fs_main(Varyings v) : SV_Target0 {
         rough *= lerp(1.0, wet_params.z, wet);
     }
 
+#ifdef STYLE_SURFACE
+    float ao = lerp(1.0, saturate(g.orm.r), saturate(detail.y));
+    return illustrate(v,geom,n,dx,dy,albedo,metallic,rough,ao,float4(1,0.5,1,0),-1,0,false);
+#else
     float3 nx = ddx(geom), ny = ddy(geom);
     float variance = 0.15 * (dot(nx,nx) + dot(ny,ny));
     float perceptual = clamp(rough, 0.045, 1.0);
@@ -232,4 +255,5 @@ float4 fs_main(Varyings v) : SV_Target0 {
                 + 0.25 * metallic * hemisphere(reflected) * fresnel(f0, nv) * spec_ao;
     }
     return float4(height_fog(direct + ambient, eye, view, 1.0), 1.0);
+#endif
 }
