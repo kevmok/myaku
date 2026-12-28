@@ -1,0 +1,213 @@
+// Live 3D edit barrier. Preview, commit, undo and redo use the same authored validation
+// and physics path. A failed setter, spawn or joint rebind cannot leak a partial revision.
+namespace lab
+
+priv enum AuthorAction3D {
+    Apply(author.EditOp3D)
+    Undo
+    Redo
+}
+
+priv struct PendingEdit3D {
+    base: u64
+    action: AuthorAction3D
+    digest: u64
+}
+
+priv fn require_edit_available_3d(sb: Sandbox3D) fails { SandboxError } {
+    if sb.pending_edit.is_some() {
+        fail .Physics { reason: "an edit is already pending at the next tick boundary" }
+    }
+}
+
+priv fn pending_digest(base: u64, action: AuthorAction3D, scene: author.Scene3D) -> u64 {
+    // A patch can explicitly restore a live axis even when its authored value is
+    // unchanged. Preserve that distinction alongside the resulting authored state.
+    let tag = match action {
+        .Apply(.PatchEntity { id, patch }) => "patch $id ${patch.encode_sparse()}"
+        .Apply(op) => op.label()
+        .Undo => "undo"
+        .Redo => "redo"
+    }
+    hash3d_str(hash3d_str(base, tag), std.json.encode(scene))
+}
+
+priv fn edit_pose_mask(action: AuthorAction3D) -> Option<PoseMask3D> {
+    match action {
+        .Apply(.PatchEntity { patch, .. }) => .Some(PoseMask3D {
+            set_x: patch.x.is_set()
+            set_y: patch.y.is_set()
+            set_z: patch.z.is_set()
+            set_rot: patch.yaw_deg.is_set() || patch.qx.is_set() || patch.qy.is_set() || patch.qz.is_set() || patch.qw.is_set()
+        })
+        .Apply(.MoveEntity { .. }) => .Some(PoseMask3D { set_x: true, set_y: true, set_z: true, set_rot: true })
+        _ => .None
+    }
+}
+
+priv fn detach_body_3d(mut sb: Sandbox3D, name: str, system: str) fails { SandboxError } {
+    let .Some(id) = sb.name_to_entity.remove(name) else { return }
+    if sb.grabbed_entity == .Some(id) { release_active_grab_3d(mut sb) }
+    if sb.gizmo_drag.entity == name { sb.gizmo_drag = GizmoDragState {} }
+    if sb.entity_to_object_id.remove(id) is .Some(oid) {
+        let _ = sb.object_id_to_entity.remove(oid)
+    }
+    let _ = sb.entity_to_name.remove(id)
+    let _ = sb.ledger_baseline.remove(id)
+    if !sb.physics.remove_body(id) { fail .Physics { reason: "$name: missing body during edit" } }
+    sb.journal.record(world.WriteRecord {
+        tick: sb.physics.tick(), system: system.clone(), entity: id
+        field: "spawn", before: "present", after: "removed"
+    })
+}
+
+/// Preserve live motion on a family change, except the axes the author explicitly moved.
+priv fn attach_body_3d(
+    mut sb: Sandbox3D
+    resolved: author.ResolvedEntity3D
+    previous: Option<phys3.Body3D>
+    mask: PoseMask3D
+    object_id: u32
+    system: str
+) -> core.EntityId fails { SandboxError } {
+    let def = body_def_from_resolved(resolved)
+    if previous is .Some(body) {
+        if !mask.set_x { def.position.x = body.pose.position.x }
+        if !mask.set_y { def.position.y = body.pose.position.y }
+        if !mask.set_z { def.position.z = body.pose.position.z }
+        if !mask.set_rot { def.rotation = body.pose.rotation }
+        def.velocity = body.velocity
+        def.angular_velocity = body.angular_velocity
+        def.is_bullet = body.is_bullet
+        def.layer = body.layer
+        def.mask = body.mask
+        def.sensor = body.sensor
+    }
+    let id = sb.physics.spawn_body(def) catch {
+        phys3.InvalidBody3D { reason } => fail .Physics { reason: "${resolved.id}: $reason" }
+    }
+    sb.name_to_entity.insert(resolved.id.clone(), id)
+    sb.entity_to_name.insert(id, resolved.id.clone())
+    sb.entity_to_object_id.insert(id, object_id)
+    sb.object_id_to_entity.insert(object_id, id)
+    sb.journal.record(world.WriteRecord {
+        tick: sb.physics.tick(), system: system.clone(), entity: id
+        field: "spawn", before: "absent", after: "spawned"
+    })
+    id
+}
+
+priv fn sync_scene_diff_3d(
+    mut sb: Sandbox3D
+    before: author.Scene3D
+    system: str
+    explicit_mask: Option<PoseMask3D>
+    mut receipt: author.EditReceipt
+) fails { SandboxError } {
+    let after = sb.session.authored
+    let prior_indices: Map<str, u64> = Map.new()
+    let remaining: Set<str> = []
+    for e in after.entities { let _ = remaining.insert(e.id.clone()) }
+    for i in 0..before.entities.len() {
+        let old = before.entities[i]
+        prior_indices.insert(old.id.clone(), i)
+        if remaining.contains(old.id) { continue }
+        let was = sb.entity_id(old.id)
+        detach_body_3d(mut sb, old.id, system)?
+        let _ = sb.resolved_entities.remove(old.id)
+        if sb.selected_entity is .Some(sel) && sel == old.id { sb.selected_entity = .None }
+        receipt.remaps.push(author.EntityRemap { entity_id: old.id.clone(), before: was, after: .None })
+    }
+
+    for entry in author.plan_spawn_order(after) {
+        let e = after.entities[entry.scene_index]
+        let prior = prior_indices.lookup(e.id)
+        if prior is .Some(i) && before.entities[i] == e { continue }
+        let resolved = sb.session.resolve(e.id) catch { err => fail .Author(err) }
+        validate_resolved_physics_3d(resolved)?
+        let mask = explicit_mask ?? PoseMask3D {}
+        if prior is .Some(i) {
+            let prev = before.entities[i]
+            let .Some(old) = sb.resolved_entities.get_view(e.id) else { fail .UnknownEntity { id: e.id.clone() } }
+            if author.classify_impact(old, resolved) == .InPlace {
+                sync_entity_to_live_3d(mut sb, prev, e, system, explicit_mask, move resolved)?
+                continue
+            }
+            if explicit_mask.is_none() {
+                mask = PoseMask3D {
+                    set_x: e.x != prev.x, set_y: e.y != prev.y, set_z: e.z != prev.z
+                    set_rot: e.qx != prev.qx || e.qy != prev.qy || e.qz != prev.qz || e.qw != prev.qw
+                }
+            }
+        }
+        let previous = sb.body_of(e.id)
+        let was = sb.entity_id(e.id)
+        let oid = if was is .Some(id) { sb.object_id_of(id) } else { next_free_object_id(sb) }
+        detach_body_3d(mut sb, e.id, system)?
+        let now: Option<core.EntityId> = if resolved.visual_only {
+            .None
+        } else {
+            .Some(attach_body_3d(mut sb, resolved, previous, mask, oid, system)?)
+        }
+        receipt.remaps.push(author.EntityRemap { entity_id: e.id.clone(), before: was, after: now })
+        sb.resolved_entities.insert(e.id.clone(), resolved)
+    }
+    if !receipt.remaps.is_empty() {
+        bind_scene_joints_3d(sb.session.authored, mut sb.physics, sb.name_to_entity, mut sb.spring_joints, mut sb.ball_socket_joints)?
+    }
+    sb.last_hash = sb.state_hash()
+}
+
+priv fn commit_edit_3d(mut sb: Sandbox3D, base: u64, action: AuthorAction3D, dry_run: bool) -> author.EditReceipt fails { SandboxError } {
+    if base != sb.session.revision {
+        fail .Author(.RevisionConflict { expected: sb.session.revision, actual: base })
+    }
+    if !dry_run { require_edit_available_3d(sb)? }
+    // Keep diagnostics, history and warm contacts as well as the authoritative columns.
+    // A replay checkpoint intentionally omits the journal and would erase prior evidence.
+    let staged = sb.clone()
+    let receipt = try {
+        match action {
+            .Apply(op) => staged.session.apply_checked(base, op, false)?
+            .Undo => staged.session.undo()?
+            .Redo => staged.session.redo()?
+        }
+    } catch { err => fail .Author(err) }
+    receipt.dry_run = dry_run
+    if !receipt.applied { return receipt }
+    let system = match action {
+        .Apply(_) => "AuthorPatch3D"
+        .Undo => "AuthorUndo3D"
+        .Redo => "AuthorRedo3D"
+    }
+    sync_scene_diff_3d(mut staged, sb.session.authored, system, edit_pose_mask(action), mut receipt)?
+    if dry_run || (sb.cursor.phase is .PausedBefore { .. } && receipt.impact != .Some(.InPlace)) {
+        receipt.applied = false
+        receipt.new_revision = base
+        receipt.remaps.clear()
+        if !dry_run {
+            let digest = pending_digest(base, action, staged.session.authored)
+            sb.pending_edit = .Some(PendingEdit3D { base, action: action.clone(), digest })
+            sb.boundary_edit = .None
+            sb.last_hash = sb.state_hash()
+            receipt.queued = true
+        }
+        return receipt
+    }
+    sb = move staged
+    receipt
+}
+
+pub fn Sandbox3D.apply_author_edit(mut sb: Sandbox3D, base_rev: u64, op: author.EditOp3D, dry_run: bool) -> author.EditReceipt fails { SandboxError } {
+    commit_edit_3d(mut sb, base_rev, .Apply(op.clone()), dry_run)?
+}
+
+pub fn Sandbox3D.undo(mut sb: Sandbox3D) -> author.EditReceipt fails { SandboxError } {
+    let base = sb.session.revision
+    commit_edit_3d(mut sb, base, .Undo, false)?
+}
+
+pub fn Sandbox3D.redo(mut sb: Sandbox3D) -> author.EditReceipt fails { SandboxError } {
+    let base = sb.session.revision
+    commit_edit_3d(mut sb, base, .Redo, false)?
+}
