@@ -109,15 +109,17 @@ myaku-studio --scene ~/.myaku/starter/scenes/cozy_iso3d.json
 
 <a id="code-mode-mcp"></a>
 
-## Code Mode MCP: 3 Tools, 56 Engine Ops, Under 500 Tokens
+## Code Mode MCP: 3 Tools, 67 Engine Ops, Under 500 Tokens
 
 Instead of dumping 100+ individual MCP tool schemas into your agent's context window, Myaku exposes only three tools:
 
 | Tool | Purpose |
 |---|---|
-| `search` | Find `myaku.*` operations by keyword, synonym, or namespace (`scene`, `sim`, `physics`, `nav`, `observe`, `render`, `net`, `ui`, `assets`, `studio`). |
+| `search` | Find `myaku.*` operations by keyword, synonym, or namespace (`scene`, `sim`, `physics`, `nav`, `observe`, `render`, `procgen`, `vfx`, `net`, `ui`, `assets`, `studio`). |
 | `describe` | Read exact parameter types, concrete return shapes, error recovery hints, and Lua 5.1 examples before running code. |
 | `execute` | Run sandboxed Lua 5.1 inside a bit-exact rollback transaction (dry-run by default), or transactionally verify &amp; reload a compiled Blood module (`language: "blood"`). |
+
+See [Stylized procedural scenes](docs/stylized-procgen.md) for a Lua sweep, a Metal contact sheet, and a shipping player build from the same scene.
 
 ### Example: Zero-Coordinate Spawn &amp; Speculative A/B Sweep in One Turn
 
