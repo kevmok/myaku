@@ -35,7 +35,8 @@ All existing public APIs (`UiTree.layout`, `UiState.update`, `UiState.draw`, `Ui
 - Setting `s.set_reduced_motion(true)` snaps all widget springs, scroll springs, ghost bars, and rich-text offsets instantaneously to zero/target.
 
 ### 3. Stable Hit-Test (Previous-Frame Geometry)
-- At the end of `UiState.update`, resolved on-screen `(rect, clip)` geometry for every widget is snapshotted into `prev_geo`.
+- `UiState.update` retains the layout and scroll ancestors by widget ID. An immediate `scroll_to` or `scroll_into_view` adjusts the displayed rows before the next click. With `step_anim`, hit testing instead uses the visible spring offset at the last draw. A wheel event arriving with a press cannot move that press onto another row.
+- If a host rebuilds its tree after processing input, call `s.remember_layout(new_tree)` before drawing it. Pass `true` as the second argument for an animated draw. Studio uses this after changing the selection or rebuilding the hierarchy.
 - Next frame's `surface_at` / `hit_test` tests against frame N-1's geometry so animated or shifting widgets do not thrash or drop clicks.
 - Default `strict_prev_hit_test = false` falls back to live geometry only for brand-new widgets absent from frame N-1 (so frame-1 clicks work); set `s.set_strict_prev_hit_test(true)` to require prior-frame visibility.
 
