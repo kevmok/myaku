@@ -13,7 +13,7 @@
   <a href="https://myaku.kevinmok.com">Live Showcase</a> ·
   <a href="docs/cheatsheet.md"><strong>Developer Cheatsheet</strong></a> ·
   <a href="#get-started">Get Started</a> ·
-  <a href="https://github.com/kevmok/myaku/releases/latest">Releases (v0.3.0)</a> ·
+  <a href="https://github.com/kevmok/myaku/releases/latest">Latest release</a> ·
   <a href="#code-mode-mcp">Code Mode MCP</a> ·
   <a href="docs/architecture.md">Architecture</a>
 </p>
@@ -28,6 +28,31 @@
 </p>
 
 ---
+
+## Create a playable game
+
+The v0.3.3 checkout includes seven playable starters. Start with the
+[local build instructions](docs/playable-kits.md#build-from-a-checkout)
+if your installed release predates these commands.
+
+```sh
+myaku new lantern --template topdown2d
+myaku play lantern
+myaku play lantern --headless
+cd lantern
+myaku studio
+```
+
+In Lantern Crypt, walk north and then east, pick up the lantern with **E**
+and brave the embers. **Space** swings your sword and **Shift** dashes.
+The recorded route wins after a death and respawn. Move the pickup in
+Studio and replay the route to check your edit.
+
+- [Choose a game and edit its rules](docs/playable-kits.md). Run `myaku new --list` for all seven.
+- [Build and walk River Gate](docs/greybox.md) with Studio, the CLI or an agent.
+- [Rewind a missed jump](docs/studio-history.md#compare-two-jumps) or [transform a 3D selection](docs/viewport-tools.md).
+- [Make a local mod](docs/local-plugins.md) with a Studio slider and an agent operation.
+- [Reproduce all six demo GIFs](docs/v0.3.3-replays.md) and check the seven reference hashes.
 
 ## Why Myaku?
 
@@ -109,13 +134,13 @@ myaku-studio --scene ~/.myaku/starter/scenes/cozy_iso3d.json
 
 <a id="code-mode-mcp"></a>
 
-## Code Mode MCP: 3 Tools, 56 Engine Ops, Under 500 Tokens
+## Code Mode MCP with three tools and 64 built-in operations
 
-Instead of dumping 100+ individual MCP tool schemas into your agent's context window, Myaku exposes only three tools:
+The three tools also expose enabled local extensions under `myaku.ext.<id>.*`.
 
 | Tool | Purpose |
 |---|---|
-| `search` | Find `myaku.*` operations by keyword, synonym, or namespace (`scene`, `sim`, `physics`, `nav`, `observe`, `render`, `net`, `ui`, `assets`, `studio`). |
+| `search` | Find `myaku.*` operations by keyword, synonym, or namespace, including `scene`, `level`, `gameplay` and `ext`. |
 | `describe` | Read exact parameter types, concrete return shapes, error recovery hints, and Lua 5.1 examples before running code. |
 | `execute` | Run sandboxed Lua 5.1 inside a bit-exact rollback transaction (dry-run by default), or transactionally verify &amp; reload a compiled Blood module (`language: "blood"`). |
 
@@ -191,7 +216,9 @@ blood check && blood lint
 MTL_DEBUG_LAYER=1 blood test --engine native
 
 # Build standalone lab/MCP binary & check environment health
+mkdir -p .myaku/bin
 blood build --release apps/lab -o .myaku/bin/myaku
+blood build --release apps/player -o .myaku/bin/myaku-player
 .myaku/bin/myaku doctor
 
 # Build & launch Myaku Studio (live 3D Scene + Model Workbench over SDL3 Metal + gameui)
@@ -233,7 +260,8 @@ Myaku is **pre-1.0** and intentionally narrow. It is probably **not** the right 
 ## Architecture &amp; Docs
 
 - [**Animation, game feel and gameplay cameras**](docs/animation-and-feel.md) — v0.3.2 branch controls, recording commands and Blood integration guides
-- [**`docs/cheatsheet.md`**](docs/cheatsheet.md) — One-page CLI, 56-op MCP, and `pkg/` developer reference
+- [**`docs/cheatsheet.md`**](docs/cheatsheet.md) — CLI, MCP, and `pkg/` developer reference
+- [Playable kits](docs/playable-kits.md), [gameplay primitives](docs/gameplay.md), [action maps](docs/action-map.md), and [prefab variants](docs/prefab-variants.md)
 - [`docs/architecture.md`](docs/architecture.md) — Engine architecture, subsystems, and invariant blueprint
 - [`skills/myaku-game/SKILL.md`](skills/myaku-game/SKILL.md) — Agent skill guide for Code Mode MCP &amp; CLI workflows
 - [`AGENTS.md`](AGENTS.md) — Engineering constraints and invariants

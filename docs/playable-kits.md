@@ -1,0 +1,146 @@
+# Create a playable game
+
+The v0.3.3 tools include the CLI, player, Studio and a copy of the Blood
+simulation packages used by generated games. Run `myaku --version` to check
+which build is on your path. To try the current checkout before release,
+[build the three executables](#build-from-a-checkout) in one directory.
+
+## First five minutes
+
+```sh
+myaku new lantern --template topdown2d
+cd lantern
+myaku play
+```
+
+Walk north from the entrance, then east to the lantern. Press **E** when the
+pickup prompt appears. The embers cost a heart. Dying sends you back to the
+entrance with your lantern. Light the seal across the bridge, break the urn
+for brass and open the chest. Press **P** to pause, **R** to restart and
+**Esc** to quit. Run the recorded route with the window closed.
+
+```sh
+myaku play --headless
+myaku studio
+```
+
+A fresh game records one death and one respawn, keeps the lantern, crafts a
+key and earns 20 XP. The winning tick is 494. In Studio, use **Markers** to
+select the lantern and nudge it right. Play the recording with **Space**,
+then save the starting layout. Run the headless check again to see whether
+the same route still works. For a separate version that leaves the original
+untouched, [make a local mod](local-plugins.md#give-a-game-its-first-mod).
+
+## Choose a starter
+
+Run `myaku new --list` or use `myaku new NAME --template KIT`. The existing
+`2d` and `3d` choices still create minimal projects. Use **WASD**, the arrow
+keys, D-pad or left stick to move. The gamepad south, west and east buttons
+correspond to **Space**, **E** and **Shift** by default.
+
+| Kit | Game | Goal and controls |
+| --- | --- | --- |
+| `topdown2d` | Lantern Crypt | **E** interacts, **Space** slashes and **Shift** dashes. Light the seal and reach the chest. |
+| `platformer2d` | Moonlit Cedar Shrine | Hold **Space** for a higher jump, **Shift** to dash. Collect gems and reach the gate. |
+| `character3d` | Cinder Crown | Survive three waves. **Space** slashes, **Shift** dodges, **E** spends two sparks for a healing burst. Shards two and five each add a gold heart. |
+| `toy2d` | Bell Garden | Roll through all three bells and boost with **Space**. |
+| `arcade2d` | Comet Watch | Dodge left and right and hold **Space** to clear the drones. |
+| `sandbox3d` | Breakwater | Face a target, throw the ball with **Space** and recall it with **E**. |
+| `cozy3d` | Honeybell Hollow | Press **E** near seeds to gather them, then plant all three plots. |
+
+## What to edit
+
+- `game.json` selects the kit, entry scene, window and 60 Hz tick rate.
+- `scenes/main.json` holds editable geometry and named markers. Keep names
+  such as `hero`, `lantern` and `guard_0_start` when moving them. Use
+  [2D Studio](studio-2d.md) for sprite and marker views. In a 3D kit, **Game**
+  replays the player view, **Inspect** exposes scene entities, and **Build**
+  adds geometry. The three 3D games use a flat floor. Create a sibling
+  [level](greybox.md) to sculpt a heightfield.
+- [`actions.json`](action-map.md) maps inputs to stable 32-bit action indices.
+  Rebind a key or button while retaining the action's identity.
+- Lantern Crypt reads seven files across five [gameplay tables](gameplay.md).
+  Try changing the reward amount in `content/quest/crypt.json` to 60. The
+  thresholds in `content/curve/levels.json` then take the hero to level 3.
+  Keep every possible brass drop in `content/loot/urn.json` large enough to
+  pay for `content/recipe/key.json`.
+- `scenarios/play.json` is the winning input recording. `scenarios/smoke.json`
+  checks scene structure and stepping. Use the play recording to check game rules.
+- `schemas/` and `.vscode/settings.json` provide editor completion.
+  `myaku schema all` refreshes the full schema set. Use `--out DIR` for
+  a separate copy.
+- `game/src/main.blood` calls the local simulation in `engine/pkg/`. Run
+  `blood run game` with Blood 0.0.25 from the game directory to test changes
+  to that source. The installed player and Studio use their compiled rules.
+  They read project data on launch. Rebuild the relevant hosts after changing
+  the engine's Blood implementation.
+
+## Record and check a route
+
+Each run supplies a positive number of ticks and a set of held controls.
+Omitted controls are neutral. X and Y use −1, 0 or 1, with positive Y down.
+These are the opening runs in Lantern Crypt, abbreviated to the active axes.
+
+```json
+[
+  { "ticks": 40, "keys": { "y": -1 } },
+  { "ticks": 40, "keys": { "x": 1 } }
+]
+```
+
+Keep the full array in `runs`. The `expect` array names events in order, such
+as `Loot`, `Damaged`, `Died` and `Respawned`. Other events may occur between
+them. The verifier requires a win and compares each event occurrence and
+state hash after restoring the midpoint. The CLI allows 4,096 runs and
+36,000 ticks. A failed check exits with a diagnostic. To compare routes,
+copy the recording to another file and edit that copy.
+
+```sh
+cp scenarios/play.json scenarios/other.json
+myaku play --headless --scenario scenarios/other.json
+myaku play --capture frames --stride 3
+```
+
+The second command checks the new route. The last renders the original
+recording to a new directory of PNGs, one frame every three ticks plus the
+final frame. Supply `--scene` to play, verify or capture a baked scene with
+the same game rules. Explicit paths are relative to your working directory.
+
+## Check the same game from an agent
+
+Run `myaku studio` or `myaku mcp --stdio --scene scenes/main.json` from
+the game directory. Use `search` and `describe` under `gameplay`, then pass
+this Lua to `execute` in a dry run.
+
+```lua
+local result = myaku.gameplay.verify({kit = "topdown2d"})
+assert(result.first_win > 0)
+local loot = {
+  id = 1, pity_after = 10,
+  entries = {{item = 1, weight = 10000}, {item = 2, weight = 1, rare = true}}
+}
+local drops = myaku.gameplay.loot_preview({table = loot, rolls = 100, seed = 12})
+assert(drops.longest_drought < 10)
+return {run = result, drops = drops}
+```
+
+Verification uses a private simulation of the current authored scene, so a
+script can test a proposed edit without moving the playhead. It reads the
+project's recording and tables. Supply a `scenario` object to try different
+inputs. The agent check is capped at 3,600 ticks and 512 entities. The
+independent loot sample uses its own seed.
+
+## Build from a checkout
+
+With Blood 0.0.25 and SDL3 installed, run these commands at the repo root.
+Keep the three binaries together. Generate the project from the checkout
+so the CLI can copy its local SDK. The portable tarball also bundles that SDK.
+
+```sh
+mkdir -p .myaku/bin
+blood build --release apps/lab -o .myaku/bin/myaku
+blood build --release apps/studio -o .myaku/bin/myaku-studio
+blood build --release apps/player -o .myaku/bin/myaku-player
+export PATH="$PWD/.myaku/bin:$PATH"
+myaku new --list
+```

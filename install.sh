@@ -65,11 +65,11 @@ STAGE="$TMP_DIR/extract/myaku"
 [ -s "$STAGE/bin/libSDL3.0.dylib" ] || die "unexpected archive layout: missing myaku/bin/libSDL3.0.dylib"
 
 mkdir -p "$INSTALL_DIR/bin"
-# Stage into INSTALL_DIR atomically per directory so upgrades preserve user files outside bin/starter/skills.
+# Stage into INSTALL_DIR atomically per directory so upgrades preserve user files outside bin/starter/skills/sdk.
 rm -rf "$INSTALL_DIR/.staging"
 mkdir -p "$INSTALL_DIR/.staging"
 cp -R "$STAGE"/. "$INSTALL_DIR/.staging/"
-for sub in bin starter skills; do
+for sub in bin starter skills sdk; do
   if [ -d "$INSTALL_DIR/.staging/$sub" ]; then
     rm -rf "$INSTALL_DIR/$sub"
     mv "$INSTALL_DIR/.staging/$sub" "$INSTALL_DIR/$sub"
@@ -123,6 +123,7 @@ say "  Claude Code:  claude mcp add myaku -- \"$INSTALL_DIR/bin/myaku\" mcp --al
 say "  Codex:        codex mcp add myaku -- \"$INSTALL_DIR/bin/myaku\" mcp --allow-writes"
 say "  Cursor:       \"$INSTALL_DIR/bin/myaku\" mcp --print-client-config cursor --allow-writes"
 say "  VS Code:      \"$INSTALL_DIR/bin/myaku\" mcp --print-client-config vscode --allow-writes"
+say "  Starter game: myaku new lantern --template topdown2d && myaku play lantern"
 say "  Live window:  \"$INSTALL_DIR/bin/myaku\" dev \"$INSTALL_DIR/starter\" --mcp-http --allow-writes"
 if [ -x "$INSTALL_DIR/bin/myaku-studio" ]; then
   say "  Myaku Studio: myaku studio"

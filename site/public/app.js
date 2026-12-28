@@ -211,7 +211,7 @@ const AGENT_DEMOS = {
     afterPoster: "media/demos/resize_after.webp?v=23774aa",
     beforeStatus: "Before · 1.0x explorer",
     afterStatus: "After · 1.85x explorer + Torii",
-    note: "Both travelers reach the same marks. The larger one takes seven steps to the smaller one’s nine.",
+    note: "Both travelers reach the same marks. The larger one takes seven steps to the smaller one’s twelve.",
     title: "Resize Hero and Place Torii Gate",
     facts: [
       ["Edit", "Character scale and gate placement"],

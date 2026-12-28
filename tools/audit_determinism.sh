@@ -145,11 +145,11 @@ BLOOD
 fi
 
 # Verify no Map/Set imports, explicit fma calls, or wall-clock calls slipped into sim packages.
-packages=(phys2 phys3 char feel motion anim2 cam)
+packages=(phys2 phys3 char feel motion anim2 cam gameplay kits)
 echo "[audit] scanning ${packages[*]} for wall-clock/Map/Set/explicit fma"
 for package in "${packages[@]}"; do
     if grep -rnE --include='*.blood' --exclude='*_tests.blood' \
-        'std\.f32\.fma|std\.f64\.fma|Instant\.|now_ns|HashMap|HashSet|BTreeMap|BTreeSet|Map\.new|Set\.new|\bMap<|\bSet<' "$root/pkg/$package"; then
+        'std\.f32\.fma|std\.f64\.fma|Instant\.|now_ns|HashMap|HashSet|BTreeMap|BTreeSet|(^|[^[:alnum:]_])(Map|Set)(\.new|<)' "$root/pkg/$package"; then
         echo "[audit] FAIL: forbidden nondeterministic primitive found in pkg/$package" >&2
         exit 1
     elif [[ $? != 1 ]]; then

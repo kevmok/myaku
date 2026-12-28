@@ -1,0 +1,244 @@
+// The modifier pipeline uses integer units and basis points throughout.
+// Damage is a separate depletion below the computed maximum, so rebuilding
+// equipment or expiring a buff never silently refills a depleted resource.
+namespace gameplay
+
+pub const MAX_ATTRIBUTES: u64 = 32
+pub const NO_LINK: u8 = 32
+pub const MAX_MODIFIERS: u64 = 64
+pub const BASIS_POINTS: i64 = 10_000
+
+@derive(Copy, Eq)
+pub struct StatSpec {
+    pub base: i32 = 0
+    pub min: i32 = 0
+    pub max: i32 = std.i32.MAX
+    pub upper: u8 = NO_LINK
+}
+
+@derive(Copy, Eq, Show)
+pub enum ModOp { Flat, Additive, Multiplicative, Override }
+
+@derive(Copy, Eq)
+pub struct StatModifier {
+    pub attribute: u8
+    pub op: ModOp
+    pub value: i32
+    pub source: u32 = 0
+    pub rank: u16 = 0
+}
+
+@derive(Copy, std.SoA)
+priv struct StatRow {
+    spec: StatSpec = StatSpec {}
+    full: i32 = 0
+    missing: u32 = 0
+    current: i32 = 0
+}
+
+pub struct StatLedger {
+    priv owner: core.EntityId
+    priv rows: StatRow.SoA
+    priv revision: u32 = 0
+    priv changes: Cursor = Cursor {}
+}
+
+pub fn StatLedger.new(owner: core.EntityId) -> StatLedger {
+    let rows = StatRow.SoA.with_capacity(MAX_ATTRIBUTES)
+    for _ in 0..MAX_ATTRIBUTES { rows.push(StatRow {}) }
+    StatLedger { owner, rows }
+}
+
+pub fn StatLedger.generation(s: StatLedger) -> u32 { s.revision }
+
+@budget(max_heap_allocs: 0)
+pub fn StatLedger.read(s: StatLedger, attribute: u8) -> i32 fails { Error } {
+    if attribute >= NO_LINK { fail .InvalidAttribute }
+    s.rows.view_of().current[attribute.to_u64()]
+}
+
+pub fn StatLedger.read_at(s: StatLedger, attribute: u8, generation: u32) -> i32 fails { Error } {
+    if s.revision != generation { fail .StaleGeneration }
+    s.read(attribute)?
+}
+
+priv fn StatLedger.stage(s: StatLedger) -> [StatRow; 32] {
+    let v = s.rows.view_of()
+    let rows = [StatRow {}; 32]
+    for i in 0..MAX_ATTRIBUTES {
+        rows[i] = StatRow { spec: v.spec[i], full: v.full[i], missing: v.missing[i], current: v.current[i] }
+    }
+    rows
+}
+
+priv fn StatLedger.store(mut s: StatLedger, rows: [StatRow; 32]) {
+    let v = s.rows.view_of_mut()
+    for i in 0..MAX_ATTRIBUTES {
+        v.spec[i] = rows[i].spec
+        v.full[i] = rows[i].full
+        v.missing[i] = rows[i].missing
+        v.current[i] = rows[i].current
+    }
+}
+
+// Resolve links in dependency order, including chains whose definitions were
+// supplied in reverse. No column is published until every bound is valid.
+priv fn StatLedger.commit(mut s: StatLedger, mut rows: [StatRow; 32]) fails { Error } {
+    if s.revision == std.u32.MAX { fail .Overflow }
+    let done = [false; 32]
+    let remaining = MAX_ATTRIBUTES
+    while remaining != 0 {
+        let before = remaining
+        for i in 0..MAX_ATTRIBUTES {
+            if done[i] { continue }
+            let spec = rows[i].spec
+            let high = spec.max
+            if spec.upper != NO_LINK {
+                let parent = spec.upper.to_u64()
+                if !done[parent] { continue }
+                high = std.num.min(high, rows[parent].current)
+            }
+            if high < spec.min { fail .InvalidAttribute }
+            let full = std.num.clamp(rows[i].full, spec.min, high)
+            let available = (full.to_i64() - spec.min.to_i64()).to_u32()
+            rows[i].missing = std.num.min(rows[i].missing, available)
+            rows[i].current = (full.to_i64() - rows[i].missing.to_i64()).to_i32()
+            done[i] = true
+            remaining -= 1
+        }
+        if before == remaining { fail .CyclicBound }
+    }
+    s.store(rows)
+    s.revision += 1
+}
+
+/// Define or reset a single resource. This clears that resource's depletion.
+@budget(max_heap_allocs: 0)
+pub fn StatLedger.define(mut s: StatLedger, attribute: u8, spec: StatSpec) fails { Error } {
+    if attribute >= NO_LINK || spec.upper > NO_LINK || spec.min > spec.max { fail .InvalidAttribute }
+    let rows = s.stage()
+    rows[attribute.to_u64()] = StatRow { spec, full: spec.base }
+    s.commit(mut rows)?
+}
+
+priv fn mod_order(op: ModOp) -> u8 {
+    match op { .Flat => 0, .Additive => 1, .Multiplicative => 2, .Override => 3 }
+}
+
+priv fn precedes(a: StatModifier, b: StatModifier) -> bool {
+    if a.attribute != b.attribute { return a.attribute < b.attribute }
+    if a.op != b.op { return mod_order(a.op) < mod_order(b.op) }
+    if a.op == .Override && a.rank != b.rank { return a.rank < b.rank }
+    if a.source != b.source { return a.source < b.source }
+    a.value < b.value
+}
+
+priv fn scale(value: i64, adjustment: i64) -> i64 fails { Error } {
+    let factor = BASIS_POINTS + adjustment
+    let numerator = value.checked_mul(factor) catch { _ => fail .Overflow }
+    numerator / BASIS_POINTS
+}
+
+/// Flat units, summed additive basis points, source-ordered factors, highest
+/// (rank, source, value) override, then linked clamps. Each scale truncates
+/// toward zero. Integer overflow rejects the entire rebuild.
+@budget(max_heap_allocs: 0)
+pub fn StatLedger.rebuild(mut s: StatLedger, modifiers: [StatModifier]) fails { Error } {
+    if modifiers.len() > MAX_MODIFIERS { fail .NoCapacity }
+    let ordered = [StatModifier { attribute: 0, op: .Flat, value: 0 }; 64]
+    for i in 0..modifiers.len() {
+        let m = modifiers[i]
+        if m.attribute >= NO_LINK { fail .InvalidAttribute }
+        let j = i
+        while j > 0 && precedes(m, ordered[j - 1]) {
+            ordered[j] = ordered[j - 1]
+            j -= 1
+        }
+        ordered[j] = m
+    }
+
+    let rows = s.stage()
+    let j: u64 = 0
+    for i in 0..MAX_ATTRIBUTES {
+        let spec = rows[i].spec
+        let value = spec.base.to_i64()
+        let additive: i64 = 0
+        while j < modifiers.len() && ordered[j].attribute.to_u64() == i {
+            let m = ordered[j]
+            match m.op {
+                .Flat => value += m.value.to_i64()
+                .Additive => additive += m.value.to_i64()
+                .Multiplicative => {
+                    if additive != 0 {
+                        value = scale(value, additive)?
+                        additive = 0
+                    }
+                    value = scale(value, m.value.to_i64())?
+                }
+                .Override => {
+                    additive = 0
+                    value = m.value.to_i64()
+                }
+            }
+            j += 1
+        }
+        if additive != 0 { value = scale(value, additive)? }
+        rows[i].full = std.num.clamp(value, spec.min.to_i64(), spec.max.to_i64()).to_i32()
+    }
+    s.commit(mut rows)?
+}
+
+@derive(Copy, Eq)
+pub struct StatChange {
+    pub id: core.EventOccurrenceId
+    pub attribute: u8
+    pub before: i32
+    pub after: i32
+}
+
+/// Positive deltas refill a resource up to its computed full value. Negative
+/// deltas drain down to its lower bound. Redelivered occurrences are inert.
+@budget(max_heap_allocs: 0)
+pub fn StatLedger.adjust(mut s: StatLedger, id: core.EventOccurrenceId, attribute: u8, delta: i32)
+    -> Option<StatChange> fails { Error } {
+    if !fresh(s.changes, id) { return .None }
+    let before = s.read(attribute)?
+    let rows = s.stage()
+    let i = attribute.to_u64()
+    let missing = rows[i].missing.to_i64() - delta.to_i64()
+    rows[i].missing = std.num.clamp(missing, 0, std.u32.MAX.to_i64()).to_u32()
+    s.commit(mut rows)?
+    record(mut s.changes, id)
+    .Some(StatChange { id, attribute, before, after: rows[i].current })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn StatLedger.state_hash(s: StatLedger) -> u64 {
+    let h = hash_entity(core.FNV1A_OFFSET_BASIS, s.owner)
+    h = hash_cursor(s.changes, core.fnv1a_u32(h, s.revision))
+    let v = s.rows.view_of()
+    for i in 0..MAX_ATTRIBUTES {
+        h = core.fnv1a_i32(h, v.spec[i].base)
+        h = core.fnv1a_i32(h, v.spec[i].min)
+        h = core.fnv1a_i32(h, v.spec[i].max)
+        h = core.fnv1a_u8(h, v.spec[i].upper)
+        h = core.fnv1a_i32(h, v.full[i])
+        h = core.fnv1a_u32(h, v.missing[i])
+        h = core.fnv1a_i32(h, v.current[i])
+    }
+    h
+}
+
+pub fn StatLedger.clone_checkpoint(s: StatLedger) -> StatLedger {
+    let cp = StatLedger.new(s.owner)
+    cp.restore(s)
+    cp
+}
+
+@budget(max_heap_allocs: 0)
+pub fn StatLedger.restore(mut s: StatLedger, cp: StatLedger) {
+    s.owner = cp.owner
+    s.revision = cp.revision
+    s.changes = cp.changes
+    s.store(cp.stage())
+}
