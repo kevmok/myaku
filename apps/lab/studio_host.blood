@@ -56,6 +56,16 @@ pub linear struct StudioHost {
     view: StudioViewport
     scene: ScenePicture = ScenePicture {}
     turntable: Vec<WorkbenchPicture> = []
+    workbench_controls: studio.WorkbenchControls = studio.WorkbenchControls {}
+    tod_applied: Option<studio.TimeOfDayControl> = .None
+    gait_preview: Vec<studio.ProceduralGaitPreview> = []
+    gait_key: Option<(str, u64, u64)> = .None
+    gait_state: Option<(myaku_motion.GaitMood, f32)> = .None
+    gait_pending_dt: f32 = 0.0
+    vfx: Vec<VfxAudition> = []
+    vfx_pic: Vec<VfxFloorPicture> = []
+    /// Feed sequence IDs originating from explicit human VFX Floor edits (presented as `.Human`).
+    vfx_human_seqs: Vec<u64> = []
     ring: Vec<draw.AsyncColorReadbackRing> = []
     /// Fences of presented frames that nobody waits for.
     fences: Vec<draw.FenceHandle> = []
@@ -122,8 +132,9 @@ pub linear struct StudioHost {
 
 priv fn studio_config(a: StudioArgs) -> myaku_mcp.ServerConfig needs { std.sys.Fs } fails { LabError } {
     let config = mcp_server_config(McpOptions { scene: .Some(a.scene.clone()), plugins: a.plugins }, a.workspace)?
-    // Scene-only projects need no GLB. SetMode opens the Workbench model on demand.
-    if a.mode == .Scene && a.model == studio.DEFAULT_MODEL { return config }
+    config.allow_vfx_writes = a.allow_vfx_writes
+    // Scene- and VFX-only launches need no GLB. SetMode opens the Workbench model on demand.
+    if a.mode != .ModelWorkbench && a.model == studio.DEFAULT_MODEL { return config }
     let (_, model) = myaku_mcp.canonicalize_within_root(a.workspace, a.model) catch { _ => fail LabError { detail: "--model ${a.model} must be a file inside ${a.workspace}" } }
     if !(std.sys.Fs.exists(model) ?? false) { fail LabError { detail: "there is no model at ${a.model}" } }
     config
@@ -243,7 +254,7 @@ priv fn open_studio(args: StudioArgs, prototype: str, surface: StudioSurface, co
     if !windowed { ring.push(draw.AsyncColorReadbackRing.create(g.dev, g.format, view.width, view.height) catch { e => fail gpu_fail("offscreen view", e) }) }
     let now = std.sys.Clock.now()
     let pace = LivePace.new(codemode.obj([("path", .Str(args.scene.clone()))]), now)?
-    let session = myaku_mcp.EngineSession.with_options(config, myaku_mcp.EngineOptions { seed: DEFAULT_SESSION_SEED })
+    let session = myaku_mcp.EngineSession.with_options(config, myaku_mcp.EngineOptions { seed: DEFAULT_SESSION_SEED, allow_vfx_writes: args.allow_vfx_writes })
     errdefer session.close()
     session.open_scene() catch { e => fail LabError { detail: "cannot open ${args.scene}: ${e.message}" } }
     let flat = session.scene_status() is .Some(s) && !s.is_3d
@@ -252,10 +263,17 @@ priv fn open_studio(args: StudioArgs, prototype: str, surface: StudioSurface, co
     let bench: Vec<StudioBench> = if args.bench is .Some(scenario) { [StudioBench { scenario }] } else { [] }
     let debug = draw.DebugRenderer.init(g.dev, g.format) catch { e => fail gpu_fail("Studio viewport pipelines", e) }
     errdefer draw.DebugRenderer.destroy(move debug)
+    let vfx: Vec<VfxAudition> = []
+    if args.mode == .VfxFloor {
+        let aud = VfxAudition.open(config.workspace_root, args.vfx_preset, args.vfx_tick, args.take_path, args.allow_vfx_writes)?
+        session.set_vfx_view(aud.view.sanitized())
+        vfx.push(move aud)
+    }
     let signals = open_stop_signals()?
     StudioHost {
         args: args.clone(), prototype: prototype.clone(), desk: move desk, session: move session, bridge: bridge.share(), signals: move signals
         config: config.clone(), shelf: new_shelf(config.workspace_root), g, windowed, url: url.clone(), glyphs, view, ring: move ring
+        vfx: move vfx
         pace, bench: move bench, last_update: now, began: now, debug: move debug
     }
 }
@@ -267,11 +285,12 @@ priv fn destroy_rings(dev: draw.DeviceHandle, mut rings: Vec<draw.AsyncColorRead
 }
 
 priv fn StudioHost.close(move h: StudioHost) needs { platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Signals } {
-    let StudioHost { desk, session, bridge, signals, shelf, scene, turntable, ring, fences, g, debug, .. } = move h
+    let StudioHost { desk, session, bridge, signals, shelf, scene, turntable, vfx_pic, ring, fences, g, debug, .. } = move h
     wait_idle(g.dev)
     draw.DebugRenderer.destroy(move debug)
     for f in fences { draw.Gpu.release_fence(g.dev, f) }
     destroy_rings(g.dev, mut ring)
+    close_vfx_picture(mut vfx_pic, g)
     for t in mut turntable { close_turntable(mut t, g) }
     close_scene(mut scene, g)
     close_shelf(move shelf)
@@ -428,6 +447,8 @@ priv fn StudioHost.rebuild(mut h: StudioHost) needs { platform.Native, draw.Gpu,
     }
     for t in mut h.turntable { close_turntable(mut t, h.g) }
     h.turntable.clear()
+    h.tod_applied = .None
+    close_vfx_picture(mut h.vfx_pic, h.g)
     forget_frames(mut h.seen)
     h.stale_glyphs = false
 }
@@ -464,6 +485,8 @@ pub fn StudioHost.update(mut h: StudioHost) needs {
     }
     if h.session.scene_status() is .Some(s) { h.timeline.follow(s.path, s.tick) }
     if h.session.view().mode == .ModelWorkbench { h.watch_model(now) }
+    if h.session.view().mode == .VfxFloor { h.watch_vfx(now) }
+    h.sync_vfx_view()
     h.follow()?
     build_follow(mut h)
     follow_game_3d(mut h)
@@ -484,9 +507,17 @@ priv fn StudioHost.advance(mut h: StudioHost, now: u64) fails { LabError } {
     let held = h.session.showing().is_some() || h.drag.is_some()
     let due = h.pace.due(now, view.mode != .Scene || view.scene_paused || held)
     if due > 0 { advance_scene(mut h, due.to_u64())? }
-    let dt = studio.ns_to_ms(now - h.last_update) / 1000.0
+    let dt_ns = std.u64.saturating_sub(now, h.last_update)
+    let dt = studio.ns_to_ms(dt_ns) / 1000.0
     h.last_update = now
+    if view.mode == .VfxFloor && !h.vfx.is_empty() && !held {
+        h.vfx[0].advance_clock(dt_ns)
+        return
+    }
     if view.mode != .ModelWorkbench || !view.playback.playing || held { return }
+    if h.workbench_controls.gait.mode == .ProceduralGait {
+        h.gait_pending_dt += std.num.min(dt, 0.25)
+    }
     let length = shelf_clip(h.shelf, view.model_path, view.playback.clip)
     // A window that was hidden or stopped for a while goes on from where it was.
     view.playback.advance(std.num.min(dt, 0.25), length)
@@ -506,14 +537,43 @@ priv fn StudioHost.answer(mut h: StudioHost) needs {
     }
 }
 
+/// Delegates `myaku.vfx.*` and `myaku.studio.vfx` to `MyakuVfxEngineHost` (with the real
+/// `MetalVfxGridPort`) and all other engine/Studio ops to `StudioEngineHost` (with `StudioPort`).
+priv layer StudioVfxEngineHost(session: view myaku_mcp.EngineSession): codemode.EngineBridge
+    needs { std.sys.Fs, std.sys.Process, myaku_mcp.RenderPort, myaku_mcp.ArtifactAccess, myaku_mcp.StudioPort, myaku_mcp.VfxGridPort } {
+    fn invoke(op: str, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+        if op.starts_with("myaku.vfx.") || op == "myaku.studio.vfx" {
+            provide { myaku_mcp.MyakuVfxEngineHost(session) } { codemode.EngineBridge.invoke(op, args)? }
+        } else {
+            provide { myaku_mcp.StudioEngineHost(session) } { codemode.EngineBridge.invoke(op, args)? }
+        }
+    }
+    fn checkpoint() -> codemode.CheckpointHandle fails { codemode.BridgeError } {
+        provide { myaku_mcp.StudioEngineHost(session) } { codemode.EngineBridge.checkpoint()? }
+    }
+    fn restore(handle: codemode.CheckpointHandle) -> u64 fails { codemode.BridgeError } {
+        provide { myaku_mcp.StudioEngineHost(session) } { codemode.EngineBridge.restore(handle)? }
+    }
+    fn state_hash() -> u64 fails { codemode.BridgeError } {
+        provide { myaku_mcp.StudioEngineHost(session) } { codemode.EngineBridge.state_hash()? }
+    }
+    fn revision() -> u64 {
+        provide { myaku_mcp.StudioEngineHost(session) } { codemode.EngineBridge.revision() }
+    }
+    fn reload_blood(req: codemode.BloodReloadRequest) -> codemode.BloodReloadReply fails { codemode.BridgeError } {
+        provide { myaku_mcp.StudioEngineHost(session) } { codemode.EngineBridge.reload_blood(req)? }
+    }
+}
+
 /// Answers one request and returns whether it committed a change to the scene, the overrides or a model.
 priv fn StudioHost.answer_one(mut h: StudioHost) -> bool needs {
     platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock
 } fails { LabError } {
     let done: Vec<(FiledScript, studio.EditTimes)> = []
     let wall = wall_ms()
-    let ran = provide { MetalRenderPort(h.lender()), myaku_mcp.DiskArtifactStore(h.config), StudioModels(h.shelf) } {
-        provide { myaku_mcp.StudioEngineHost(h.session) } {
+    h.sync_vfx_view()
+    let ran = provide { MetalRenderPort(h.lender()), MetalVfxGridPort(h.lender()), myaku_mcp.DiskArtifactStore(h.config), StudioModels(h.shelf) } {
+        provide { StudioVfxEngineHost(h.session) } {
             h.bridge.drain_observed(1, h.config, { =>
                 begin_models(h.shelf)
                 h.session.begin_change()
@@ -546,6 +606,132 @@ priv fn StudioHost.watch_model(mut h: StudioHost, now: u64) needs { std.sys.Fs, 
         }
         .Reloaded { old, new } => h.remember_reloads([adopt_reload(h.session, h.shelf, Replaced { path, old, new }, wall_ms())])
     }
+}
+
+priv fn StudioHost.sync_vfx_view(h: StudioHost) {
+    if !h.vfx.is_empty() {
+        h.session.set_vfx_view(h.vfx[0].view.sanitized())
+    }
+}
+
+priv fn StudioHost.note_vfx_human_seq(mut h: StudioHost, seq: u64) {
+    h.vfx_human_seqs.push(seq)
+    if h.vfx_human_seqs.len() > studio.FEED_CAPACITY {
+        let _ = h.vfx_human_seqs.try_remove(0)
+    }
+}
+
+priv fn StudioHost.ensure_vfx(mut h: StudioHost) needs { std.sys.Fs } fails { LabError } {
+    if h.vfx.is_empty() {
+        h.vfx.push(VfxAudition.open(h.config.workspace_root, h.args.vfx_preset, h.args.vfx_tick, h.args.take_path, h.args.allow_vfx_writes)?)
+        h.sync_vfx_view()
+    }
+}
+
+/// Polls the 3 jailed VFX files at frame cadence (`<= 16 ms`) without touching the world scene.
+priv fn StudioHost.watch_vfx(mut h: StudioHost, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if h.vfx.is_empty() { return }
+    if h.vfx[0].poll_reload(now, false) is .Some(rep) {
+        let _ = h.session.record_reload(rep.ok && rep.committed, rep.summary, wall_ms())
+        if !rep.summary.is_empty() { h.say(rep.summary) }
+    }
+    h.sync_vfx_view()
+}
+
+/// Deterministic poll hook for tests that mutate VFX files on disk.
+pub fn StudioHost.poll_vfx_now(mut h: StudioHost, now_ns: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if h.vfx.is_empty() { return false }
+    if h.vfx[0].poll_reload(now_ns, true) is .Some(rep) {
+        let _ = h.session.record_reload(rep.ok && rep.committed, rep.summary, wall_ms())
+        if !rep.summary.is_empty() { h.say(rep.summary) }
+        h.sync_vfx_view()
+        return rep.committed
+    }
+    h.sync_vfx_view()
+    false
+}
+
+/// Applies a live VFX Floor preview trial (`try_vfx`). `.None` restores exact pre-trial values.
+pub fn StudioHost.try_vfx(mut h: StudioHost, trial: Option<VfxTrial>) -> bool {
+    if h.vfx.is_empty() { return false }
+    let ok = h.vfx[0].try_vfx(trial)
+    h.sync_vfx_view()
+    ok
+}
+
+/// Commits one VFX slider drag as a single atomic `VfxEdit` + single feed entry + single `EditLedger` mark.
+pub fn StudioHost.commit_vfx_trial(mut h: StudioHost, trial: VfxTrial) -> bool needs { std.sys.Clock } {
+    if h.vfx.is_empty() { return false }
+    let asked = std.sys.Clock.now()
+    let rep = h.vfx[0].commit_trial(trial)
+    let done = std.sys.Clock.now()
+    h.sync_vfx_view()
+    if !rep.ok && !rep.summary.is_empty() { h.say(rep.summary) }
+    if rep.committed {
+        let seq = h.session.record_reload(true, rep.summary, wall_ms())
+        h.note_vfx_human_seq(seq)
+        h.edits.add(studio.EditMark {
+            seq, revision: rep.revision
+            scope: .Vfx { document: rep.document.clone(), generation: rep.generation }
+            counted: false
+            times: studio.EditTimes { received_ns: asked, drained_ns: asked, done_ns: done }
+        })
+        if !rep.summary.is_empty() { h.say(rep.summary) }
+    }
+    rep.ok
+}
+
+/// Executes a typed `VfxCommand` without mutating or advancing the world scene tick/hash.
+pub fn StudioHost.apply_vfx(mut h: StudioHost, cmd: VfxCommand) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let opened = try h.ensure_vfx()
+    if opened is .Err(e) {
+        h.say(e.detail)
+        return false
+    }
+    let asked = std.sys.Clock.now()
+    let rep = h.vfx[0].apply(cmd)
+    let done = std.sys.Clock.now()
+    h.sync_vfx_view()
+    if !rep.summary.is_empty() { h.say(rep.summary) }
+    if rep.committed {
+        let seq = h.session.record_reload(true, rep.summary, wall_ms())
+        h.note_vfx_human_seq(seq)
+        h.edits.add(studio.EditMark {
+            seq, revision: rep.revision
+            scope: .Vfx { document: rep.document.clone(), generation: rep.generation }
+            counted: false
+            times: studio.EditTimes { received_ns: asked, drained_ns: asked, done_ns: done }
+        })
+    }
+    rep.ok
+}
+
+/// Updates local Workbench presentation controls (Time-of-Day atmosphere and V2 procedural gait)
+/// without mutating simulation revisions or agent history.
+pub fn StudioHost.set_workbench_controls(mut h: StudioHost, controls: studio.WorkbenchControls) {
+    h.workbench_controls = controls.clamped()
+}
+
+pub fn StudioHost.workbench_controls(h: StudioHost) -> studio.WorkbenchControls {
+    h.workbench_controls
+}
+
+priv fn StudioHost.sync_workbench_lighting(mut h: StudioHost, preset: studio.LightingPreset) needs { platform.Native, draw.Gpu } fails { LabError } {
+    if h.workbench_controls.tod.enabled {
+        let clean = h.workbench_controls.tod.clamped()
+        if h.tod_applied != .Some(clean) {
+            h.turntable[0].renderer.update_sky_ibl(clean.eval().sky) catch { e => fail gpu_fail("Workbench TOD lighting", e) }
+            h.tod_applied = .Some(clean)
+            h.turntable[0].lighting = .None
+        }
+    } else {
+        h.tod_applied = .None
+        light_model(mut h.turntable[0], preset)?
+    }
+}
+
+pub fn StudioHost.vfx_snapshot(h: StudioHost) -> Option<VfxSnapshot> {
+    if h.vfx.is_empty() { .None } else { .Some(h.vfx[0].snapshot()) }
 }
 
 /// Takes up the comparison the engine has now, and ends one whose models are gone.
@@ -597,6 +783,13 @@ priv fn StudioHost.follow(mut h: StudioHost) needs { platform.Native, draw.Gpu, 
         h.read_authored(view)?
         return
     }
+    if view.mode == .VfxFloor {
+        h.trial = .None
+        h.ensure_vfx()?
+        if h.vfx_pic.is_empty() { h.vfx_pic.push(new_vfx_picture(h.g, size, h.glyphs)?) }
+        sync_vfx_backdrop(mut h.vfx_pic[0], h.vfx[0].view.backdrop)?
+        return
+    }
     let opened = try h.open_model(view.model_path)
     if opened is .Err(e) {
         h.say(e.detail)
@@ -604,7 +797,7 @@ priv fn StudioHost.follow(mut h: StudioHost) needs { platform.Native, draw.Gpu, 
     }
     if h.turntable.is_empty() { h.turntable.push(new_turntable(h.g, size, h.glyphs)?) }
     follow_model(mut h.turntable[0], h.shelf, view.model_path, h.g)?
-    light_model(mut h.turntable[0], view.lighting)?
+    h.sync_workbench_lighting(view.lighting)?
     let edits = if h.shown.is_empty() { h.session.material_edits() } else { h.shown[0].edits.clone() }
     if h.trial is .Some(t) {
         // The model may have been replaced, or a comparison begun, since the slider moved.
@@ -690,9 +883,16 @@ pub fn StudioHost.camera(h: StudioHost) -> studio.OrbitCamera {
         return walk
     }
     let view = h.session.view()
+    if view.mode == .VfxFloor && !h.vfx.is_empty() {
+        let c = studio.OrbitCamera.from_camera_3d(draw.Camera3D { fov_y_rad: VFX_DEFAULT_FOV_Y }, h.view.scale)
+        c.display_scale = h.view.scale
+        c.apply_focus(h.vfx[0].camera)
+        c.set_viewport(h.view.width, h.view.height)
+        return c
+    }
     let c = match view.mode {
         .Scene => studio.OrbitCamera.from_camera_3d(h.authored, h.view.scale)
-        .ModelWorkbench => shelf_camera(h.shelf, view.model_path)
+        .ModelWorkbench | .VfxFloor => shelf_camera(h.shelf, view.model_path)
     }
     c.display_scale = h.view.scale
     if view.camera() is .Some(f) { c.apply_focus(f) }
@@ -703,6 +903,10 @@ pub fn StudioHost.camera(h: StudioHost) -> studio.OrbitCamera {
 priv fn StudioHost.set_camera(mut h: StudioHost, c: studio.OrbitCamera) {
     if !h.build.walkers.is_empty() { h.build.walkers[0].camera = c; return }
     let view = h.session.view()
+    if view.mode == .VfxFloor && !h.vfx.is_empty() {
+        h.vfx[0].camera = c.to_camera_focus()
+        return
+    }
     view.set_camera(c.to_camera_focus())
     h.session.set_view(view)
 }
@@ -728,6 +932,7 @@ priv fn StudioHost.still_here(h: StudioHost, s: OnShow) -> bool {
         .LiveScene { id } => !h.scene.live.is_empty() && h.scene.live_id == id
         .KeptScene { id } => kept_at(h.scene, id).is_some()
         .Turntable { id, copy } => !h.turntable.is_empty() && h.turntable[0].uploads == id && copy < h.turntable[0].models.len()
+        .VfxFloor { .. } => !h.vfx.is_empty() && !h.vfx_pic.is_empty()
     }
 }
 
@@ -740,6 +945,13 @@ priv fn StudioHost.content_of(h: StudioHost, s: OnShow) -> studio.FrameContent {
         // A trial can hide what an agent changed, so no edit is measured by such a frame.
         .Turntable { .. } if h.on_trial => .Historical
         .Turntable { .. } => .Model { path: h.turntable[0].path.clone(), generation: h.turntable[0].generation, revision: h.turntable[0].revision }
+        .VfxFloor { .. } => {
+            if !h.vfx.is_empty() && h.vfx[0].trial.is_none() && !h.vfx[0].conflict_comparing {
+                .Vfx { document: "prefabs/vfx/recipes.json", generation: h.vfx[0].view.generation, revision: h.vfx[0].vfx_revision }
+            } else {
+                .Historical
+            }
+        }
     }
 }
 
@@ -764,11 +976,33 @@ priv struct ViewContents {
 
 priv const SELECTION_INK: (u8, u8, u8, u8) = (255, 190, 60, 230)
 
-priv fn StudioHost.compose_scene(mut h: StudioHost, cam: studio.OrbitCamera, selected: Option<str>) -> Option<ViewContents> {
+priv fn StudioHost.swap_vfx_batches(mut h: StudioHost, on_show: OnShow, mut batches: Vec<world.VfxBatch>) {
+    match on_show {
+        .KeptScene { id } => {
+            if kept_at(h.scene, id) is .Some(i) {
+                std.mem.swap(mut h.scene.kept[i].view.effects.batches, mut batches)
+            }
+        }
+        .LiveScene { .. } => {
+            if !h.scene.live.is_empty() {
+                std.mem.swap(mut h.scene.live[0].effects.batches, mut batches)
+            }
+        }
+        .Turntable { .. } => {}
+        .VfxFloor { .. } => {
+            if !h.vfx.is_empty() {
+                h.vfx[0].swap_batches(mut batches)
+            }
+        }
+    }
+}
+
+priv fn StudioHost.compose_scene(mut h: StudioHost, cam: studio.OrbitCamera, selected: Option<str>) -> Option<ViewContents> needs { std.sys.Clock } {
     let marks = draw.Batch2D.new()
     marks.layer = -1
     let on_show = h.scene_on_show()?
     let live = on_show is .LiveScene { .. }
+    let fx_began = std.sys.Clock.now()
     if on_show is .KeptScene { id } {
         let i = kept_at(h.scene, id)?
         let tick = h.scene.kept[i].view.set.demo.tick
@@ -777,9 +1011,9 @@ priv fn StudioHost.compose_scene(mut h: StudioHost, cam: studio.OrbitCamera, sel
         let tick = h.scene.live[0].set.demo.tick
         h.scene.live[0].effects.sample(tick, cam.view)
     }
+    studio_span(mut h.profiler, PROF_VFX_REPLAY, fx_began, std.sys.Clock.now())
     let v = if on_show is .KeptScene { id } { h.scene.kept[kept_at(h.scene, id)?].view } else { h.scene.live[0] }
     let frame = v.stage.frame(v.set.demo, cam.view, .None)
-    frame.desc.vfx_batches = v.effects.batches.clone()
     let gizmo: Option<(studio.GizmoTarget, studio.GizmoMode)> = .None
     h.debug.batch.grid = h.grid
     if live && h.preview.enabled && !h.preview.entity.is_empty() && h.drag.is_none() {
@@ -829,16 +1063,71 @@ priv fn StudioHost.compose_model(mut h: StudioHost, cam: studio.OrbitCamera, vie
     marks.layer = -1
     let p = view.playback
     let generation = h.turntable[0].generation
+    let ctrl = h.workbench_controls.clamped()
+    let gait_dt = h.gait_pending_dt
+    h.gait_pending_dt = 0.0
+    let previews = std.mem.replace(mut h.gait_preview, [])
+    let gkey = h.gait_key.clone()
+    let gstate = h.gait_state
     let bones: Vec<studio.BoneState> = []
     let drawn: Option<(draw.PbrSceneDesc, Vec<math.Mat4>, Vec<studio.OverlayLabel>)> = h.shelf.book.with_mutex { b =>
         let .Some(i) = shelved(b, view.model_path) else { return .None }
         if b.models[i].generation != generation || (copy == 1 && b.models[i].previous.is_empty()) { return .None }
         let m = if copy == 1 { b.models[i].previous[0] } else { b.models[i].model }
-        let joints: Vec<math.Mat4> = if m.pose(p.clip, p.time_s, p.looping) is .Some(pose) { pose.skin_matrices } else { [] }
+        let joints: Vec<math.Mat4> = []
+        if ctrl.gait.mode == .ProceduralGait && m.skeleton.is_some() {
+            let key = (view.model_path.clone(), generation, ctrl.gait.seed)
+            let state = (ctrl.gait.mood, ctrl.gait.speed_mps)
+            if previews.is_empty() || gkey != .Some(key.clone()) || gstate != .Some(state) {
+                previews.clear()
+                if studio.ProceduralGaitPreview.new(m, ctrl.gait) is .Some(pv) {
+                    // Warm deterministically so toggling mood/speed updates the rendered pose immediately.
+                    for _ in 0u64..24 {
+                        let _ = pv.step(m, ctrl.gait, 1.0 / 60.0)
+                    }
+                    previews.push(move pv)
+                    gkey = .Some(key)
+                    gstate = .Some(state)
+                }
+            } else if gait_dt > 0.0 {
+                let _ = previews[0].step(m, ctrl.gait, gait_dt)
+            }
+            if !previews.is_empty() {
+                joints = previews[0].palette.skin_matrices.clone()
+            } else if m.pose(p.clip, p.time_s, p.looping) is .Some(pose) {
+                joints = pose.skin_matrices
+            }
+        } else if m.pose(p.clip, p.time_s, p.looping) is .Some(pose) {
+            joints = pose.skin_matrices
+        }
         let labels = studio.push_model_overlays(mut h.debug.batch, cam, m, view)
-        if view.overlays.skeleton { bones = m.bones(p.clip, p.time_s, p.looping) }
-        .Some((view.lighting.scene_desc(cam.view, m.center(), m.radius()), joints, labels))
+        if view.overlays.skeleton {
+            if ctrl.gait.mode == .ProceduralGait && !previews.is_empty() && m.skeleton is .Some(skel) {
+                for j in 0..skel.joint_count() {
+                    let parent = skel.parent_of(j)
+                    let at = previews[0].palette.joint_positions[j]
+                    bones.push(studio.BoneState {
+                        name: skel.names[j].clone()
+                        parent: if parent >= 0 { .Some(skel.names[parent.to_u64()].clone()) } else { .None }
+                        position: [at.x, at.y, at.z]
+                        contact: .None
+                        evidence: ""
+                    })
+                }
+            } else {
+                bones = m.bones(p.clip, p.time_s, p.looping)
+            }
+        }
+        let desc = if ctrl.tod.enabled {
+            ctrl.tod.scene_desc(cam.view, m.center(), m.radius())
+        } else {
+            view.lighting.scene_desc(cam.view, m.center(), m.radius())
+        }
+        .Some((desc, joints, labels))
     }
+    h.gait_preview = move previews
+    h.gait_key = gkey
+    h.gait_state = gstate
     let .Some((desc, joints, labels)) = drawn else { return .None }
     let text: Vec<draw.TextQuad> = []
     for l in labels { h.push_label(mut text, l) }
@@ -854,13 +1143,48 @@ priv fn StudioHost.push_label(h: StudioHost, mut quads: Vec<draw.TextQuad>, l: s
     draw.append_text_quads(mut quads, h.glyphs.atlas.layout_text(h.glyphs.font, l.text, l.x, l.y), color.Rgb { r: 0.9, g: 0.92, b: 0.95 }, 1.0)
 }
 
-priv fn StudioHost.compose(mut h: StudioHost) -> Option<ViewContents> {
+priv fn StudioHost.compose_vfx(mut h: StudioHost, cam: studio.OrbitCamera) -> Option<ViewContents> {
+    if h.vfx.is_empty() || h.vfx_pic.is_empty() { return .None }
+    let marks = draw.Batch2D.new()
+    marks.layer = -1
+    let v3d = draw.vfx_view_3d(cam.view)
+    h.vfx[0].extract_batches(v3d)
+    h.debug.batch.grid = h.vfx[0].view.grid
+    let pic = h.vfx_pic[0]
+    let items: Vec<draw.PbrItem3D> = [
+        draw.PbrItem3D {
+            mesh_index: pic.floor_mesh
+            material_index: pic.floor_mat
+            model: math.Mat4.IDENTITY
+            object_id: 0
+            cast_shadow: false
+        }
+    ]
+    if h.vfx[0].view.mannequin {
+        if !h.vfx[0].last_take_frame.is_empty() {
+            let tf = h.vfx[0].last_take_frame[0]
+            append_mannequin_180(mut items, pic, pic.mannequin_mat, tf.hero.pos, tf.hero.yaw_rad)
+            for d in tf.dummies {
+                append_mannequin_180(mut items, pic, pic.dummy_mat, d.pos, d.yaw_rad)
+            }
+        } else {
+            append_mannequin_180(mut items, pic, pic.mannequin_mat, math.Vec3.new(-1.35, 0.0, -0.45), 1.15)
+        }
+    }
+    let desc = vfx_floor_scene_desc(h.vfx[0].view.backdrop, h.vfx[0].view.bloom, cam.view)
+    let on_show = OnShow.VfxFloor { id: h.frames }
+    let frame = CourtyardFrame { desc, items, skinned: [], joints: [], additive: [], alpha: [] }
+    .Some(ViewContents { seen: SeenFrame { id: h.frames, on_show, frame, cam, width: h.view.width, height: h.view.height }, marks, text: [] })
+}
+
+priv fn StudioHost.compose(mut h: StudioHost) -> Option<ViewContents> needs { std.sys.Clock } {
     h.debug.batch.clear()
     let view = h.session.view()
     let cam = h.camera()
     match view.mode {
         .Scene => h.compose_scene(cam, view.selected_entity)
         .ModelWorkbench => h.compose_model(cam, view)
+        .VfxFloor => h.compose_vfx(cam)
     }
 }
 
@@ -876,19 +1200,26 @@ pub fn StudioHost.render_viewport_to_swapchain(mut h: StudioHost, hud: draw.Batc
     h.release_done_fences()
     if !h.scene.flat.is_empty() { return present_flat(mut h, hud, quads)? }
     if h.scene.game.active && !h.scene.game.stages.is_empty() { return present_game_3d(mut h, hud, quads)? }
-    let .Some(c) = h.compose() else { return false }
+    let compose_start = std.sys.Clock.now()
+    h.profiler.enter(PROF_COMPOSE, compose_start)
+    let composed = h.compose()
+    let asked = std.sys.Clock.now()
+    h.profiler.exit(PROF_COMPOSE, asked)
+    let .Some(c) = composed else { return false }
     c.marks.append(hud)
     for q in quads { c.text.push(q) }
-    let asked = std.sys.Clock.now()
     let acquired = asked
-    let shown: Result<Option<draw.FenceHandle>, draw.GpuError> = match c.seen.on_show {
+    let on_show = c.seen.on_show
+    h.swap_vfx_batches(on_show, mut c.seen.frame.desc.vfx_batches)
+    let shown: Result<Option<draw.FenceHandle>, draw.GpuError> = match on_show {
         .LiveScene { .. } => try present_view(mut h.scene.live[0].stage.renderer, h.g, mut h.debug, c) { => acquired = std.sys.Clock.now() }
         .KeptScene { id } => try present_view(mut h.scene.kept[kept_at(h.scene, id) ?? 0].view.stage.renderer, h.g, mut h.debug, c) { => acquired = std.sys.Clock.now() }
         .Turntable { .. } => try present_view(mut h.turntable[0].renderer, h.g, mut h.debug, c) { => acquired = std.sys.Clock.now() }
+        .VfxFloor { .. } => try present_view(mut h.vfx_pic[0].renderer, h.g, mut h.debug, c) { => acquired = std.sys.Clock.now() }
     }
+    h.swap_vfx_batches(on_show, mut c.seen.frame.desc.vfx_batches)
     if shown is .Err(e) { fail gpu_fail("Studio frame", e) }
     let submitted = std.sys.Clock.now()
-    studio_span(mut h.profiler, PROF_COMPOSE, start, asked)
     studio_span(mut h.profiler, PROF_ACQUIRE, asked, acquired)
     studio_span(mut h.profiler, PROF_SUBMIT, acquired, submitted)
     h.note_wait(asked, acquired)
@@ -957,17 +1288,25 @@ pub fn StudioHost.render_viewport_offscreen_rgba(mut h: StudioHost) -> Option<dr
     if !h.scene.flat.is_empty() { return queue_flat(mut h, move ready)? }
     if h.scene.game.active && !h.scene.game.stages.is_empty() { return queue_game_3d(mut h, move ready)? }
     let read = std.sys.Clock.now()
-    let .Some(c) = h.compose() else { return ready }
+    studio_span(mut h.profiler, PROF_READBACK, start, read)
+    h.profiler.enter(PROF_COMPOSE, read)
+    let composed = h.compose()
+    let composed_at = std.sys.Clock.now()
+    h.profiler.exit(PROF_COMPOSE, composed_at)
+    let .Some(c) = composed else { return ready }
     let id = c.seen.id
-    let queued: Result<bool, draw.GpuError> = match c.seen.on_show {
+    let on_show = c.seen.on_show
+    h.swap_vfx_batches(on_show, mut c.seen.frame.desc.vfx_batches)
+    let queued: Result<bool, draw.GpuError> = match on_show {
         .LiveScene { .. } => try offscreen_view(mut h.scene.live[0].stage.renderer, mut h.debug, mut h.ring[0], id, c)
         .KeptScene { id: kept } => try offscreen_view(mut h.scene.kept[kept_at(h.scene, kept) ?? 0].view.stage.renderer, mut h.debug, mut h.ring[0], id, c)
         .Turntable { .. } => try offscreen_view(mut h.turntable[0].renderer, mut h.debug, mut h.ring[0], id, c)
+        .VfxFloor { .. } => try offscreen_view(mut h.vfx_pic[0].renderer, mut h.debug, mut h.ring[0], id, c)
     }
+    h.swap_vfx_batches(on_show, mut c.seen.frame.desc.vfx_batches)
     if queued is .Err(e) { fail gpu_fail("offscreen Studio frame", e) }
     let recorded = std.sys.Clock.now()
-    studio_span(mut h.profiler, PROF_READBACK, start, read)
-    studio_span(mut h.profiler, PROF_SUBMIT, read, recorded)
+    studio_span(mut h.profiler, PROF_SUBMIT, composed_at, recorded)
     h.times.record_3d = .Some(studio.ns_to_ms(recorded - read))
     h.times.readback = .Some(studio.ns_to_ms(read - start))
     // The ring had no room, so there is no such frame and an edit waits for the next one.
@@ -1083,7 +1422,7 @@ pub fn StudioHost.wants_screenshot(h: StudioHost) -> Option<str> {
 
 /// Draws the view and the panels once more and saves them as `--screenshot-out` asks.
 pub fn StudioHost.save_screenshot(mut h: StudioHost, hud: draw.Batch2D, quads: [draw.TextQuad], output: Option<str> = .None) needs {
-    platform.Native, draw.Gpu, std.sys.Fs
+    platform.Native, draw.Gpu, std.sys.Fs, std.sys.Clock
 } fails { LabError } {
     let .Some(path) = (if output.is_some() { output.clone() } else { h.args.screenshot_out.clone() }) else { return }
     if !h.scene.flat.is_empty() { return capture_flat(mut h, path, hud, quads)? }
@@ -1091,11 +1430,15 @@ pub fn StudioHost.save_screenshot(mut h: StudioHost, hud: draw.Batch2D, quads: [
     let .Some(c) = h.compose() else { fail LabError { detail: "there is nothing to save in $path" } }
     c.marks.append(hud)
     for q in quads { c.text.push(q) }
-    let shot = match c.seen.on_show {
+    let on_show = c.seen.on_show
+    h.swap_vfx_batches(on_show, mut c.seen.frame.desc.vfx_batches)
+    let shot = match on_show {
         .LiveScene { .. } => try capture_view(mut h.scene.live[0].stage.renderer, mut h.debug, c)
         .KeptScene { id } => try capture_view(mut h.scene.kept[kept_at(h.scene, id) ?? 0].view.stage.renderer, mut h.debug, c)
         .Turntable { .. } => try capture_view(mut h.turntable[0].renderer, mut h.debug, c)
+        .VfxFloor { .. } => try capture_view(mut h.vfx_pic[0].renderer, mut h.debug, c)
     }
+    h.swap_vfx_batches(on_show, mut c.seen.frame.desc.vfx_batches)
     match shot {
         .Ok(image) => save_binary(path, lab.encode_rgba_png(image.width, image.height, image.rgba8))?
         .Err(e) => fail gpu_fail("screenshot", e)
@@ -1144,6 +1487,7 @@ priv fn StudioHost.carry_out(mut h: StudioHost, c: studio.StudioCommand) needs {
     match c {
         .SetMode { mode } => {
             if mode == .ModelWorkbench { let _ = h.open_model(view.model_path)? }
+            if mode == .VfxFloor { h.ensure_vfx()? }
             let _ = h.cancel()
             view.mode = mode
         }
@@ -1274,6 +1618,12 @@ priv fn StudioHost.compare(mut h: StudioHost, seq: u64, side: studio.CompareSide
 
 /// Looks at the selected entity or bone, or at everything when nothing is selected.
 priv fn StudioHost.frame_selection(mut h: StudioHost, view: studio.StudioView) {
+    if view.mode == .VfxFloor {
+        if !h.vfx.is_empty() {
+            h.vfx[0].camera = vfx_default_camera_for(h.vfx[0].view.preset, h.vfx[0].take.is_some())
+        }
+        return
+    }
     if !h.scene.flat.is_empty() { return frame_flat_selection(mut h, view) }
     let c = h.camera()
     if view.mode == .ModelWorkbench {
@@ -1411,11 +1761,13 @@ pub fn StudioHost.pick(mut h: StudioHost, x: f32, y: f32) -> StudioPick needs { 
     if x < 0.0 || y < 0.0 || x >= s.width.to_f32() || y >= s.height.to_f32() { return nothing }
     if !h.still_here(s.on_show) { return StudioPick { stale: true, note: "the picture just changed; click again", ..nothing } }
     if bone_near(s, x, y) is .Some(b) { return StudioPick { bone: .Some(b), ..nothing } }
+    if s.on_show is .VfxFloor { .. } { return nothing }
     let (px, py) = (x.to_u32(), y.to_u32())
     let asked: Result<draw.PickHit, draw.GpuError> = match s.on_show {
         .LiveScene { .. } => try pick_in(mut h.scene.live[0].stage.renderer, s, px, py)
         .KeptScene { id } => try pick_in(mut h.scene.kept[kept_at(h.scene, id) ?? 0].view.stage.renderer, s, px, py)
         .Turntable { .. } => try pick_in(mut h.turntable[0].renderer, s, px, py)
+        .VfxFloor { .. } => return nothing
     }
     let id: u32 = match asked {
         .Ok(hit) => hit.object_id
@@ -1461,6 +1813,7 @@ priv fn bone_near(s: SeenFrame, x: f32, y: f32) -> Option<str> {
 /// Selects what a click found. A click on the last frame of the other mode selects nothing.
 priv fn StudioHost.select(mut h: StudioHost, p: StudioPick) {
     let view = h.session.view()
+    if view.mode == .VfxFloor { return }
     if h.seen.active.is_empty() || is_turntable(h.seen.active[0]) != (view.mode == .ModelWorkbench) { return }
     if p.stale {
         h.message = p.note.clone()
@@ -1627,6 +1980,8 @@ pub struct StudioSnapshot {
     /// The parts of the last whole frame. Observed on the CPU.
     pub times: studio.FrameTimes
     pub fps: Option<f32>
+    pub vfx: Option<VfxSnapshot> = .None
+    pub workbench_controls: studio.WorkbenchControls = studio.WorkbenchControls {}
 }
 
 /// The material in a slot of `materials`, as `PatchMaterial` and `try_material` take it. Ask the snapshot the
@@ -1661,7 +2016,9 @@ pub fn StudioHost.snapshot(h: StudioHost) -> StudioSnapshot {
     let feed: Vec<StudioFeedRow> = []
     for e in h.session.feed() {
         let kept = if e.origin == .HotReload { h.reload_of(e.seq).is_some() } else { e.before_snapshot.is_some() && e.after_snapshot.is_some() }
-        feed.push(StudioFeedRow { revertible: h.session.can_revert(e.seq), comparable: kept, entry: e.clone() })
+        let entry = e.clone()
+        if h.vfx_human_seqs.contains(entry.seq) { entry.origin = .Human }
+        feed.push(StudioFeedRow { revertible: h.session.can_revert(e.seq), comparable: kept, entry })
     }
     let s = StudioSnapshot {
         focus: view.focus(if live is .Some(x) { x.path } else { h.args.scene.clone() }, if live is .Some(x) { x.tick } else { 0 }, h.camera().to_camera_focus())
@@ -1670,6 +2027,7 @@ pub fn StudioHost.snapshot(h: StudioHost) -> StudioSnapshot {
         build: h.build.palette.clone(), tool: h.tool, grid: h.grid, lighting: view.lighting, overlays: view.overlays
         playback: view.playback.clone(), frame: view.playback.frame(), wireframe_edges: (0, 0), feed, viewport: h.view
         mcp_url: h.url.clone(), mcp_requests: h.requests, message: h.message.clone(), times: h.ended, fps: h.recent_fps()
+        workbench_controls: h.workbench_controls
     }
     if !h.shown.is_empty() { s.comparing = .Some(StudioComparison { seq: h.shown[0].entry.seq, side: h.shown[0].side }) }
     else if h.args.plugins { s.inspectors = h.session.inspectors() }
@@ -1707,6 +2065,13 @@ pub fn StudioHost.snapshot(h: StudioHost) -> StudioSnapshot {
         s.bench = .Some(StudioBenchProgress {
             scenario: h.bench[0].scenario.label(), frames: h.bench[0].stats.frames, target: h.args.bench_frames, commits: h.commits, done: h.bench_done()
         })
+    }
+    if view.mode == .VfxFloor && !h.vfx.is_empty() {
+        let vs = h.vfx[0].snapshot()
+        s.focus.tick = vs.view.tick
+        s.focus.paused = vs.view.paused
+        s.focus.camera = vs.camera
+        s.vfx = .Some(move vs)
     }
     s
 }

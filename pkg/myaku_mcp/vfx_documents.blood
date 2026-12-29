@@ -1,0 +1,348 @@
+// Transactional in-session VFX document store for `prefabs/vfx/{recipes,looks,sets}.json`.
+// Owns accepted immutable library snapshots, `library_generation`, BLAKE3 content hashes,
+// dirty flags, server-owned write gating, and checkpoint/restore integration so `dry_run = true`
+// rolls back both engine state and document hashes identically.
+namespace myaku_mcp
+
+pub const VFX_MAX_RECIPE_BYTES: u64 = 262_144
+pub const VFX_MAX_DOC_BYTES: u64 = 1_048_576
+
+@derive(Copy, Eq, Show)
+pub enum VfxDocKind {
+    Recipes
+    Looks
+    Sets
+}
+
+pub fn VfxDocKind.parse(name: str) -> Option<VfxDocKind> {
+    match name {
+        "recipes" => .Some(.Recipes)
+        "looks" => .Some(.Looks)
+        "sets" => .Some(.Sets)
+        _ => .None
+    }
+}
+
+pub fn VfxDocKind.name(k: VfxDocKind) -> str {
+    match k {
+        .Recipes => "recipes"
+        .Looks => "looks"
+        .Sets => "sets"
+    }
+}
+
+pub fn VfxDocKind.rel_file(k: VfxDocKind) -> str {
+    "prefabs/vfx/${k.name()}.json"
+}
+
+pub struct VfxDocStore {
+    pub loaded: bool = false
+    pub project_prefix: str = ""
+    pub recipes: Vec<author.VfxRecipe> = []
+    pub looks: Vec<author.VfxLook> = []
+    pub sets: Vec<author.VfxSet> = []
+    pub sets_missing: bool = false
+    pub hashes: author.VfxDocHashes = author.VfxDocHashes {
+        recipes_blake3: ""
+        looks_blake3: ""
+        sets_blake3: ""
+        combined_blake3: ""
+    }
+    pub library_generation: u64 = 0
+    pub dirty_recipes: bool = false
+    pub dirty_looks: bool = false
+    pub dirty_sets: bool = false
+    pub disk_sig: u64 = 0
+}
+
+pub fn VfxDocStore.empty() -> VfxDocStore { VfxDocStore {} }
+
+pub fn VfxDocStore.duplicate(s: VfxDocStore) -> VfxDocStore {
+    VfxDocStore {
+        loaded: s.loaded
+        project_prefix: s.project_prefix.clone()
+        recipes: [r.clone() for r in s.recipes]
+        looks: [l.clone() for l in s.looks]
+        sets: [st.clone() for st in s.sets]
+        sets_missing: s.sets_missing
+        hashes: s.hashes.clone()
+        library_generation: s.library_generation
+        dirty_recipes: s.dirty_recipes
+        dirty_looks: s.dirty_looks
+        dirty_sets: s.dirty_sets
+        disk_sig: s.disk_sig
+    }
+}
+
+pub fn VfxDocStore.library(s: VfxDocStore) -> author.VfxLibrary {
+    author.VfxLibrary {
+        recipes: [r.clone() for r in s.recipes]
+        looks: [l.clone() for l in s.looks]
+        sets: [st.clone() for st in s.sets]
+    }
+}
+
+pub fn VfxDocStore.any_dirty(s: VfxDocStore) -> bool {
+    s.dirty_recipes || s.dirty_looks || s.dirty_sets
+}
+
+pub fn VfxDocStore.hash(s: VfxDocStore) -> u64 {
+    if !s.loaded { return 0 }
+    let h = hash_text(HASH_BASIS, s.hashes.combined_blake3)
+    h = hash_u64(h, s.library_generation)
+    h = hash_u64(h, if s.dirty_recipes { 1 } else { 0 })
+    h = hash_u64(h, if s.dirty_looks { 2 } else { 0 })
+    h = hash_u64(h, if s.dirty_sets { 4 } else { 0 })
+    hash_u64(h, if s.sets_missing { 8 } else { 0 })
+}
+
+pub fn VfxDocStore.hashes_value(s: VfxDocStore) -> codemode.CodeValue {
+    codemode.obj([
+        ("recipes_blake3", text(s.hashes.recipes_blake3))
+        ("looks_blake3", text(s.hashes.looks_blake3))
+        ("sets_blake3", text(s.hashes.sets_blake3))
+        ("combined_blake3", text(s.hashes.combined_blake3))
+    ])
+}
+
+pub fn VfxDocStore.dirty_value(s: VfxDocStore) -> codemode.CodeValue {
+    codemode.obj([
+        ("recipes", .Bool(s.dirty_recipes))
+        ("looks", .Bool(s.dirty_looks))
+        ("sets", .Bool(s.dirty_sets))
+    ])
+}
+
+priv fn vfx_project_prefix(st: EngineState) -> str {
+    if st.source.prefab_paths.is_empty() { return "" }
+    let project = std.path.parent(std.path.parent(st.source.prefab_paths[0]) ?? "") ?? ""
+    if project.is_empty() || project == "." { "" } else { project }
+}
+
+priv fn vfx_doc_rel(prefix: str, kind: VfxDocKind) -> str {
+    let rel = kind.rel_file()
+    if prefix.is_empty() { rel } else { std.path.join(prefix, rel) }
+}
+
+/// Ensures `st.vfx_docs` is populated from disk for the active project prefix.
+/// Preserves in-session accepted dirty edits; reloads clean snapshots when disk files change.
+priv fn ensure_vfx_docs(mut st: EngineState) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let prefix = vfx_project_prefix(st)
+    if st.vfx_docs.loaded && st.vfx_docs.project_prefix == prefix && st.vfx_docs.any_dirty() { return }
+    let recipes_text = fx_document(st, "recipes")?
+    let looks_text = fx_document(st, "looks")?
+    let (sets_text, sets_missing) = fx_sets_document(st)?
+    let sig = hash_text(hash_text(hash_text(HASH_BASIS, recipes_text), looks_text), sets_text)
+    sig = hash_u64(sig, if sets_missing { 1 } else { 0 })
+    if st.vfx_docs.loaded && st.vfx_docs.project_prefix == prefix && st.vfx_docs.disk_sig == sig { return }
+    let lib = author.VfxLibrary.decode(recipes_text, looks_text, sets_text) catch {
+        e => fail invalid_recipe("${e.path}: ${e.error}")
+    }
+    let hashes = author.compute_vfx_doc_hashes(lib.recipes, lib.looks, lib.sets) catch {
+        e => fail invalid_recipe("${e.path}: ${e.error}")
+    }
+    let next_gen = if st.vfx_docs.library_generation == 0 { 1 } else { st.vfx_docs.library_generation + 1 }
+    st.vfx_docs = VfxDocStore {
+        loaded: true
+        project_prefix: prefix
+        recipes: move lib.recipes
+        looks: move lib.looks
+        sets: move lib.sets
+        sets_missing
+        hashes
+        library_generation: next_gen
+        dirty_recipes: false
+        dirty_looks: false
+        dirty_sets: false
+        disk_sig: sig
+    }
+}
+
+priv fn require_vfx_generation(store: VfxDocStore, expected: u64) fails { codemode.BridgeError } {
+    if expected != store.library_generation {
+        fail hinted_error(
+            "generation_conflict"
+            "expected VFX library_generation $expected, found ${store.library_generation}"
+            "Read myaku.vfx.recipes().library_generation and retry against it."
+        )
+    }
+}
+
+priv fn require_vfx_writes(st: EngineState) fails { codemode.BridgeError } {
+    if !st.config.allow_writes && !st.options.allow_vfx_writes {
+        fail op_error("writes_disabled", "this server was started without VFX write access")
+    }
+}
+
+/// Formats one document canonically and enforces the 1 MiB per-document ceiling.
+pub fn VfxDocStore.format_doc(s: VfxDocStore, kind: VfxDocKind) -> str fails { codemode.BridgeError } {
+    let text = match kind {
+        .Recipes => author.format_vfx_recipes(s.recipes) catch { e => fail invalid_recipe("${e.path}: ${e.error}") }
+        .Looks => author.format_vfx_looks(s.looks) catch { e => fail invalid_recipe("${e.path}: ${e.error}") }
+        .Sets => author.format_vfx_sets(s.sets) catch { e => fail invalid_recipe("${e.path}: ${e.error}") }
+    }
+    if text.len() > VFX_MAX_DOC_BYTES {
+        fail invalid_recipe("${kind.name()}.json exceeds the 1 MiB document limit (${text.len()} bytes)")
+    }
+    text
+}
+
+/// Inserts or replaces a validated recipe in `st.vfx_docs`, incrementing `library_generation`.
+priv fn vfx_docs_emit_recipe(mut st: EngineState, recipe: author.VfxRecipe, expected_gen: u64)
+    -> (bool, str) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    ensure_vfx_docs(mut st)?
+    require_vfx_generation(st.vfx_docs, expected_gen)?
+    let encoded_one = author.format_vfx_recipes([recipe.clone()]) catch { e => fail invalid_recipe("${e.path}: ${e.error}") }
+    if encoded_one.len() > VFX_MAX_RECIPE_BYTES {
+        fail invalid_recipe("recipe exceeds the 256 KiB limit (${encoded_one.len()} bytes)")
+    }
+    let cand_recipes = [r.clone() for r in st.vfx_docs.recipes]
+    let replaced = false
+    for i in 0..cand_recipes.len() {
+        if cand_recipes[i].id == recipe.id {
+            cand_recipes[i] = recipe.clone()
+            replaced = true
+            break
+        }
+    }
+    if !replaced { cand_recipes.push(recipe.clone()) }
+    let cand_lib = author.VfxLibrary {
+        recipes: move cand_recipes
+        looks: [l.clone() for l in st.vfx_docs.looks]
+        sets: [s.clone() for s in st.vfx_docs.sets]
+    }
+    cand_lib.validate() catch { e => fail invalid_recipe("${e.path}: ${e.error}") }
+    let doc_json = author.format_vfx_recipes(cand_lib.recipes) catch { e => fail invalid_recipe("${e.path}: ${e.error}") }
+    if doc_json.len() > VFX_MAX_DOC_BYTES {
+        fail invalid_recipe("recipes.json exceeds the 1 MiB document limit (${doc_json.len()} bytes)")
+    }
+    let hashes = author.compute_vfx_doc_hashes(cand_lib.recipes, cand_lib.looks, cand_lib.sets) catch {
+        e => fail invalid_recipe("${e.path}: ${e.error}")
+    }
+    let single = author.canonicalize_json(std.json.encode(recipe)) catch { e => fail invalid_recipe("${e.path}: ${e.error}") }
+    st.vfx_docs.recipes = move cand_lib.recipes
+    st.vfx_docs.hashes = hashes
+    st.vfx_docs.library_generation += 1
+    st.vfx_docs.dirty_recipes = true
+    st.revision += 1
+    st.note = if replaced { "replaced VFX recipe ${recipe.id}" } else { "emitted VFX recipe ${recipe.id}" }
+    (replaced, single)
+}
+
+/// Applies a typed `VfxEdit` transactionally to `st.vfx_docs`, incrementing `library_generation`.
+priv fn vfx_docs_patch(mut st: EngineState, edit: author.VfxEdit, expected_gen: u64)
+    -> Vec<author.VfxDiffEntry> needs { std.sys.Fs } fails { codemode.BridgeError } {
+    ensure_vfx_docs(mut st)?
+    require_vfx_generation(st.vfx_docs, expected_gen)?
+    let res = author.apply_vfx_edit(st.vfx_docs.recipes, st.vfx_docs.looks, st.vfx_docs.sets, edit) catch {
+        e => fail invalid_recipe("${e.path}: ${e.error}")
+    }
+    let r_json = author.format_vfx_recipes(res.recipes) catch { e => fail invalid_recipe("${e.path}: ${e.error}") }
+    let l_json = author.format_vfx_looks(res.looks) catch { e => fail invalid_recipe("${e.path}: ${e.error}") }
+    let s_json = author.format_vfx_sets(res.sets) catch { e => fail invalid_recipe("${e.path}: ${e.error}") }
+    if r_json.len() > VFX_MAX_DOC_BYTES || l_json.len() > VFX_MAX_DOC_BYTES || s_json.len() > VFX_MAX_DOC_BYTES {
+        fail invalid_recipe("patched VFX document exceeds the 1 MiB limit")
+    }
+    let changed_r = res.hashes.recipes_blake3 != st.vfx_docs.hashes.recipes_blake3
+    let changed_l = res.hashes.looks_blake3 != st.vfx_docs.hashes.looks_blake3
+    let changed_s = res.hashes.sets_blake3 != st.vfx_docs.hashes.sets_blake3
+    st.vfx_docs.recipes = move res.recipes
+    st.vfx_docs.looks = move res.looks
+    st.vfx_docs.sets = move res.sets
+    st.vfx_docs.hashes = res.hashes
+    if changed_r { st.vfx_docs.dirty_recipes = true }
+    if changed_l { st.vfx_docs.dirty_looks = true }
+    if changed_s { st.vfx_docs.dirty_sets = true }
+    st.vfx_docs.library_generation += 1
+    st.revision += 1
+    st.note = "patched VFX library (${res.diff.len()} changes)"
+    res.diff
+}
+
+priv fn commit_vfx_document(mut st: EngineState, tmp_path: str, abs: str, move previous: Option<Vec<u8>>,
+    written_hash: u64, expected_hex: str) -> str needs { std.sys.Fs } fails { codemode.BridgeError } {
+    std.sys.Fs.rename(tmp_path, abs) catch { e => {
+        let _ = try std.sys.Fs.remove(tmp_path)
+        fail op_error("io_error", "atomic rename failed: ${io_detail(e)}")
+    } }
+    // Every failure after rename, including a failed readback, must be reversible.
+    st.writes.push(DiskWrite {
+        seq: st.next_write, path: abs.clone(), previous, written_hash
+    })
+    st.next_write += 1
+    let readback = read_text_file(abs, VFX_MAX_DOC_BYTES) catch { e => fail path_error(e) }
+    let actual_hex = author.vfx_blake3_hex(readback)
+    if actual_hex != expected_hex {
+        fail op_error("io_error", "VFX document hash mismatch after atomic rename ($actual_hex != $expected_hex)")
+    }
+    actual_hex
+}
+
+/// Atomically persists exactly one of the three known VFX documents (`recipes`, `looks`, `sets`)
+/// inside the workspace jail via same-directory temp file + rename + BLAKE3 readback recheck.
+priv fn vfx_docs_save(mut st: EngineState, raw_doc: str, expected_gen: u64)
+    -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+    require_vfx_writes(st)?
+    let .Some(kind) = VfxDocKind.parse(raw_doc) else {
+        fail op_error("invalid_path", "document must be exactly one of recipes, looks or sets")
+    }
+    ensure_vfx_docs(mut st)?
+    require_vfx_generation(st.vfx_docs, expected_gen)?
+    let rel = vfx_doc_rel(st.vfx_docs.project_prefix, kind)
+    let (checked_rel, abs) = output_path(st, rel, "json")?
+    refuse_output_link(st, checked_rel)?
+    let doc_text = st.vfx_docs.format_doc(kind)?
+    let expected_hex = author.vfx_blake3_hex(doc_text)
+    let bytes = std.bytes.of_str(doc_text)
+
+    // Capture previous disk bytes for transactional rollback if the surrounding script fails.
+    let existed = file_exists(abs)
+    let previous: Option<Vec<u8>> = if existed {
+        .Some(read_file(abs, VFX_MAX_DOC_BYTES) catch { e => fail path_error(e) })
+    } else { .None }
+
+    ensure_parent(st, abs) catch { e => fail path_error(e) }
+    let parent = std.path.parent(abs) ?? "."
+    let tmp_name = ".vfx-${kind.name()}-${st.vfx_docs.library_generation}.tmp"
+    let tmp_path = std.path.join(parent, tmp_name)
+    std.sys.Fs.write_atomic(tmp_path, doc_text) catch { e => fail op_error("io_error", "temp write failed: ${io_detail(e)}") }
+    let actual_hex = commit_vfx_document(mut st, tmp_path, abs, move previous, std.hash.fnv1a(bytes), expected_hex)?
+    match kind {
+        .Recipes => st.vfx_docs.dirty_recipes = false
+        .Looks => st.vfx_docs.dirty_looks = false
+        .Sets => {
+            st.vfx_docs.dirty_sets = false
+            st.vfx_docs.sets_missing = false
+        }
+    }
+    st.note = "saved $checked_rel"
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("document", text(kind.name()))
+            ("path", text(checked_rel))
+            ("bytes", .Int(bytes.len().to_i64()))
+            ("blake3", text(actual_hex))
+            ("library_generation", codemode.unsigned_value(st.vfx_docs.library_generation))
+        ])
+        mutated: true
+    }
+}
+
+/// Server-owned opt-in toggle for VFX document writes (separate from global `allow_writes`).
+pub fn EngineSession.set_allow_vfx_writes(s: EngineSession, allow: bool) {
+    s.state.with_mutex { mut st => st.options.allow_vfx_writes = allow }
+}
+
+/// Server-owned ceiling for per-execute `max_gpu_renders` (clamped into `1..=32`).
+pub fn EngineSession.set_max_gpu_renders(s: EngineSession, max_renders: u64) {
+    s.state.with_mutex { mut st => st.options.max_gpu_renders = codemode.clamp_max_gpu_renders(max_renders) }
+}
+
+/// Returns the current VFX document store generation and combined BLAKE3 hash.
+pub fn EngineSession.vfx_doc_generation(s: EngineSession) -> u64 {
+    s.state.with_mutex { st => st.vfx_docs.library_generation }
+}
+
+pub fn EngineSession.vfx_doc_hashes(s: EngineSession) -> author.VfxDocHashes {
+    s.state.with_mutex { st => st.vfx_docs.hashes.clone() }
+}

@@ -1,0 +1,150 @@
+// Tests for the transactional VFX document store (`prefabs/vfx/{recipes,looks,sets}.json`).
+namespace myaku_mcp
+
+priv fn vfx_doc_workspace(root: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, author.Error, ArtifactError } {
+    fill_workspace(root)?
+    copy_into(root, "prefabs/vfx", ["recipes.json", "looks.json", "sets.json"])?
+}
+
+priv fn field_str(v: codemode.CodeValue, obj_key: str, key: str) -> str {
+    match v.get_field(obj_key) {
+        .Some(o) => o.get_str(key) ?? ""
+        .None => ""
+    }
+}
+
+priv fn field_bool(v: codemode.CodeValue, obj_key: str, key: str) -> Option<bool> {
+    match v.get_field(obj_key) {
+        .Some(o) => o.get_bool(key)
+        .None => .None
+    }
+}
+
+test "vfx document store dry_run rolls back both engine and document hashes identically" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-vfx-doc-rb")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        vfx_doc_workspace(root)?
+        let config = test_config(root, false)
+        let session = EngineSession.new(config)
+        defer EngineSession.close(move session)
+        let _ = run_ok(session, config, "return myaku.scene.load('scenes/sandbox3d.json')")?
+        let init = run_ok(session, config, "return myaku.vfx.recipes()")?
+        let gen0 = init.get_u64("library_generation") ?? 0
+        let hash0 = field_str(init, "hashes", "combined_blake3")
+        assert gen0 >= 1 && !hash0.is_empty()
+
+        let edit_lua = """
+            local r = myaku.vfx.recipes()
+            local p = myaku.vfx.patch({
+              edit = { PatchRecipe = { recipe_id = 'slash.arc_quick', patch = { look = 'arcane' } } },
+              generation = r.library_generation
+            })
+            assert(p.library_generation == r.library_generation + 1)
+            assert(p.hashes.combined_blake3 ~= r.hashes.combined_blake3)
+            return p
+        """
+        let dry = execute_in(session, config, script(edit_lua, false))?
+        assert_ran(dry)
+        assert dry.rolled_back && dry.rollback_verified
+        assert dry.pre_hash == dry.post_hash
+
+        let after = run_ok(session, config, "return myaku.vfx.recipes()")?
+        assert after.get_u64("library_generation") == .Some(gen0)
+        assert field_str(after, "hashes", "combined_blake3") == hash0
+        assert field_bool(after, "dirty", "recipes") == .Some(false)
+    }
+}
+
+test "vfx document store rejects stale generation, enforces allow_vfx_writes, and saves atomically" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-vfx-doc-save")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        vfx_doc_workspace(root)?
+
+        // Global allow_writes = false AND allow_vfx_writes = false by default.
+        let config = test_config(root, false)
+        let session = EngineSession.new(config)
+        defer EngineSession.close(move session)
+        let _ = run_ok(session, config, "return myaku.scene.load('scenes/sandbox3d.json')")?
+        let init = run_ok(session, config, "return myaku.vfx.recipes()")?
+        let gen0 = init.get_u64("library_generation") ?? 0
+
+        // Stale generation is rejected loudly.
+        let stale = execute_in(session, config, script("""
+            return myaku.vfx.patch({
+              edit = { PatchRecipe = { recipe_id = 'slash.arc_quick', patch = { look = 'ember' } } },
+              generation = 999
+            })
+        """, false))?
+        assert error_code(stale) == "generation_conflict"
+
+        // Save without write authority fails.
+        let denied = execute_in(session, config, script("return myaku.vfx.save({ document = 'recipes', generation = $gen0 })", true, false))?
+        assert error_code(denied) == "writes_disabled"
+
+        // Opt-in server-owned allow_vfx_writes enables saving ONLY known VFX docs (not arbitrary paths!).
+        session.set_allow_vfx_writes(true)
+        let req_bad_path = codemode.ExecuteRequest {
+            language: .Lua, code: "return myaku.vfx.save({ document = '../evil', generation = $gen0 })"
+            dry_run: false, commit: true, allow_writes: false, allow_vfx_writes: true
+        }
+        assert error_code(execute_in(session, config, req_bad_path)?) == "invalid_path"
+
+        // Dry-run save is rejected by runner guard even when allow_vfx_writes = true.
+        let req_dry_save = codemode.ExecuteRequest {
+            language: .Lua, code: "return myaku.vfx.save({ document = 'recipes', generation = $gen0 })"
+            dry_run: true, commit: false, allow_writes: false, allow_vfx_writes: true
+        }
+        assert error_code(execute_in(session, config, req_dry_save)?) == "writes_disabled"
+
+        // Committed patch + atomic save succeeds and rechecks BLAKE3 on disk.
+        let patch_and_save = """
+            local r = myaku.vfx.recipes()
+            local p = myaku.vfx.patch({
+              edit = { PatchRecipe = { recipe_id = 'slash.arc_quick', patch = { look = 'ember' } } },
+              generation = r.library_generation
+            })
+            return myaku.vfx.save({ document = 'recipes', generation = p.library_generation })
+        """
+        let saved = execute_in(session, config, codemode.ExecuteRequest {
+            language: .Lua, code: patch_and_save
+            dry_run: false, commit: true, allow_writes: false, allow_vfx_writes: true
+        })?
+        assert_ran(saved)
+        assert saved.committed
+        assert saved.value.get_str("document") == .Some("recipes")
+        assert saved.value.get_str("path") == .Some("prefabs/vfx/recipes.json")
+        let disk_text = std.sys.Fs.read_text("$root/prefabs/vfx/recipes.json")?
+        assert saved.value.get_str("blake3") == .Some(author.vfx_blake3_hex(disk_text))
+        assert disk_text.contains("\"ember\"")
+
+        // Stale base_revision is rejected before running Lua.
+        let stale_rev = execute_in(session, config, codemode.ExecuteRequest {
+            language: .Lua, code: "return myaku.vfx.recipes()"
+            dry_run: true, commit: false, base_revision: .Some(0)
+        })?
+        assert error_code(stale_rev) == "revision_conflict"
+    }
+}
+
+test "a failed VFX readback verification leaves the rename in the rollback journal" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-vfx-doc-readback")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let st = EngineState { config: test_config(dir.path(), true), options: EngineOptions {}, ops: [], seed: 1, rng: 1 }
+        let path = dir.join("recipes.json")?
+        let tmp = dir.join("recipes.tmp")?
+        std.sys.Fs.write_atomic(path, "old")?
+        std.sys.Fs.write_atomic(tmp, "new")?
+        let mark = st.next_write
+        let saved = try commit_vfx_document(mut st, tmp, path, .Some(std.bytes.of_str("old")),
+            std.hash.fnv1a("new"), author.vfx_blake3_hex("different"))
+        assert saved is .Err(e) && e.code == "io_error"
+        assert std.sys.Fs.read_text(path)? == "new"
+        assert revert_writes(mut st, mark).is_empty()
+        assert std.sys.Fs.read_text(path)? == "old"
+    }
+}
