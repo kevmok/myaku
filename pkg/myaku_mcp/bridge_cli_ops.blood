@@ -46,24 +46,11 @@ pub layer UnavailableCliBridgePort: CliBridgePort {
 }
 
 priv fn cli_reply(res: CliBridgeResult) -> codemode.BridgeReply {
-    let report = res.report.clone()
-    if report.len() > 2400 {
-        let end = report.floor_char_boundary(2397)
-        report = "${report[..end]}..."
-    }
-    let checks_kept: Vec<core.EvidenceCheck> = []
-    let budget: u64 = 1200
-    for c in res.checks {
-        let est = c.subject.len() + c.detail.len() + 64
-        if est > budget && !checks_kept.is_empty() { break }
-        if est <= budget { budget -= est } else { budget = 0 }
-        checks_kept.push(c.clone())
-    }
     let val = codemode.obj([
         ("passed", .Bool(res.passed))
         ("evidence_level", text(res.evidence_level.label()))
-        ("report", text(report))
-        ("checks", check_values(checks_kept))
+        ("report", text(res.report))
+        ("checks", check_values(res.checks))
     ])
     bounded_json_reply(move val, false, res.evidence_level)
 }
@@ -160,6 +147,16 @@ priv fn import_workspace_rig(st: EngineState, rel: str, clips: bool, err_code: s
     }
 }
 
+// Marker synthesis allocates its own samples before the ledger checks playback.
+priv fn check_marker_budget(duration_s: f32, rate_hz: f32, code: str) fails { codemode.BridgeError } {
+    let synth = observe.FootMarkerSynthConfig {}
+    let rate = std.f32.max(synth.sample_rate_hz, rate_hz)
+    if !duration_s.is_finite() || duration_s <= 0.0
+        || duration_s.to_f64() * rate.to_f64() > observe.MAX_LEDGER_TICKS.to_f64() {
+        fail op_error(code, "clip duration exceeds the marker or ledger sample budget")
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1. myaku.motion.retarget (in-process)
 // ---------------------------------------------------------------------------
@@ -223,6 +220,7 @@ priv fn motion_retarget_op(st: EngineState, args: codemode.CodeValue) -> codemod
         clip = src_rig.clips[ci].clone()
         src_legs = biped_legs_from_map(from_map)
         dst_legs = biped_legs_from_map(to_map)
+        check_marker_budget(clip.duration_s, rate_hz, "retarget_failed")?
         clip.markers = observe.synthesize_foot_markers_from_clip(src_skel, clip, src_legs, observe.FootMarkerSynthConfig {})
         inferred = true
     }
@@ -292,11 +290,16 @@ priv fn motion_temporal_op(st: EngineState, args: codemode.CodeValue) -> codemod
             fail op_error("temporal_failed", "no playable skeletal clip found in $rel")
         }
         clip = rig.clips[ci].clone()
+        check_marker_budget(clip.duration_s, 60.0, "temporal_failed")?
         clip.markers = observe.synthesize_foot_markers_from_clip(skel, clip, legs, observe.FootMarkerSynthConfig {})
         inferred = true
     }
 
-    let cycles = std.num.max(1u32, std.f32.ceil(ticks.to_f32() / (60.0 * clip.duration_s)).to_u32())
+    let cycles_needed = std.f32.ceil(ticks.to_f32() / (60.0 * clip.duration_s))
+    if !cycles_needed.is_finite() || cycles_needed > observe.MAX_LEDGER_TICKS.to_f32() {
+        fail op_error("temporal_failed", "clip too short for the requested number of cycles")
+    }
+    let cycles = std.num.max(1u32, cycles_needed.to_u32())
     let raw_ledger = observe.record_clip_ledger(skel, clip, observe.ClipPlayback {
         entity: MOTION_BRIDGE_ENTITY, pelvis_joint, cycles, rate_hz: 60.0
     }) catch { e => fail op_error("temporal_failed", "failed to record ledger: $e") }
@@ -336,6 +339,21 @@ priv fn motion_temporal_op(st: EngineState, args: codemode.CodeValue) -> codemod
 // 8. myaku.assets.receipt (in-process over real workspace files)
 // ---------------------------------------------------------------------------
 
+priv const RECEIPT_MAX_BYTES: u64 = 64 * 1024 * 1024
+
+priv fn receipt_digest(root: str, rel: str, mut remaining: u64) -> (str, u64, str)
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let (jailed, abs) = canonicalize_within_root(root, rel) catch { e => fail path_error(e) }
+    let bytes = read_file(abs, remaining) catch { e => fail path_error(e) }
+    remaining -= bytes.len()
+    (jailed.as_str().to_owned(), bytes.len(), author.blake3_hex(bytes))
+}
+
+priv fn bridge_seed(opts: codemode.CodeValue, code: str) -> u64 fails { codemode.BridgeError } {
+    if is_missing(opts, "seed") { return 0 }
+    whole_number(opts, "seed") ?? fail op_error(code, "seed must be an unsigned integer")
+}
+
 priv fn assets_receipt_op(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply
     needs { std.sys.Fs } fails { codemode.BridgeError } {
     let opts = arg_opts(args, 0, [
@@ -352,35 +370,20 @@ priv fn assets_receipt_op(st: EngineState, args: codemode.CodeValue) -> codemode
             let .Some(tool_name) = opt_str(opts, "tool_name", "invalid_receipt")? else { fail op_error("invalid_receipt", "opts.tool_name is required") }
             let .Some(tool_version) = opt_str(opts, "tool_version", "invalid_receipt")? else { fail op_error("invalid_receipt", "opts.tool_version is required") }
             let .Some(source_rel) = opt_str(opts, "source_path", "invalid_path")? else { fail op_error("invalid_receipt", "opts.source_path is required") }
-            let (s_jailed, s_abs) = canonicalize_within_root(st.config.workspace_root, source_rel) catch { e => fail path_error(e) }
-            let src_bytes = read_file(s_abs, MAX_ASSET_BYTES) catch { e => fail path_error(e) }
-            let source_ref = author.AssetSourceRef {
-                path: s_jailed.as_str().to_owned()
-                blake3: author.blake3_hex(src_bytes)
-                bytes: src_bytes.len()
-                kind: generator.clone()
-            }
+            let remaining = RECEIPT_MAX_BYTES
+            let (path, bytes, blake3) = receipt_digest(st.config.workspace_root, source_rel, mut remaining)?
+            let source_ref = author.AssetSourceRef { path, bytes, blake3, kind: generator.clone() }
             let .Some(out_field) = opts.get_field("outputs") else { fail op_error("invalid_receipt", "opts.outputs is required") }
             let .Some(out_items) = out_field.as_array() else { fail op_error("invalid_receipt", "opts.outputs must be an array") }
             let outputs: Vec<author.AssetOutputDigest> = []
-            let blobs: Map<str, Vec<u8>> = Map.new()
             for item in out_items {
                 let .Some(o_rel) = opt_str(item, "path", "invalid_path")? else { fail op_error("invalid_receipt", "output.path is required") }
                 let role = opt_str(item, "role", "invalid_receipt")? ?? "primary"
                 let mime_type = opt_str(item, "mime_type", "invalid_receipt")? ?? ""
-                let (o_jailed, o_abs) = canonicalize_within_root(st.config.workspace_root, o_rel) catch { e => fail path_error(e) }
-                let o_bytes = read_file(o_abs, MAX_ASSET_BYTES) catch { e => fail path_error(e) }
-                let o_path = o_jailed.as_str().to_owned()
-                outputs.push(author.AssetOutputDigest {
-                    path: o_path.clone()
-                    role
-                    mime_type
-                    bytes: o_bytes.len()
-                    blake3: author.blake3_hex(o_bytes)
-                })
-                blobs.insert(o_path, move o_bytes)
+                let (path, bytes, blake3) = receipt_digest(st.config.workspace_root, o_rel, mut remaining)?
+                outputs.push(author.AssetOutputDigest { path, role, mime_type, bytes, blake3 })
             }
-            let seed_opt: Option<u64> = if is_missing(opts, "seed") { .None } else { .Some(opt_u64(opts, "seed", 0, 0, std.u64.MAX, "invalid_receipt")?) }
+            let seed_opt: Option<u64> = if is_missing(opts, "seed") { .None } else { .Some(bridge_seed(opts, "invalid_receipt")?) }
             let receipt = author.AssetReceipt {
                 receipt_id, generator, tool_name, tool_version
                 source: source_ref, seed: seed_opt, outputs
@@ -389,7 +392,9 @@ priv fn assets_receipt_op(st: EngineState, args: codemode.CodeValue) -> codemode
             receipt.finalize()
             author.AssetReceipt.validate(receipt) catch { e => fail op_error("invalid_receipt", author_detail(e)) }
             let checks = receipt.verify_structural()
-            for c in receipt.verify_output_bytes(blobs) { checks.push(c.clone()) }
+            for out in receipt.outputs {
+                checks.push(core.EvidenceCheck.new(.Observed, .Pass, out.path, "hashed ${out.bytes} bytes, blake3=${out.blake3}"))
+            }
             let pretty = receipt.encode_pretty()
             let include_json = pretty.len() <= 2048
             bounded_json_reply(codemode.obj([
@@ -399,6 +404,7 @@ priv fn assets_receipt_op(st: EngineState, args: codemode.CodeValue) -> codemode
                 ("receipt_blake3", text(receipt.receipt_blake3))
                 ("checks", check_values(checks))
                 ("receipt_json", if include_json { text(pretty) } else { .Null })
+                ("truncated", .Bool(!include_json))
             ]), false, .Observed)
         }
         "verify" => {
@@ -414,23 +420,38 @@ priv fn assets_receipt_op(st: EngineState, args: codemode.CodeValue) -> codemode
                 e => fail op_error("invalid_receipt", "receipt decode failed: $e")
             }
             let checks = receipt.verify_structural()
-            let blobs: Map<str, Vec<u8>> = Map.new()
-            for out in receipt.outputs {
-                let path_res = try canonicalize_within_root(st.config.workspace_root, out.path)
-                if path_res is .Ok((_, abs)) {
-                    if (try read_file(abs, MAX_ASSET_BYTES)) is .Ok(bytes) {
-                        blobs.insert(out.path.clone(), move bytes)
+            let level: core.EvidenceLevel = .Structural
+            if all_pass(checks) {
+                // Reserve the recorded source bytes even though verify only reopens outputs.
+                if receipt.source.bytes > RECEIPT_MAX_BYTES {
+                    fail op_error("invalid_receipt", "source exceeds the 64 MiB receipt budget")
+                }
+                let remaining = RECEIPT_MAX_BYTES - receipt.source.bytes
+                level = .Observed
+                for out in receipt.outputs {
+                    if out.bytes > remaining {
+                        checks.push(core.EvidenceCheck.new(.Observed, .Fail, out.path, "aggregate receipt size exceeds 64 MiB"))
+                        break
                     }
+                    let (_, abs) = canonicalize_within_root(st.config.workspace_root, out.path) catch { e => {
+                        checks.push(core.EvidenceCheck.new(.Observed, .Fail, out.path, path_error(e).message))
+                        break
+                    } }
+                    let bytes = read_file(abs, remaining) catch { e => {
+                        checks.push(core.EvidenceCheck.new(.Observed, .Fail, out.path, path_error(e).message))
+                        break
+                    } }
+                    remaining -= bytes.len()
+                    checks.push(out.verify_bytes(bytes))
                 }
             }
-            for c in receipt.verify_output_bytes(blobs) { checks.push(c.clone()) }
             bounded_json_reply(codemode.obj([
                 ("passed", .Bool(all_pass(checks)))
                 ("receipt_id", text(receipt.receipt_id))
                 ("combined_output_blake3", text(receipt.combined_output_blake3))
                 ("receipt_blake3", text(receipt.receipt_blake3))
                 ("checks", check_values(checks))
-            ]), false, .Observed)
+            ]), false, level)
         }
         _ => fail op_error("invalid_receipt", "unknown action ${quoted(action)} (expected create or verify)")
     }
@@ -464,7 +485,7 @@ pub fn dispatch_bridge_cli_op(mut st: EngineState, op: str, args: codemode.CodeV
         }
         "myaku.pcg.verify" => {
             let opts = arg_opts(args, 0, ["seed", "count", "agent_size"], "invalid_pcg")?
-            let seed = opt_u64(opts, "seed", 0, 0, std.u64.MAX, "invalid_pcg")?
+            let seed = bridge_seed(opts, "invalid_pcg")?
             let count = opt_u64(opts, "count", 1, 1, 100, "invalid_pcg")?
             let agent_size = opt_u64(opts, "agent_size", 1, 1, 64, "invalid_pcg")?
             cli_reply(CliBridgePort.pcg_verify(seed, count, agent_size)?)
