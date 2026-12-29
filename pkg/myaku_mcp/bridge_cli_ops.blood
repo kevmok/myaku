@@ -1,0 +1,485 @@
+// CodeMode CLI bridge operations:
+// - In-process: `myaku.motion.retarget`, `myaku.motion.temporal`, `myaku.assets.receipt`
+// - Port-delegated (via `CliBridgePort` implemented in `apps/lab`):
+//   `myaku.ai.why`, `myaku.ai.audit`, `myaku.pcg.verify`, `myaku.destruct.bake`, `myaku.destruct.watertight`.
+namespace myaku_mcp
+
+pub struct CliBridgeResult {
+    pub passed: bool
+    pub evidence_level: core.EvidenceLevel
+    pub report: str
+    pub checks: Vec<core.EvidenceCheck>
+}
+
+pub service CliBridgePort {
+    fn ai_why(tick: u64, guardian: u64, counterfactual_hp: Option<f32>) -> CliBridgeResult fails { codemode.BridgeError }
+    fn ai_audit(ticks: u64) -> CliBridgeResult fails { codemode.BridgeError }
+    fn pcg_verify(seed: u64, count: u64, agent_size: u64) -> CliBridgeResult fails { codemode.BridgeError }
+    fn destruct_bake(recipe_json: str) -> CliBridgeResult fails { codemode.BridgeError }
+    fn destruct_watertight(recipe_json: str) -> CliBridgeResult fails { codemode.BridgeError }
+}
+
+priv fn unavailable_cli_bridge(name: str) -> codemode.BridgeError {
+    hinted_error(
+        "cli_bridge_unavailable"
+        "$name requires a host CliBridgePort implementation"
+        "Bind LabCliBridgePort from apps/lab (or a test CliBridgePort)."
+    )
+}
+
+pub layer UnavailableCliBridgePort: CliBridgePort {
+    fn ai_why(_tick: u64, _guardian: u64, _cf_hp: Option<f32>) -> CliBridgeResult fails { codemode.BridgeError } {
+        fail unavailable_cli_bridge("myaku.ai.why")
+    }
+    fn ai_audit(_ticks: u64) -> CliBridgeResult fails { codemode.BridgeError } {
+        fail unavailable_cli_bridge("myaku.ai.audit")
+    }
+    fn pcg_verify(_seed: u64, _count: u64, _agent_size: u64) -> CliBridgeResult fails { codemode.BridgeError } {
+        fail unavailable_cli_bridge("myaku.pcg.verify")
+    }
+    fn destruct_bake(_recipe_json: str) -> CliBridgeResult fails { codemode.BridgeError } {
+        fail unavailable_cli_bridge("myaku.destruct.bake")
+    }
+    fn destruct_watertight(_recipe_json: str) -> CliBridgeResult fails { codemode.BridgeError } {
+        fail unavailable_cli_bridge("myaku.destruct.watertight")
+    }
+}
+
+priv fn cli_reply(res: CliBridgeResult) -> codemode.BridgeReply {
+    let report = res.report.clone()
+    if report.len() > 2400 {
+        let end = report.floor_char_boundary(2397)
+        report = "${report[..end]}..."
+    }
+    let checks_kept: Vec<core.EvidenceCheck> = []
+    let budget: u64 = 1200
+    for c in res.checks {
+        let est = c.subject.len() + c.detail.len() + 64
+        if est > budget && !checks_kept.is_empty() { break }
+        if est <= budget { budget -= est } else { budget = 0 }
+        checks_kept.push(c.clone())
+    }
+    let val = codemode.obj([
+        ("passed", .Bool(res.passed))
+        ("evidence_level", text(res.evidence_level.label()))
+        ("report", text(report))
+        ("checks", check_values(checks_kept))
+    ])
+    bounded_json_reply(move val, false, res.evidence_level)
+}
+
+// ---------------------------------------------------------------------------
+// Procedural biped fixture for self-contained in-process retarget/temporal tests
+// ---------------------------------------------------------------------------
+
+priv const MOTION_BRIDGE_ENTITY: core.EntityId = core.EntityId { slot: 1, gen: 0 }
+
+priv fn biped_joint(name: str, parent: i32, x: f32, y: f32, z: f32) -> myaku_motion.JointDef {
+    let j = myaku_motion.JointDef.identity(name, parent)
+    j.translation = math.Vec3 { x, y, z }
+    j
+}
+
+priv fn build_biped_skeleton(thigh: f32, shin: f32, ankle: f32, hip_half_w: f32, torso: f32)
+    -> myaku_motion.Skeleton fails { codemode.BridgeError } {
+    myaku_motion.Skeleton.from_joints([
+        biped_joint("root", -1, 0.0, 0.0, 0.0)
+        biped_joint("hips", 0, 0.0, thigh + shin + ankle, 0.0)
+        biped_joint("left_upleg", 1, hip_half_w, 0.0, 0.0)
+        biped_joint("left_leg", 2, 0.0, -thigh, 0.0)
+        biped_joint("left_foot", 3, 0.0, -shin, 0.0)
+        biped_joint("right_upleg", 1, -hip_half_w, 0.0, 0.0)
+        biped_joint("right_leg", 5, 0.0, -thigh, 0.0)
+        biped_joint("right_foot", 6, 0.0, -shin, 0.0)
+        biped_joint("spine", 1, 0.0, torso * 0.3, 0.0)
+        biped_joint("left_arm", 8, 0.2, torso * 0.5, 0.0)
+        biped_joint("right_arm", 8, -0.2, torso * 0.5, 0.0)
+    ]) catch { e => fail op_error("retarget_failed", "failed to build biped skeleton: $e") }
+}
+
+priv fn swing_channel(joint_index: u64, times: [f32], size: f32, lead: f32, base: f32, is_knee: bool)
+    -> myaku_motion.ClipChannel {
+    let values: Vec<[f32; 4]> = []
+    for t in times {
+        let angle = base + size * std.f32.sin((t + lead) * std.f32.TAU)
+        let q = math.Quat.from_rotation_x(if is_knee { std.f32.max(angle, 0.05) } else { -angle })
+        values.push([q.x, q.y, q.z, q.w])
+    }
+    myaku_motion.ClipChannel {
+        joint_index, target: .Rotation, interpolation: .Linear, times: times.to_vec(), values: move values
+    }
+}
+
+priv fn build_biped_walk_clip(rest_y: f32, speed: f32) -> myaku_motion.AnimClip fails { codemode.BridgeError } {
+    let n: u64 = 30
+    let times: Vec<f32> = [i.to_f32() / n.to_f32() for i in 0..=n]
+    let root_pos: Vec<[f32; 4]> = []
+    let pelvis: Vec<[f32; 4]> = []
+    let at: f32 = 0.0
+    for u in times {
+        root_pos.push([0.0, 0.0, at, 0.0])
+        pelvis.push([0.015 * std.f32.sin(u * std.f32.TAU), rest_y - 0.05 + 0.015 * std.f32.cos(u * 2.0 * std.f32.TAU), 0.0, 0.0])
+        at += speed / n.to_f32()
+    }
+    let channels: Vec<myaku_motion.ClipChannel> = [
+        myaku_motion.ClipChannel { joint_index: 0, target: .Translation, interpolation: .Linear, times: times.clone(), values: move root_pos }
+        myaku_motion.ClipChannel { joint_index: 1, target: .Translation, interpolation: .Linear, times: times.clone(), values: move pelvis }
+        swing_channel(2, times, 0.42, 0.25, -0.05, false)
+        swing_channel(3, times, 0.48, 0.45, 0.52, true)
+        swing_channel(4, times, 0.14, 0.10, -0.25, false)
+        swing_channel(5, times, 0.42, 0.75, -0.05, false)
+        swing_channel(6, times, 0.48, 0.95, 0.52, true)
+        swing_channel(7, times, 0.14, 0.60, -0.25, false)
+        swing_channel(9, times, 0.35, 0.75, 0.0, false)
+        swing_channel(10, times, 0.35, 0.25, 0.0, false)
+    ]
+    let markers: Vec<myaku_motion.ClipMarker> = [
+        myaku_motion.ClipMarker { phase: 0.03, kind: .FootPlant { foot_id: 0, joint_index: 4 } }
+        myaku_motion.ClipMarker { phase: 0.47, kind: .FootLift { foot_id: 0, joint_index: 4 } }
+        myaku_motion.ClipMarker { phase: 0.53, kind: .FootPlant { foot_id: 1, joint_index: 7 } }
+        myaku_motion.ClipMarker { phase: 0.97, kind: .FootLift { foot_id: 1, joint_index: 7 } }
+    ]
+    myaku_motion.AnimClip.new("biped_walk", move channels, move markers) catch {
+        e => fail op_error("retarget_failed", "failed to build biped clip: $e")
+    }
+}
+
+priv fn biped_legs_from_map(map: myaku_motion.BipedJointMap) -> Vec<observe.LegChain> {
+    [
+        observe.LegChain { foot_id: 0, hip: map.left_leg.root, knee: map.left_leg.mid, foot: map.left_leg.tip }
+        observe.LegChain { foot_id: 1, hip: map.right_leg.root, knee: map.right_leg.mid, foot: map.right_leg.tip }
+    ]
+}
+
+priv fn import_workspace_rig(st: EngineState, rel: str, clips: bool, err_code: str)
+    -> draw.ImportedRig needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let (_, abs) = canonicalize_within_root(st.config.workspace_root, rel) catch { e => fail path_error(e) }
+    let bytes = read_file(abs, MAX_ASSET_BYTES) catch { e => fail path_error(e) }
+    draw.import_glb_rig(bytes, 0, clips) catch {
+        e => fail op_error(err_code, "could not import GLB rig '$rel': $e")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. myaku.motion.retarget (in-process)
+// ---------------------------------------------------------------------------
+
+priv fn motion_retarget_op(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let opts = arg_opts(args, 0, ["fixture", "source", "target", "clip", "rate_hz"], "retarget_failed")?
+    let fixture = opt_str(opts, "fixture", "retarget_failed")?
+    let rate_hz = opt_f32(opts, "rate_hz", 60.0, "retarget_failed")?
+    if !std.f32.is_finite(rate_hz) || rate_hz < 1.0 || rate_hz > 240.0 {
+        fail op_error("retarget_failed", "rate_hz must be in 1..=240")
+    }
+    let source_label = ""
+    let target_label = ""
+    let src_skel: myaku_motion.Skeleton = build_biped_skeleton(0.46, 0.44, 0.08, 0.10, 0.82)?
+    let dst_skel: myaku_motion.Skeleton = build_biped_skeleton(0.28, 0.26, 0.06, 0.11, 0.72)?
+    let clip: myaku_motion.AnimClip = build_biped_walk_clip(0.98, 1.1)?
+    let src_legs: Vec<observe.LegChain> = [
+        observe.LegChain { foot_id: 0, hip: 2, knee: 3, foot: 4 }
+        observe.LegChain { foot_id: 1, hip: 5, knee: 6, foot: 7 }
+    ]
+    let dst_legs: Vec<observe.LegChain> = [
+        observe.LegChain { foot_id: 0, hip: 2, knee: 3, foot: 4 }
+        observe.LegChain { foot_id: 1, hip: 5, knee: 6, foot: 7 }
+    ]
+    let inferred = false
+    if fixture == .Some("biped") {
+        source_label = "fixture:biped_adult"
+        target_label = "fixture:biped_stylized"
+    } else {
+        let .Some(src_rel) = opt_str(opts, "source", "retarget_failed")? else {
+            fail op_error("retarget_failed", "pass fixture='biped' or both source and target .glb paths")
+        }
+        let .Some(dst_rel) = opt_str(opts, "target", "retarget_failed")? else {
+            fail op_error("retarget_failed", "opts.target is required when source is provided")
+        }
+        source_label = src_rel.clone()
+        target_label = dst_rel.clone()
+        let src_rig = import_workspace_rig(st, src_rel, true, "retarget_failed")?
+        let dst_rig = import_workspace_rig(st, dst_rel, false, "retarget_failed")?
+        let from_map = myaku_motion.BipedJointMap.from_skeleton(src_rig.skeleton)
+        let to_map = myaku_motion.BipedJointMap.from_skeleton(dst_rig.skeleton)
+        if !from_map.mapping_valid || !to_map.mapping_valid {
+            fail op_error("retarget_failed", "source or target GLB failed humanoid BipedJointMap validation")
+        }
+        let wanted = opt_str(opts, "clip", "retarget_failed")?
+        let picked: Option<u64> = .None
+        for i in 0..src_rig.clips.len() {
+            let c = src_rig.clips[i]
+            if wanted is .Some(w) && c.name != w { continue }
+            if c.duration_s > 0.0 && (!c.channels.is_empty() || !c.ancestor_channels.is_empty()) {
+                picked = .Some(i)
+                break
+            }
+        }
+        let .Some(ci) = picked else {
+            fail op_error("retarget_failed", "no playable skeletal clip found in $src_rel")
+        }
+        src_skel = move src_rig.skeleton
+        dst_skel = move dst_rig.skeleton
+        clip = src_rig.clips[ci].clone()
+        src_legs = biped_legs_from_map(from_map)
+        dst_legs = biped_legs_from_map(to_map)
+        clip.markers = observe.synthesize_foot_markers_from_clip(src_skel, clip, src_legs, observe.FootMarkerSynthConfig {})
+        inferred = true
+    }
+
+    let result = observe.retarget_clip_with_ledger(src_skel, clip, dst_skel, observe.RetargetConfig {
+        entity: MOTION_BRIDGE_ENTITY
+        sample_rate_hz: rate_hz
+        source_legs: src_legs
+        target_legs: dst_legs
+        slip: observe.LedgerSlipOptions { inferred_contacts: inferred }
+    }) catch { e => fail op_error("retarget_failed", "retarget failed: $e") }
+
+    let r = result.report
+    bounded_json_reply(codemode.obj([
+        ("passed", .Bool(r.pass()))
+        ("source", text(source_label))
+        ("target", text(target_label))
+        ("scale", number(r.scale))
+        ("max_pelvis_drop_m", number(r.max_pelvis_drop_m))
+        ("planted_misses", codemode.unsigned_value(r.planted_misses))
+        ("plant_intervals", codemode.unsigned_value(r.plant_intervals))
+        ("max_plant_drift_m", number(r.max_plant_drift_m))
+        ("checks", check_values(r.checks))
+    ]), false, .Observed)
+}
+
+// ---------------------------------------------------------------------------
+// 2. myaku.motion.temporal (in-process)
+// ---------------------------------------------------------------------------
+
+priv fn motion_temporal_op(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let opts = arg_opts(args, 0, ["fixture", "path", "ticks", "inject_slip"], "temporal_failed")?
+    let fixture = opt_str(opts, "fixture", "temporal_failed")?
+    let ticks = opt_u64(opts, "ticks", 60, 1, 600, "temporal_failed")?
+    let inject_slip = opt_bool(opts, "inject_slip", false, "temporal_failed")?
+
+    let skel = build_biped_skeleton(0.46, 0.44, 0.08, 0.10, 0.82)?
+    let pelvis_joint: u16 = 1
+    let clip = build_biped_walk_clip(0.98, 1.0)?
+    let legs: Vec<observe.LegChain> = [
+        observe.LegChain { foot_id: 0, hip: 2, knee: 3, foot: 4 }
+        observe.LegChain { foot_id: 1, hip: 5, knee: 6, foot: 7 }
+    ]
+    let inferred = false
+    if fixture != .Some("biped") {
+        let .Some(rel) = opt_str(opts, "path", "temporal_failed")? else {
+            fail op_error("temporal_failed", "pass fixture='biped' or opts.path to a .glb rig")
+        }
+        let rig = import_workspace_rig(st, rel, true, "temporal_failed")?
+        let map = myaku_motion.BipedJointMap.from_skeleton(rig.skeleton)
+        if !map.mapping_valid {
+            fail op_error("temporal_failed", "GLB rig failed humanoid BipedJointMap validation")
+        }
+        pelvis_joint = map.pelvis
+        legs = biped_legs_from_map(map)
+        skel = move rig.skeleton
+        let found: Option<u64> = .None
+        for i in 0..rig.clips.len() {
+            let c = rig.clips[i]
+            if c.duration_s > 0.0 && (!c.channels.is_empty() || !c.ancestor_channels.is_empty()) {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(ci) = found else {
+            fail op_error("temporal_failed", "no playable skeletal clip found in $rel")
+        }
+        clip = rig.clips[ci].clone()
+        clip.markers = observe.synthesize_foot_markers_from_clip(skel, clip, legs, observe.FootMarkerSynthConfig {})
+        inferred = true
+    }
+
+    let cycles = std.num.max(1u32, std.f32.ceil(ticks.to_f32() / (60.0 * clip.duration_s)).to_u32())
+    let raw_ledger = observe.record_clip_ledger(skel, clip, observe.ClipPlayback {
+        entity: MOTION_BRIDGE_ENTITY, pelvis_joint, cycles, rate_hz: 60.0
+    }) catch { e => fail op_error("temporal_failed", "failed to record ledger: $e") }
+
+    let ledger = myaku_motion.MotionLedger.new(ticks + 1)
+    let temporal = observe.TemporalAnalyzer.new(observe.TemporalThresholds {})
+    for t in 0..=ticks {
+        if t >= raw_ledger.len() { break }
+        let .Some(row) = raw_ledger.get_recent(raw_ledger.len() - 1 - t) else { break }
+        let shift = if inject_slip { math.Vec3.X.scale(0.6 * t.to_f32() * row.dt_s) } else { math.Vec3.ZERO }
+        row.root_pos = row.root_pos.add(shift)
+        let _ = temporal.observe(observe.TrackedSample.new("root", t, row.dt_s, row.root_pos.x, row.root_pos.y, row.root_pos.z, 1.0, true))
+        for f in mut row.feet {
+            f.world_pos = f.world_pos.add(shift)
+            let _ = temporal.observe(observe.TrackedSample.new("foot-${f.foot_id}", t, row.dt_s, f.world_pos.x, f.world_pos.y, f.world_pos.z, 1.0, true))
+        }
+        ledger.record(move row)
+    }
+    let slips = observe.analyze_motion_ledger_slip_with(ledger, observe.LedgerSlipOptions { inferred_contacts: inferred }, [])
+    let pops = observe.analyze_motion_ledger_angular(ledger, 0.85, [])
+    let checks: Vec<core.EvidenceCheck> = []
+    for c in temporal.checks() { checks.push(c.clone()) }
+    for f in slips { checks.push(f.check()) }
+    for f in pops { checks.push(f.check()) }
+    checks.push(core.EvidenceCheck.new(.Observed, .Pass, "motion.temporal.coverage", "${ledger.len()} samples analyzed"))
+    let passed = all_pass(checks)
+    bounded_json_reply(codemode.obj([
+        ("passed", .Bool(passed))
+        ("samples", codemode.unsigned_value(ledger.len()))
+        ("foot_slip_findings", codemode.unsigned_value(slips.len()))
+        ("angular_pop_findings", codemode.unsigned_value(pops.len()))
+        ("checks", check_values(checks))
+    ]), false, .Observed)
+}
+
+// ---------------------------------------------------------------------------
+// 8. myaku.assets.receipt (in-process over real workspace files)
+// ---------------------------------------------------------------------------
+
+priv fn assets_receipt_op(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let opts = arg_opts(args, 0, [
+        "action", "receipt_path", "receipt", "receipt_id", "generator",
+        "tool_name", "tool_version", "source_path", "outputs", "seed"
+    ], "invalid_receipt")?
+    let .Some(action) = opt_str(opts, "action", "invalid_receipt")? else {
+        fail op_error("invalid_receipt", "opts.action is required (create or verify)")
+    }
+    match action {
+        "create" => {
+            let .Some(receipt_id) = opt_str(opts, "receipt_id", "invalid_receipt")? else { fail op_error("invalid_receipt", "opts.receipt_id is required") }
+            let .Some(generator) = opt_str(opts, "generator", "invalid_receipt")? else { fail op_error("invalid_receipt", "opts.generator is required") }
+            let .Some(tool_name) = opt_str(opts, "tool_name", "invalid_receipt")? else { fail op_error("invalid_receipt", "opts.tool_name is required") }
+            let .Some(tool_version) = opt_str(opts, "tool_version", "invalid_receipt")? else { fail op_error("invalid_receipt", "opts.tool_version is required") }
+            let .Some(source_rel) = opt_str(opts, "source_path", "invalid_path")? else { fail op_error("invalid_receipt", "opts.source_path is required") }
+            let (s_jailed, s_abs) = canonicalize_within_root(st.config.workspace_root, source_rel) catch { e => fail path_error(e) }
+            let src_bytes = read_file(s_abs, MAX_ASSET_BYTES) catch { e => fail path_error(e) }
+            let source_ref = author.AssetSourceRef {
+                path: s_jailed.as_str().to_owned()
+                blake3: author.blake3_hex(src_bytes)
+                bytes: src_bytes.len()
+                kind: generator.clone()
+            }
+            let .Some(out_field) = opts.get_field("outputs") else { fail op_error("invalid_receipt", "opts.outputs is required") }
+            let .Some(out_items) = out_field.as_array() else { fail op_error("invalid_receipt", "opts.outputs must be an array") }
+            let outputs: Vec<author.AssetOutputDigest> = []
+            let blobs: Map<str, Vec<u8>> = Map.new()
+            for item in out_items {
+                let .Some(o_rel) = opt_str(item, "path", "invalid_path")? else { fail op_error("invalid_receipt", "output.path is required") }
+                let role = opt_str(item, "role", "invalid_receipt")? ?? "primary"
+                let mime_type = opt_str(item, "mime_type", "invalid_receipt")? ?? ""
+                let (o_jailed, o_abs) = canonicalize_within_root(st.config.workspace_root, o_rel) catch { e => fail path_error(e) }
+                let o_bytes = read_file(o_abs, MAX_ASSET_BYTES) catch { e => fail path_error(e) }
+                let o_path = o_jailed.as_str().to_owned()
+                outputs.push(author.AssetOutputDigest {
+                    path: o_path.clone()
+                    role
+                    mime_type
+                    bytes: o_bytes.len()
+                    blake3: author.blake3_hex(o_bytes)
+                })
+                blobs.insert(o_path, move o_bytes)
+            }
+            let seed_opt: Option<u64> = if is_missing(opts, "seed") { .None } else { .Some(opt_u64(opts, "seed", 0, 0, std.u64.MAX, "invalid_receipt")?) }
+            let receipt = author.AssetReceipt {
+                receipt_id, generator, tool_name, tool_version
+                source: source_ref, seed: seed_opt, outputs
+                combined_output_blake3: "", receipt_blake3: ""
+            }
+            receipt.finalize()
+            author.AssetReceipt.validate(receipt) catch { e => fail op_error("invalid_receipt", author_detail(e)) }
+            let checks = receipt.verify_structural()
+            for c in receipt.verify_output_bytes(blobs) { checks.push(c.clone()) }
+            let pretty = receipt.encode_pretty()
+            let include_json = pretty.len() <= 2048
+            bounded_json_reply(codemode.obj([
+                ("passed", .Bool(all_pass(checks)))
+                ("receipt_id", text(receipt.receipt_id))
+                ("combined_output_blake3", text(receipt.combined_output_blake3))
+                ("receipt_blake3", text(receipt.receipt_blake3))
+                ("checks", check_values(checks))
+                ("receipt_json", if include_json { text(pretty) } else { .Null })
+            ]), false, .Observed)
+        }
+        "verify" => {
+            let raw_json = if opts.get_field("receipt") is .Some(raw) {
+                raw.to_json()
+            } else if opt_str(opts, "receipt_path", "invalid_path")? is .Some(rel) {
+                let (_, abs) = canonicalize_within_root(st.config.workspace_root, rel) catch { e => fail path_error(e) }
+                read_text_file(abs, MAX_SCENE_BYTES) catch { e => fail path_error(e) }
+            } else {
+                fail op_error("invalid_receipt", "verify requires opts.receipt or opts.receipt_path")
+            }
+            let receipt = std.json.decode<author.AssetReceipt>(raw_json) catch {
+                e => fail op_error("invalid_receipt", "receipt decode failed: $e")
+            }
+            let checks = receipt.verify_structural()
+            let blobs: Map<str, Vec<u8>> = Map.new()
+            for out in receipt.outputs {
+                let path_res = try canonicalize_within_root(st.config.workspace_root, out.path)
+                if path_res is .Ok((_, abs)) {
+                    if (try read_file(abs, MAX_ASSET_BYTES)) is .Ok(bytes) {
+                        blobs.insert(out.path.clone(), move bytes)
+                    }
+                }
+            }
+            for c in receipt.verify_output_bytes(blobs) { checks.push(c.clone()) }
+            bounded_json_reply(codemode.obj([
+                ("passed", .Bool(all_pass(checks)))
+                ("receipt_id", text(receipt.receipt_id))
+                ("combined_output_blake3", text(receipt.combined_output_blake3))
+                ("receipt_blake3", text(receipt.receipt_blake3))
+                ("checks", check_values(checks))
+            ]), false, .Observed)
+        }
+        _ => fail op_error("invalid_receipt", "unknown action ${quoted(action)} (expected create or verify)")
+    }
+}
+
+priv fn extract_recipe_json(opts: codemode.CodeValue) -> str fails { codemode.BridgeError } {
+    if opts.get_field("recipe") is .Some(raw) {
+        return raw.to_json()
+    }
+    opt_str(opts, "recipe_json", "invalid_recipe")? ?? ""
+}
+
+/// Dispatches all 8 CLI bridge operations (`motion.*`, `ai.*`, `pcg.*`, `destruct.*`, `assets.receipt`).
+pub fn dispatch_bridge_cli_op(mut st: EngineState, op: str, args: codemode.CodeValue) -> codemode.BridgeReply
+    needs { std.sys.Fs, CliBridgePort } fails { codemode.BridgeError } {
+    let _ = st
+    match op {
+        "myaku.motion.retarget" => motion_retarget_op(st, args)?
+        "myaku.motion.temporal" => motion_temporal_op(st, args)?
+        "myaku.ai.why" => {
+            let opts = arg_opts(args, 0, ["tick", "guardian", "counterfactual_hp"], "invalid_ai")?
+            let tick = opt_u64(opts, "tick", 10, 0, 2000, "invalid_ai")?
+            let guardian = opt_u64(opts, "guardian", 1, 0, 2, "invalid_ai")?
+            let cf_hp = opt_opt_f32(opts, "counterfactual_hp", "invalid_ai")?
+            cli_reply(CliBridgePort.ai_why(tick, guardian, cf_hp)?)
+        }
+        "myaku.ai.audit" => {
+            let opts = arg_opts(args, 0, ["ticks"], "invalid_ai")?
+            let ticks = opt_u64(opts, "ticks", 240, 120, 2000, "invalid_ai")?
+            cli_reply(CliBridgePort.ai_audit(ticks)?)
+        }
+        "myaku.pcg.verify" => {
+            let opts = arg_opts(args, 0, ["seed", "count", "agent_size"], "invalid_pcg")?
+            let seed = opt_u64(opts, "seed", 0, 0, std.u64.MAX, "invalid_pcg")?
+            let count = opt_u64(opts, "count", 1, 1, 100, "invalid_pcg")?
+            let agent_size = opt_u64(opts, "agent_size", 1, 1, 64, "invalid_pcg")?
+            cli_reply(CliBridgePort.pcg_verify(seed, count, agent_size)?)
+        }
+        "myaku.destruct.bake" => {
+            let opts = arg_opts(args, 0, ["recipe_json", "recipe"], "invalid_recipe")?
+            let recipe_json = extract_recipe_json(opts)?
+            cli_reply(CliBridgePort.destruct_bake(recipe_json)?)
+        }
+        "myaku.destruct.watertight" => {
+            let opts = arg_opts(args, 0, ["recipe_json", "recipe"], "invalid_recipe")?
+            let recipe_json = extract_recipe_json(opts)?
+            cli_reply(CliBridgePort.destruct_watertight(recipe_json)?)
+        }
+        "myaku.assets.receipt" => assets_receipt_op(st, args)?
+        _ => fail hinted_error("unknown_op", "no bridge CLI operation is called ${quoted(op)}", "Find one with the search tool.")
+    }
+}
