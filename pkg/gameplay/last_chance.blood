@@ -1,0 +1,164 @@
+// Last-chance health gate ("death-saving" / 1-HP rescue) layered over StatLedger.damage.
+// Composes beside StatLedger.damage without modifying it: rescues one lethal blow when
+// HP before the hit meets `min_hp_before_hit`, then suppresses follow-up hits during
+// the `[trigger_tick, trigger_tick + grace_invuln_ticks)` escape window.
+// Re-arming requires an explicit `reset_encounter()` call; healing never re-arms the gate.
+namespace gameplay
+
+@derive(std.Json, std.JsonSchema, Copy, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct LastChanceConfig {
+    /// Minimum HP required before a lethal blow to trigger rescue (prevents tiny heals from re-arming).
+    pub min_hp_before_hit: i32 = 20
+    /// HP floor left after rescue; clamped to `[1, before]` so rescue never heals above pre-hit HP.
+    pub survive_hp: i32 = 1
+    /// Number of ticks after rescue (inclusive of the trigger tick) that cancel subsequent hits.
+    pub grace_invuln_ticks: u32 = 30
+}
+
+@derive(Copy, Eq, Show)
+pub struct LastChanceState {
+    pub spent: bool = false
+    pub grace_until_tick: u64 = 0
+    pub triggers: u32 = 0
+}
+
+/// Explicitly re-arm the last-chance gate for a new encounter.
+/// Clears `spent` and `grace_until_tick` while preserving cumulative `triggers`.
+/// Never called automatically by healing.
+@budget(max_heap_allocs: 0)
+pub fn LastChanceState.reset_encounter(mut s: LastChanceState) {
+    s.spent = false
+    s.grace_until_tick = 0
+}
+
+/// Returns true while `tick` falls inside the half-open post-rescue grace window
+/// `[trigger_tick, grace_until_tick)`. Zero `grace_invuln_ticks` blocks nothing.
+@budget(max_heap_allocs: 0)
+pub fn LastChanceState.in_grace(s: LastChanceState, tick: u64) -> bool {
+    s.spent && tick < s.grace_until_tick
+}
+
+pub fn LastChanceState.clone_checkpoint(s: LastChanceState) -> LastChanceState {
+    s
+}
+
+@budget(max_heap_allocs: 0)
+pub fn LastChanceState.restore(mut s: LastChanceState, cp: LastChanceState) {
+    s.spent = cp.spent
+    s.grace_until_tick = cp.grace_until_tick
+    s.triggers = cp.triggers
+}
+
+@budget(max_heap_allocs: 0)
+pub fn LastChanceState.state_hash(s: LastChanceState) -> u64 {
+    let h = core.fnv1a_bool(core.FNV1A_OFFSET_BASIS, s.spent)
+    h = core.fnv1a_u64(h, s.grace_until_tick)
+    core.fnv1a_u32(h, s.triggers)
+}
+
+@derive(Copy, Eq)
+pub struct LastChanceDamageOutcome {
+    pub outcome: DamageOutcome
+    pub rescued: bool
+    pub grace_blocked: bool
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+/// Execute the five-stage damage pipeline with an optional one-shot health gate.
+/// Follow-up route outputs are cleared on duplicate, error, or grace-blocked hits
+/// and preserved when a hit is committed (including a rescued hit clamped to `survive_hp`).
+@budget(max_heap_allocs: 0)
+pub fn StatLedger.damage_with_last_chance(
+    mut s: StatLedger,
+    mut gate: LastChanceState,
+    config: LastChanceConfig,
+    health: u8,
+    effects: EffectSet,
+    reg: tags.TagRegistry,
+    mut route: tags.PreparedDamage,
+    initial: tags.DamageContainer,
+    invulnerable: tags.TagId,
+) -> Option<LastChanceDamageOutcome> fails { Error } {
+    if !fresh(s.changes, initial.event_id) {
+        route.clear_output()
+        return .None
+    }
+    errdefer route.clear_output()
+    if initial.target != s.owner || effects.owner != s.owner { fail .InvalidState }
+    if effects.applications.seen && effects.tags_hash != reg.tags_hash { fail .InvalidTag }
+    if !valid_damage(initial) { fail .InvalidAmount }
+    if initial.damage_tag.raw.to_u64() > reg.len() || invulnerable.raw.to_u64() > reg.len() { fail .InvalidTag }
+    let before = s.read(health)?
+    if gate.in_grace(initial.event_id.tick) {
+        route.clear_output()
+        record(mut s.changes, initial.event_id)
+        return .Some(LastChanceDamageOutcome {
+            outcome: DamageOutcome {
+                id: initial.event_id
+                source: initial.source
+                target: initial.target
+                before
+                after: before
+                canceled: true
+                died: false
+            }
+            rescued: false
+            grace_blocked: true
+        })
+    }
+    let hit = initial
+    if effects.bag().has_tag(reg, invulnerable) {
+        hit.canceled = true
+        hit.cancel_reason = invulnerable
+    }
+    let reduction: u64 = 0
+    for effect in effects.effects() {
+        reduction += effect.def.reduction_status.to_u64() * effect.stacks.to_u64()
+    }
+    hit.reduction_status += reduction.to_f32()
+    let result = route.execute(reg, hit)
+    if !valid_damage(result) || !result.final_amount.is_finite() ||
+        result.final_amount < 0.0 || result.final_amount >= 2_147_483_648.0 { fail .InvalidAmount }
+    let remaining = before
+    let rescued = false
+    if result.canceled || result.final_amount < 1.0 {
+        record(mut s.changes, initial.event_id)
+    } else {
+        let amount = result.final_amount.to_i32()
+        let effective_min_hp = std.num.max(config.min_hp_before_hit, 1)
+        if !gate.spent && before >= effective_min_hp && amount >= before {
+            let survive = std.num.max(1, std.num.min(config.survive_hp, before))
+            let applied = before - survive
+            if applied > 0 {
+                let .Some(change) = s.adjust(initial.event_id, health, -applied)? else { return .None }
+                remaining = change.after
+            } else {
+                record(mut s.changes, initial.event_id)
+            }
+            gate.spent = true
+            if gate.triggers < std.u32.MAX { gate.triggers += 1 }
+            gate.grace_until_tick = saturating_add_u64(initial.event_id.tick, config.grace_invuln_ticks.to_u64())
+            rescued = true
+        } else {
+            let .Some(change) = s.adjust(initial.event_id, health, -amount)? else { return .None }
+            remaining = change.after
+        }
+    }
+    .Some(LastChanceDamageOutcome {
+        outcome: DamageOutcome {
+            id: initial.event_id
+            source: hit.source
+            target: hit.target
+            before
+            after: remaining
+            canceled: result.canceled
+            died: !rescued && before > 0 && remaining <= 0
+        }
+        rescued
+        grace_blocked: false
+    })
+}
