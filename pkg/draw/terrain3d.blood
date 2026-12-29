@@ -371,33 +371,63 @@ priv fn level_of_size(tex: CpuTexture, w: u32, h: u32) -> Option<u64> {
     .None
 }
 
-/// Four slices, one per layer. `fill` stands in for missing maps.
-priv fn upload_layer_array(dev: DeviceHandle, format: TextureFormat, layers: [TerrainLayerMaps], kind: LayerMap, fill: [u8; 4])
-    -> GpuTextureSlot needs { Gpu } fails { GpuError } {
-    let (width, height) = (0u32, 0u32)
-    for i in 0..TERRAIN_LAYERS {
-        if layer_map(layers, i, kind) is .Some(t) {
-            if t.levels.is_empty() { fail .TextureCreationFailed }
-            if width == 0 || t.levels[0].width < width {
-                width = t.levels[0].width
-                height = t.levels[0].height
-            }
+@derive(Copy)
+priv struct LayerMips {
+    width: u32 = 1
+    height: u32 = 1
+    starts: [u64; 4] = [0; 4]
+    count: u32 = 1
+}
+
+// A chain may stop early, but it cannot skip sizes or repeat its terminal 1x1.
+priv fn validate_layer_mips(t: CpuTexture) fails { GpuError } {
+    if t.levels.is_empty() { fail .TextureCreationFailed }
+    for i in 0..t.levels.len() {
+        let m = t.levels[i]
+        if !packed_rgba8(m.width, m.height, m.rgba.len()) || m.rgba.len() > std.u32.MAX.to_u64() {
+            fail .TextureCreationFailed
         }
+        if i == 0 { continue }
+        let prev = t.levels[i - 1]
+        if (prev.width == 1 && prev.height == 1) || m.width != std.num.max(1, prev.width / 2)
+            || m.height != std.num.max(1, prev.height / 2) { fail .TextureCreationFailed }
     }
-    width = std.num.max(width, 1)
-    height = std.num.max(height, 1)
-    let starts: [u64; 4] = [0; 4]
-    let count: u64 = 32
-    let any = false
+}
+
+// The first shared size is the largest. From there all chains halve in lockstep.
+priv fn layer_mips(layers: [TerrainLayerMaps], kind: LayerMap) -> LayerMips fails { GpuError } {
+    let first = TERRAIN_LAYERS
     for i in 0..TERRAIN_LAYERS {
-        if layer_map(layers, i, kind) is .Some(t) {
-            let .Some(at) = level_of_size(t, width, height) else { fail .TextureCreationFailed }
+        let .Some(t) = layer_map(layers, i, kind) else { continue }
+        validate_layer_mips(t)?
+        first = std.num.min(first, i)
+    }
+    let .Some(base) = layer_map(layers, first, kind) else { return LayerMips {} }
+    for start in 0..base.levels.len() {
+        let level = base.levels[start]
+        let starts: [u64; 4] = [0; 4]
+        starts[first] = start
+        let count = base.levels.len() - start
+        for i in (first + 1)..TERRAIN_LAYERS {
+            let .Some(t) = layer_map(layers, i, kind) else { continue }
+            let .Some(at) = level_of_size(t, level.width, level.height) else {
+                count = 0
+                break
+            }
             starts[i] = at
             count = std.num.min(count, t.levels.len() - at)
-            any = true
+        }
+        if count > 0 {
+            return LayerMips { width: level.width, height: level.height, starts, count: count.to_u32() }
         }
     }
-    let num_levels: u32 = if any { count.to_u32() } else { 1 }
+    fail .TextureCreationFailed
+}
+
+/// Four slices, one per layer. `fill` stands in for missing maps.
+priv fn upload_layer_array(dev: DeviceHandle, format: TextureFormat, layers: [TerrainLayerMaps], kind: LayerMap,
+    mips: LayerMips, fill: [u8; 4]) -> GpuTextureSlot needs { Gpu } fails { GpuError } {
+    let (width, height, num_levels) = (mips.width, mips.height, mips.count)
     let desc = TextureDesc {
         texture_type: .Tex2DArray, layer_count: 4, format, width, height, num_levels
         usage_sampler: true, usage_color_target: false, usage_depth_target: false
@@ -418,7 +448,7 @@ priv fn upload_layer_array(dev: DeviceHandle, format: TextureFormat, layers: [Te
             let h = std.num.max(1, height >> level)
             for i in 0..TERRAIN_LAYERS {
                 if layer_map(layers, i, kind) is .Some(t) {
-                    let m = t.levels[starts[i] + level.to_u64()]
+                    let m = t.levels[mips.starts[i] + level.to_u64()]
                     upload_level(dev, pass, desc, texture, i.to_u32(), level, m.width, m.height, m.rgba)?
                 } else {
                     let flat: Vec<u8> = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4)
@@ -461,20 +491,26 @@ pub fn PbrRenderer3D.upload_terrain(mut r: PbrRenderer3D, grid: TerrainGrid3D, l
     -> TerrainGpuHandle needs { Gpu } fails { GpuError } {
     if layers.len() > TERRAIN_LAYERS { fail .TextureCreationFailed }
     let mesh = build_terrain_mesh(grid)?
-    let dev = r.dev
-    let buffers = upload_geometry(dev, mesh.pack_vertex_bytes(), pack_indices(mesh.indices))?
-    errdefer release_mesh(buffers, dev)
-    install_terrain(mut r, .Some(buffers), std.mem.take(mut mesh.chunks), 0, layers)?
+    let chunks = std.mem.take(mut mesh.chunks)
+    install_terrain(mut r, .Some(mesh), move chunks, 0, layers)?
 }
 
-priv fn install_terrain(mut r: PbrRenderer3D, buffers: Option<Mesh>, move chunks: Vec<TerrainChunkGpu>,
+priv fn install_terrain(mut r: PbrRenderer3D, geometry: Option<view TerrainMesh3D>, move chunks: Vec<TerrainChunkGpu>,
     page_count: u64, layers: [TerrainLayerMaps]) -> TerrainGpuHandle needs { Gpu } fails { GpuError } {
+    // Preflight all three arrays before allocating geometry or textures.
+    let colors = layer_mips(layers, .Albedo)?
+    let normals = layer_mips(layers, .Normal)?
+    let packed = layer_mips(layers, .Orm)?
     let dev = r.dev
-    let albedo = upload_layer_array(dev, .Rgba8UnormSrgb, layers, .Albedo, [255, 255, 255, 255])?
+    let buffers: Option<Mesh> = if geometry is .Some(mesh) {
+        .Some(upload_geometry(dev, mesh.pack_vertex_bytes(), pack_indices(mesh.indices))?)
+    } else { .None }
+    errdefer { if buffers is .Some(b) { release_mesh(b, dev) } }
+    let albedo = upload_layer_array(dev, .Rgba8UnormSrgb, layers, .Albedo, colors, [255, 255, 255, 255])?
     errdefer release_slots(dev, [albedo])
-    let normal = upload_layer_array(dev, .Rgba8Unorm, layers, .Normal, [128, 128, 255, 255])?
+    let normal = upload_layer_array(dev, .Rgba8Unorm, layers, .Normal, normals, [128, 128, 255, 255])?
     errdefer release_slots(dev, [normal])
-    let orm = upload_layer_array(dev, .Rgba8Unorm, layers, .Orm, [255, 255, 0, 255])?
+    let orm = upload_layer_array(dev, .Rgba8Unorm, layers, .Orm, packed, [255, 255, 0, 255])?
     r.next_terrain += 1
     let id = r.next_terrain
     r.terrains.push(TerrainGpu {
