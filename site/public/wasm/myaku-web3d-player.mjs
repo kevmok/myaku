@@ -170,6 +170,11 @@ export class Myaku3DEngine {
     return this.wasm.myaku_web3d_step(dt) >>> 0
   }
 
+  /** Overrides snapshot interpolation (0..1); negative or non-finite restores the tick clock. */
+  setAlpha(alpha) {
+    this.wasm.myaku_web3d_set_alpha?.(alpha)
+  }
+
   bodies() {
     let count = this.wasm.myaku_web3d_copy_bodies(this.bodyPtr, this.bodyRoom * BODY_STRIDE)
     while (count === this.bodyRoom) {
@@ -1698,15 +1703,25 @@ export function createMyakuWeb3DPlayer(canvas, options = {}) {
   return new MyakuWeb3DPlayer(canvas, options)
 }
 
+function definedOptions(options) {
+  const out = {}
+  if (!options) return out
+  for (const [key, value] of Object.entries(options)) {
+    if (value !== undefined) out[key] = value
+  }
+  return out
+}
+
 export class MyakuWeb3DPlayer {
   constructor(canvas, options) {
+    const given = definedOptions(options)
     this.canvas = canvas
     this.options = {
       wasmUrl: "myaku_web3d.wasm", gameId: 0, sceneJson: null, seed: 1, lighting: LIGHTING.DAY,
       autoAudio: true, attractMode: false, wakeOnInput: true, keyboard: "auto", pointer: true,
       autoStart: true, autoResize: true, maxPixelRatio: 2, adaptive: true,
       onHudUpdate: null, onFrame: null, onAttractChange: null, onError: (error) => console.error(error),
-      ...options,
+      ...given,
     }
     this.speaker = new Speaker()
     this.camera = new OrbitCamera()
@@ -1725,7 +1740,7 @@ export class MyakuWeb3DPlayer {
     this.engaged = false
     this.scale = 1
     this.slow = 0
-    this.source = this.options.sceneJson ? { scene: this.options.sceneJson } : { gameId: this.options.gameId }
+    this.source = this.options.sceneJson != null ? { scene: this.options.sceneJson } : { gameId: this.options.gameId }
     this.accumulatorMs = 0
     this.recoveries = 0
     this.cleanup = []
@@ -1739,21 +1754,29 @@ export class MyakuWeb3DPlayer {
   }
 
   async start() {
-    this.renderer = new Renderer3D(this.canvas)
-    this.listen()
-    const engine = await loadMyaku3DEngine(this.options.wasmUrl)
-    if (this.destroyed) return this
-    this.engine = engine
-    this.load()
-    if (this.options.autoStart) this.play()
-    else this.frame(0)
-    return this
+    try {
+      this.renderer = new Renderer3D(this.canvas)
+      this.listen()
+      const engine = await loadMyaku3DEngine(this.options.wasmUrl)
+      if (this.destroyed) return this
+      this.engine = engine
+      this.load()
+      if (this.options.autoStart) this.play()
+      else this.frame(0)
+      return this
+    } catch (error) {
+      this.engine = null
+      this.detachListeners()
+      this.renderer?.destroy?.()
+      this.renderer = null
+      throw error
+    }
   }
 
   // --- Loading -------------------------------------------------------------------------------
 
   load() {
-    if (this.source.scene) this.engine.loadScene(this.source.scene)
+    if (this.source.scene != null) this.engine.loadScene(this.source.scene)
     else this.engine.loadGame(this.source.gameId, this.options.seed)
     this.hud = this.engine.hud()
     this.accumulatorMs = 0
@@ -1762,7 +1785,16 @@ export class MyakuWeb3DPlayer {
     this.camera.frameUp(this.hud)
     if (this.hud.lighting && this.hud.lighting !== this.lighting) this.act(LIGHTING_ACTIONS[this.lighting])
     this.dressCanvas()
-    this.options.onHudUpdate?.(this.hud)
+    this.notify(this.options.onHudUpdate, this.hud)
+  }
+
+  notify(callback, value) {
+    if (!callback) return
+    try {
+      callback(value)
+    } catch (error) {
+      this.options.onError(error)
+    }
   }
 
   /** Switches game. Throws on an unknown id and keeps the current one. */
@@ -1875,13 +1907,25 @@ export class MyakuWeb3DPlayer {
       const changed = hudChanged(this.hud, hud)
       this.hud = hud
       if (hud.lighting) this.lighting = hud.lighting
-      if (changed) this.options.onHudUpdate?.(hud)
+      if (changed) this.notify(this.options.onHudUpdate, hud)
     }
-    if (!this.hud.follow) this.steerCamera(clampedDt)
-    const view = camera.update(this.hud, clampedDt, { sway: this.attract, aspect: canvas.width / canvas.height, calm: this.calm })
-    // Read particles last: growing the memory would detach an earlier view.
-    renderer.frame({ hud: this.hud, bodies: engine.bodies(), particles: engine.particles() }, view, this.lighting, clampedDt)
-    this.options.onFrame?.(this)
+    const alpha = clamp(this.accumulatorMs / FIXED_TICK_MS, 0, 1)
+    engine.setAlpha?.(alpha)
+    let renderHud = this.hud
+    let bodies
+    let particles
+    try {
+      if (this.hud.follow) renderHud = engine.hud()
+      // Read particles last: growing the memory would detach an earlier view.
+      bodies = engine.bodies()
+      particles = engine.particles()
+    } finally {
+      engine.setAlpha?.(-1)
+    }
+    if (!renderHud.follow) this.steerCamera(clampedDt)
+    const view = camera.update(renderHud, clampedDt, { sway: this.attract, aspect: canvas.width / canvas.height, calm: this.calm })
+    renderer.frame({ hud: renderHud, bodies, particles }, view, this.lighting, clampedDt)
+    this.notify(this.options.onFrame, this)
   }
 
   /** Where nothing rolls, the movement keys turn the camera. */
@@ -2022,7 +2066,7 @@ export class MyakuWeb3DPlayer {
     this.on(canvas, "pointerdown", (event) => {
       if (event.button !== 0 && event.pointerType === "mouse") return
       const at = this.place(event)
-      if (!this.attract) canvas.setPointerCapture(event.pointerId)
+      canvas.setPointerCapture(event.pointerId)
       this.pointers.set(event.pointerId, { ...at, startX: at.x, startY: at.y, dragged: this.pointers.size > 0 })
       if (this.pointers.size > 1) for (const p of this.pointers.values()) p.dragged = true
     })
@@ -2074,12 +2118,16 @@ export class MyakuWeb3DPlayer {
     this.speaker.muted = muted
   }
 
+  detachListeners() {
+    this.cleanup.forEach((undo) => undo())
+    this.cleanup = []
+  }
+
   destroy() {
     if (this.destroyed) return
     this.destroyed = true
     this.pause()
-    this.cleanup.forEach((undo) => undo())
-    this.cleanup = []
+    this.detachListeners()
     this.speaker.close()
     this.renderer?.destroy()
     this.engine = null

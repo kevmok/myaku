@@ -29,8 +29,8 @@ expect(WebAssembly.Module.imports(module).length === 0, "the module must import 
 const names = WebAssembly.Module.exports(module).map((e) => e.name)
 for (const name of [
   "memory", "blood_alloc", "blood_free", "myaku_web_load_scene_json", "myaku_web_load_arcade", "myaku_web_set_input",
-  "myaku_web_step", "myaku_web_copy_bodies", "myaku_web_copy_particles", "myaku_web_get_hud_json", "myaku_web_synth_sfx",
-  "myaku_web_last_error",
+  "myaku_web_step", "myaku_web_set_alpha", "myaku_web_copy_bodies", "myaku_web_copy_particles", "myaku_web_get_hud_json",
+  "myaku_web_synth_sfx", "myaku_web_last_error",
 ]) expect(names.includes(name), `missing export ${name}`)
 console.log(`wasm       ${wasm.length} bytes, 0 imports, ${names.length} exports`)
 
@@ -206,6 +206,69 @@ for (const path of scenePaths) {
     expect(cur.tick === ref.tick && cur.state_hash === ref.state_hash, `${hz} Hz diverged from 60 Hz (${cur.tick} vs ${ref.tick}, ${cur.state_hash} vs ${ref.state_hash})`)
   }
   console.log(`parity     60/120/144/240 Hz -> ${ref.tick} ticks, hash ${ref.state_hash}`)
+}
+
+// Verify presentation alpha interpolation and 2D runner hero-minus-camera monotonicity at 120 Hz.
+{
+  const engine = await loadMyakuEngine(module)
+  engine.loadArcade(1, 1)
+  engine.setInput({ moveX: 1 })
+  for (let i = 0; i < 20; i++) engine.step(1 / FIXED_TICK_HZ)
+  const baseHash = engine.hud().state_hash
+  const findHero = () => {
+    const { count, data } = engine.bodies()
+    for (let i = 0; i < count; i++) {
+      const at = i * BODY_STRIDE
+      if (data[at + 13] === ROLE.HERO) return { x: data[at + 1], y: data[at + 2] }
+    }
+    throw new Error("runner hero missing")
+  }
+  const sample = (alpha) => {
+    engine.setAlpha(alpha)
+    const hud = engine.hud()
+    const hero = findHero()
+    engine.setAlpha(-1)
+    return { hud, hero }
+  }
+  const s0 = sample(0)
+  const s5 = sample(0.5)
+  const s1 = sample(1)
+  expect(s0.hud.state_hash === baseHash && s5.hud.state_hash === baseHash && s1.hud.state_hash === baseHash, "setAlpha changed state_hash")
+  expect(Math.abs(s1.hero.x - s0.hero.x) > 0.01, "alpha 0 and 1 gave the same hero position")
+  expect(Math.abs(s5.hero.x - (s0.hero.x + s1.hero.x) * 0.5) < 1e-3, "alpha 0.5 hero position was not midway")
+  expect(s1.hud.cam_x > s0.hud.cam_x, "alpha 0 and 1 gave the same camera position")
+  expect(Math.abs(s5.hud.cam_x - (s0.hud.cam_x + s1.hud.cam_x) * 0.5) < 2e-3, "alpha 0.5 camera position was not midway")
+
+  // Run at 120 Hz: within each tick pair, hero-minus-camera offset must advance monotonically.
+  let accMs = 0
+  const frameMs = 1000 / 120
+  let prevOffset = null
+  let prevDelta = 0
+  let reversals = 0
+  let halfSteps = 0
+  for (let f = 0; f < 60; f++) {
+    accMs += frameMs
+    while (accMs + 1e-6 >= FIXED_TICK_MS) {
+      accMs -= FIXED_TICK_MS
+      engine.setInput({ moveX: 1 })
+      engine.step(1 / FIXED_TICK_HZ)
+    }
+    const alpha = Math.min(1, Math.max(0, accMs / FIXED_TICK_MS))
+    const { hud, hero } = sample(alpha)
+    const offset = hero.x - hud.cam_x
+    if (prevOffset !== null) {
+      const delta = offset - prevOffset
+      if (Math.abs(delta) > 1e-4) {
+        if (alpha > 0.1 && alpha < 0.9) halfSteps += 1
+        if (prevDelta * delta < 0) reversals += 1
+        prevDelta = delta
+      }
+    }
+    prevOffset = offset
+  }
+  expect(halfSteps > 10, `120 Hz produced too few interpolated frames (${halfSteps})`)
+  expect(reversals === 0, `2D runner hero-minus-camera reversed direction ${reversals} times at 120 Hz`)
+  console.log(`interp     alpha 0/0.5/1 smooth, 120 Hz ${halfSteps} mid-tick frames, 0 camera reversals`)
 }
 
 console.log("ok: web smoke passed")
