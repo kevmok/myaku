@@ -8,6 +8,7 @@ Shipping runtime code (`pkg/world/`, `pkg/draw/vfx_gpu.blood`, `pkg/procgen/vfx_
 # 1. Open VFX Floor on a built-in preset or deterministic AuditionTake tick
 blood run apps/studio -- --mode vfx --vfx slash.arc_heavy --vfx-tick 6
 blood run apps/studio -- --mode vfx --take prefabs/vfx/auditions/swordsman_heavy.json --vfx-tick 37
+blood run apps/studio -- --mode vfx --take prefabs/vfx/auditions/water_slash_combo.json --vfx-tick 116
 
 # 2. Validate, format-check, and audit the shipped VFX library
 blood run apps/lab -- vfx check --dir prefabs/vfx
@@ -29,7 +30,7 @@ VFX Floor provides **4 peer tabs** sharing one selection, camera, playhead, seed
 | Tab | Label | Purpose |
 | :--- | :--- | :--- |
 | `StackTimeline` | `Stack` | Default view: layer stack (`M`/`S`/`↑`/`↓`/`Dup`/`Del`), integer-tick timeline bars, Simple/Pro sliders (dynamic max bounds), floor backdrop, `60Hz`/`120Hz` rate, and approximate audio map notice |
-| `LookKitbash` | `Look` | 6 starter presets, 13 HDR look swatches with tone-mapped core/edge chips, and `Set Default Look` |
+| `LookKitbash` | `Look` | 6 starter presets, 15 HDR look swatches (including `cinder` and `tidal`) with tone-mapped core/edge chips, and `Set Default Look` |
 | `CodeRecipe` | `Code` | Read-only canonical recipe JSON, Blood `library.play(...)` snippet, live uniform sliders, validation errors, and local/disk conflict diff |
 | `PatchbayFlow` | `Flow` | Derived 5-column read-mostly routing view (`Rule -> Layer -> Stage -> Feature -> Slot`) with `Structural` (static dependency) vs `Observed` (take firing) badges; auto-collapses the right dock when the center pane would fall below `600 pt` (e.g. `1280×800 @ 1.25×` = `1024 pt`) |
 
@@ -104,7 +105,13 @@ Additional CodeMode ops in `pkg/myaku_mcp/vfx_ops.blood`: `recipes`, `describe`,
 | Recipe complexity | `<= 32` layers, `<= 131,072` transient vertices (`8 MiB`), `<= 65,536` sustained particles |
 | VFX GPU pipelines | Strictly `2` PSOs (`vfx` + `vfx_decal`); `vfx_overdraw` is lab-only via `init_with_diagnostics` |
 | Upload staging | `VFX_PAGE_VERTICES = 12,288` verts/page, `VFX_DECAL_VERTICES = 4,096` verts (`256 KiB`) |
-| `std140` uniforms | `VfxVertUniform`: `96 B`; `VfxFragUniform` & `VfxOverdrawUniform`: `144 B` |
+| `std140` uniforms | `VfxVertUniform`: `112 B`; `VfxFragUniform`: `160 B` (`VfxOverdrawUniform`: `144 B`) |
+| Fragment samplers | `5` independent slots on `space2`: `scene_depth` (`t0`/`s0`), `base_tex` (`t1`/`s1`), `gradient_lut` (`t2`/`s2`), `motion_tex` (`t3`/`s3`), `refract_tex` (`t4`/`s4`) so `refract` coexists with `motion_vectors` |
+| Built-in VFX meshes | `shard`, `droplet` (`teardrop`), and `slash` in [vfx_mesh.blood](../pkg/author/vfx_mesh.blood); non-additive self-occlusion sorts in [vfx_order.blood](../pkg/world/vfx_order.blood) |
+| Shader features | 17 flags including Bit 14 (`gradient_by_rgb`), Bit 15 (`refract`), and Bit 16 (`fresnel_rim` cel-shaded dark silhouette + glossy specular highlight; `fresnel_power` in `(0, 15.9375]`, `fresnel_strength` in `[0, 2.55]`) |
+| Texture source exclusivity | At most one non-empty source per layer among `mask_path`, `mask_preset`, `tex_recipe`, and `flipbook_preset` |
+| Studio VFX Floor bindings | `vfx_audition_bind_textures(mut a, mut r, force)` (via `procgen.prepare_vfx` / `prepare_vfx_procedural` + `bind_vfx_assets`), `vfx_audition_write_lights(a, mut out)` (zero-alloc `world.VfxImpactLight`), and deterministic standalone blade-edge preview for `facing: "blade"` / `"edge"` trails (e.g. `slash.blade_sweep`) |
+| Shipped library | `32` recipes (incl. restored `flame.dark_crown`, `slash.blade_sweep`, `impact.ground_crack` + 3-hit water-slash showcase), `15` HDR looks (incl. `cinder`, `tidal`), `4` sets (incl. `water_blade`), `2` audition takes (`swordsman_heavy.json`, 3-action combo `water_slash_combo.json` hitting at ticks `16`, `64`, `112`) |
 | `VfxDigest` JSON | `schema_version = 1`, minified `<= 4,096 B` |
 | `myaku-vfx-bundle` v1 | `<= 256 KiB` JSON, `<= 24 MiB` total, `<= 16` recipes, `<= 32` looks/sets, `<= 16` textures (`<= 2048 px` side, `<= 8 MiB` each, `<= 16 MP` total); embedded `audit_summary` is never trusted |
 | Visibility readback | Default `128×72`; parameterized escalation `256×144` via `capture_visibility_sized` (weapon ID mask only, zero fake VFX IDs) |
@@ -116,7 +123,7 @@ Additional CodeMode ops in `pkg/myaku_mcp/vfx_ops.blood`: `recipes`, `describe`,
 - **Photosensitivity screening:** `pkg/observe/flash.blood` emits the mandatory disclaimer `"Screening only; not certification."` It screens tone-mapped SDR captures against ITU-R/WCAG 2.2 luminance and saturated-red deltas and does **not** certify Harding/PEAT compliance.
 - **`reduce_flash` envelope:** `world.reduce_flash_material` / `PbrSceneDesc.reduce_flash` is a presentation-only attenuation (compresses `emissive > 1.0` and caps at `1.5`, clamps `burn` channels to `1.0`, scales additive `opacity > 0.65` by `0.65`) and never alters simulation state.
 - **Overdraw telemetry:** `pkg/draw/vfx_overdraw.blood` reports *Observed* fragment counts only and never fabricates GPU milliseconds.
-- **Offline Baku baker:** [vfx_flipbook.js](../recipes/baku/vfx_flipbook.js) runs strictly offline in Blender/Baku. Use the pure-Blood analytic fallback in [vfx_flipbook_gen.blood](../pkg/procgen/vfx_flipbook_gen.blood) when Baku is unavailable (`vfx.smoke_puff_flipbook`, `vfx.fire_tongue_flipbook`).
+- **Offline Baku baker:** [vfx_flipbook.js](../recipes/baku/vfx_flipbook.js) runs strictly offline in Blender/Baku (`ba script recipes/baku/vfx_flipbook.js --root . --params '{"id":"vfx.smoke_bake",...}'`, or `node recipes/baku/vfx_flipbook.js --self-test` for mock verification) inside a disposable scene copy (never modifying the active scene's compositor graph), converting Cycles Vector pass `ZW = (current - next)` (bottom-left Y-up) to top-left forward flow `(-rawZ, +rawW)`. Use the pure-Blood analytic fallback in [vfx_flipbook_gen.blood](../pkg/procgen/vfx_flipbook_gen.blood) when Baku is unavailable (`vfx.smoke_puff_flipbook`, `vfx.fire_tongue_flipbook`, `vfx.water_splash_flipbook`, plus `vfx.water_foam_pack` in [vfx_texgen.blood](../pkg/procgen/vfx_texgen.blood)).
 - **Metal test coverage:** `capture_visibility_sized` reuses the existing ID pipelines and is exercised indirectly through `capture_visibility_128x72`; weapon/HUD readability contrast checks and `cell_uv()` padding/flow bounds run as pure-CPU tests on `256×144` buffers and 4×4 atlases.
 
 ## Verification & Evidence

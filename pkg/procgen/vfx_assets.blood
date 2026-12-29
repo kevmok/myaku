@@ -1,0 +1,275 @@
+// The load-time bridge lives here because procgen can see both the author schema and draw.
+// Decoding is independent of the GPU so failed edits leave a live preview untouched.
+namespace procgen
+
+pub const VFX_MAX_ASSET_BYTES: u64 = 32 * 1024 * 1024
+
+pub struct VfxLayerTextures {
+    pub mask: Option<draw.CpuTexture> = .None
+    pub ramp: Option<draw.CpuTexture> = .None
+    pub hdr_ramp: Option<Vec<[f32; 4]>> = .None
+    pub motion_vectors: Option<draw.CpuTexture> = .None
+}
+
+pub struct VfxAssets {
+    pub effect: world.VfxEffect3D
+    pub textures: Vec<VfxLayerTextures> = []
+}
+
+priv fn vfx_asset_error(path: str, error: str) -> author.VfxError {
+    author.VfxError { path: path.clone(), error: error.clone() }
+}
+
+priv fn vfx_has_control_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return true }
+    }
+    false
+}
+
+/// Validates a relative asset path lexically before touching disk.
+pub fn validate_vfx_relative_path(path: str) fails { author.VfxError } {
+    if path.is_empty() || path.trim() != path {
+        fail vfx_asset_error(path, "effect asset path must be nonempty without surrounding whitespace")
+    }
+    if vfx_has_control_byte(path) {
+        fail vfx_asset_error(path, "effect asset path contains control characters")
+    }
+    if path.starts_with("/") || path.contains("..") || path.contains("\\") || path.contains(":") || path.contains("//") {
+        fail vfx_asset_error(path, "effect asset path must be relative with no traversal, backslashes or drive prefix")
+    }
+    for seg in path.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail vfx_asset_error(path, "effect asset path contains an invalid segment")
+        }
+    }
+}
+
+/// Reads an asset strictly jailed under `dir`, rejecting lexical traversal, symlinks in any
+/// parent component or the target file itself, and any resolved escape outside `dir`.
+pub fn read_jailed_vfx_asset(dir: str, rel_path: str, max_bytes: u64 = VFX_MAX_ASSET_BYTES)
+    -> Vec<u8> needs { std.sys.Fs } fails { author.VfxError } {
+    validate_vfx_relative_path(rel_path)?
+    // Share the manifest reader's descriptor and ancestor identity checks (Fs has no openat).
+    author.read_anchored_vfx_file(dir, rel_path, max_bytes)?
+}
+
+/// Uncompressed linear R8 and RGBA8 KTX2. Expand the base level and regenerate linear mips,
+/// rejecting arrays, volume textures, cubemaps and supercompression.
+pub fn decode_vfx_ktx2(bytes: [u8]) -> draw.CpuTexture fails { draw.GlbImportError } {
+    let magic: [u8; 12] = [171, 75, 84, 88, 32, 50, 48, 187, 13, 10, 26, 10]
+    if bytes.len() < 104 || bytes[0..12] != magic { fail .InvalidTexture }
+    let format = std.bytes.load_u32_le(bytes, 12)
+    let w = std.bytes.load_u32_le(bytes, 20)
+    let h = std.bytes.load_u32_le(bytes, 24)
+    let levels = std.bytes.load_u32_le(bytes, 40)
+    if (format != 9 && format != 37) || std.bytes.load_u32_le(bytes, 16) != 1
+        || w == 0 || h == 0 || w > 8192 || h > 8192 || levels > 14
+        || std.bytes.load_u32_le(bytes, 28) != 0 || std.bytes.load_u32_le(bytes, 32) != 0
+        || std.bytes.load_u32_le(bytes, 36) != 1 || std.bytes.load_u32_le(bytes, 44) != 0 { fail .InvalidTexture }
+    let offset = std.bytes.load_u64_le(bytes, 80)
+    let size = std.bytes.load_u64_le(bytes, 88)
+    let count = w.to_u64() * h.to_u64()
+    if size != count * (if format == 9 { 1 } else { 4 }) || size != std.bytes.load_u64_le(bytes, 96)
+        || offset < 80 + 24 * std.num.max(1, levels.to_u64()) || offset > bytes.len() || size > bytes.len() - offset {
+        fail .InvalidTexture
+    }
+    let rgba = Vec.with_capacity<u8>(4 * count)
+    if format == 9 {
+        for i in 0..count { rgba.push_bytes([bytes[offset + i]; 4]) }
+    } else { rgba.push_bytes(bytes[offset..offset + size]) }
+    draw.build_cpu_texture_mips("VFX KTX2", .Linear, .Repeat, .Repeat, w, h, move rgba)
+}
+
+pub struct VfxSource {
+    pub path: str
+    pub bytes: Vec<u8>
+}
+
+priv fn vfx_paths(recipe: author.VfxRecipe) -> Vec<str> {
+    let paths: Vec<str> = []
+    for d in recipe.layers {
+        let path = d.style.mask_path
+        if !path.is_empty() && !paths.contains(path) { paths.push(path.clone()) }
+        let mesh = if d.mesh_burst is .Some(b) { b.mesh.clone() } else { d.mesh.clone() }
+        if mesh is .Some(m) && !m.path.is_empty() && !paths.contains(m.path) { paths.push(m.path.clone()) }
+    }
+    paths
+}
+
+/// Every mask and GLB a recipe reads from disk, relative to the library, for change detection.
+pub fn vfx_asset_paths(lib: author.VfxLibrary, preset: str) -> Vec<str> {
+    for r in lib.recipes { if r.id == preset { return vfx_paths(r) } }
+    []
+}
+
+priv fn vfx_file(files: [VfxSource], path: str) -> u64 fails { author.VfxError } {
+    for i in 0..files.len() { if files[i].path == path { return i } }
+    fail vfx_asset_error(path, "missing effect asset")
+}
+
+priv fn decode_vfx_mask_bytes(path: str, bytes: [u8]) -> draw.CpuTexture fails { author.VfxError } {
+    let tex = if path.ends_with(".ktx2") {
+        decode_vfx_ktx2(bytes) catch { _ => fail vfx_asset_error(path, "expected an uncompressed R8 or RGBA8 KTX2 mask") }
+    } else {
+        draw.decode_texture_rgba8(bytes, .Linear) catch { _ => fail vfx_asset_error(path, "cannot decode mask") }
+    }
+    // For an opaque grayscale export use red as coverage. Authored alpha takes priority.
+    let opaque = for i in 0..tex.levels[0].rgba.len() / 4 {
+        if tex.levels[0].rgba[4 * i + 3] != 255 { break false }
+    } else { true }
+    if opaque {
+        for level in mut tex.levels {
+            for i in 0..level.rgba.len() / 4 { level.rgba[4 * i + 3] = level.rgba[4 * i] }
+        }
+    }
+    tex
+}
+
+priv fn vfx_layer_textures(s: author.VfxStyleDef, files: [VfxSource], allow_disk: bool)
+    -> VfxLayerTextures fails { author.VfxError } {
+    let sources: u32 = 0
+    if !s.mask_path.is_empty() { sources += 1 }
+    if !s.flipbook_preset.is_empty() { sources += 1 }
+    if !s.tex_recipe.is_empty() { sources += 1 }
+    if !s.mask_preset.is_empty() { sources += 1 }
+    if sources > 1 {
+        fail vfx_asset_error("style", "choose at most one of mask_path, flipbook_preset, tex_recipe or mask_preset")
+    }
+    let t = VfxLayerTextures {}
+    if !s.mask_path.is_empty() {
+        if !allow_disk {
+            fail vfx_asset_error(s.mask_path, "procedural preparation cannot read mask_path from disk")
+        }
+        let path = s.mask_path
+        let bytes = files[vfx_file(files, path)?].bytes
+        t.mask = .Some(decode_vfx_mask_bytes(path, bytes)?)
+    } else if !s.flipbook_preset.is_empty() {
+        let .Some(recipe) = starter_vfx_flipbook_recipe(s.flipbook_preset) else {
+            fail vfx_asset_error("flipbook_preset", "unknown flipbook preset '${s.flipbook_preset}'")
+        }
+        if s.mask_seed is .Some(seed) { recipe.seed = seed }
+        let atlas = generate_vfx_flipbook(recipe) catch {
+            e => fail vfx_asset_error("flipbook_preset", "cannot generate flipbook '${s.flipbook_preset}': $e")
+        }
+        t.mask = .Some(atlas.to_draw_color())
+        t.motion_vectors = .Some(atlas.to_draw_motion())
+    } else if !s.tex_recipe.is_empty() {
+        let .Some(recipe) = resolve_vfx_tex_recipe(s.tex_recipe, s.mask_seed) else {
+            fail vfx_asset_error("tex_recipe", "unknown procedural texture recipe '${s.tex_recipe}'")
+        }
+        let pack = generate_vfx_pack(recipe) catch {
+            e => fail vfx_asset_error("tex_recipe", "cannot generate texture '${s.tex_recipe}': $e")
+        }
+        t.mask = .Some(VfxTexPack.into_draw(move pack))
+    } else if !s.mask_preset.is_empty() {
+        let kind: VfxMaskKind = match s.mask_preset {
+            "wispy_fbm" => .WispyFbm
+            "voronoi_cracks" => .VoronoiCracks
+            "cellular_smoke" => .CellularSmoke
+            _ => fail vfx_asset_error("mask_preset", "invalid mask")
+        }
+        t.mask = .Some(generate_vfx_mask(VfxMaskSpec { kind, seed: s.mask_seed ?? 1, scale: s.mask_scale ?? 1.0 }))
+    }
+    if !s.gradient_stops.is_empty() { t.ramp = .Some(s.gradient_lut()?) }
+    if s.gradient is .Some(g) { t.hdr_ramp = .Some(bake_gradient_lut_rgba4(g)) }
+    t
+}
+
+/// Prepare textures for an existing simulation batch without constructing a second effect.
+pub fn prepare_vfx_layer_textures(style: author.VfxStyleDef) -> VfxLayerTextures fails { author.VfxError } {
+    vfx_layer_textures(style, [], false)?
+}
+
+/// Prepare textures for a single layer style using cached on-disk source bytes when needed.
+pub fn prepare_vfx_layer_textures_cached(style: author.VfxStyleDef, files: [VfxSource]) -> VfxLayerTextures fails { author.VfxError } {
+    vfx_layer_textures(style, files, true)?
+}
+
+/// Reads and caches every jailed disk asset referenced by `lib` under `dir` (deduplicated by relative path).
+pub fn load_vfx_sources(lib: author.VfxLibrary, dir: str) -> Vec<VfxSource> needs { std.sys.Fs } fails { author.VfxError } {
+    let seen: Vec<str> = []
+    let files: Vec<VfxSource> = []
+    for r in lib.recipes {
+        for path in vfx_paths(r) {
+            if seen.contains(path) { continue }
+            let bytes = read_jailed_vfx_asset(dir, path, VFX_MAX_ASSET_BYTES)?
+            seen.push(path.clone())
+            files.push(VfxSource { path: path.clone(), bytes: move bytes })
+        }
+    }
+    files
+}
+
+/// Prepares an effect using cached jailed disk source bytes plus procedural sources (no filesystem needed).
+pub fn prepare_vfx_cached(lib: author.VfxLibrary, request: author.VfxPlay, files: [VfxSource], tick_rate: u32)
+    -> VfxAssets fails { author.VfxError } {
+    prepare_sources(lib, request, files, tick_rate, true)?
+}
+
+/// Prepares an effect using both jailed on-disk assets (PNG/KTX2 masks and GLBs under `dir`)
+/// and procedural sources (`tex_recipe`, `flipbook_preset`, `mask_preset`, `gradient_stops`, `gradient`).
+pub fn prepare_vfx(lib: author.VfxLibrary, request: author.VfxPlay, dir: str, tick_rate: u32)
+    -> VfxAssets needs { std.sys.Fs } fails { author.VfxError } {
+    let files: Vec<VfxSource> = []
+    for r in lib.recipes {
+        if r.id != request.preset { continue }
+        for path in vfx_paths(r) {
+            let bytes = read_jailed_vfx_asset(dir, path, VFX_MAX_ASSET_BYTES)?
+            files.push(VfxSource { path: path.clone(), bytes: move bytes })
+        }
+    }
+    prepare_sources(lib, request, files, tick_rate, true)?
+}
+
+/// Prepares an effect using only in-memory procedural textures and builtin meshes (no filesystem needed).
+pub fn prepare_vfx_procedural(lib: author.VfxLibrary, request: author.VfxPlay, tick_rate: u32)
+    -> VfxAssets fails { author.VfxError } {
+    prepare_sources(lib, request, [], tick_rate, false)?
+}
+
+priv fn prepare_sources(lib: author.VfxLibrary, request: author.VfxPlay, files: [VfxSource], tick_rate: u32, allow_disk: bool)
+    -> VfxAssets fails { author.VfxError } {
+    let data = VfxAssets { effect: lib.play(request, tick_rate)? }
+    let meshes: Vec<u32> = []
+    for r in lib.recipes {
+        if r.id != request.preset { continue }
+        for d in r.layers {
+            data.textures.push(vfx_layer_textures(d.style, files, allow_disk)?)
+            let mesh = if d.mesh_burst is .Some(b) { b.mesh.clone() } else { d.mesh.clone() }
+            let .Some(m) = mesh else { continue }
+            if !m.builtin.is_empty() || meshes.contains(m.mesh_id) { continue }
+            let path = m.path
+            if path.is_empty() { fail vfx_asset_error("mesh.path", "expected a GLB for mesh ${m.mesh_id}") }
+            if !allow_disk { fail vfx_asset_error(path, "procedural preparation cannot read mesh.path from disk") }
+            let bytes = files[vfx_file(files, path)?].bytes
+            let model = author.vfx_glb_mesh(bytes, m.mesh_id, m.primitive)?
+            if !data.effect.register_mesh(move model) { fail vfx_asset_error(path, "vertex_count does not match GLB") }
+            meshes.push(m.mesh_id)
+        }
+    }
+    data
+}
+
+/// Uploads prepared CPU textures and HDR gradient LUTs into `r` and binds indices onto `batches`.
+pub fn bind_vfx_assets(mut r: draw.PbrRenderer3D, textures: [VfxLayerTextures], mut batches: [world.VfxBatch])
+    needs { draw.Gpu } fails { draw.GpuError } {
+    if textures.len() != batches.len() { fail .TextureCreationFailed }
+    let mark = r.mark_uploads()
+    errdefer r.release_to(mark)
+    let slots = Vec.with_capacity<(Option<u64>, Option<u64>, Option<u64>)>(textures.len())
+    for t in textures {
+        let mask: Option<u64> = if t.mask is .Some(tex) { .Some(r.upload_texture(tex)?) } else { .None }
+        let ramp: Option<u64> = if t.hdr_ramp is .Some(lut) { .Some(r.upload_hdr_lut(lut)?) }
+            else if t.ramp is .Some(tex) { .Some(r.upload_texture(tex)?) } else { .None }
+        let motion: Option<u64> = if t.motion_vectors is .Some(tex) { .Some(r.upload_texture(tex)?) } else { .None }
+        slots.push((mask, ramp, motion))
+    }
+    for i in 0..slots.len() {
+        let (mask, ramp, motion) = slots[i]
+        batches[i].texture = mask
+        batches[i].gradient_lut = ramp
+        batches[i].motion_vectors = motion
+    }
+}

@@ -355,6 +355,201 @@ priv fn fmt_bundle_report(r: VfxBundleCliReport, as_json: bool) -> (str, bool, u
     ("[$tag] [${r.evidence}] bundle ${r.action}: ${r.detail}\n", r.ok, code)
 }
 
+@derive(std.Json, Eq)
+priv struct BundleMaskPresetSpec {
+    pub kind: str
+    pub size: u32 = 256
+    pub seed: u64 = 1
+    pub scale: f32 = 1.0
+}
+
+priv fn load_u32_be_cli(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24)
+        | (bytes[at + 1].to_u32() << 16)
+        | (bytes[at + 2].to_u32() << 8)
+        | bytes[at + 3].to_u32()
+}
+
+priv fn parse_png_ihdr_dims(path: str, bytes: [u8]) -> (u32, u32) fails { author.VfxError } {
+    if bytes.len() < 33 {
+        fail author.VfxError { path: path.clone(), error: "truncated PNG header" }
+    }
+    let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    for i in 0..8u64 {
+        if bytes[i] != sig[i] {
+            fail author.VfxError { path: path.clone(), error: "invalid PNG signature" }
+        }
+    }
+    if load_u32_be_cli(bytes, 8) != 13 || bytes[12] != 73 || bytes[13] != 72 || bytes[14] != 68 || bytes[15] != 82 {
+        fail author.VfxError { path: path.clone(), error: "first PNG chunk must be IHDR" }
+    }
+    if std.hash.crc32(bytes[12..29]) != load_u32_be_cli(bytes, 29) {
+        fail author.VfxError { path: path.clone(), error: "PNG IHDR CRC mismatch" }
+    }
+    if bytes[24] != 8 || bytes[25] != 6 {
+        fail author.VfxError { path: path.clone(), error: "bundle PNG must be 8-bit RGBA" }
+    }
+    (load_u32_be_cli(bytes, 16), load_u32_be_cli(bytes, 20))
+}
+
+priv fn normalize_bundle_asset_id(raw: str) -> str {
+    raw.replace("/", "__")
+}
+
+priv fn str_slice_contains(items: [str], target: str) -> bool {
+    for item in items {
+        if item == target { return true }
+    }
+    false
+}
+
+priv fn require_bundle_mesh(d: author.VfxLayerDef) fails { author.VfxError } {
+    let mesh = if d.mesh_burst is .Some(b) { b.mesh.clone() } else { d.mesh.clone() }
+    if mesh is .Some(m) && (!m.path.is_empty() || !str_slice_contains(["shard", "droplet", "teardrop", "slash"], m.builtin)) {
+        fail author.VfxError { path: d.id.clone(), error: "myaku-vfx-bundle v1 cannot embed external GLB meshes (mesh_id ${m.mesh_id})" }
+    }
+}
+
+priv fn safe_texture_id(id: str) fails { author.VfxError } {
+    if id.is_empty() || id.contains("..") { fail author.VfxError { path: id.clone(), error: "invalid texture id" } }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 { continue }
+        fail author.VfxError { path: id.clone(), error: "expected letters, digits, dots, underscores or hyphens in texture id" }
+    }
+}
+
+// Map only incoming layers before conflict resolution, so rename/replace cannot
+// redirect an unrelated local recipe. Content-addressed names avoid case collisions.
+priv fn resolve_bundle_masks(mut bundle: author.VfxBundleV1) -> Vec<Vec<u8>> fails { author.VfxError } {
+    let paths: Map<str, str> = Map.new()
+    let masks: Vec<Vec<u8>> = []
+    for t in bundle.textures {
+        safe_texture_id(t.id)?
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(t.data_base64), .Standard) catch {
+            _ => fail author.VfxError { path: t.id.clone(), error: "invalid base64" }
+        }
+        let (w, h) = parse_png_ihdr_dims(t.id, bytes)?
+        let hash = author.hex_lower(std.hash.blake3(bytes))
+        if w != t.width || h != t.height || hash != t.blake3 {
+            fail author.VfxError { path: t.id.clone(), error: "PNG dimensions or BLAKE3 mismatch" }
+        }
+        let _ = draw.decode_texture_rgba8(bytes, .Linear) catch {
+            _ => fail author.VfxError { path: t.id.clone(), error: "cannot decode PNG" }
+        }
+        paths.insert(t.id.clone(), "masks/$hash.png")
+        masks.push(move bytes)
+    }
+    for recipe in mut bundle.recipes {
+        for layer in mut recipe.layers {
+            require_bundle_mesh(layer)?
+            if layer.style.mask_path.is_empty() { continue }
+            let id = normalize_bundle_asset_id(layer.style.mask_path)
+            let .Some(rel) = paths.get_view(id) else {
+                fail author.VfxError { path: id.clone(), error: "missing embedded mask texture" }
+            }
+            layer.style.mask_path = rel.to_owned()
+        }
+    }
+    masks
+}
+
+priv fn collect_bundle_assets(lib: author.VfxLibrary, dir: str, recipe_ids: [str])
+    -> (Vec<author.VfxBundleTextureV1>, Vec<author.VfxBundleProcTextureV1>)
+    needs { std.sys.Fs } fails { author.VfxError } {
+    let textures: Vec<author.VfxBundleTextureV1> = []
+    let proc_textures: Vec<author.VfxBundleProcTextureV1> = []
+    let tex_hashes: Map<str, str> = Map.new()
+    let proc_hashes: Map<str, str> = Map.new()
+    let select_all = recipe_ids.is_empty()
+    for r in lib.recipes {
+        if !select_all && !str_slice_contains(recipe_ids, r.id) { continue }
+        for d in r.layers {
+            require_bundle_mesh(d)?
+            let s = d.style
+            if !s.mask_path.is_empty() {
+                let rel = s.mask_path
+                if !rel.ends_with(".png") {
+                    fail author.VfxError { path: rel.clone(), error: "bundle only supports PNG RGBA8 textures (found non-.png mask_path)" }
+                }
+                let norm_id = normalize_bundle_asset_id(rel)
+                safe_texture_id(norm_id)?
+                let bytes = procgen.read_jailed_vfx_asset(dir, rel, author.VFX_BUNDLE_MAX_TEX_BYTES)?
+                let (w, h) = parse_png_ihdr_dims(rel, bytes)?
+                let tex = author.VfxBundleTextureV1.new(norm_id, w, h, "linear", bytes)?
+                if tex_hashes.get_view(norm_id) is .Some(prev) {
+                    if prev != tex.blake3 {
+                        fail author.VfxError { path: rel.clone(), error: "normalized texture id '$norm_id' collides with different bytes" }
+                    }
+                } else {
+                    tex_hashes.insert(norm_id, tex.blake3.clone())
+                    textures.push(move tex)
+                }
+            }
+            if !s.tex_recipe.is_empty() {
+                let .Some(tr) = procgen.resolve_vfx_tex_recipe(s.tex_recipe, s.mask_seed) else {
+                    fail author.VfxError { path: s.tex_recipe.clone(), error: "unknown tex_recipe '${s.tex_recipe}'" }
+                }
+                let base_id = if s.mask_seed is .Some(seed) { "${s.tex_recipe}.s$seed" } else { s.tex_recipe.clone() }
+                let id = normalize_bundle_asset_id(base_id)
+                let canon = author.canonicalize_json(std.json.encode(tr))?
+                let hash = author.vfx_blake3_hex(canon)
+                if proc_hashes.get_view(id) is .Some(prev) {
+                    if prev != hash {
+                        fail author.VfxError { path: id.clone(), error: "procedural texture id '$id' collides with different recipe" }
+                    }
+                } else {
+                    proc_hashes.insert(id.clone(), hash.clone())
+                    proc_textures.push(author.VfxBundleProcTextureV1 { id, blake3: hash, recipe_json: canon })
+                }
+            }
+            if !s.flipbook_preset.is_empty() {
+                let .Some(fr) = procgen.starter_vfx_flipbook_recipe(s.flipbook_preset) else {
+                    fail author.VfxError { path: s.flipbook_preset.clone(), error: "unknown flipbook_preset '${s.flipbook_preset}'" }
+                }
+                if s.mask_seed is .Some(seed) { fr.seed = seed }
+                let base_id = if s.mask_seed is .Some(seed) { "${s.flipbook_preset}.s$seed" } else { s.flipbook_preset.clone() }
+                let id = normalize_bundle_asset_id(base_id)
+                let canon = author.canonicalize_json(std.json.encode(fr))?
+                let hash = author.vfx_blake3_hex(canon)
+                if proc_hashes.get_view(id) is .Some(prev) {
+                    if prev != hash {
+                        fail author.VfxError { path: id.clone(), error: "procedural texture id '$id' collides with different flipbook" }
+                    }
+                } else {
+                    proc_hashes.insert(id.clone(), hash.clone())
+                    proc_textures.push(author.VfxBundleProcTextureV1 { id, blake3: hash, recipe_json: canon })
+                }
+            }
+            if !s.mask_preset.is_empty() {
+                if s.mask_preset != "wispy_fbm" && s.mask_preset != "voronoi_cracks" && s.mask_preset != "cellular_smoke" {
+                    fail author.VfxError { path: s.mask_preset.clone(), error: "unknown mask_preset '${s.mask_preset}'" }
+                }
+                let spec = BundleMaskPresetSpec {
+                    kind: s.mask_preset.clone(), size: 256, seed: s.mask_seed ?? 1, scale: s.mask_scale ?? 1.0
+                }
+                let canon = author.canonicalize_json(std.json.encode(spec))?
+                let hash = author.vfx_blake3_hex(canon)
+                let base_id = if s.mask_seed.is_none() && s.mask_scale.is_none() {
+                    "mask.${s.mask_preset}"
+                } else {
+                    "mask.${s.mask_preset}.${hash[0..8]}"
+                }
+                let id = normalize_bundle_asset_id(base_id)
+                if proc_hashes.get_view(id) is .Some(prev) {
+                    if prev != hash {
+                        fail author.VfxError { path: id.clone(), error: "procedural mask id '$id' collides with different spec" }
+                    }
+                } else {
+                    proc_hashes.insert(id.clone(), hash.clone())
+                    proc_textures.push(author.VfxBundleProcTextureV1 { id, blake3: hash, recipe_json: canon })
+                }
+            }
+        }
+    }
+    (textures, proc_textures)
+}
+
 priv fn vfx_bundle_run(args: [str]) -> (str, bool, u8) needs { std.sys.Fs } {
     let opts = parse_vfx_bundle_options(args) catch {
         UsageError { detail } => return ("myaku: $detail\n$VFX_EXPORT_USAGE", false, 2)
@@ -375,7 +570,14 @@ priv fn vfx_bundle_run(args: [str]) -> (str, bool, u8) needs { std.sys.Fs } {
                 license: opts.license.clone()
                 attribution: opts.attribution.clone()
             }
-            let (bundle, encoded) = author.pack_vfx_bundle(lib, meta, opts.recipes, [], []) catch { e =>
+            let (bundle_tex, bundle_proc) = collect_bundle_assets(lib, opts.dir, opts.recipes) catch { e =>
+                return fmt_bundle_report(VfxBundleCliReport {
+                    ok: false, evidence: "Structural", action: "pack", package_id: opts.package_id
+                    recipes: 0, looks: 0, sets: 0, textures: 0, procedural_textures: 0
+                    trusted_audit: false, ignored_audit_summary: false, detail: "${e.path}: ${e.error}"
+                }, opts.json)
+            }
+            let (bundle, encoded) = author.pack_vfx_bundle(lib, meta, opts.recipes, bundle_tex, bundle_proc) catch { e =>
                 return fmt_bundle_report(VfxBundleCliReport {
                     ok: false, evidence: "Structural", action: "pack", package_id: opts.package_id
                     recipes: 0, looks: 0, sets: 0, textures: 0, procedural_textures: 0
@@ -398,7 +600,7 @@ priv fn vfx_bundle_run(args: [str]) -> (str, bool, u8) needs { std.sys.Fs } {
             }, opts.json)
         }
         .Verify => {
-            let text = read_file(opts.file) catch { e =>
+            let text = bounded_vfx_text(opts.file, author.VFX_BUNDLE_MAX_FILE_BYTES) catch { e =>
                 return fmt_bundle_report(VfxBundleCliReport {
                     ok: false, evidence: "Structural", action: "verify", package_id: ""
                     recipes: 0, looks: 0, sets: 0, textures: 0, procedural_textures: 0
@@ -421,7 +623,7 @@ priv fn vfx_bundle_run(args: [str]) -> (str, bool, u8) needs { std.sys.Fs } {
             }, opts.json)
         }
         .Import => {
-            let text = read_file(opts.file) catch { e =>
+            let text = bounded_vfx_text(opts.file, author.VFX_BUNDLE_MAX_FILE_BYTES) catch { e =>
                 return fmt_bundle_report(VfxBundleCliReport {
                     ok: false, evidence: "Structural", action: "import", package_id: ""
                     recipes: 0, looks: 0, sets: 0, textures: 0, procedural_textures: 0
@@ -442,6 +644,13 @@ priv fn vfx_bundle_run(args: [str]) -> (str, bool, u8) needs { std.sys.Fs } {
                     trusted_audit: false, ignored_audit_summary: false, detail: "${e.path}: ${e.error}"
                 }, opts.json)
             }
+            let masks = resolve_bundle_masks(mut bundle) catch { e =>
+                return fmt_bundle_report(VfxBundleCliReport {
+                    ok: false, evidence: "Structural", action: "import", package_id: bundle.package_id
+                    recipes: 0, looks: 0, sets: 0, textures: 0, procedural_textures: 0
+                    trusted_audit: false, ignored_audit_summary: bundle.audit_summary.is_some(), detail: "${e.path}: ${e.error}"
+                }, opts.json)
+            }
             let res = author.import_vfx_bundle(existing, bundle, opts.policy) catch { e =>
                 return fmt_bundle_report(VfxBundleCliReport {
                     ok: false, evidence: "Structural", action: "import", package_id: bundle.package_id
@@ -451,51 +660,16 @@ priv fn vfx_bundle_run(args: [str]) -> (str, bool, u8) needs { std.sys.Fs } {
                 }, opts.json)
             }
             if !opts.dry_run {
-                let r_fmt = author.format_vfx_recipes(res.library.recipes) catch { e =>
-                    return fmt_bundle_report(VfxBundleCliReport {
-                        ok: false, evidence: "Structural", action: "import", package_id: res.report.package_id
-                        recipes: 0, looks: 0, sets: 0, textures: 0, procedural_textures: 0
-                        trusted_audit: false, ignored_audit_summary: res.report.ignored_audit_summary, detail: e.error
-                    }, opts.json)
-                }
-                let l_fmt = author.format_vfx_looks(res.library.looks) catch { e =>
-                    return fmt_bundle_report(VfxBundleCliReport {
-                        ok: false, evidence: "Structural", action: "import", package_id: res.report.package_id
-                        recipes: 0, looks: 0, sets: 0, textures: 0, procedural_textures: 0
-                        trusted_audit: false, ignored_audit_summary: res.report.ignored_audit_summary, detail: e.error
-                    }, opts.json)
-                }
-                let s_fmt = author.format_vfx_sets(res.library.sets) catch { e =>
-                    return fmt_bundle_report(VfxBundleCliReport {
-                        ok: false, evidence: "Structural", action: "import", package_id: res.report.package_id
-                        recipes: 0, looks: 0, sets: 0, textures: 0, procedural_textures: 0
-                        trusted_audit: false, ignored_audit_summary: res.report.ignored_audit_summary, detail: e.error
-                    }, opts.json)
-                }
-                std.sys.Fs.write_atomic("${opts.dir}/recipes.json", r_fmt) catch { e =>
+                res.library.save_import(opts.dir, masks) catch { e =>
                     return fmt_bundle_report(VfxBundleCliReport {
                         ok: false, evidence: "Observed", action: "import", package_id: res.report.package_id
                         recipes: 0, looks: 0, sets: 0, textures: 0, procedural_textures: 0
-                        trusted_audit: false, ignored_audit_summary: res.report.ignored_audit_summary, detail: "cannot write recipes.json: $e"
-                    }, opts.json)
-                }
-                std.sys.Fs.write_atomic("${opts.dir}/looks.json", l_fmt) catch { e =>
-                    return fmt_bundle_report(VfxBundleCliReport {
-                        ok: false, evidence: "Observed", action: "import", package_id: res.report.package_id
-                        recipes: 0, looks: 0, sets: 0, textures: 0, procedural_textures: 0
-                        trusted_audit: false, ignored_audit_summary: res.report.ignored_audit_summary, detail: "cannot write looks.json: $e"
-                    }, opts.json)
-                }
-                std.sys.Fs.write_atomic("${opts.dir}/sets.json", s_fmt) catch { e =>
-                    return fmt_bundle_report(VfxBundleCliReport {
-                        ok: false, evidence: "Observed", action: "import", package_id: res.report.package_id
-                        recipes: 0, looks: 0, sets: 0, textures: 0, procedural_textures: 0
-                        trusted_audit: false, ignored_audit_summary: res.report.ignored_audit_summary, detail: "cannot write sets.json: $e"
+                        trusted_audit: false, ignored_audit_summary: res.report.ignored_audit_summary, detail: "${e.path}: ${e.error}"
                     }, opts.json)
                 }
             }
             fmt_bundle_report(VfxBundleCliReport {
-                ok: true, evidence: "Observed", action: "import", package_id: res.report.package_id
+                ok: true, evidence: if opts.dry_run { "Structural" } else { "Observed" }, action: "import", package_id: res.report.package_id
                 recipes: res.library.recipes.len(), looks: res.library.looks.len(), sets: res.library.sets.len()
                 textures: res.report.texture_count, procedural_textures: res.report.procedural_texture_count
                 trusted_audit: false, ignored_audit_summary: res.report.ignored_audit_summary
@@ -503,4 +677,516 @@ priv fn vfx_bundle_run(args: [str]) -> (str, bool, u8) needs { std.sys.Fs } {
             }, opts.json)
         }
     }
+}
+
+// ============================================================================
+// Internal lab GPU showcase capture harness (test-only, no CLI subcommand) with full
+// `prepare_vfx` + `bind_vfx_assets` texture/flipbook/LUT binding, transient
+// `write_lights`, animated `push_blade_edge`, and synced procedural VFX audio.
+// ============================================================================
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VfxRecordEvent {
+    pub tick: u64 = 0
+    pub preset: str
+    pub look: str = ""
+    pub at: Vec<f32> = [0.0, 1.0, 0.0]
+    pub yaw_deg: f32 = 0.0
+    pub pitch_deg: f32 = 0.0
+    pub roll_deg: f32 = 0.0
+    pub scale: f32 = 1.0
+    pub intensity: f32 = 1.0
+    pub seed: u64 = 1
+    pub blade_sweep: bool = false
+    pub blade_ticks: u64 = 20
+    pub blade_radius: f32 = 1.75
+    pub sound: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VfxRecordPlan {
+    pub scene: str
+    pub cam: str = ""
+    pub ticks: u64 = 180
+    pub width: u32 = 1920
+    pub height: u32 = 1080
+    pub fps: u32 = 60
+    pub audio_bed: str = ""
+    pub events: Vec<VfxRecordEvent> = []
+}
+
+@derive(std.Json, Eq, Show)
+priv struct VfxRecordReport {
+    pub ok: bool
+    pub evidence: str
+    pub out_mp4: str
+    pub frames: u64
+    pub fps: u32
+    pub width: u32
+    pub height: u32
+    pub events: u64
+    pub bound_batches: u64
+    pub emitted_lights: u64 = 0
+    pub detail: str
+}
+
+priv struct VfxRecordCliOptions {
+    dir: str = DEFAULT_VFX_DIR
+    plan: str = ""
+    out_mp4: str = ""
+    json: bool = false
+}
+
+priv fn parse_vfx_record_options(args: [str]) -> VfxRecordCliOptions fails { UsageError } {
+    let opts = VfxRecordCliOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        match arg {
+            "--dir" => { opts.dir = flag_value(args, i)?; i += 2 }
+            "--plan" => { opts.plan = flag_value(args, i)?; i += 2 }
+            "--out" => { opts.out_mp4 = flag_value(args, i)?; i += 2 }
+            "--json" => { opts.json = true; i += 1 }
+            _ => fail UsageError { detail: "unknown showcase harness option '$arg'" }
+        }
+    }
+    if opts.plan.trim().is_empty() || opts.out_mp4.trim().is_empty() {
+        fail UsageError { detail: "showcase harness requires --plan PATH.json and --out OUT.mp4" }
+    }
+    if !has_extension(opts.out_mp4, ".mp4") {
+        fail UsageError { detail: "showcase harness --out must end with .mp4" }
+    }
+    opts
+}
+
+priv fn vfx_euler_xform(at: math.Vec3, pitch_deg: f32, yaw_deg: f32, roll_deg: f32) -> world.VfxTransform3D {
+    let d2r: f32 = 0.017453292519943295
+    let m = math.Mat4.from_rotation_y(yaw_deg * d2r)
+        .mul(math.Mat4.from_rotation_x(pitch_deg * d2r))
+        .mul(math.Mat4.from_rotation_z(roll_deg * d2r))
+    world.VfxTransform3D {
+        pos: at
+        basis_x: math.Vec3.new(m.x_axis.x, m.x_axis.y, m.x_axis.z)
+        basis_y: math.Vec3.new(m.y_axis.x, m.y_axis.y, m.y_axis.z)
+        basis_z: math.Vec3.new(m.z_axis.x, m.z_axis.y, m.z_axis.z)
+        scale: 1.0
+    }
+}
+
+priv fn vfx_blade_endpoints(ev: VfxRecordEvent, xf: world.VfxTransform3D, elapsed: u64) -> (math.Vec3, math.Vec3) {
+    let span = std.num.max(1u64, ev.blade_ticks).to_f32()
+    let u = std.num.clamp(elapsed.to_f32() / span, 0.0, 1.0)
+    // Smooth ease-out swing across 175 degrees matching slash.blade_sweep's arc plane.
+    let s = 1.0 - (1.0 - u) * (1.0 - u)
+    let angle_deg = 175.0 - 175.0 * s
+    let rad = angle_deg * 0.017453292519943295
+    let (sn, cs) = std.f32.sin_cos(rad)
+    let dir_local = math.Vec3.new(cs, sn, 0.0)
+    // Match slash.blade_sweep's tilted plane (-57, 12, 13 deg) + event transform.
+    let tilt = vfx_euler_xform(math.Vec3.ZERO, -57.0, 12.0, 13.0)
+    let d1 = tilt.transform_dir(dir_local)
+    let d2 = xf.transform_dir(d1).normalize_or_zero()
+    let center = xf.pos.add(math.Vec3.new(0.0, 0.94 * ev.scale, 0.0))
+    let hilt = center.add(d2.scale(0.58 * ev.scale))
+    let tip = center.add(d2.scale(ev.blade_radius * ev.scale))
+    (hilt, tip)
+}
+
+priv fn mix_vfx_event_sfx(mut pcm: Vec<f32>, sample_rate: u32, fps: u32, ev: VfxRecordEvent) {
+    if ev.sound.is_empty() || fps == 0 || sample_rate == 0 { return }
+    if ev.tick == std.u64.MAX || ev.tick > std.u64.MAX / sample_rate.to_u64() { return }
+    let sr = sample_rate.to_f32()
+    let start_frame = (ev.tick * sample_rate.to_u64()) / fps.to_u64()
+    let total_frames = pcm.len() / 2
+    if start_frame >= total_frames { return }
+    let dur_s: f32 = match ev.sound {
+        "water_slash" => 0.48
+        "water_thrust" => 0.56
+        "water_splash" => 0.85
+        "fire_crown" => 1.65
+        "blade_sweep" => 0.52
+        "ground_crack" => 0.95
+        _ => 0.45
+    }
+    let len = std.num.min((dur_s * sr).to_u64(), total_frames - start_frame)
+    let rng = core.SeededRng.fork_stream(ev.seed ^ 0x51A54, ev.tick + 1)
+    let lp1 = 0.0f32
+    let lp2 = 0.0f32
+    let bp = 0.0f32
+    let phase1 = 0.0f32
+    let phase2 = 0.0f32
+    for i in 0..len {
+        let t = i.to_f32() / sr
+        let u = t / dur_s
+        let n = rng.next_f32_unit() * 2.0 - 1.0
+        let sample = 0.0f32
+        let pan = 0.0f32
+        match ev.sound {
+            "water_slash" => {
+                // Fast sweeping aqua-blade whoosh + resonant liquid shimmer + crisp foam hiss.
+                let env = std.f32.min(1.0, t / 0.025) * std.f32.exp(-t * 6.2)
+                let cut = 0.03 + 0.19 * std.f32.sin(std.num.min(1.0f32, u * 1.4) * 3.14159265)
+                lp1 += (n - lp1) * cut
+                lp2 += (lp1 - lp2) * (cut * 0.65)
+                let band = lp1 - lp2
+                let f = 680.0 - 390.0 * u
+                phase1 += std.f32.TAU * f / sr
+                let chime = std.f32.sin(phase1) * std.f32.exp(-t * 14.0) * 0.24
+                let droplet_f = 1350.0 + 480.0 * std.f32.sin(t * 28.0)
+                phase2 += std.f32.TAU * droplet_f / sr
+                let spray = std.f32.sin(phase2) * std.f32.exp(-t * 11.0) * 0.08
+                sample = (band * 2.2 + chime + spray) * env * 0.72
+                pan = -0.35 + 0.70 * u
+            }
+            "water_thrust" => {
+                // Pressurized spiral hydro-jet + sharp piercing crack + resonant cyan roar.
+                let env = std.f32.min(1.0, t / 0.015) * std.f32.exp(-t * 4.8)
+                let snap = std.f32.exp(-t * 55.0) * 0.55
+                let cut = 0.06 + 0.22 * (1.0 - u)
+                lp1 += (n - lp1) * cut
+                lp2 += (lp1 - lp2) * 0.04
+                let jet = (lp1 - lp2) * 2.6
+                phase1 += std.f32.TAU * (240.0 + 520.0 * std.f32.exp(-t * 9.0)) / sr
+                phase2 += std.f32.TAU * (1600.0 - 600.0 * u) / sr
+                sample = (jet + std.f32.sin(phase1) * 0.28 + std.f32.sin(phase2) * snap) * env * 0.78
+                pan = 0.15 * std.f32.sin(t * 18.0)
+            }
+            "water_splash" => {
+                // Deep wet plunge thump + frothy white-water crash + cascading droplet pops.
+                let thump_env = std.f32.exp(-t * 16.0)
+                phase1 += std.f32.TAU * (115.0 * std.f32.exp(-t * 8.0) + 42.0) / sr
+                let thump = std.f32.sin(phase1) * thump_env * 0.65
+                let crash_env = std.f32.min(1.0, t / 0.02) * std.f32.exp(-t * 3.4)
+                lp1 += (n - lp1) * (0.28 * (1.0 - 0.6 * u))
+                lp2 += (lp1 - lp2) * 0.05
+                let foam = (lp1 - lp2) * 2.4 * crash_env
+                let drop_pulse = if (i % 1450) < 320 && t > 0.08 {
+                    let dt = (i % 1450).to_f32() / sr
+                    std.f32.sin(std.f32.TAU * (980.0 + dt * 4200.0) * dt) * std.f32.exp(-dt * 45.0) * 0.18 * (1.0 - u)
+                } else { 0.0 }
+                sample = (thump + foam + drop_pulse) * 0.75
+                pan = 0.28 * std.f32.sin(t * 11.0)
+            }
+            "fire_crown" => {
+                // Deep roaring obsidian flame ignition + flickering crackle.
+                let env = std.f32.min(1.0, t / 0.10) * std.f32.exp(-t * 1.15)
+                lp1 += (n - lp1) * 0.035
+                lp2 += (lp1 - lp2) * 0.012
+                let roar = lp1 * 2.8 + lp2 * 1.8
+                let crackle = if rng.next_f32_unit() > 0.996 { n * 0.55 } else { 0.0 }
+                sample = (roar + crackle) * env * 0.68
+                pan = 0.12 * std.f32.sin(t * 4.5)
+            }
+            "blade_sweep" => {
+                // Crisp steel air-slice + singing blade harmonic.
+                let env = std.f32.min(1.0, t / 0.018) * std.f32.exp(-t * 5.8)
+                lp1 += (n - lp1) * (0.04 + 0.18 * (1.0 - u))
+                bp += (lp1 - bp) * 0.05
+                phase1 += std.f32.TAU * (820.0 - 290.0 * u) / sr
+                phase2 += std.f32.TAU * (1940.0 - 620.0 * u) / sr
+                sample = ((lp1 - bp) * 2.1 + std.f32.sin(phase1) * 0.24 + std.f32.sin(phase2) * 0.12) * env * 0.70
+                pan = -0.4 + 0.8 * u
+            }
+            "ground_crack" => {
+                // Seismic sub-bass impact + cascading stone shatter debris.
+                let boom_env = std.f32.exp(-t * 9.5)
+                phase1 += std.f32.TAU * (92.0 * std.f32.exp(-t * 6.0) + 34.0) / sr
+                let boom = std.f32.sin(phase1) * boom_env * 0.82
+                let rubble_env = std.f32.min(1.0, t / 0.015) * std.f32.exp(-t * 3.8)
+                lp1 += (n - lp1) * 0.22
+                lp2 += (lp1 - lp2) * 0.04
+                let crack = (lp1 - lp2) * 2.5 * rubble_env
+                sample = (boom + crack) * 0.78
+                pan = 0.2 * std.f32.sin(t * 15.0)
+            }
+            _ => {
+                let env = std.f32.exp(-t * 7.0)
+                lp1 += (n - lp1) * 0.1
+                sample = lp1 * env * 0.5
+            }
+        }
+        let l_gain = 0.5 * (1.0 - pan)
+        let r_gain = 0.5 * (1.0 + pan)
+        let idx = (start_frame + i) * 2
+        pcm[idx] += sample * l_gain * 1.414
+        pcm[idx + 1] += sample * r_gain * 1.414
+    }
+}
+
+priv struct LiveVfxRecordEvent {
+    spec: VfxRecordEvent
+    effect: world.VfxEffect3D
+    xform: world.VfxTransform3D
+    first: u64
+    end: u64
+    started: bool = false
+}
+
+priv fn fmt_record_report(r: VfxRecordReport, as_json: bool) -> (str, bool, u8) {
+    let code: u8 = if r.ok { 0 } else { 1 }
+    if as_json {
+        let encoded = std.json.encode(r)
+        let pretty = std.json.format_pretty(encoded) ?? encoded
+        return ("$pretty\n", r.ok, code)
+    }
+    let tag = if r.ok { "PASS" } else { "FAIL" }
+    ("[$tag] [${r.evidence}] VFX showcase: ${r.detail}\n", r.ok, code)
+}
+
+priv fn bounded_vfx_text(path: str, limit: u64) -> str needs { std.sys.Fs } fails { LabError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit) catch {
+        _ => fail LabError { detail: "cannot read regular file '$path' within $limit bytes" }
+    }
+    bytes.to_str() catch { _ => fail LabError { detail: "invalid UTF-8 in '$path'" } }
+}
+
+priv fn showcase_input(raw: str) -> str needs { std.sys.Fs } fails { LabError } {
+    let _ = myaku_mcp.canonicalize_within_root(".", raw) catch { _ => fail LabError { detail: "invalid workspace path '$raw'" } }
+    // Walk the original names as well so even a link within the workspace is refused.
+    let bytes = procgen.read_jailed_vfx_asset(".", raw, author.VFX_MAX_MANIFEST_BYTES) catch {
+        e => fail LabError { detail: "${e.path}: ${e.error}" }
+    }
+    std.text.from_utf8(bytes) catch { _ => fail LabError { detail: "invalid UTF-8 in '$raw'" } }
+}
+
+priv fn validate_showcase_plan(plan: VfxRecordPlan) fails { LabError } {
+    if plan.width < 64 || plan.width > 3840 || plan.height < 64 || plan.height > 2160
+        || plan.width % 2 != 0 || plan.height % 2 != 0 || plan.width.to_u64() * plan.height.to_u64() > 8_294_400 {
+        fail LabError { detail: "expected even dimensions from 64x64 through 3840x2160" }
+    }
+    if plan.ticks < 1 || plan.ticks > 3600 || plan.fps < 1 || plan.fps > 240 || plan.events.len() > 64 {
+        fail LabError { detail: "expected 1..3600 ticks, 1..240 fps and at most 64 events" }
+    }
+    for ev in plan.events {
+        if ev.tick >= plan.ticks { fail LabError { detail: "event tick ${ev.tick} outside ${plan.ticks} frames" } }
+    }
+}
+
+priv fn showcase_plan_timeline(plan: VfxRecordPlan, scene: author.Scene3D)
+    -> myaku_cam.CameraTimeline needs { std.sys.Fs } fails { LabError } {
+    if plan.fps != scene.tick_rate {
+        fail LabError { detail: "plan fps ${plan.fps} must match scene tick rate ${scene.tick_rate}" }
+    }
+    if plan.cam.is_empty() { return authored_timeline(scene, plan.ticks)? }
+    let raw = showcase_input(plan.cam)?
+    let script = std.json.decode<myaku_cam.CameraScript>(raw) catch { e => fail cam_fail(plan.cam, .ParseFailed { detail: "$e" }) }
+    let look = lab.showcase_presentation(scene)
+    script.inherit_lens(look.camera_fov_deg, look.camera_ortho_half_height)
+    let timeline = myaku_cam.CameraTimeline.from_script(move script) catch { e => fail cam_fail(plan.cam, e) }
+    if timeline.tick_rate_hz() != plan.fps { fail LabError { detail: "camera tick rate must match plan fps" } }
+    for shot in timeline.shots() {
+        if shot.is_2d() { fail LabError { detail: "expected a 3D shot for '${shot.name}'" } }
+    }
+    timeline
+}
+
+/// Internal entry point for the lab Metal showcase test harness.
+priv fn vfx_record_run(args: [str]) -> (str, bool, u8)
+    needs { platform.Native, draw.Gpu, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let opts = parse_vfx_record_options(args) catch {
+        UsageError { detail } => return ("VFX showcase capture harness: $detail\n", false, 2)
+    }
+    let plan_text = bounded_vfx_text(opts.plan, author.VFX_MAX_MANIFEST_BYTES) catch { e =>
+        return fmt_record_report(VfxRecordReport {
+            ok: false, evidence: "Observed", out_mp4: opts.out_mp4
+            frames: 0, fps: 0, width: 0, height: 0, events: 0, bound_batches: 0, detail: e.detail
+        }, opts.json)
+    }
+    let plan = std.json.decode<VfxRecordPlan>(plan_text) catch { e =>
+        return fmt_record_report(VfxRecordReport {
+            ok: false, evidence: "Structural", out_mp4: opts.out_mp4
+            frames: 0, fps: 0, width: 0, height: 0, events: 0, bound_batches: 0, detail: "invalid record plan: $e"
+        }, opts.json)
+    }
+    validate_showcase_plan(plan) catch { e =>
+        return fmt_record_report(VfxRecordReport {
+            ok: false, evidence: "Structural", out_mp4: opts.out_mp4
+            frames: 0, fps: plan.fps, width: plan.width, height: plan.height, events: plan.events.len(), bound_batches: 0
+            detail: e.detail
+        }, opts.json)
+    }
+    let lib = author.VfxLibrary.load(opts.dir) catch { e =>
+        return fmt_record_report(VfxRecordReport {
+            ok: false, evidence: "Structural", out_mp4: opts.out_mp4
+            frames: 0, fps: plan.fps, width: plan.width, height: plan.height, events: plan.events.len(), bound_batches: 0
+            detail: "${e.path}: ${e.error}"
+        }, opts.json)
+    }
+    let scene_json = showcase_input(plan.scene) catch { e =>
+        return fmt_record_report(VfxRecordReport {
+            ok: false, evidence: "Observed", out_mp4: opts.out_mp4
+            frames: 0, fps: plan.fps, width: plan.width, height: plan.height, events: plan.events.len(), bound_batches: 0
+            detail: e.detail
+        }, opts.json)
+    }
+    let project = scene_project(".", scene_json) catch { e =>
+        return fmt_record_report(VfxRecordReport {
+            ok: false, evidence: "Observed", out_mp4: opts.out_mp4
+            frames: 0, fps: plan.fps, width: plan.width, height: plan.height, events: plan.events.len(), bound_batches: 0
+            detail: e.detail
+        }, opts.json)
+    }
+    let timeline = showcase_plan_timeline(plan, project.scene) catch { e =>
+        return fmt_record_report(VfxRecordReport {
+            ok: false, evidence: "Structural", out_mp4: opts.out_mp4
+            frames: 0, fps: plan.fps, width: plan.width, height: plan.height, events: plan.events.len(), bound_batches: 0
+            detail: e.detail
+        }, opts.json)
+    }
+    let glb = hero_model(project) catch { e =>
+        return fmt_record_report(VfxRecordReport {
+            ok: false, evidence: "Observed", out_mp4: opts.out_mp4
+            frames: 0, fps: plan.fps, width: plan.width, height: plan.height, events: plan.events.len(), bound_batches: 0
+            detail: e.detail
+        }, opts.json)
+    }
+    let staged = stage_scene(project, glb) catch { e =>
+        return fmt_record_report(VfxRecordReport {
+            ok: false, evidence: "Observed", out_mp4: opts.out_mp4
+            frames: 0, fps: plan.fps, width: plan.width, height: plan.height, events: plan.events.len(), bound_batches: 0
+            detail: e.detail
+        }, opts.json)
+    }
+    let names = followed_entities(timeline)
+    let scratch = make_scratch_dir("/tmp") catch { e =>
+        return fmt_record_report(VfxRecordReport {
+            ok: false, evidence: "Observed", out_mp4: opts.out_mp4
+            frames: 0, fps: plan.fps, width: plan.width, height: plan.height, events: plan.events.len(), bound_batches: 0
+            detail: "cannot create scratch dir: $e"
+        }, opts.json)
+    }
+    defer {
+        std.sys.Fs.remove_tree(scratch) catch { _ => std.sys.Stdio.eprintln("myaku: cannot remove $scratch") }
+    }
+    let bound_batches: u64 = 0
+    let emitted_lights: u64 = 0
+    let manifest = core.GameManifest.slice0_defaults()
+    let render_res = try with_gpu_6(clip_window(), manifest) { g =>
+        let stage = Showcase10Stage.new(g, plan.width, plan.height, staged, blank_glyphs())?
+        defer stage.renderer.destroy()
+        defer wait_idle(g.dev)
+
+        let vfx_batches: Vec<world.VfxBatch> = []
+        let live_events: Vec<LiveVfxRecordEvent> = []
+        for ev in plan.events {
+            let at_v = if ev.at.len() >= 3 { math.Vec3.new(ev.at[0], ev.at[1], ev.at[2]) } else { math.Vec3.new(0.0, 1.0, 0.0) }
+            let play = author.VfxPlay {
+                preset: ev.preset.clone()
+                look: ev.look.clone()
+                at: [at_v.x, at_v.y, at_v.z]
+                seed: ev.seed
+                scale: ev.scale
+                intensity: ev.intensity
+            }
+            let assets = procgen.prepare_vfx(lib, play, opts.dir, plan.fps) catch {
+                e => fail LabError { detail: "prepare_vfx '${ev.preset}': ${e.path}: ${e.error}" }
+            }
+            let first = assets.effect.append_batches(mut vfx_batches)
+            let end = vfx_batches.len()
+            procgen.bind_vfx_assets(mut stage.renderer, assets.textures, mut vfx_batches[first..end]) catch {
+                e => fail gpu_fail("bind VFX assets for ${ev.preset}", e)
+            }
+            let xf = vfx_euler_xform(at_v, ev.pitch_deg, ev.yaw_deg, ev.roll_deg)
+            live_events.push(LiveVfxRecordEvent {
+                spec: ev.clone()
+                effect: move assets.effect
+                xform: xf
+                first
+                end
+            })
+        }
+        bound_batches = vfx_batches.len()
+
+        let vfx_lights = Vec.with_capacity<world.VfxImpactLight>(32)
+        for tick in 0..plan.ticks {
+            vfx_lights.clear()
+            while staged.demo.tick < tick { staged.demo.step() }
+            let camera = cinematic_camera(film(timeline, tick, followed_positions(staged.demo, names)), plan.width, plan.height)
+            let f = stage.frame(staged.demo, camera, .None)
+            let view = draw.vfx_view_3d(f.desc.camera)
+            for le in mut live_events {
+                if tick < le.spec.tick {
+                    for bi in le.first..le.end { vfx_batches[bi].vertex_count = .Some(0) }
+                    continue
+                }
+                let xf = le.xform
+                let seed = le.spec.seed
+                if !le.started {
+                    le.effect.restart_xform(xf, seed)
+                    if le.spec.blade_sweep {
+                        let (hilt, tip) = vfx_blade_endpoints(le.spec, xf, 0)
+                        le.effect.push_blade_edge(hilt, tip)
+                    }
+                    le.started = true
+                } else if !le.effect.finished() {
+                    le.effect.step_xform(xf)
+                    if le.spec.blade_sweep {
+                        let elapsed = tick - le.spec.tick
+                        if elapsed <= le.spec.blade_ticks {
+                            let (hilt, tip) = vfx_blade_endpoints(le.spec, xf, elapsed)
+                            le.effect.push_blade_edge(hilt, tip)
+                        }
+                    }
+                }
+                let _ = le.effect.write_batches(view, le.first, mut vfx_batches)
+                let _ = le.effect.write_lights(mut vfx_lights)
+            }
+            emitted_lights += vfx_lights.len()
+            std.mem.swap(mut vfx_batches, mut f.desc.vfx_batches)
+            std.mem.swap(mut vfx_lights, mut f.desc.vfx_lights)
+            let shot = try stage.renderer.capture_frame(f.desc, f.items, f.skinned, f.joints, f.additive, f.alpha, draw.Batch2D.new(), [])
+            std.mem.swap(mut vfx_lights, mut f.desc.vfx_lights)
+            std.mem.swap(mut vfx_batches, mut f.desc.vfx_batches)
+            let cap = match shot {
+                .Ok(s) => s
+                .Err(e) => fail gpu_fail("vfx record capture tick $tick", e)
+            }
+            let (_, nonfinite) = scan_halves(cap.hdr_rgba16f)
+            if nonfinite { fail LabError { detail: "non-finite HDR light at tick $tick" } }
+            let frame_idx = "$tick"
+            while frame_idx.len() < 5 { frame_idx = "0$frame_idx" }
+            let png = lab.encode_rgba_png(cap.width, cap.height, cap.rgba8)
+            save_binary(std.path.join(scratch, "frame_$frame_idx.png"), png)?
+        }
+    }
+    if render_res is .Err(e) {
+        return fmt_record_report(VfxRecordReport {
+            ok: false, evidence: "Observed", out_mp4: opts.out_mp4
+            frames: 0, fps: plan.fps, width: plan.width, height: plan.height, events: plan.events.len(), bound_batches, emitted_lights
+            detail: e.detail
+        }, opts.json)
+    }
+
+    let bed = if !plan.audio_bed.is_empty() { plan.audio_bed.clone() } else { staged.demo.presentation.audio_bed.clone() }
+    let base_clip = lab.showcase_audio(bed, plan.ticks, plan.fps, [], staged.demo.footsteps, SIM_SEED)
+    let mixed = base_clip.samples.clone()
+    for ev in plan.events {
+        mix_vfx_event_sfx(mut mixed, base_clip.sample_rate, plan.fps, ev)
+    }
+    let peak = 0.0f32
+    for s in mut mixed {
+        s = s / std.f32.sqrt(1.0 + 0.85 * s * s)
+        peak = std.f32.max(peak, s.abs())
+    }
+    let final_audio = myaku_audio.PcmClip {
+        sample_rate: base_clip.sample_rate, channels: base_clip.channels, samples: move mixed, peak
+    }
+    let wav = std.path.join(scratch, "sound.wav")
+    let mux = try {
+        lab.write_clip_wav(wav, final_audio)?
+        lab.mux_clip_mp4(std.path.join(scratch, "frame_%05d.png"), plan.fps, wav, opts.out_mp4, plan.ticks)?
+    } catch { e => {
+        return fmt_record_report(VfxRecordReport {
+            ok: false, evidence: "Observed", out_mp4: opts.out_mp4
+            frames: plan.ticks, fps: plan.fps, width: plan.width, height: plan.height, events: plan.events.len(), bound_batches, emitted_lights
+            detail: "mux failed: $e"
+        }, opts.json)
+    } }
+    fmt_record_report(VfxRecordReport {
+        ok: true, evidence: "Observed", out_mp4: opts.out_mp4
+        frames: plan.ticks, fps: plan.fps, width: plan.width, height: plan.height, events: plan.events.len(), bound_batches, emitted_lights
+        detail: "wrote ${plan.ticks} Metal frames (${plan.width}x${plan.height} @ ${plan.fps} fps, $bound_batches bound batches, ${mux.probe.video_codec}+${mux.probe.audio_codec}, sync=${fixed4(mux.sync_error_s)}s)"
+    }, opts.json)
 }

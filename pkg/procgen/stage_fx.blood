@@ -32,6 +32,8 @@ priv struct RunningEffect {
 
 pub struct StagePlayer {
     priv effects: Vec<RunningEffect> = []
+    priv textures: Vec<VfxLayerTextures> = []
+    priv binding: VfxBinding = VfxBinding {}
     priv tick: u64 = 0
     pub batches: Vec<world.VfxBatch> = []
 }
@@ -40,12 +42,43 @@ pub fn Stage.player(stage: Stage, tick_rate: u32) -> StagePlayer fails { StageEr
     let p = StagePlayer {}
     for e in stage.effects {
         let lib = author.VfxLibrary { recipes: [e.recipe.clone()], looks: [e.look.clone()], sets: [] }
-        let fx = lib.play(e.request, tick_rate) catch { _ => fail .InvalidEffect }
+        let data = prepare_vfx_procedural(lib, e.request, tick_rate) catch { _ => fail .InvalidEffect }
+        for t in data.textures { p.textures.push(t.clone()) }
+        let fx = move data.effect
         let a = e.request.at
         let first = fx.append_batches(mut p.batches)
         p.effects.push(RunningEffect { fx: move fx, origin: math.Vec3.new(a[0], a[1], a[2]), seed: e.request.seed, birth_tick: e.birth_tick, first, end: p.batches.len() })
     }
     p
+}
+
+priv struct VfxBinding {
+    mark: Option<draw.UploadMark> = .None
+    handles: Vec<draw.TextureHandle> = []
+}
+
+// Reuse only live slots from this renderer. Never release later uploads owned by another player.
+priv fn VfxBinding.bind(mut binding: VfxBinding, mut r: draw.PbrRenderer3D, textures: [VfxLayerTextures], mut batches: [world.VfxBatch])
+    needs { draw.Gpu } fails { draw.GpuError } {
+    if textures.len() != batches.len() { fail .TextureCreationFailed }
+    if binding.mark is .Some(first) {
+        let live = for i in 0..binding.handles.len() {
+            if r.vfx_texture_handle(first.textures + i) != .Some(binding.handles[i]) { break false }
+        } else { true }
+        if live { return }
+    }
+    let mark = r.mark_uploads()
+    bind_vfx_assets(mut r, textures, mut batches)?
+    binding.mark = .Some(mark)
+    binding.handles.clear()
+    for i in mark.textures..r.mark_uploads().textures {
+        if r.vfx_texture_handle(i) is .Some(h) { binding.handles.push(h) }
+    }
+}
+
+/// Uploads prepared procedural textures and HDR gradient LUTs onto `r` and binds them to `p.batches`.
+pub fn StagePlayer.bind_textures(mut p: StagePlayer, mut r: draw.PbrRenderer3D) needs { draw.Gpu } fails { draw.GpuError } {
+    p.binding.bind(mut r, p.textures, mut p.batches)?
 }
 
 /// Advance once per elapsed tick even when several display frames share a tick.
@@ -153,49 +186,215 @@ pub fn VfxGridLayout.solo_camera(g: VfxGridLayout) -> draw.Camera3D {
 /// One cell request for the scratch-stage orthographic VFX grid composer.
 pub struct VfxGridVariant {
     pub label: str
-    pub effect: StageEffect
+    /// Unused for a prebaked cell, which may contain any number of independent spawns.
+    pub effect: StageEffect = StageEffect {
+        request: author.VfxPlay { preset: "" }
+        recipe: author.VfxRecipe { id: "", look: "", layers: [] }
+        look: author.VfxLook { id: "", slots: Map.new() }
+    }
     pub tick: u64
     pub tick_rate: u32 = 60
-}
-
-priv struct GridEntry {
-    fx: world.VfxEffect3D
-    origin: math.Vec3
-    tick: u64
-    first: u64
-    end: u64
+    pub prebaked_batches: Vec<world.VfxBatch> = []
+    pub prebaked_textures: Vec<VfxLayerTextures> = []
+    pub prebaked_origin: [f32; 3] = [0.0, 0.0, 0.0]
+    /// Some also represents a deliberately empty snapshot (no resolved sockets).
+    pub prebaked_sim_hash: Option<u64> = .None
 }
 
 /// Multi-variant scratch-stage player that compiles `1..=9` effects into one flat `VfxBatch` list
 /// without touching `GeneratedState` or its 8-effect cap.
 pub struct VfxGridPlayer {
     pub layout: VfxGridLayout
-    priv entries: Vec<GridEntry> = []
+    pub cell_sim_hashes: Vec<u64> = []
+    priv cell_starts: Vec<u64> = []
+    priv textures: Vec<VfxLayerTextures> = []
+    priv binding: VfxBinding = VfxBinding {}
     pub batches: Vec<world.VfxBatch> = []
+}
+
+priv fn lerp_vfx_vertex(a: world.VfxVertex, b: world.VfxVertex, t: f32) -> world.VfxVertex {
+    let u = 1.0 - t
+    world.VfxVertex {
+        position: math.Vec3.new(
+            a.position.x * u + b.position.x * t
+            a.position.y * u + b.position.y * t
+            a.position.z * u + b.position.z * t
+        )
+        normal: math.Vec3.new(
+            a.normal.x * u + b.normal.x * t
+            a.normal.y * u + b.normal.y * t
+            a.normal.z * u + b.normal.z * t
+        )
+        uv: [a.uv[0] * u + b.uv[0] * t, a.uv[1] * u + b.uv[1] * t]
+        tangent: [
+            a.tangent[0] * u + b.tangent[0] * t
+            a.tangent[1] * u + b.tangent[1] * t
+            a.tangent[2] * u + b.tangent[2] * t
+            a.tangent[3] * u + b.tangent[3] * t
+        ]
+        color: [
+            a.color[0] * u + b.color[0] * t
+            a.color[1] * u + b.color[1] * t
+            a.color[2] * u + b.color[2] * t
+            a.color[3] * u + b.color[3] * t
+        ]
+    }
+}
+
+priv fn clip_poly_plane(poly: [world.VfxVertex], axis_y: bool, keep_ge: bool, bound: f32) -> Vec<world.VfxVertex> {
+    let n = poly.len()
+    if n == 0 { return [] }
+    let out = Vec.with_capacity<world.VfxVertex>(n + 1)
+    for i in 0..n {
+        let a = poly[if i == 0 { n - 1 } else { i - 1 }]
+        let b = poly[i]
+        let av = if axis_y { a.position.y } else { a.position.x }
+        let bv = if axis_y { b.position.y } else { b.position.x }
+        let a_in = if keep_ge { av >= bound } else { av <= bound }
+        let b_in = if keep_ge { bv >= bound } else { bv <= bound }
+        if a_in && b_in {
+            out.push(b)
+        } else if a_in && !b_in {
+            let denom = bv - av
+            let t = if denom.abs() > 1e-8 { std.num.clamp((bound - av) / denom, 0.0, 1.0) } else { 0.0 }
+            let mid = lerp_vfx_vertex(a, b, t)
+            if axis_y { mid.position.y = bound } else { mid.position.x = bound }
+            out.push(mid)
+        } else if !a_in && b_in {
+            let denom = bv - av
+            let t = if denom.abs() > 1e-8 { std.num.clamp((bound - av) / denom, 0.0, 1.0) } else { 0.0 }
+            let mid = lerp_vfx_vertex(a, b, t)
+            if axis_y { mid.position.y = bound } else { mid.position.x = bound }
+            out.push(mid)
+            out.push(b)
+        }
+    }
+    out
+}
+
+// Reserve the vertex shader's maximum displacement as well as a half-pixel border.
+// Multi-cell grids clip triangles cleanly against the cell guard rectangle via Sutherland-Hodgman
+// so UV interpolation and in-cell pixel coverage match solo rendering with zero neighbor bleed.
+priv fn place_grid_batch(mut batch: world.VfxBatch, delta: math.Vec3, center: math.Vec3, layout: VfxGridLayout)
+    fails { StageError } {
+    let m = batch.material
+    let border = layout.cell_half_world * (1.0 - 1.0 / layout.cell_px.to_f32())
+    let count = batch.count()
+    for i in 0..count {
+        let p = batch.vertices[i].position.add(delta)
+        if !p.is_finite() { fail .InvalidEffect }
+        batch.vertices[i].position = p
+    }
+    if layout.count <= 1 || count == 0 { return }
+    let extent = m.normal_offset.abs() + m.displace_amp.abs()
+    let max_pad_x = 0.0f32
+    let max_pad_y = 0.0f32
+    for i in 0..count {
+        let v = batch.vertices[i]
+        let px = extent * v.normal.x.abs() + m.tangent_offset.abs() * v.tangent[0].abs()
+        let py = extent * v.normal.y.abs() + m.tangent_offset.abs() * v.tangent[1].abs()
+        if px > max_pad_x { max_pad_x = px }
+        if py > max_pad_y { max_pad_y = py }
+    }
+    let half_x = border - max_pad_x
+    let half_y = border - max_pad_y
+    if !(half_x > 0.0 && half_y > 0.0) { fail .InvalidEffect }
+    let min_x = center.x - half_x
+    let max_x = center.x + half_x
+    let min_y = center.y - half_y
+    let max_y = center.y + half_y
+    let clipped = Vec.with_capacity<world.VfxVertex>(count)
+    let tri_count = count / 3
+    for ti in 0..tri_count {
+        let v0 = batch.vertices[ti * 3]
+        let v1 = batch.vertices[ti * 3 + 1]
+        let v2 = batch.vertices[ti * 3 + 2]
+        let all_in = v0.position.x >= min_x && v0.position.x <= max_x && v0.position.y >= min_y && v0.position.y <= max_y
+            && v1.position.x >= min_x && v1.position.x <= max_x && v1.position.y >= min_y && v1.position.y <= max_y
+            && v2.position.x >= min_x && v2.position.x <= max_x && v2.position.y >= min_y && v2.position.y <= max_y
+        if all_in {
+            clipped.push(v0)
+            clipped.push(v1)
+            clipped.push(v2)
+            continue
+        }
+        let poly = clip_poly_plane([v0, v1, v2], false, true, min_x)
+        poly = clip_poly_plane(poly, false, false, max_x)
+        poly = clip_poly_plane(poly, true, true, min_y)
+        poly = clip_poly_plane(poly, true, false, max_y)
+        if poly.len() >= 3 {
+            for k in 1..(poly.len() - 1) {
+                clipped.push(poly[0])
+                clipped.push(poly[k])
+                clipped.push(poly[k + 1])
+            }
+        }
+    }
+    let out_count = clipped.len()
+    batch.vertices = move clipped
+    batch.vertex_count = .Some(out_count)
 }
 
 pub fn VfxGridPlayer.build(variants: [VfxGridVariant], cell_px: u32 = 256, cell_half_world: f32 = VFX_GRID_CELL_HALF_WORLD)
     -> VfxGridPlayer fails { StageError } {
     let layout = compute_vfx_grid_layout(variants.len().to_u32(), cell_px, cell_half_world)?
     let player = VfxGridPlayer { layout }
-    let cam = layout.camera()
-    let view = draw.vfx_view_3d(cam)
+    let view = draw.vfx_view_3d(layout.solo_camera())
     for i in 0..variants.len() {
         let v = variants[i]
         let center = layout.cell_center(i.to_u32())
-        let req = v.effect.request.clone()
-        req.at = [center.x, center.y, center.z]
-        let lib = author.VfxLibrary { recipes: [v.effect.recipe.clone()], looks: [v.effect.look.clone()], sets: [] }
-        let fx = lib.play(req, std.num.max(1u32, v.tick_rate)) catch { _ => fail .InvalidEffect }
-        for _ in 0..v.tick {
-            if fx.finished() { break }
-            fx.step(center)
+        let first = player.batches.len()
+        player.cell_starts.push(first)
+        let at = v.prebaked_origin
+        let origin = math.Vec3.new(at[0], at[1], at[2])
+        if !v.prebaked_batches.is_empty() || v.prebaked_sim_hash.is_some() {
+            if !v.prebaked_textures.is_empty() && v.prebaked_textures.len() != v.prebaked_batches.len() { fail .InvalidEffect }
+            for j in 0..v.prebaked_batches.len() {
+                player.batches.push(v.prebaked_batches[j].clone())
+                player.textures.push(v.prebaked_textures.get_cloned(j) ?? VfxLayerTextures {})
+            }
+            player.cell_sim_hashes.push(v.prebaked_sim_hash ?? 0)
+        } else {
+            // Cell placement is presentation only. Simulate in the request's own frame
+            // so world-space noise, state hashes and particle histories repeat exactly.
+            let req = v.effect.request
+            let lib = author.VfxLibrary { recipes: [v.effect.recipe.clone()], looks: [v.effect.look.clone()], sets: [] }
+            let data = prepare_vfx_procedural(lib, req, std.num.max(1u32, v.tick_rate)) catch { _ => fail .InvalidEffect }
+            for t in data.textures { player.textures.push(t.clone()) }
+            let fx = move data.effect
+            origin = math.Vec3.new(req.at[0], req.at[1], req.at[2])
+            for _ in 0..v.tick {
+                if fx.finished() { break }
+                fx.step(origin)
+            }
+            let _ = fx.append_batches(mut player.batches)
+            let _ = fx.write_batches(view, first, mut player.batches)
+            player.cell_sim_hashes.push(fx.state_hash())
         }
-        let first = fx.append_batches(mut player.batches)
-        let _ = fx.write_batches(view, first, mut player.batches)
-        player.entries.push(GridEntry { fx: move fx, origin: center, tick: v.tick, first, end: player.batches.len() })
+        for j in first..player.batches.len() {
+            place_grid_batch(mut player.batches[j], center.sub(origin), center, layout)?
+        }
     }
     player
+}
+
+/// Hand the exact batches whose state was hashed to a render port without replaying them.
+pub fn VfxGridPlayer.freeze_cells(player: VfxGridPlayer, mut variants: [VfxGridVariant]) fails { StageError } {
+    if variants.len() != player.cell_starts.len() { fail .InvalidEffect }
+    for i in 0..variants.len() {
+        let a = player.cell_starts[i]
+        let b = player.cell_starts.get_cloned(i + 1) ?? player.batches.len()
+        let center = player.layout.cell_center(i.to_u32())
+        variants[i].prebaked_origin = [center.x, center.y, center.z]
+        variants[i].prebaked_batches = player.batches.slice(a, b)
+        variants[i].prebaked_textures = player.textures.slice(a, b)
+        variants[i].prebaked_sim_hash = .Some(player.cell_sim_hashes[i])
+    }
+}
+
+/// Uploads prepared procedural textures and HDR gradient LUTs onto `r` and binds them to `p.batches`.
+pub fn VfxGridPlayer.bind_textures(mut p: VfxGridPlayer, mut r: draw.PbrRenderer3D) needs { draw.Gpu } fails { draw.GpuError } {
+    p.binding.bind(mut r, p.textures, mut p.batches)?
 }
 
 /// Extracts one square cell crop from an RGBA8 capture (`total_w * total_h * 4`).
