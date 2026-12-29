@@ -141,18 +141,7 @@ float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
         if (coat > 0.0)
             coat_light = direct_light(geom, view, sun_dir_and_intensity.xyz, 0.04, 0.0, coat_rough, 0.0, 1.0)
                 * sun_rad * sun_vis;
-        if ((flags & 8u) != 0u) {
-            for (uint i = 0; i < min(6u, lamp_count); ++i) {
-                float3 l;
-                float falloff = lamp_falloff(i, v.world_pos, geom, dx, dy, rotation, l);
-                float lnl = dot(n, l);
-                float lramp = 0.60 * smoothstep(0.08, 0.16, lnl) + 0.40 * smoothstep(0.50, 0.58, lnl);
-                direct += diffuse * lramp * lamp_color_intensity[i].rgb * max(lamp_color_intensity[i].w, 0.0) * falloff / PI;
-                if (coat > 0.0)
-                    coat_light += direct_light(geom, view, l, 0.04, 0.0, coat_rough, 0.0, 1.0)
-                        * lamp_color_intensity[i].rgb * lamp_color_intensity[i].w * falloff;
-            }
-        }
+
         ambient = diffuse_light * diffuse * bounce * lerp(0.78, 1.0, band1) + env * f * spec_ao * lerp(0.16, 0.60, metallic);
     } else {
         direct = direct_light(n, view, sun_dir_and_intensity.xyz, f0, diffuse, roughness, energy, compensation)
@@ -162,22 +151,34 @@ float4 fs_main(Varyings v, bool is_front_face : SV_IsFrontFace) : SV_Target0 {
         if (coat > 0.0)
             coat_light = direct_light(geom, view, sun_dir_and_intensity.xyz, 0.04, 0.0, coat_rough, 0.0, 1.0)
                 * sun_color.rgb * sun_dir_and_intensity.w * sun_vis;
-        if ((flags & 8u) != 0u) {
-            for (uint i = 0; i < min(6u, lamp_count); ++i) {
-                float3 l;
-                float falloff = lamp_falloff(i, v.world_pos, geom, dx, dy, rotation, l);
-                direct += direct_light(n, view, l, f0, diffuse, roughness, energy, compensation)
-                    * lamp_color_intensity[i].rgb * lamp_color_intensity[i].w * falloff;
-                if (coat > 0.0)
-                    coat_light += direct_light(geom, view, l, 0.04, 0.0, coat_rough, 0.0, 1.0)
-                        * lamp_color_intensity[i].rgb * lamp_color_intensity[i].w * falloff;
-            }
-        }
+
         if ((flags & 16u) != 0u) {
             ambient = diffuse_light * eon(diffuse,roughness,nv,0,0,true) * (1-energy) * bounce
                     + (env * single + diffuse_light * max(0,energy-single)) * spec_ao;
         } else {
             ambient = diffuse_light * diffuse * bounce + lerp(0.25 * metallic, 1.0, cover.x) * env * f * spec_ao;
+        }
+    }
+    if ((flags & 8u) != 0u) {
+        for (uint i = 0; i < min(6u, lamp_count); ++i) {
+            float3 l;
+            float falloff = lamp_falloff(i, v.world_pos, geom, dx, dy, rotation, l);
+            float3 lamp = lamp_color_intensity[i].rgb * lamp_color_intensity[i].w * falloff;
+            float3 base_light;
+            if (toon) {
+                float lnl = dot(n, l);
+                float lramp = 0.60 * smoothstep(0.08, 0.16, lnl) + 0.40 * smoothstep(0.50, 0.58, lnl);
+                base_light = diffuse * lramp * max(lamp, 0.0) / PI;
+            } else {
+                base_light = direct_light(n, view, l, f0, diffuse, roughness, energy, compensation) * lamp;
+            }
+            float3 coat_lamp = 0.0;
+            if (coat > 0.0)
+                coat_lamp = direct_light(geom, view, l, 0.04, 0.0, coat_rough, 0.0, 1.0) * lamp;
+            // A narrow specular lobe can amplify even bounded incident light.
+            float scale = lamp_scale(i, base_light + coat * coat_lamp);
+            direct += base_light * scale;
+            coat_light += coat_lamp * scale;
         }
     }
     ambient *= art_shadow_multiplier(nl_sun, sun_vis);

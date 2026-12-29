@@ -124,28 +124,21 @@ float4 fs_main(float4 pos : SV_Position, float2 raw : TEXCOORD0, float4 color : 
         float2 q = uv * erode.w + animation.xy;
         noise_mul = noise2(q) * 0.7 + noise2(q * 2.13 + 7.3) * 0.3;
     }
-    float n = texel.a * noise_mul;
-    float intensity = n;
+    bool by_rgb = enabled(GRADIENT_BY_RGB);
+    float intensity = (by_rgb ? max(texel.r, max(texel.g, texel.b)) : texel.a) * noise_mul;
     if (enabled(POSTERIZE)) {
         float levels = max(2.0, floor(burn.w)) - 1.0;
         intensity = round(intensity * levels) / levels;
     }
-    if (enabled(GRADIENT_BY_RGB)) {
-        float mask_in = max(texel.r, max(texel.g, texel.b)) * noise_mul;
-        if (enabled(POSTERIZE)) {
-            float levels = max(2.0, floor(burn.w)) - 1.0;
-            mask_in = round(mask_in * levels) / levels;
-        }
-        float4 ramp = gradient_lut.SampleLevel(gradient_samp, float2(saturate(mask_in), 0.5), 0);
-        alpha *= ramp.a;
+    if (by_rgb) {
+        float4 ramp = gradient_lut.SampleLevel(gradient_samp, float2(saturate(intensity), 0.5), 0);
+        alpha *= texel.a * ramp.a;
     }
     if (enabled(ERODE)) {
         float w = max(erode.y, 1e-5), t = erode.x;
         float keep = smoothstep(t, t + w, intensity);
         alpha *= keep;
-    } else if (enabled(GRADIENT_BY_RGB)) {
-        alpha *= texel.a;
-    } else {
+    } else if (!by_rgb) {
         alpha *= intensity;
     }
     float contributing = alpha > 1e-4 ? 1.0 : 0.0;

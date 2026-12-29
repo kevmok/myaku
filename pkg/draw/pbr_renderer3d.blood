@@ -14,6 +14,8 @@ pub struct LocalLight3D {
     pub casts_shadow: bool = false
     pub priority: i32 = 1
     pub occurrence_id: u64 = 0
+    /// Per-fragment linear radiance limit for transient impacts. Zero leaves the lamp unchanged.
+    pub peak_radiance: f32 = 0.0
 }
 
 pub struct PbrItem3D {
@@ -148,6 +150,7 @@ priv struct PbrPrograms {
     wind_cutout: SidedPipelines
     terrain: DepthPipelines
     water: PipelineHandle
+    water_depth: DepthPipelines
     sky_image: PipelineHandle
     sky_view: PipelineHandle
     morph: PipelineHandle
@@ -166,7 +169,7 @@ priv fn PbrPrograms.release(p: PbrPrograms, dev: DeviceHandle) needs { Gpu } {
     if p.masked_ids is .Some(v) { release_variants(v, dev) }
     if p.wind_ids is .Some(v) { release_sides(v, dev) }
     for pair in [p.instances, p.instance_depth, p.instance_cutout, p.wind, p.wind_depth, p.wind_cutout] { release_sides(pair, dev) }
-    for pair in [p.hull, p.hull_dqs, p.terrain] { release_depth_pipelines(pair, dev) }
+    for pair in [p.hull, p.hull_dqs, p.terrain, p.water_depth] { release_depth_pipelines(pair, dev) }
     for pipe in [p.sky, p.ssao, p.blur, p.sky_view, p.morph, p.water, p.sky_image] { Gpu.release_pipeline(dev, pipe) }
 }
 
@@ -196,6 +199,7 @@ priv struct PreparedPbrDraw {
     dqs: bool
     distance: f32
     wind: bool = false
+    bend_mask: u32 = 0
     // Face threshold, mirror, softness and ILM presence. Negative selects ordinary shading.
     face: [f32; 4] = [-1.0, 0.0, 0.0, 0.0]
 }
@@ -397,6 +401,8 @@ priv fn pbr_programs(dev: DeviceHandle, mut tracker: PsoCacheTracker, base: Cook
     errdefer release_depth_pipelines(terrain, dev)
     let water = water_pipeline(dev, mut tracker, outdoor)?
     errdefer Gpu.release_pipeline(dev, water)
+    let water_depth = water_depth_pipeline(dev, mut tracker, outdoor, depth_fs)?
+    errdefer release_depth_pipelines(water_depth, dev)
     let image_fs = stage_from(dev, outdoor, SKY_IMAGE_FS)?
     defer Gpu.release_shader(dev, image_fs)
     let sky_image = sky_pipeline(dev, mut tracker, vs, image_fs, SKY_IMAGE_FS)?
@@ -416,7 +422,7 @@ priv fn pbr_programs(dev: DeviceHandle, mut tracker: PsoCacheTracker, base: Cook
     let sky = sky_pipeline(dev, mut tracker, vs, fs, SKY_FS)?
     PbrPrograms {
         depth, cutout, opaque, alpha, ids, masked_ids, sky, ssao, blur, contact, instances, instance_depth, sky_view, morph, hull, hull_dqs
-        instance_cutout, wind, wind_depth, wind_cutout, wind_ids, terrain, water, sky_image
+        instance_cutout, wind, wind_depth, wind_cutout, wind_ids, terrain, water, water_depth, sky_image
     }
 }
 
@@ -610,6 +616,7 @@ priv fn enqueue_pbr(mut r: PbrRenderer3D, item: PbrItem3D, mesh: UploadedMesh, p
         + (if item.cast_shadow { 1 } else { 0 })
     let key = draw_key(0, pipeline, item.material_index, item.mesh_index, std.num.clamp(std.f32.sqrt(distance)*256.0, 0.0, 65535.0).to_u32())
     let draw = PreparedPbrDraw { key, mesh, item: item.clone(), mvp: columns(vp.mul(item.model)), palette, dqs, distance, wind }
+    if wind { draw.bend_mask = wind_mask(r.wind, world_center) }
     if mesh.can_cull && palette.is_none() {
         let reach = if wind { wind_caster_reach(r.wind,item.wind_sway) } else { 0.0f32 }
         draw.bounds = draw_bounds(world_center,mesh.half_extent,item.model,reach)
@@ -724,6 +731,7 @@ priv fn position_draws(mut r: PbrRenderer3D, cmd: CmdHandle, pass: RenderPassHan
         if span.count == 0 { continue }
         let mat = r.materials[d.item.material_index]
         let cutout = mat.uniform.alpha_mode == 1 || coverage_fading(d.item.coverage)
+        if d.wind { r.wind.bend_mask = d.bend_mask }
         if ids && d.wind && r.programs.wind_ids is .Some(pipes) {
             bind_batch(mut r, cmd, pass, d, pipes, mat.double_sided, .None, span)
             bind_cutout(r, cmd, pass, mat, d.item, true)
@@ -799,66 +807,50 @@ priv fn light_score(color: [f32; 3], intensity: f32, range: f32) -> f32 {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn light_outranks(p_a: i32, s_a: f32, id_a: u64, p_b: i32, s_b: f32, id_b: u64) -> bool {
+priv fn light_outranks(p_a: i64, s_a: f32, id_a: u64, p_b: i64, s_b: f32, id_b: u64) -> bool {
     if p_a != p_b { return p_a > p_b }
     if s_a != s_b { return s_a > s_b }
     id_a < id_b
 }
 
-/// Deterministic zero-alloc merge of authored local lights and transient VFX impact lights into
-/// 6 PBR local-light slots, ordered by `(priority desc, luminance * range^2 desc, occurrence_id asc)`.
-/// Transient lights always have `casts_shadow = false`.
+/// Preserve shadow casters and explicitly prioritized scene lights under a burst of impacts.
+/// Within each priority, rank by luminance * range², then stable occurrence ID.
 @budget(max_heap_allocs: 0)
 pub fn merge_top6_lights(authored: [LocalLight3D], transient: [world.VfxImpactLight],
-    mut out: [LocalLight3D; 6]) -> u64 {
+    mut out: [LocalLight3D; 6], reduce_flash: bool = false) -> u64 {
     let scores = [0.0f32; 6]
+    let ranks = [0i64; 6]
     let count: u64 = 0
-    for i in 0..authored.len() {
-        let cand = authored[i]
+    for i in 0..(authored.len() + transient.len()) {
+        let scene = i < authored.len()
+        let cand = if scene { authored[i] } else {
+            let t = transient[i - authored.len()]
+            LocalLight3D { pos: t.pos, color: t.color, intensity: t.intensity, range: t.range,
+                priority: t.priority, occurrence_id: t.occurrence_id }
+        }
+        if !scene {
+            if !cand.pos.is_finite() || light_score(cand.color, cand.intensity, cand.range) <= 0.0 { continue }
+            if reduce_flash { cand.peak_radiance = world.VFX_REDUCED_PEAK }
+        }
+        // An authored lamp wins a priority tie. Reserve the shadow slot even at default priority.
+        let rank = if scene && cand.casts_shadow { std.i64.MAX }
+            else { cand.priority.to_i64() * 2 + (if scene { 1 } else { 0 }) }
         let score = light_score(cand.color, cand.intensity, cand.range)
-        let pos: u64 = count
+        let pos = count
         while pos > 0 {
             let prev = out[pos - 1]
-            if light_outranks(cand.priority, score, cand.occurrence_id, prev.priority, scores[pos - 1], prev.occurrence_id) {
-                if pos < 6 {
-                    out[pos] = prev
-                    scores[pos] = scores[pos - 1]
-                }
-                pos -= 1
-            } else {
-                break
+            if !light_outranks(rank, score, cand.occurrence_id, ranks[pos - 1], scores[pos - 1], prev.occurrence_id) { break }
+            if pos < 6 {
+                out[pos] = prev
+                scores[pos] = scores[pos - 1]
+                ranks[pos] = ranks[pos - 1]
             }
+            pos -= 1
         }
         if pos < 6 {
             out[pos] = cand
             scores[pos] = score
-            if count < 6 { count += 1 }
-        }
-    }
-    for i in 0..transient.len() {
-        let t = transient[i]
-        let cand = LocalLight3D {
-            kind_spot: false, pos: t.pos, dir: math.Vec3.new(0.0, -1.0, 0.0)
-            color: t.color, intensity: t.intensity, range: t.range
-            casts_shadow: false, priority: t.priority, occurrence_id: t.occurrence_id
-        }
-        let score = light_score(cand.color, cand.intensity, cand.range)
-        let pos: u64 = count
-        while pos > 0 {
-            let prev = out[pos - 1]
-            if light_outranks(cand.priority, score, cand.occurrence_id, prev.priority, scores[pos - 1], prev.occurrence_id) {
-                if pos < 6 {
-                    out[pos] = prev
-                    scores[pos] = scores[pos - 1]
-                }
-                pos -= 1
-            } else {
-                break
-            }
-        }
-        if pos < 6 {
-            out[pos] = cand
-            scores[pos] = score
+            ranks[pos] = rank
             if count < 6 { count += 1 }
         }
     }
@@ -877,7 +869,7 @@ priv fn scene_lighting(r: PbrRenderer3D, desc: PbrSceneDesc, cam: Camera3D, sett
         for i in 0..m { merged[i] = desc.local_lights[i] }
         m
     } else {
-        merge_top6_lights(desc.local_lights.view_of(), desc.vfx_lights.view_of(), mut merged)
+        merge_top6_lights(desc.local_lights.view_of(), desc.vfx_lights.view_of(), mut merged, desc.reduce_flash)
     }
     let u = PbrSceneUniform {
         camera_pos: rgb_lane(xyz(cam.eye_position()), 1.0)
@@ -905,7 +897,7 @@ priv fn scene_lighting(r: PbrRenderer3D, desc: PbrSceneDesc, cam: Camera3D, sett
         write_lamp(mut u.lamp_pos_radius, i, rgb_lane(xyz(l.pos), l.range))
         write_lamp(mut u.lamp_color_intensity, i, rgb_lane(l.color, l.intensity))
         write_lamp(mut u.lamp_dir_outer, i, rgb_lane(xyz(dir), std.f32.cos(outer)))
-        write_lamp(mut u.lamp_inner_spot, i, [std.f32.cos(inner), if l.kind_spot { 1.0 } else { 0.0 }, 0.0, 0.0])
+        write_lamp(mut u.lamp_inner_spot, i, [std.f32.cos(inner), if l.kind_spot { 1.0 } else { 0.0 }, l.peak_radiance, 0.0])
         if desc.settings.lamps && l.kind_spot && l.casts_shadow && u.shadow_lamp == std.u32.MAX && l.range > 0.15 {
             let up = if std.f32.abs(dir.y) > 0.99 { math.Vec3.Z } else { math.Vec3.Y }
             let proj = math.Mat4.perspective_rh_zo(outer * 2.0, 1.0, 0.15, l.range)
@@ -1002,6 +994,7 @@ priv fn lit_draws(mut r: PbrRenderer3D, cmd: CmdHandle, pass: RenderPassHandle, 
         if span.count == 0 { continue }
         let m = r.materials[d.item.material_index]
         if d.is_batch() {
+            if d.wind { r.wind.bend_mask = d.bend_mask }
             bind_batch(mut r, cmd, pass, d, if d.wind { pipes.wind } else { pipes.instances }, m.double_sided, .None, span)
             if !depth_only {
                 if span.count > 1 { r.last_frame.instanced_batches += 1 }
@@ -1168,6 +1161,7 @@ priv fn record_pbr(mut r: PbrRenderer3D, cmd: CmdHandle, dst: TextureHandle, des
     prepare_pbr(mut r, cmd, cam, items, skinned, joints, desc.dual_quats, desc.wind)?
     if desc.style == .AnimeCel { prepare_faces(mut r, desc, joints)? }
     batch_opaque(mut r, cmd, desc.sota.instancing)?
+    if r.wind.bends[0].radius > 0.0 { split_bend_batches(mut r.solid) }
     let text_count = prepare_overlay(mut r.overlay, cmd, hud, quads, false)?
     let sparks = upload_hdr_particles(r.particles_additive, cmd, additive)?
     let motes = upload_hdr_particles(r.particles_alpha, cmd, alpha)?
@@ -1208,13 +1202,18 @@ priv fn record_pbr(mut r: PbrRenderer3D, cmd: CmdHandle, dst: TextureHandle, des
     lit_draws(mut r, cmd, opaque, extra, scene, desc, false, false)
     if decal_count > 0 { draw_vfx_decals(mut r, cmd, opaque, desc, cam, decal_count) }
     Gpu.end_render_pass(opaque)
-    if r.camera_depth == .Reverse && !desc.vfx_batches.is_empty() {
+    if decal_count == 0 && !desc.vfx_batches.is_empty() {
         // Sample the detached depth target before water and transparent effects cover the floor.
         let layer: Option<TextureHandle> = .None
         let _ = record_vfx_mode(mut r, cmd, desc, cam, 1, .None, mut layer)?
     }
     if s.sky { record_sky(mut r, cmd, desc, cam)? }
-    record_water(mut r, cmd, desc, cam, scene, extra)?
+    // Only pay for water depth when something can consume it after the water color pass.
+    let depth_needed = !r.translucent.is_empty() || sparks > 0 || motes > 0 || analytic > 0
+        || !desc.analytic_particle_batches.is_empty() || !desc.soft_particles.instances.is_empty()
+        || !desc.soft_particle_batches.is_empty() || !desc.vfx_batches.is_empty()
+        || desc.sota.outlines || style_lines(desc)
+    record_water(mut r, cmd, desc, cam, scene, extra, depth_needed)?
     let transparent = Gpu.begin_render_pass(cmd, pbr_target(hdr, .Load), .Some(depth_target(r.camera_depth, depth, .Load, .Store)))?
     if desc.sota.outlines || (desc.style == .AnimeCel && desc.style_options.contours) {
         outline_characters(mut r, cmd, transparent)

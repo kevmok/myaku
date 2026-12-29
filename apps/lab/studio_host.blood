@@ -62,6 +62,7 @@ pub linear struct StudioHost {
     gait_key: Option<(str, u64, u64)> = .None
     gait_state: Option<(myaku_motion.GaitMood, f32)> = .None
     gait_pending_dt: f32 = 0.0
+    gait_tick: u64 = 0
     vfx: Vec<VfxAudition> = []
     vfx_pic: Vec<VfxFloorPicture> = []
     /// Feed sequence IDs originating from explicit human VFX Floor edits (presented as `.Human`).
@@ -84,6 +85,11 @@ pub linear struct StudioHost {
     /// Whether the turntable's picture has a trial on it.
     on_trial: bool = false
     timeline: studio.SceneTimeline = studio.SceneTimeline.new()
+    pie: studio.PieSession = studio.PieSession.new()
+    pie_checkpoint: Option<codemode.CheckpointHandle> = .None
+    pie_positions: Map<str, math.Vec3> = Map.new()
+    pie_tx: studio.TransactionCoordinator = studio.TransactionCoordinator.new()
+    combat: Option<studio.CombatWorkbench> = .None
     preview: StudioPreview = StudioPreview {}
     ghost: lab.GhostPreview = lab.GhostPreview.new()
     profiler: observe.ProfRing = observe.ProfRing.new()
@@ -332,7 +338,7 @@ priv fn StudioHost.edit_at(mut h: StudioHost, op: str, args: Vec<codemode.CodeVa
     let reloads: Vec<ModelReload> = []
     for r in settle_models(h.shelf, done.is_ok(), h.session.view().model_path) { reloads.push(adopt_reload(h.session, h.shelf, r, wall_ms())) }
     if done is .Err(e) { fail LabError { detail: e.message.clone() } }
-    if h.session.revision() != was {
+    if !h.pie.is_active() && h.session.revision() != was {
         let feed = h.session.feed()
         if !feed.is_empty() && feed[0].changed {
             h.expect_edit(feed[0].seq, studio.EditTimes { received_ns: asked, drained_ns: asked, done_ns: ended }, .Human, reloads)
@@ -502,11 +508,16 @@ pub fn StudioHost.update(mut h: StudioHost) needs {
 }
 
 /// Moves the clock of whichever mode is on show. Nothing moves during a comparison.
-priv fn StudioHost.advance(mut h: StudioHost, now: u64) fails { LabError } {
+priv fn StudioHost.advance(mut h: StudioHost, now: u64) needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process
+} fails { LabError } {
     let view = h.session.view()
     let held = h.session.showing().is_some() || h.drag.is_some()
-    let due = h.pace.due(now, view.mode != .Scene || view.scene_paused || held)
-    if due > 0 { advance_scene(mut h, due.to_u64())? }
+    let due = h.pace.due(now, view.mode != .Scene || view.scene_paused || held || (h.pie.is_active() && h.pie.mode != .Playing))
+    if due > 0 {
+        advance_scene(mut h, due.to_u64())?
+        h.sync_pie_fork()
+    }
     let dt_ns = std.u64.saturating_sub(now, h.last_update)
     let dt = studio.ns_to_ms(dt_ns) / 1000.0
     h.last_update = now
@@ -570,6 +581,7 @@ priv fn StudioHost.answer_one(mut h: StudioHost) -> bool needs {
     platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock
 } fails { LabError } {
     let done: Vec<(FiledScript, studio.EditTimes)> = []
+    let committed = false
     let wall = wall_ms()
     h.sync_vfx_view()
     let ran = provide { MetalRenderPort(h.lender()), MetalVfxGridPort(h.lender()), myaku_mcp.DiskArtifactStore(h.config), StudioModels(h.shelf) } {
@@ -579,11 +591,15 @@ priv fn StudioHost.answer_one(mut h: StudioHost) -> bool needs {
                 h.session.begin_change()
             }, { op =>
                 let times = studio.EditTimes { received_ns: op.received_ns, drained_ns: op.drained_ns, done_ns: op.done_ns }
+                committed = op.execute is .Some(r) && r.committed
                 done.push((file_script(h.session, h.shelf, op.execute, wall), times))
             })
         }
     } catch { e => fail artifact_fail(e) }
     h.requests += ran
+    if committed {
+        adopt_mcp_transport(mut h)?
+    }
     let changed = false
     for (f, times) in done {
         if f.changed && f.seq is .Some(seq) { h.expect_edit(seq, times, .Agent, f.reloads) }
@@ -605,6 +621,25 @@ priv fn StudioHost.watch_model(mut h: StudioHost, now: u64) needs { std.sys.Fs, 
             h.say("not reloaded: $error")
         }
         .Reloaded { old, new } => h.remember_reloads([adopt_reload(h.session, h.shelf, Replaced { path, old, new }, wall_ms())])
+    }
+}
+
+/// Read committed focus before the audition writes its presentation state back.
+priv fn adopt_mcp_transport(mut h: StudioHost) needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process
+} fails { LabError } {
+    let view = h.session.view()
+    if view.mode == .VfxFloor {
+        let requested = h.session.vfx_view()
+        h.ensure_vfx()?
+        if h.vfx[0].view.tick != requested.tick { h.vfx[0].seek_exact(requested.tick) }
+        h.vfx[0].view.paused = requested.paused
+        h.sync_vfx_view()
+    }
+    if h.pie.is_active() {
+        if view.scene_paused && h.pie.is_running() { h.pie.pause() }
+        if !view.scene_paused { h.pie.resume() }
+        h.sync_pie_fork()
     }
 }
 
@@ -709,7 +744,12 @@ pub fn StudioHost.apply_vfx(mut h: StudioHost, cmd: VfxCommand) -> bool needs { 
 /// Updates local Workbench presentation controls (Time-of-Day atmosphere and V2 procedural gait)
 /// without mutating simulation revisions or agent history.
 pub fn StudioHost.set_workbench_controls(mut h: StudioHost, controls: studio.WorkbenchControls) {
-    h.workbench_controls = controls.clamped()
+    let next = controls.clamped()
+    if next.gait.mode != h.workbench_controls.gait.mode || next.gait.seed != h.workbench_controls.gait.seed {
+        h.gait_tick = 0
+        h.gait_pending_dt = 0.0
+    }
+    h.workbench_controls = next
 }
 
 pub fn StudioHost.workbench_controls(h: StudioHost) -> studio.WorkbenchControls {
@@ -732,6 +772,102 @@ priv fn StudioHost.sync_workbench_lighting(mut h: StudioHost, preset: studio.Lig
 
 pub fn StudioHost.vfx_snapshot(h: StudioHost) -> Option<VfxSnapshot> {
     if h.vfx.is_empty() { .None } else { .Some(h.vfx[0].snapshot()) }
+}
+
+pub fn StudioHost.pie_session(h: StudioHost) -> studio.PieSession { h.pie.clone() }
+
+pub fn StudioHost.set_combat_workbench(mut h: StudioHost, move w: Option<studio.CombatWorkbench>) {
+    h.combat = move w
+}
+
+pub fn StudioHost.state_hash(h: StudioHost) -> u64 needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process
+} {
+    provide { MetalRenderPort(h.lender()), myaku_mcp.MemArtifactStore, StudioModels(h.shelf) } {
+        provide { myaku_mcp.StudioEngineHost(h.session) } {
+            (try codemode.EngineBridge.state_hash()).ok() ?? 0
+        }
+    }
+}
+
+priv fn StudioHost.sync_pie_fork(mut h: StudioHost) needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process
+} {
+    if !h.pie.is_active() { return }
+    let tick = if h.session.scene_status() is .Some(s) { s.tick } else { h.pie.fork_tick }
+    h.pie.sync_fork(tick, h.state_hash())
+}
+
+priv fn StudioHost.finish_pie(mut h: StudioHost, batch: Option<codemode.CodeValue>) -> bool needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock
+} fails { LabError } {
+    let cp = h.pie_checkpoint ?? fail LabError { detail: "missing PIE authored checkpoint" }
+    let asked = std.sys.Clock.now()
+    let changed = provide { MetalRenderPort(h.lender()), myaku_mcp.MemArtifactStore, StudioModels(h.shelf) } {
+        h.session.end_pie(cp, batch, wall_ms()) catch { e => fail LabError { detail: e.message.clone() } }
+    }
+    if h.session.scene_status() is .Some(s) { h.timeline.follow(s.path, s.tick) }
+    h.pie_checkpoint = .None
+    h.pie_positions.clear()
+    let _ = h.pie.stop()
+    if changed {
+        let feed = h.session.feed()
+        if !feed.is_empty() {
+            h.expect_edit(feed[0].seq, studio.EditTimes { received_ns: asked, drained_ns: asked, done_ns: std.sys.Clock.now() }, .Human, [])
+        }
+    }
+    changed
+}
+
+priv fn StudioHost.stage_translation(mut h: StudioHost, id: str, to: math.Vec3) needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process
+} {
+    if !h.pie.is_active() { return }
+    let _ = h.pie.stage_transform(id, [to.x, to.y, to.z])
+    h.sync_pie_fork()
+}
+
+priv fn pie_patch(id: str, pos: math.Vec3) -> codemode.CodeValue {
+    codemode.obj([("op", .Str("patch")), ("id", .Str(id.clone())), ("fields", point_value(pos))])
+}
+
+priv fn StudioHost.carry_out_pie_promote(mut h: StudioHost, entity_ids: [str]) needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock
+} fails { LabError } {
+    if !h.pie.is_active() { fail LabError { detail: "not in a Play-In-Editor session" } }
+    let ids: Vec<str> = []
+    if entity_ids.is_empty() {
+        for tw in h.pie.promoted_tweaks { ids.push(tw.entity_id.clone()) }
+    } else {
+        for id in entity_ids {
+            if !ids.contains(id) { ids.push(id.clone()) }
+            if ids.len() > myaku_mcp.SCENE_BATCH_LIMIT { break }
+        }
+    }
+    if ids.is_empty() || ids.len() > myaku_mcp.SCENE_BATCH_LIMIT {
+        fail LabError { detail: "Keep Changes requires 1 to ${myaku_mcp.SCENE_BATCH_LIMIT} staged translations" }
+    }
+    let ops: Vec<codemode.CodeValue> = []
+    let before: Vec<codemode.CodeValue> = []
+    for id in ids {
+        let tweak = for t in h.pie.promoted_tweaks {
+            if t.entity_id == id && t.kind == .Transform { break t.position }
+        } else { fail LabError { detail: "No staged translation for '$id'" } }
+        let orig = h.pie_positions.lookup(id) ?? fail LabError { detail: "'$id' is absent from the authored scene" }
+        before.push(pie_patch(id, orig))
+        ops.push(pie_patch(id, math.Vec3.new(tweak[0], tweak[1], tweak[2])))
+    }
+    let base = h.pie.authored_revision
+    let after = codemode.arr(move ops)
+    let batch = codemode.arr([codemode.obj([("ops", after.clone())])])
+    if h.finish_pie(.Some(batch))? {
+        let target = std.text.join(ids, ",")
+        h.pie_tx.revision = base
+        let _ = h.pie_tx.commit(studio.EditTransaction {
+            actor: .Human, domain: "pie.promote", target: target.clone(), summary: "Kept $target", base_revision: base
+        }, codemode.arr(move before).to_json(), after.to_json(), .Some(h.session.revision()))
+    }
+    h.say("Kept ${ids.len()} translation(s) · r${h.session.revision()}")
 }
 
 /// Takes up the comparison the engine has now, and ends one whose models are gone.
@@ -1507,9 +1643,23 @@ priv fn StudioHost.carry_out(mut h: StudioHost, c: studio.StudioCommand) needs {
             }
             view.selected_material = name.clone()
         }
-        .SetPaused { paused } => view.set_paused(paused)
-        .StepTick => return h.step_one(view)?
-        .SeekTick { tick } => return h.seek(view, tick)?
+        .SetPaused { paused } => {
+            if h.pie.is_active() && view.mode == .Scene {
+                if paused { return h.carry_out(.PiePause)? }
+                return h.carry_out(.PiePlay)?
+            }
+            view.set_paused(paused)
+        }
+        .StepTick => {
+            if h.pie.is_active() && view.mode == .Scene { return h.carry_out(.PieStep)? }
+            return h.step_one(view)?
+        }
+        .SeekTick { tick } => {
+            if h.pie.is_active() && view.mode == .Scene { h.carry_out(.PiePause)? }
+            h.seek(view, tick)?
+            h.sync_pie_fork()
+            return
+        }
         .SetLighting { preset } => view.lighting = preset
         .SetOverlay { kind, on } => view.overlays.set(kind, on)
         .SetClip { index } => {
@@ -1519,7 +1669,19 @@ priv fn StudioHost.carry_out(mut h: StudioHost, c: studio.StudioCommand) needs {
             view.playback.time_s = 0.0
         }
         .SetSpeed { speed } => view.playback.speed = speed
-        .Scrub { frame } => view.playback.scrub(frame, shelf_clip(h.shelf, view.model_path, view.playback.clip))
+        .Scrub { frame } => {
+            if view.mode == .ModelWorkbench && h.workbench_controls.gait.mode == .ProceduralGait {
+                view.playback.playing = false
+                if frame == 0 {
+                    h.gait_tick = 0
+                    h.gait_pending_dt = 0.0
+                    h.gait_preview.clear()
+                    h.gait_key = .None
+                }
+            } else {
+                view.playback.scrub(frame, shelf_clip(h.shelf, view.model_path, view.playback.clip))
+            }
+        }
         .FrameSelection => return h.frame_selection(view)
         .MoveEntity { id, to } => {
             if !h.scene.flat.is_empty() {
@@ -1528,6 +1690,7 @@ priv fn StudioHost.carry_out(mut h: StudioHost, c: studio.StudioCommand) needs {
                 return
             }
             let _ = h.edit("myaku.scene.patch", [.Str(id.clone()), point_value(to)])?
+            h.stage_translation(id, to)
             return
         }
         .ExtPatch { target, value } => {
@@ -1535,10 +1698,15 @@ priv fn StudioHost.carry_out(mut h: StudioHost, c: studio.StudioCommand) needs {
             return
         }
         .TransformEntity { id, stamp, edit } => {
+            if h.pie.is_active() && !(edit is .Translate { .. }) {
+                fail LabError { detail: "PIE supports translations only. Stop before rotating or scaling." }
+            }
             let _ = h.edit_at("myaku.scene.patch", [.Str(id.clone()), transform_fields(edit)], .Some(stamp))?
+            if edit is .Translate { to } { h.stage_translation(id, to) }
             return
         }
         .SaveScene { revision } => {
+            if h.pie.is_active() { fail LabError { detail: "Stop PIE or Keep Changes before saving the scene" } }
             check_flat_save(h)?
             let path = h.session.save_scene(revision) catch { e => fail LabError { detail: e.message.clone() } }
             h.say("Saved $path · r$revision")
@@ -1575,6 +1743,57 @@ priv fn StudioHost.carry_out(mut h: StudioHost, c: studio.StudioCommand) needs {
             h.end_showing()
             return
         }
+        .PiePlay => {
+            if view.mode != .Scene { fail LabError { detail: "Play-In-Editor runs in Scene mode" } }
+            if !h.pie.is_active() {
+                let cp = h.session.begin_pie() catch { e => fail LabError { detail: e.message.clone() } }
+                h.end_showing()
+                h.pie_checkpoint = .Some(cp)
+                if h.session.authored_3d() is .Some(scene) {
+                    for e in scene.entities { h.pie_positions.insert(e.id.clone(), math.Vec3.new(e.x, e.y, e.z)) }
+                }
+                h.pie.fork(cp.revision, cp.tick, cp.state_hash)
+            } else {
+                h.pie.resume()
+            }
+            view.scene_paused = false
+        }
+        .PiePause => {
+            if !h.pie.is_active() { fail LabError { detail: "no active PIE session" } }
+            h.pie.pause()
+            view.scene_paused = true
+            h.session.set_view(view)
+            h.sync_pie_fork()
+            return
+        }
+        .PieStep => {
+            if !h.pie.is_active() { fail LabError { detail: "no active PIE session" } }
+            advance_scene(mut h, 1)?
+            h.pie.step()
+            view.scene_paused = true
+            h.session.set_view(view)
+            h.sync_pie_fork()
+            return
+        }
+        .PieEject => {
+            if !h.pie.is_active() { fail LabError { detail: "no active PIE session" } }
+            h.pie.eject(h.camera().to_camera_focus())
+            view.scene_paused = true
+            h.session.set_view(view)
+            h.sync_pie_fork()
+            return
+        }
+        .PieStop => {
+            if !h.pie.is_active() { return }
+            let (rev, tick) = (h.pie.authored_revision, h.pie.authored_tick)
+            let _ = h.finish_pie(.None)?
+            h.say("Stopped PIE · restored authored r$rev t$tick")
+            return
+        }
+        .PiePromote { entity_ids } => {
+            h.carry_out_pie_promote(entity_ids)?
+            return
+        }
     }
     h.session.set_view(view)
 }
@@ -1584,6 +1803,10 @@ priv fn StudioHost.step_one(mut h: StudioHost, view: studio.StudioView) fails { 
     if view.mode == .Scene {
         next.scene_paused = true
         advance_scene(mut h, 1)?
+    } else if h.workbench_controls.gait.mode == .ProceduralGait {
+        next.playback.playing = false
+        h.gait_pending_dt += 1.0 / 60.0
+        h.gait_tick += 1
     } else {
         let length = shelf_clip(h.shelf, view.model_path, view.playback.clip)
         next.playback.scrub((view.playback.frame() + 1) % studio.frame_count(length), length)
@@ -1980,6 +2203,8 @@ pub struct StudioSnapshot {
     /// The parts of the last whole frame. Observed on the CPU.
     pub times: studio.FrameTimes
     pub fps: Option<f32>
+    pub pie: studio.PieSession = studio.PieSession.new()
+    pub combat: Option<studio.CombatWorkbenchSummary> = .None
     pub vfx: Option<VfxSnapshot> = .None
     pub workbench_controls: studio.WorkbenchControls = studio.WorkbenchControls {}
 }
@@ -2027,6 +2252,8 @@ pub fn StudioHost.snapshot(h: StudioHost) -> StudioSnapshot {
         build: h.build.palette.clone(), tool: h.tool, grid: h.grid, lighting: view.lighting, overlays: view.overlays
         playback: view.playback.clone(), frame: view.playback.frame(), wireframe_edges: (0, 0), feed, viewport: h.view
         mcp_url: h.url.clone(), mcp_requests: h.requests, message: h.message.clone(), times: h.ended, fps: h.recent_fps()
+        pie: h.pie_session()
+        combat: if h.combat is .Some(cw) { .Some(cw.summary()) } else { .None }
         workbench_controls: h.workbench_controls
     }
     if !h.shown.is_empty() { s.comparing = .Some(StudioComparison { seq: h.shown[0].entry.seq, side: h.shown[0].side }) }
@@ -2058,6 +2285,17 @@ pub fn StudioHost.snapshot(h: StudioHost) -> StudioSnapshot {
                 s.frame_count = m.clips[i].frame_count
             }
         }
+        if view.mode == .ModelWorkbench && h.workbench_controls.gait.mode == .ProceduralGait {
+            s.frame = h.gait_tick
+            s.focus.tick = h.gait_tick
+            s.frame_count = std.num.max(studio.SEEK_STEPS, h.gait_tick) + 1
+            if !h.gait_preview.is_empty() && s.bones.len() == h.gait_preview[0].palette.joint_positions.len() {
+                for j in 0..s.bones.len() {
+                    let at = h.gait_preview[0].palette.joint_positions[j]
+                    s.bones[j].position = [at.x, at.y, at.z]
+                }
+            }
+        }
         s.model_generation = m.generation
         s.model = .Some(m)
     }
@@ -2066,8 +2304,7 @@ pub fn StudioHost.snapshot(h: StudioHost) -> StudioSnapshot {
             scenario: h.bench[0].scenario.label(), frames: h.bench[0].stats.frames, target: h.args.bench_frames, commits: h.commits, done: h.bench_done()
         })
     }
-    if view.mode == .VfxFloor && !h.vfx.is_empty() {
-        let vs = h.vfx[0].snapshot()
+    if view.mode == .VfxFloor && h.vfx_snapshot() is .Some(vs) {
         s.focus.tick = vs.view.tick
         s.focus.paused = vs.view.paused
         s.focus.camera = vs.camera

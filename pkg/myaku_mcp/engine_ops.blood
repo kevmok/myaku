@@ -8,6 +8,7 @@ namespace myaku_mcp
 priv const SCENE_PATCH_TARGET: str = "__scene__"
 priv const MAX_STEP_TICKS: u64 = 100_000
 priv const MAX_TEMPORAL_TICKS: u64 = 20_000
+pub const SCENE_BATCH_LIMIT: u64 = 64
 priv const MAX_CHECKPOINTS: u64 = 128
 /// `why_collapse` replays from a stored world. A new one is stored this often and two are kept, so a
 /// diagnosis covers at least this many of the newest ticks.
@@ -117,7 +118,13 @@ priv struct DiskWrite {
     written_hash: u64
 }
 
+priv struct PieBranch {
+    authored: SavedState
+    saved: Vec<SavedState>
+}
+
 pub struct EngineState {
+    priv pie: Vec<PieBranch> = []
     priv generated: GeneratedState = GeneratedState {}
     priv config: ServerConfig
     priv options: EngineOptions
@@ -1353,7 +1360,7 @@ priv fn commit_edit(mut st: EngineState, edit: SceneEdit) -> codemode.BridgeRepl
     codemode.BridgeReply {
         value: codemode.obj([
             ("applied", .Bool(applied)), ("base_revision", codemode.unsigned_value(base))
-            ("new_revision", codemode.unsigned_value(st.revision)), ("changes", diff_values(changes)), ("summary", text(summary))
+            ("new_revision", codemode.unsigned_value(st.revision)), ("changes", diff_values(changes)), ("summary", codemode.summary_value(summary))
         ])
         mutated: applied
     }
@@ -1502,7 +1509,7 @@ priv fn scene_spawn(mut st: EngineState, args: codemode.CodeValue) -> codemode.B
             ("applied", .Bool(true)), ("spawned", .Bool(true)), ("id", text(id))
             ("x", number(final_x)), ("y", number(final_y)), ("z", number(final_z))
             ("base_revision", codemode.unsigned_value(base_rev)), ("new_revision", codemode.unsigned_value(st.revision))
-            ("summary", text(summary))
+            ("summary", codemode.summary_value(summary))
         ])
         mutated: true
     }
@@ -1672,7 +1679,7 @@ priv fn scene_apply(mut st: EngineState, args: codemode.CodeValue) -> codemode.B
     let protect = id_list(opts, "protect")?
     let .Some(raw) = opts.get_field("ops") else { fail invalid_patch("missing ops") }
     let .Array(ops) = raw else { fail invalid_patch("ops must be an array") }
-    if ops.is_empty() || ops.len() > 64 { fail invalid_patch("expected 1 to 64 operations") }
+    if ops.is_empty() || ops.len() > SCENE_BATCH_LIMIT { fail invalid_patch("expected 1 to $SCENE_BATCH_LIMIT operations") }
     let trial = EngineState {
         config: st.config.clone(), options: st.options.clone(), ops: [], seed: st.seed, rng: st.rng
         world: st.world.duplicate(), revision: st.revision, tuning: st.tuning
@@ -1699,7 +1706,7 @@ priv fn scene_apply(mut st: EngineState, args: codemode.CodeValue) -> codemode.B
     codemode.BridgeReply {
         value: codemode.obj([
             ("applied", .Bool(applied)), ("base_revision", codemode.unsigned_value(base))
-            ("new_revision", codemode.unsigned_value(st.revision)), ("changes", diff_values(changes)), ("summary", text(summary))
+            ("new_revision", codemode.unsigned_value(st.revision)), ("changes", diff_values(changes)), ("summary", codemode.summary_value(summary))
         ])
         mutated: applied
     }
@@ -2087,6 +2094,7 @@ priv fn scene_save(mut st: EngineState, args: codemode.CodeValue) -> codemode.Br
 /// participate in its rollback. A person's save must survive a later checkpoint restore.
 priv fn write_scene(mut st: EngineState, raw: str, human: bool) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
     require_world(st)?
+    if !st.pie.is_empty() { fail op_error("pie_active", "Stop PIE or Keep Changes before saving the scene") }
     let (rel, abs) = output_path(st, raw, "json")?
     if human && rel != st.source.path { fail op_error("invalid_path", "Studio can only save the loaded scene.") }
     refuse_output_link(st, rel)?
@@ -2244,6 +2252,10 @@ priv fn prune_saved(mut st: EngineState) {
     }
     if st.saved.is_empty() { return }
     let oldest = st.saved[0].next_write
+    for pin in st.pie {
+        oldest = std.num.min(oldest, pin.authored.next_write)
+        if !pin.saved.is_empty() { oldest = std.num.min(oldest, pin.saved[0].next_write) }
+    }
     st.writes = [w.clone() for w in st.writes if w.seq >= oldest]
 }
 
@@ -2254,6 +2266,78 @@ priv fn save_state(st: EngineState, id: u64, history: RunHistory, feed: bool = f
         tuning: st.tuning, pristine: st.pristine, revision: st.revision, seed: st.seed, rng: st.rng, next_write: st.next_write
         view: st.view.clone(), vfx_view: st.vfx_view.clone(), vfx_docs: st.vfx_docs.duplicate(), edits: st.edits.clone(), entity_revs: st.entity_revs.clone()
     }
+}
+
+/// Pin outside the rolling transaction queue. The fork cannot restore an
+/// earlier script checkpoint or leave one behind after Stop.
+pub fn EngineSession.begin_pie(s: EngineSession) -> codemode.CheckpointHandle fails { codemode.BridgeError } {
+    let r: Result<codemode.CheckpointHandle, codemode.BridgeError> = s.state.with_mutex { mut st =>
+        if !st.pie.is_empty() { return .Err(op_error("pie_active", "PIE is already running")) }
+        if !st.world.is_3d() { return .Err(op_error("unsupported_scene", "Play-In-Editor requires a 3D scene")) }
+        let id = st.next_checkpoint
+        st.next_checkpoint += 1
+        let authored = save_state(st, id, st.history)
+        let cp = codemode.CheckpointHandle { id, state_hash: authored.state_hash, tick: st.world.tick(), revision: st.revision }
+        let saved = std.mem.replace(mut st.saved, [])
+        st.pie.push(PieBranch { authored: move authored, saved: move saved })
+        .Ok(cp)
+    }
+    r?
+}
+
+/// Validate a promotion on a private copy of the authored state. Until the
+/// last fallible operation succeeds both the live fork and pin remain intact.
+priv fn finish_pie(mut st: EngineState, cp: codemode.CheckpointHandle, batch: Option<codemode.CodeValue>, now_ms: u64)
+    -> bool needs { std.sys.Fs, RenderPort, ArtifactAccess, StudioPort } fails { codemode.BridgeError } {
+    if st.pie.is_empty() || st.pie[0].authored.id != cp.id || st.pie[0].authored.state_hash != cp.state_hash {
+        fail op_error("invalid_checkpoint", "missing PIE authored checkpoint")
+    }
+    let trial = EngineState {
+        config: st.config.clone(), options: st.options.clone(), ops: st.ops.clone(), seed: st.seed, rng: st.rng
+        revision: st.pie[0].authored.revision, history: st.pie[0].authored.history.duplicate()
+        view: st.pie[0].authored.view.clone()
+    }
+    install_state(mut trial, st.pie[0].authored)
+    if engine_hash(trial) != cp.state_hash || trial.revision != cp.revision || trial.world.tick() != cp.tick {
+        fail restore_failed("PIE authored checkpoint mismatch")
+    }
+    let changed = false
+    if batch is .Some(args) {
+        let reply = run_human_edit(mut trial, "myaku.scene.apply", args)?
+        changed = reply.mutated
+    }
+    let problems = revert_writes(mut st, st.pie[0].authored.next_write)
+    if !problems.is_empty() { fail restore_failed(std.text.join(problems, ", ")) }
+
+    let pin = st.pie.pop() ?? fail restore_failed("missing PIE checkpoint")
+    st.saved = move pin.saved
+    st.world = move trial.world
+    st.source = move trial.source
+    st.history = move trial.history
+    st.view = move trial.view
+    st.view.scene_paused = true
+    st.tuning = trial.tuning
+    st.pristine = trial.pristine
+    st.seed = trial.seed
+    st.rng = trial.rng
+    st.generated = move trial.generated
+    st.vfx_docs = move trial.vfx_docs
+    st.vfx_view = move trial.vfx_view
+    st.edits = move trial.edits
+    st.entity_revs = move trial.entity_revs
+    st.revision = trial.revision
+    st.before = move trial.before
+    st.note = move trial.note
+    st.feed.show_live()
+    if changed { publish_human_edit(mut st, "myaku.scene.apply", now_ms) }
+    st.before.clear()
+    changed
+}
+
+pub fn EngineSession.end_pie(s: EngineSession, cp: codemode.CheckpointHandle, batch: Option<codemode.CodeValue>, now_ms: u64)
+    -> bool needs { std.sys.Fs, RenderPort, ArtifactAccess, StudioPort } fails { codemode.BridgeError } {
+    let r = s.state.with_mutex { mut st => try finish_pie(mut st, cp, batch, now_ms) }
+    r?
 }
 
 priv fn take_checkpoint(mut st: EngineState) -> codemode.CheckpointHandle {
@@ -3080,7 +3164,7 @@ priv fn physics_why_collapse(st: EngineState, args: codemode.CodeValue) -> codem
     reply_of(codemode.obj([
         ("found_anomaly", .Bool(c.found)), ("divergence_tick", codemode.unsigned_value(c.tick)), ("first_tick", codemode.unsigned_value(c.tick))
         ("first_falling_body", text_or_null(c.falling)), ("first_woken_body", text_or_null(c.woken)), ("first_feature_flip_pair", pair)
-        ("dropped_impulse", number(c.dropped_impulse)), ("spike_penetration", number(c.penetration)), ("summary", text(c.summary))
+        ("dropped_impulse", number(c.dropped_impulse)), ("spike_penetration", number(c.penetration)), ("summary", codemode.summary_value(c.summary))
         ("contacts", codemode.arr(st.world.contacts_of(suspect))), ("ticks_examined", .Int(ticks.to_i64())), ("evidence_level", text(level.label()))
     ]))
 }
@@ -3346,7 +3430,7 @@ priv fn nav_demo(scenario: str, opts: codemode.CodeValue) -> codemode.BridgeRepl
         .None => .None
     }
     reply_of(codemode.obj([
-        ("found", .Bool(r.found)), ("reason", reason_value(r.reason)), ("scenario", text(scenario)), ("summary", text(r.text)), ("howto", text_or_null(howto))
+        ("found", .Bool(r.found)), ("reason", reason_value(r.reason)), ("scenario", text(scenario)), ("summary", codemode.summary_value(r.text)), ("howto", text_or_null(howto))
         ("distance_cost", number(nav_cost_of(r.text, "distance_q16"))), ("terrain_cost", number(nav_cost_of(r.text, "terrain_q16")))
         ("link_cost", number(nav_cost_of(r.text, "links_q16")))
     ]))
@@ -3571,7 +3655,7 @@ priv fn refuse_nan(has_nan_hdr: bool, what: str, summary: str) fails { codemode.
     if !has_nan_hdr { return }
     fail codemode.BridgeError {
         code: "nan_hdr_readback", message: "$what holds NaN in its HDR pixels", uncatchable: true
-        causal_trace: .Some(codemode.obj([("frame", text(what)), ("has_nan_hdr", .Bool(true)), ("summary", text(summary))]).to_json())
+        causal_trace: .Some(codemode.obj([("frame", text(what)), ("has_nan_hdr", .Bool(true)), ("summary", codemode.summary_value(summary))]).to_json())
     }
 }
 
@@ -3679,7 +3763,7 @@ priv fn render_shot_op(st: EngineState, args: codemode.CodeValue) -> codemode.Br
             ("mean_luma", number64(mean_luma(img))), ("clipped_white_pct", number(shot.clipped_pct)), ("crushed_black_pct", number(shot.crushed_pct))
             ("p05", number(shot.luma_p05)), ("p50", number(shot.luma_p50)), ("p95", number(shot.luma_p95)), ("hdr_max", number(shot.hdr_max))
             ("has_nan_hdr", .Bool(false)), ("bytes", .Int(shot.png_bytes.len().to_i64())), ("rendered_on_gpu", .Bool(shot.rendered_on_gpu))
-            ("inlined", .Bool(inlined)), ("inline_note", note), ("note", pose_note(src)), ("summary", text(shot.summary))
+            ("inlined", .Bool(inlined)), ("inline_note", note), ("note", pose_note(src)), ("summary", codemode.summary_value(shot.summary))
         ])
         artifacts: [link], gpu_renders: 1
     }
@@ -3709,7 +3793,7 @@ priv fn render_contact_sheet_op(st: EngineState, args: codemode.CodeValue) -> co
         value: codemode.obj([
             ("uri", text(stored.uri)), ("width", .Int(sheet.width.to_i64())), ("height", .Int(sheet.height.to_i64())), ("ticks", codemode.arr(marks))
             ("frames", .Int(sheet.frames.to_i64())), ("has_nan_hdr", .Bool(false)), ("bytes", .Int(sheet.png_bytes.len().to_i64()))
-            ("note", pose_note(src)), ("summary", text(sheet.summary))
+            ("note", pose_note(src)), ("summary", codemode.summary_value(sheet.summary))
         ])
         artifacts: [artifact_ref(stored)], gpu_renders: frames
     }
@@ -3812,7 +3896,7 @@ priv fn render_compare_lighting_op(st: EngineState, args: codemode.CodeValue) ->
             ("uri", text(sheet.uri)), ("current_uri", text(left.uri)), ("proposed_uri", text(right.uri)), ("current", look_value(report.a))
             ("proposed", look_value(report.b)), ("measured", text("whole frame")), ("mean_luma_delta", number(report.mean_luma_delta)), ("rmse", number(report.rmse))
             ("max_diff", .Int(report.max_channel_diff.to_i64())), ("changed_pixels", .Int(report.differing_pixels.to_i64())), ("hdr_delta", number(pair.hdr_delta))
-            ("has_nan_hdr", .Bool(false)), ("summary", text(pair.summary))
+            ("has_nan_hdr", .Bool(false)), ("summary", codemode.summary_value(pair.summary))
         ])
         artifacts: [artifact_ref(sheet), artifact_ref(left), artifact_ref(right)], gpu_renders: 2
     }
@@ -3841,7 +3925,7 @@ priv fn render_record_clip_op(st: EngineState, args: codemode.CodeValue) -> code
         value: codemode.obj([
             ("uri", text(video.uri)), ("poster_uri", text(poster.uri)), ("frames", .Int(clip.frame_count.to_i64())), ("fps", .Int(clip.fps.to_i64()))
             ("duration_s", number64(clip.duration_ms.to_f64() / 1000.0)), ("bytes", .Int(clip.mp4_bytes.len().to_i64())), ("width", .Int(clip.width.to_i64()))
-            ("height", .Int(clip.height.to_i64())), ("has_nan_hdr", .Bool(false)), ("note", pose_note(src)), ("summary", text(clip.summary))
+            ("height", .Int(clip.height.to_i64())), ("has_nan_hdr", .Bool(false)), ("note", pose_note(src)), ("summary", codemode.summary_value(clip.summary))
         ])
         artifacts: [artifact_ref(video), artifact_ref(poster)]
     }
@@ -3946,7 +4030,7 @@ priv fn observe_digest(st: EngineState, args: codemode.CodeValue) -> codemode.Br
         ("sample_count", .Int(digest.sample_count.to_i64())), ("anchor_count", .Int(digest.anchors.len().to_i64()))
         ("compression_ratio", number(digest.compression_ratio())), ("max_error", number(digest.max_error))
         ("reconstruction_max_error", number(digest.max_residual)), ("max_residual_tick", codemode.unsigned_value(digest.max_residual_tick))
-        ("restored", .Bool(true)), ("summary", text(digest.format())), ("anchors", codemode.arr(move anchor_rows))
+        ("restored", .Bool(true)), ("summary", codemode.summary_value(digest.format())), ("anchors", codemode.arr(move anchor_rows))
     ]))
 }
 
@@ -4164,7 +4248,7 @@ priv fn net_tear_campaign(st: EngineState, args: codemode.CodeValue) -> codemode
             ("disconnects", codemode.unsigned_value(c.disconnects)), ("reconnects", codemode.unsigned_value(c.reconnects)), ("revisions", codemode.unsigned_value(c.revisions))
         ]))
         ("minimized", codemode.arr([.Str(scheduler_label(op)) for op in r.minimized])), ("trial_seed", .Str("${r.trial_seed}"))
-        ("transcript_hash", hash_string(r.transcript_hash)), ("summary", text(summary))
+        ("transcript_hash", hash_string(r.transcript_hash)), ("summary", codemode.summary_value(summary))
     ]))
 }
 
@@ -4926,6 +5010,12 @@ priv fn reload_module(mut st: EngineState, req: codemode.BloodReloadRequest) -> 
 priv fn run_op(mut st: EngineState, op: str, args: codemode.CodeValue) -> codemode.BridgeReply
     needs { std.sys.Fs, RenderPort, ArtifactAccess, StudioPort, VfxGridPort } fails { codemode.BridgeError } {
     match op {
+        "myaku.qa.playtest.soak" => qa_soak(args)?
+        "myaku.qa.playtest.fuzz" => qa_campaign(args, false)?
+        "myaku.qa.playtest.shrink" => qa_campaign(args, true)?
+        "myaku.qa.feel.frame_data" => qa_frame_data(args)?
+        "myaku.qa.feel.telegraph" => qa_telegraph(args)?
+        "myaku.qa.feel.ab_replay" => qa_ab_replay(args)?
         "myaku.scene.load" => scene_load(mut st, args)?
         "myaku.scene.entities" => scene_entities(st)?
         "myaku.scene.inspect" => scene_inspect(st, args)?
@@ -5027,7 +5117,7 @@ priv fn explained(st: EngineState, op: str, e: codemode.BridgeError) -> codemode
     e.clone()
 }
 
-priv fn catalog_evidence(st: EngineState, op: str) -> core.EvidenceLevel {
+priv fn catalog_evidence(st: EngineState, op: str) -> core.EvidenceLevel fails { codemode.BridgeError } {
     for spec in st.ops {
         if spec.path != op { continue }
         return match spec.evidence_level {
@@ -5036,16 +5126,20 @@ priv fn catalog_evidence(st: EngineState, op: str) -> core.EvidenceLevel {
             _ => .Observed
         }
     }
-    .Observed
+    if op.starts_with("myaku.ext.") && st.config.plugins.find(op) is .Some(ext) && !ext.mcp {
+        fail op_error("capability_denied", "this override has no Code Mode binding")
+    }
+    fail hinted_error("unknown_op", "no operation is called ${quoted(op)}", "Find one with the search tool.")
 }
 
 priv fn engine_invoke(mut st: EngineState, op: str, args: codemode.CodeValue) -> codemode.BridgeReply
     needs { std.sys.Fs, RenderPort, ArtifactAccess, StudioPort, VfxGridPort } fails { codemode.BridgeError } {
-    if op != "myaku.scene.load" { ensure_default_scene(mut st) catch { e => fail explained(st, op, e) } }
+    let level = catalog_evidence(st, op)?
+    if op != "myaku.scene.load" && !op.starts_with("myaku.qa.") { ensure_default_scene(mut st) catch { e => fail explained(st, op, e) } }
     let reply = run_op(mut st, op, args) catch { e => fail explained(st, op, e) }
     // These operations determine evidence from the actual capture(s) at runtime.
-    if op != "myaku.vfx.compare_ab" && op != "myaku.vfx.inspect" {
-        reply.evidence_level = catalog_evidence(st, op)
+    if op != "myaku.vfx.compare_ab" && op != "myaku.vfx.inspect" && !op.starts_with("myaku.qa.") {
+        reply.evidence_level = level
     }
     reply
 }

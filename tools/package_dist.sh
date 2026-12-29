@@ -442,9 +442,12 @@ reqs = [
     {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
     {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
         "name": "search",
-        "arguments": {"query": "", "limit": 96}
+        "arguments": {"query": "", "limit": 10}
     }},
-    {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+    {"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {
+        "uri": "myaku://catalog"
+    }},
+    {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
         "name": "execute",
         "arguments": {
             "language": "lua",
@@ -474,14 +477,16 @@ if proc.returncode != 0:
     print("STDERR:", proc.stderr.decode(errors="replace"), file=sys.stderr)
     sys.exit(f"myaku mcp exited {proc.returncode}")
 lines = [ln for ln in proc.stdout.decode().splitlines() if ln.strip()]
-assert len(lines) == 4, f"expected 4 responses, got {len(lines)}"
-r1, r2, catalog, execution = [json.loads(ln) for ln in lines]
+assert len(lines) == 5, f"expected 5 responses, got {len(lines)}"
+r1, r2, search_res, catalog_res, execution = [json.loads(ln) for ln in lines]
 assert r1["result"]["serverInfo"]["name"] == "myaku", r1
 assert r1["result"]["serverInfo"]["version"] == version, r1
 tool_names = [t["name"] for t in r2["result"]["tools"]]
 assert tool_names == ["search", "describe", "execute"], tool_names
-hits = json.loads(catalog["result"]["content"][0]["text"])
-assert hits["total_ops"] == len({op["path"] for op in hits["matches"]}) == 73
+search_hits = json.loads(search_res["result"]["content"][0]["text"])
+assert search_hits["total_ops"] == 93 and len(search_hits["matches"]) == 10, search_hits
+hits = json.loads(catalog_res["result"]["contents"][0]["text"])
+assert hits["total_ops"] == len({op["path"] for op in hits["matches"]}) == 93, hits["total_ops"]
 result = execution["result"]
 assert not result.get("isError", False), result
 body = json.loads(result["content"][0]["text"])

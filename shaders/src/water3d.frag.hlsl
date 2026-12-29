@@ -82,8 +82,11 @@ float4 fs_main(float4 sv_pos : SV_Position, float3 world_pos : TEXCOORD0, float2
             float3 l;
             float3 lamp = lamp_color_intensity[i].rgb * lamp_color_intensity[i].w
                 * lamp_falloff(i, world_pos, up, dx, dy, rotation, l);
-            glitter += direct_light(n, view, l, f0, 0.0, rough, 0.0, 1.0) * lamp;
-            lit += lamp * saturate(dot(up, l)) / PI;
+            float3 spec = direct_light(n, view, l, f0, 0.0, rough, 0.0, 1.0) * lamp;
+            float3 diffuse = lamp * saturate(dot(up, l)) / PI;
+            float scale = lamp_scale(i, spec * ripple.w + diffuse);
+            glitter += spec * scale;
+            lit += diffuse * scale;
         }
     }
     float3 mirror = reflect(-view, n);

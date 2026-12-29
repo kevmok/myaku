@@ -150,11 +150,12 @@ the last tick. Other physics and progress checks still run every tick. Use
 1–256 px cells. Set `--stuck-ticks`, `--osc-ticks` or `--softlock-ticks` to
 zero to disable that detector.
 
-Measurements are **Observed**. No progress alone is a warning. Only
-`UnreachableComponent` from `myaku_nav.Grid2D` upgrades it to a **Causal**
-failure. This establishes disconnection in an 8 px static grid that blocks
-fully solid cells. The grid omits jump arcs and moving platforms, so its
-result is limited to that geometry.
+Measurements are **Observed**. No progress alone is a warning. An
+`UnreachableComponent` finding from `myaku_nav.Grid2D` escalates a static
+enclosure to an **Observed** structural-reachability failure (not **Causal**,
+because static grid disconnection is not a paired counterfactual replay). The
+grid omits jump arcs and moving platforms, so its result is limited to that
+geometry.
 
 The optional `--fault` switch on soak, fuzz and replay accepts `none`, `nan`,
 `oob`, `tunnel`, `stuck`, `pool-leak` and `softlock`. The last option adds a
