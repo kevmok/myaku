@@ -24,6 +24,34 @@ Add `--allow-vfx-writes` only when explicitly permitting Studio to save `prefabs
 
 ### Studio (`myaku-studio --mode vfx`)
 
+VFX Floor provides **4 peer tabs** sharing one selection, camera, playhead, seed, and undo history:
+
+| Tab | Label | Purpose |
+| :--- | :--- | :--- |
+| `StackTimeline` | `Stack` | Default view: layer stack (`M`/`S`/`↑`/`↓`/`Dup`/`Del`), integer-tick timeline bars, Simple/Pro sliders (dynamic max bounds), floor backdrop, `60Hz`/`120Hz` rate, and approximate audio map notice |
+| `LookKitbash` | `Look` | 6 starter presets, 13 HDR look swatches with tone-mapped core/edge chips, and `Set Default Look` |
+| `CodeRecipe` | `Code` | Read-only canonical recipe JSON, Blood `library.play(...)` snippet, live uniform sliders, validation errors, and local/disk conflict diff |
+| `PatchbayFlow` | `Flow` | Derived 5-column read-mostly routing view (`Rule -> Layer -> Stage -> Feature -> Slot`) with `Structural` (static dependency) vs `Observed` (take firing) badges; auto-collapses the right dock when the center pane would fall below `600 pt` (e.g. `1280×800 @ 1.25×` = `1024 pt`) |
+
+Transport and editing shortcuts on VFX Floor (suppressed while a slider/widget holds capture):
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Space` | Play / Pause (in `OneShot` at the last tick, seeks to `0` and plays) |
+| `,` / `.` | Step back / forward 1 tick (pauses) |
+| `L` | Cycle loop mode (`Once` / `Loop` / `Auto`); both `Loop` and `Auto` enforce `period >= rate / 2` ticks (e.g. `30` ticks @ `60 Hz`) |
+| `B` | Toggle metric floor grid |
+| `F` | Frame default camera |
+| `Shift+R` | Restart at tick `0` (keeps seed) |
+| `Ctrl+Shift+R` / `Cmd+Shift+R` | Restart at tick `0` and advance seed |
+| `Ctrl+Z` / `Cmd+Z` | Undo VFX edit (including `Revert`) |
+| `Ctrl+Shift+Z` / `Cmd+Shift+Z` | Redo VFX edit |
+| `Esc` | Cancel active slider drag (including `vfx_seed` / `vfx_scrub`) without committing |
+
+Audio cue lane: Audition takes schedule **planned cues** via an onset-compensated forward transport lane (`(prev_tick, cur_tick]`; scrubbing/backward jumps emit 0 cues; `fired_keys` clears on every loop wrap). Surface IDs without a dedicated physical modal model (`surface.water` -> `Glass`, `surface.sand`/`surface.snow` -> `Felt`) are explicitly flagged as an **approximate surface map** (`approximate`).
+
+`Save` requires `--allow-vfx-writes`, is disabled and refused while reload status is `Conflict`, re-hashes disk files right before writing, rejects symlinks on uncanonicalized path components, and rolls back earlier files if a multi-file save fails partway. `Keep Mine` adopts the staged disk version as the accepted baseline so local edits stay dirty until saved and `Revert` restores disk cleanly; `Compare` switches automatically to `Code` and lists concrete `field: mine -> disk` changes plus removed recipes.
+
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--mode scene\|workbench\|vfx` | `scene` | Opens VFX Floor when set to `vfx` |
@@ -42,9 +70,11 @@ Exit codes: `0` success, `1` validation/format/audit/budget failure, `2` usage o
 | :--- | :--- |
 | `myaku vfx check [--dir PATH] [--json]` | Strict decode + schema/budget validation (`prefabs/vfx` default) |
 | `myaku vfx fmt [--dir PATH] [--check]` | Canonical deterministic JSON formatting |
-| `myaku vfx audit [--dir PATH] [--json]` | Budget, socket, surface-filter, and VRAM audit (`32 MiB` warn / `64 MiB` fail) |
-| `myaku vfx export-sheet --recipe ID [options...]` | Deterministic sprite-sheet PNG + metadata (`--blend auto\|additive_black\|premultiplied_alpha\|straight_alpha`, `--flash-audit`, `--loop`) |
-| `myaku vfx bundle pack\|verify\|import [options...]` | Portable content-only `myaku-vfx-bundle` v1 with BLAKE3 checks and conflict policies (`error\|replace\|rename`) |
+| `myaku vfx audit [--dir PATH] [--json]` | Budget, surface-filter, and VRAM audit (`32 MiB` warn / `64 MiB` fail) |
+| `myaku vfx export-sheet --recipe ID [--dir PATH] [--look ID] [--out-png PATH] [--out-meta PATH] [--cell WxH] [--fps NUM/DEN] [--frames N] [--tick-rate HZ] [--seed N] [--blend auto\|additive_black\|premultiplied_alpha\|straight_alpha] [--allow-lossy-straight-alpha] [--tone-map filmic\|khronos_neutral\|agx\|none] [--loop] [--flash-audit] [--json]` | Deterministic CPU sprite-sheet PNG + metadata |
+| `myaku vfx bundle pack --dir PATH --package-id ID --title TEXT --out PATH [--version VER] [--license SPDX] [--attribution TEXT] [--recipe ID]... [--json]` | Pack content-only `myaku-vfx-bundle` v1 with BLAKE3 checks |
+| `myaku vfx bundle verify --file PATH [--json]` | Verify `myaku-vfx-bundle` v1 schema, bounds, and BLAKE3 checks |
+| `myaku vfx bundle import --file PATH --dir PATH [--on-conflict error\|replace\|rename] [--rename-prefix PREFIX] [--dry-run] [--json]` | Import bundle into a VFX library directory (`audit_summary` ignored) |
 | `myaku codemode lua-stubs` | Emit typed LuaLS stubs from the `OpSpec` catalog |
 
 ### MCP (`search`, `describe`, `execute`)
