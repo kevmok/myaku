@@ -1,0 +1,213 @@
+// Zero-allocation critically damped spring-damper trajectory predictor for motion matching.
+// Pure IEEE-754 arithmetic (+ - * / and sqrt only; no libm calls).
+namespace myaku_motion
+
+/// Realized 3D locomotion snapshot matching `pkg/char` motion signals without creating a
+/// circular dependency. Wave 2 feeds `pkg/char` outputs directly into this struct.
+@derive(Copy, Eq)
+pub struct RealizedMotion3D {
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub vel: math.Vec3 = math.Vec3.ZERO
+    pub facing_yaw: f32 = 0.0
+    pub angular_vel: f32 = 0.0
+    pub desired_vel: math.Vec3 = math.Vec3.ZERO
+    pub desired_yaw: f32 = 0.0
+    pub grounded: bool = true
+    pub dt_s: f32 = 0.016666668
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RealizedMotion3D.state_hash(r: RealizedMotion3D) -> u64 {
+    let h = hash_vec3(hash_vec3(FNV_OFFSET_BASIS, r.pos), r.vel)
+    h = hash_f32(hash_f32(h, r.facing_yaw), r.angular_vel)
+    h = hash_vec3(h, r.desired_vel)
+    h = hash_f32(h, r.desired_yaw)
+    hash_f32(hash_bool(h, r.grounded), r.dt_s)
+}
+
+/// Parameters controlling future horizon sampling and critically damped velocity/yaw tracking.
+@derive(Copy, Eq)
+pub struct TrajectoryPredictorConfig {
+    /// Standard future horizons in seconds, in the character's local frame.
+    pub horizons_s: [f32; 3] = [0.2, 0.4, 0.6]
+    pub vel_halflife_s: f32 = 0.25
+    pub rot_halflife_s: f32 = 0.18
+    pub max_speed_mps: f32 = 24.0
+    pub max_accel_mps2: f32 = 60.0
+    pub max_ang_vel_rps: f32 = 18.0
+}
+
+/// Stateful critically damped spring-damper predictor outputting local-space `TrajectoryPoint`s.
+@derive(Copy, Eq)
+pub struct TrajectoryPredictor {
+    pub config: TrajectoryPredictorConfig = TrajectoryPredictorConfig {}
+    /// Tracked horizontal velocity `(vx, vz)` and acceleration `(ax, az)` in world space.
+    pub vel_xz: math.Vec2 = math.Vec2.ZERO
+    pub accel_xz: math.Vec2 = math.Vec2.ZERO
+    pub yaw: f32 = 0.0
+    pub yaw_vel: f32 = 0.0
+    pub primed: bool = false
+}
+
+pub fn TrajectoryPredictor.new(config: TrajectoryPredictorConfig = TrajectoryPredictorConfig {}) -> TrajectoryPredictor {
+    TrajectoryPredictor { config }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TrajectoryPredictor.reset(mut p: TrajectoryPredictor) {
+    p = TrajectoryPredictor { config: p.config }
+}
+
+/// Reduces an angle in radians to `[-pi, pi]` using pure IEEE power-of-two reduction.
+/// Uses only `+`, `-`, `*`, and `/` so results stay bit-exact across targets.
+@budget(max_heap_allocs: 0)
+priv fn wrap_angle_rad(rad: f32) -> f32 {
+    if !rad.is_finite() {
+        return 0.0
+    }
+    if rad >= -PI_F32 && rad <= PI_F32 {
+        return rad
+    }
+    let rest = rad.abs()
+    let period = TAU_F32
+    while period <= rest * 0.5 {
+        period *= 2.0
+    }
+    while rest >= TAU_F32 {
+        if rest >= period {
+            rest -= period
+        }
+        if period == TAU_F32 {
+            break
+        }
+        period *= 0.5
+    }
+    let signed = if rad < 0.0 { -rest } else { rest }
+    let wrapped = if signed > PI_F32 {
+        signed - TAU_F32
+    } else if signed < -PI_F32 {
+        signed + TAU_F32
+    } else {
+        signed
+    }
+    if !wrapped.is_finite() { 0.0 } else { wrapped }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_vec2_mag(v: math.Vec2, max_len: f32) -> math.Vec2 {
+    if !v.x.is_finite() || !v.y.is_finite() || !(max_len > 0.0) {
+        return math.Vec2.ZERO
+    }
+    let sq = v.x * v.x + v.y * v.y
+    let limit_sq = max_len * max_len
+    if sq <= limit_sq {
+        return v
+    }
+    let s = max_len / std.f32.sqrt(sq)
+    math.Vec2 { x: v.x * s, y: v.y * s }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn predict_vel_axis_offset(v: f32, a: f32, v_goal: f32, y: f32, dt: f32) -> f32 {
+    let j0 = v - v_goal
+    let j1 = a + j0 * y
+    let e = fast_negexp(y * dt)
+    let inv_y = 1.0 / y
+    let inv_y2 = inv_y * inv_y
+    // Exact integral of `v_goal + e^(-y*t) * (j0 + j1*t)` from `0` to `dt`.
+    (-j1 * inv_y2) * e + ((-j0 - j1 * dt) * inv_y) * e + (j1 * inv_y2) + j0 * inv_y + v_goal * dt
+}
+
+@budget(max_heap_allocs: 0)
+priv fn predict_yaw_at(yaw: f32, yaw_vel: f32, desired_yaw: f32, y: f32, dt: f32) -> f32 {
+    let dyaw = wrap_angle_rad(desired_yaw - yaw)
+    let j0 = -dyaw
+    let j1 = yaw_vel + j0 * y
+    let e = fast_negexp(y * dt)
+    wrap_angle_rad(desired_yaw + e * (j0 + j1 * dt))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn world_xz_to_local(wx: f32, wz: f32, facing_yaw: f32) -> math.Vec2 {
+    let turns = facing_yaw / TAU_F32
+    let c = cos_turns(turns)
+    let s = sin_turns(turns)
+    // Matches the root-frame Y rotation convention used in `motion_match.blood`.
+    math.Vec2 { x: c * wx - s * wz, y: s * wx + c * wz }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn halflife_rate(halflife_s: f32) -> f32 {
+    let hl = if halflife_s.is_finite() && halflife_s > 1.0e-3 { halflife_s } else { 0.2 }
+    TWO_LN2 / hl
+}
+
+/// Updates internal spring-damper state from `realized` and predicts local-space root offsets
+/// and unit facing vectors at `config.horizons_s`. Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn TrajectoryPredictor.predict(mut p: TrajectoryPredictor, realized: RealizedMotion3D) -> [TrajectoryPoint; 3] {
+    let dt = if realized.dt_s.is_finite() && realized.dt_s > 0.0 { realized.dt_s } else { 1.0 / 60.0 }
+    let v_now = clamp_vec2_mag(math.Vec2 { x: realized.vel.x, y: realized.vel.z }, p.config.max_speed_mps)
+    let v_goal = clamp_vec2_mag(math.Vec2 { x: realized.desired_vel.x, y: realized.desired_vel.z }, p.config.max_speed_mps)
+    let facing = wrap_angle_rad(realized.facing_yaw)
+    let desired_yaw = wrap_angle_rad(realized.desired_yaw)
+    let ang_lim = if p.config.max_ang_vel_rps.is_finite() && p.config.max_ang_vel_rps > 0.0 {
+        p.config.max_ang_vel_rps
+    } else { 18.0 }
+    let w_now = if realized.angular_vel.is_finite() {
+        clamp_f32(realized.angular_vel, -ang_lim, ang_lim)
+    } else { 0.0 }
+
+    let y_vel = halflife_rate(p.config.vel_halflife_s)
+    let y_rot = halflife_rate(p.config.rot_halflife_s)
+
+    if !p.primed {
+        p.primed = true
+        p.vel_xz = v_now
+        p.accel_xz = math.Vec2.ZERO
+        p.yaw = facing
+        p.yaw_vel = w_now
+    } else {
+        // Estimate realized acceleration without magnifying teleport spikes.
+        let raw_ax = (v_now.x - p.vel_xz.x) / dt
+        let raw_az = (v_now.y - p.vel_xz.y) / dt
+        let est_a = clamp_vec2_mag(math.Vec2 { x: raw_ax, y: raw_az }, p.config.max_accel_mps2)
+        let blend = 1.0 - fast_negexp(y_vel * dt)
+        p.accel_xz = math.Vec2 {
+            x: p.accel_xz.x + (est_a.x - p.accel_xz.x) * blend
+            y: p.accel_xz.y + (est_a.y - p.accel_xz.y) * blend
+        }
+        p.vel_xz = v_now
+        p.yaw = facing
+        p.yaw_vel = w_now
+    }
+
+    let out = [TrajectoryPoint { pos: math.Vec2.ZERO, facing: math.Vec2.Y }; 3]
+    for i in 0..3 {
+        let h_raw = p.config.horizons_s[i]
+        let h = if h_raw.is_finite() && h_raw > 0.0 { h_raw } else { 0.0 }
+        let wx = predict_vel_axis_offset(p.vel_xz.x, p.accel_xz.x, v_goal.x, y_vel, h)
+        let wz = predict_vel_axis_offset(p.vel_xz.y, p.accel_xz.y, v_goal.y, y_vel, h)
+        let pred_yaw = predict_yaw_at(p.yaw, p.yaw_vel, desired_yaw, y_rot, h)
+        let rel_yaw = wrap_angle_rad(pred_yaw - facing)
+        let rel_turns = rel_yaw / TAU_F32
+        out[i] = TrajectoryPoint {
+            pos: world_xz_to_local(wx, wz, facing)
+            facing: math.Vec2 { x: sin_turns(rel_turns), y: cos_turns(rel_turns) }
+        }
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+pub fn TrajectoryPredictor.state_hash(p: TrajectoryPredictor) -> u64 {
+    let h = hash_bool(FNV_OFFSET_BASIS, p.primed)
+    h = hash_f32(hash_f32(h, p.vel_xz.x), p.vel_xz.y)
+    h = hash_f32(hash_f32(h, p.accel_xz.x), p.accel_xz.y)
+    h = hash_f32(hash_f32(h, p.yaw), p.yaw_vel)
+    for t in p.config.horizons_s {
+        h = hash_f32(h, t)
+    }
+    h = hash_f32(hash_f32(h, p.config.vel_halflife_s), p.config.rot_halflife_s)
+    hash_f32(hash_f32(hash_f32(h, p.config.max_speed_mps), p.config.max_accel_mps2), p.config.max_ang_vel_rps)
+}
