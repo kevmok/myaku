@@ -105,7 +105,7 @@ Additional CodeMode ops in `pkg/myaku_mcp/vfx_ops.blood`: `recipes`, `describe`,
 | Recipe complexity | `<= 32` layers, `<= 131,072` transient vertices (`8 MiB`), `<= 65,536` sustained particles |
 | VFX GPU pipelines | Strictly `2` PSOs (`vfx` + `vfx_decal`); `vfx_overdraw` is lab-only via `init_with_diagnostics` |
 | Upload staging | `VFX_PAGE_VERTICES = 12,288` verts/page, `VFX_DECAL_VERTICES = 4,096` verts (`256 KiB`) |
-| `std140` uniforms | `VfxVertUniform`: `112 B`; `VfxFragUniform`: `160 B` (`VfxOverdrawUniform`: `144 B`) |
+| `std140` uniforms | `VfxVertUniform`: `112 B`; `VfxFragUniform`: `160 B` (`VfxOverdrawUniform`: `160 B`) |
 | Fragment samplers | `5` independent slots on `space2`: `scene_depth` (`t0`/`s0`), `base_tex` (`t1`/`s1`), `gradient_lut` (`t2`/`s2`), `motion_tex` (`t3`/`s3`), `refract_tex` (`t4`/`s4`) so `refract` coexists with `motion_vectors` |
 | Built-in VFX meshes | `shard`, `droplet` (`teardrop`), and `slash` in [vfx_mesh.blood](../pkg/author/vfx_mesh.blood); non-additive self-occlusion sorts in [vfx_order.blood](../pkg/world/vfx_order.blood) |
 | Shader features | 17 flags including Bit 14 (`gradient_by_rgb`), Bit 15 (`refract`), and Bit 16 (`fresnel_rim` cel-shaded dark silhouette + glossy specular highlight; `fresnel_power` in `(0, 15.9375]`, `fresnel_strength` in `[0, 2.55]`) |
