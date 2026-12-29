@@ -42,7 +42,6 @@ export const FIXED_TICK_HZ = 60
 export const FIXED_TICK_MS = 1000 / FIXED_TICK_HZ
 export const MAX_FRAME_DELTA_MS = 100
 
-const FIXED_TICK_DT = 1 / FIXED_TICK_HZ
 const FIXED_TICK_EPS_MS = 1e-6
 const HUD_BYTES = 4096
 const SFX_SECONDS = 1.8
@@ -1529,7 +1528,7 @@ class OrbitCamera {
 
   /** Takes the game's own framing, at once. */
   frameUp(hud) {
-    this.yaw = this.goalYaw = this.homeYaw = hud.cam_yaw
+    this.yaw = this.steeringYaw = this.goalYaw = this.homeYaw = hud.cam_yaw
     this.pitch = this.goalPitch = hud.cam_pitch
     this.target = [hud.cam_x, hud.cam_y, hud.cam_z]
     this.zoom = this.goalZoom = 1
@@ -1550,11 +1549,8 @@ class OrbitCamera {
 
   update(hud, dt, { sway, aspect, calm }) {
     this.time += dt
-    this.sinceDrag += dt
     const goal = [hud.cam_x, hud.cam_y, hud.cam_z]
-    if (hud.follow) {
-      this.trail(goal, dt)
-    } else if (sway && !calm) {
+    if (!hud.follow && sway && !calm) {
       this.goalYaw = this.homeYaw + Math.sin(this.time * 0.17) * 0.62
     }
     this.yaw = mix(this.yaw, this.goalYaw, ease(14, dt))
@@ -1577,10 +1573,12 @@ class OrbitCamera {
     return this.view
   }
 
-  /** Swings round behind the way the marble is going, unless someone just looked around. */
-  trail(goal, dt) {
-    if (this.last && dt > 0 && this.sinceDrag > 1.6) {
-      const [vx, vz] = [(goal[0] - this.last[0]) / dt, (goal[2] - this.last[2]) / dt]
+  /** Only tick snapshots steer the marble. The display smooths its own yaw toward the same goal. */
+  trail(hud, dt) {
+    this.sinceDrag += dt
+    if (this.last && this.sinceDrag > 1.6) {
+      const vx = (hud.cam_x - this.last.cam_x) / dt
+      const vz = (hud.cam_z - this.last.cam_z) / dt
       const speed = Math.hypot(vx, vz)
       if (speed > 0.8 && speed < 20) {
         const off = ((Math.atan2(-vx, -vz) - this.goalYaw + Math.PI * 3) % TAU + TAU) % TAU - Math.PI
@@ -1588,7 +1586,8 @@ class OrbitCamera {
         if (Math.abs(off) < 2.2) this.goalYaw += off * ease(clamp(speed * 0.35, 0, 1.3), dt)
       }
     }
-    if (dt > 0) this.last = goal
+    this.last = hud
+    this.steeringYaw = mix(this.steeringYaw, this.goalYaw, ease(14, dt))
   }
 }
 
@@ -1765,9 +1764,7 @@ export class MyakuWeb3DPlayer {
       else this.frame(0)
       return this
     } catch (error) {
-      this.engine = null
-      this.detachListeners()
-      this.renderer?.destroy?.()
+      this.destroy()
       this.renderer = null
       throw error
     }
@@ -1850,7 +1847,8 @@ export class MyakuWeb3DPlayer {
 
   pause() {
     this.running = false
-    if (this.request) cancelAnimationFrame(this.request)
+    if (this.request != null) cancelAnimationFrame(this.request)
+    this.request = null
   }
 
   loop(now) {
@@ -1888,28 +1886,37 @@ export class MyakuWeb3DPlayer {
     const { engine, canvas, renderer, camera } = this
     const frameMs = Number.isFinite(dt) ? clamp(dt * 1000, 0, MAX_FRAME_DELTA_MS) : 0
     const clampedDt = frameMs / 1000
+    const rate = this.hud.tick_rate
+    const tickRate = Number.isInteger(rate) && rate >= 30 && rate <= 240 ? rate : FIXED_TICK_HZ
+    const fixedTickMs = 1000 / tickRate
+    const fixedTickDt = 1 / tickRate
     this.accumulatorMs += frameMs
     let steps = 0
     let cues = 0
-    while (this.accumulatorMs + FIXED_TICK_EPS_MS >= FIXED_TICK_MS) {
-      this.accumulatorMs -= FIXED_TICK_MS
+    let hud = this.hud
+    while (this.accumulatorMs + FIXED_TICK_EPS_MS >= fixedTickMs) {
+      this.accumulatorMs -= fixedTickMs
       const buttons = this.attract ? BUTTON_3D.AUTOPILOT : this.keys | this.virtual.buttons
-      const held = { moveX: this.virtual.moveX, moveY: this.virtual.moveY, buttons, yaw: camera.yaw }
+      const held = { moveX: this.virtual.moveX, moveY: this.virtual.moveY, buttons, yaw: camera.steeringYaw }
       engine.setInput(held)
       for (const { action, ray } of this.actions) engine.setInput({ ...held, action, ray })
       this.actions = []
-      cues |= engine.step(FIXED_TICK_DT)
+      cues |= engine.step(fixedTickDt)
+      if (hud.follow) {
+        hud = engine.hud()
+        camera.trail(hud, fixedTickDt)
+      }
       steps += 1
     }
     if (steps > 0) {
       if (!this.attract) this.speaker.play(cues)
-      const hud = engine.hud()
+      if (!hud.follow) hud = engine.hud()
       const changed = hudChanged(this.hud, hud)
       this.hud = hud
       if (hud.lighting) this.lighting = hud.lighting
       if (changed) this.notify(this.options.onHudUpdate, hud)
     }
-    const alpha = clamp(this.accumulatorMs / FIXED_TICK_MS, 0, 1)
+    const alpha = clamp(this.accumulatorMs / fixedTickMs, 0, 1)
     engine.setAlpha?.(alpha)
     let renderHud = this.hud
     let bodies

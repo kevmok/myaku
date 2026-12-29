@@ -33,7 +33,6 @@ export const FIXED_TICK_HZ = 60
 export const FIXED_TICK_MS = 1000 / FIXED_TICK_HZ
 export const MAX_FRAME_DELTA_MS = 100
 
-const FIXED_TICK_DT = 1 / FIXED_TICK_HZ
 const FIXED_TICK_EPS_MS = 1e-6
 const HUD_BYTES = 4096
 const SFX_SECONDS = 1.2
@@ -1514,8 +1513,7 @@ export class MyakuWebPlayer {
       else this.frame(0)
       return this
     } catch (error) {
-      this.engine = null
-      this.detachListeners()
+      this.destroy()
       throw error
     }
   }
@@ -1588,7 +1586,8 @@ export class MyakuWebPlayer {
 
   pause() {
     this.running = false
-    cancelAnimationFrame(this.request)
+    if (this.request != null) cancelAnimationFrame(this.request)
+    this.request = null
   }
 
   loop(now) {
@@ -1614,17 +1613,21 @@ export class MyakuWebPlayer {
   advance(dt) {
     const { engine } = this
     const frameMs = Number.isFinite(dt) ? clamp(dt * 1000, 0, MAX_FRAME_DELTA_MS) : 0
+    const rate = this.hud.tick_rate
+    const tickRate = Number.isInteger(rate) && rate >= 30 && rate <= 240 ? rate : FIXED_TICK_HZ
+    const fixedTickMs = 1000 / tickRate
+    const fixedTickDt = 1 / tickRate
     this.accumulatorMs += frameMs
     let steps = 0
     let cues = 0
     let hud = this.hud
-    while (this.accumulatorMs + FIXED_TICK_EPS_MS >= FIXED_TICK_MS) {
-      this.accumulatorMs -= FIXED_TICK_MS
+    while (this.accumulatorMs + FIXED_TICK_EPS_MS >= fixedTickMs) {
+      this.accumulatorMs -= fixedTickMs
       const input = this.attract
         ? this.pilot({ hud, bodies: engine.bodies() })
         : this.readInput()
       engine.setInput(input)
-      cues |= engine.step(FIXED_TICK_DT)
+      cues |= engine.step(fixedTickDt)
       this.taps = 0
       hud = engine.hud()
       steps += 1
@@ -1635,7 +1638,7 @@ export class MyakuWebPlayer {
       this.hud = hud
       if (changed) this.notify(this.options.onHudUpdate, hud)
     }
-    const alpha = clamp(this.accumulatorMs / FIXED_TICK_MS, 0, 1)
+    const alpha = clamp(this.accumulatorMs / fixedTickMs, 0, 1)
     engine.setAlpha?.(alpha)
     let renderHud = this.hud
     let bodies

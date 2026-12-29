@@ -2,9 +2,10 @@
 // Also runs under Node 18+. Exits 1 on the first broken promise.
 
 import { readFile } from "node:fs/promises"
+import { makeCanvas } from "../../web/runtime/test_canvas.mjs"
 import {
   ACTION, BODY_STRIDE, BUTTON_3D, FIXED_TICK_HZ, FIXED_TICK_MS, GAMES_3D, MAX_FRAME_DELTA_MS, PARTICLE_STRIDE, ROLE_3D,
-  SCENE_3D_GAME_ID, SFX_3D, loadMyaku3DEngine,
+  SCENE_3D_GAME_ID, SFX_3D, createMyakuWeb3DPlayer, loadMyaku3DEngine,
 } from "./myaku-web3d-player.mjs"
 
 const [wasmPath, ...scenePaths] = process.argv.slice(2)
@@ -67,6 +68,7 @@ function farthest(homes, { count, data }) {
 /** Lets the game play itself for TICKS ticks. The same arguments must give the same answer. */
 function play(engine, load, checked) {
   load(engine)
+  const dt = 1 / engine.hud().tick_rate
   const homes = []
   let cues = 0
   let particles = 0
@@ -75,7 +77,7 @@ function play(engine, load, checked) {
   for (let i = 0; i < TICKS; i++) {
     engine.setInput({ buttons: BUTTON_3D.AUTOPILOT })
     const from = performance.now()
-    cues |= engine.step(DT)
+    cues |= engine.step(dt)
     slowest = Math.max(slowest, performance.now() - from)
     if (!checked) continue
     checkFrame(engine, engine.hud())
@@ -115,6 +117,7 @@ for (const { id, title } of GAMES_3D) {
   const second = play(await loadMyaku3DEngine(module), load, false)
   const { hud, moved, cues, particles } = first
   expect(hud.game_id === id && hud.title === title, `${title}: wrong HUD`)
+  expect(hud.tick_rate === FIXED_TICK_HZ, `${title}: wrong tick rate`)
   expect(hud.tick === TICKS, `${title}: ran ${hud.tick} ticks, not ${TICKS}`)
   expect(moved > 1, `${title}: nothing moved more than ${moved.toFixed(2)} m`)
   expect(hud.score > 0, `${title}: scored nothing in ${TICKS} ticks`)
@@ -161,6 +164,7 @@ for (const path of scenePaths) {
   load(engine)
   const start = engine.hud()
   expect(start.game_id === SCENE_3D_GAME_ID && start.title === authored.name, `${path}: wrong HUD`)
+  expect(start.tick_rate === authored.tick_rate, `${path}: wrong tick rate`)
   // Prefabs may make an entity visual-only, so the JSON alone only bounds the count.
   expect(start.bodies > 0 && start.bodies <= authored.entities.length, `${path}: ${start.bodies} bodies for ${authored.entities.length} entities`)
   const { hud, moved } = play(engine, load, true)
@@ -171,7 +175,7 @@ for (const path of scenePaths) {
   expect(balls.length > 0, `${path}: no ball was thrown`)
   mash(engine, 600)
   engine.setInput({ action: ACTION.RESET })
-  engine.step(1 / authored.tick_rate + 1e-4)
+  engine.step(1 / start.tick_rate)
   expect(engine.hud().bodies === start.bodies, `${path}: reset left ${engine.hud().bodies} bodies`)
   console.log(`scene     ${authored.name}: ${start.bodies} bodies, ${TICKS} ticks, moved ${moved.toFixed(1)} m, hash ${hud.state_hash} replayed`)
   if (start.undrawn > 0) {
@@ -232,6 +236,32 @@ for (const path of scenePaths) {
     expect(cur.tick === ref.tick && cur.state_hash === ref.state_hash, `${hz} Hz diverged from 60 Hz (${cur.tick} vs ${ref.tick}, ${cur.state_hash} vs ${ref.state_hash})`)
   }
   console.log(`parity    60/120/144/240 Hz -> ${ref.tick} ticks, hash ${ref.state_hash}`)
+}
+
+// Exercise the real player input loop, including frames with zero or multiple marble ticks.
+{
+  const roll = async (hz) => {
+    const player = createMyakuWeb3DPlayer(makeCanvas("3d"), {
+      wasmUrl: module, gameId: 1, seed: 7, autoStart: false, autoAudio: false,
+    })
+    await player.ready
+    try {
+      const initialYaw = player.hud.cam_yaw
+      player.setVirtualInput({ up: true, right: true })
+      for (let frame = 0; frame < 2 * hz; frame++) player.frame(1 / hz)
+      expect(player.recoveries === 0 && player.hud.tick === 120, `${hz} Hz: incomplete marble run`)
+      expect(Math.abs(player.camera.steeringYaw - initialYaw) > 0.01, `${hz} Hz: marble steering never turned`)
+      return player.hud.state_hash
+    } finally {
+      player.destroy()
+    }
+  }
+  const hash = await roll(60)
+  for (const hz of [30, 120, 144]) {
+    const actual = await roll(hz)
+    expect(actual === hash, `${hz} Hz marble steering diverged from 60 Hz (${actual} vs ${hash})`)
+  }
+  console.log(`steering  30/60/120/144 Hz -> 120 marble ticks, hash ${hash}`)
 }
 
 // Verify 3D presentation alpha interpolation without changing state_hash.
