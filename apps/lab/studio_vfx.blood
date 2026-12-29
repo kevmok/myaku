@@ -677,6 +677,9 @@ pub struct VfxAudition {
     priv disk_sources: Vec<procgen.VfxSource> = []
     priv layer_textures: Vec<procgen.VfxLayerTextures> = []
     priv textures_dirty: bool = true
+    priv mcp_doc_gen: u64 = 0
+    priv mcp_doc_hash: str = ""
+    priv mcp_preview_seq: u64 = 0
     priv trial_saved_patch: Option<(u64, world.VfxLayerPatch)> = .None
     priv trial_rebuilt: bool = false
     pub last_sim_hash: u64 = 0
@@ -839,6 +842,32 @@ priv fn vfx_batches_need_texture_bind(textures: [procgen.VfxLayerTextures], batc
     false
 }
 
+priv fn vfx_audition_needs_texture_bind(a: VfxAudition) -> bool {
+    if a.textures_dirty { return true }
+    if !a.take_player.is_empty() {
+        return !a.layer_textures.is_empty() && !a.take_player[0].batches.is_empty()
+            && vfx_batches_need_texture_bind(a.layer_textures, a.take_player[0].batches)
+    }
+    !a.layer_textures.is_empty() && !a.batches.is_empty()
+        && vfx_batches_need_texture_bind(a.layer_textures, a.batches)
+}
+
+priv fn vfx_audition_clear_batch_textures(mut a: VfxAudition) {
+    if !a.take_player.is_empty() {
+        for b in mut a.take_player[0].batches {
+            b.texture = .None
+            b.gradient_lut = .None
+            b.motion_vectors = .None
+        }
+        return
+    }
+    for b in mut a.batches {
+        b.texture = .None
+        b.gradient_lut = .None
+        b.motion_vectors = .None
+    }
+}
+
 /// Uploads and binds prepared per-layer CPU textures, HDR LUTs, and motion vectors onto the active batches
 /// (`a.take_player[0].batches` when an audition take is open, otherwise `a.batches`).
 /// Pass `force: true` when replacing the `PbrRenderer3D` instance. (Package-private to `lab_app` for `studio_host.blood`.)
@@ -867,7 +896,48 @@ priv fn vfx_audition_bind_textures(mut a: VfxAudition, mut r: draw.PbrRenderer3D
     a.textures_dirty = false
 }
 
+@budget(max_heap_allocs: 0)
+priv fn vfx_light_score(l: world.VfxImpactLight) -> f32 {
+    if !l.pos.is_finite() || !l.intensity.is_finite() || !l.range.is_finite() || l.intensity <= 0.0 || l.range <= 0.0 {
+        return 0.0
+    }
+    let lum = 0.2126 * l.color[0] + 0.7152 * l.color[1] + 0.0722 * l.color[2]
+    std.num.max(0.0f32, lum) * l.intensity * l.range * l.range
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vfx_light_outranks(a: world.VfxImpactLight, b: world.VfxImpactLight) -> bool {
+    if a.priority != b.priority { return a.priority > b.priority }
+    let sa = vfx_light_score(a)
+    let sb = vfx_light_score(b)
+    if sa != sb { return sa > sb }
+    a.occurrence_id < b.occurrence_id
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vfx_compact_top6_lights(mut out: Vec<world.VfxImpactLight>) {
+    if out.len() <= 6 { return }
+    let top = [out[0]; 6]
+    let count: u64 = 0
+    for i in 0..out.len() {
+        let cand = out[i]
+        if vfx_light_score(cand) <= 0.0 { continue }
+        let pos = count
+        while pos > 0 && vfx_light_outranks(cand, top[pos - 1]) {
+            if pos < 6 { top[pos] = top[pos - 1] }
+            pos -= 1
+        }
+        if pos < 6 {
+            top[pos] = cand
+            if count < 6 { count += 1 }
+        }
+    }
+    out.clear()
+    for i in 0..count { out.push(top[i]) }
+}
+
 /// Writes live transient impact lights from the active effect or audition take into `out`.
+/// Compacts to top-6 priority before capacity can saturate so later high-priority impacts are never dropped.
 /// (Package-private to `lab_app` for `studio_host.blood`.)
 @budget(max_heap_allocs: 0)
 priv fn vfx_audition_write_lights(a: VfxAudition, mut out: Vec<world.VfxImpactLight>) -> u64 {
@@ -876,12 +946,89 @@ priv fn vfx_audition_write_lights(a: VfxAudition, mut out: Vec<world.VfxImpactLi
         for s in a.take_player[0].slots {
             if s.disabled || !s.spawned { continue }
             let .Some(ei) = s.effect_index else { continue }
+            let need = a.take_player[0].effects[ei].layer_count()
+            if out.cap() > 6 && out.len() + need > out.cap() {
+                vfx_compact_top6_lights(mut out)
+            }
             written += a.take_player[0].effects[ei].write_lights(mut out)
         }
         return written
     }
     if a.effect.is_empty() { return 0 }
     a.effect[0].write_lights(mut out)
+}
+
+/// Adopts committed MCP library edits (`vfx.emit`/`vfx.patch`) and preview/transport state
+/// (`vfx.preview`, `vfx.scrub`, `studio.focus`) onto the live Studio VFX Floor audition.
+priv fn vfx_audition_adopt_mcp_state(mut a: VfxAudition, snap: myaku_mcp.EngineVfxSyncSnapshot) needs { std.sys.Fs } {
+    let lib_changed = false
+    if snap.docs_mutated && snap.library is .Some(lib)
+        && (snap.doc_generation != a.mcp_doc_gen || snap.hashes.combined_blake3 != a.mcp_doc_hash) {
+        let _ = a.try_vfx(.None)
+        a.live_lib = vfx_clone_lib(lib)
+        a.live_hashes = snap.hashes.clone()
+        a.mcp_doc_gen = snap.doc_generation
+        a.mcp_doc_hash = snap.hashes.combined_blake3.clone()
+        a.view.generation += 1
+        a.vfx_revision += 1
+        a.validation_error = ""
+        a.view.error = .None
+        a.recompute_dirty()
+        lib_changed = true
+    }
+
+    let requested = snap.view.sanitized()
+    let explicit_preview = snap.preview_seq != a.mcp_preview_seq
+    if explicit_preview { a.mcp_preview_seq = snap.preview_seq }
+    let preset_changed = !requested.preset.is_empty() && requested.preset != a.view.preset
+        && vfx_find_recipe(a.live_lib, requested.preset).is_some()
+    let look_changed = requested.look != a.view.look
+        && (requested.look.is_empty() || vfx_find_look(a.live_lib, requested.look).is_some())
+    let seed_changed = requested.seed != a.view.seed
+    let rate_changed = requested.rate != a.view.rate
+    let scale_changed = requested.scale != a.view.scale
+    let intensity_changed = requested.intensity != a.view.intensity
+    let take_cleared = false
+
+    if explicit_preview || preset_changed {
+        let _ = a.try_vfx(.None)
+        if a.take.is_some() || !a.take_player.is_empty() {
+            a.take = .None
+            a.take_player.clear()
+            a.last_take_frame.clear()
+            take_cleared = true
+        }
+        if preset_changed && vfx_find_recipe(a.live_lib, requested.preset) is .Some(ri) {
+            a.view.preset = requested.preset.clone()
+            a.muted.clear()
+            a.solo = .None
+            a.pin = .None
+            a.seed_stream_notice = ""
+            a.view.layer_id = if a.live_lib.recipes[ri].layers.is_empty() { .None }
+                else { .Some(a.live_lib.recipes[ri].layers[0].id.clone()) }
+        }
+    }
+    if explicit_preview || look_changed {
+        if requested.look.is_empty() || vfx_find_look(a.live_lib, requested.look).is_some() {
+            a.preview_look = requested.look.clone()
+            a.view.look = requested.look.clone()
+        }
+    }
+    if explicit_preview || seed_changed { a.view.seed = requested.seed }
+    if explicit_preview || rate_changed {
+        a.view.set_rate(requested.rate)
+        a.tick_accum_num = 0
+    }
+    if explicit_preview || scale_changed { a.view.scale = requested.scale }
+    if explicit_preview || intensity_changed { a.view.intensity = requested.intensity }
+    a.view.paused = requested.paused
+
+    if lib_changed || take_cleared || preset_changed || look_changed || rate_changed || scale_changed || intensity_changed {
+        a.view.tick = requested.tick
+        a.rebuild_runtime_disk(true)
+    } else if seed_changed || a.view.tick != requested.tick {
+        a.seek_exact(requested.tick)
+    }
 }
 
 priv fn VfxAudition.install_prepared(mut a: VfxAudition, filtered: author.VfxRecipe, move assets: procgen.VfxAssets, origin: math.Vec3, reseek: bool) {
@@ -927,6 +1074,22 @@ priv fn VfxAudition.rebuild_runtime(mut a: VfxAudition, reseek: bool) {
             a.view.error = .Some(a.validation_error.clone())
             return
         } }
+        for (ei, preset_id) in player.effect_presets() {
+            let .Some(ri) = vfx_find_recipe(a.live_lib, preset_id) else { continue }
+            let meshes = procgen.decode_vfx_recipe_meshes(a.live_lib.recipes[ri], a.disk_sources) catch { e => {
+                a.validation_error = sanitize_vfx_error("${e.path}: ${e.error}")
+                a.view.error = .Some(a.validation_error.clone())
+                return
+            } }
+            while !meshes.is_empty() {
+                let .Ok(model) = try meshes.pop() else { break }
+                if !player.register_effect_mesh(ei, move model) {
+                    a.validation_error = sanitize_vfx_error("GLB mesh vertex_count mismatch for preset '$preset_id'")
+                    a.view.error = .Some(a.validation_error.clone())
+                    return
+                }
+            }
+        }
         let sources = player.batch_sources()
         let take_textures = Vec.with_capacity<procgen.VfxLayerTextures>(sources.len())
         for (ev_idx, layer_idx) in sources {
@@ -999,6 +1162,8 @@ priv fn VfxAudition.rebuild_runtime(mut a: VfxAudition, reseek: bool) {
         at: [origin.x, origin.y, origin.z]
         look: a.preview_look.clone()
         seed: a.view.seed
+        scale: a.view.scale
+        intensity: a.view.intensity
     }
     let assets = if vfx_recipe_has_disk_assets(filtered) {
         procgen.prepare_vfx_cached(tmp_lib, req, a.disk_sources, a.view.rate) catch { e => {
@@ -1303,8 +1468,9 @@ pub fn VfxAudition.try_vfx(mut a: VfxAudition, trial: Option<VfxTrial>) -> bool 
         a.validation_error = sanitize_vfx_error("${e.path}: ${e.error}")
         return false
     } }
+    let filtered_trial = vfx_filtered_recipe(res.recipes[t.recipe_index], a.muted, a.solo)
     let tmp_lib = author.VfxLibrary {
-        recipes: [vfx_filtered_recipe(res.recipes[t.recipe_index], a.muted, a.solo)]
+        recipes: [filtered_trial.clone()]
         looks: res.looks
         sets: []
     }
@@ -1314,11 +1480,20 @@ pub fn VfxAudition.try_vfx(mut a: VfxAudition, trial: Option<VfxTrial>) -> bool 
         at: [origin.x, origin.y, origin.z]
         look: a.preview_look.clone()
         seed: a.view.seed
+        scale: a.view.scale
+        intensity: a.view.intensity
     }
-    let assets = procgen.prepare_vfx_procedural(tmp_lib, req, a.view.rate) catch { e => {
-        a.validation_error = sanitize_vfx_error("${e.path}: ${e.error}")
-        return false
-    } }
+    let assets = if vfx_recipe_has_disk_assets(filtered_trial) {
+        procgen.prepare_vfx_cached(tmp_lib, req, a.disk_sources, a.view.rate) catch { e => {
+            a.validation_error = sanitize_vfx_error("${e.path}: ${e.error}")
+            return false
+        } }
+    } else {
+        procgen.prepare_vfx_procedural(tmp_lib, req, a.view.rate) catch { e => {
+            a.validation_error = sanitize_vfx_error("${e.path}: ${e.error}")
+            return false
+        } }
+    }
     let fx = move assets.effect
     let dur = a.duration_ticks()
     fx.restart(origin, a.view.seed)
@@ -1512,6 +1687,8 @@ pub fn VfxAudition.apply(mut a: VfxAudition, cmd: VfxCommand) -> VfxApplyReport 
                 a.view.preset = preset.clone()
                 a.preview_look = ""
                 a.view.look = ""
+                a.view.scale = 1.0
+                a.view.intensity = 1.0
                 a.muted.clear()
                 a.solo = .None
                 a.pin = .None
@@ -1959,6 +2136,7 @@ priv struct VfxFloorPicture {
     sphere_mesh: u64
     mannequin_mat: u64
     dummy_mat: u64
+    vfx_upload_mark: draw.UploadMark
     backdrop: Option<studio.VfxBackdropPreset> = .None
 }
 
@@ -2041,7 +2219,8 @@ priv fn new_vfx_picture(g: Gpu6, size: PictureSize, glyphs: draw.TextOverlay) ->
     let floor_mat = r.upload_material(vfx_floor_mat_for(.NeutralGrid))
     let mannequin_mat = r.upload_material(vfx_solid_mat([0.36, 0.40, 0.46], 0.65))
     let dummy_mat = r.upload_material(vfx_solid_mat([0.48, 0.34, 0.30], 0.72))
-    VfxFloorPicture { renderer: move r, floor_mesh, floor_mat, box_mesh, sphere_mesh, mannequin_mat, dummy_mat }
+    let vfx_upload_mark = r.mark_uploads()
+    VfxFloorPicture { renderer: move r, floor_mesh, floor_mat, box_mesh, sphere_mesh, mannequin_mat, dummy_mat, vfx_upload_mark }
 }
 
 priv fn close_vfx_picture(mut pics: Vec<VfxFloorPicture>, g: Gpu6) needs { draw.Gpu, std.sys.Stdio } {
