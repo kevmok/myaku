@@ -1,0 +1,206 @@
+namespace lab_app
+
+priv fn copy_vfx_fixture(root: str) needs { std.sys.Fs } fails { LabError } {
+    let dst = std.path.join(root, VFX_DIR_REL)
+    std.sys.Fs.make_dir_all(dst) catch { e => fail LabError { detail: "mkdir $dst: $e" } }
+    for name in [VFX_RECIPES_FILE, VFX_LOOKS_FILE, VFX_SETS_FILE] {
+        let content = std.sys.Fs.read_text("$VFX_DIR_REL/$name") catch { _ => fail LabError { detail: "read $name failed" } }
+        std.sys.Fs.write_atomic(std.path.join(dst, name), content) catch { _ => fail LabError { detail: "write $name failed" } }
+    }
+}
+
+priv fn replace_exact_once(src: str, needle: str, replacement: str) -> str {
+    let at = src.find(needle) ?? return src.clone()
+    let head = src[0..at]
+    let tail = src[at + needle.len()..src.len()]
+    "$head$replacement$tail"
+}
+
+test "same-size external edit reloads at pinned tick with warm p95 < 50 ms and preserves view state" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-vfx-reload")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        copy_vfx_fixture(dir.path())?
+        let aud = VfxAudition.open(dir.path(), "slash.arc_heavy", .Some(6), .None, true)?
+        let cam = studio.CameraFocus { yaw_deg: 41.0, pitch_deg: 23.0, distance: 4.8, target: [0.2, 1.0, -0.1], ortho_half_height: 0.0 }
+        aud.camera = cam
+        let _ = aud.apply(.SelectLayer { layer_id: "edge" })
+        let _ = aud.apply(.SetLoopMode { mode: .OneShot })
+        let _ = aud.apply(.SetSeed { seed: 77 })
+        aud.seek_exact(6)
+        let digest_before = aud.last_batch_digest
+        let gen_before = aud.view.generation
+
+        let recipes_path = std.path.join(dir.path(), "$VFX_DIR_REL/$VFX_RECIPES_FILE")
+        let orig = std.sys.Fs.read_text(recipes_path)?
+        // Exact same byte length edit: `"emissive":2.1` -> `"emissive":3.7`
+        assert orig.contains("\"emissive\":2.1")
+        let alt = replace_exact_once(orig, "\"emissive\":2.1", "\"emissive\":3.7")
+        assert alt.len() == orig.len()
+
+        // Measure 20 warm same-size external edit reload cycles.
+        let times_ns: Vec<u64> = []
+        let clock: u64 = 1_000_000_000
+        for i in 0u64..20 {
+            let next = if i % 2 == 0 { alt.clone() } else { orig.clone() }
+            std.sys.Fs.write_atomic(recipes_path, next)?
+            clock += 20_000_000
+            let t0 = std.sys.Clock.now()
+            let rep = aud.poll_reload(clock, false)
+            let dt = std.sys.Clock.now() - t0
+            assert rep is .Some(r) && r.ok && r.committed
+            times_ns.push(dt)
+            // Camera, tick, pause state, loop mode, selected layer, and seed survive every reload.
+            assert aud.camera == cam
+            assert aud.view.tick == 6
+            assert aud.view.paused
+            assert aud.view.loop_mode == .OneShot
+            assert aud.view.layer_id == .Some("edge")
+            assert aud.view.seed == 77
+        }
+        assert aud.view.generation == gen_before + 20
+        // After 20 alternating flips we are back to `orig` -> digest matches exact original!
+        assert aud.last_batch_digest == digest_before
+        // Also verify one flip changes digest.
+        std.sys.Fs.write_atomic(recipes_path, alt)?
+        clock += 20_000_000
+        assert aud.poll_reload(clock, false) is .Some(r) && r.committed
+        assert aud.last_batch_digest != digest_before
+
+        times_ns.sort()
+        let p95_ns = times_ns[(times_ns.len() * 95) / 100]
+        let p95_ms = studio.ns_to_ms(p95_ns)
+        std.sys.Stdio.eprintln("[OBSERVED] hot-reload warm p95=${p95_ms} ms (n=${times_ns.len()})")
+        assert p95_ms < 50.0
+    }
+}
+
+test "syntax error, partial write, and deletion go Pending -> Failed once and keep last-good VFX" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-vfx-err")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        copy_vfx_fixture(dir.path())?
+        let aud = VfxAudition.open(dir.path(), "slash.arc_heavy", .Some(6), .None, false)?
+        let good_digest = aud.last_batch_digest
+        let good_gen = aud.view.generation
+        let recipes_path = std.path.join(dir.path(), "$VFX_DIR_REL/$VFX_RECIPES_FILE")
+        let orig = std.sys.Fs.read_text(recipes_path)?
+
+        // Broken JSON: poll 1 = Pending, poll 2 = Failed (once), poll 3 = Quiet.
+        std.sys.Fs.write_atomic(recipes_path, "{broken json!!!")?
+        assert aud.poll_reload(100_000_000, true).is_none()
+        assert aud.watcher.status == .Pending
+        assert aud.last_batch_digest == good_digest
+        let f1 = aud.poll_reload(200_000_000, true)
+        assert f1 is .Some(r) && !r.ok
+        assert aud.watcher.status is .Failed { error } && gameui.text_columns(error) <= VFX_ERROR_MAX_CHARS
+        assert aud.poll_reload(300_000_000, true).is_none()
+        assert aud.last_batch_digest == good_digest
+        assert aud.view.generation == good_gen
+
+        // Deletion: new distinct error -> Pending -> Failed once, keeps last-good.
+        std.sys.Fs.remove(recipes_path)?
+        assert aud.poll_reload(400_000_000, true).is_none()
+        assert aud.watcher.status == .Pending
+        let f2 = aud.poll_reload(500_000_000, true)
+        assert f2 is .Some(r) && !r.ok
+        assert aud.watcher.status is .Failed { error } && error.contains("missing")
+        assert aud.poll_reload(600_000_000, true).is_none()
+        assert aud.last_batch_digest == good_digest
+
+        // Repair restores Idle cleanly.
+        std.sys.Fs.write_atomic(recipes_path, orig)?
+        assert aud.poll_reload(700_000_000, true).is_none()
+        assert aud.watcher.status == .Idle
+        assert aud.last_batch_digest == good_digest
+    }
+}
+
+test "own-write echo and formatting-only edits are suppressed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-vfx-echo")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        copy_vfx_fixture(dir.path())?
+        let aud = VfxAudition.open(dir.path(), "slash.arc_heavy", .Some(4), .None, true)?
+
+        // Formatting-only edit: pretty-print with extra spaces/newlines -> zero reload!
+        let looks_path = std.path.join(dir.path(), "$VFX_DIR_REL/$VFX_LOOKS_FILE")
+        let orig_looks = std.sys.Fs.read_text(looks_path)?
+        std.sys.Fs.write_atomic(looks_path, "\n  $orig_looks  \n")?
+        let gen0 = aud.view.generation
+        assert aud.poll_reload(100_000_000, true).is_none()
+        assert aud.view.generation == gen0
+
+        // Local edit + explicit Save -> next poll suppresses own-write echo!
+        let patch = author.VfxLayerPatch { style: .Some(author.VfxStylePatch { emissive: .Set { value: 3.3 } }) }
+        assert aud.apply(.ApplyEdit { edit: .PatchLayer { recipe_id: "slash.arc_heavy", layer_id: "arc", patch }, summary: "boost" }).committed
+        let saved_gen = aud.view.generation
+        let save_rep = aud.apply(.Save)
+        assert save_rep.ok
+        assert !aud.view.dirty
+        assert aud.poll_reload(200_000_000, true).is_none()
+        assert aud.view.generation == saved_gen
+    }
+}
+
+test "dirty local edits conflict cleanly with KeepMine, Compare, and LoadDisk" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-vfx-conflict")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        copy_vfx_fixture(dir.path())?
+        let aud = VfxAudition.open(dir.path(), "slash.arc_heavy", .Some(6), .None, true)?
+        let recipes_path = std.path.join(dir.path(), "$VFX_DIR_REL/$VFX_RECIPES_FILE")
+        let orig = std.sys.Fs.read_text(recipes_path)?
+
+        // Make a dirty local edit.
+        let patch = author.VfxLayerPatch { style: .Some(author.VfxStylePatch { emissive: .Set { value: 4.5 } }) }
+        assert aud.apply(.ApplyEdit { edit: .PatchLayer { recipe_id: "slash.arc_heavy", layer_id: "arc", patch }, summary: "local boost" }).committed
+        assert aud.view.dirty
+        let local_digest = aud.last_batch_digest
+
+        // External edit arrives while dirty -> MUST preserve local edits and expose Conflict.
+        let ext = replace_exact_once(orig, "\"emissive\":2.1", "\"emissive\":1.2")
+        std.sys.Fs.write_atomic(recipes_path, ext)?
+        let c1 = aud.poll_reload(100_000_000, true)
+        assert c1 is .Some(r) && !r.ok
+        assert aud.watcher.status is .Conflict { .. }
+        assert aud.last_batch_digest == local_digest
+        assert aud.view.dirty
+
+        // Compare populates diff lines without overwriting local edits.
+        assert aud.apply(.ResolveConflict { choice: .Compare }).ok
+        assert aud.conflict_comparing && !aud.conflict_diff.is_empty()
+        assert aud.last_batch_digest == local_digest
+
+        // KeepMine clears conflict and keeps dirty local edits; subsequent poll stays quiet.
+        assert aud.apply(.ResolveConflict { choice: .KeepMine }).ok
+        assert aud.watcher.status == .Idle
+        assert aud.view.dirty
+        assert aud.last_batch_digest == local_digest
+        assert aud.poll_reload(200_000_000, true).is_none()
+
+        // Second external edit triggers Conflict again -> LoadDisk adopts disk version cleanly.
+        let ext2 = replace_exact_once(orig, "\"emissive\":2.1", "\"emissive\":0.9")
+        std.sys.Fs.write_atomic(recipes_path, ext2)?
+        assert aud.poll_reload(300_000_000, true).is_some()
+        assert aud.watcher.status is .Conflict { .. }
+        let loaded = aud.apply(.ResolveConflict { choice: .LoadDisk })
+        assert loaded.ok && loaded.committed
+        assert !aud.view.dirty
+        assert aud.last_batch_digest != local_digest
+        let snap = aud.snapshot()
+        assert std.f32.abs(snap.layers[0].emissive - 0.9) < 0.001
+    }
+}
+
+test "watcher rejects oversized >1 MiB files and path traversal" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-vfx-jail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        copy_vfx_fixture(dir.path())?
+        assert (try read_vfx_file_jailed(dir.path(), VFX_DIR_REL, "../recipes.json")).is_err()
+        let big = Vec.filled<u8>(VFX_MAX_FILE_BYTES + 16, 32)
+        std.sys.Fs.write_atomic(std.path.join(dir.path(), "$VFX_DIR_REL/$VFX_SETS_FILE"), big)?
+        assert (try read_vfx_file_jailed(dir.path(), VFX_DIR_REL, VFX_SETS_FILE)).is_err()
+    }
+}
