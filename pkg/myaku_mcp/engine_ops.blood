@@ -8,6 +8,7 @@ namespace myaku_mcp
 priv const SCENE_PATCH_TARGET: str = "__scene__"
 priv const MAX_STEP_TICKS: u64 = 100_000
 priv const MAX_TEMPORAL_TICKS: u64 = 20_000
+pub const SCENE_BATCH_LIMIT: u64 = 64
 priv const MAX_CHECKPOINTS: u64 = 128
 /// `why_collapse` replays from a stored world. A new one is stored this often and two are kept, so a
 /// diagnosis covers at least this many of the newest ticks.
@@ -117,7 +118,13 @@ priv struct DiskWrite {
     written_hash: u64
 }
 
+priv struct PieBranch {
+    authored: SavedState
+    saved: Vec<SavedState>
+}
+
 pub struct EngineState {
+    priv pie: Vec<PieBranch> = []
     priv generated: GeneratedState = GeneratedState {}
     priv config: ServerConfig
     priv options: EngineOptions
@@ -1672,7 +1679,7 @@ priv fn scene_apply(mut st: EngineState, args: codemode.CodeValue) -> codemode.B
     let protect = id_list(opts, "protect")?
     let .Some(raw) = opts.get_field("ops") else { fail invalid_patch("missing ops") }
     let .Array(ops) = raw else { fail invalid_patch("ops must be an array") }
-    if ops.is_empty() || ops.len() > 64 { fail invalid_patch("expected 1 to 64 operations") }
+    if ops.is_empty() || ops.len() > SCENE_BATCH_LIMIT { fail invalid_patch("expected 1 to $SCENE_BATCH_LIMIT operations") }
     let trial = EngineState {
         config: st.config.clone(), options: st.options.clone(), ops: [], seed: st.seed, rng: st.rng
         world: st.world.duplicate(), revision: st.revision, tuning: st.tuning
@@ -2087,6 +2094,7 @@ priv fn scene_save(mut st: EngineState, args: codemode.CodeValue) -> codemode.Br
 /// participate in its rollback. A person's save must survive a later checkpoint restore.
 priv fn write_scene(mut st: EngineState, raw: str, human: bool) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
     require_world(st)?
+    if !st.pie.is_empty() { fail op_error("pie_active", "Stop PIE or Keep Changes before saving the scene") }
     let (rel, abs) = output_path(st, raw, "json")?
     if human && rel != st.source.path { fail op_error("invalid_path", "Studio can only save the loaded scene.") }
     refuse_output_link(st, rel)?
@@ -2244,6 +2252,10 @@ priv fn prune_saved(mut st: EngineState) {
     }
     if st.saved.is_empty() { return }
     let oldest = st.saved[0].next_write
+    for pin in st.pie {
+        oldest = std.num.min(oldest, pin.authored.next_write)
+        if !pin.saved.is_empty() { oldest = std.num.min(oldest, pin.saved[0].next_write) }
+    }
     st.writes = [w.clone() for w in st.writes if w.seq >= oldest]
 }
 
@@ -2254,6 +2266,78 @@ priv fn save_state(st: EngineState, id: u64, history: RunHistory, feed: bool = f
         tuning: st.tuning, pristine: st.pristine, revision: st.revision, seed: st.seed, rng: st.rng, next_write: st.next_write
         view: st.view.clone(), vfx_view: st.vfx_view.clone(), vfx_docs: st.vfx_docs.duplicate(), edits: st.edits.clone(), entity_revs: st.entity_revs.clone()
     }
+}
+
+/// Pin outside the rolling transaction queue. The fork cannot restore an
+/// earlier script checkpoint or leave one behind after Stop.
+pub fn EngineSession.begin_pie(s: EngineSession) -> codemode.CheckpointHandle fails { codemode.BridgeError } {
+    let r: Result<codemode.CheckpointHandle, codemode.BridgeError> = s.state.with_mutex { mut st =>
+        if !st.pie.is_empty() { return .Err(op_error("pie_active", "PIE is already running")) }
+        if !st.world.is_3d() { return .Err(op_error("unsupported_scene", "Play-In-Editor requires a 3D scene")) }
+        let id = st.next_checkpoint
+        st.next_checkpoint += 1
+        let authored = save_state(st, id, st.history)
+        let cp = codemode.CheckpointHandle { id, state_hash: authored.state_hash, tick: st.world.tick(), revision: st.revision }
+        let saved = std.mem.replace(mut st.saved, [])
+        st.pie.push(PieBranch { authored: move authored, saved: move saved })
+        .Ok(cp)
+    }
+    r?
+}
+
+/// Validate a promotion on a private copy of the authored state. Until the
+/// last fallible operation succeeds both the live fork and pin remain intact.
+priv fn finish_pie(mut st: EngineState, cp: codemode.CheckpointHandle, batch: Option<codemode.CodeValue>, now_ms: u64)
+    -> bool needs { std.sys.Fs, RenderPort, ArtifactAccess, StudioPort } fails { codemode.BridgeError } {
+    if st.pie.is_empty() || st.pie[0].authored.id != cp.id || st.pie[0].authored.state_hash != cp.state_hash {
+        fail op_error("invalid_checkpoint", "missing PIE authored checkpoint")
+    }
+    let trial = EngineState {
+        config: st.config.clone(), options: st.options.clone(), ops: st.ops.clone(), seed: st.seed, rng: st.rng
+        revision: st.pie[0].authored.revision, history: st.pie[0].authored.history.duplicate()
+        view: st.pie[0].authored.view.clone()
+    }
+    install_state(mut trial, st.pie[0].authored)
+    if engine_hash(trial) != cp.state_hash || trial.revision != cp.revision || trial.world.tick() != cp.tick {
+        fail restore_failed("PIE authored checkpoint mismatch")
+    }
+    let changed = false
+    if batch is .Some(args) {
+        let reply = run_human_edit(mut trial, "myaku.scene.apply", args)?
+        changed = reply.mutated
+    }
+    let problems = revert_writes(mut st, st.pie[0].authored.next_write)
+    if !problems.is_empty() { fail restore_failed(std.text.join(problems, ", ")) }
+
+    let pin = st.pie.pop() ?? fail restore_failed("missing PIE checkpoint")
+    st.saved = move pin.saved
+    st.world = move trial.world
+    st.source = move trial.source
+    st.history = move trial.history
+    st.view = move trial.view
+    st.view.scene_paused = true
+    st.tuning = trial.tuning
+    st.pristine = trial.pristine
+    st.seed = trial.seed
+    st.rng = trial.rng
+    st.generated = move trial.generated
+    st.vfx_docs = move trial.vfx_docs
+    st.vfx_view = move trial.vfx_view
+    st.edits = move trial.edits
+    st.entity_revs = move trial.entity_revs
+    st.revision = trial.revision
+    st.before = move trial.before
+    st.note = move trial.note
+    st.feed.show_live()
+    if changed { publish_human_edit(mut st, "myaku.scene.apply", now_ms) }
+    st.before.clear()
+    changed
+}
+
+pub fn EngineSession.end_pie(s: EngineSession, cp: codemode.CheckpointHandle, batch: Option<codemode.CodeValue>, now_ms: u64)
+    -> bool needs { std.sys.Fs, RenderPort, ArtifactAccess, StudioPort } fails { codemode.BridgeError } {
+    let r = s.state.with_mutex { mut st => try finish_pie(mut st, cp, batch, now_ms) }
+    r?
 }
 
 priv fn take_checkpoint(mut st: EngineState) -> codemode.CheckpointHandle {
