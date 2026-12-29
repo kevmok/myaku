@@ -47,10 +47,12 @@ fi
 
 # Forbidden platform libm transcendental/special symbols (macOS _sym, Linux sym, GLIBC @, BSD $).
 # Blood implements all transcendentals in pure Blood; SDL3 dylib owns its own internal symbols.
-forbidden_re='^_?(sin|cos|tan|asin|acos|atan|atan2|sinh|cosh|tanh|asinh|acosh|atanh|exp|exp2|expm1|log|log2|log10|log1p|pow|cbrt|hypot|erf|erfc|tgamma|lgamma)[fl]?($|@|\$)'
+# Darwin also exports __sincos[f]_stret, with a further underscore in Mach-O.
+forbidden_re='^_?((sin|cos|tan|asin|acos|atan|atan2|sinh|cosh|tanh|asinh|acosh|atanh|exp|exp2|expm1|log|log2|log10|log1p|pow|cbrt|hypot|erf|erfc|tgamma|lgamma)[fl]?|(__)?sincos(pi)?[fl]?(_stret)?)($|@|\$)'
 
 echo "[audit] scanning undefined symbols via nm -u on $bin_path"
-nm -u "$bin_path" > "$scratch/nm_u.txt"
+# GNU nm prefixes undefined symbols with a type column (U).
+nm -u "$bin_path" | awk '{print $NF}' > "$scratch/nm_u.txt"
 bad_syms=$(grep -E "$forbidden_re" "$scratch/nm_u.txt" || true)
 if [[ -n "$bad_syms" ]]; then
     echo "[audit] FAIL: forbidden libm transcendental imports found:" >&2
@@ -145,13 +147,17 @@ BLOOD
 fi
 
 # Verify no Map/Set imports, explicit fma calls, or wall-clock calls slipped into sim packages.
-packages=(phys2 phys3 destruct toys char feel motion anim2 cam gameplay kits)
+packages=(phys2 phys3 destruct toys char feel motion anim2 cam gameplay kits world surface ai nav)
 echo "[audit] scanning ${packages[*]} for wall-clock/Map/Set/explicit fma"
 for package in "${packages[@]}"; do
-    if grep -rnE --include='*.blood' --exclude='*_tests.blood' \
-        'std\.f32\.fma|std\.f64\.fma|Instant\.|now_ns|HashMap|HashSet|BTreeMap|BTreeSet|(^|[^[:alnum:]_])(Map|Set)(\.new|<)' "$root/pkg/$package"; then
-        echo "[audit] FAIL: forbidden nondeterministic primitive found in pkg/$package" >&2
-        exit 1
+    if grep -rnHE --include='*.blood' --exclude='*_tests.blood' \
+        'std\.f32\.fma|std\.f64\.fma|std\.time\.Timer|Instant\.|now_ns|HashMap|HashSet|BTreeMap|BTreeSet|(^|[^[:alnum:]_])(Map|Set)(\.new|<)' \
+        "$root/pkg/$package" > "$scratch/matches"; then
+        # Schedule lints use sets to report structural findings outside simulation.
+        if grep -vF "$root/pkg/world/schedule.blood:" "$scratch/matches"; then
+            echo "[audit] FAIL: forbidden nondeterministic primitive found in pkg/$package" >&2
+            exit 1
+        fi
     elif [[ $? != 1 ]]; then
         echo "[audit] FAIL: could not scan pkg/$package" >&2
         exit 1
