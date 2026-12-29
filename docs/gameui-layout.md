@@ -128,6 +128,121 @@ gameui.rich_text_draw_cmds(tip_doc, detail_x, detail_y, time_s, tw.visible, ui.r
 let obs = ui.observe(tree)
 ```
 
+## Declarative UI Documents
+
+A `UiDocument` is a HUD or menu written as JSON. `gameui` builds it into a normal `UiTree` and `UiState`, so the
+layout an agent audits is the layout a game runs. The schema is `schemas/ui-doc.schema.json`.
+
+### Write, check and look at one
+
+In Code Mode, `emit` validates and saves, `audit_doc` checks, and `preview` draws:
+
+```lua
+local doc = {
+  id = "camp_hud", focus_order = { "rest" },
+  locales = { en = { ["camp.rest"] = "Rest" }, fr = { ["camp.rest"] = "Repos" } },
+  roots = {
+    { id = "camp", kind = "flex", direction = "col", anchor = "bottom_left", padding = 12, gap = 8, children = {
+      { id = "warmth", kind = "bar", text = "Warmth", value = 62, icon_name = "flame", width = { mode = "fixed", px = 220 } },
+      { id = "rest", kind = "button", text_key = "camp.rest", action = "camp.rest", icon_name = "gamepad_a" },
+    } },
+  },
+}
+local saved = myaku.ui.emit({ doc = doc, save_path = "ui/camp_hud.json" })
+local audit = myaku.ui.audit_doc({ path = "ui/camp_hud.json", profile = "steam_deck", pseudo_loc = true })
+local shot = myaku.ui.preview({ path = "ui/camp_hud.json", ui_scale = 2.0, focus_tag = "rest" })
+return { passed = audit.passed, findings = audit.findings, image = shot.uri }
+```
+
+| Operation | Options | Returns | Evidence |
+|---|---|---|---|
+| `myaku.ui.emit` | `save_path` (needs write access) | `id`, `blake3`, `node_count`, `locale_count`, `written`, `saved_path`, `artifact_id`, `uri`, `passed`, `checks` | Structural |
+| `myaku.ui.audit_doc` | `width`, `height`, `scales`, `ui_scale`, `locale`, `pseudo_loc`, `high_contrast`, `profile`, `gamepad` | `id`, `passed`, `width`, `height`, `locale`, `profile`, `widgets`, `scales`, `findings`, `checks` | Observed |
+| `myaku.ui.preview` | `width`, `height`, `ui_scale`, `locale`, `high_contrast`, `focus_tag` | `id`, `node_count`, `uri` (PNG), `artifact_id`, `width`, `height`, `ui_scale`, `locale`, `widgets`, `passed`, `finding_count`, `checks` | Observed |
+
+Each takes at most one of `doc` (a table or JSON text), `path`, or `preset = "arcane_sanctum"` (omitting all three defaults to the preset on `preview` and `audit_doc`). The defaults are
+1280x800, scales 1.0 and 2.0, and English. A reply that would pass 4096 bytes trims trailing findings and emits a `ui.findings` check recording the exact count.
+
+The functions behind `myaku ui audit`, `ui preview` and `ui example` live in `apps/lab/commands_ui.blood`.
+
+### Node kinds
+
+| Kind | Becomes | Notes |
+|---|---|---|
+| `flex` | row or column | `direction`, `padding`, `gap`. A root `flex` is a panel. |
+| `stack` | column | |
+| `scroll` | clipped list | Focus scrolls a row into view. |
+| `text` | label | `font_scale`, `wrap`. Body text uses `text_muted`; larger text uses `text`. |
+| `button` | button | At least 44 px each way unless you fix a smaller size. |
+| `bar` | label, value and meter | `value`, `min_value`, `max_value`. A short fixed height puts them on one line. |
+| `radial` | wheel of 1 to 12 items | Each item is a control tagged `wheel_id/item_id`. |
+| `icon` | glyph | `heart mana lantern crystal shield sword compass music flame snow moon bolt book wave diamond star gamepad_a gamepad_b gamepad_x gamepad_y`. Other names draw a star. |
+| `badge` | pill | `badge_tone`: neutral, accent, success, warning or error. |
+
+Set `focusable: true` on `text`, `icon` or `badge` to make it a control.
+
+### Steam Deck fit at 1.0 and 2.0
+
+Text is always drawn at the requested scale, clamped to `min_scale` and `max_scale`. When a document does not fit,
+the loader tightens spacing, then wraps text, then stacks crowded rows, then narrows panels that touch. If it still
+does not fit, the audit reports it. Nothing is shrunk or hidden to make an audit pass.
+
+`profile = "steam_deck"` warns below 44 px targets and 12 px text, simulates three colour vision deficiencies, and drives the
+interface with real directional input. Every enabled control must be reachable from the first focus, show a focus
+ring and respond to the confirm button.
+
+| Check | Fails when |
+|---|---|
+| `ui.bounds`, `ui.container_clip` | A widget leaves the screen or its container. List rows that scroll into view are fine. |
+| `ui.overlap` | Two controls, or two root panels, cover each other. |
+| `ui.text_overflow` | Text is wider or taller (wrapped height) than its box. |
+| `ui.hit_target` | A control is under 16 px, or 24 px on Steam Deck. |
+| `ui.contrast` | Text is below WCAG AA against the alpha-composited colour behind it (blending `panel_alpha` over the worst-case scene), using the node's own `fg_hex` and `bg_hex`. |
+| `ui.text_size` | Per-widget effective size (`line_h * font_scale`) falls below Steam Deck minimums (`9 px` fail / `12 px` warn). |
+| `ui.gamepad_focus` | A control cannot be reached, seen or pressed with a gamepad. |
+| `ui.focus_order` | Authored `focus_order` traversal diverges from the declared sequence. |
+| `ui.glyph_coverage` | Never fails. Warns when the font has no glyph for a character shown. |
+
+`audit_built_ui_doc` calls `observe.audit_ui` and `observe.audit_gamepad_ui` (`pkg/observe/ui_audit.blood`), then adds the
+scroll, panel overlap and glyph rules above.
+
+### Languages
+
+`text_key` looks in the document's table for the locale, then the workspace's `locales/`, then the document's default
+table. A missing key shows `text`, or the key itself. `pseudo_loc = true` lengthens every string by 35% and adds accents, which
+finds clipped text before a translation exists. The locale `pseudo:fr` does the same to French.
+
+### Use it in a game
+
+```blood
+let doc = gameui.UiDocSpec.from_json(json)?
+let built = gameui.build_ui_doc(doc, .Some(catalog), "fr", settings, 1280.0, 800.0)
+let frame = built.update(input)
+for a in frame.actions {
+    if built.action_for(a.tag()) is .Some(action) { run_action(action) }
+}
+```
+
+Loading reads no files and needs no `author` dependency. Player settings win: `ui_scale` sets the scale, and
+`high_contrast_ui` replaces the document's colours.
+
+### Proof
+
+```sh
+blood test --frozen --engine native pkg/gameui/doc_loader_tests.blood pkg/myaku_mcp/ui_author_ops_tests.blood
+```
+
+The tests lay out the Arcane Sanctum HUD and the author example at 1280x800 and 1920x1080, at scales 0.75, 1.0, 1.5 and 2.0,
+in English, French, Japanese and pseudo. They also check that low contrast, overlapping, tiny and off-screen documents fail.
+
+### Limits
+
+- `UiState.draw` paints theme colours only. Icons, meters, wheels and per-node colours are drawn by `rasterize_ui_doc_rgba`,
+  which runs on the CPU for previews. A GPU host has to draw those from `BuiltUiDoc.meta`.
+- Previews use `assets/fonts/JetBrainsMono-Regular.ttf`, or a built-in face for ASCII and Latin accents. Neither has
+  Japanese glyphs, so Japanese text shows as boxes. Its layout is still checked.
+- Text is measured as monospace.
+
 ## Known Limitations
 
 - `UiTree.draw` keeps non-animated exact positions/colors for deterministic pixel-exact tests; call `UiState.draw_animated` to render spring-interpolated hover, press squash, focus fade, and smooth scroll offsets.

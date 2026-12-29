@@ -173,8 +173,78 @@ For each local player initialize `let cal = myaku_audio.BeatAutocalibration.new(
 
 `engine.music_frame_at(heard_frame)` accounts for late attachment and the most recent 32 pause or resume spans. A tap before attachment, in a paused span or outside retained history yields `.None`. Convert a successful local judgment to the game's deterministic action in the next input frame. Keep timestamps, calibration, hearing latency and presentation cues out of simulation state and replay input.
 
+## Declarative Audio Banks (`AudioBankDoc`)
+
+Authored sound banks, adaptive music graphs, and beat markers live in canonical `AudioBankDoc` JSON (`schemas/audio-bank.schema.json`, `pkg/author/audio_bank.blood`). `myaku_audio.AudioBankRuntime` (`pkg/audio/bank_runtime.blood`) decodes the exact same JSON wire format with zero `author`/`mcp`/`studio` dependencies so `myaku-player` stays lean.
+
+- **`buses`**: optional `{ bus, gain, muted }` entries (`master`, `music`, `dialogue`, `sfx`, `ambience`, `ui`), finite linear gain in `[0.0, 2.0]`.
+- **`cues`**: up to 1,024 cues across five kinds:
+  - `modal`: surface strike synthesis (`wood`, `metal`, `glass`, `felt`, `stone`) with `velocity`, `pitch_hz`, and `decay_ms`.
+  - `sfxr`: preset (`coin`, `jump`, `laser`, `explosion`, `hit`, `powerup`, `blip`, `custom`) plus optional oscillator, envelope, and filter overrides.
+  - `layered`: `1..=4` child cue references with `delay_ms`, `gain`, `pan`, and `pitch_scale` (cycles rejected).
+  - `spatial`: inner cue reference with `ref_distance`, `max_distance`, `rolloff`, `pan`, `occlusion_db` (`0.0..=18.0` dB loss), and `reverb_send`.
+  - `wav`: jailed relative `.wav` path with optional `looping`, `trim_start_ms`, and `trim_end_ms` (missing blobs fail explicitly with `BankRuntimeError.MissingWav`).
+- **`music`**: optional `MusicGraphDoc` with `bpm` validated against `MIN_MUSIC_BPM..=MAX_MUSIC_BPM` (`40.0..=240.0`) for `MusicTransport`, `beats_per_bar`, `sections` (`1..=4` stems), exhaustive `transitions`, and `stingers`.
+- **`beat_markers`**: `{ id, bar, beat, event_tag, cue_id, window_ms }` markers exported with integer sample frames for VFX and combat sync.
+
+### Bus Hierarchy, Headroom & Soft Limiting
+
+| Bus | Default Linear Gain | Role |
+|---|---|---|
+| `master` | `1.00` | Final bus feeding soft limiter and output stream |
+| `music` | `0.75` | Adaptive `MusicTransport` (ducked by dialogue) |
+| `dialogue` | `1.00` | Sidechain key driving `DialogueDucker` |
+| `sfx` | `0.90` | Impacts, modal/sfxr/layered cues, footsteps, hitstop filter |
+| `ambience` | `0.65` | Environment beds and spatial ambience (ducked by dialogue/combat) |
+| `ui` | `0.80` | Crisp UI cues (exempt from mix snapshots) |
+
+- Synthesized clips cap at `MAX_SAFE_PEAK` (`0.65`); decoded WAV clips cap at `QA_CLIP_CEILING` (`0.99`).
+- `mix_outputs` routes master output through `soft_limit` (`SOFT_LIMIT_KNEE = 0.70`, `SOFT_LIMIT_CEILING = 0.98`) so summed polyphony never clips or emits non-finite samples.
+- Bus gain updates slew over `BLOCK_FRAMES` (`256` frames) via `GainRamp`.
+
+### Zero-Allocation Hot Trigger Contract
+
+All clip synthesis, WAV decoding/trimming, `MusicGraph` compilation, and cue flattening run at cold load time in `AudioBankRuntime.compile_into_engine(mut rt, mut eng)`. Warmed playback triggers compiled slot indices directly:
+
+```blood
+@budget(max_heap_allocs: 0)
+let fired = rt.trigger_cue_slot(mut eng, slot, key, gain_scale, pan_override, predicted)
+```
+
+Deduplication runs through `eng.reconcile_ledger` (`OccurrenceLedger`) per `(session_id, producer, tick, seq, layer_index)`, preserving per-layer delay, pan, playback rate, occlusion, and priority across up to `4` flattened layers with zero heap allocations.
+
+### Procedural `synth:` Stems & Beat Sync
+
+`MusicStemDoc.path` and `StingerDoc.clip` accept relative `.wav` paths or `"synth:<preset>"`. Built-in exact-integer-cycle stereo presets include `synth:arcane_pad`, `synth:arcane_harp`, `synth:arcane_pulse`, `synth:sentinel_pulse`, `synth:shrine_taiko`, `synth:shamisen_lead`, `synth:crystal_chime`, `synth:bass_pulse`, and `synth:ward_stinger` (unknown names synthesize deterministically from their FNV-1a hash).
+
+`AudioBankRuntime.export_beat_markers(duration_s, tick_rate_hz)` expands authored markers and repeating beat grid pulses sorted by integer frame `round(beat_abs * frames_per_beat)`, guaranteeing `<= 0.5` sample alignment error (well below the 1-frame 60 Hz budget of `16.667 ms`).
+
+### Code Mode Ops, CLI & `observe.audio_qa`
+
+| Surface | Entry Point | Evidence |
+|---|---|---|
+| `myaku.audio.cues` | Inspect cues, buses, music sections, and beat timestamps | `Structural` |
+| `myaku.audio.emit` | Validate canonical `AudioBankDoc`, store JSON artifact, optionally save if `allow_writes` | `Structural` |
+| `myaku.audio.render_wav` | Bounce via `AudioBankPort`, store 16-bit RIFF/WAVE artifact, run `observe.analyze_audio_qa` + beat sync check | `Observed` |
+| `myaku.audio.audit` | Audit stored WAV artifact, workspace `.wav`/`.json`, or inline bank | `Observed` |
+| `myaku audio cues` | `lab_app.handle_audio_command(["cues", ...])` | `Structural` |
+| `myaku audio render-wav` | Write deterministic 16-bit PCM `.wav` (+ optional `--beats-out` JSON) | `Observed` |
+| `myaku audio audit` | Audit `.wav` or bank JSON (`--target-lufs`, `--lufs-tol`, `--json`) | `Observed` |
+
+`pkg/myaku_mcp/audio_ops.blood` defines `service AudioBankPort` plus standalone `PureAudioBankPort` (zero `myaku_audio` dependency). `apps/lab/commands_audio.blood` provides `EngineAudioBankPort` backed by the real `myaku_audio.AudioEngine`, plus `render_bank_to_wav_file` for offline showcase bounces.
+
+`observe.analyze_audio_qa` (`pkg/observe/audio_qa.blood`) checks `loudness` (`target_lufs ± lufs_tol`, default `-16.0 ± 1.0 LUFS` in `audio.audit`; `± 12.0 LU` in `render_wav`), `true_peak` (`<= -1.0 dBTP`), `clicks == 0`, `clipping == 0`, `|dc_offset| <= 0.005`, and optional `loop_seam`. Beat timing splits cleanly into `.Structural` beat-grid arithmetic (`audio.beat_grid`) and `.Observed` PCM onset detection (`audio.beat_onset_sync`, verifying actual waveform energy within `+/- window_ms`, default `16.667 ms`, around each fired cue marker).
+
 ## Verification
 
 Run `blood test pkg/audio/*tests.blood pkg/surface/*tests.blood` to exercise the two packages. The tests use generated tones, impulses, synthetic ray hits and a Blood sink. The active six-bus test compares every sample from a contiguous render with partitions of 1, 128, 256, 257, 59 and 777 frames. Both it and the 64-block stream refill test check the difference in `std.perf.heap_allocs()` inside warmed operation windows, in addition to the runtime heap budget. Asset decoding, cooking, graph compilation and bank construction happen before those windows.
+
+For declarative audio banks, MCP ops, and lab CLI integration, run:
+
+```sh
+MTL_DEBUG_LAYER=1 blood test --frozen --engine native pkg/audio/bank_runtime_tests.blood pkg/myaku_mcp/audio_ops_tests.blood
+blood check --frozen pkg/audio pkg/myaku_mcp apps/lab
+blood lint --frozen pkg/audio pkg/myaku_mcp apps/lab
+```
 
 The room model shares one diffuse field per listener. It approximates a box or sphere from the supplied rays and has no knowledge of doors, geometry between samples or propagation paths through adjacent rooms. The graph plays resident PCM and stores one pending section change. Queue and tail capacities are fixed. Verify listener orientation, metre scale and hardware latency in the host when integrating a scene.
