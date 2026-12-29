@@ -13,7 +13,7 @@
   <a href="https://myaku.kevinmok.com">Live Showcase</a> ·
   <a href="docs/cheatsheet.md"><strong>Developer Cheatsheet</strong></a> ·
   <a href="#get-started">Get Started</a> ·
-  <a href="https://github.com/kevmok/myaku/releases/tag/v0.3.1">Release v0.3.1</a> ·
+  <a href="https://github.com/kevmok/myaku/releases/tag/v0.3.2">Release v0.3.2</a> ·
   <a href="#code-mode-mcp">Code Mode MCP</a> ·
   <a href="docs/architecture.md">Architecture</a>
 </p>
@@ -28,6 +28,15 @@
 </p>
 
 ---
+
+## What shipped in `v0.3.2`
+
+`v0.3.2` builds on `v0.3.1` with composable character authoring, drop-in third-party rig hardening, mesh-first HDR VFX primitives and a dedicated Studio VFX audition floor. See [docs/character-vfx-plan.md](docs/character-vfx-plan.md) for the complete architecture, metrics and verification commands.
+
+- **Smooth Character Bodies & Rigs in Baku.** Reusable `recipes/baku/{rig_standard,body_kit,wardrobe_kit}.js` build seamless voxel-remeshed bodies (~5.4k tris, >95% multi-bone weighted, grounded soles) on a 27-bone canonical humanoid rig (23 `Exact` bones + 4 named sockets), verified by `assets/models/humanoid_base.glb` and 6-view deformation QA.
+- **Sockets, `HumanoidMap` Gait & Hardened glTF Import.** First-class `pkg/motion/socket.blood` (`@budget(max_heap_allocs: 0)`), `HumanoidMap`-driven procedural gait with explicit diagnostics, automatic non-topological joint sorting with `JOINTS_0`/IBM remapping, animated ancestor composition, rigid bone-parented accessories, per-draw DQS→LBS fallback on animated scale, glTF morph `weights` channels, presentation-only `PoseStepper`, controller motion signals (`pkg/char`), and generic hold-to-charge / deflect-guard timing primitives (`pkg/motion/combat.blood`).
+- **Live Studio Wiring & CLI.** `myaku-studio` connects `ProceduralGaitPreview`, `TimeOfDayControl` and socket prop previews directly to the Metal Model Workbench, adds a standalone `--mode vfx` Test Floor with hot-reload/scrubbing/slow-mo/bloom/backdrops, and exposes `myaku retarget` and `myaku temporal --model PATH.glb`.
+- **Mesh-First HDR VFX.** Parametric `.Shell` crowns/cones/domes/decals, arbitrary `.Mesh` & ballistic `.MeshBurst` debris, zero-alloc easing curves, normal-axis scrolling vertex displacement, procedural (`wispy_fbm`, `voronoi_cracks`, `cellular_smoke`) & disk PNG/KTX2 masks, inline multi-stop HDR ramps (opaque pitch-black core + blazing HDR rim in one draw call), full 3D transforms, dual-socket blade trails and transient impact point lights.
 
 ## What shipped in `v0.3.1`
 
@@ -100,7 +109,7 @@ The portable bundle includes `myaku`, `myaku-studio`, `myaku-player`, SDL3, embe
 
 ### Option 1 — Claude Desktop (No Terminal)
 
-1. Download [**`myaku-v0.3.1-macos-arm64.mcpb`**](https://github.com/kevmok/myaku/releases/download/v0.3.1/myaku-v0.3.1-macos-arm64.mcpb).
+1. Download [**`myaku-v0.3.2-macos-arm64.mcpb`**](https://github.com/kevmok/myaku/releases/download/v0.3.2/myaku-v0.3.2-macos-arm64.mcpb).
 2. Open **Claude Desktop → Settings → Extensions** and drag in the `.mcpb` file (or double-click it).
 3. Accept the default `~/MyakuGames` folder (Myaku seeds starter 2D &amp; 3D scenes automatically if empty).
 4. Ask Claude: *"Load `scenes/sandbox3d.json`, spawn a crate stack flush on the floor, take a Metal shot, and check if it collapses."*
@@ -110,7 +119,7 @@ The portable bundle includes `myaku`, `myaku-studio`, `myaku-player`, SDL3, embe
 The installer checks the archive’s SHA-256 digest and places the portable bundle in `~/.myaku`.
 
 ```sh
-curl -fsSL https://github.com/kevmok/myaku/releases/download/v0.3.1/install.sh | sh
+curl -fsSL https://github.com/kevmok/myaku/releases/download/v0.3.2/install.sh | sh
 myaku doctor
 ```
 

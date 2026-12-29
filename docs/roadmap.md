@@ -3,8 +3,17 @@
 | Release | Scope |
 | --- | --- |
 | `v0.3.1` | Shipped together on macOS Apple Silicon. Engine fixes, gameplay, animation, Studio, rendering, audio, networking and player parity share one release. |
-| `v0.3.2+` | Stabilization, polish, performance work and showcase games. |
+| `v0.3.2` | Smooth Baku character bodies & rigs, first-class bone sockets, `HumanoidMap` gait wiring, hardened drop-in glTF import, controller motion signals, charge/guard timing primitives, mesh-first HDR VFX and standalone Studio VFX Test Floor. |
+| `v0.3.3+` | Stabilization, polish, performance work and showcase games. |
 | `v0.4.0` | Cross-Platform Public Launch with native macOS, Linux, Steam Deck and Windows distribution. |
+
+## Shipped in `v0.3.2`
+
+See [docs/character-vfx-plan.md](character-vfx-plan.md) for the full release specification, metrics and reproduction commands.
+
+- **Offline Smooth Character Building Blocks (`recipes/baku/`).** `rig_standard.js` (27-bone canonical humanoid layout with 23 `Exact` bones + 4 non-deforming sockets, JS Laplacian weight smoothing, deterministic GLB export), `body_kit.js` (watertight voxel-remeshed loft anatomy & generic creature builders), `wardrobe_kit.js` (padded PBR atlases, ribbons, rings, garment lofts) and `humanoid_base.js` → `assets/models/humanoid_base.glb` (5,398 tris, 95.1% multi-bone weighted, grounded soles, `Idle` + `ArticulationCheck`).
+- **Core Animation, Sockets, Hardened glTF & Timing (`pkg/motion/`, `pkg/draw/`, `pkg/char/`).** First-class `SocketTable` with `@budget(max_heap_allocs: 0)` world evaluation; `HumanoidMap`-backed `BipedJointMap` with explicit missing-bone diagnostics; auto-topological joint sorting with lockstep `JOINTS_0`/IBM remapping; animated ancestor wrapper composition; rigid unskinned bone-parented accessories; per-draw DQS→LBS fallback on animated scale; glTF morph-target `weights` channels & vertex-delta prep; presentation-only `PoseStepper`; `pkg/char` realized velocity/direction/acceleration/facing-error/landing-impact signals; and generic configurable `ChargeState` + `GuardState` timing primitives alongside `CombatStateMachine`.
+- **Mesh-First HDR VFX & Studio Workbench (`pkg/world/`, `pkg/procgen/`, `pkg/author/`, `pkg/draw/`, `shaders/`, `pkg/studio/`, `apps/studio/`, `apps/lab/`).** Parametric `.Shell` geometry (`Cylinder`/`Crown`, `Cone`, `Hemisphere`, `WorldQuad`/`Decal`), `.Mesh` and `.MeshBurst` debris, zero-alloc `VfxCurve` easing, rooted normal-axis scrolling displacement in `vfx.vert.hlsl`, procedural (`wispy_fbm`, `voronoi_cracks`, `cellular_smoke`) and disk PNG/KTX2 masks, inline multi-stop HDR ramps supporting opaque pitch-black cores with blazing HDR rims in one draw call, full 3D transforms, dual-socket `TrailPool3D.push_edge`, and transient impact point lights merged into `PbrRenderer3D`. `myaku-studio` now drives live `ProceduralGaitPreview`, `TimeOfDayControl` and socket prop preview in Model Workbench, adds standalone `--mode vfx` Test Floor (hot-reload, scrubbing, slow-mo, bloom/backdrop toggles), and the CLI exposes `myaku retarget` and `myaku temporal --model PATH.glb`.
 
 ## Shipped in `v0.3.1`
 
@@ -68,7 +77,7 @@ Code Mode has **73 built-in operations**. MCP advertises exactly `search`, `desc
 
 `bash tools/package_release.sh --verify` loads a packed procedural scene in `myaku-player` and checks dependencies, symbols and strings for authoring code. `bash tools/package_dist.sh --verify` checks the macOS installer, all seven generated projects, Studio and the MCP extension.
 
-## `v0.3.2+` — Stabilization, polish and showcase games
+## `v0.3.3+` — Stabilization, polish and showcase games
 
 Use complete showcase games to find problems that small fixtures miss. Prioritize reproducible failures, replay compatibility, frame pacing, controller navigation, save recovery, network resilience and clearer authoring feedback. Keep a failing input tape or scene with each fix.
 
