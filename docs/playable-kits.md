@@ -101,8 +101,9 @@ These are the opening runs in Lantern Crypt, abbreviated to the active axes.
 Keep the full array in `runs`. The `expect` array names events in order, such
 as `Loot`, `Damaged`, `Died` and `Respawned`. Other events may occur between
 them. The verifier requires a win and compares each event occurrence and
-state hash after restoring the midpoint. The CLI allows 4,096 runs and
-36,000 ticks. A failed check exits with a diagnostic. To compare routes,
+state hash after restoring the midpoint. Kit recordings require 1 to 4,096
+runs and 1 to 4,096 expected events, with at most 36,000 ticks in total.
+A failed check exits with a diagnostic. To compare routes,
 copy the recording to another file and edit that copy.
 
 ```sh
@@ -117,15 +118,19 @@ kinds: `play` (`win`), `smoke` (`smoke`), `expected_loss` (`expected_loss`),
 `interruption` (`interruption`), `menu` (`menu`), and `save_restore`
 (`save_restore`).
 
-When a project has root `package.blood` and `entry_module` (`src/main.blood`),
-`myaku play --headless` compiles the project into `.myaku/bin/project-runner`
-(`blood build --frozen .` when `package.lock` is present) and runs the actual
-compiled `src/*.blood` binary. `--scenario` accepts either a declared scenario
-name or a path to a scenario JSON file. `--capture` dumps per-tick
-`PresentSnapshot` frames from that compiled binary and composites any custom
-2D entities/lights/trails or 3D entities/lights/FX markers (without the `kit.`
-prefix) over the kit view, or renders standalone non-kit 2D/3D snapshots
-directly via `Renderer2D` or `Renderer3D`.
+When a project has a root `package.blood` and an `entry_module` (`src/main.blood`),
+`myaku play` builds a fresh executable in a private temporary directory outside
+the project and removes the directory on exit. Headless runs use
+`blood build --frozen .` when `package.lock` is present. `--scenario` accepts
+either a declared scenario name or a path to a scenario JSON file.
+
+`--capture` reads a `PresentSnapshot` for each tick from the compiled game.
+For kits, it checks the replay's state flags and `kit.` entity positions against
+each snapshot, including the final tick. Capture stops if they diverge.
+The renderer layers custom 2D entities, lights and trails or 3D entities,
+lights and FX markers over the kit view. Reserve the `kit.` prefix for kit
+entities. Standalone games render snapshots directly through `Renderer2D`
+or `Renderer3D`.
 
 Supply `--scene` to play, verify or capture a baked scene with the same game
 rules. Explicit paths are relative to your working directory.
