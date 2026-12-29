@@ -1,0 +1,695 @@
+// Pure deterministic audition simulation world and zero-alloc incremental player.
+// Reuses `world.VfxEffect3D`, `myaku_motion.CombatStateMachine`, `myaku_motion.HitstopState`,
+// `myaku_feel.impact`, and `myaku_cam.TraumaState`. Zero GPU, audio, or filesystem side effects.
+namespace studio
+
+/// Self-contained spawn record (no dependency on `procgen`).
+@derive(Eq, Show)
+pub struct SpawnRecord {
+    pub rule_index: u64
+    pub tick: u64
+    pub seq: u32
+    pub set_id: str
+    pub event: str
+    pub preset: str
+    pub surface_id: str
+    pub attachment: str
+    pub seed: u64
+    pub spawned: bool
+    pub released: bool
+    pub active: bool
+    pub finished: bool
+}
+
+/// Pure data audio cue emitted by the audition harness (no audio I/O inside `pkg/studio`).
+@derive(Eq, Show)
+pub struct AuditionAudioCue {
+    pub id: core.EventOccurrenceId
+    pub tick: u64
+    pub event: str
+    pub preset: str
+    pub surface_id: str
+    pub bank: str
+    pub pitch_jitter: f32
+    pub volume: f32
+}
+
+@derive(Eq, Show)
+pub struct AuditionDiagnostic {
+    pub tick: u64
+    pub level: core.EvidenceLevel
+    pub code: str
+    pub detail: str
+}
+
+@derive(Copy, Eq)
+pub struct AuditionParticipant {
+    pub entity: core.EntityId
+    pub pos: math.Vec3
+    pub yaw_rad: f32
+    pub frozen: bool
+    pub hitstop_remaining_ticks: u32
+}
+
+/// Immutable snapshot of audition simulation state at one tick.
+/// `sim_hash` excludes presentation-only backdrop, camera, and viewport settings.
+pub struct AuditionFrame {
+    pub tick: u64
+    pub dt_s: f32
+    pub hero: AuditionParticipant
+    pub dummies: Vec<AuditionParticipant>
+    pub combat_phase: Option<myaku_motion.CombatPhase>
+    pub combat_action_tick: u32
+    pub trauma: myaku_cam.TraumaState
+    pub spawns: Vec<SpawnRecord>
+    pub unresolved_sockets: Vec<UnresolvedSocket>
+    pub diagnostics: Vec<AuditionDiagnostic>
+    pub audio_cues: Vec<AuditionAudioCue>
+    pub active_effects: u64
+    pub sim_hash: u64
+}
+
+pub fn AuditionFrame.state_hash(f: AuditionFrame) -> u64 {
+    f.sim_hash
+}
+
+/// Deterministic SplitMix64 seed derivation for every audition event occurrence.
+@budget(max_heap_allocs: 0)
+pub fn derive_audition_seed(take_seed: u64, rule_index: u64, tick: u64, seq: u32, pass: u32) -> u64 {
+    let s = core.SeededRng.fork_stream(take_seed, rule_index).state
+    s = core.SeededRng.fork_stream(s, tick).state
+    s = core.SeededRng.fork_stream(s, seq.to_u64()).state
+    core.SeededRng.fork_stream(s, pass.to_u64()).state
+}
+
+@derive(Copy, Eq)
+priv enum AttachKind {
+    FixedPos
+    Socket
+    Projectile { index: u64 }
+    Contact
+}
+
+priv struct RuleSlot {
+    rule_index: u64
+    spawn_tick: u64
+    seq: u32
+    set_id: str
+    event: str
+    preset: str
+    surface_id: str
+    attachment: str
+    socket_name: str
+    attach_kind: AttachKind
+    fixed_pos: math.Vec3
+    yaw_override: Option<f32>
+    scale: f32
+    seed: u64
+    release_tick: Option<u64>
+    impact_weight: Option<myaku_feel.ImpactWeight>
+    dummy_index: Option<u64>
+    target_pos: Option<math.Vec3>
+    disabled: bool
+    // Dynamic simulation state (mutated with zero allocations in `step_tick_warm`).
+    spawned: bool = false
+    released: bool = false
+    active: bool = false
+    finished: bool = false
+    effect_index: Option<u64> = .None
+    batch_first: u64 = 0
+    // Pre-resolved audio metadata.
+    cue_bank: str
+    cue_pitch_jitter: f32
+    cue_volume: f32
+    cue_emitted: bool = false
+}
+
+/// Prewarmed incremental audition runner supporting `@budget(max_heap_allocs: 0)` stepping
+/// and bit-exact rewind/loop parity with from-birth `sample_take`.
+pub struct AuditionPlayer {
+    pub tick_rate_hz: u32
+    pub duration_ticks: u64
+    pub dt_s: f32
+    pub seed: u64
+    pub wind_x: f32
+    pub wind_z: f32
+    pub audio_enabled: bool
+    pub current_tick: u64 = 0
+    pub initialized: bool = false
+    pub hero: AuditionParticipant
+    pub dummies: Vec<AuditionParticipant>
+    pub dummy_init: Vec<AuditionParticipant>
+    pub rig: RigProfile
+    pub has_combat: bool = false
+    pub combat: myaku_motion.CombatStateMachine
+    pub combat_press_tick: u64 = 0
+    pub combat_action_id: u32 = 1
+    pub combat_yaw_rad: f32 = 0.0
+    pub combat_turn_rate_rad: f32 = 0.0
+    pub combat_move_speed: f32 = 0.0
+    pub combat_hit_tick: Option<u64> = .None
+    pub combat_hit_weight: myaku_feel.ImpactWeight = .Heavy
+    pub combat_contact_offset: math.Vec3 = math.Vec3.new(0.0, 1.1, 1.4)
+    pub combat_hit_dummy: u64 = 0
+    pub hitstop: myaku_motion.HitstopState
+    pub hitstop_participants_scratch: Vec<core.EntityId>
+    pub trauma: myaku_cam.TraumaState
+    pub trauma_cfg: myaku_cam.TraumaConfig
+    pub impact_cursor: myaku_feel.impact.ImpactCursor
+    pub combat_events: Vec<myaku_motion.CombatEvent>
+    pub projectiles: Vec<AuditionProjectile>
+    pub unresolved_sockets: Vec<UnresolvedSocket>
+    pub diagnostics: Vec<AuditionDiagnostic>
+    pub slots: Vec<RuleSlot>
+    pub effects: Vec<world.VfxEffect3D>
+    pub batches: Vec<world.VfxBatch>
+    pub sim_hash: u64 = 0
+}
+
+priv fn vec3_from_slice(v: [f32]) -> math.Vec3 {
+    if v.len() >= 3 { math.Vec3.new(v[0], v[1], v[2]) } else { math.Vec3.ZERO }
+}
+
+priv fn make_combat_fsm(track: CombatTrack) -> myaku_motion.CombatStateMachine {
+    let act = myaku_motion.CombatAction {
+        id: track.action_id
+        startup_ticks: track.startup_ticks
+        active_ticks: track.active_ticks
+        recovery_ticks: track.recovery_ticks
+    }
+    myaku_motion.CombatStateMachine.new([move act], 6)
+}
+
+/// Allocates and prewarms all pools, effects, batches, and diagnostics once.
+/// Subsequent calls to `step_tick_warm` / `reset_warm` perform zero heap allocations.
+pub fn AuditionPlayer.new(take: AuditionTake, lib: author.VfxLibrary) -> AuditionPlayer fails { AuditionError } {
+    take.validate()?
+    let dt_s = 1.0 / take.tick_rate_hz.to_f32()
+    let reg = audition_surface_registry()
+    let hero_id = core.EntityId { slot: 1, gen: 1 }
+    let init_yaw = if take.combat is .Some(c) { deg_to_rad(c.yaw_deg) } else { 0.0 }
+    let hero = AuditionParticipant {
+        entity: hero_id
+        pos: math.Vec3.new(0.0, take.rig.root_height, 0.0)
+        yaw_rad: init_yaw
+        frozen: false
+        hitstop_remaining_ticks: 0
+    }
+    let dummies: Vec<AuditionParticipant> = []
+    let dummy_init: Vec<AuditionParticipant> = []
+    for i in 0..take.dummies.len() {
+        let d = take.dummies[i]
+        let p = AuditionParticipant {
+            entity: core.EntityId { slot: (i + 2).to_u32(), gen: 1 }
+            pos: vec3_from_slice(d.pos)
+            yaw_rad: deg_to_rad(d.yaw_deg)
+            frozen: false
+            hitstop_remaining_ticks: 0
+        }
+        dummies.push(p)
+        dummy_init.push(p)
+    }
+
+    let hitstop = myaku_motion.HitstopState.new(take.tick_rate_hz)
+    hitstop.reserve_participants(1 + dummies.len())
+
+    let has_combat = false
+    let combat = myaku_motion.CombatStateMachine.new([], 6)
+    let combat_press_tick: u64 = 0
+    let combat_action_id: u32 = 1
+    let combat_turn_rate_rad: f32 = 0.0
+    let combat_move_speed: f32 = 0.0
+    let combat_hit_tick: Option<u64> = .None
+    let combat_hit_weight = myaku_feel.ImpactWeight.Heavy
+    let combat_contact_offset = math.Vec3.new(0.0, 1.1, 1.4)
+    let combat_hit_dummy: u64 = 0
+    if take.combat is .Some(c) {
+        has_combat = true
+        combat = make_combat_fsm(c)
+        combat_press_tick = c.press_tick
+        combat_action_id = c.action_id
+        combat_turn_rate_rad = deg_to_rad(c.turn_rate_deg_per_tick)
+        combat_move_speed = c.move_speed_mps
+        combat_hit_tick = c.hit_tick
+        combat_hit_weight = parse_impact_weight(c.hit_weight) ?? .Heavy
+        combat_contact_offset = vec3_from_slice(c.contact_offset)
+        combat_hit_dummy = c.hit_dummy_index
+    }
+
+    let unresolved_sockets: Vec<UnresolvedSocket> = []
+    let diagnostics: Vec<AuditionDiagnostic> = []
+    let slots: Vec<RuleSlot> = []
+    let effects: Vec<world.VfxEffect3D> = []
+    let batches: Vec<world.VfxBatch> = []
+
+    for i in 0..take.events.len() {
+        let ev = take.events[i]
+        let seq = i.to_u32()
+        let base_pos = vec3_from_slice(ev.pos)
+        let surf_id = if !ev.surface.is_empty() {
+            ev.surface.clone()
+        } else {
+            take.stage.surface_at(base_pos.x, base_pos.z)
+        }
+        let seed = derive_audition_seed(take.seed, i, ev.tick, seq, 0)
+        let jitter_rng = core.SeededRng.fork_stream(seed, 0xA0D10)
+        let jitter = (jitter_rng.next_f32_unit() * 2.0 - 1.0) * 0.04
+        let bank = audition_foley_bank(reg, surf_id, ev.event)
+        let weight: Option<myaku_feel.ImpactWeight> = if ev.weight.is_empty() { .None } else { parse_impact_weight(ev.weight) }
+        let target_pos: Option<math.Vec3> = if ev.target_pos.len() >= 3 { .Some(vec3_from_slice(ev.target_pos)) } else { .None }
+
+        let rule_opt = lib.rule(ev.set_id, ev.event, surf_id)
+        let .Some(rule) = rule_opt else {
+            diagnostics.push(AuditionDiagnostic {
+                tick: ev.tick
+                level: .Structural
+                code: "unknown_rule"
+                detail: "no rule for set '${ev.set_id}' event '${ev.event}' surface '$surf_id'"
+            })
+            slots.push(RuleSlot {
+                rule_index: i, spawn_tick: ev.tick, seq, set_id: ev.set_id.clone(), event: ev.event.clone()
+                preset: "", surface_id: surf_id, attachment: ev.at_override.clone(), socket_name: ""
+                attach_kind: .FixedPos, fixed_pos: base_pos, yaw_override: ev.yaw_deg.map { move d => deg_to_rad(d) }
+                scale: ev.scale, seed, release_tick: ev.release_tick, impact_weight: weight
+                dummy_index: ev.dummy_index, target_pos, disabled: true, effect_index: .None
+                cue_bank: bank, cue_pitch_jitter: jitter, cue_volume: if weight is .Some(.Heavy) || weight is .Some(.Critical) { 1.0 } else { 0.7 }
+            })
+            continue
+        }
+
+        let attach_str = if ev.at_override.is_empty() { rule.at.clone() } else { ev.at_override.clone() }
+        let disabled = false
+        let socket_name: str = ""
+        let attach_kind: AttachKind = .FixedPos
+        if parse_joint_attachment(attach_str) is .Some(sn) {
+            socket_name = sn.clone()
+            attach_kind = .Socket
+            let test_pose = RigPose { root_pos: hero.pos, yaw_rad: init_yaw }
+            let table = resolve_sockets(take.rig, test_pose, [sn])
+            if !table.unresolved.is_empty() {
+                let u = table.unresolved[0]
+                unresolved_sockets.push(u.clone())
+                diagnostics.push(AuditionDiagnostic {
+                    tick: ev.tick
+                    level: .Structural
+                    code: "unresolved_socket"
+                    detail: u.detail.clone()
+                })
+                // Unresolved socket is disabled and NEVER drawn at origin!
+                disabled = true
+            }
+        } else if attach_str == "event:projectile" {
+            attach_kind = .Projectile { index: ev.projectile_index ?? 0 }
+        } else if attach_str == "event:contact" {
+            attach_kind = .Contact
+        }
+
+        let effect_index: Option<u64> = .None
+        let batch_first: u64 = 0
+        if !disabled {
+            let req = author.VfxPlay {
+                preset: rule.play.clone()
+                at: [base_pos.x, base_pos.y, base_pos.z]
+                look: ev.look.clone()
+                seed
+                scale: ev.scale
+                intensity: ev.intensity
+            }
+            let fx = lib.play(req, take.tick_rate_hz) catch { e => fail aud_err("events[$i]", "${e.path}: ${e.error}") }
+            if target_pos.is_some() { fx.aim(target_pos) }
+            batch_first = fx.append_batches(mut batches)
+            effect_index = .Some(effects.len())
+            effects.push(move fx)
+        }
+
+        slots.push(RuleSlot {
+            rule_index: i
+            spawn_tick: ev.tick
+            seq
+            set_id: ev.set_id.clone()
+            event: ev.event.clone()
+            preset: rule.play.clone()
+            surface_id: surf_id
+            attachment: attach_str
+            socket_name
+            attach_kind
+            fixed_pos: base_pos
+            yaw_override: ev.yaw_deg.map { move d => deg_to_rad(d) }
+            scale: ev.scale
+            seed
+            release_tick: ev.release_tick
+            impact_weight: weight
+            dummy_index: ev.dummy_index
+            target_pos
+            disabled
+            effect_index
+            batch_first
+            cue_bank: bank
+            cue_pitch_jitter: jitter
+            cue_volume: if weight is .Some(.Heavy) || weight is .Some(.Critical) { 1.0 } else { 0.7 }
+        })
+    }
+
+    let combat_events = Vec.with_capacity<myaku_motion.CombatEvent>(8)
+    let participants_scratch = Vec.with_capacity<core.EntityId>(1 + dummies.len())
+
+    AuditionPlayer {
+        tick_rate_hz: take.tick_rate_hz
+        duration_ticks: take.duration_ticks
+        dt_s
+        seed: take.seed
+        wind_x: take.wind[0]
+        wind_z: take.wind[1]
+        audio_enabled: take.audio
+        hero
+        dummies
+        dummy_init
+        rig: take.rig.clone()
+        has_combat
+        combat
+        combat_press_tick
+        combat_action_id
+        combat_yaw_rad: init_yaw
+        combat_turn_rate_rad
+        combat_move_speed
+        combat_hit_tick
+        combat_hit_weight
+        combat_contact_offset
+        combat_hit_dummy
+        hitstop
+        hitstop_participants_scratch: move participants_scratch
+        trauma: myaku_cam.TraumaState.new(take.seed)
+        trauma_cfg: myaku_cam.TraumaConfig {}
+        impact_cursor: myaku_feel.impact.ImpactCursor.new()
+        combat_events: move combat_events
+        projectiles: take.projectiles.clone()
+        unresolved_sockets: move unresolved_sockets
+        diagnostics: move diagnostics
+        slots: move slots
+        effects: move effects
+        batches: move batches
+    }
+}
+
+/// Resets the player to pre-tick-0 state in place with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn AuditionPlayer.reset_warm(mut p: AuditionPlayer) {
+    p.current_tick = 0
+    p.initialized = false
+    p.hero.pos = math.Vec3.new(0.0, p.rig.root_height, 0.0)
+    p.hero.yaw_rad = p.combat_yaw_rad
+    p.hero.frozen = false
+    p.hero.hitstop_remaining_ticks = 0
+    for i in 0..p.dummies.len() {
+        p.dummies[i] = p.dummy_init[i]
+    }
+    // Clear hitstop by advancing past max_unscaled_s.
+    p.hitstop.advance_unscaled(p.hitstop.max_unscaled_s + 1.0)
+    if p.has_combat {
+        p.combat_events.clear()
+        for _ in 0..1024 {
+            if p.combat.current().is_none() { break }
+            p.combat.step(.None, false, mut p.combat_events)
+        }
+        p.combat_events.clear()
+    }
+    p.trauma = myaku_cam.TraumaState.new(p.seed)
+    p.impact_cursor = myaku_feel.impact.ImpactCursor.new()
+    for s in mut p.slots {
+        s.spawned = false
+        s.released = false
+        s.active = false
+        s.finished = false
+        s.cue_emitted = false
+    }
+    p.sim_hash = 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn resolve_slot_origin_warm(p: AuditionPlayer, s: RuleSlot, tick: u64) -> math.Vec3 {
+    match s.attach_kind {
+        .FixedPos => s.fixed_pos
+        .Contact => s.fixed_pos
+        .Projectile { index } => {
+            if index < p.projectiles.len() {
+                let pr = p.projectiles[index]
+                let elapsed = if tick >= pr.spawn_tick { (tick - pr.spawn_tick).to_f32() * p.dt_s } else { 0.0 }
+                let st = vec3_from_slice(pr.start)
+                let vel = vec3_from_slice(pr.velocity)
+                st.add(vel.scale(elapsed))
+            } else {
+                s.fixed_pos
+            }
+        }
+        .Socket => {
+            // Fast zero-alloc socket evaluation matching `resolve_sockets` for standard rigs.
+            let pose_pos = p.hero.pos
+            let yaw = s.yaw_override ?? p.hero.yaw_rad
+            if s.socket_name == "blade_tip" {
+                let hand = default_joint_local("hand_R") ?? math.Vec3.ZERO
+                let dir = math.Vec3.new(0.0, 0.35, 0.94).normalize_or_zero()
+                pose_pos.add(rotate_local_yaw(hand.add(dir.scale(1.15)), yaw))
+            } else if default_joint_local(s.socket_name) is .Some(local) {
+                pose_pos.add(rotate_local_yaw(local, yaw))
+            } else {
+                s.fixed_pos
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn trigger_impact_warm(mut p: AuditionPlayer, tick: u64, seq: u32, weight: myaku_feel.ImpactWeight, dummy_idx: Option<u64>) {
+    let feel = myaku_feel.ImpactFeel.preset(weight)
+    let ev = myaku_feel.ImpactEvent {
+        id: core.EventOccurrenceId { tick, seq }
+        feel
+        dir_x: 0.0, dir_y: 0.0, dir_z: 1.0
+    }
+    p.hitstop_participants_scratch.clear()
+    p.hitstop_participants_scratch.push(p.hero.entity)
+    if dummy_idx is .Some(di) && di < p.dummies.len() {
+        p.hitstop_participants_scratch.push(p.dummies[di].entity)
+    }
+    myaku_feel.impact.apply_hitstop(mut p.hitstop, p.hitstop_participants_scratch, ev)
+    let _ = p.impact_cursor.present(mut p.trauma, ev)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn compute_sim_hash_warm(p: AuditionPlayer, tick: u64) -> u64 {
+    let h = core.fnv1a_u64(core.FNV1A_OFFSET_BASIS, tick)
+    h = core.fnv1a_u32(h, p.tick_rate_hz)
+    h = core.fnv1a_u64(h, p.seed)
+    h = core.fnv1a_f32(h, p.hero.pos.x)
+    h = core.fnv1a_f32(h, p.hero.pos.y)
+    h = core.fnv1a_f32(h, p.hero.pos.z)
+    h = core.fnv1a_f32(h, p.hero.yaw_rad)
+    h = core.fnv1a_bool(h, p.hero.frozen)
+    h = core.fnv1a_u32(h, p.hero.hitstop_remaining_ticks)
+    for d in p.dummies {
+        h = core.fnv1a_f32(h, d.pos.x)
+        h = core.fnv1a_f32(h, d.pos.y)
+        h = core.fnv1a_f32(h, d.pos.z)
+        h = core.fnv1a_f32(h, d.yaw_rad)
+        h = core.fnv1a_bool(h, d.frozen)
+        h = core.fnv1a_u32(h, d.hitstop_remaining_ticks)
+    }
+    if p.has_combat {
+        h = core.fnv1a_u64(h, p.combat.state_hash())
+    }
+    h = core.fnv1a_u64(h, p.trauma.state_hash())
+    for s in p.slots {
+        h = core.fnv1a_bool(h, s.disabled)
+        h = core.fnv1a_bool(h, s.spawned)
+        h = core.fnv1a_bool(h, s.released)
+        h = core.fnv1a_bool(h, s.active)
+        h = core.fnv1a_bool(h, s.finished)
+        h = core.fnv1a_bool(h, s.cue_emitted)
+        h = core.fnv1a_u64(h, s.seed)
+        if s.spawned && s.effect_index is .Some(ei) {
+            h = core.fnv1a_u64(h, p.effects[ei].state_hash())
+        }
+    }
+    h
+}
+
+/// Counts remaining whole ticks for an entity on the unscaled hitstop clock.
+@budget(max_heap_allocs: 0)
+priv fn hitstop_ticks_left(hs: myaku_motion.HitstopState, entity: core.EntityId, dt_s: f32) -> u32 {
+    let rem = hs.remaining_unscaled_s(entity)
+    if rem <= 0.00001 || dt_s <= 0.0 { return 0 }
+    std.f32.ceil((rem - 0.00001) / dt_s).to_u32()
+}
+
+/// Advances the player by exactly one tick (`tick = 0` on first call after init/reset).
+/// Guaranteed zero heap allocations once prewarmed via `AuditionPlayer.new`.
+@budget(max_heap_allocs: 0)
+pub fn AuditionPlayer.step_tick_warm(mut p: AuditionPlayer) {
+    let tick = if !p.initialized {
+        p.initialized = true
+        0
+    } else {
+        p.current_tick + 1
+    }
+    p.current_tick = tick
+
+    // 1. Trigger combat hitstop on configured hit_tick.
+    if p.has_combat && p.combat_hit_tick == .Some(tick) {
+        trigger_impact_warm(mut p, tick, 9000, p.combat_hit_weight, .Some(p.combat_hit_dummy))
+        p.combat.confirm_hit()
+    }
+
+    // 2. Trigger timed rule spawns, impact hitstop/trauma, and releases.
+    for i in 0..p.slots.len() {
+        if p.slots[i].disabled { continue }
+        if p.slots[i].spawn_tick == tick && !p.slots[i].spawned {
+            if p.slots[i].impact_weight is .Some(w) {
+                trigger_impact_warm(mut p, tick, p.slots[i].seq, w, p.slots[i].dummy_index)
+            }
+            let origin = resolve_slot_origin_warm(p, p.slots[i], tick)
+            if p.slots[i].effect_index is .Some(ei) {
+                p.effects[ei].restart(origin, p.slots[i].seed, p.wind_x, p.wind_z)
+                if p.slots[i].target_pos.is_some() { p.effects[ei].aim(p.slots[i].target_pos) }
+            }
+            p.slots[i].spawned = true
+            p.slots[i].active = true
+            if p.audio_enabled { p.slots[i].cue_emitted = true }
+        }
+    }
+
+    // 3. Evaluate hitstop freeze state for hero and dummies.
+    let hero_frozen = p.hitstop.is_frozen(p.hero.entity)
+    p.hero.frozen = hero_frozen
+    p.hero.hitstop_remaining_ticks = hitstop_ticks_left(p.hitstop, p.hero.entity, p.dt_s)
+    for i in 0..p.dummies.len() {
+        let fz = p.hitstop.is_frozen(p.dummies[i].entity)
+        p.dummies[i].frozen = fz
+        p.dummies[i].hitstop_remaining_ticks = hitstop_ticks_left(p.hitstop, p.dummies[i].entity, p.dt_s)
+    }
+
+    // 4. Advance combat FSM and participant motion ONLY when unfrozen.
+    if p.has_combat {
+        p.combat_events.clear()
+        let pressed: Option<u32> = if tick == p.combat_press_tick { .Some(p.combat_action_id) } else { .None }
+        p.combat.step(pressed, hero_frozen, mut p.combat_events)
+        if !hero_frozen {
+            p.hero.yaw_rad += p.combat_turn_rate_rad
+            if p.combat_move_speed != 0.0 {
+                let fwd = rotate_local_yaw(math.Vec3.Z, p.hero.yaw_rad)
+                p.hero.pos = p.hero.pos.add(fwd.scale(p.combat_move_speed * p.dt_s))
+            }
+        }
+    }
+
+    // 5. Advance camera trauma and ALL active VFX instances even during hitstop!
+    p.trauma.step(p.dt_s, p.trauma_cfg)
+    for i in 0..p.slots.len() {
+        if p.slots[i].disabled || !p.slots[i].spawned { continue }
+        if p.slots[i].release_tick is .Some(rt) && tick >= rt && !p.slots[i].released {
+            if p.slots[i].effect_index is .Some(ei) {
+                p.effects[ei].release()
+            }
+            p.slots[i].released = true
+        }
+        let origin = resolve_slot_origin_warm(p, p.slots[i], tick)
+        let yaw = p.slots[i].yaw_override ?? p.hero.yaw_rad
+        let xf = yaw_transform(origin, yaw, p.slots[i].scale)
+        if p.slots[i].effect_index is .Some(ei) {
+            p.effects[ei].step_xform(xf)
+            let fin = p.effects[ei].finished()
+            p.slots[i].finished = fin
+            p.slots[i].active = !fin
+        }
+    }
+
+    // 6. Count down hitstop clocks after participants stepped this tick.
+    p.hitstop.step()
+    p.hitstop.advance_unscaled(p.dt_s)
+
+    // 7. Compute deterministic state digest (excludes presentation-only backdrop/camera/viewport).
+    p.sim_hash = compute_sim_hash_warm(p, tick)
+}
+
+/// Captures a read-only `AuditionFrame` snapshot from the player's current state.
+pub fn AuditionPlayer.snapshot(p: AuditionPlayer) -> AuditionFrame {
+    let spawns: Vec<SpawnRecord> = []
+    let cues: Vec<AuditionAudioCue> = []
+    let active: u64 = 0
+    for s in p.slots {
+        if s.active { active += 1 }
+        spawns.push(SpawnRecord {
+            rule_index: s.rule_index
+            tick: s.spawn_tick
+            seq: s.seq
+            set_id: s.set_id.clone()
+            event: s.event.clone()
+            preset: s.preset.clone()
+            surface_id: s.surface_id.clone()
+            attachment: s.attachment.clone()
+            seed: s.seed
+            spawned: s.spawned
+            released: s.released
+            active: s.active
+            finished: s.finished
+        })
+        if s.cue_emitted {
+            cues.push(AuditionAudioCue {
+                id: core.EventOccurrenceId { tick: s.spawn_tick, seq: s.seq }
+                tick: s.spawn_tick
+                event: s.event.clone()
+                preset: s.preset.clone()
+                surface_id: s.surface_id.clone()
+                bank: s.cue_bank.clone()
+                pitch_jitter: s.cue_pitch_jitter
+                volume: s.cue_volume
+            })
+        }
+    }
+    let phase: Option<myaku_motion.CombatPhase> = if p.has_combat { p.combat.current_phase() } else { .None }
+    let action_tick: u32 = if p.has_combat { p.combat.action_tick() } else { 0 }
+    AuditionFrame {
+        tick: p.current_tick
+        dt_s: p.dt_s
+        hero: p.hero
+        dummies: p.dummies.clone()
+        combat_phase: phase
+        combat_action_tick: action_tick
+        trauma: p.trauma
+        spawns: move spawns
+        unresolved_sockets: p.unresolved_sockets.clone()
+        diagnostics: p.diagnostics.clone()
+        audio_cues: move cues
+        active_effects: active
+        sim_hash: p.sim_hash
+    }
+}
+
+/// Extracts vertex batches for all currently spawned effects without advancing simulation time.
+@budget(max_heap_allocs: 0)
+pub fn AuditionPlayer.write_batches_warm(mut p: AuditionPlayer, view: world.VfxView3D) -> u64 {
+    let total: u64 = 0
+    for s in p.slots {
+        if s.disabled || !s.spawned { continue }
+        if s.effect_index is .Some(ei) {
+            total += p.effects[ei].write_batches(view, s.batch_first, mut p.batches)
+        }
+    }
+    total
+}
+
+/// Incremental fast-path sampler: seeks forward or resets and replays to `tick`, returning a
+/// snapshot bit-exact with from-birth `sample_take(take, lib, tick)`.
+pub fn AuditionPlayer.sample(mut p: AuditionPlayer, tick: u64) -> AuditionFrame {
+    if !p.initialized || tick < p.current_tick {
+        p.reset_warm()
+        for _ in 0..=tick {
+            p.step_tick_warm()
+        }
+    } else if tick > p.current_tick {
+        let steps = tick - p.current_tick
+        for _ in 0..steps {
+            p.step_tick_warm()
+        }
+    }
+    p.snapshot()
+}
