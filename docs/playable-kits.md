@@ -50,7 +50,13 @@ correspond to **Space**, **E** and **Shift** by default.
 
 ## What to edit
 
-- `game.json` selects the kit, entry scene, window and 60 Hz tick rate.
+- `game.json` selects the kit, entry scene, `entry_module` (`src/main.blood`),
+  `dimension` (`"2d"` or `"3d"`), `assets_manifest` (`assets.manifest.json`),
+  window and 60 Hz tick rate.
+- `assets.manifest.json` declares the project asset graph (`game.json`,
+  `actions.json`, `scenes/main.json`, `scenarios/*.json`, fonts, and content
+  tables) with explicit `depends_on` edges verified by
+  `author.verify_project_asset_manifest` and packed by release builds.
 - `scenes/main.json` holds editable geometry and named markers. Keep names
   such as `hero`, `lantern` and `guard_0_start` when moving them. Use
   [2D Studio](studio-2d.md) for sprite and marker views. In a 3D kit, **Game**
@@ -69,11 +75,15 @@ correspond to **Space**, **E** and **Shift** by default.
 - `schemas/` and `.vscode/settings.json` provide editor completion.
   `myaku schema all` refreshes the full schema set. Use `--out DIR` for
   a separate copy.
-- `game/src/main.blood` calls the local simulation in `engine/pkg/`. Run
-  `blood run game` with Blood 0.0.25 from the game directory to test changes
-  to that source. The installed player and Studio use their compiled rules.
-  They read project data on launch. Rebuild the relevant hosts after changing
-  the engine's Blood implementation.
+- `package.blood` lives at the project root alongside `workspace.blood` (with
+  `"."` as the root workspace member) and `src/main.blood`. `src/main.blood`
+  implements `author.ProjectGame` over the local simulation in `engine/pkg/`,
+  exposes an editable `apply_custom_rules` hook (plus custom presentation
+  entity/light/trail/FX lists), and delegates `main()` to
+  `author.run_project_cli`. Run `blood run .` with Blood 0.0.25 from the game
+  directory to test rules directly (`--list-scenarios`, `--scenario NAME`,
+  `--scenario-file PATH`, `--json`, `--dump-snapshots PATH`,
+  `--verify-reload-checkpoint PATH`).
 
 ## Record and check a route
 
@@ -98,13 +108,46 @@ copy the recording to another file and edit that copy.
 ```sh
 cp scenarios/play.json scenarios/other.json
 myaku play --headless --scenario scenarios/other.json
+myaku play --headless --scenario expected_loss
 myaku play --capture frames --stride 3
 ```
 
-The second command checks the new route. The last renders the original
-recording to a new directory of PNGs, one frame every three ticks plus the
-final frame. Supply `--scene` to play, verify or capture a baked scene with
-the same game rules. Explicit paths are relative to your working directory.
+Every starter kit declares six `ProjectGame` scenarios covering all scenario
+kinds: `play` (`win`), `smoke` (`smoke`), `expected_loss` (`expected_loss`),
+`interruption` (`interruption`), `menu` (`menu`), and `save_restore`
+(`save_restore`).
+
+When a project has root `package.blood` and `entry_module` (`src/main.blood`),
+`myaku play --headless` compiles the project into `.myaku/bin/project-runner`
+(`blood build --frozen .` when `package.lock` is present) and runs the actual
+compiled `src/*.blood` binary. `--scenario` accepts either a declared scenario
+name or a path to a scenario JSON file. `--capture` dumps per-tick
+`PresentSnapshot` frames from that compiled binary and composites any custom
+2D entities/lights/trails or 3D entities/lights/FX markers (without the `kit.`
+prefix) over the kit view, or renders standalone non-kit 2D/3D snapshots
+directly via `Renderer2D` or `Renderer3D`.
+
+Supply `--scene` to play, verify or capture a baked scene with the same game
+rules. Explicit paths are relative to your working directory.
+
+## Package a standalone shipping build
+
+Build a custom project into a self-contained macOS bundle (executable,
+manifest-packed `assets.mpak`, `libSDL3.0.dylib`, and `README.txt`) with the
+exact `src/*.blood` compiled into the shipping `ProjectGame` host:
+
+```sh
+tools/package_release.sh --project path/to/game --out dist/my-game-macos
+./dist/my-game-macos/my-game --pak ./dist/my-game-macos/assets.mpak --strict-pak
+./dist/my-game-macos/my-game --pak ./dist/my-game-macos/assets.mpak --strict-pak --headless --json
+```
+
+`--strict-pak` disables all loose-file disk fallback and requires every asset
+to be served from the verified `.mpak` archive. Both `myaku-player` and every
+standalone `--project` binary pass the full `otool -L`, `strings`, `nm`
+(stripped and `--symbols`), and `blood pkg why` isolation gate ensuring zero
+`lab`, `observe`, `plugin`, `myaku_mcp`, `codemode`, `lua`, `http`, `jsonrpc`,
+`studio`, or `baku` code ships.
 
 ## Check the same game from an agent
 
