@@ -18,7 +18,7 @@ cbuffer VfxFragUniform : register(b0, space3) {
     float4 polar;         // inner, outer, start and sweep in radians
     float4 uv_transform;  // scale.xy, offset.xy
     float4 animation;     // noise pan.xy, polar softness, maximum flow in base texels
-    float4 mask_opts;     // baked ramp peak, vertical falloff, eye-space depth bias, reserved
+    float4 mask_opts;     // baked ramp peak, vertical falloff, eye-space depth bias, root fade height
 };
 
 static const uint ERODE = 1, GRADIENT = 2, POLAR = 4, DISTORT = 8, SCROLL = 16;
@@ -121,6 +121,8 @@ float4 fs_main(float4 pos : SV_Position, float2 raw : TEXCOORD0, float4 color : 
     float4 texel;
     if (enabled(FLIPBOOK)) texel = flipbook(uv);
     else texel = base_tex.SampleLevel(base_samp, uv, 0);
+    // Break the root along the mask, so a surface standing on the ground leaves no hard ring.
+    if (mask_opts.w > 0.0) alpha *= smoothstep(0.0, 1.0, saturate(raw.y / mask_opts.w * (0.5 + texel.a)));
     float n = texel.a;
     if (enabled(NOISE)) {
         float2 q = uv * erode.w + animation.xy;
@@ -138,7 +140,8 @@ float4 fs_main(float4 pos : SV_Position, float2 raw : TEXCOORD0, float4 color : 
         float4 ramp = gradient_lut.SampleLevel(gradient_samp, float2(saturate(intensity), 0.5), 0);
         if (baked) {
             // The mask is a lookup coordinate. An opaque black stop must cover the background.
-            rgb = color.rgb * ramp.rgb * mask_opts.x;
+            // Eight bits hold the square root, which keeps faint stops under a bright peak.
+            rgb = color.rgb * (ramp.rgb * ramp.rgb) * mask_opts.x;
             alpha *= ramp.a;
         } else rgb *= ramp.rgb;
     }

@@ -10,7 +10,7 @@ struct Vertex {
     float3 position : TEXCOORD0;
     float3 normal : TEXCOORD1;
     float2 uv : TEXCOORD2;
-    float4 tangent : TEXCOORD3;
+    float4 tangent : TEXCOORD3; // w fades motion to zero at a collapsed shell pole
     float4 color : TEXCOORD4;
 };
 struct Varyings {
@@ -35,12 +35,13 @@ float wave(float2 uv, float period) {
 
 Varyings vs_main(Vertex v) {
     Varyings o;
-    float3 p = v.position + offsets.x * v.normal + offsets.y * v.tangent.xyz;
+    float weld = saturate(abs(v.tangent.w));
+    float3 p = v.position + offsets.x * v.normal + (offsets.y * weld) * v.tangent.xyz;
     if (displace.x != 0.0) {
         float2 uv = float2(frac(v.uv.x), v.uv.y) + displace.zw;
         float period = max(round(displace.y), 1.0);
         float noise = 1.5 * wave(uv, period) + 0.5 * wave(uv + 0.37, period * 2.0) - 1.0;
-        float weight = pow(saturate(v.uv.y), max(displace_opts.x, 0.001));
+        float weight = weld * pow(saturate(v.uv.y), max(displace_opts.x, 0.001));
         p += v.normal * (weight * displace.x * noise);
     }
     o.position = mul(view_proj, float4(p, 1.0));
