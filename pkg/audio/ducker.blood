@@ -280,3 +280,241 @@ pub fn DialogueDucker.duck_two_buses_block(
     )
     d.duck_two_buses_frames(dialogue_stereo, mut music_stereo, mut ambience_stereo, frames)
 }
+
+// ── Hitstop Post-Transient SFX Low-Pass Dip ──
+
+pub const DEFAULT_HITSTOP_DIP_HZ: f32 = 900.0
+pub const DEFAULT_HITSTOP_BYPASS_MS: f32 = 10.0
+priv const HITSTOP_OPEN_HZ: f32 = 20_000.0
+priv const HITSTOP_CONTROL_FRAMES: u64 = 32
+
+/// Brief post-transient low-pass dip applied exclusively to non-transient SFX during heavy hitstop.
+/// Leaves the initial ~10 ms transient crack, Essential cues, and MusicClock completely untouched.
+@derive(Copy, Eq)
+pub struct HitstopFilter {
+    pub sample_rate: u32
+    pub dip_cutoff_hz: f32 = DEFAULT_HITSTOP_DIP_HZ
+    pub bypass_frames_left: u64 = 0
+    pub hold_frames_left: u64 = 0
+    pub release_frames_left: u64 = 0
+    pub release_total_frames: u64 = 0
+    pub current_hz: f32 = HITSTOP_OPEN_HZ
+    priv attack_frames_left: u64 = 0
+    priv attack_total_frames: u64 = 0
+    priv log_span: f32 = 0.0
+    priv tuned_hz: f32 = HITSTOP_OPEN_HZ
+    priv control_phase: u64 = 0
+    priv left: TptSvf
+    priv right: TptSvf
+}
+
+pub fn HitstopFilter.new(sample_rate: u32) -> HitstopFilter {
+    let sr = effective_sample_rate(sample_rate)
+    let lp = TptSvf.new(sr, HITSTOP_OPEN_HZ, 0.7071)
+    HitstopFilter {
+        sample_rate: sr
+        left: lp
+        right: lp
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HitstopFilter.is_active(f: HitstopFilter) -> bool {
+    f.bypass_frames_left > 0
+        || f.attack_frames_left > 0
+        || f.hold_frames_left > 0
+        || f.release_frames_left > 0
+        || f.current_hz < HITSTOP_OPEN_HZ
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HitstopFilter.in_bypass(f: HitstopFilter) -> bool {
+    f.bypass_frames_left > 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HitstopFilter.cutoff_hz(f: HitstopFilter) -> f32 {
+    f.current_hz
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HitstopFilter.reset(mut f: HitstopFilter) {
+    let lp = TptSvf.new(f.sample_rate, HITSTOP_OPEN_HZ, 0.7071)
+    f.bypass_frames_left = 0
+    f.attack_frames_left = 0
+    f.attack_total_frames = 0
+    f.hold_frames_left = 0
+    f.release_frames_left = 0
+    f.release_total_frames = 0
+    f.current_hz = HITSTOP_OPEN_HZ
+    f.tuned_hz = HITSTOP_OPEN_HZ
+    f.log_span = 0.0
+    f.control_phase = 0
+    f.left = lp
+    f.right = lp
+}
+
+/// Triggers a hitstop low-pass dip that waits `bypass_ms` (~10 ms) so the transient crack stays sharp,
+/// dips smoothly into `dip_cutoff_hz`, holds for `hold_ms`, then releases smoothly back to 20 kHz.
+@budget(max_heap_allocs: 0)
+pub fn HitstopFilter.trigger(
+    mut f: HitstopFilter,
+    hold_ms: f32,
+    dip_cutoff_hz: f32 = DEFAULT_HITSTOP_DIP_HZ,
+    bypass_ms: f32 = DEFAULT_HITSTOP_BYPASS_MS,
+) {
+    let hold_c = sanitize_f32(hold_ms, 0.0, 2000.0, 0.0)
+    if hold_c <= 0.0 { return }
+    let target_hz = sanitize_f32(dip_cutoff_hz, 180.0, 8000.0, DEFAULT_HITSTOP_DIP_HZ)
+    let bypass_c = sanitize_f32(bypass_ms, 0.0, 60.0, DEFAULT_HITSTOP_BYPASS_MS)
+    f.dip_cutoff_hz = target_hz
+    f.log_span = std.f32.ln(target_hz / HITSTOP_OPEN_HZ)
+    // Restart bypass only if we are currently open so chained hitstops don't chirp.
+    if !f.is_active() {
+        f.bypass_frames_left = ms_to_frames_u64(bypass_c, f.sample_rate)
+    }
+    let atk = std.num.max(1, ms_to_frames_u64(6.0, f.sample_rate))
+    let rel = std.num.max(1, ms_to_frames_u64(120.0, f.sample_rate))
+    f.attack_total_frames = atk
+    f.attack_frames_left = if f.current_hz <= target_hz + 1.0 { 0 } else { atk }
+    f.hold_frames_left = std.num.max(f.hold_frames_left, ms_to_frames_u64(hold_c, f.sample_rate))
+    f.release_total_frames = rel
+    f.release_frames_left = rel
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tune_hitstop_filter(mut f: HitstopFilter, hz: f32) {
+    if f.tuned_hz == hz { return }
+    f.tuned_hz = hz
+    f.left.tune(hz, 0.7071)
+    f.right.tune(hz, 0.7071)
+}
+
+/// Processes one stereo SFX sample. Strictly block-partition invariant across arbitrary chunk sizes.
+@budget(max_heap_allocs: 0)
+pub fn HitstopFilter.process_sample(mut f: HitstopFilter, l: f32, r: f32) -> (f32, f32) {
+    if !f.is_active() { return (l, r) }
+    if f.bypass_frames_left > 0 {
+        f.bypass_frames_left -= 1
+        f.control_phase = (f.control_phase + 1) % HITSTOP_CONTROL_FRAMES
+        return (l, r)
+    }
+    let hz: f32 = if f.attack_frames_left > 0 {
+        f.attack_frames_left -= 1
+        let t = (f.attack_total_frames - f.attack_frames_left).to_f32() / f.attack_total_frames.to_f32()
+        HITSTOP_OPEN_HZ * std.f32.exp(t * f.log_span)
+    } else if f.hold_frames_left > 0 {
+        f.hold_frames_left -= 1
+        f.dip_cutoff_hz
+    } else if f.release_frames_left > 0 {
+        f.release_frames_left -= 1
+        let rem_t = f.release_frames_left.to_f32() / f.release_total_frames.to_f32()
+        if f.release_frames_left == 0 {
+            HITSTOP_OPEN_HZ
+        } else {
+            HITSTOP_OPEN_HZ * std.f32.exp(rem_t * f.log_span)
+        }
+    } else {
+        HITSTOP_OPEN_HZ
+    }
+    f.current_hz = std.f32.clamp(hz, 120.0, HITSTOP_OPEN_HZ)
+    if f.control_phase == 0 || f.current_hz == HITSTOP_OPEN_HZ {
+        tune_hitstop_filter(mut f, f.current_hz)
+    }
+    f.control_phase = (f.control_phase + 1) % HITSTOP_CONTROL_FRAMES
+    if f.current_hz >= HITSTOP_OPEN_HZ { return (l, r) }
+    let wet = std.f32.min(1.0, (HITSTOP_OPEN_HZ - f.current_hz) / 4000.0)
+    let fl = l + (f.left.process(l).lp - l) * wet
+    let fr = r + (f.right.process(r).lp - r) * wet
+    (fl, fr)
+}
+
+// ── Parry / Critical / GuardBreak Short Mix Duck ──
+
+@derive(Copy, Eq, Show)
+pub enum CombatDuckKind {
+    Parry
+    Critical
+    GuardBreak
+}
+
+/// Crisp event-triggered duck on non-essential SFX and Ambience beds so parry rings,
+/// guard breaks, and critical hits cut cleanly through dense combat mixes.
+@derive(Copy, Eq)
+pub struct CombatMixDucker {
+    pub sample_rate: u32
+    pub current_gain: f32 = 1.0
+    pub target_min_gain: f32 = 1.0
+    pub hold_frames_left: u64 = 0
+    priv attack_coeff: f32 = 1.0
+    priv release_coeff: f32 = 1.0
+}
+
+pub fn CombatMixDucker.new(sample_rate: u32) -> CombatMixDucker {
+    CombatMixDucker { sample_rate: effective_sample_rate(sample_rate) }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn CombatMixDucker.is_active(d: CombatMixDucker) -> bool {
+    d.hold_frames_left > 0 || d.current_gain < 1.0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn CombatMixDucker.gain(d: CombatMixDucker) -> f32 {
+    d.current_gain
+}
+
+@budget(max_heap_allocs: 0)
+pub fn CombatMixDucker.reset(mut d: CombatMixDucker) {
+    d.current_gain = 1.0
+    d.target_min_gain = 1.0
+    d.hold_frames_left = 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn CombatMixDucker.trigger(mut d: CombatMixDucker, kind: CombatDuckKind) {
+    let (duck_db, atk_ms, hold_ms, rel_ms): (f32, f32, f32, f32) = match kind {
+        .Parry => (-9.0, 3.0, 55.0, 140.0)
+        .Critical => (-6.0, 4.0, 45.0, 130.0)
+        .GuardBreak => (-11.0, 3.0, 70.0, 180.0)
+    }
+    let min_gain = sanitize_f32(audio.db_to_lin(duck_db), MIN_DUCK_LINEAR_GAIN, 1.0, 0.35)
+    let hold_frames = ms_to_frames_u64(hold_ms, d.sample_rate)
+    if d.is_active() {
+        d.target_min_gain = std.f32.min(d.target_min_gain, min_gain)
+        d.hold_frames_left = std.num.max(d.hold_frames_left, hold_frames)
+    } else {
+        d.target_min_gain = min_gain
+        d.hold_frames_left = hold_frames
+    }
+    d.attack_coeff = time_ms_to_coeff(atk_ms, d.sample_rate)
+    d.release_coeff = time_ms_to_coeff(rel_ms, d.sample_rate)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn CombatMixDucker.step(mut d: CombatMixDucker) -> f32 {
+    if !d.is_active() { return 1.0 }
+    let target: f32 = if d.hold_frames_left > 0 {
+        d.hold_frames_left -= 1
+        d.target_min_gain
+    } else {
+        1.0
+    }
+    let coeff = if target < d.current_gain { d.attack_coeff } else { d.release_coeff }
+    let cur64 = d.current_gain.to_f64()
+    let tgt64 = target.to_f64()
+    let next64 = cur64 + (tgt64 - cur64) * coeff.to_f64()
+    let floor = std.f32.min(d.current_gain, d.target_min_gain)
+    let clamped = if std.f64.is_finite(next64) {
+        std.f32.clamp(next64.to_f32(), floor, 1.0)
+    } else {
+        1.0
+    }
+    d.current_gain = if d.hold_frames_left == 0 && (clamped >= (1.0 - DUCK_RELEASE_SNAP_EPS) || clamped <= d.current_gain) {
+        d.target_min_gain = 1.0
+        1.0
+    } else {
+        clamped
+    }
+    d.current_gain
+}

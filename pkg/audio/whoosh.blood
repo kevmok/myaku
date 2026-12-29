@@ -1,0 +1,260 @@
+// Zero-allocation fixed blade-tip-speed air whoosh pool.
+// Maps continuous tip speed (m/s) and blade weight to a smoothly tracked bandpass-filtered noise sweep.
+namespace myaku_audio
+
+pub const MAX_WHOOSH_SLOTS: u64 = 8
+pub const MIN_WHOOSH_SPEED_MPS: f32 = 1.5
+pub const MAX_WHOOSH_SPEED_MPS: f32 = 28.0
+pub const MAX_WHOOSH_GAIN: f32 = 0.65
+pub const WHOOSH_STOP_EPS: f32 = 0.0005
+
+@derive(Copy, Eq)
+pub struct WhooshCue {
+    pub emitter_id: u32
+    pub speed_mps: f32
+    pub blade_weight: f32 = 1.0
+    pub world_x: f32 = 0.0
+    pub world_y: f32 = 0.0
+    pub world_z: f32 = -1.0
+}
+
+@derive(Copy)
+pub struct WhooshSlot {
+    pub active: bool = false
+    pub emitter_id: u32 = 0
+    pub last_updated_seq: u64 = 0
+    pub speed_mps: f32 = 0.0
+    pub blade_weight: f32 = 1.0
+    pub cutoff_hz: f32 = 420.0
+    pub target_cutoff_hz: f32 = 420.0
+    pub current_gain_l: f32 = 0.0
+    pub current_gain_r: f32 = 0.0
+    pub target_gain_l: f32 = 0.0
+    pub target_gain_r: f32 = 0.0
+    priv rng: core.SeededRng = core.SeededRng.from_seed(1)
+    priv pink: PinkNoise = PinkNoise {}
+    priv body_bp: TptSvf = TptSvf.new(48_000, 420.0, 1.8)
+    priv air_bp: TptSvf = TptSvf.new(48_000, 1200.0, 1.1)
+    priv control: u32 = 0
+}
+
+priv fn whoosh_params(speed_mps: f32, blade_weight: f32) -> (f32, f32) {
+    if !std.f32.is_finite(speed_mps) || speed_mps < MIN_WHOOSH_SPEED_MPS {
+        return (0.0, 280.0)
+    }
+    let w = sanitize_f32(blade_weight, 0.25, 3.0, 1.0)
+    let span = MAX_WHOOSH_SPEED_MPS - MIN_WHOOSH_SPEED_MPS
+    let t = std.f32.clamp((speed_mps - MIN_WHOOSH_SPEED_MPS) / span, 0.0, 1.0)
+    let inv_root_w = 1.0 / std.f32.sqrt(w)
+    let cutoff = std.f32.clamp((280.0 + t * 2600.0) * inv_root_w, 120.0, 6200.0)
+    let gain = std.f32.clamp(std.f32.sqrt(t) * (0.34 + 0.16 * w), 0.0, MAX_WHOOSH_GAIN)
+    (gain, cutoff)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn whoosh_seed(emitter_id: u32) -> u64 {
+    let s = impact_mix_seed(0x5748_4F4F_5348_0000 ^ (emitter_id.to_u64() * 0x9E37_79B9))
+    if s == 0 { 1 } else { s }
+}
+
+@derive(Copy)
+pub struct WhooshPool {
+    pub sample_rate: u32 = 48_000
+    pub update_seq: u64 = 0
+    pub slots: [WhooshSlot; 8] = [WhooshSlot {}; 8]
+    priv gain_attack_coeff: f32 = 0.005
+    priv gain_release_coeff: f32 = 0.002
+    priv cutoff_slew_coeff: f32 = 0.08
+}
+
+pub fn WhooshPool.new(sample_rate: u32) -> WhooshPool {
+    let sr = effective_sample_rate(sample_rate)
+    let sr_f = sr.to_f32()
+    // Fast ~8 ms attack, smooth ~42 ms release for click-free swing start/stop.
+    let atk = 1.0 - std.f32.exp(-1.0 / std.f32.max(1.0, sr_f * 0.008))
+    let rel = 1.0 - std.f32.exp(-1.0 / std.f32.max(1.0, sr_f * 0.042))
+    let cut = 1.0 - std.f32.exp(-32.0 / std.f32.max(1.0, sr_f * 0.018))
+    WhooshPool {
+        sample_rate: sr
+        update_seq: 0
+        slots: [WhooshSlot {}; 8]
+        gain_attack_coeff: std.f32.clamp(atk, 0.0, 1.0)
+        gain_release_coeff: std.f32.clamp(rel, 0.0, 1.0)
+        cutoff_slew_coeff: std.f32.clamp(cut, 0.0, 1.0)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn WhooshPool.reset(mut pool: WhooshPool) {
+    pool.update_seq = 0
+    for slot in mut pool.slots {
+        slot = WhooshSlot {}
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn WhooshPool.active_count(pool: WhooshPool) -> u64 {
+    let count: u64 = 0
+    for slot in pool.slots {
+        if slot.active { count += 1 }
+    }
+    count
+}
+
+@budget(max_heap_allocs: 0)
+pub fn WhooshPool.slot_cutoff_hz(pool: WhooshPool, emitter_id: u32) -> Option<f32> {
+    for slot in pool.slots {
+        if slot.active && slot.emitter_id == emitter_id {
+            return .Some(slot.cutoff_hz)
+        }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn WhooshPool.slot_gain(pool: WhooshPool, emitter_id: u32) -> Option<f32> {
+    for slot in pool.slots {
+        if slot.active && slot.emitter_id == emitter_id {
+            return .Some(std.f32.max(slot.current_gain_l, slot.current_gain_r))
+        }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn update_whoosh_slot(
+    mut slot: WhooshSlot,
+    sr: u32,
+    cue: WhooshCue,
+    tl: f32,
+    tr: f32,
+    cutoff: f32,
+    seq: u64,
+    fresh: bool,
+) {
+    if fresh {
+        slot = WhooshSlot {
+            active: true
+            emitter_id: cue.emitter_id
+            last_updated_seq: seq
+            speed_mps: cue.speed_mps
+            blade_weight: cue.blade_weight
+            cutoff_hz: cutoff
+            target_cutoff_hz: cutoff
+            current_gain_l: 0.0
+            current_gain_r: 0.0
+            target_gain_l: tl
+            target_gain_r: tr
+            rng: core.SeededRng.from_seed(whoosh_seed(cue.emitter_id))
+            pink: PinkNoise {}
+            body_bp: TptSvf.new(sr, cutoff, 1.85)
+            air_bp: TptSvf.new(sr, std.f32.min(cutoff * 2.15, sr.to_f32() * 0.42), 1.05)
+            control: 0
+        }
+    } else {
+        slot.speed_mps = cue.speed_mps
+        slot.blade_weight = cue.blade_weight
+        slot.target_cutoff_hz = cutoff
+        slot.target_gain_l = tl
+        slot.target_gain_r = tr
+        slot.last_updated_seq = seq
+    }
+}
+
+/// Refreshes all active blade-tip whoosh slots. Emitters absent from `cues` smoothly release to zero.
+@budget(max_heap_allocs: 0)
+pub fn WhooshPool.update(
+    mut pool: WhooshPool,
+    listener: AudioListener3D,
+    attenuation: AttenuationConfig,
+    cues: [WhooshCue],
+) {
+    pool.update_seq += 1
+    let seq = pool.update_seq
+    for slot in mut pool.slots {
+        if slot.active {
+            slot.target_gain_l = 0.0
+            slot.target_gain_r = 0.0
+        }
+    }
+    for cue in cues {
+        let (base_gain, cutoff) = whoosh_params(cue.speed_mps, cue.blade_weight)
+        let spatial = compute_spatial_3d(listener, cue.world_x, cue.world_y, cue.world_z, attenuation)
+        let gain = base_gain * spatial.attenuation
+        if gain < DEFAULT_MIN_ATTENUATION { continue }
+        let (tl, tr) = pan_gains(gain, spatial.pan)
+
+        let matched = for i in 0..MAX_WHOOSH_SLOTS {
+            if pool.slots[i].active && pool.slots[i].emitter_id == cue.emitter_id {
+                update_whoosh_slot(mut pool.slots[i], pool.sample_rate, cue, tl, tr, cutoff, seq, false)
+                break true
+            }
+        } else { false }
+        if matched { continue }
+
+        let target: u64 = for i in 0..MAX_WHOOSH_SLOTS {
+            if !pool.slots[i].active { break i }
+        } else { MAX_WHOOSH_SLOTS }
+        if target == MAX_WHOOSH_SLOTS {
+            let lowest: f32 = WHOOSH_STOP_EPS + 1.0
+            for i in 0..MAX_WHOOSH_SLOTS {
+                if pool.slots[i].last_updated_seq == seq { continue }
+                let env = std.f32.max(pool.slots[i].current_gain_l, pool.slots[i].current_gain_r)
+                if env <= WHOOSH_STOP_EPS && env < lowest {
+                    lowest = env
+                    target = i
+                }
+            }
+        }
+        if target < MAX_WHOOSH_SLOTS {
+            update_whoosh_slot(mut pool.slots[target], pool.sample_rate, cue, tl, tr, cutoff, seq, true)
+        }
+    }
+}
+
+/// Mixes all active whoosh slots into `out_stereo` (additive). Block-partition invariant and zero-alloc.
+@budget(max_heap_allocs: 0)
+pub fn WhooshPool.mix_frames_add(mut pool: WhooshPool, mut out_stereo: [f32], frames: u64) {
+    let cap = out_stereo.len() / STEREO_CHANNELS.to_u64()
+    let n = std.num.min(frames, cap)
+    if n == 0 { return }
+    let max_hz = pool.sample_rate.to_f32() * 0.42
+    for slot in mut pool.slots {
+        if !slot.active { continue }
+        for f in 0..n {
+            let c_l = if slot.target_gain_l > slot.current_gain_l {
+                pool.gain_attack_coeff
+            } else {
+                pool.gain_release_coeff
+            }
+            let c_r = if slot.target_gain_r > slot.current_gain_r {
+                pool.gain_attack_coeff
+            } else {
+                pool.gain_release_coeff
+            }
+            slot.current_gain_l += (slot.target_gain_l - slot.current_gain_l) * c_l
+            slot.current_gain_r += (slot.target_gain_r - slot.current_gain_r) * c_r
+            if slot.target_gain_l == 0.0 && slot.target_gain_r == 0.0
+                && slot.current_gain_l < WHOOSH_STOP_EPS && slot.current_gain_r < WHOOSH_STOP_EPS {
+                slot = WhooshSlot {}
+                break
+            }
+            if slot.control == 0 {
+                slot.cutoff_hz += (slot.target_cutoff_hz - slot.cutoff_hz) * pool.cutoff_slew_coeff
+                let body_hz = std.f32.clamp(slot.cutoff_hz, 120.0, max_hz)
+                let air_hz = std.f32.clamp(slot.cutoff_hz * 2.15, 240.0, max_hz)
+                slot.body_bp.tune(body_hz, 1.85)
+                slot.air_bp.tune(air_hz, 1.05)
+            }
+            slot.control = (slot.control + 1) % 32
+            let raw = white(mut slot.rng)
+            let pink = pink_sample(mut slot.pink, raw)
+            let body = slot.body_bp.process(pink).bp
+            let air = slot.air_bp.process(raw).bp * 0.38
+            let sample = std.f32.clamp((body + air) * 1.65, -MAX_SAFE_PEAK, MAX_SAFE_PEAK)
+            let base = f * 2
+            out_stereo[base] += sample * slot.current_gain_l
+            out_stereo[base + 1] += sample * slot.current_gain_r
+        }
+    }
+}
