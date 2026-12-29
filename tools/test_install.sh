@@ -6,7 +6,6 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/myaku-install-test.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 export HOME="$tmp/home" MYAKU_ARCHIVE_DIR="$tmp" MYAKU_VERSION=v1.2.3 MYAKU_NO_PATH=1
 export MYAKU_HOME="$HOME/.local"
-archive="myaku-$MYAKU_VERSION-macos-arm64.tar.gz"
 mkdir -p "$tmp/myaku/bin" "$tmp/myaku/starter" "$tmp/myaku/skills" "$tmp/myaku/sdk"
 printf 'stub SDL3\n' > "$tmp/myaku/bin/libSDL3.0.dylib"
 
@@ -14,6 +13,7 @@ fail() { echo "test_install: $*" >&2; exit 1; }
 
 make_archive() (
   cd "$tmp"
+  archive="myaku-$MYAKU_VERSION-macos-arm64.tar.gz"
   cat > myaku/bin/myaku
   chmod +x myaku/bin/myaku
   tar -czf "$archive" myaku
@@ -73,13 +73,49 @@ for sub in starter skills sdk; do
   diff -r "$tmp/before-$sub" "$prefix"
 done
 
+# A link into an actual install does not establish ownership of the shared prefix.
+prefix="$tmp/shared"
+mkdir -p "$prefix/bin" "$prefix/skills"
+echo 'keep me' > "$prefix/skills/other.txt"
+ln -s "$MYAKU_HOME/bin/myaku" "$prefix/bin/myaku"
+cp "$MYAKU_HOME/bin/libSDL3.0.dylib" "$prefix/bin/"
+expect_failure "$prefix" "refusing to replace $prefix/skills"
+[ "$(readlink "$prefix/bin/myaku")" = "$MYAKU_HOME/bin/myaku" ] || fail "replaced shared CLI link"
+[ "$(cat "$prefix/skills/other.txt")" = 'keep me' ] || fail "lost foreign skills"
+rm "$prefix/bin/myaku" "$prefix/bin/libSDL3.0.dylib"
+cp "$MYAKU_HOME/bin/myaku" "$prefix/bin/"
+expect_failure "$prefix" "refusing to replace $prefix/skills"
+ln -s "$MYAKU_HOME/bin/libSDL3.0.dylib" "$prefix/bin/libSDL3.0.dylib"
+expect_failure "$prefix" "refusing to replace $prefix/skills"
+
+# Neither an unsuccessful version probe nor a mismatched version may publish any files.
+for sub in starter skills sdk; do
+  echo 'working' > "$MYAKU_HOME/$sub/data"
+  echo 'replacement' > "$tmp/myaku/$sub/data"
+done
+cp -R "$MYAKU_HOME" "$tmp/working"
+echo 'replacement SDL3' > "$tmp/myaku/bin/libSDL3.0.dylib"
+MYAKU_VERSION=v1.2.4
+expect_failed_upgrade() {
+  expect_failure "$MYAKU_HOME" "$1"
+  diff -r "$tmp/working" "$MYAKU_HOME"
+  [ "$("$MYAKU_HOME/bin/myaku" --version)" = 'myaku 1.2.3' ] || fail "lost working CLI"
+}
+
 make_archive <<'STUB'
 #!/bin/sh
-echo 'myaku 1.2.3'
+echo 'myaku 1.2.4'
 exit 1
 STUB
+expect_failed_upgrade 'myaku --version failed'
 expect_failure "$tmp/broken" 'myaku --version failed'
 [ ! -e "$tmp/broken/.myaku-install" ] || fail "marked a failed install"
+
+make_archive <<'STUB'
+#!/bin/sh
+echo 'myaku 1.2.40'
+STUB
+expect_failed_upgrade 'unexpected myaku --version output'
 
 make_archive <<'STUB'
 #!/bin/sh

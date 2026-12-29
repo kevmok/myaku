@@ -15,11 +15,17 @@ VERSION="${MYAKU_VERSION:-v0.3.2}"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'myaku install: %s\n' "$*" >&2; exit 1; }
+real_file() { [ ! -L "$1" ] && [ -f "$1" ]; }
+legacy_install() {
+  [ ! -L "$INSTALL_DIR/bin" ] &&
+    real_file "$INSTALL_DIR/bin/myaku" &&
+    real_file "$INSTALL_DIR/bin/libSDL3.0.dylib"
+}
 
 [ -n "${HOME:-}" ] || die "HOME is not set"
 INSTALL_DIR="${MYAKU_HOME-$HOME/.myaku}"
 [ -n "$INSTALL_DIR" ] && [ ! "$INSTALL_DIR" -ef / ] || die "MYAKU_HOME must not be empty or /"
-if [ ! -f "$INSTALL_DIR/.myaku-install" ] && [ ! -f "$INSTALL_DIR/bin/myaku" ]; then
+if ! real_file "$INSTALL_DIR/.myaku-install" && ! legacy_install; then
   for sub in starter skills sdk; do
     if [ -e "$INSTALL_DIR/$sub" ] || [ -L "$INSTALL_DIR/$sub" ]; then
       die "refusing to replace $INSTALL_DIR/$sub outside an existing Myaku installation"
@@ -76,18 +82,18 @@ STAGE="$TMP_DIR/extract/myaku"
 [ -x "$STAGE/bin/myaku" ] || die "unexpected archive layout: missing myaku/bin/myaku"
 [ -s "$STAGE/bin/libSDL3.0.dylib" ] || die "unexpected archive layout: missing myaku/bin/libSDL3.0.dylib"
 
-mkdir -p "$INSTALL_DIR/bin"
+mkdir -p "$INSTALL_DIR"
 # Stage on the destination filesystem. A shared bin directory may contain other tools.
 STAGING=$(mktemp -d "$INSTALL_DIR/.myaku-staging.XXXXXX")
 cp -R "$STAGE"/. "$STAGING/"
+VER_OUT=$("$STAGING/bin/myaku" --version) || die "staged myaku --version failed"
+# Release tags include a leading v, while the CLI prints the bare version.
+[ "$VER_OUT" = "myaku ${VERSION#v}" ] || die "unexpected myaku --version output: $VER_OUT"
+
+mkdir -p "$INSTALL_DIR/bin"
 for file in "$STAGING/bin"/*; do
   mv -f "$file" "$INSTALL_DIR/bin/"
 done
-VER_OUT=$("$INSTALL_DIR/bin/myaku" --version) || die "installed myaku --version failed"
-case "$VER_OUT" in
-  "myaku "*) ;;
-  *) die "unexpected myaku --version output: $VER_OUT" ;;
-esac
 
 for sub in starter skills sdk; do
   if [ -d "$STAGING/$sub" ]; then
