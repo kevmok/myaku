@@ -1,6 +1,182 @@
-// Sparse, typed partial patches for entities and scene globals.
+// Sparse, typed partial patches for entities and scene globals, plus the shared
+// EditActor vocabulary and staged multi-file atomic save helper.
 // `.Unchanged` fields are omitted from JSON; `.Clear` is rejected for required fields.
 namespace author
+
+/// Who originated a committed or previewed authoring edit.
+@derive(Copy, Eq, Show, std.Json)
+pub enum EditActor {
+    Human
+    Agent
+    Script
+}
+
+pub fn EditActor.label(a: EditActor) -> str {
+    match a {
+        .Human => "HUMAN"
+        .Agent => "AGENT"
+        .Script => "SCRIPT"
+    }
+}
+
+/// One staged text target for `staged_atomic_save`.
+@derive(Eq, Show)
+pub struct StagedFile {
+    pub path: str
+    pub content: str
+}
+
+/// Result of a validated multi-file atomic save.
+@derive(Eq, Show)
+pub struct StagedSaveReceipt {
+    pub written: Vec<str>
+    pub hashes: Vec<str>
+    pub rolled_back: Vec<str> = []
+    pub rollback_failed: Vec<str> = []
+}
+
+/// Lowercase hexadecimal encoding for raw bytes (e.g. BLAKE3 digests).
+pub fn hex_lower(bytes: [u8]) -> str { std.enc.hex_str(bytes) }
+
+priv fn path_has_traversal(path: str) -> bool {
+    let parts = path.split("/")
+    for seg in parts {
+        if seg == ".." { return true }
+    }
+    let bparts = path.split("\\")
+    for seg in bparts {
+        if seg == ".." { return true }
+    }
+    false
+}
+
+/// Default maximum file size accepted by `validate_staged_files` and `staged_atomic_save`.
+pub const MAX_STAGED_FILE_BYTES: u64 = 1_048_576
+
+/// Validates every staged target before any file is written.
+/// Refuses empty paths, NUL bytes, `..` traversal segments, duplicate paths, and oversized payloads.
+pub fn validate_staged_files(targets: [StagedFile], max_file_bytes: u64 = MAX_STAGED_FILE_BYTES) fails { Error } {
+    let seen: Set<str> = Set.new()
+    for t in targets {
+        if t.path.trim().is_empty() {
+            fail .InvalidPatch { detail: "staged save path cannot be empty" }
+        }
+        for i in 0..t.path.len() {
+            if t.path.byte(i) == 0 {
+                fail .InvalidPatch { detail: "staged save path contains NUL byte" }
+            }
+        }
+        if path_has_traversal(t.path) {
+            fail .InvalidPatch { detail: "staged save path '${t.path}' contains traversal segment" }
+        }
+        if !seen.insert(t.path.clone()) {
+            fail .InvalidPatch { detail: "duplicate staged save path '${t.path}'" }
+        }
+        if t.content.len() > max_file_bytes {
+            fail .InvalidPatch { detail: "staged file '${t.path}' (${t.content.len()} bytes) exceeds limit $max_file_bytes" }
+        }
+    }
+}
+
+priv struct StagedBackup {
+    path: str
+    existed: bool
+    bytes: Vec<u8>
+}
+
+priv fn rollback_staged(backups: [StagedBackup]) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let rolled_back: Vec<str> = []
+    let rollback_failed: Vec<str> = []
+    let i = backups.len()
+    while i > 0 {
+        i -= 1
+        let b = backups[i]
+        let ok = if b.existed {
+            (try std.sys.Fs.write_atomic(b.path, b.bytes)).is_ok()
+        } else {
+            (try std.sys.Fs.remove(b.path)).is_ok()
+        }
+        if ok { rolled_back.push(b.path.clone()) } else { rollback_failed.push(b.path.clone()) }
+    }
+    (rolled_back, rollback_failed)
+}
+
+priv fn staged_atomic_save_inner(
+    targets: [StagedFile]
+    max_file_bytes: u64
+    fail_at_index: Option<u64>
+) -> StagedSaveReceipt needs { std.sys.Fs } fails { Error } {
+    validate_staged_files(targets, max_file_bytes)?
+    if targets.is_empty() {
+        return StagedSaveReceipt { written: [], hashes: [] }
+    }
+    // Preflight all targets: reject existing directories/symlinks and capture rollback backups
+    // before writing a single byte.
+    let backups: Vec<StagedBackup> = []
+    for t in targets {
+        match try std.sys.Fs.lstat(t.path) {
+            .Ok(st) => {
+                if st.kind == .Dir {
+                    fail .InvalidPatch { detail: "staged save target '${t.path}' is a directory" }
+                }
+                if st.kind == .Symlink {
+                    fail .InvalidPatch { detail: "staged save target '${t.path}' is a symlink" }
+                }
+                if st.kind != .File {
+                    fail .InvalidPatch { detail: "staged save target '${t.path}' is not a regular file" }
+                }
+                let prev = std.sys.Fs.read(t.path) catch { e =>
+                    fail .InvalidPatch { detail: "cannot back up '${t.path}': $e" }
+                }
+                backups.push(StagedBackup { path: t.path.clone(), existed: true, bytes: move prev })
+            }
+            .Err(e) => {
+                if e.kind != .NotFound {
+                    fail .InvalidPatch { detail: "cannot stat staged target '${t.path}': $e" }
+                }
+                backups.push(StagedBackup { path: t.path.clone(), existed: false, bytes: [] })
+            }
+        }
+    }
+
+    let written: Vec<str> = []
+    let hashes: Vec<str> = []
+    let applied_backups: Vec<StagedBackup> = []
+    for i in 0..targets.len() {
+        let t = targets[i]
+        let injected = fail_at_index == .Some(i)
+        if injected {
+            let (rb, failed) = rollback_staged(applied_backups)
+            let note = if failed.is_empty() {
+                "rolled back ${rb.len()} file(s)"
+            } else {
+                "rollback failed for: ${std.text.join(failed, ", ")}"
+            }
+            fail .InvalidPatch { detail: "staged write failed at '${t.path}' ($note)" }
+        }
+        let raw = std.bytes.of_str(t.content)
+        let write_res = try std.sys.Fs.write_atomic(t.path, raw)
+        if write_res is .Err(e) {
+            let (rb, failed) = rollback_staged(applied_backups)
+            let note = if failed.is_empty() {
+                "rolled back ${rb.len()} file(s)"
+            } else {
+                "rollback failed for: ${std.text.join(failed, ", ")}"
+            }
+            fail .InvalidPatch { detail: "staged write failed at '${t.path}': $e ($note)" }
+        }
+        applied_backups.push(backups[i].clone())
+        written.push(t.path.clone())
+        hashes.push(hex_lower(std.hash.blake3(raw)))
+    }
+    StagedSaveReceipt { written, hashes }
+}
+
+/// Validates every target before writing any file, writes each atomically, and rolls back
+/// all previously written files if a later write fails partway.
+pub fn staged_atomic_save(targets: [StagedFile], max_file_bytes: u64 = MAX_STAGED_FILE_BYTES) -> StagedSaveReceipt needs { std.sys.Fs } fails { Error } {
+    staged_atomic_save_inner(targets, max_file_bytes, .None)?
+}
 
 @derive(std.Json, Eq, Show)
 pub struct EntityPatch2D {
@@ -125,4 +301,55 @@ pub fn apply_scene_patch(s: Scene2D, p: SceneGlobalPatch) -> Scene2D fails { Err
     out.gravity_y = patch_f32(s.gravity_y, p.gravity_y, "gravity_y")?
     out.tick_rate = patch_u32(s.tick_rate, p.tick_rate, "tick_rate")?
     out
+}
+
+test "staged_atomic_save validates all targets upfront and rolls back partial writes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-staged-save")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let f1 = std.path.join(dir.path(), "a.json")
+        let f2 = std.path.join(dir.path(), "b.json")
+        std.sys.Fs.write_atomic(f1, "orig-a")?
+
+        // Preflight rejects traversal path and directory target before touching f1.
+        assert (try staged_atomic_save([
+            StagedFile { path: f1.clone(), content: "bad-a" }
+            StagedFile { path: "../escape.json", content: "x" }
+        ])).is_err()
+        assert std.sys.Fs.read_text(f1)? == "orig-a"
+        assert (try staged_atomic_save([
+            StagedFile { path: f1.clone(), content: "bad-a" }
+            StagedFile { path: dir.path().clone(), content: "x" }
+        ])).is_err()
+        assert std.sys.Fs.read_text(f1)? == "orig-a"
+
+        // Duplicate target path rejected before touching disk.
+        assert (try staged_atomic_save([
+            StagedFile { path: f1.clone(), content: "dup1" }
+            StagedFile { path: f1.clone(), content: "dup2" }
+        ])).is_err()
+        assert std.sys.Fs.read_text(f1)? == "orig-a"
+
+        // Injected mid-write failure at index 2 rolls back modified f1 and removes newly created f2.
+        let f3 = std.path.join(dir.path(), "c.json")
+        assert (try staged_atomic_save_inner([
+            StagedFile { path: f1.clone(), content: "new-a" }
+            StagedFile { path: f2.clone(), content: "new-b" }
+            StagedFile { path: f3.clone(), content: "new-c" }
+        ], 1024 * 1024, .Some(2))).is_err()
+        assert std.sys.Fs.read_text(f1)? == "orig-a"
+        assert !(std.sys.Fs.exists(f2) ?? true)
+        assert !(std.sys.Fs.exists(f3) ?? true)
+
+        // Successful multi-file save writes every target and returns lowercase BLAKE3 hex digests.
+        let rec = staged_atomic_save([
+            StagedFile { path: f1.clone(), content: "ok-a" }
+            StagedFile { path: f2.clone(), content: "ok-b" }
+        ])?
+        assert rec.written.len() == 2 && rec.hashes.len() == 2 && rec.rolled_back.is_empty()
+        assert rec.hashes[0] == hex_lower(std.hash.blake3(std.bytes.of_str("ok-a")))
+        assert std.sys.Fs.read_text(f1)? == "ok-a"
+        assert std.sys.Fs.read_text(f2)? == "ok-b"
+        assert EditActor.Human.label() == "HUMAN" && EditActor.Agent.label() == "AGENT" && EditActor.Script.label() == "SCRIPT"
+    }
 }
