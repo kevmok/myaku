@@ -1,0 +1,225 @@
+namespace gameplay
+
+priv fn lc_hit(tick: u64, seq: u32, tag: tags.TagId, base: f32) -> tags.DamageContainer {
+    tags.DamageContainer {
+        event_id: event(tick, seq)
+        source: actor(2)
+        target: actor(1)
+        damage_tag: tag
+        base
+    }
+}
+
+priv fn lc_setup(base_hp: i32) -> (tags.TagRegistry, tags.PreparedDamage, StatLedger, EffectSet, tags.TagId, tags.TagId)
+    fails { Error, tags.TagError, tags.DamageRuleError } {
+    let reg = tags.TagRegistry.compile(["State.Guard", "Damage.Hit", "Thorns"])?
+    let guard = reg.lookup("State.Guard") ?? tags.TAG_INVALID
+    let dmg = reg.lookup("Damage.Hit") ?? tags.TAG_INVALID
+    let thorns = reg.lookup("Thorns") ?? tags.TAG_INVALID
+    let pipe = tags.DamagePipeline.new()
+    pipe.register(tags.DamageHookRule {
+        entry: tags.HookEntry { phase: .PostCommit, priority: 0, handler_id: 1, required_tag: dmg }
+        action: .AuditOnly
+        emit_followup_tag: thorns
+    })
+    let route = pipe.prepare()?
+    let stats = StatLedger.new(actor(1))
+    stats.define(0, StatSpec { base: base_hp })?
+    let effects = EffectSet.new(actor(1))
+    (reg, route, stats, effects, guard, dmg)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lc_hot_run(
+    mut stats: StatLedger,
+    mut gate: LastChanceState,
+    cfg: LastChanceConfig,
+    effects: EffectSet,
+    reg: tags.TagRegistry,
+    mut route: tags.PreparedDamage,
+    guard: tags.TagId,
+    dmg: tags.TagId,
+) fails { Error } {
+    // 1. Lethal blow from >= min_hp_before_hit rescues at survive_hp (1 HP).
+    let .Some(r1) = stats.damage_with_last_chance(
+        mut gate, cfg, 0, effects, reg, mut route, lc_hit(10, 0, dmg, 150.0), guard
+    )? else { fail .InvalidState }
+    assert r1.rescued && !r1.grace_blocked && !r1.outcome.died && !r1.outcome.canceled
+    assert r1.outcome.before == 100 && r1.outcome.after == 1
+    assert gate.spent && gate.triggers == 1 && gate.grace_until_tick == 40
+    assert route.followup_tags().len() == 1
+
+    // Duplicate event returns .None and does not re-trigger or expose stale follow-ups.
+    assert stats.damage_with_last_chance(
+        mut gate, cfg, 0, effects, reg, mut route, lc_hit(10, 0, dmg, 150.0), guard
+    )?.is_none()
+    assert route.followup_tags().is_empty() && gate.triggers == 1
+
+    // 2. Multi-hit burst on exact same tick and subsequent ticks within grace window.
+    let .Some(b1) = stats.damage_with_last_chance(
+        mut gate, cfg, 0, effects, reg, mut route, lc_hit(10, 1, dmg, 50.0), guard
+    )? else { fail .InvalidState }
+    assert b1.grace_blocked && !b1.rescued && b1.outcome.canceled && !b1.outcome.died
+    assert b1.outcome.before == 1 && b1.outcome.after == 1
+    assert route.followup_tags().is_empty()
+
+    let .Some(b2) = stats.damage_with_last_chance(
+        mut gate, cfg, 0, effects, reg, mut route, lc_hit(39, 0, dmg, 50.0), guard
+    )? else { fail .InvalidState }
+    assert b2.grace_blocked && b2.outcome.canceled && b2.outcome.after == 1
+
+    // 3. Hit at tick == grace_until_tick expires grace and kills the target.
+    let .Some(k) = stats.damage_with_last_chance(
+        mut gate, cfg, 0, effects, reg, mut route, lc_hit(40, 0, dmg, 50.0), guard
+    )? else { fail .InvalidState }
+    assert !k.rescued && !k.grace_blocked && k.outcome.died && !k.outcome.canceled
+    assert k.outcome.before == 1 && k.outcome.after == 0
+    assert gate.triggers == 1
+}
+
+test "last-chance rescues once, blocks burst pellets in grace window, and kills at expiry" {
+    let (reg, route, stats, effects, guard, dmg) = lc_setup(100)?
+    let cfg = LastChanceConfig {}
+    let gate = LastChanceState {}
+    // Warmed zero-alloc execution.
+    let cp_stats = stats.clone_checkpoint()
+    let cp_gate = gate.clone_checkpoint()
+    lc_hot_run(mut stats, mut gate, cfg, effects, reg, mut route, guard, dmg)?
+    let h_stats = stats.state_hash()
+    let h_gate = gate.state_hash()
+
+    // Checkpoint restore replays identically with zero drift.
+    stats.restore(cp_stats)
+    gate.restore(cp_gate)
+    assert gate.state_hash() == cp_gate.state_hash()
+    lc_hot_run(mut stats, mut gate, cfg, effects, reg, mut route, guard, dmg)?
+    assert stats.state_hash() == h_stats
+    assert gate.state_hash() == h_gate
+}
+
+test "small heal does not re-arm spent gate, below-threshold hit kills, reset re-arms" {
+    let (reg, route, stats, effects, guard, dmg) = lc_setup(50)?
+    let cfg = LastChanceConfig { min_hp_before_hit: 20, survive_hp: 1, grace_invuln_ticks: 10 }
+    let gate = LastChanceState {}
+
+    // Trigger rescue at tick 5 -> grace window [5, 15).
+    let .Some(r1) = stats.damage_with_last_chance(
+        mut gate, cfg, 0, effects, reg, mut route, lc_hit(5, 0, dmg, 80.0), guard
+    )? else { fail Error.InvalidState }
+    assert r1.rescued && r1.outcome.after == 1 && gate.spent && gate.triggers == 1
+
+    // Heal back above min_hp_before_hit: must NOT re-arm while spent.
+    assert stats.adjust(event(20, 0), 0, 30)?.is_some()
+    assert stats.read(0)? == 31
+    let .Some(k1) = stats.damage_with_last_chance(
+        mut gate, cfg, 0, effects, reg, mut route, lc_hit(21, 0, dmg, 40.0), guard
+    )? else { fail Error.InvalidState }
+    assert !k1.rescued && !k1.grace_blocked && k1.outcome.died && k1.outcome.after == 0
+    assert gate.spent && gate.triggers == 1
+
+    // Explicit encounter reset re-arms while preserving cumulative triggers.
+    gate.reset_encounter()
+    assert !gate.spent && gate.grace_until_tick == 0 && gate.triggers == 1
+    assert stats.adjust(event(22, 0), 0, 50)?.is_some()
+    let .Some(r2) = stats.damage_with_last_chance(
+        mut gate, cfg, 0, effects, reg, mut route, lc_hit(23, 0, dmg, 99.0), guard
+    )? else { fail Error.InvalidState }
+    assert r2.rescued && r2.outcome.after == 1 && gate.triggers == 2
+
+    // Below-threshold lethal blow does NOT rescue even on a fresh gate.
+    let (reg2, route2, stats2, effects2, guard2, dmg2) = lc_setup(19)?
+    let gate2 = LastChanceState {}
+    let .Some(k2) = stats2.damage_with_last_chance(
+        mut gate2, cfg, 0, effects2, reg2, mut route2, lc_hit(1, 0, dmg2, 50.0), guard2
+    )? else { fail Error.InvalidState }
+    assert !k2.rescued && !k2.grace_blocked && k2.outcome.died && k2.outcome.after == 0
+    assert !gate2.spent && gate2.triggers == 0
+}
+
+test "invulnerable tag cancels hit without spending gate, tick 0 and zero grace handled safely" {
+    let (reg, route, stats, effects, guard, dmg) = lc_setup(40)?
+    let cfg = LastChanceConfig { min_hp_before_hit: 20, survive_hp: 0, grace_invuln_ticks: 0 }
+    let gate = LastChanceState {}
+    let shield = EffectDef { id: 1, duration_ticks: 2, grants_tags: grants(guard) }
+    assert effects.apply(reg, event(0, 0), actor(1), shield)?
+
+    // Invulnerable hit at tick 0 is canceled without spending the gate.
+    let .Some(c1) = stats.damage_with_last_chance(
+        mut gate, cfg, 0, effects, reg, mut route, lc_hit(0, 1, dmg, 100.0), guard
+    )? else { fail Error.InvalidState }
+    assert c1.outcome.canceled && !c1.rescued && !c1.grace_blocked && c1.outcome.after == 40
+    assert !gate.spent && gate.triggers == 0
+
+    // Expire shield and trigger at tick 0 with survive_hp <= 0 (clamped to 1) and grace_invuln_ticks == 0.
+    assert effects.step(0, 0)? == 0
+    assert effects.step(1, 0)? == 0
+    assert effects.step(2, 0)? == 0
+    let stats0 = StatLedger.new(actor(1))
+    stats0.define(0, StatSpec { base: 40 })?
+    let .Some(r0) = stats0.damage_with_last_chance(
+        mut gate, cfg, 0, effects, reg, mut route, lc_hit(0, 0, dmg, 100.0), guard
+    )? else { fail Error.InvalidState }
+    assert r0.rescued && r0.outcome.after == 1 && gate.spent && gate.grace_until_tick == 0
+    assert !gate.in_grace(0)
+
+    // Same tick with grace_invuln_ticks == 0 is NOT blocked and kills immediately.
+    let .Some(k0) = stats0.damage_with_last_chance(
+        mut gate, cfg, 0, effects, reg, mut route, lc_hit(0, 1, dmg, 5.0), guard
+    )? else { fail Error.InvalidState }
+    assert !k0.grace_blocked && !k0.rescued && k0.outcome.died && k0.outcome.after == 0
+
+    // Tick 0 with positive grace DOES block same-tick pellets and expires at tick == grace_invuln_ticks.
+    let stats_g = StatLedger.new(actor(1))
+    stats_g.define(0, StatSpec { base: 40 })?
+    let gate_g = LastChanceState {}
+    let cfg_g = LastChanceConfig { min_hp_before_hit: 20, survive_hp: 1, grace_invuln_ticks: 5 }
+    let .Some(rg) = stats_g.damage_with_last_chance(
+        mut gate_g, cfg_g, 0, effects, reg, mut route, lc_hit(0, 0, dmg, 100.0), guard
+    )? else { fail Error.InvalidState }
+    assert rg.rescued && gate_g.in_grace(0) && gate_g.in_grace(4) && !gate_g.in_grace(5)
+    let .Some(bg) = stats_g.damage_with_last_chance(
+        mut gate_g, cfg_g, 0, effects, reg, mut route, lc_hit(0, 1, dmg, 100.0), guard
+    )? else { fail Error.InvalidState }
+    assert bg.grace_blocked && bg.outcome.canceled && bg.outcome.after == 1
+}
+
+test "survive_hp clamps to pre-hit HP, config JSON round-trips strictly, and edge ticks do not overflow" {
+    // Config JSON round-trip & unknown field rejection.
+    let cfg = LastChanceConfig { min_hp_before_hit: 25, survive_hp: 3, grace_invuln_ticks: 45 }
+    let encoded = std.json.encode(cfg)
+    assert std.json.decode<LastChanceConfig>(encoded)? == cfg
+    let defaulted = std.json.decode<LastChanceConfig>("{}")?
+    assert defaulted == LastChanceConfig {}
+    assert (try std.json.decode<LastChanceConfig>(r#"{"unknown_field":1}"#)).is_err()
+
+    // survive_hp > before never heals above before.
+    let (reg, route, stats, effects, guard, dmg) = lc_setup(20)?
+    let gate = LastChanceState {}
+    let high_survive = LastChanceConfig { min_hp_before_hit: 20, survive_hp: 50, grace_invuln_ticks: 10 }
+    let .Some(r) = stats.damage_with_last_chance(
+        mut gate, high_survive, 0, effects, reg, mut route, lc_hit(std.u64.MAX - 2, 0, dmg, 99.0), guard
+    )? else { fail Error.InvalidState }
+    assert r.rescued && r.outcome.after == 20 && !r.outcome.died
+    assert gate.grace_until_tick == std.u64.MAX
+    // Duplicate of an applied == 0 rescue still returns .None.
+    assert stats.damage_with_last_chance(
+        mut gate, high_survive, 0, effects, reg, mut route, lc_hit(std.u64.MAX - 2, 0, dmg, 99.0), guard
+    )?.is_none()
+
+    // State hash distinguishes every field.
+    let h0 = (LastChanceState {}).state_hash()
+    let h1 = (LastChanceState { spent: true }).state_hash()
+    let h2 = (LastChanceState { spent: true, grace_until_tick: 1 }).state_hash()
+    let h3 = (LastChanceState { spent: true, grace_until_tick: 1, triggers: 1 }).state_hash()
+    assert h0 != h1 && h1 != h2 && h2 != h3
+
+    // Validation failure is atomic and leaves gate untouched.
+    let (reg2, route2, stats2, effects2, guard2, dmg2) = lc_setup(50)?
+    let gate2 = LastChanceState {}
+    let bad = lc_hit(1, 0, dmg2, std.f32.NAN)
+    assert (try stats2.damage_with_last_chance(
+        mut gate2, LastChanceConfig {}, 0, effects2, reg2, mut route2, bad, guard2
+    )) is .Err(.InvalidAmount)
+    assert !gate2.spent && gate2.triggers == 0 && gate2.grace_until_tick == 0
+    assert route2.followup_tags().is_empty()
+}
