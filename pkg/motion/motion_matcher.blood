@@ -1,0 +1,346 @@
+// Zero-allocation grounded motion matching runtime: wires `TrajectoryPredictor` and current
+// pose features into `MotionDatabase.search`, enforces dwell/hysteresis, drives smooth
+// inertial/dead-blend transitions on clip cuts, and locks planted feet to prevent drift.
+namespace myaku_motion
+
+@derive(Copy)
+pub struct MotionMatcherConfig {
+    pub match_config: MotionMatchConfig
+    pub predictor: TrajectoryPredictorConfig = TrajectoryPredictorConfig {}
+    /// Minimum time played on the current clip before switching to another frame.
+    pub min_dwell_s: f32 = 0.12
+    /// Cost advantage required for a switch to beat the currently playing frame.
+    pub continuing_bias: f32 = 0.05
+    /// Pose transition duration on clip switches.
+    pub transition_s: f32 = 0.18
+    /// `.Inertial` or `.DeadBlend` transition style on clip switches.
+    pub transition_mode: TransitionMode = .Inertial
+    /// Grounded foot lock thresholds (speed in m/s, foot height above root in m).
+    pub plant_speed_mps: f32 = 0.35
+    pub plant_height_m: f32 = 0.12
+    pub foot_lock_release_s: f32 = 0.12
+}
+
+@derive(Copy, Eq)
+pub struct MotionMatcherResult {
+    pub frame: u64
+    pub clip_index: u64
+    pub time_s: f32
+    pub cost: f32
+    pub frames_tested: u64
+    pub switched: bool
+    pub foot_locked: [bool; 2]
+    pub foot_targets_world: [math.Vec3; 2]
+}
+
+pub struct MotionMatcher {
+    pub config: MotionMatcherConfig
+    pub predictor: TrajectoryPredictor
+    pub active_frame: u64 = 0
+    pub active_clip: u64 = 0
+    pub active_time_s: f32 = 0.0
+    pub active_looping: bool = true
+    pub dwell_s: f32 = 0.0
+    pub last_cost: f32 = 0.0
+    pub last_frames_tested: u64 = 0
+    pub switch_count: u64 = 0
+    pub tick: u64 = 0
+    pub initialized: bool = false
+    pub inertial: InertialPoseTransition
+    pub dead_blend: DeadBlendState
+    pub prev_pose: LocalPose
+    pub cur_pose: LocalPose
+    pub palette: JointPalette
+    priv target_pose: LocalPose
+    priv ahead_pose: LocalPose
+    priv dead_target: LocalPose
+    priv prev_foot_pos: [math.Vec3; 2]
+    priv prev_hip_pos: math.Vec3
+    priv foot_locks: [FootLockController; 2]
+    priv last_foot_targets: [math.Vec3; 2]
+}
+
+priv fn clone_foot_lock(f: FootLockController) -> FootLockController {
+    FootLockController {
+        release_s: f.release_s
+        locked: f.locked
+        anchor_local: f.anchor_local
+        support: f.support
+        offset: f.offset
+        offset_velocity: f.offset_velocity
+        released_for_s: f.released_for_s
+        last_input: f.last_input
+        last_output: f.last_output
+        started: f.started
+    }
+}
+
+pub fn MotionMatcher.new(skel: Skeleton, config: MotionMatcherConfig) -> MotionMatcher {
+    let n = skel.joint_count()
+    let wrappers = skel.wrapper_count()
+    let pred_cfg = TrajectoryPredictorConfig {
+        horizons_s: config.match_config.trajectory_s
+        ..config.predictor
+    }
+    let cfg = MotionMatcherConfig { predictor: pred_cfg, ..config }
+    let release = positive_time(cfg.foot_lock_release_s)
+    MotionMatcher {
+        config: cfg
+        predictor: TrajectoryPredictor.new(pred_cfg)
+        inertial: InertialPoseTransition.new(n, .Quintic, wrappers)
+        dead_blend: DeadBlendState.new(n, wrappers)
+        prev_pose: LocalPose.from_skeleton(skel)
+        cur_pose: LocalPose.from_skeleton(skel)
+        palette: JointPalette.from_skeleton(skel)
+        target_pose: LocalPose.from_skeleton(skel)
+        ahead_pose: LocalPose.from_skeleton(skel)
+        dead_target: LocalPose.from_skeleton(skel)
+        prev_foot_pos: [math.Vec3.ZERO; 2]
+        prev_hip_pos: math.Vec3.ZERO
+        foot_locks: [FootLockController.new(release), FootLockController.new(release)]
+        last_foot_targets: [math.Vec3.ZERO; 2]
+    }
+}
+
+pub fn MotionMatcher.clone_checkpoint(m: MotionMatcher) -> MotionMatcher {
+    MotionMatcher {
+        config: m.config
+        predictor: m.predictor
+        active_frame: m.active_frame
+        active_clip: m.active_clip
+        active_time_s: m.active_time_s
+        active_looping: m.active_looping
+        dwell_s: m.dwell_s
+        last_cost: m.last_cost
+        last_frames_tested: m.last_frames_tested
+        switch_count: m.switch_count
+        tick: m.tick
+        initialized: m.initialized
+        inertial: m.inertial.clone_state()
+        dead_blend: m.dead_blend.clone_state()
+        prev_pose: m.prev_pose.clone_pose()
+        cur_pose: m.cur_pose.clone_pose()
+        palette: m.palette.clone_palette()
+        target_pose: m.target_pose.clone_pose()
+        ahead_pose: m.ahead_pose.clone_pose()
+        dead_target: m.dead_target.clone_pose()
+        prev_foot_pos: m.prev_foot_pos
+        prev_hip_pos: m.prev_hip_pos
+        foot_locks: [clone_foot_lock(m.foot_locks[0]), clone_foot_lock(m.foot_locks[1])]
+        last_foot_targets: m.last_foot_targets
+    }
+}
+
+/// Restores a checkpoint in place with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn MotionMatcher.restore_from(mut m: MotionMatcher, move cp: MotionMatcher) {
+    m = move cp
+}
+
+@budget(max_heap_allocs: 0)
+priv fn advance_clip_time(time_s: f32, dt_s: f32, duration_s: f32, looping: bool) -> f32 {
+    if !(duration_s > 0.0) || !duration_s.is_finite() {
+        return 0.0
+    }
+    let next = time_s + dt_s
+    if looping {
+        wrap_time(next, duration_s)
+    } else {
+        clamp_f32(next, 0.0, duration_s)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sample_clip_root_stripped(
+    skel: Skeleton,
+    clip: AnimClip,
+    root_joint: u64,
+    time_s: f32,
+    looping: bool,
+    mut pose: LocalPose
+) {
+    clip.sample_from_rest(skel, time_s, looping, mut pose)
+    strip_root_motion(mut pose, root_joint, .Planar)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn local_features_from_palette(
+    m: MotionMatcher,
+    dt_s: f32
+) -> ([math.Vec3; 2], [math.Vec3; 2], math.Vec3) {
+    let f0 = m.palette.joint_position(m.config.match_config.foot_joints[0].to_u64())
+    let f1 = m.palette.joint_position(m.config.match_config.foot_joints[1].to_u64())
+    let hip = m.palette.joint_position(m.config.match_config.hip_joint.to_u64())
+    let inv_dt = if dt_s > 0.0 { 1.0 / dt_s } else { 0.0 }
+    if !m.initialized {
+        return ([f0, f1], [math.Vec3.ZERO, math.Vec3.ZERO], math.Vec3.ZERO)
+    }
+    let v0 = f0.sub(m.prev_foot_pos[0]).scale(inv_dt)
+    let v1 = f1.sub(m.prev_foot_pos[1]).scale(inv_dt)
+    let hv = hip.sub(m.prev_hip_pos).scale(inv_dt)
+    ([f0, f1], [v0, v1], hv)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn compute_query(mut m: MotionMatcher, realized: RealizedMotion3D, dt_s: f32) -> MotionQuery {
+    let trajectory = m.predictor.predict(realized)
+    let (foot_pos, foot_vel, hip_vel) = local_features_from_palette(m, dt_s)
+    MotionQuery { trajectory, foot_pos, foot_vel, hip_vel }
+}
+
+/// Evaluates one grounded motion-matching tick with zero heap allocations:
+/// 1) Predicts future trajectory from `realized`,
+/// 2) Searches `db` (exact parity with brute-force),
+/// 3) Enforces minimum dwell and continuing bias before switching,
+/// 4) Triggers inertial or dead-blend transition on switches,
+/// 5) Evaluates pose, world palette, and grounded foot lock targets.
+@budget(max_heap_allocs: 0)
+pub fn MotionMatcher.step(
+    mut m: MotionMatcher,
+    skel: Skeleton,
+    clips: [AnimClip],
+    db: MotionDatabase,
+    realized: RealizedMotion3D,
+    support: SupportFrame = SupportFrame {}
+) -> MotionMatcherResult {
+    let dt = if realized.dt_s.is_finite() && realized.dt_s > 0.0 { realized.dt_s } else { 1.0 / 60.0 }
+    let root_joint = m.config.match_config.root_joint.to_u64()
+    let query = compute_query(mut m, realized, dt)
+    let best = db.search(query)
+    let current_frame = m.active_frame
+    let current_cost = if m.initialized { db.frame_cost_at(query, current_frame) } else { std.f32.INFINITY }
+
+    let can_switch = !m.initialized || (
+        m.dwell_s >= m.config.min_dwell_s &&
+        best.frame != current_frame &&
+        best.cost + usable_weight(m.config.continuing_bias) < current_cost
+    )
+
+    let switched = false
+    let chosen_frame = best.frame
+    let chosen_cost = best.cost
+    if can_switch {
+        if db.frame(best.frame) is .Some(frame) && frame.clip_index < clips.len {
+            let clip = clips[frame.clip_index]
+            let was_init = m.initialized
+            m.active_frame = best.frame
+            m.active_clip = frame.clip_index
+            m.active_time_s = frame.time_s
+            m.active_looping = frame.looping
+            m.dwell_s = 0.0
+            m.initialized = true
+            switched = was_init
+            if was_init {
+                m.switch_count += 1
+                sample_clip_root_stripped(skel, clip, root_joint, frame.time_s, frame.looping, mut m.target_pose)
+                let dur = positive_time(m.config.transition_s)
+                if dur > 0.0 {
+                    if m.config.transition_mode == .DeadBlend {
+                        m.inertial.active = false
+                        m.dead_blend.begin(m.prev_pose, m.cur_pose, m.target_pose, dt, dur)
+                        copy_pose(m.target_pose, mut m.dead_target)
+                    } else {
+                        m.dead_blend.active = false
+                        let ahead_t = advance_clip_time(frame.time_s, dt, clip.duration_s, frame.looping)
+                        sample_clip_root_stripped(skel, clip, root_joint, ahead_t, frame.looping, mut m.ahead_pose)
+                        m.inertial.begin(m.prev_pose, m.cur_pose, m.target_pose, m.ahead_pose, dt, dur)
+                    }
+                }
+            }
+        }
+    } else {
+        chosen_frame = current_frame
+        chosen_cost = current_cost
+        m.dwell_s += dt
+        if m.active_clip < clips.len {
+            let clip = clips[m.active_clip]
+            m.active_time_s = advance_clip_time(m.active_time_s, dt, clip.duration_s, m.active_looping)
+            if db.frame_at(m.active_clip, m.active_time_s) is .Some(nearest) {
+                m.active_frame = nearest
+            }
+        }
+    }
+
+    // Advance transition state and sample the incoming pose.
+    copy_pose(m.cur_pose, mut m.prev_pose)
+    if m.active_clip < clips.len {
+        sample_clip_root_stripped(skel, clips[m.active_clip], root_joint, m.active_time_s, m.active_looping, mut m.target_pose)
+    } else {
+        LocalPose.reset_to_rest(mut m.target_pose, skel)
+    }
+
+    m.inertial.advance(dt)
+    m.dead_blend.advance(dt)
+    if m.inertial.active {
+        m.inertial.apply(skel, m.target_pose, mut m.cur_pose)
+    } else if m.dead_blend.active {
+        copy_pose(m.target_pose, mut m.dead_target)
+        m.dead_blend.apply(skel, m.dead_target, mut m.cur_pose)
+    } else {
+        copy_pose(m.target_pose, mut m.cur_pose)
+    }
+
+    // Local-frame palette for next tick's pose feature velocities.
+    compute_palette(skel, m.cur_pose, math.Mat4.IDENTITY, mut m.palette)
+    let f0_local = m.palette.joint_position(m.config.match_config.foot_joints[0].to_u64())
+    let f1_local = m.palette.joint_position(m.config.match_config.foot_joints[1].to_u64())
+    let hip_local = m.palette.joint_position(m.config.match_config.hip_joint.to_u64())
+
+    let foot_v0 = if m.tick > 0 { f0_local.sub(m.prev_foot_pos[0]).scale(1.0 / dt) } else { math.Vec3.ZERO }
+    let foot_v1 = if m.tick > 0 { f1_local.sub(m.prev_foot_pos[1]).scale(1.0 / dt) } else { math.Vec3.ZERO }
+    m.prev_foot_pos = [f0_local, f1_local]
+    m.prev_hip_pos = hip_local
+
+    // World-space foot lock targets keep planted-foot drift <= 1 mm on grounded idle/stride.
+    let root_world = RootTransform { pos: realized.pos, yaw: realized.facing_yaw }.to_mat4()
+    let raw_foot_w = [
+        root_world.transform_point3(f0_local)
+        root_world.transform_point3(f1_local)
+    ]
+    let speed_lim = m.config.plant_speed_mps
+    let height_lim = m.config.plant_height_m
+    let rel_vels = [foot_v0.add(realized.vel), foot_v1.add(realized.vel)]
+    let local_ys = [f0_local.y, f1_local.y]
+    let locked = [false, false]
+    let targets = [math.Vec3.ZERO; 2]
+    for k in 0..2 {
+        let planted = realized.grounded &&
+            local_ys[k] <= height_lim &&
+            rel_vels[k].length() <= speed_lim
+        targets[k] = m.foot_locks[k].step(raw_foot_w[k], planted, support, dt)
+        locked[k] = m.foot_locks[k].locked
+    }
+    m.last_foot_targets = targets
+
+    m.last_cost = chosen_cost
+    m.last_frames_tested = best.frames_tested
+    m.tick += 1
+
+    MotionMatcherResult {
+        frame: chosen_frame
+        clip_index: m.active_clip
+        time_s: m.active_time_s
+        cost: chosen_cost
+        frames_tested: best.frames_tested
+        switched
+        foot_locked: locked
+        foot_targets_world: targets
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn MotionMatcher.state_hash(m: MotionMatcher) -> u64 {
+    let h = m.predictor.state_hash()
+    h = hash_u64(hash_u64(h, m.active_frame), m.active_clip)
+    h = hash_f32(hash_bool(h, m.active_looping), m.active_time_s)
+    h = hash_f32(hash_f32(h, m.dwell_s), m.last_cost)
+    h = hash_u64(hash_u64(hash_u64(h, m.last_frames_tested), m.switch_count), m.tick)
+    h = hash_bool(h, m.initialized)
+    h = hash_u64(h, m.inertial.state_hash())
+    h = hash_u64(h, m.dead_blend.state_hash())
+    h = hash_pose(h, m.prev_pose)
+    h = hash_pose(h, m.cur_pose)
+    h = hash_vec3(hash_vec3(hash_vec3(h, m.prev_foot_pos[0]), m.prev_foot_pos[1]), m.prev_hip_pos)
+    h = hash_u64(hash_u64(h, m.foot_locks[0].state_hash()), m.foot_locks[1].state_hash())
+    hash_vec3(hash_vec3(h, m.last_foot_targets[0]), m.last_foot_targets[1])
+}
