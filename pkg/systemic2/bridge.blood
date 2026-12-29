@@ -1,0 +1,140 @@
+namespace systemic2
+
+// Sequence ranges within one tick: chemistry owns [0, 20480), blast
+// impulses start at 20480, and destruction starts at 32768. The support
+// graph and debris caps bound destruction below the two adapter events.
+priv const BLAST_BASE: u32 = 20480
+priv const STRUCTURE_BASE: u32 = 32768
+priv const DIRTY_SEQ: u32 = 1000000
+priv const REPATH_SEQ: u32 = 1000001
+
+@derive(Copy)
+pub struct Sight {
+    pub eye: myaku_ai.Observer
+    pub target: myaku_ai.Stimulus
+    pub config: myaku_ai.PerceptionConfig = myaku_ai.PerceptionConfig {}
+}
+
+@derive(Copy)
+pub struct TickResult {
+    pub has_los: bool
+    pub changed_spans: u64
+    pub dirty_source: Option<core.EventOccurrenceId>
+    pub repath: Option<core.EventOccurrenceId> = .None
+}
+
+@derive(Copy)
+priv struct Blast {
+    id: core.EventOccurrenceId
+    source: myaku_chem.ChemEvent
+}
+
+pub struct Bridge {
+    pub grid: myaku_chem.ChemGrid64
+    pub structure: destruct.DestructState
+    pub nav: myaku_nav.NavQuery
+    pub path: Option<myaku_nav.PathHandle> = .None
+    pub perception: myaku_ai.PerceptionSystem
+    priv reactions: myaku_chem.ReactionTable
+    priv edges: Vec<u32>
+    priv hits: Vec<destruct.EdgeImpact>
+    priv blasts: Vec<Blast>
+}
+
+pub fn Bridge.new(move structure: destruct.DestructState, move nav: myaku_nav.NavQuery) -> Bridge {
+    Bridge {
+        structure, nav, grid: myaku_chem.ChemGrid64.new()
+        perception: myaku_ai.PerceptionSystem.new(1)
+        reactions: myaku_chem.ReactionTable.compile()
+        edges: Vec.filled(myaku_chem.CELLS, 0)
+        hits: Vec.with_capacity(myaku_chem.EVENT_BUDGET)
+        blasts: Vec.with_capacity(myaku_chem.EVENT_BUDGET)
+    }
+}
+
+/// Bind an authored chemistry cell to a support bond, never a dense index.
+pub fn Bridge.bind_edge(mut b: Bridge, cell: u64, edge: u32) -> bool {
+    if cell >= b.edges.len() || !b.structure.graph().edge_active(edge) { return false }
+    b.edges[cell] = edge
+    true
+}
+
+priv fn Bridge.collect_hits(mut b: Bridge) {
+    b.hits.clear()
+    b.blasts.clear()
+    for event in b.grid.events() {
+        let edge = b.edges[event.cell]
+        if edge == 0 || !b.structure.graph().edge_active(edge) { continue }
+        let cause: destruct.BreakCause = match event.effect.reaction {
+            .OilIgnite => .Burn
+            .ElectroBurst => .Blast
+            _ => continue
+        }
+        // A deferred break already has its impulse and provenance. Multiple
+        // cells hitting one bond in this batch use the strongest blast.
+        if b.structure.bond_stress(edge) is .Some(stress) && stress.damage >= 1.0 { continue }
+        let slot = b.hits.len()
+        for i in 0..b.hits.len() {
+            if b.hits[i].edge == edge { slot = i; break }
+        }
+        let hit = destruct.EdgeImpact { edge, cause, impulse: event.effect.damage.to_f32() }
+        let id = core.EventOccurrenceId { tick: b.grid.tick(), seq: BLAST_BASE + slot.to_u32() }
+        let blast = Blast { id, source: event }
+        if slot == b.hits.len() {
+            b.hits.push(hit)
+            b.blasts.push(blast)
+        } else if hit.impulse > b.hits[slot].impulse {
+            b.hits[slot] = hit
+            b.blasts[slot] = blast
+        }
+    }
+}
+
+// The planar adapter uses unit X/Z cells. Test the actual segment against
+// steam cells, including rays with endpoints outside the chemistry grid.
+@budget(max_heap_allocs: 0)
+pub fn steam_opacity_q16(grid: myaku_chem.ChemGrid64, sight: Sight) -> i64 {
+    let peak: u16 = 0
+    for i in 0..myaku_chem.CELLS {
+        let .Some(c) = grid.cell(i) else { continue }
+        if c.steam_opacity <= peak { continue }
+        let box = myaku_ai.OccluderBox2D {
+            cx: (i % myaku_chem.SIDE).to_f32() + 0.5, cz: (i / myaku_chem.SIDE).to_f32() + 0.5
+            half_w: 0.5, half_h: 0.5
+        }
+        if myaku_ai.segment_hits_box_2d(sight.eye.x, sight.eye.z, sight.target.x, sight.target.z, box) {
+            peak = c.steam_opacity
+        }
+    }
+    peak.to_i64() * myaku_ai.Q16_ONE / myaku_chem.MAX_GAUGE.to_i64()
+}
+
+/// One fixed tick for one tracked agent. Keep the search scratch with the
+/// path owner. A stale handle is cancelled before the next steering query.
+@budget(max_heap_allocs: 0)
+pub fn Bridge.step(mut b: Bridge, inputs: [myaku_chem.Stimulus], surfaces: surface.SurfaceTable,
+    sight: Sight, walls: [myaku_ai.OccluderBox2D]) -> TickResult fails { destruct.DestructionError } {
+    if b.grid.tick() != b.structure.tick() || !b.grid.step(inputs, b.reactions, surfaces) { fail .BadInput }
+    b.collect_hits()
+    b.structure.step_with_sequence(b.hits, [], STRUCTURE_BASE)?
+    let tick = b.grid.tick()
+    let dirty: Option<core.EventOccurrenceId> = .None
+    let prior = b.nav.pending_dirty()
+    for event in b.structure.events() {
+        let .RegionChanged { change } = event.kind else { continue }
+        // A severed bond with an alternate load path still supports the floor.
+        if change.kind == .Bond { continue }
+        let added = b.nav.mark_dirty(change.min_x, change.min_y, change.min_z, change.max_x, change.max_y, change.max_z)
+        if added > 0 && dirty.is_none() && prior == 0 { dirty = .Some(event.id) }
+    }
+    let changed_spans = b.nav.rebake_dirty(64)
+    let repath: Option<core.EventOccurrenceId> = .None
+    if b.path is .Some(path) && path.map_version != b.nav.map_version() {
+        b.path = .None
+        repath = .Some(core.EventOccurrenceId { tick, seq: REPATH_SEQ })
+    }
+    let eye = sight.eye
+    eye.medium_opacity_q16 = std.num.max(eye.medium_opacity_q16, steam_opacity_q16(b.grid, sight))
+    let _ = b.perception.step(sight.config, [eye], sight.target, walls)
+    TickResult { has_los: b.perception.tracks[0].has_los, dirty_source: dirty, changed_spans, repath }
+}

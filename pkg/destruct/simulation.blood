@@ -6,6 +6,7 @@ namespace destruct
 pub struct EdgeImpact {
     pub edge: u32
     pub impulse: f32
+    pub cause: BreakCause = .Impact
 }
 
 @derive(Copy, Eq, Show)
@@ -13,6 +14,7 @@ pub enum DestructionEventKind {
     Damage { edge: u32, impulse: f32, damage: f32 }
     StructureWeakening { layer: StratumLoad, severity: f32 }
     EdgeBroken { edge: u32, cause: BreakCause, load: f32, capacity: f32 }
+    RegionChanged { change: RegionChanged }
     Fractured { request: FractureRequest }
     IslandDetached { root: u32, count: u32, mass: f32, spin_x: f32, spin_z: f32 }
     DebrisSpawned { shard: u32, handle: DebrisHandle }
@@ -45,6 +47,9 @@ priv struct PendingImpact {
 
 priv struct DestructionScratch {
     impulses: Vec<u64>
+    causes: Vec<BreakCause>
+    severed: Vec<bool>
+    regions: Vec<RegionChanged>
     fractures: Vec<Option<FractureRequest>>
     pending: Vec<PendingImpact>
     bearings: Vec<Bearing>
@@ -53,6 +58,9 @@ priv struct DestructionScratch {
 priv fn DestructionScratch.new(n: u64, m: u64) -> DestructionScratch {
     DestructionScratch {
         impulses: Vec.filled<u64>(m, 0)
+        causes: Vec.filled<BreakCause>(m, .Impact)
+        severed: Vec.filled<bool>(m, false)
+        regions: Vec.with_capacity<RegionChanged>(m + n)
         fractures: Vec.filled<Option<FractureRequest>>(n, .None)
         pending: Vec.with_capacity<PendingImpact>(m)
         bearings: Vec.with_capacity<Bearing>(m)
@@ -77,7 +85,8 @@ pub struct DestructState {
 // at most one release/replace and two admission events per shard, and at
 // most one lifecycle change per slot. No bounded event queue drops output.
 priv fn event_bound(g: StructGraph, budget: DebrisBudget) -> u64 {
-    2 * g.bonds.len() + 4 * g.nodes.len() + budget.max_slots.to_u64()
+    // Plus one change per severed bond and per fracture or released island.
+    3 * g.bonds.len() + 5 * g.nodes.len() + budget.max_slots.to_u64()
 }
 
 pub fn DestructState.new(move graph: StructGraph, config: StressConfig,
@@ -136,6 +145,9 @@ priv fn prepare_inputs(g: StructGraph, mut scratch: DestructionScratch, budget: 
     if hits.len() > MAX_SUPPORT_BONDS { fail .BadInput }
     if fractures.len() > budget.max_breaks_per_tick.to_u64() { fail .BreakBudget }
     for v in mut scratch.impulses { v = 0 }
+    for cause in mut scratch.causes { cause = .Impact }
+    for flag in mut scratch.severed { flag = false }
+    scratch.regions.clear()
     for f in mut scratch.fractures { f = .None }
     for f in fractures {
         let i = check_fracture(g, f)?
@@ -146,6 +158,8 @@ priv fn prepare_inputs(g: StructGraph, mut scratch: DestructionScratch, budget: 
         if !(hit.impulse >= 0.000001 && hit.impulse <= 100000000.0) { fail .BadInput }
         let .Some(i) = bond_index(g, hit.edge) else { fail .UnknownBond }
         if !live_edge(g, i) { fail .Inactive }
+        // Mixed contacts resolve by stable cause tag, independent of input order.
+        if cause_tag(hit.cause) > cause_tag(scratch.causes[i]) { scratch.causes[i] = hit.cause }
         scratch.impulses[i] += (hit.impulse.to_f64() * 1000000.0 + 0.5).to_u64()
     }
 }
@@ -155,6 +169,13 @@ priv fn DestructState.break_bond(mut s: DestructState, i: u64, cause: BreakCause
     let report = s.stress[i]
     sever_edge(mut s.graph, s.tick, i, cause)
     s.stats.breaks += 1
+    s.scratch.severed[i] = true
+    let ends = s.graph.ends[i]
+    let change = bounds(s.graph.nodes[ends.a], .Bond)
+    extend_bounds(mut change, s.graph.nodes[ends.b])
+    change.edge_broken_id = edge
+    change.cause = cause
+    s.scratch.regions.push(change)
     s.emit(.EdgeBroken { edge, cause, load: report.load, capacity: report.capacity })
 }
 
@@ -164,6 +185,7 @@ priv fn DestructState.resolve_damage(mut s: DestructState, budget: u32) {
         if micros == 0 { continue }
         let b = s.graph.bonds[i]
         let impulse = (micros.to_f64() / 1000000.0).to_f32()
+        if s.stress[i].damage < 1.0 { s.stress[i].damage_cause = s.scratch.causes[i] }
         s.stress[i].damage += impulse / (b.area * b.material.toughness)
         s.emit(.Damage { edge: b.id, impulse, damage: s.stress[i].damage })
     }
@@ -173,6 +195,7 @@ priv fn DestructState.resolve_damage(mut s: DestructState, budget: u32) {
         let .Some(request) = s.scratch.fractures[i] else { continue }
         fracture_shard(mut s.graph, s.tick, i, request)
         s.stats.breaks += 1
+        s.scratch.regions.push(bounds(s.graph.nodes[i], .Fracture))
         s.emit(.Fractured { request })
     }
     s.scratch.pending.clear()
@@ -189,7 +212,8 @@ priv fn DestructState.resolve_damage(mut s: DestructState, budget: u32) {
     for k in 0..s.scratch.pending.len() {
         if s.stats.breaks == budget { break }
         let i = s.scratch.pending[k].index
-        s.break_bond(i, .Impact)
+        let cause = s.stress[i].damage_cause
+        s.break_bond(i, cause)
     }
 }
 
@@ -200,10 +224,24 @@ priv fn DestructState.detach(mut s: DestructState, spin_x: f32, spin_z: f32) {
         flood_component(mut s.graph, i, 0)
         let root = s.graph.nodes[i].id
         let count = s.graph.flood.count.to_u32()
+        let change = bounds(s.graph.nodes[i], .Collapse)
         let mass: f64 = 0.0
         for k in 0..s.graph.flood.count {
-            mass += s.graph.nodes[s.graph.flood.queue[k]].mass.to_f64()
+            let j = s.graph.flood.queue[k]
+            mass += s.graph.nodes[j].mass.to_f64()
+            extend_bounds(mut change, s.graph.nodes[j])
+            // Use the lowest incident bond severed this tick. An initially
+            // unsupported island or a pattern replacement has no such bond.
+            for at in s.graph.offsets[j]..s.graph.offsets[j + 1] {
+                let e = s.graph.links[at].edge
+                let id = s.graph.bonds[e].id
+                if s.scratch.severed[e] && (change.edge_broken_id == 0 || id < change.edge_broken_id) {
+                    change.edge_broken_id = id
+                    change.cause = s.graph.broken[e] ?? .Impact
+                }
+            }
         }
+        s.scratch.regions.push(change)
         release_component(mut s.graph, s.tick, root, spin_x, spin_z)
         s.stats.detached_islands += 1
         s.stats.detached_shards += count
@@ -279,6 +317,12 @@ pub fn DestructState.step_with_sequence(mut s: DestructState, hits: [EdgeImpact]
             || s.stress[i].overload_ticks >= s.config.failure_ticks) { s.stats.deferred += 1 }
     }
     if s.stats.detached_shards > 0 { s.admit_islands()? }
+    // Append after legacy events so their sequence IDs remain stable.
+    for i in 0..s.scratch.regions.len() {
+        let change = s.scratch.regions[i]
+        change.occurrence_id = core.EventOccurrenceId { tick: s.tick, seq: s.first_event + s.events.len().to_u32() }
+        s.emit(.RegionChanged { change })
+    }
 }
 
 /// Scratch, event output and measurements are transient. Pending damage,
@@ -312,6 +356,7 @@ pub fn DestructState.hash_into(s: DestructState, h: u64) -> u64 {
     v = core.fnv1a_f32(v, s.config.tip_speed)
     for e in s.stress {
         v = core.fnv1a_f32(v, e.damage)
+        if e.damage_cause != .Impact { v = core.fnv1a_u8(v, cause_tag(e.damage_cause)) }
         v = core.fnv1a_u32(v, e.overload_ticks)
     }
     s.debris.hash_into(v)
