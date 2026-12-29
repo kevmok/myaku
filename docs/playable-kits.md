@@ -50,7 +50,13 @@ correspond to **Space**, **E** and **Shift** by default.
 
 ## What to edit
 
-- `game.json` selects the kit, entry scene, window and 60 Hz tick rate.
+- `game.json` selects the kit, entry scene, `entry_module` (`src/main.blood`),
+  `dimension` (`"2d"` or `"3d"`), `assets_manifest` (`assets.manifest.json`),
+  window and 60 Hz tick rate.
+- `assets.manifest.json` declares the project asset graph (`game.json`,
+  `actions.json`, `scenes/main.json`, `scenarios/*.json`, fonts, and content
+  tables) with explicit `depends_on` edges verified by
+  `author.verify_project_asset_manifest` and packed by release builds.
 - `scenes/main.json` holds editable geometry and named markers. Keep names
   such as `hero`, `lantern` and `guard_0_start` when moving them. Use
   [2D Studio](studio-2d.md) for sprite and marker views. In a 3D kit, **Game**
@@ -69,11 +75,15 @@ correspond to **Space**, **E** and **Shift** by default.
 - `schemas/` and `.vscode/settings.json` provide editor completion.
   `myaku schema all` refreshes the full schema set. Use `--out DIR` for
   a separate copy.
-- `game/src/main.blood` calls the local simulation in `engine/pkg/`. Run
-  `blood run game` with Blood 0.0.25 from the game directory to test changes
-  to that source. The installed player and Studio use their compiled rules.
-  They read project data on launch. Rebuild the relevant hosts after changing
-  the engine's Blood implementation.
+- `package.blood` lives at the project root alongside `workspace.blood` (with
+  `"."` as the root workspace member) and `src/main.blood`. `src/main.blood`
+  implements `author.ProjectGame` over the local simulation in `engine/pkg/`,
+  exposes an editable `apply_custom_rules` hook (plus custom presentation
+  entity/light/trail/FX lists), and delegates `main()` to
+  `author.run_project_cli`. Run `blood run .` with Blood 0.0.25 from the game
+  directory to test rules directly (`--list-scenarios`, `--scenario NAME`,
+  `--scenario-file PATH`, `--json`, `--dump-snapshots PATH`,
+  `--verify-reload-checkpoint PATH`).
 
 ## Record and check a route
 
@@ -91,20 +101,58 @@ These are the opening runs in Lantern Crypt, abbreviated to the active axes.
 Keep the full array in `runs`. The `expect` array names events in order, such
 as `Loot`, `Damaged`, `Died` and `Respawned`. Other events may occur between
 them. The verifier requires a win and compares each event occurrence and
-state hash after restoring the midpoint. The CLI allows 4,096 runs and
-36,000 ticks. A failed check exits with a diagnostic. To compare routes,
+state hash after restoring the midpoint. Kit recordings require 1 to 4,096
+runs and 1 to 4,096 expected events, with at most 36,000 ticks in total.
+A failed check exits with a diagnostic. To compare routes,
 copy the recording to another file and edit that copy.
 
 ```sh
 cp scenarios/play.json scenarios/other.json
 myaku play --headless --scenario scenarios/other.json
+myaku play --headless --scenario expected_loss
 myaku play --capture frames --stride 3
 ```
 
-The second command checks the new route. The last renders the original
-recording to a new directory of PNGs, one frame every three ticks plus the
-final frame. Supply `--scene` to play, verify or capture a baked scene with
-the same game rules. Explicit paths are relative to your working directory.
+Every starter kit declares six `ProjectGame` scenarios covering all scenario
+kinds: `play` (`win`), `smoke` (`smoke`), `expected_loss` (`expected_loss`),
+`interruption` (`interruption`), `menu` (`menu`), and `save_restore`
+(`save_restore`).
+
+When a project has a root `package.blood` and an `entry_module` (`src/main.blood`),
+`myaku play` builds a fresh executable in a private temporary directory outside
+the project and removes the directory on exit. Headless runs use
+`blood build --frozen .` when `package.lock` is present. `--scenario` accepts
+either a declared scenario name or a path to a scenario JSON file.
+
+`--capture` reads a `PresentSnapshot` for each tick from the compiled game.
+For kits, it checks the replay's state flags and `kit.` entity positions against
+each snapshot, including the final tick. Capture stops if they diverge.
+The renderer layers custom 2D entities, lights and trails or 3D entities,
+lights and FX markers over the kit view. Reserve the `kit.` prefix for kit
+entities. Standalone games render snapshots directly through `Renderer2D`
+or `Renderer3D`.
+
+Supply `--scene` to play, verify or capture a baked scene with the same game
+rules. Explicit paths are relative to your working directory.
+
+## Package a standalone shipping build
+
+Build a custom project into a self-contained macOS bundle (executable,
+manifest-packed `assets.mpak`, `libSDL3.0.dylib`, and `README.txt`) with the
+exact `src/*.blood` compiled into the shipping `ProjectGame` host:
+
+```sh
+tools/package_release.sh --project path/to/game --out dist/my-game-macos
+./dist/my-game-macos/my-game --pak ./dist/my-game-macos/assets.mpak --strict-pak
+./dist/my-game-macos/my-game --pak ./dist/my-game-macos/assets.mpak --strict-pak --headless --json
+```
+
+`--strict-pak` disables all loose-file disk fallback and requires every asset
+to be served from the verified `.mpak` archive. Both `myaku-player` and every
+standalone `--project` binary pass the full `otool -L`, `strings`, `nm`
+(stripped and `--symbols`), and `blood pkg why` isolation gate ensuring zero
+`lab`, `observe`, `plugin`, `myaku_mcp`, `codemode`, `lua`, `http`, `jsonrpc`,
+`studio`, or `baku` code ships.
 
 ## Check the same game from an agent
 

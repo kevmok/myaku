@@ -1,16 +1,267 @@
-// --headless checks the actual gameplay loop. Only --capture opens a GPU.
-// Interactive play runs the shipping binary, even from a source checkout.
+// --headless compiles and runs the project's actual src/*.blood ProjectGame when present.
+// Only --capture opens a GPU. Interactive play links src/*.blood for ProjectGame workspaces.
 namespace lab_app
+
+priv const PLAY_BUILD_TIMEOUT_NS: u64 = 120_000_000_000
+priv const PLAY_INTERACTIVE_BUILD_TIMEOUT_NS: u64 = 180_000_000_000
+priv const PLAY_RUN_TIMEOUT_NS: u64 = 60_000_000_000
+priv const MAX_PLAY_SOURCE_BYTES: u64 = 16_777_216
+priv const MAX_PLAY_OUTPUT_BYTES: u64 = 4_000
+
+priv const PLAY_CLEAN_ENV_ALLOWLIST: [str; 7] = [
+    "PATH"
+    "HOME"
+    "TMPDIR"
+    "BLOOD_DB"
+    "BLOOD_CC"
+    "BLOOD_CPU"
+    "LC_ALL"
+]
+
+priv const PLAY_READ_ALLOWLIST_ENV_SCRIPT: str =
+    r#"for k in PATH HOME TMPDIR BLOOD_DB BLOOD_CC BLOOD_CPU LC_ALL; do eval "set -- \"\${$k+x}\" \"\$$k\""; if [ "$1" = x ]; then printf '%s=%s\0' "$k" "$2"; fi; done"#
+
+priv fn play_env_allowed(key: str) -> bool {
+    for name in PLAY_CLEAN_ENV_ALLOWLIST {
+        if key == name { return true }
+    }
+    false
+}
+
+priv fn play_filter_env_entries(entries: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = []
+    for entry in entries {
+        if entry.is_empty() || entry.contains("\x00") { continue }
+        let eq = entry.find("=") catch { NotFound => continue }
+        if eq == 0 { continue }
+        let key: view str = entry[..eq]
+        if !play_env_allowed(key) { continue }
+        if seen.insert(key.to_owned()) { out.push(entry.clone()) }
+    }
+    out
+}
+
+/// Reads only `PLAY_CLEAN_ENV_ALLOWLIST` from the host process without needing `std.sys.Env`,
+/// failing closed to an empty environment so ambient credentials never leak to child builds/games.
+priv fn play_clean_env() -> Vec<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", PLAY_READ_ALLOWLIST_ENV_SCRIPT.clone()]
+    cmd.timeout_ns = 5_000_000_000
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return [] }
+    if out.timed_out || !(out.status is .Code { code: 0 }) { return [] }
+    play_filter_env_entries(out.stdout.split("\x00"))
+}
+
+priv fn bounded_diag(raw: str, max_bytes: u64 = MAX_PLAY_OUTPUT_BYTES) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() <= max_bytes { return trimmed }
+    let cut = trimmed.floor_char_boundary(max_bytes)
+    "${trimmed[..cut]}... [truncated]"
+}
+
+priv fn outside_play_workspace(root_canon: str, path: str) -> bool {
+    root_canon != "/" && path != root_canon && !path.starts_with("$root_canon/")
+}
+
+priv fn play_temp_base(root_canon: str, env: [str]) -> str needs { std.sys.Fs } fails { LabError } {
+    for entry in env {
+        if !entry.starts_with("TMPDIR=/") { continue }
+        let path = entry[7..].clone()
+        let .Ok(base) = try std.sys.Fs.resolve(path) else { continue }
+        if base != std.path.normalize(path) || !outside_play_workspace(root_canon, base) { continue }
+        if (try std.sys.Fs.lstat(base)) is .Ok(st) && st.kind == .Dir { return base }
+    }
+    // /tmp itself is a system symlink on macOS. Use only its verified, canonical target.
+    if (try std.sys.Fs.resolve("/tmp")) is .Ok(base) && outside_play_workspace(root_canon, base)
+        && (try std.sys.Fs.lstat(base)) is .Ok(st) && st.kind == .Dir {
+        return base
+    }
+    fail LabError { detail: "no temporary directory outside the project at $root_canon" }
+}
+
+/// Each invocation owns a fresh directory. Redirect the compiler and packaging script's
+/// scratch files there too, so a rejected TMPDIR cannot reach a child process.
+priv fn make_private_temp_dir(root_canon: str, label: str, mut env: Vec<str>) -> str needs { std.sys.Fs } fails { LabError } {
+    let base = play_temp_base(root_canon, env)?
+    for _ in 0..8 {
+        let (pid, nonce) = std.sys.Fs.temp_seed(label)
+        let dir = std.path.join(base, "$label-$pid-$nonce")
+        std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => {
+            if e.kind == .Exists { continue }
+            fail LabError { detail: "cannot create private directory under $base (${e.kind})" }
+        } }
+        if !((try std.sys.Fs.resolve(dir)) is .Ok(path) && path == dir && outside_play_workspace(root_canon, path)) {
+            fail LabError { detail: "unsafe private directory $dir" }
+        }
+        env = [entry.clone() for entry in env if !entry.starts_with("TMPDIR=")]
+        env.push("TMPDIR=$dir")
+        return dir
+    }
+    fail LabError { detail: "cannot create private temp directory under $base" }
+}
+
+priv fn play_refuse_links(root_canon: str, rel: str) needs { std.sys.Fs } fails { LabError } {
+    let at = root_canon.clone()
+    for part in rel.split("/") {
+        if part.is_empty() || part == "." || part == ".." {
+            fail LabError { detail: "unsafe relative path '$rel'" }
+        }
+        at = std.path.join(at, part)
+        let st = std.sys.Fs.lstat(at) catch {
+            e => if e.kind == .NotFound { return } else { fail LabError { detail: "cannot inspect $rel" } }
+        }
+        if st.kind == .Symlink {
+            fail LabError { detail: "refusing symlink at '$rel'" }
+        }
+        if st.kind == .Other {
+            fail LabError { detail: "refusing special file at '$rel'" }
+        }
+        let rp = std.sys.Fs.resolve(at) catch { _ => fail LabError { detail: "cannot resolve '$rel'" } }
+        if rp != at {
+            fail LabError { detail: "refusing symlink redirect in '$rel'" }
+        }
+    }
+}
+
+priv fn collect_blood_files_nofollow(root_canon: str, start_rel: str, required: bool, mut out: Vec<str>)
+    needs { std.sys.Fs } fails { LabError } {
+    play_refuse_links(root_canon, start_rel)?
+    let start_abs = std.path.join(root_canon, start_rel)
+    let start_stat = std.sys.Fs.lstat(start_abs) catch {
+        e => {
+            if !required && e.kind == .NotFound { return }
+            fail LabError { detail: "missing required directory '$start_rel'" }
+        }
+    }
+    if start_stat.kind != .Dir {
+        fail LabError { detail: "'$start_rel' must be a regular directory" }
+    }
+    let pending: Vec<str> = [start_rel.clone()]
+    while (try pending.pop()) is .Ok(rel_dir) {
+        let abs_dir = std.path.join(root_canon, rel_dir)
+        let dir_rp = std.sys.Fs.resolve(abs_dir) catch { _ => fail LabError { detail: "cannot resolve directory '$rel_dir'" } }
+        if dir_rp != abs_dir {
+            fail LabError { detail: "refusing symlink redirect at directory '$rel_dir'" }
+        }
+        let entries = std.sys.Fs.list(abs_dir) catch { _ => fail LabError { detail: "cannot list directory '$rel_dir'" } }
+        for entry in entries {
+            let rel = "$rel_dir/${entry.name}"
+            let abs = std.path.join(root_canon, rel)
+            let info = std.sys.Fs.lstat(abs) catch { _ => fail LabError { detail: "cannot inspect '$rel'" } }
+            match info.kind {
+                .Dir => {
+                    if !entry.name.starts_with(".") { pending.push(rel.clone()) }
+                }
+                .File => {
+                    if entry.name.ends_with(".blood") { out.push(rel.clone()) }
+                }
+                _ => fail LabError { detail: "refusing symlink or special file at '$rel'" }
+            }
+        }
+    }
+}
+
+priv fn hash_file_nofollow(h_in: u64, root_canon: str, rel: str) -> u64 needs { std.sys.Fs } fails { LabError } {
+    let abs = std.path.join(root_canon, rel)
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(abs, MAX_PLAY_SOURCE_BYTES) catch {
+        _ => fail LabError { detail: "cannot read regular non-symlink file '$rel'" }
+    }
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    let h = core.fnv1a_u64(h_in, rel.len())
+    h = core.fnv1a_str(h, rel)
+    h = core.fnv1a_u8(h, 0)
+    h = core.fnv1a_u64(h, bytes.len())
+    h = core.fnv1a_bytes(h, bytes)
+    core.fnv1a_u8(h, 255)
+}
+
+/// Deterministic FNV-1a over `package.blood`, optional `workspace.blood`, optional `package.lock`,
+/// `src/**/*.blood`, and optional `engine/pkg/**/*.blood`, refusing symlinks and special files.
+priv fn compute_play_build_hash(root_canon: str) -> u64 needs { std.sys.Fs } fails { LabError } {
+    play_refuse_links(root_canon, "package.blood")?
+    if !(std.sys.Fs.exists(std.path.join(root_canon, "package.blood")) ?? false) {
+        fail LabError { detail: "project is missing package.blood in $root_canon" }
+    }
+    let paths: Vec<str> = ["package.blood"]
+    for opt in ["workspace.blood", "package.lock"] {
+        play_refuse_links(root_canon, opt)?
+        if std.sys.Fs.exists(std.path.join(root_canon, opt)) ?? false {
+            paths.push(opt.clone())
+        }
+    }
+    collect_blood_files_nofollow(root_canon, "src", true, mut paths)?
+    collect_blood_files_nofollow(root_canon, "engine/pkg", false, mut paths)?
+    paths.sort_by { a, b => a.cmp(b) }
+    let h = core.FNV1A_OFFSET_BASIS
+    h = core.fnv1a_u64(h, paths.len())
+    for rel in paths {
+        h = hash_file_nofollow(h, root_canon, rel)?
+    }
+    h
+}
+
+priv fn play_project_event_name(e: kits.Event) -> str {
+    match e {
+        .Moved => "moved"
+        .Focused => "focused"
+        .Attack => "attack"
+        .Hit => "hit"
+        .Damaged => "damaged"
+        .Died => "died"
+        .Respawned => "respawned"
+        .Loot => "loot"
+        .Activated => "activated"
+        .Jump => "jump"
+        .Dash => "dash"
+        .Bounce => "bounce"
+        .Scored => "scored"
+        .Wave => "wave"
+        .Upgraded => "upgraded"
+        .Victory => "victory"
+    }
+}
+
+priv fn play_proj_bin_name(raw_name: str) -> str {
+    let lower = std.text.ascii_lower_str(raw_name)
+    let out = ""
+    let pending_dash = false
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if ok {
+            if pending_dash && !out.is_empty() { out.push("-") }
+            pending_dash = false
+            out.push(lower[i..i + 1])
+        } else {
+            pending_dash = true
+        }
+    }
+    let start: u64 = 0
+    while start < out.len() && (out.byte(start) == '-' || out.byte(start) == '_') {
+        start += 1
+    }
+    let end = out.len()
+    while end > start && (out.byte(end - 1) == '-' || out.byte(end - 1) == '_') {
+        end -= 1
+    }
+    if start >= end { "custom-game" } else { out[start..end].clone() }
+}
 
 priv const PLAY_HELP: str = """
     myaku play [DIR] [--scene PATH] [--frames N]
-    myaku play [DIR] --headless [--scene PATH] [--scenario PATH]
-    myaku play [DIR] --capture NEW_DIR [--scene PATH] [--scenario PATH] [--stride N]
+    myaku play [DIR] --headless [--scene PATH] [--scenario NAME_OR_PATH]
+    myaku play [DIR] --capture NEW_DIR [--scene PATH] [--scenario NAME_OR_PATH] [--stride N]
 
     Play the project in DIR (default .). Use P to pause, R to restart and Esc to quit.
     Use --scene to try a baked mod without changing game.json.
     Explicit scene and scenario paths are relative to your working directory.
-    Verification and capture use scenarios/play.json unless a file is supplied.
+    For projects with root package.blood and entry_module, --headless and --capture
+    compile and execute the project's actual src/*.blood ProjectGame binary.
+    --scenario accepts a declared scenario name (play, smoke, expected_loss,
+    interruption, menu, save_restore) or a path to a scenario JSON file.
     Capture writes one PNG every N ticks (default 3) and the final frame.
     """
 
@@ -65,28 +316,582 @@ priv fn play_text(path: str) -> str needs { std.sys.Fs } fails { LabError } {
     std.sys.Fs.read_text(path) catch { _ => fail LabError { detail: "cannot read $path" } }
 }
 
-priv fn kit_capture2(gpu: Gpu6, mut w: kits.Game, tape: kits.Scenario, dir: str, stride: u64)
+priv fn play_hex_digit(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { 10 + b - 'a' }
+    else if b >= 'A' && b <= 'F' { 10 + b - 'A' }
+    else { 0 }
+}
+
+priv fn play_hex_rgb(hex: str) -> (u8, u8, u8) {
+    if hex.len() != 7 || hex.byte(0) != '#' { return (220, 224, 232) }
+    let r = (play_hex_digit(hex.byte(1)) << 4) | play_hex_digit(hex.byte(2))
+    let g = (play_hex_digit(hex.byte(3)) << 4) | play_hex_digit(hex.byte(4))
+    let b = (play_hex_digit(hex.byte(5)) << 4) | play_hex_digit(hex.byte(6))
+    (r, g, b)
+}
+
+priv fn play_hex_f32(hex: str) -> (f32, f32, f32) {
+    let (r, g, b) = play_hex_rgb(hex)
+    (r.to_f32() / 255.0, g.to_f32() / 255.0, b.to_f32() / 255.0)
+}
+
+priv fn play_material_2d(hex: str, emissive: f32) -> light2d.Material2D {
+    let (r, g, b) = play_hex_f32(hex)
+    light2d.Material2D {
+        albedo_r: r, albedo_g: g, albedo_b: b
+        emissive_r: r * emissive, emissive_g: g * emissive, emissive_b: b * emissive
+        occluder: 0.0
+    }
+}
+
+priv fn play_stamp_line_2d(mut field: light2d.GBuffer2D, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, mat: light2d.Material2D) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let steps = std.num.max(1, std.f32.ceil(std.f32.max(std.f32.abs(dx), std.f32.abs(dy))).to_u64())
+    let rad = std.f32.max(0.75, width * 0.5)
+    for s in 0..=steps {
+        let t = s.to_f32() / steps.to_f32()
+        field.stamp_circle(x0 + dx * t, y0 + dy * t, rad, mat, false)
+    }
+}
+
+priv fn composite_snapshot_2d(mut field: light2d.GBuffer2D, mut sources: Vec<light2d.Light2D>, snap: author.PresentSnapshot2D) {
+    for trail in snap.trails {
+        let mat = play_material_2d(trail.color_hex, 0.8)
+        for i in 1..trail.points.len() {
+            let a = trail.points[i - 1]
+            let b = trail.points[i]
+            play_stamp_line_2d(mut field, a.x, a.y, b.x, b.y, trail.width, mat)
+        }
+    }
+    for e in snap.entities {
+        if e.id.starts_with("kit.") { continue }
+        let mat = play_material_2d(e.color_hex, 1.1)
+        if e.shape == "circle" {
+            field.stamp_circle(e.x, e.y, std.f32.max(1.0, e.radius), mat, true)
+        } else {
+            let hw = std.f32.max(1.0, e.half_w).round().to_i64()
+            let hh = std.f32.max(1.0, e.half_h).round().to_i64()
+            field.stamp_rect(e.x.round().to_i64() - hw, e.y.round().to_i64() - hh, hw * 2, hh * 2, mat)
+        }
+    }
+    for l in snap.lights {
+        if sources.len() >= draw.MAX_LIGHTS_2D { break }
+        let (r, g, b) = play_hex_f32(l.color_hex)
+        sources.push(light2d.Light2D {
+            x: l.x, y: l.y, radius: std.f32.max(1.0, l.radius)
+            height: 12.0, r, g, b, intensity: l.intensity
+        })
+    }
+}
+
+priv fn composite_snapshot_3d(mut items: Vec<draw.Item3D>, rig: draw.LightRig3D, snap: author.PresentSnapshot3D) -> draw.LightRig3D {
+    let next_rig = rig
+    for e in snap.entities {
+        if e.id.starts_with("kit.") { continue }
+        let (r, g, b) = play_hex_f32(e.color_hex)
+        let mesh_index: u64 = if e.shape == "sphere" { 10 } else { 0 }
+        let pos = math.Vec3.new(e.position.x, e.position.y, e.position.z)
+        let rot = math.Quat { x: e.rotation.x, y: e.rotation.y, z: e.rotation.z, w: e.rotation.w }
+        let scale = math.Vec3.new(e.scale.x, e.scale.y, e.scale.z)
+        items.push(draw.Item3D {
+            mesh_index, model: draw.trs_matrix(pos, rot, scale)
+            material: surface.VisualMaterial {
+                slug: e.id.clone(), shading: .Lit, base_r: r, base_g: g, base_b: b
+                opacity: 1.0, metallic: 0.1, roughness: 0.45
+                emissive_r: r * 0.18, emissive_g: g * 0.18, emissive_b: b * 0.18
+                double_sided: false, approximation_warnings: []
+            }
+            casts_shadow: true, object_id: 0
+        })
+    }
+    for fx in snap.fx_markers {
+        let (r, g, b) = play_hex_f32(fx.color_hex)
+        let pos = math.Vec3.new(fx.position.x, fx.position.y, fx.position.z)
+        let sc = std.f32.max(0.05, fx.scale)
+        items.push(draw.Item3D {
+            mesh_index: 10, model: draw.trs_matrix(pos, math.Quat.IDENTITY, math.Vec3.splat(sc))
+            material: surface.VisualMaterial {
+                slug: fx.kind.clone(), shading: .Unlit, base_r: r, base_g: g, base_b: b
+                opacity: 1.0, metallic: 0.0, roughness: 1.0
+                emissive_r: r, emissive_g: g, emissive_b: b
+                double_sided: false, approximation_warnings: []
+            }
+            casts_shadow: false, object_id: 0
+        })
+    }
+    for l in snap.lights {
+        let (r, g, b) = play_hex_f32(l.color_hex)
+        let pos = math.Vec3.new(l.position.x, l.position.y, l.position.z)
+        let rad = std.f32.clamp(l.radius * 0.08, 0.08, 0.4)
+        items.push(draw.Item3D {
+            mesh_index: 10, model: draw.trs_matrix(pos, math.Quat.IDENTITY, math.Vec3.splat(rad))
+            material: surface.VisualMaterial {
+                slug: "custom.light", shading: .Unlit, base_r: r, base_g: g, base_b: b
+                opacity: 1.0, metallic: 0.0, roughness: 1.0
+                emissive_r: r * l.intensity, emissive_g: g * l.intensity, emissive_b: b * l.intensity
+                double_sided: false, approximation_warnings: []
+            }
+            casts_shadow: false, object_id: 0
+        })
+        let boost = std.f32.clamp(l.intensity * 0.12, 0.0, 0.35)
+        next_rig.sky_color = [
+            std.f32.clamp(next_rig.sky_color[0] + r * boost, 0.0, 2.0)
+            std.f32.clamp(next_rig.sky_color[1] + g * boost, 0.0, 2.0)
+            std.f32.clamp(next_rig.sky_color[2] + b * boost, 0.0, 2.0)
+        ]
+    }
+    next_rig
+}
+
+priv fn snapshot_camera_2d(snap: author.PresentSnapshot2D, w: u32, h: u32) -> draw.Camera2D {
+    let fw = w.to_f32()
+    let fh = h.to_f32()
+    let base_zoom = if snap.camera_x >= 100.0 && snap.camera_y >= 50.0 {
+        std.f32.min(fw / 320.0, fh / 180.0)
+    } else {
+        std.f32.min(fw / 1280.0, fh / 720.0) * 80.0
+    }
+    let zoom = std.f32.max(0.5, base_zoom * std.f32.max(0.1, snap.camera_zoom))
+    draw.Camera2D { center_x: snap.camera_x, center_y: snap.camera_y, zoom_px_per_meter: zoom, viewport_w: w, viewport_h: h }
+}
+
+priv fn capture_standalone_2d(gpu: Gpu6, snapshots: [author.PresentSnapshot], dir: str, stride: u64, font_path: str)
+    -> u64 needs { std.sys.Fs, platform.Native, draw.Gpu } fails { LabError } {
+    let (_, loaded) = read_font(font_path)
+    let f = loaded ?? fail LabError { detail: "missing font $font_path" }
+    let overlay = draw.TextOverlay.new(move f, 16.0, 1.0) catch { e => fail atlas_fail(e) }
+    let r = draw.Renderer2D.init(gpu.dev, .Rgba8Unorm, 960, 540, draw.embedded_shipping_msl_shaders_2d(), overlay.upload()) catch {
+        e => fail gpu_fail("project 2D capture renderer", e)
+    }
+    defer r.destroy()
+    let n: u64 = 0
+    for i in 0..snapshots.len() {
+        if i % stride != 0 && i + 1 != snapshots.len() { continue }
+        let .Dim2D { snapshot } = snapshots[i] else { fail LabError { detail: "expected 2D snapshot at tick ${i + 1}" } }
+        let cam = snapshot_camera_2d(snapshot, 960, 540)
+        let batch = draw.Batch2D.new()
+        for t in snapshot.trails {
+            let (tr, tg, tb) = play_hex_rgb(t.color_hex)
+            let col = draw.Color2D.srgba(tr, tg, tb, 220)
+            for p_i in 1..t.points.len() {
+                let (x0, y0) = draw.world_to_screen(cam, t.points[p_i - 1].x, t.points[p_i - 1].y)
+                let (x1, y1) = draw.world_to_screen(cam, t.points[p_i].x, t.points[p_i].y)
+                batch.push_line(x0, y0, x1, y1, std.f32.max(1.5, t.width * cam.zoom_px_per_meter), col, 0)
+            }
+        }
+        for l in snapshot.lights {
+            let (lr, lg, lb) = play_hex_rgb(l.color_hex)
+            let (lx, ly) = draw.world_to_screen(cam, l.x, l.y)
+            let rad = std.f32.max(4.0, l.radius * cam.zoom_px_per_meter)
+            let glow = draw.Color2D.srgba(lr, lg, lb, 64)
+            batch.push_circle(lx, ly, rad, 24, 0.0, glow, draw.Color2D { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, glow, 0)
+        }
+        for e in snapshot.entities {
+            let (er, eg, eb) = play_hex_rgb(e.color_hex)
+            let (ex, ey) = draw.world_to_screen(cam, e.x, e.y)
+            let col = draw.Color2D.srgba(er, eg, eb, 255)
+            if e.shape == "circle" {
+                let rad = std.f32.max(3.0, e.radius * cam.zoom_px_per_meter)
+                batch.push_circle(ex, ey, rad, 24, 0.0, col, draw.Color2D { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, col, 0)
+            } else {
+                let hw = std.f32.max(3.0, e.half_w * cam.zoom_px_per_meter)
+                let hh = std.f32.max(3.0, e.half_h * cam.zoom_px_per_meter)
+                batch.push_oriented_box(ex, ey, hw, hh, e.angle, col, 0)
+            }
+        }
+        let quads: Vec<draw.TextQuad> = []
+        if !snapshot.hud_title.is_empty() { overlay.push_line(mut quads, 0, snapshot.hud_title, (244, 239, 226)) }
+        if !snapshot.hud_status.is_empty() { overlay.push_line(mut quads, 1, snapshot.hud_status, (255, 204, 102)) }
+        if !snapshot.hud_banner.is_empty() { overlay.push_line(mut quads, 2, snapshot.hud_banner, (128, 255, 228)) }
+        let (cr, cg, cb) = play_hex_f32(snapshot.clear_hex)
+        let img = r.capture_frame_rgba(batch, quads, (cr, cg, cb, 1.0)) catch { e => fail gpu_fail("project 2D capture", e) }
+        save_binary(feature_frame_path(dir, n), image_png(img))?
+        n += 1
+    }
+    n
+}
+
+priv fn capture_standalone_3d(gpu: Gpu6, snapshots: [author.PresentSnapshot], dir: str, stride: u64, font_path: str)
+    -> u64 needs { std.sys.Fs, std.sys.Stdio, platform.Native, draw.Gpu } fails { LabError } {
+    let (_, loaded) = read_font(font_path)
+    let f = loaded ?? fail LabError { detail: "missing font $font_path" }
+    let overlay = draw.TextOverlay.new(move f, 16.0, 1.0) catch { e => fail atlas_fail(e) }
+    let r = draw.Renderer3D.init_with_diagnostics(gpu.dev, gpu.format, 960, 540, draw.embedded_msl_shaders_3d(),
+        overlay.upload()) catch { e => fail gpu_fail("project 3D capture renderer", e) }
+    defer r.destroy()
+    defer wait_idle(gpu.dev)
+    for mesh in kitview.meshes_3d() {
+        let _ = r.upload_mesh(mesh) catch { e => fail gpu_fail("project mesh", e) }
+    }
+    let n: u64 = 0
+    for i in 0..snapshots.len() {
+        if i % stride != 0 && i + 1 != snapshots.len() { continue }
+        let .Dim3D { snapshot } = snapshots[i] else { fail LabError { detail: "expected 3D snapshot at tick ${i + 1}" } }
+        let deg: f32 = 0.017453292519943295
+        let cam = draw.Camera3D {
+            mode: .Orbit
+            target: math.Vec3.new(snapshot.camera_target.x, snapshot.camera_target.y, snapshot.camera_target.z)
+            yaw: snapshot.camera_yaw * deg
+            pitch: std.f32.clamp(-snapshot.camera_pitch * deg, -1.45, 1.45)
+            distance: std.f32.max(1.5, snapshot.camera_distance)
+            viewport_w: 960.0, viewport_h: 540.0
+        }
+        let items: Vec<draw.Item3D> = []
+        let rig = composite_snapshot_3d(mut items, draw.LightRig3D {}, snapshot)
+        let ui = draw.Batch2D.new()
+        let quads: Vec<draw.TextQuad> = []
+        if !snapshot.hud_title.is_empty() { overlay.push_line(mut quads, 0, snapshot.hud_title, (244, 239, 226)) }
+        if !snapshot.hud_status.is_empty() { overlay.push_line(mut quads, 1, snapshot.hud_status, (255, 204, 102)) }
+        if !snapshot.hud_banner.is_empty() { overlay.push_line(mut quads, 2, snapshot.hud_banner, (128, 255, 228)) }
+        let img = r.capture_frame_rgba(cam, rig, items, [], ui, quads, (0.04, 0.07, 0.12, 1.0)) catch { e => fail gpu_fail("project 3D capture", e) }
+        save_binary(feature_frame_path(dir, n), image_png(img))?
+        n += 1
+    }
+    n
+}
+
+priv struct KitCaptureSlot {
+    paused: bool
+    menu_open: bool
+    lost: bool
+    world_runs: Vec<author.ProjectInputRun>
+}
+
+priv struct KitCaptureMirror {
+    start: kits.Game
+    tick_count: u64 = 0
+    paused: bool = false
+    menu_open: bool = false
+    lost: bool = false
+    saved_slot: Option<KitCaptureSlot> = .None
+    world_runs: Vec<author.ProjectInputRun> = []
+}
+
+priv fn play_record_run(mut runs: Vec<author.ProjectInputRun>, input: author.ProjectInput) {
+    let n = runs.len()
+    if n > 0 && runs[n - 1].input == input && runs[n - 1].ticks < 36000 {
+        runs[n - 1].ticks += 1
+        return
+    }
+    runs.push(author.ProjectInputRun { ticks: 1, input })
+}
+
+priv fn play_kit_natural_loss(w: kits.Game) -> bool {
+    if w.kind.is_3d() { return w.spatial[0].ended.is_some() && w.spatial[0].arena.hp == 0 }
+    match w.kind {
+        .TopDown2D => w.pixel[0].crypt[0].failed()
+        .Arcade2D => w.pixel[0].stars[0].health == 0
+        _ => false
+    }
+}
+
+priv fn new_kit_capture_mirror(w: kits.Game) -> KitCaptureMirror {
+    KitCaptureMirror { start: w.clone_checkpoint() }
+}
+
+/// Replicates `StarterGame.step` exactly for restart, save_slot, load_slot, pause, menu_confirm,
+/// and menu_cancel so capture stays in lockstep with compiled project binaries.
+priv fn kit_capture_step(mut m: KitCaptureMirror, mut w: kits.Game, input: author.ProjectInput) {
+    m.tick_count += 1
+    if input.restart {
+        w = m.start.clone_checkpoint()
+        m.paused = false
+        m.menu_open = false
+        m.lost = false
+        m.world_runs.clear()
+        return
+    }
+    if input.save_slot {
+        m.saved_slot = .Some(KitCaptureSlot {
+            paused: m.paused, menu_open: m.menu_open, lost: m.lost, world_runs: m.world_runs.clone()
+        })
+    }
+    if input.load_slot {
+        if m.saved_slot is .Some(saved) {
+            let saved_paused = saved.paused
+            let saved_menu = saved.menu_open
+            let saved_runs = saved.world_runs.clone()
+            w = m.start.clone_checkpoint()
+            m.paused = saved_paused
+            m.menu_open = saved_menu
+            m.lost = saved.lost
+            m.world_runs = saved_runs.clone()
+            for run in saved_runs {
+                let keys = kits.Controls {
+                    x: run.input.x, y: run.input.y
+                    primary: run.input.primary, interact: run.input.interact, alternate: run.input.alternate
+                }
+                for _ in 0..run.ticks.to_u64() { let _ = w.step(keys) }
+            }
+            return
+        }
+    }
+    if input.pause { m.paused = !m.paused }
+    if input.menu_confirm && !m.menu_open { m.menu_open = true }
+    if input.menu_cancel && m.menu_open { m.menu_open = false }
+    if !m.paused && !m.menu_open {
+        play_record_run(mut m.world_runs, input)
+        let keys = kits.Controls {
+            x: input.x, y: input.y
+            primary: input.primary, interact: input.interact, alternate: input.alternate
+        }
+        let was_won = w.won()
+        let was_lost = play_kit_natural_loss(w)
+        let _ = w.step(keys)
+        if !was_lost && play_kit_natural_loss(w) { m.lost = true }
+        if !was_won && w.won() { m.lost = false }
+        // StarterGame's default defeat timer advances only on active world ticks.
+        if !w.won() && w.tick() >= 900 { m.lost = true }
+    }
+}
+
+// The kit renderer draws these positions locally. Consume each reserved ID once so
+// missing, duplicate and unexpected entities cannot be hidden by custom overlays.
+priv fn verify_kit_positions_2d(w: kits.Game2D, snap: author.PresentSnapshot2D) fails { LabError } {
+    let expected: Map<str, kits.CryptPoint> = Map.new()
+    match w.kind {
+        .TopDown2D => {
+            expected.insert("kit.hero", w.crypt[0].room.hero)
+            expected.insert("kit.lantern", w.crypt[0].lamp)
+        }
+        .Platformer2D => expected.insert("kit.hero", kits.CryptPoint { x: w.shrine[0].x, y: w.shrine[0].y })
+        .Toy2D => {
+            expected.insert("kit.marble", w.bells[0].ball())
+            for i in 0..w.bells[0].bells.len() { expected.insert("kit.bell_$i", w.bells[0].bells[i]) }
+        }
+        .Arcade2D => expected.insert("kit.ship", w.stars[0].ship)
+        _ => fail LabError { detail: "expected a 2D kit for capture" }
+    }
+    for e in snap.entities {
+        if !e.id.starts_with("kit.") { continue }
+        let .Some(p) = expected.remove(e.id) else {
+            fail LabError { detail: "unexpected or duplicate ${e.id} at capture tick ${snap.tick}" }
+        }
+        if !(std.f32.abs(e.x - p.x.to_f32()) <= 0.01 && std.f32.abs(e.y - p.y.to_f32()) <= 0.01) {
+            fail LabError { detail: "capture position diverged for ${e.id} at tick ${snap.tick}" }
+        }
+    }
+    if !expected.is_empty() { fail LabError { detail: "missing ${expected.keys_view()[0]} at capture tick ${snap.tick}" } }
+}
+
+priv fn verify_kit_positions_3d(w: kits.Game3D, snap: author.PresentSnapshot3D) fails { LabError } {
+    let expected: Map<str, math.Vec3> = Map.new()
+    expected.insert("kit.hero", w.hero)
+    for prop in w.props {
+        if prop.visible { expected.insert("kit.${prop.id}", prop.center) }
+    }
+    for e in snap.entities {
+        if !e.id.starts_with("kit.") { continue }
+        let .Some(p) = expected.remove(e.id) else {
+            fail LabError { detail: "unexpected or duplicate ${e.id} at capture tick ${snap.tick}" }
+        }
+        if !(std.f32.abs(e.position.x - p.x) <= 0.01 && std.f32.abs(e.position.y - p.y) <= 0.01
+            && std.f32.abs(e.position.z - p.z) <= 0.01) {
+            fail LabError { detail: "capture position diverged for ${e.id} at tick ${snap.tick}" }
+        }
+    }
+    if !expected.is_empty() { fail LabError { detail: "missing ${expected.keys_view()[0]} at capture tick ${snap.tick}" } }
+}
+
+priv fn play_hash_crypt_pt(h: u64, p: kits.CryptPoint) -> u64 {
+    core.fnv1a_i64(core.fnv1a_i64(h, p.x), p.y)
+}
+
+priv fn play_hash_xyz(h: u64, x: f32, y: f32, z: f32) -> u64 {
+    core.fnv1a_f32(core.fnv1a_f32(core.fnv1a_f32(h, x), y), z)
+}
+
+/// Covers `w.state_hash()` plus every mutable rendered geometry field across all 7 kits
+/// (such as Toy2D bumpers, Arcade2D formation, Lantern markers/pillars, Platformer2D level
+/// solids/items, and 3D stage/props/garden sites/court targets).
+priv fn play_kit_visual_world_hash(w: kits.Game) -> u64 {
+    let h = w.state_hash()
+    if w.kind.is_3d() {
+        let g = w.spatial[0]
+        h = core.fnv1a_f32(h, g.radius)
+        h = play_hash_xyz(h, g.stage.origin.x, g.stage.origin.y, g.stage.origin.z)
+        h = play_hash_xyz(h, g.stage.camera.x, g.stage.camera.y, g.stage.camera.z)
+        h = play_hash_xyz(h, g.stage.sun.x, g.stage.sun.y, g.stage.sun.z)
+        h = core.fnv1a_f32(core.fnv1a_f32(core.fnv1a_f32(core.fnv1a_f32(h, g.stage.half_x), g.stage.half_z), g.stage.pitch), g.stage.yaw)
+        h = core.fnv1a_f32(core.fnv1a_f32(core.fnv1a_f32(core.fnv1a_f32(h, g.stage.distance), g.stage.half_height), g.stage.fov), g.stage.intensity)
+        for c in g.stage.sun_color { h = core.fnv1a_f32(h, c) }
+        h = core.fnv1a_u64(h, g.props.len())
+        for p in g.props {
+            h = core.fnv1a_str(h, p.id)
+            h = play_hash_xyz(h, p.center.x, p.center.y, p.center.z)
+            h = play_hash_xyz(h, p.half.x, p.half.y, p.half.z)
+            h = play_hash_xyz(h, p.visual_half.x, p.visual_half.y, p.visual_half.z)
+            h = core.fnv1a_f32(core.fnv1a_f32(core.fnv1a_f32(core.fnv1a_f32(h, p.rotation.x), p.rotation.y), p.rotation.z), p.rotation.w)
+            for c in p.color { h = core.fnv1a_f32(h, c) }
+            h = core.fnv1a_bool(core.fnv1a_bool(core.fnv1a_bool(h, p.sphere), p.visible), p.solid)
+        }
+        match g.kind {
+            .Character3D => {
+                h = core.fnv1a_u32(h, g.arena.waves)
+            }
+            .Cozy3D => {
+                h = core.fnv1a_u32(h, g.garden.plots)
+                h = core.fnv1a_u64(h, g.garden.sites.len())
+                for s in g.garden.sites {
+                    h = play_hash_xyz(h, s.center.x, s.center.y, s.center.z)
+                    h = play_hash_xyz(h, s.half.x, s.half.y, s.half.z)
+                    h = play_hash_xyz(h, s.visual_half.x, s.visual_half.y, s.visual_half.z)
+                    h = core.fnv1a_f32(core.fnv1a_f32(core.fnv1a_f32(core.fnv1a_f32(h, s.rotation.x), s.rotation.y), s.rotation.z), s.rotation.w)
+                    h = core.fnv1a_u64(core.fnv1a_bool(h, s.bush), s.used)
+                }
+            }
+            .Sandbox3D => {
+                h = core.fnv1a_f32(h, g.court.radius)
+                h = core.fnv1a_u64(h, g.court.targets.len())
+                for t in g.court.targets {
+                    h = play_hash_xyz(h, t.pos.x, t.pos.y, t.pos.z)
+                    h = core.fnv1a_u64(core.fnv1a_f32(h, t.radius), t.lit)
+                }
+            }
+            _ => {}
+        }
+        return h
+    }
+    let g = w.pixel[0]
+    match g.kind {
+        .TopDown2D => {
+            let l = g.crypt[0]
+            h = core.fnv1a_f32(h, l.room.scene.bloom_intensity)
+            for c in l.room.scene.ambient { h = core.fnv1a_f32(h, c) }
+            h = play_hash_crypt_pt(play_hash_crypt_pt(h, l.lamp), l.embers)
+            h = play_hash_crypt_pt(play_hash_crypt_pt(play_hash_crypt_pt(h, l.room.scene.urn), l.room.scene.chest), l.room.scene.rune)
+            h = core.fnv1a_u64(h, l.room.scene.pillars.len())
+            for p in l.room.scene.pillars { h = play_hash_crypt_pt(h, p) }
+        }
+        .Platformer2D => {
+            let pw = g.shrine[0]
+            let s = pw.scene
+            h = core.fnv1a_f32(core.fnv1a_i64(core.fnv1a_i64(h, pw.camera_x()), pw.camera_y()), pw.shake_scale)
+            h = core.fnv1a_u64(h, pw.ghosts.len())
+            for i in 0..pw.ghosts.len() {
+                if pw.ghosts.get(i) is .Some(gh) {
+                    h = core.fnv1a_u64(h, gh.frame)
+                    h = core.fnv1a_f32(core.fnv1a_f32(core.fnv1a_f32(core.fnv1a_f32(core.fnv1a_f32(h, gh.pose.tx), gh.pose.ty), gh.pose.sx), gh.pose.sy), gh.opacity(pw.tick))
+                }
+            }
+            h = core.fnv1a_f32(h, s.bloom_intensity)
+            for c in s.ambient { h = core.fnv1a_f32(h, c) }
+            h = core.fnv1a_u64(h, s.solids.len())
+            for solid in s.solids {
+                h = core.fnv1a_i64(core.fnv1a_i64(core.fnv1a_i64(core.fnv1a_i64(h, solid.x), solid.y), solid.w), solid.h)
+            }
+            h = core.fnv1a_u64(core.fnv1a_i64(core.fnv1a_i64(core.fnv1a_i64(core.fnv1a_i64(h, s.mover.x), s.mover.y), s.mover.w), s.mover.travel), s.mover.period)
+            h = core.fnv1a_u64(h, s.springs.len())
+            for sp in s.springs { h = core.fnv1a_f32(core.fnv1a_i64(core.fnv1a_i64(h, sp.x), sp.y), sp.power) }
+            h = core.fnv1a_u64(h, s.gems.len())
+            for gem in s.gems { h = core.fnv1a_i64(core.fnv1a_i64(h, gem.x), gem.y) }
+            h = core.fnv1a_u64(h, s.lanterns.len())
+            for lan in s.lanterns {
+                h = core.fnv1a_f32(core.fnv1a_i64(core.fnv1a_i64(core.fnv1a_i64(h, lan.x), lan.y), lan.drop), lan.intensity)
+            }
+            h = core.fnv1a_u64(h, s.torches.len())
+            for tr in s.torches { h = core.fnv1a_i64(core.fnv1a_i64(h, tr.x), tr.y) }
+            h = core.fnv1a_u64(core.fnv1a_i64(core.fnv1a_i64(core.fnv1a_i64(h, s.wisp.x), s.wisp.y), s.wisp.travel), s.wisp.period)
+            h = core.fnv1a_i64(core.fnv1a_i64(core.fnv1a_i64(core.fnv1a_i64(h, s.gate.x), s.gate.ground_y), s.gate.half_w), s.gate.height)
+        }
+        .Toy2D => {
+            let b = g.bells[0]
+            h = core.fnv1a_u64(h, b.bells.len())
+            for p in b.bells { h = play_hash_crypt_pt(h, p) }
+            h = core.fnv1a_u64(h, b.bumpers.len())
+            for p in b.bumpers { h = play_hash_crypt_pt(h, p) }
+        }
+        .Arcade2D => {
+            let a = g.stars[0]
+            h = core.fnv1a_u64(h, a.formation.len())
+            for p in a.formation { h = play_hash_crypt_pt(h, p) }
+        }
+        _ => {}
+    }
+    h
+}
+
+priv fn verify_capture_snapshot_step(
+    snapshots: [author.PresentSnapshot]
+    tick_idx: u64
+    mirror: KitCaptureMirror
+    w: kits.Game
+) fails { LabError } {
+    if snapshots.is_empty() { return }
+    if tick_idx >= snapshots.len() {
+        fail LabError { detail: "missing dumped snapshot at tick ${tick_idx + 1}" }
+    }
+    let (s_tick, s_world_hash, s_paused, s_menu, s_won, s_lost) = match snapshots[tick_idx] {
+        .Dim2D { snapshot } => {
+            if w.kind.is_3d() { fail LabError { detail: "expected 3D snapshot at tick ${tick_idx + 1}, got 2D" } }
+            verify_kit_positions_2d(w.pixel[0], snapshot)?
+            (snapshot.tick, snapshot.world_hash, snapshot.paused, snapshot.menu_open, snapshot.won, snapshot.lost)
+        }
+        .Dim3D { snapshot } => {
+            if !w.kind.is_3d() { fail LabError { detail: "expected 2D snapshot at tick ${tick_idx + 1}, got 3D" } }
+            verify_kit_positions_3d(w.spatial[0], snapshot)?
+            (snapshot.tick, snapshot.world_hash, snapshot.paused, snapshot.menu_open, snapshot.won, snapshot.lost)
+        }
+    }
+    let expected_tick = tick_idx + 1
+    let .Some(wh) = s_world_hash else {
+        fail LabError { detail: "compiled snapshot missing world_hash at tick $expected_tick" }
+    }
+    let mirror_hash = play_kit_visual_world_hash(w)
+    if wh != mirror_hash {
+        fail LabError { detail: "capture kit world_hash diverged at tick $expected_tick (snapshot=$wh, mirror=$mirror_hash)" }
+    }
+    let lost = mirror.lost || play_kit_natural_loss(w)
+    if s_tick != expected_tick || s_tick != mirror.tick_count || s_paused != mirror.paused
+        || s_menu != mirror.menu_open || s_won != w.won() || s_lost != lost {
+        fail LabError { detail: "capture snapshot diverged at tick $expected_tick (snapshot tick=$s_tick paused=$s_paused menu=$s_menu won=$s_won lost=$s_lost, mirror tick=${mirror.tick_count} paused=${mirror.paused} menu=${mirror.menu_open} won=${w.won()} lost=$lost)" }
+    }
+}
+
+priv fn verify_final_snapshot_hash(snapshots: [author.PresentSnapshot], duration: u64, want: u64) fails { LabError } {
+    if duration == 0 || snapshots.len() != duration {
+        fail LabError { detail: "dumped snapshot count ${snapshots.len()} != scenario duration $duration" }
+    }
+    let actual = match snapshots[snapshots.len() - 1] {
+        .Dim2D { snapshot } => snapshot.state_hash
+        .Dim3D { snapshot } => snapshot.state_hash
+    }
+    if actual != want {
+        fail LabError { detail: "final snapshot state_hash $actual != report state_hash $want" }
+    }
+}
+
+priv fn kit_capture2(gpu: Gpu6, mut w: kits.Game, runs: [author.ProjectInputRun], snapshots: [author.PresentSnapshot], duration: u64, dir: str, stride: u64)
     -> u64 needs { std.sys.Fs, platform.Native, draw.Gpu } fails { LabError } {
     let art = kitview.Art2D.new(w.pixel[0])
     let r = draw.Radiance2DRenderer.init(gpu.dev, .Rgba8Unorm, 320, 180, light2d.CascadeConfig {}, kitview.look_2d(w.pixel[0], 3),
         draw.embedded_shipping_msl_shaders_radiance2d()) catch { e => fail gpu_fail("kit light field", e) }
     defer r.destroy()
     let n: u64 = 0
-    let duration = tape.duration() catch { e => fail LabError { detail: e.detail.clone() } }
-    for run in tape.runs {
+    let mirror = new_kit_capture_mirror(w)
+    let tick_idx: u64 = 0
+    for run in runs {
         for _ in 0..run.ticks.to_u64() {
-            let _ = w.step(run.keys)
-            if (w.tick() - 1) % stride != 0 && w.tick() != duration { continue }
-            let (field, sources) = art.frame(w.pixel[0])
-            let pixels = r.capture(field, sources) catch { e => fail gpu_fail("kit capture", e) }
-            save_binary(feature_frame_path(dir, n), lab.encode_rgba_png(r.display_width, r.display_height, pixels))?
-            n += 1
+            kit_capture_step(mut mirror, mut w, run.input)
+            verify_capture_snapshot_step(snapshots, tick_idx, mirror, w)?
+            if tick_idx % stride == 0 || tick_idx + 1 == duration {
+                let (field, sources) = art.frame(w.pixel[0], mirror.paused || mirror.menu_open)
+                if tick_idx < snapshots.len() && snapshots[tick_idx] is .Dim2D { snapshot } {
+                    composite_snapshot_2d(mut field, mut sources, snapshot)
+                }
+                let pixels = r.capture(field, sources) catch { e => fail gpu_fail("kit capture", e) }
+                save_binary(feature_frame_path(dir, n), lab.encode_rgba_png(r.display_width, r.display_height, pixels))?
+                n += 1
+            }
+            tick_idx += 1
         }
     }
     n
 }
 
-priv fn kit_capture3(gpu: Gpu6, mut w: kits.Game, tape: kits.Scenario, dir: str, stride: u64, font_path: str)
+priv fn kit_capture3(gpu: Gpu6, mut w: kits.Game, runs: [author.ProjectInputRun], snapshots: [author.PresentSnapshot], duration: u64, dir: str, stride: u64, font_path: str)
     -> u64 needs { std.sys.Fs, std.sys.Stdio, platform.Native, draw.Gpu } fails { LabError } {
     let (check, loaded) = read_font(font_path)
     let f = loaded ?? fail LabError { detail: check.detail }
@@ -99,44 +904,397 @@ priv fn kit_capture3(gpu: Gpu6, mut w: kits.Game, tape: kits.Scenario, dir: str,
         let _ = r.upload_mesh(mesh) catch { e => fail gpu_fail("kit mesh", e) }
     }
     let n: u64 = 0
-    let duration = tape.duration() catch { e => fail LabError { detail: e.detail.clone() } }
-    for run in tape.runs {
+    let mirror = new_kit_capture_mirror(w)
+    let tick_idx: u64 = 0
+    for run in runs {
         for _ in 0..run.ticks.to_u64() {
-            let _ = w.step(run.keys)
-            if (w.tick() - 1) % stride != 0 && w.tick() != duration { continue }
-            let v = kitview.frame_3d(w.spatial[0], 960, 540, overlay)
-            let image = r.capture_frame_rgba(v.cam, v.lights, v.items, [], v.ui, v.text, v.clear) catch { e => fail gpu_fail("kit capture", e) }
-            save_binary(feature_frame_path(dir, n), image_png(image))?
-            n += 1
+            kit_capture_step(mut mirror, mut w, run.input)
+            verify_capture_snapshot_step(snapshots, tick_idx, mirror, w)?
+            if tick_idx % stride == 0 || tick_idx + 1 == duration {
+                let v = kitview.frame_3d(w.spatial[0], 960, 540, overlay, mirror.paused || mirror.menu_open)
+                let lights = v.lights
+                if tick_idx < snapshots.len() && snapshots[tick_idx] is .Dim3D { snapshot } {
+                    lights = composite_snapshot_3d(mut v.items, lights, snapshot)
+                }
+                let image = r.capture_frame_rgba(v.cam, lights, v.items, [], v.ui, v.text, v.clear) catch { e => fail gpu_fail("kit capture", e) }
+                save_binary(feature_frame_path(dir, n), image_png(image))?
+                n += 1
+            }
+            tick_idx += 1
         }
     }
     n
 }
 
-priv fn capture_project(o: PlayOptions, dir: str, mut w: kits.Game, tape: kits.Scenario, expected: u64, font_path: str)
-    -> u64 needs { std.sys.Fs, std.sys.Stdio, platform.Native, draw.Gpu } fails { LabError } {
+priv fn tape_to_project_runs(tape: kits.Scenario) -> Vec<author.ProjectInputRun> {
+    let out: Vec<author.ProjectInputRun> = []
+    for run in tape.runs {
+        out.push(author.ProjectInputRun {
+            ticks: run.ticks
+            input: author.ProjectInput {
+                x: run.keys.x, y: run.keys.y
+                primary: run.keys.primary, interact: run.keys.interact, alternate: run.keys.alternate
+            }
+        })
+    }
+    out
+}
+
+priv fn tape_to_project_spec(name: str, tape: kits.Scenario) -> author.ProjectScenarioSpec {
+    let expect_events: Vec<str> = []
+    for ev in tape.expect { expect_events.push(play_project_event_name(ev)) }
+    author.ProjectScenarioSpec {
+        name: name.clone(), kind: .Win, runs: tape_to_project_runs(tape), expect_events, expect_won: .Some(true)
+    }
+}
+
+/// Compiled state includes project-specific rules. Its hash belongs to the snapshot,
+/// while legacy recordings provide a kit world hash directly.
+@derive(Copy)
+priv enum CaptureExpectation {
+    Compiled { state_hash: u64 }
+    Recorded { world_hash: u64 }
+}
+
+priv fn capture_project(
+    o: PlayOptions
+    dir: str
+    mut w: kits.Game
+    runs: [author.ProjectInputRun]
+    snapshots: [author.PresentSnapshot]
+    expected: CaptureExpectation
+    font_path: str
+) -> u64 needs { std.sys.Fs, std.sys.Stdio, platform.Native, draw.Gpu } fails { LabError } {
+    let duration: u64 = 0
+    for run in runs { duration += run.ticks.to_u64() }
+    if expected is .Compiled { state_hash } {
+        verify_final_snapshot_hash(snapshots, duration, state_hash)?
+    }
     let desk = open_offscreen_6()?
     defer close_gpu_6(move desk)
     std.sys.Fs.create_dir(dir) catch { _ => fail LabError { detail: "capture needs a new directory, could not create $dir" } }
     errdefer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let resolved_font = if font_path.is_empty() { "assets/fonts/JetBrainsMono-Regular.ttf" } else { std.path.join(o.root, font_path) }
     let count = if w.kind.is_3d() {
-        kit_capture3(desk.g, mut w, tape, dir, o.stride, std.path.join(o.root, font_path))?
-    } else { kit_capture2(desk.g, mut w, tape, dir, o.stride)? }
-    if w.state_hash() != expected { fail LabError { detail: "capture and headless simulation diverged at ${w.tick()}" } }
+        kit_capture3(desk.g, mut w, runs, snapshots, duration, dir, o.stride, resolved_font)?
+    } else { kit_capture2(desk.g, mut w, runs, snapshots, duration, dir, o.stride)? }
+    if expected is .Recorded { world_hash } && w.state_hash() != world_hash {
+        fail LabError { detail: "capture and headless simulation diverged at ${w.tick()}" }
+    }
     count
+}
+
+priv fn compile_project_runner(root_canon: str, build_dir: str, env: [str]) -> str needs { std.sys.Fs, std.sys.Process } fails { LabError } {
+    let build_hash = compute_play_build_hash(root_canon)?
+    let bin_path = std.path.join(build_dir, "project-runner-$build_hash")
+    let has_lock = std.sys.Fs.exists(std.path.join(root_canon, "package.lock")) ?? false
+    let cmd = std.sys.command("blood")
+    cmd.cwd = root_canon.clone()
+    cmd.env = .Some(env.to_vec())
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = PLAY_BUILD_TIMEOUT_NS
+    cmd.args = if has_lock { ["build", "--frozen", ".", "-o", bin_path.clone()] } else { ["build", ".", "-o", bin_path.clone()] }
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail LabError { detail: "failed to run blood build in $root_canon: ${e.kind}" }
+    }
+    if out.timed_out {
+        fail LabError { detail: "project build timed out after ${PLAY_BUILD_TIMEOUT_NS / 1_000_000_000}s" }
+    }
+    if !(out.status is .Code { code: 0 }) {
+        let diag = bounded_diag("${out.stderr}\n${out.stdout}")
+        fail LabError { detail: "project build failed (${out.status}):\n$diag" }
+    }
+    let built = std.sys.Fs.lstat(bin_path) catch { _ => fail LabError { detail: "blood build exited 0 without creating runner binary" } }
+    if built.kind != .File {
+        fail LabError { detail: "built project runner is not a regular file" }
+    }
+    bin_path
+}
+
+priv fn has_compiled_project_entry(root: str, manifest: core.GameManifest) -> bool needs { std.sys.Fs } {
+    manifest.has_entry_module()
+        && (std.sys.Fs.exists(std.path.join(root, "package.blood")) ?? false)
+        && (std.sys.Fs.exists(std.path.join(root, manifest.resolved_entry_module())) ?? false)
+}
+
+priv fn resolve_runner_scenario(tmp_dir: str, sel: Option<str>) -> (Vec<str>, Option<Vec<author.ProjectInputRun>>)
+    needs { std.sys.Fs } fails { LabError } {
+    let .Some(value) = sel else { return ([], .None) }
+    if value.contains("/") || value.ends_with(".json") {
+        let text = play_text(value)?
+        let tmp_path = std.path.join(tmp_dir, "scenario-input.json")
+        if (try author.ProjectScenarioSpec.parse_json(text)) is .Ok(spec) {
+            std.sys.write_text(tmp_path, spec.encode_pretty()) catch { _ => fail LabError { detail: "cannot write $tmp_path" } }
+            return (["--scenario-file", tmp_path], .Some(spec.runs))
+        }
+        if (try kits.Scenario.parse(text)) is .Ok(tape) {
+            let spec = tape_to_project_spec("custom", tape)
+            let runs = spec.runs.clone()
+            std.sys.write_text(tmp_path, spec.encode_pretty()) catch { _ => fail LabError { detail: "cannot write $tmp_path" } }
+            return (["--scenario-file", tmp_path], .Some(runs))
+        }
+        std.sys.write_text(tmp_path, text) catch { _ => fail LabError { detail: "cannot write $tmp_path" } }
+        return (["--scenario-file", tmp_path], .None)
+    }
+    (["--scenario", value.clone()], .None)
+}
+
+priv fn decode_play_run_output(out: std.sys.Output) -> author.ProjectRunReport fails { LabError } {
+    if out.timed_out {
+        fail LabError { detail: "project runner timed out after ${PLAY_RUN_TIMEOUT_NS / 1_000_000_000}s" }
+    }
+    if !(out.status is .Code { code: 0 }) {
+        let raw = if out.stderr.trim().is_empty() { out.stdout } else { out.stderr }
+        let detail = bounded_diag(raw)
+        fail LabError { detail: "project runner exited ${out.status}:\n$detail" }
+    }
+    let report = std.json.decode<author.ProjectRunReport>(out.stdout.trim()) catch {
+        e => fail LabError { detail: "invalid project report JSON: $e\n${bounded_diag(out.stdout)}" }
+    }
+    if !report.passed {
+        fail LabError { detail: "scenario '${report.scenario}' failed: ${bounded_diag(report.error ?? "scenario failed")}" }
+    }
+    if !report.checkpoint_matched {
+        fail LabError { detail: "scenario '${report.scenario}' failed checkpoint replay verification" }
+    }
+    report
+}
+
+priv fn run_compiled_project(o: PlayOptions, manifest: core.GameManifest) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, platform.Native, draw.Gpu } fails { LabError } {
+    let root_canon = std.sys.Fs.resolve(o.root) catch { _ => fail LabError { detail: "cannot resolve project directory ${o.root}" } }
+    let env = play_clean_env()
+    let tmp_dir = make_private_temp_dir(root_canon, "myaku-play-run", mut env)?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+    let runner = compile_project_runner(root_canon, tmp_dir, env)?
+    let (scenario_args, file_runs) = resolve_runner_scenario(tmp_dir, o.scenario)?
+    let args: Vec<str> = ["--json"]
+    for a in scenario_args { args.push(a.clone()) }
+    if o.scene is .Some(sc) {
+        let scene_text = play_text(sc)?
+        let tmp_scene = std.path.join(tmp_dir, "scene-input.json")
+        std.sys.write_text(tmp_scene, scene_text) catch { _ => fail LabError { detail: "cannot write $tmp_scene" } }
+        args.push("--scene")
+        args.push(tmp_scene)
+    }
+    let dump_path = ""
+    if o.capture.is_some() {
+        dump_path = std.path.join(tmp_dir, "play-snapshots.json")
+        args.push("--dump-snapshots")
+        args.push(dump_path.clone())
+    }
+    let cmd = std.sys.command(runner)
+    cmd.cwd = root_canon.clone()
+    cmd.env = .Some(env.clone())
+    cmd.args = args
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = PLAY_RUN_TIMEOUT_NS
+    let run_out = std.sys.Process.run_status(cmd) catch {
+        e => fail LabError { detail: "failed to run compiled project $runner: ${e.kind}" }
+    }
+    let report = decode_play_run_output(run_out)?
+    let text = "[Observed] ${report.project_name} scenario=${report.scenario} passed=${report.passed} tick=${report.ticks} win=${report.first_win_tick ?? 0} loss=${report.first_loss_tick ?? 0} paused_ticks=${report.paused_ticks} menu_opened=${report.menu_opened} events=${report.events_count} matched=${report.matched_events} checkpoint=${report.checkpoint_tick} checkpoint_matched=${report.checkpoint_matched} state_hash=${report.state_hash}\n"
+    if o.capture is .Some(dir) {
+        let snap_text = play_text(dump_path)?
+        let snapshots = std.json.decode<Vec<author.PresentSnapshot>>(snap_text) catch {
+            e => fail LabError { detail: "invalid dumped snapshots JSON: $e" }
+        }
+        verify_final_snapshot_hash(snapshots, report.ticks, report.state_hash)?
+        let count: u64 = 0
+        if kits.Kind.parse(manifest.kit) is .Some(k) {
+            let runs: Vec<author.ProjectInputRun> = []
+            if file_runs is .Some(fr) {
+                runs = fr.clone()
+            } else {
+                let list_cmd = std.sys.command(runner)
+                list_cmd.cwd = root_canon.clone()
+                list_cmd.env = .Some(env.clone())
+                list_cmd.args = ["--list-scenarios", "--json"]
+                list_cmd.stdout = .Capture
+                list_cmd.stderr = .Capture
+                list_cmd.timeout_ns = PLAY_RUN_TIMEOUT_NS
+                let list_out = std.sys.Process.run_status(list_cmd) catch {
+                    e => fail LabError { detail: "failed to list project scenarios: ${e.kind}" }
+                }
+                if list_out.timed_out || !(list_out.status is .Code { code: 0 }) {
+                    let detail = bounded_diag("${list_out.stderr}\n${list_out.stdout}")
+                    fail LabError { detail: "failed to list project scenarios (${list_out.status}):\n$detail" }
+                }
+                let specs = std.json.decode<Vec<author.ProjectScenarioSpec>>(list_out.stdout.trim()) catch {
+                    e => fail LabError { detail: "invalid scenario list JSON: $e" }
+                }
+                for spec in specs {
+                    if spec.name == report.scenario { runs = spec.runs.clone(); break }
+                }
+                if runs.is_empty() {
+                    fail LabError { detail: "scenario '${report.scenario}' missing from --list-scenarios" }
+                }
+            }
+            let scene = play_text(o.scene ?? std.path.join(root_canon, manifest.entry_scene))?
+            let tables: Vec<str> = []
+            for file in kits.content_paths(k) { tables.push(play_text(std.path.join(root_canon, file))?) }
+            let fresh = kits.Game.load(k, scene, tables) catch { e => fail LabError { detail: e.detail.clone() } }
+            count = capture_project(o, dir, mut fresh, runs, snapshots, .Compiled { state_hash: report.state_hash }, manifest.font_path)?
+        } else {
+            let desk = open_offscreen_6()?
+            defer close_gpu_6(move desk)
+            std.sys.Fs.create_dir(dir) catch { _ => fail LabError { detail: "capture needs a new directory, could not create $dir" } }
+            errdefer { let _ = try std.sys.Fs.remove_tree(dir) }
+            let font_path = if manifest.font_path.is_empty() { "assets/fonts/JetBrainsMono-Regular.ttf" } else { std.path.join(root_canon, manifest.font_path) }
+            count = if report.dimension == .Dim3D {
+                capture_standalone_3d(desk.g, snapshots, dir, o.stride, font_path)?
+            } else {
+                capture_standalone_2d(desk.g, snapshots, dir, o.stride, font_path)?
+            }
+        }
+        text.push("[Observed] frames=$count directory=$dir stride=${o.stride} tick_rate=${manifest.tick_rate}\n")
+    }
+    emit(text, true)
+}
+
+priv fn find_myaku_checkout_root() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let candidates: Vec<str> = ["."]
+    let cursor = binary_dir(.Some(own_program()))
+    for _ in 0..6 {
+        let .Some(dir) = cursor else { break }
+        candidates.push(dir.clone())
+        cursor = (try std.path.parent(dir)).ok()
+    }
+    for cand in candidates {
+        let script = std.path.join(cand, "tools/package_release.sh")
+        let player_src = std.path.join(cand, "apps/player/main.blood")
+        if (std.sys.Fs.exists(script) ?? false) && (std.sys.Fs.exists(player_src) ?? false) {
+            if (try std.sys.Fs.resolve(cand)) is .Ok(resolved) {
+                return .Some(resolved)
+            }
+        }
+    }
+    .None
+}
+
+priv fn compute_play_interactive_build_hash(root_canon: str, repo_root: str, manifest: core.GameManifest)
+    -> u64 needs { std.sys.Fs } fails { LabError } {
+    let h = compute_play_build_hash(root_canon)?
+    h = core.fnv1a_str(h, "interactive-player-v1")
+    h = core.fnv1a_str(h, play_proj_bin_name(manifest.name))
+    h = core.fnv1a_str(h, manifest.resolved_assets_manifest())
+    play_refuse_links(repo_root, "tools/package_release.sh")?
+    h = hash_file_nofollow(h, repo_root, "tools/package_release.sh")?
+    let host_paths: Vec<str> = []
+    if std.sys.Fs.exists(std.path.join(repo_root, "package.lock")) ?? false {
+        play_refuse_links(repo_root, "package.lock")?
+        host_paths.push("package.lock")
+    }
+    // package_release.sh redirects the project's engine dependencies to the checkout.
+    collect_blood_files_nofollow(repo_root, "apps/player", true, mut host_paths)?
+    collect_blood_files_nofollow(repo_root, "pkg", true, mut host_paths)?
+    host_paths.sort_by { a, b => a.cmp(b) }
+    for rel in host_paths {
+        h = hash_file_nofollow(h, repo_root, rel)?
+    }
+    h
+}
+
+priv fn run_interactive_project(o: PlayOptions, manifest: core.GameManifest) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { LabError } {
+    let root_canon = std.sys.Fs.resolve(o.root) catch { _ => fail LabError { detail: "cannot resolve project directory ${o.root}" } }
+    let .Some(repo_root) = find_myaku_checkout_root() else {
+        fail LabError { detail: "project in ${o.root} declares compiled source (${manifest.resolved_entry_module()}); run 'blood run .' inside ${o.root} or run 'myaku play' from a Myaku checkout (or package with tools/package_release.sh --project DIR) so edits to src/*.blood execute" }
+    }
+    let env = play_clean_env()
+    let key = compute_play_interactive_build_hash(root_canon, repo_root, manifest)?
+    let tmp_dir = make_private_temp_dir(root_canon, "myaku-play-run", mut env)?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+    let bundle_dir = std.path.join(tmp_dir, "bundle-$key")
+    let bin_rel = "bundle-$key/${play_proj_bin_name(manifest.name)}"
+    let bin_path = std.path.join(tmp_dir, bin_rel)
+    let script = std.path.join(repo_root, "tools/package_release.sh")
+    let build_cmd = std.sys.command("bash")
+    build_cmd.cwd = repo_root.clone()
+    build_cmd.env = .Some(env.clone())
+    build_cmd.args = [script, "--project", root_canon.clone(), "--out", bundle_dir.clone()]
+    build_cmd.stdout = .Capture
+    build_cmd.stderr = .Capture
+    build_cmd.timeout_ns = PLAY_INTERACTIVE_BUILD_TIMEOUT_NS
+    let build_out = std.sys.Process.run_status(build_cmd) catch {
+        e => fail LabError { detail: "failed to build interactive project player: ${e.kind}" }
+    }
+    if build_out.timed_out {
+        fail LabError { detail: "interactive project player build timed out after ${PLAY_INTERACTIVE_BUILD_TIMEOUT_NS / 1_000_000_000}s" }
+    }
+    if !(build_out.status is .Code { code: 0 }) {
+        let diag = bounded_diag("${build_out.stderr}\n${build_out.stdout}")
+        fail LabError { detail: "interactive project player build failed (${build_out.status}):\n$diag" }
+    }
+    play_refuse_links(tmp_dir, bin_rel)?
+    if !((try std.sys.Fs.lstat(bin_path)) is .Ok(st) && st.kind == .File) {
+        fail LabError { detail: "missing regular interactive project binary at $bin_path" }
+    }
+    let cmd = std.sys.command(bin_path)
+    cmd.cwd = root_canon.clone()
+    cmd.env = .Some(env.clone())
+    cmd.args = ["--manifest", std.path.join(root_canon, "game.json")]
+    if o.scene is .Some(override_path) {
+        let abs_scene = std.sys.Fs.resolve(override_path) catch { _ => fail LabError { detail: "cannot resolve scene override $override_path" } }
+        cmd.args.push("--scene")
+        cmd.args.push(abs_scene)
+    }
+    run_play_player(mut cmd, o.frames)?
+}
+
+priv fn play_frame_timeout_ns(frames: u64) -> u64 {
+    // Allow >2x headroom over 60 Hz VSync (16.7 ms/frame) without overflowing u64:
+    // 8 frames -> 30.28 s; 36,000 frames (~600 s at 60 Hz) -> 1,290 s; capped at 1,800 s (30 min).
+    let min_ns: u64 = 30_000_000_000
+    let max_ns: u64 = 1_800_000_000_000
+    let per_frame_ns: u64 = 35_000_000
+    if frames >= (max_ns - min_ns) / per_frame_ns { return max_ns }
+    frames * per_frame_ns + min_ns
+}
+
+priv fn run_play_player(mut cmd: std.sys.Command, frames: Option<u64>) -> u8
+    needs { std.sys.Stdio, std.sys.Process } fails { LabError } {
+    let .Some(n) = frames else { return child_command(mut cmd) }
+    cmd.args.push("--frames")
+    cmd.args.push("$n")
+    cmd.timeout_ns = play_frame_timeout_ns(n)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let timeout = LabError { detail: "player timed out after ${cmd.timeout_ns / 1_000_000_000}s running $n frames" }
+    let out = std.sys.Process.run_status(cmd) catch { e => {
+        if e.kind == .TimedOut { fail timeout }
+        fail LabError { detail: "cannot run player for $n frames (${e.kind})" }
+    } }
+    if out.timed_out { fail timeout }
+    if !(out.status is .Code { code: 0 }) {
+        fail LabError { detail: "player exited ${out.status} running $n frames" }
+    }
+    0
 }
 
 priv fn run_play(o: PlayOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, platform.Native, draw.Gpu } fails { LabError } {
     let path = std.path.join(o.root, "game.json")
     let raw = play_text(path)?
     let manifest = core.GameManifest.parse(raw) catch { e => fail LabError { detail: "$path $e" } }
-    let .Some(k) = kits.Kind.parse(manifest.kit) else {
-        fail LabError { detail: "expected a playable starter in ${o.root}. Run myaku new --list to see templates" }
+    let has_entry = has_compiled_project_entry(o.root, manifest)
+    let kit_opt = kits.Kind.parse(manifest.kit)
+    if !has_entry && kit_opt.is_none() {
+        fail LabError { detail: "expected a playable starter or compiled src/main.blood project in ${o.root}. Run myaku new --list to see templates" }
     }
-    if manifest.tick_rate != 60 { fail LabError { detail: "kit manifests require 60 ticks per second" } }
-    let actions = play_text(std.path.join(o.root, "actions.json"))?
-    let _ = core.ActionMap.parse(actions) catch { e => fail LabError { detail: "invalid actions.json $e" } }
+    if kit_opt.is_some() && manifest.tick_rate != 60 { fail LabError { detail: "kit manifests require 60 ticks per second" } }
+    let actions_path = std.path.join(o.root, "actions.json")
+    if std.sys.Fs.exists(actions_path) ?? false {
+        let actions = play_text(actions_path)?
+        let _ = core.ActionMap.parse(actions) catch { e => fail LabError { detail: "invalid actions.json $e" } }
+    } else if kit_opt.is_some() {
+        fail LabError { detail: "cannot read $actions_path" }
+    }
     if !o.headless && o.capture.is_none() {
+        if has_entry {
+            return run_interactive_project(o, manifest)?
+        }
         let sibling = std.path.join(binary_dir(.Some(own_program())) ?? ".", "myaku-player")
         let cmd = std.sys.command(sibling)
         if !(std.sys.Fs.exists(sibling) ?? false) {
@@ -146,18 +1304,23 @@ priv fn run_play(o: PlayOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
             cmd = std.sys.command("blood")
             cmd.args = ["run", "apps/player", "--"]
         }
+        let root_canon = std.sys.Fs.resolve(o.root) catch { _ => fail LabError { detail: "cannot resolve project directory ${o.root}" } }
+        let env = play_clean_env()
+        let tmp_dir = make_private_temp_dir(root_canon, "myaku-play-run", mut env)?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+        cmd.env = .Some(move env)
         cmd.args.push("--manifest")
         cmd.args.push(path.clone())
         if o.scene is .Some(override_path) {
             cmd.args.push("--scene")
             cmd.args.push(override_path.clone())
         }
-        if o.frames is .Some(n) {
-            cmd.args.push("--frames")
-            cmd.args.push("$n")
-        }
-        return child_command(mut cmd)
+        return run_play_player(mut cmd, o.frames)?
     }
+    if has_entry {
+        return run_compiled_project(o, manifest)?
+    }
+    let .Some(k) = kit_opt else { fail LabError { detail: "missing playable kit in ${o.root}" } }
     let scene = play_text(o.scene ?? std.path.join(o.root, manifest.entry_scene))?
     let source = play_text(o.scenario ?? std.path.join(o.root, "scenarios/play.json"))?
     let tape = kits.Scenario.parse(source) catch { e => fail LabError { detail: e.detail.clone() } }
@@ -175,7 +1338,7 @@ priv fn run_play(o: PlayOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     }
     if o.capture is .Some(dir) {
         let fresh = kits.Game.load(k, scene, tables) catch { e => fail LabError { detail: e.detail.clone() } }
-        let count = capture_project(o, dir, mut fresh, tape, report.final_hash, manifest.font_path)?
+        let count = capture_project(o, dir, mut fresh, tape_to_project_runs(tape), [], .Recorded { world_hash: report.final_hash }, manifest.font_path)?
         text.push("[Observed] frames=$count directory=$dir stride=${o.stride} tick_rate=60\n")
     }
     emit(text, true)

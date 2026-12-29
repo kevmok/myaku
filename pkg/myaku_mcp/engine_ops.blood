@@ -14,7 +14,7 @@ priv const MAX_CHECKPOINTS: u64 = 128
 /// diagnosis covers at least this many of the newest ticks.
 priv const RUN_WINDOW_TICKS: u64 = 600
 priv const MAX_SCENE_BYTES: u64 = 16_777_216
-priv const MAX_ASSET_BYTES: u64 = 268_435_456
+priv const MAX_ASSET_BYTES: u64 = author.MAX_PROJECT_ASSET_BYTES
 priv const HASH_BASIS: u64 = 0xcbf2_9ce4_8422_2325
 priv const DEG_TO_RAD: f32 = 0.017453292
 
@@ -35,6 +35,8 @@ pub struct EngineOptions {
     pub reload_candidate: Option<std.sys.Command> = .None
     /// Where a dry run copies the workspace to. It must lie outside the workspace.
     pub staging_dir: str = "/tmp"
+    /// Permit native project builds and runs on a server with workspace writes disabled.
+    pub allow_project_exec: bool = false
     /// Opt-in server-owned VFX document write authority (separate from global `allow_writes`).
     pub allow_vfx_writes: bool = false
     /// Server-owned ceiling for per-execute `max_gpu_renders` (default 8, hard ceiling 32).
@@ -92,6 +94,7 @@ priv struct SceneSource {
 
 priv struct SavedState {
     generated: GeneratedState
+    generation: u64
     id: u64
     state_hash: u64
     world: World
@@ -106,6 +109,7 @@ priv struct SavedState {
     view: studio.StudioView
     vfx_view: studio.VfxView
     vfx_docs: VfxDocStore
+    vfx_docs_mutated: bool
     edits: Vec<studio.MaterialEdit>
     entity_revs: Map<str, u64>
 }
@@ -143,6 +147,8 @@ pub struct EngineState {
     priv writes: Vec<DiskWrite> = []
     priv next_write: u64 = 1
     priv generation: u64 = 0
+    /// Exclusively created, outside the workspace. Cache lifetime is independent of rollback.
+    priv project_cache: str = ""
     priv default_tried: bool = false
     priv default_error: Option<codemode.BridgeError> = .None
     /// What the Studio shows. No hash and no revision covers it.
@@ -151,6 +157,7 @@ pub struct EngineState {
     priv vfx_view: studio.VfxView = studio.VfxView {}
     /// Transactional accepted VFX library documents (`prefabs/vfx/{recipes,looks,sets}.json`).
     priv vfx_docs: VfxDocStore = VfxDocStore.empty()
+    priv vfx_docs_mutated: bool = false
     /// Material overrides. The hash covers them once there are any.
     priv edits: Vec<studio.MaterialEdit> = []
     priv feed: studio.RevisionFeed = studio.RevisionFeed.new()
@@ -182,9 +189,19 @@ pub fn EngineSession.with_options(config: ServerConfig, options: EngineOptions) 
 
 pub fn EngineSession.share(s: EngineSession) -> EngineSession { EngineSession { state: s.state.share() } }
 
+/// Releases a handle without filesystem access. Hosts running compiled projects should
+/// release the last handle with `close_with_cleanup` to remove the private build cache.
 pub fn EngineSession.close(move s: EngineSession) {
     let EngineSession { state } = move s
     std.sync.Shared.release_mutex(move state)
+}
+
+/// Keep the cache available to other live handles. Only the final release may remove it.
+pub fn EngineSession.close_with_cleanup(move s: EngineSession) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let EngineSession { state } = move s
+    let cache = ""
+    state.release_mutex_with { move st => cache = st.project_cache }
+    if !cache.is_empty() { std.sys.Fs.remove_tree(cache)? }
 }
 
 // Arguments and replies
@@ -199,7 +216,9 @@ priv fn hinted_error(code: str, message: str, hint: str) -> codemode.BridgeError
 
 priv fn quoted(raw: str) -> str { "'${codemode.sanitize_untrusted_field("", raw, 200)}'" }
 
-priv fn reply_of(move value: codemode.CodeValue) -> codemode.BridgeReply { codemode.BridgeReply { value: move value } }
+priv fn reply_of(move value: codemode.CodeValue, level: core.EvidenceLevel = .Observed) -> codemode.BridgeReply {
+    codemode.BridgeReply { value: move value, evidence_level: level }
+}
 
 /// A number Lua can hold; a value that is not finite becomes nil.
 priv fn number(x: f32) -> codemode.CodeValue { number64(x.to_f64()) }
@@ -590,7 +609,7 @@ priv fn note_origin(mut h: RunHistory, w: World) {
     }
 }
 
-/// Everything but the material overrides, which only the Workbench draws.
+/// Authoritative state shared by live worlds and saved checkpoints.
 priv fn scene_hash(w: World, path: str, seed: u64, rng: u64, tuning: SolverTuning) -> u64 {
     let h = hash_text(hash_u64(HASH_BASIS, w.state_hash()), path)
     h = hash_u64(hash_u64(h, seed), rng)
@@ -598,13 +617,36 @@ priv fn scene_hash(w: World, path: str, seed: u64, rng: u64, tuning: SolverTunin
     hash_u64(h, (tuning.substeps ?? 0).to_u64())
 }
 
-priv fn engine_hash(st: EngineState) -> u64 {
-    let h = hash_edits(scene_hash(st.world, st.source.path, st.seed, st.rng, st.tuning), st.edits)
-    let h = if generated_empty(st.generated) { h } else { hash_text(h, std.json.encode(st.generated)) }
-    if st.vfx_docs.loaded { hash_u64(h, st.vfx_docs.hash()) } else { h }
+priv fn sim_hash(st: EngineState) -> u64 {
+    scene_hash(st.world, st.source.path, st.seed, st.rng, st.tuning)
 }
 
-/// The same hash for a saved world, which `sim.compare` and `restore` rely on.
+priv fn saved_sim_hash(s: SavedState) -> u64 {
+    scene_hash(s.world, s.source.path, s.seed, s.rng, s.tuning)
+}
+
+priv fn presentation_hash(st: EngineState) -> u64 {
+    let docs = st.vfx_docs.loaded && (st.vfx_docs.any_dirty() || st.vfx_docs_mutated)
+    let generated = !generated_empty(st.generated)
+    if st.edits.is_empty() && !generated && !docs { return 0 }
+    let h = hash_edits(HASH_BASIS, st.edits)
+    if generated { h = hash_text(h, std.json.encode(st.generated)) }
+    if docs {
+        // Reopening a saved document may refresh the cache generation without changing its content.
+        h = if st.vfx_docs.any_dirty() { hash_u64(h, st.vfx_docs.hash()) } else { hash_text(h, st.vfx_docs.hashes.combined_blake3) }
+    }
+    h
+}
+
+priv fn combined_hash(sim: u64, presentation: u64) -> u64 {
+    if presentation == 0 { sim } else { hash_u64(sim, presentation) }
+}
+
+priv fn editor_hash(st: EngineState) -> u64 { combined_hash(sim_hash(st), presentation_hash(st)) }
+
+/// Shared by the Studio feed and the VFX transaction host.
+priv fn engine_hash(st: EngineState) -> u64 { editor_hash(st) }
+
 priv fn hash_string(h: u64) -> codemode.CodeValue { .Str("$h") }
 
 // Scene files
@@ -703,6 +745,10 @@ priv fn install_scene(mut st: EngineState, move loaded: LoadedScene) {
     st.world = move world
     st.generated = GeneratedState {}
     st.source = source
+    if st.vfx_docs.loaded && st.vfx_docs.project_prefix != vfx_project_prefix(st) {
+        st.vfx_docs = VfxDocStore.empty()
+        st.vfx_docs_mutated = false
+    }
     st.tuning = SolverTuning {}
     st.pristine = true
     st.revision += 1
@@ -744,7 +790,7 @@ priv fn scene_load(mut st: EngineState, args: codemode.CodeValue) -> codemode.Br
     let auto_framed = loaded.auto_framed
     st.default_tried = true
     install_scene(mut st, move loaded)
-    let hash = engine_hash(st)
+    let hash = sim_hash(st)
     let fields: Vec<(str, codemode.CodeValue)> = [
         ("path", text(st.source.path)), ("name", text(st.world.scene_name())), ("dimension", text(st.world.dimension()))
         ("tick_rate", .Int(st.world.tick_rate().to_i64())), ("tick", codemode.unsigned_value(0))
@@ -2106,13 +2152,14 @@ priv fn write_scene(mut st: EngineState, raw: str, human: bool) -> codemode.Brid
         if check_disk_collision(abs, target) { fail op_error("invalid_path", "${quoted(rel)} is ${quoted(input)}, which the scene uses") }
     }
     if file_exists(abs) {
-        let old = read_text_file(abs, MAX_SCENE_BYTES) catch { e => fail path_error(e) }
-        if human && std.hash.fnv1a(old) != st.source.file_hash {
+        let bytes = read_file(abs, MAX_SCENE_BYTES) catch { e => fail path_error(e) }
+        if rel == st.source.path && std.hash.fnv1a(bytes) != st.source.file_hash {
             fail op_error("scene_changed", "$rel changed on disk. Reload it before saving.")
         }
+        let old = std.bytes.to_str(bytes) catch { _ => fail op_error("invalid_path", "${quoted(rel)} is not UTF-8 text") }
         let same = if st.world.is_3d() { (try author.Scene3D.decode(old)).is_ok() } else { !looks_3d(old) && (try author.Scene2D.parse(old)).is_ok() }
         if !same { fail op_error("invalid_path", "${quoted(rel)} exists and is not a ${st.world.dimension()} scene, so it is not overwritten") }
-    } else if human { fail op_error("scene_changed", "$rel was removed on disk.") }
+    } else if rel == st.source.path { fail op_error("scene_changed", "$rel was removed on disk.") }
     let checks = scene_checks(st.world)
     if !all_pass(checks) { fail op_error("scene_invalid", "the scene breaks a rule and was not saved") }
     let json = st.world.scene_json()
@@ -2121,7 +2168,11 @@ priv fn write_scene(mut st: EngineState, raw: str, human: bool) -> codemode.Brid
         write_anchored(abs, json) catch { e => fail path_error(e) }
         note_studio_save(mut st, rel, std.hash.fnv1a(json))
         true
-    } else { record_write(mut st, abs, json)? }
+    } else {
+        let replaced = record_write(mut st, abs, json)?
+        if rel == st.source.path { st.source.file_hash = std.hash.fnv1a(json) }
+        replaced
+    }
     reply_of(codemode.obj([
         ("path", text(rel)), ("bytes", .Int(json.len().to_i64())), ("revision", codemode.unsigned_value(st.revision)), ("replaced", .Bool(replaced))
     ]))
@@ -2135,11 +2186,11 @@ priv fn scene_reload(mut st: EngineState) -> codemode.BridgeReply needs { std.sy
     let changes = world_diff(st.world, loaded.world)
     let solver = tuning_diff(st.tuning, SolverTuning {})
     changes.append_move(solver)
-    let before = engine_hash(st)
+    let before = editor_hash(st)
     let revision = st.revision
     install_scene(mut st, move loaded)
-    let hash = engine_hash(st)
-    let changed = !changes.is_empty() || hash != before
+    let hash = sim_hash(st)
+    let changed = !changes.is_empty() || combined_hash(hash, presentation_hash(st)) != before
     if !changed { st.revision = revision }
     codemode.BridgeReply {
         value: codemode.obj([
@@ -2154,8 +2205,11 @@ priv fn scene_reload(mut st: EngineState) -> codemode.BridgeReply needs { std.sy
 
 priv fn sim_meta(st: EngineState) -> codemode.BridgeReply fails { codemode.BridgeError } {
     require_world(st)?
-    let hash = engine_hash(st)
+    let hash = sim_hash(st)
+    let presentation = presentation_hash(st)
     reply_of(codemode.obj([
+        ("sim_hash", hash_string(hash)), ("source_revision", codemode.unsigned_value(st.revision))
+        ("presentation_hash", hash_string(presentation)), ("editor_hash", hash_string(combined_hash(hash, presentation)))
         ("scene", text(st.source.path)), ("path", text(st.source.path)), ("name", text(st.world.scene_name()))
         ("dimension", text(st.world.dimension())), ("tick", codemode.unsigned_value(st.world.tick()))
         ("tick_rate", .Int(st.world.tick_rate().to_i64())), ("seed", .Str("${st.seed}")), ("revision", codemode.unsigned_value(st.revision))
@@ -2234,7 +2288,7 @@ priv fn sim_step(mut st: EngineState, args: codemode.CodeValue) -> codemode.Brid
     require_world(st)?
     let ticks = opt_u64(codemode.obj([("ticks", arg_at(args, 0))]), "ticks", 1, 1, MAX_STEP_TICKS, "invalid_ticks")?
     let events = step_world(mut st, ticks)?
-    let hash = engine_hash(st)
+    let hash = sim_hash(st)
     codemode.BridgeReply {
         value: codemode.obj([
             ("tick", codemode.unsigned_value(st.world.tick())), ("steps", .Int(ticks.to_i64())), ("state_hash", hash_string(hash))
@@ -2261,8 +2315,8 @@ priv fn prune_saved(mut st: EngineState) {
 
 priv fn save_state(st: EngineState, id: u64, history: RunHistory, feed: bool = false) -> SavedState {
     SavedState {
-        generated: st.generated.clone()
-        id, state_hash: engine_hash(st), world: st.world.duplicate(), history: if feed { replay_history(history) } else { history.duplicate() }, source: st.source.clone()
+        generated: st.generated.clone(), generation: st.generation, vfx_docs_mutated: st.vfx_docs_mutated
+        id, state_hash: editor_hash(st), world: st.world.duplicate(), history: if feed { replay_history(history) } else { history.duplicate() }, source: st.source.clone()
         tuning: st.tuning, pristine: st.pristine, revision: st.revision, seed: st.seed, rng: st.rng, next_write: st.next_write
         view: st.view.clone(), vfx_view: st.vfx_view.clone(), vfx_docs: st.vfx_docs.duplicate(), edits: st.edits.clone(), entity_revs: st.entity_revs.clone()
     }
@@ -2322,6 +2376,8 @@ priv fn finish_pie(mut st: EngineState, cp: codemode.CheckpointHandle, batch: Op
     st.rng = trial.rng
     st.generated = move trial.generated
     st.vfx_docs = move trial.vfx_docs
+    st.vfx_docs_mutated = trial.vfx_docs_mutated
+    st.generation = pin.authored.generation
     st.vfx_view = move trial.vfx_view
     st.edits = move trial.edits
     st.entity_revs = move trial.entity_revs
@@ -2359,6 +2415,7 @@ priv fn install_state(mut st: EngineState, s: SavedState) {
     st.rng = s.rng
     st.generated = s.generated.clone()
     st.vfx_docs = s.vfx_docs.duplicate()
+    st.vfx_docs_mutated = s.vfx_docs_mutated
     st.vfx_view = s.vfx_view.clone()
     st.edits = s.edits.clone()
     st.entity_revs = s.entity_revs.clone()
@@ -2373,8 +2430,9 @@ priv fn restore_checkpoint(mut st: EngineState, handle: codemode.CheckpointHandl
     install_state(mut st, st.saved[i])
     st.history = st.saved[i].history.duplicate()
     st.revision = st.saved[i].revision
+    st.generation = st.saved[i].generation
     if !handle.by_script { st.view = saved }
-    let hash = engine_hash(st)
+    let hash = editor_hash(st)
     let world_back = hash == handle.state_hash
     if world_back && problems.is_empty() { return hash }
     let world = if world_back { "the world is back at hash $hash" } else { "checkpoint ${handle.id} restored to hash $hash, not ${handle.state_hash}" }
@@ -2423,8 +2481,8 @@ priv fn sim_compare(st: EngineState, args: codemode.CodeValue) -> codemode.Bridg
         }
     }
     rows.sort_by({ x, y => largest_first(x.0, y.0) })
-    let ha = st.saved[a].state_hash
-    let hb = st.saved[b].state_hash
+    let ha = saved_sim_hash(st.saved[a])
+    let hb = saved_sim_hash(st.saved[b])
     reply_of(codemode.obj([
         ("identical", .Bool(ha == hb)), ("authored_diff", diff_values(changes))
         ("entity_deltas", codemode.arr([r.1.clone() for r in rows])), ("hash_a", hash_string(ha)), ("hash_b", hash_string(hb))
@@ -2591,7 +2649,7 @@ priv fn sim_replay(mut st: EngineState, args: codemode.CodeValue) -> codemode.Br
     st.seed = seed
     st.revision += 1
     st.pristine = false
-    let hash = engine_hash(st)
+    let hash = sim_hash(st)
     codemode.BridgeReply {
         value: codemode.obj([
             ("ticks_run", codemode.unsigned_value(ticks)), ("tick", codemode.unsigned_value(st.world.tick()))
@@ -2777,7 +2835,7 @@ priv fn sim_expect(st: EngineState, args: codemode.CodeValue) -> codemode.Bridge
     }
     let entities = expectation_entities(st.world, st.history, st.view.scene_camera)
     let report = author.evaluate_expectations(rules, author.ExpectSnapshot {
-        tick: st.world.tick(), state_hash: engine_hash(st), entities, temporal_defects: temporal
+        tick: st.world.tick(), state_hash: sim_hash(st), entities, temporal_defects: temporal
     })
     let rows: Vec<codemode.CodeValue> = []
     let failed: Vec<str> = []
@@ -2916,10 +2974,14 @@ priv fn physics_why(st: EngineState, args: codemode.CodeValue) -> codemode.Bridg
         ]))
     }
     let evidence = why_evidence(st.world, entity, field, std.num.max(now, 1) - 1) catch { e => fail op_error("engine_error", sandbox_detail(e)) }
+    let level = if total > 0.0 && (field == "velocity" || angular) && all_pass(evidence) {
+        core.EvidenceLevel.Causal
+    } else { core.EvidenceLevel.Observed }
     reply_of(codemode.obj([
+        ("evidence_level", text(level.label()))
         ("entity", text(entity)), ("field", text(field)), ("causes", codemode.arr(rows)), ("evidence", check_values(evidence))
         ("summary", .Str(codemode.sanitize_untrusted_field("", why_summary(st.world, entity, field, causes), 600)))
-    ]))
+    ]), level)
 }
 
 /// The structural, observed and causal evidence of `myaku why` for the newest tick.
@@ -3166,7 +3228,7 @@ priv fn physics_why_collapse(st: EngineState, args: codemode.CodeValue) -> codem
         ("first_falling_body", text_or_null(c.falling)), ("first_woken_body", text_or_null(c.woken)), ("first_feature_flip_pair", pair)
         ("dropped_impulse", number(c.dropped_impulse)), ("spike_penetration", number(c.penetration)), ("summary", codemode.summary_value(c.summary))
         ("contacts", codemode.arr(st.world.contacts_of(suspect))), ("ticks_examined", .Int(ticks.to_i64())), ("evidence_level", text(level.label()))
-    ]))
+    ]), level)
 }
 
 priv fn physics_raycast(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
@@ -4166,7 +4228,7 @@ priv fn observe_temporal(st: EngineState, args: codemode.CodeValue) -> codemode.
     let entity = opt_str(opts, "entity", "unknown_entity")?
     let slip = opt_f32(opts, "slip_threshold", 0.02, "invalid_ticks")?
     if slip < 0.0 { fail op_error("invalid_ticks", "slip_threshold must be at least 0") }
-    let before = engine_hash(st)
+    let before = sim_hash(st)
     let character = entity == .Some(lab.CHARACTER_NAME.clone()) && !st.world.has_entity(lab.CHARACTER_NAME)
     let watch = if character { watch_character(st, ticks, slip)? } else {
         require_world(st)?
@@ -4183,7 +4245,7 @@ priv fn observe_temporal(st: EngineState, args: codemode.CodeValue) -> codemode.
     }
     reply_of(codemode.obj([
         ("passed", .Bool(watch.findings.is_empty())), ("ticks", .Int(ticks.to_i64())), ("findings", codemode.arr(rows))
-        ("finding_count", .Int(watch.findings.len().to_i64())), ("max_slip", number(watch.max_slip)), ("restored", .Bool(engine_hash(st) == before))
+        ("finding_count", .Int(watch.findings.len().to_i64())), ("max_slip", number(watch.max_slip)), ("restored", .Bool(sim_hash(st) == before))
     ]))
 }
 
@@ -4548,6 +4610,7 @@ priv struct AssetCheck {
     format: str
     bytes: u64
     checks: Vec<core.EvidenceCheck>
+    dependencies: Vec<str> = []
 }
 
 /// Resolves an input file that must exist and be a plain file outside hidden directories.
@@ -4562,7 +4625,7 @@ priv fn input_file(root: str, raw: str) -> (str, str) needs { std.sys.Fs } fails
     (rel.as_str().to_owned(), abs)
 }
 
-priv fn check_asset(root: str, rel: str, bytes: Vec<u8>) -> AssetCheck needs { std.sys.Fs } fails { codemode.BridgeError } {
+priv fn check_asset(root: str, rel: str, bytes: Vec<u8>, expand: bool, mut manifest_budget: u64) -> AssetCheck needs { std.sys.Fs } fails { codemode.BridgeError } {
     let size = bytes.len()
     let ext = std.text.lower(rel.split(".")[rel.split(".").len() - 1])
     match ext {
@@ -4570,16 +4633,15 @@ priv fn check_asset(root: str, rel: str, bytes: Vec<u8>) -> AssetCheck needs { s
             let r = lab.validate_glb_asset(rel, bytes)
             let checks = [core.EvidenceCheck.new(c.level, c.status, c.subject, c.detail) for c in r.checks]
             if !r.valid && all_pass(checks) { checks.push(structural(false, "glb", r.error ?? "the model is not valid")) }
+            if r.valid && (try draw.import_glb_scene(bytes)).is_err() {
+                checks.push(structural(false, rel, "the GLB scene or its textures cannot be imported"))
+            }
             for w in r.warnings { checks.push(core.EvidenceCheck.new(.Structural, .Warn, "glb", w)) }
             AssetCheck { format: "glb", bytes: size, checks }
         }
         "png" => {
-            let decoded = try image.decode(bytes, image.Caps {})
-            let check = match decoded {
-                .Ok(img) => structural(true, "png", "${img.w}x${img.h} pixels")
-                .Err(_) => structural(false, "png", "the image cannot be decoded")
-            }
-            AssetCheck { format: "png", bytes: size, checks: [check] }
+            let ok = author.check_asset_bytes(.TexturePng, bytes)
+            AssetCheck { format: "png", bytes: size, checks: [structural(ok, rel, if ok { "valid PNG texture" } else { "the PNG texture cannot be decoded" })] }
         }
         "hdr" => {
             let decoded = try assets.decode_rgbe_hdr(bytes)
@@ -4598,28 +4660,87 @@ priv fn check_asset(root: str, rel: str, bytes: Vec<u8>) -> AssetCheck needs { s
             }
             AssetCheck { format: "mpak", bytes: size, checks }
         }
-        "json" => check_json_asset(root, rel, bytes)?
-        _ => fail op_error("unsupported_format", "${quoted(rel)} is not a .glb, .png, .hdr, .mpak or scene .json file")
+        "wav" | "ttf" | "otf" => {
+            let format = if ext == "wav" { "wav" } else { "font" }
+            let ok = author.check_asset_bytes(author.classify_project_asset_path(rel), bytes)
+            AssetCheck { format, bytes: size, checks: [structural(ok, rel, if ok { "valid $format" } else { "invalid $format structure" })] }
+        }
+        "json" => check_json_asset(root, rel, bytes, expand, mut manifest_budget)?
+        _ => fail op_error("unsupported_format", "${quoted(rel)} must be a project JSON asset, GLB, PNG, HDR, WAV, TTF, OTF or MPAK")
     }
 }
 
-priv fn check_json_asset(root: str, rel: str, bytes: Vec<u8>) -> AssetCheck needs { std.sys.Fs } fails { codemode.BridgeError } {
+priv fn check_manifest(root: str, rel: str, json: str, mut manifest_budget: u64) -> AssetCheck needs { std.sys.Fs } {
+    let result = AssetCheck { format: "assets_manifest", bytes: json.len(), checks: [] }
+    let verified = try {
+        let manifest = author.ProjectAssetManifest.parse(json)?
+        let checks = author.verify_project_asset_manifest_capped(root, manifest, mut manifest_budget)?
+        for entry in manifest.entries {
+            if entry.required || file_exists(std.path.join(root, entry.path)) {
+                result.dependencies.push(entry.path.clone())
+            }
+        }
+        result.checks = move checks
+    }
+    if verified is .Err(e) { result.checks.push(structural(false, rel, author_detail(e))) }
+    result
+}
+
+priv fn validate_manifest_entries(root: str, rel: str, mut r: AssetCheck, mut manifest_budget: u64) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    // Like assets.pack, walk the manifest worklist once, including nested
+    // graphs and self-references. Keep the compact structural checks on success.
+    let seen: Set<str> = [rel.clone()]
+    let total = r.bytes
+    while !r.dependencies.is_empty() {
+        let child = r.dependencies.pop() ?? break
+        if !seen.insert(child.clone()) { continue }
+        if seen.len() > 4096 { fail op_error("invalid_path", "the expanded manifest exceeds 4096 files") }
+        let check = try {
+            let (_, path) = input_file(root, child)?
+            let data = read_file(path, MAX_ASSET_BYTES - total) catch { e => fail path_error(e) }
+            total += data.len()
+            let cap = std.num.min(manifest_budget, MAX_ASSET_BYTES - total)
+            let asset = check_asset(root, child, data, false, mut cap)?
+            manifest_budget = cap
+            asset
+        }
+        match check {
+            .Err(e) => r.checks.push(structural(false, child, e.message))
+            .Ok(asset) => {
+                for c in asset.checks {
+                    if c.status == .Fail { r.checks.push(structural(false, child, c.detail)) }
+                }
+                r.dependencies.append_move(asset.dependencies)
+            }
+        }
+    }
+}
+
+priv fn check_json_asset(root: str, rel: str, bytes: Vec<u8>, expand: bool, mut manifest_budget: u64) -> AssetCheck needs { std.sys.Fs } fails { codemode.BridgeError } {
     let size = bytes.len()
     let json = std.bytes.to_str(bytes) catch { _ => fail op_error("unsupported_format", "${quoted(rel)} is not UTF-8 text") }
-    if (try author.Prefab3D.decode(json)) is .Ok(prefab) {
-        let rules = try prefab.validate(surface.Registry.default_catalog())
-        let check = match rules {
-            .Ok(_) => structural(true, "prefab", "the prefab is valid")
-            .Err(e) => structural(false, "prefab", author_detail(e))
+    let kind = author.classify_project_asset_path(rel)
+    // A project may place its graph at a custom path in game.json.
+    let doc = std.json.Cursor.new(json)
+    if kind == .AssetsManifest || ((try doc.field("project_id")).is_ok() && (try doc.field("entry_scene")).is_ok()
+        && (try doc.field("entries")).is_ok()) {
+        let result = check_manifest(root, rel, json, mut manifest_budget)
+        if expand { validate_manifest_entries(root, rel, mut result, mut manifest_budget)? }
+        return result
+    }
+    if kind == .Scene2D || kind == .Scene3D || (kind == .RawData && (try doc.field("gravity_x")).is_ok()) {
+        let checks: Vec<core.EvidenceCheck> = match try load_scene_file(root, rel, 1) {
+            .Ok(scene) => scene_checks(scene.world)
+            .Err(e) => [structural(false, "scene", e.message)]
         }
-        return AssetCheck { format: "prefab", bytes: size, checks: [check] }
+        return AssetCheck { format: "scene", bytes: size, checks }
     }
-    let loaded = try load_scene_file(root, rel, 1)
-    let checks: Vec<core.EvidenceCheck> = match loaded {
-        .Ok(scene) => scene_checks(scene.world)
-        .Err(e) => [structural(false, "scene", e.message)]
+    let (format, checks) = author.validate_project_json_asset(rel, json)
+    // The engine also ships locale tables with plural forms and explicit fallback metadata.
+    if kind == .Locale && !all_pass(checks) && (try i18n.StringTable.parse(json)).is_ok() {
+        checks = [structural(true, rel, "valid locale table")]
     }
-    AssetCheck { format: "scene", bytes: size, checks }
+    AssetCheck { format, bytes: size, checks }
 }
 
 priv fn assets_validate(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
@@ -4627,21 +4748,24 @@ priv fn assets_validate(st: EngineState, args: codemode.CodeValue) -> codemode.B
     let root = st.config.workspace_root
     let (rel, abs) = input_file(root, raw)?
     let bytes = read_file(abs, MAX_ASSET_BYTES) catch { e => fail path_error(e) }
-    let r = check_asset(root, rel, bytes)?
+    let manifest_budget = MAX_ASSET_BYTES - bytes.len()
+    let r = check_asset(root, rel, bytes, true, mut manifest_budget)?
     reply_of(codemode.obj([
         ("path", text(rel)), ("passed", .Bool(all_pass(r.checks))), ("format", text(r.format)), ("bytes", .Int(r.bytes.to_i64())), ("checks", check_values(r.checks))
     ]))
 }
 
-priv fn kind_of_asset(rel: str) -> assets.AssetKind {
-    let ext = std.text.lower(rel.split(".")[rel.split(".").len() - 1])
-    match ext {
-        "glb" | "gltf" => .Mesh
-        "png" | "hdr" => .Texture
-        "wav" => .AudioClip
-        "ttf" | "otf" => .Font
-        "json" => if rel.starts_with("locales/") { .LocaleTable } else { .ScenePartition }
-        _ => .RawBlob
+priv fn kind_of_asset(rel: str, format: str = "") -> assets.AssetKind {
+    if format == "scene" || format == "prefab" { return .ScenePartition }
+    match author.classify_project_asset_path(rel) {
+        .MeshGlb => .Mesh
+        .TexturePng | .HdrSky => .Texture
+        .AudioWav => .AudioClip
+        .Font => .Font
+        .Locale => .LocaleTable
+        .Scene2D | .Scene3D | .Prefab => .ScenePartition
+        .GameManifest | .Actions | .AssetsManifest | .VfxRecipe | .VfxLook | .VfxSet
+        | .ContentTable | .AudioBank | .UiDoc | .Scenario | .Mpak | .RawData => .RawBlob
     }
 }
 
@@ -4658,32 +4782,48 @@ priv fn assets_pack(mut st: EngineState, args: codemode.CodeValue) -> codemode.B
     if raw_paths.is_empty() || raw_paths.len() > 4096 { fail op_error("invalid_path", "paths must list 1 to 4096 files") }
     let root = st.config.workspace_root.clone()
     let (out_rel, out_abs) = output_path(st, out, "mpak")?
-    let inputs: Vec<(str, str)> = []
-    for raw in raw_paths {
+    let seen: Set<str> = []
+    let inputs: Vec<(str, Option<std.sys.FileId>)> = []
+    let builder = assets.MpakBuilder.new()
+    let total: u64 = 0
+    let manifest_budget: u64 = MAX_ASSET_BYTES
+    // Each input, including the graph itself, is checked and packed from the same bytes.
+    // A graph can include itself, or overlap other explicit inputs.
+    while !raw_paths.is_empty() {
+        let raw = raw_paths.pop() ?? break
+        if !seen.insert(raw.clone()) { continue }
+        if seen.len() > 4096 { fail op_error("invalid_path", "the expanded pack exceeds 4096 files") }
         let (rel, abs) = input_file(root, raw)?
         if check_disk_collision(abs, out_abs) { fail op_error("input_collision", "out ${quoted(out_rel)} is the input ${quoted(rel)}") }
-        for other in inputs {
-            if check_disk_collision(other.1, abs) { fail op_error("invalid_path", "${quoted(rel)} is listed twice") }
+        // input_file already resolved each name. Cache file identities so large graphs
+        // do not have to stat every pair of paths to catch hard links.
+        let info = std.sys.Fs.stat(abs) catch { e => fail op_error("asset_not_found", io_detail(e)) }
+        let id = info.file_id()
+        for (other, other_id) in inputs {
+            if std.text.eq_fold(other, abs) || (id.is_some() && id == other_id) {
+                fail op_error("invalid_path", "${quoted(rel)} aliases another input")
+            }
         }
-        inputs.push((rel, abs))
+        let bytes = read_file(abs, MAX_ASSET_BYTES - total) catch { e => fail path_error(e) }
+        total += bytes.len()
+        let cap = std.num.min(manifest_budget, MAX_ASSET_BYTES - total)
+        let checked = check_asset(root, rel, bytes, false, mut cap)?
+        manifest_budget = cap
+        for check in checked.checks {
+            if check.status == .Fail { fail op_error("invalid_path", "${quoted(rel)} failed validation: ${check.detail}") }
+        }
+        raw_paths.append_move(checked.dependencies)
+        inputs.push((move abs, id))
+        builder.add_asset(assets.asset_id_from_path(rel), kind_of_asset(rel, checked.format), 1, bytes) catch {
+            e => fail op_error("invalid_path", "${quoted(rel)} cannot be packed: $e")
+        }
     }
     refuse_output_link(st, out_rel)?
     if file_exists(out_abs) {
         let old = read_file(out_abs, MAX_ASSET_BYTES) catch { e => fail path_error(e) }
         if (try assets.MpakArchive.open(move old)) is .Err(_) { fail op_error("invalid_path", "${quoted(out_rel)} exists and is not a pack, so it is not overwritten") }
     }
-    inputs.sort_by({ a, b => a.0.cmp(b.0) })
-    let builder = assets.MpakBuilder.new()
-    let total: u64 = 0
-    for (rel, abs) in inputs {
-        let bytes = read_file(abs, MAX_ASSET_BYTES) catch { e => fail path_error(e) }
-        total += bytes.len()
-        if total > MAX_ASSET_BYTES { fail op_error("invalid_path", "the files total more than $MAX_ASSET_BYTES bytes") }
-        if (try check_asset(root, rel, bytes)) is .Ok(checked) && !all_pass(checked.checks) {
-            fail op_error("invalid_path", "${quoted(rel)} does not pass myaku.assets.validate")
-        }
-        builder.add_asset(assets.asset_id_from_path(rel), kind_of_asset(rel), 1, bytes) catch { e => fail op_error("invalid_path", "${quoted(rel)} cannot be packed: $e") }
-    }
+    // MpakBuilder sorts by asset ID, independent of caller or graph order.
     let pack = builder.build() catch { e => fail op_error("invalid_path", "the pack could not be built: $e") }
     let copy = pack.clone()
     let archive = assets.MpakArchive.open(move copy) catch { e => fail op_error("invalid_path", "the pack does not read back: $e") }
@@ -4868,9 +5008,9 @@ priv fn undo_reload(st: EngineState, backup: ReloadBackup, cause: str) needs { s
     fail error
 }
 
-/// Copies the plain files of the workspace to `stage`. Links are left out, so nothing in the copy
-/// leads back to the original.
-priv fn stage_workspace(root: str, stage: str) needs { std.sys.Fs } fails { ArtifactError } {
+/// Copy plain files into an isolated workspace. Native builds reject links
+/// instead of silently dropping dependencies from their source snapshot.
+priv fn stage_workspace(root: str, stage: str, strict: bool = false) needs { std.sys.Fs } fails { ArtifactError } {
     let pending: Vec<str> = [""]
     let files: u64 = 0
     let bytes: u64 = 0
@@ -4879,6 +5019,9 @@ priv fn stage_workspace(root: str, stage: str) needs { std.sys.Fs } fails { Arti
         let entries = std.sys.Fs.list("$root$dir") catch { e => fail artifact_io(e) }
         for entry in entries {
             let at = "$dir/${entry.name}"
+            if strict && entry.kind != .Dir && entry.kind != .File {
+                fail .PathViolation { detail: "symlink or special file refused at $at" }
+            }
             if entry.kind == .Dir {
                 if entry.name.starts_with(".") || (dir.is_empty() && has_name(UNSTAGED_DIRS, entry.name)) { continue }
                 std.sys.Fs.create_dir("$stage$at") catch { e => fail artifact_io(e) }
@@ -4891,7 +5034,12 @@ priv fn stage_workspace(root: str, stage: str) needs { std.sys.Fs } fails { Arti
             if files > MAX_STAGED_FILES || bytes > MAX_STAGED_BYTES {
                 fail .Io { detail: "the workspace is above $MAX_STAGED_FILES files or $MAX_STAGED_BYTES bytes, too large to copy for a dry run" }
             }
-            let _ = std.sys.Fs.copy_file("$root$at", "$stage$at") catch { e => fail artifact_io(e) }
+            if strict {
+                let data = read_file("$root$at", info.len)?
+                std.sys.Fs.write("$stage$at", data) catch { e => fail artifact_io(e) }
+            } else {
+                let _ = std.sys.Fs.copy_file("$root$at", "$stage$at") catch { e => fail artifact_io(e) }
+            }
         }
     }
 }
@@ -5010,12 +5158,13 @@ priv fn reload_module(mut st: EngineState, req: codemode.BloodReloadRequest) -> 
 priv fn run_op(mut st: EngineState, op: str, args: codemode.CodeValue) -> codemode.BridgeReply
     needs { std.sys.Fs, RenderPort, ArtifactAccess, StudioPort, VfxGridPort } fails { codemode.BridgeError } {
     match op {
-        "myaku.qa.playtest.soak" => qa_soak(args)?
-        "myaku.qa.playtest.fuzz" => qa_campaign(args, false)?
-        "myaku.qa.playtest.shrink" => qa_campaign(args, true)?
-        "myaku.qa.feel.frame_data" => qa_frame_data(args)?
-        "myaku.qa.feel.telegraph" => qa_telegraph(args)?
-        "myaku.qa.feel.ab_replay" => qa_ab_replay(args)?
+        "myaku.qa.playtest.soak" => qa_soak(st, args)?
+        "myaku.project.apply" | "myaku.project.run" => fail op_error("process_unavailable", "project ops require an engine host with std.sys.Process")
+        "myaku.qa.playtest.fuzz" => qa_campaign(st, args, false)?
+        "myaku.qa.playtest.shrink" => qa_campaign(st, args, true)?
+        "myaku.qa.feel.frame_data" => qa_frame_data(st, args)?
+        "myaku.qa.feel.telegraph" => qa_telegraph(st, args)?
+        "myaku.qa.feel.ab_replay" => qa_ab_replay(st, args)?
         "myaku.scene.load" => scene_load(mut st, args)?
         "myaku.scene.entities" => scene_entities(st)?
         "myaku.scene.inspect" => scene_inspect(st, args)?
@@ -5053,7 +5202,7 @@ priv fn run_op(mut st: EngineState, op: str, args: codemode.CodeValue) -> codemo
         }
         "myaku.sim.hash" => {
             require_world(st)?
-            reply_of(hash_string(engine_hash(st)))
+            reply_of(hash_string(sim_hash(st)))
         }
         "myaku.sim.replay" => sim_replay(mut st, args)?
         "myaku.sim.compare" => sim_compare(st, args)?
@@ -5079,7 +5228,13 @@ priv fn run_op(mut st: EngineState, op: str, args: codemode.CodeValue) -> codemo
         | "myaku.vfx.remove" | "myaku.vfx.preview" | "myaku.vfx.scrub" | "myaku.vfx.emit"
         | "myaku.vfx.patch" | "myaku.vfx.save" | "myaku.vfx.inspect" | "myaku.vfx.audit"
         | "myaku.vfx.sweep" | "myaku.vfx.contact_sheet" | "myaku.vfx.compare_ab"
-        | "myaku.studio.vfx" => vfx_op_dispatch(mut st, op, args)?
+        | "myaku.studio.vfx" => {
+            let reply = vfx_op_dispatch(mut st, op, args)?
+            if reply.mutated && (op == "myaku.vfx.patch" || op == "myaku.vfx.save") {
+                st.vfx_docs_mutated = true
+            }
+            reply
+        }
         "myaku.render.shot" => render_shot_op(st, args)?
         "myaku.render.contact_sheet" => render_contact_sheet_op(st, args)?
         "myaku.render.compare_lighting" => render_compare_lighting_op(st, args)?
@@ -5132,15 +5287,28 @@ priv fn catalog_evidence(st: EngineState, op: str) -> core.EvidenceLevel fails {
     fail hinted_error("unknown_op", "no operation is called ${quoted(op)}", "Find one with the search tool.")
 }
 
+priv fn evidence_rank(level: core.EvidenceLevel) -> u8 {
+    match level {
+        .Structural => 0
+        .Observed => 1
+        .Causal => 2
+    }
+}
+
+priv fn cap_evidence(runtime: core.EvidenceLevel, ceiling: core.EvidenceLevel) -> core.EvidenceLevel {
+    if evidence_rank(runtime) > evidence_rank(ceiling) { ceiling } else { runtime }
+}
+
 priv fn engine_invoke(mut st: EngineState, op: str, args: codemode.CodeValue) -> codemode.BridgeReply
     needs { std.sys.Fs, RenderPort, ArtifactAccess, StudioPort, VfxGridPort } fails { codemode.BridgeError } {
     let level = catalog_evidence(st, op)?
-    if op != "myaku.scene.load" && !op.starts_with("myaku.qa.") { ensure_default_scene(mut st) catch { e => fail explained(st, op, e) } }
-    let reply = run_op(mut st, op, args) catch { e => fail explained(st, op, e) }
-    // These operations determine evidence from the actual capture(s) at runtime.
-    if op != "myaku.vfx.compare_ab" && op != "myaku.vfx.inspect" && !op.starts_with("myaku.qa.") {
-        reply.evidence_level = level
+    if op.starts_with("myaku.qa.") {
+        try_default_scene(mut st)
+    } else if op != "myaku.scene.load" {
+        ensure_default_scene(mut st) catch { e => fail explained(st, op, e) }
     }
+    let reply = run_op(mut st, op, args) catch { e => fail explained(st, op, e) }
+    reply.evidence_level = cap_evidence(reply.evidence_level, level)
     reply
 }
 
@@ -5148,7 +5316,16 @@ priv fn engine_invoke(mut st: EngineState, op: str, args: codemode.CodeValue) ->
 /// Studio is attached, so operations on a model fail with `studio_unavailable`.
 pub layer MyakuEngineHost(session: view EngineSession): codemode.EngineBridge needs { std.sys.Fs, std.sys.Process, RenderPort, ArtifactAccess } {
     fn invoke(op: str, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
-        let r = session.state.with_mutex { mut st => provide { NoStudio, NoVfxGrid } { try engine_invoke(mut st, op, args) } }
+        let r = session.state.with_mutex { mut st =>
+            provide { NoStudio, NoVfxGrid } {
+                try {
+                    match project_op_dispatch(mut st, op, args)? {
+                        .Some(reply) => move reply
+                        .None => engine_invoke(mut st, op, args)?
+                    }
+                }
+            }
+        }
         r?
     }
 
@@ -5164,7 +5341,7 @@ pub layer MyakuEngineHost(session: view EngineSession): codemode.EngineBridge ne
         r?
     }
 
-    fn state_hash() -> u64 fails { codemode.BridgeError } { session.state.with_mutex { mut st => engine_hash(st) } }
+    fn state_hash() -> u64 fails { codemode.BridgeError } { session.state.with_mutex { mut st => editor_hash(st) } }
 
     fn revision() -> u64 {
         session.state.with_mutex { mut st =>
@@ -5182,7 +5359,16 @@ pub layer MyakuEngineHost(session: view EngineSession): codemode.EngineBridge ne
 /// The same engine with a Studio front end behind it.
 pub layer StudioEngineHost(session: view EngineSession): codemode.EngineBridge needs { std.sys.Fs, std.sys.Process, RenderPort, ArtifactAccess, StudioPort } {
     fn invoke(op: str, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
-        let r = session.state.with_mutex { mut st => provide { NoVfxGrid } { try engine_invoke(mut st, op, args) } }
+        let r = session.state.with_mutex { mut st =>
+            provide { NoVfxGrid } {
+                try {
+                    match project_op_dispatch(mut st, op, args)? {
+                        .Some(reply) => move reply
+                        .None => engine_invoke(mut st, op, args)?
+                    }
+                }
+            }
+        }
         r?
     }
 
@@ -5198,7 +5384,7 @@ pub layer StudioEngineHost(session: view EngineSession): codemode.EngineBridge n
         r?
     }
 
-    fn state_hash() -> u64 fails { codemode.BridgeError } { session.state.with_mutex { mut st => engine_hash(st) } }
+    fn state_hash() -> u64 fails { codemode.BridgeError } { session.state.with_mutex { mut st => editor_hash(st) } }
 
     fn revision() -> u64 {
         session.state.with_mutex { mut st =>
