@@ -83,6 +83,7 @@ for (const { id, title } of GAMES) {
   const other = play(engine, id, 8, TICKS)
   const { hud, path, cues, particles } = first
   expect(hud.game_id === id && hud.title === title, `${title}: wrong HUD`)
+  expect(hud.tick_rate === FIXED_TICK_HZ, `${title}: wrong tick rate`)
   expect(path > 5, `${title}: the hero barely moved (${path.toFixed(2)} m)`)
   expect(hud.score > 0, `${title}: scored nothing in ${TICKS} ticks`)
   expect(cues !== 0, `${title}: raised no sound cues`)
@@ -120,6 +121,7 @@ for (const path of scenePaths) {
   const solid = authored.entities.filter((entity) => !entity.visual_only).length
   const start = engine.hud()
   expect(start.game_id === SCENE_GAME_ID && start.title === authored.name, `${path}: wrong HUD`)
+  expect(start.tick_rate === authored.tick_rate, `${path}: wrong tick rate`)
   expect(start.body_count === solid, `${path}: ${start.body_count} bodies for ${solid} solid entities`)
   expect(engine.bodies().count === authored.entities.length, `${path}: not every entity is drawn`)
 
@@ -135,7 +137,7 @@ for (const path of scenePaths) {
   if (loose) {
     for (let i = 0; i < 90; i++) {
       engine.setInput({ pointerX: loose.x, pointerY: loose.y + i * 0.02, pointerDown: true })
-      engine.step(1 / 60)
+      engine.step(1 / start.tick_rate)
     }
     const at = loose.index * BODY_STRIDE
     const { data } = engine.bodies()
@@ -144,7 +146,7 @@ for (const path of scenePaths) {
   }
   checkFrame(engine, engine.hud())
   engine.setInput({ buttons: BUTTON.RESET })
-  engine.step(1 / 60)
+  engine.step(1 / start.tick_rate)
   engine.setInput({})
   expect(engine.hud().tick === 0 && engine.hud().state_hash === start.state_hash, `${path}: reset did not restore the scene`)
   console.log(`scene      ${authored.name}: ${authored.entities.length} entities, ${solid} bodies, ${authored.springs.length} springs, grab and reset work`)

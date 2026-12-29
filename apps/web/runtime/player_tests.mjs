@@ -5,96 +5,10 @@ import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
 import { createMyakuWebPlayer, FIXED_TICK_MS } from "./myaku-web-player.mjs"
 import { createMyakuWeb3DPlayer } from "../../web3d/runtime/myaku-web3d-player.mjs"
+import { makeCanvas, makeEmitter } from "./test_canvas.mjs"
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
-
-function makeEmitter() {
-  const listeners = new Map()
-  return {
-    addEventListener(type, handler) {
-      if (!listeners.has(type)) listeners.set(type, new Set())
-      listeners.get(type).add(handler)
-    },
-    removeEventListener(type, handler) {
-      listeners.get(type)?.delete(handler)
-    },
-    emit(type, event = {}) {
-      for (const handler of [...(listeners.get(type) ?? [])]) handler(event)
-    },
-    listenerCount() {
-      let total = 0
-      for (const set of listeners.values()) total += set.size
-      return total
-    },
-  }
-}
-
-function makeStub2DContext() {
-  const gradient = { addColorStop() {} }
-  const noop = () => {}
-  return new Proxy({}, {
-    get(_target, prop) {
-      if (prop === "createLinearGradient" || prop === "createRadialGradient") return () => gradient
-      if (prop === "measureText") return () => ({ width: 20 })
-      if (prop === "getImageData") return () => ({ data: new Uint8ClampedArray(4) })
-      return noop
-    },
-    set() {
-      return true
-    },
-  })
-}
-
-function makeStubWebGL2Context() {
-  const noop = () => {}
-  const constants = { ACTIVE_UNIFORMS: 0x8b86, LINK_STATUS: 0x8b82, COMPILE_STATUS: 0x8b81 }
-  return new Proxy(constants, {
-    get(target, prop) {
-      if (prop in target) return target[prop]
-      if (prop === "getProgramParameter") return (_program, pname) => (pname === constants.ACTIVE_UNIFORMS ? 0 : true)
-      if (prop === "getShaderParameter") return () => true
-      if (prop === "getProgramInfoLog" || prop === "getShaderInfoLog") return () => ""
-      if (prop === "getAttribLocation") return () => 0
-      if (prop === "getUniformLocation") return () => ({})
-      if (prop === "checkFramebufferStatus") return () => 0x8cd5
-      if (prop === "createProgram" || prop === "createShader" || prop === "createBuffer" ||
-          prop === "createTexture" || prop === "createFramebuffer" || prop === "createVertexArray" ||
-          prop === "createRenderbuffer") return () => ({})
-      return noop
-    },
-    set() {
-      return true
-    },
-  })
-}
-
-function makeCanvas(kind) {
-  const emitter = makeEmitter()
-  const captures = []
-  const ctx2d = makeStub2DContext()
-  const gl2 = makeStubWebGL2Context()
-  return {
-    ...emitter,
-    width: 640,
-    height: 360,
-    clientWidth: 640,
-    clientHeight: 360,
-    style: {},
-    captures,
-    setPointerCapture(id) {
-      captures.push(id)
-    },
-    getBoundingClientRect() {
-      return { left: 0, top: 0, width: 640, height: 360 }
-    },
-    getContext(type) {
-      if (kind === "2d" && type === "2d") return ctx2d
-      if (kind === "3d" && type === "webgl2") return gl2
-      return null
-    },
-  }
-}
 
 function makeStubWasm(kind, options = {}) {
   const memory = new WebAssembly.Memory({ initial: 4 })
@@ -110,6 +24,7 @@ function makeStubWasm(kind, options = {}) {
     follow: Boolean(options.follow),
     lastError: "",
     sceneCalls: [],
+    stepCalls: [],
     alphaCalls: [],
     hudReadsWithAlpha: [],
     throwOnStep: Boolean(options.throwOnStep),
@@ -187,6 +102,7 @@ function makeStubWasm(kind, options = {}) {
           sweeping: false,
           peak_impulse: 0,
         }
+    base.tick_rate = state.tickRate
     return state.hudOverrides ? { ...base, ...state.hudOverrides } : base
   }
   const loadArcadeOrGame = (id) => {
@@ -194,6 +110,7 @@ function makeStubWasm(kind, options = {}) {
       state.lastError = "unknown game"
       return -1
     }
+    state.tickRate = undefined
     state.gameId = id
     state.title = kind === "2d"
       ? ["PULSE PINBALL", "SHRINE RUNNER", "GRAVITY BREAKER"][id]
@@ -211,11 +128,14 @@ function makeStubWasm(kind, options = {}) {
       return -3
     }
     state.gameId = 3
-    state.title = JSON.parse(text).name ?? "SCENE"
+    const scene = JSON.parse(text)
+    state.tickRate = scene.tick_rate
+    state.title = scene.name ?? "SCENE"
     state.lastError = ""
     return 0
   }
-  const step = () => {
+  const step = (dt) => {
+    state.stepCalls.push(dt)
     if (state.throwOnStep) {
       state.throwOnStep = false
       throw new Error("wasm trap")
@@ -274,8 +194,14 @@ globalThis.document = {
   createElement: () => makeCanvas("2d"),
 }
 globalThis.Element = class Element {}
-globalThis.requestAnimationFrame = () => 1
-globalThis.cancelAnimationFrame = () => {}
+const pendingFrames = new Map()
+let nextFrame = 0
+globalThis.requestAnimationFrame = (callback) => {
+  const id = nextFrame++
+  pendingFrames.set(id, callback)
+  return id
+}
+globalThis.cancelAnimationFrame = (id) => pendingFrames.delete(id)
 
 async function withStubbedWasm(stubs, fn) {
   let index = 0
@@ -301,6 +227,51 @@ async function test(name, fn) {
 }
 
 try {
+  for (const [kind, createPlayer] of [["2d", createMyakuWebPlayer], ["3d", createMyakuWeb3DPlayer]]) {
+    await test(`${kind} failed startup cancels early play and prevents restart`, async () => {
+      await withStubbedWasm([makeStubWasm(kind)], async () => {
+        const player = createPlayer(makeCanvas(kind), {
+          wasmUrl: new ArrayBuffer(8), sceneJson: "bad", autoStart: false, onError() {},
+        })
+        player.play()
+        assert.equal(pendingFrames.size, 1)
+        await assert.rejects(player.ready, /rejected scene/)
+        assert.equal(player.running, false)
+        assert.equal(player.destroyed, true)
+        assert.equal(pendingFrames.size, 0)
+        player.play()
+        assert.equal(pendingFrames.size, 0)
+      })
+    })
+
+    await test(`${kind} 30 Hz scene interpolates in quarters on a 120 Hz display`, async () => {
+      const stub = makeStubWasm(kind)
+      await withStubbedWasm([stub], async () => {
+        const player = createPlayer(makeCanvas(kind), { wasmUrl: new ArrayBuffer(8), autoStart: false })
+        await player.ready
+        player.frame(1 / 120) // Leave half a default tick behind before switching.
+        player.loadScene({ tick_rate: 30 })
+        for (let frame = 0; frame <= 8; frame++) {
+          player.frame(frame === 0 ? 0 : 1 / 120)
+          const alpha = stub.state.alphaCalls.at(-2)
+          assert.ok(Math.abs(alpha - (frame % 4) / 4) < 1e-6, `frame ${frame}: alpha ${alpha}`)
+          assert.equal(stub.state.stepCalls.length, Math.floor(frame / 4))
+        }
+        assert.deepEqual(stub.state.stepCalls, [1 / 30, 1 / 30])
+        player.loadScene({ tick_rate: 240 })
+        player.frame(1 / 120)
+        assert.deepEqual(stub.state.stepCalls.slice(2), [1 / 240, 1 / 240])
+        for (const tick_rate of [undefined, 0, 29, 60.5, 241, "120"]) {
+          player.loadScene({ tick_rate })
+          stub.state.stepCalls.length = 0
+          player.frame(1 / 60)
+          assert.deepEqual(stub.state.stepCalls, [1 / 60])
+        }
+        player.destroy()
+      })
+    })
+  }
+
   // --- 2D player tests ---
   await test("2D S4-B09 + S4-B34: failed scene load clears engine and cleans listeners", async () => {
     const stub = makeStubWasm("2d")
