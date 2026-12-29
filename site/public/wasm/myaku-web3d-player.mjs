@@ -42,7 +42,6 @@ export const FIXED_TICK_HZ = 60
 export const FIXED_TICK_MS = 1000 / FIXED_TICK_HZ
 export const MAX_FRAME_DELTA_MS = 100
 
-const FIXED_TICK_DT = 1 / FIXED_TICK_HZ
 const FIXED_TICK_EPS_MS = 1e-6
 const HUD_BYTES = 4096
 const SFX_SECONDS = 1.8
@@ -168,6 +167,11 @@ export class Myaku3DEngine {
   /** Advances `dt` seconds and returns the sound cue bitmask. */
   step(dt) {
     return this.wasm.myaku_web3d_step(dt) >>> 0
+  }
+
+  /** Overrides snapshot interpolation (0..1); negative or non-finite restores the tick clock. */
+  setAlpha(alpha) {
+    this.wasm.myaku_web3d_set_alpha?.(alpha)
   }
 
   bodies() {
@@ -1524,7 +1528,7 @@ class OrbitCamera {
 
   /** Takes the game's own framing, at once. */
   frameUp(hud) {
-    this.yaw = this.goalYaw = this.homeYaw = hud.cam_yaw
+    this.yaw = this.steeringYaw = this.goalYaw = this.homeYaw = hud.cam_yaw
     this.pitch = this.goalPitch = hud.cam_pitch
     this.target = [hud.cam_x, hud.cam_y, hud.cam_z]
     this.zoom = this.goalZoom = 1
@@ -1545,11 +1549,8 @@ class OrbitCamera {
 
   update(hud, dt, { sway, aspect, calm }) {
     this.time += dt
-    this.sinceDrag += dt
     const goal = [hud.cam_x, hud.cam_y, hud.cam_z]
-    if (hud.follow) {
-      this.trail(goal, dt)
-    } else if (sway && !calm) {
+    if (!hud.follow && sway && !calm) {
       this.goalYaw = this.homeYaw + Math.sin(this.time * 0.17) * 0.62
     }
     this.yaw = mix(this.yaw, this.goalYaw, ease(14, dt))
@@ -1572,10 +1573,12 @@ class OrbitCamera {
     return this.view
   }
 
-  /** Swings round behind the way the marble is going, unless someone just looked around. */
-  trail(goal, dt) {
-    if (this.last && dt > 0 && this.sinceDrag > 1.6) {
-      const [vx, vz] = [(goal[0] - this.last[0]) / dt, (goal[2] - this.last[2]) / dt]
+  /** Only tick snapshots steer the marble. The display smooths its own yaw toward the same goal. */
+  trail(hud, dt) {
+    this.sinceDrag += dt
+    if (this.last && this.sinceDrag > 1.6) {
+      const vx = (hud.cam_x - this.last.cam_x) / dt
+      const vz = (hud.cam_z - this.last.cam_z) / dt
       const speed = Math.hypot(vx, vz)
       if (speed > 0.8 && speed < 20) {
         const off = ((Math.atan2(-vx, -vz) - this.goalYaw + Math.PI * 3) % TAU + TAU) % TAU - Math.PI
@@ -1583,7 +1586,8 @@ class OrbitCamera {
         if (Math.abs(off) < 2.2) this.goalYaw += off * ease(clamp(speed * 0.35, 0, 1.3), dt)
       }
     }
-    if (dt > 0) this.last = goal
+    this.last = hud
+    this.steeringYaw = mix(this.steeringYaw, this.goalYaw, ease(14, dt))
   }
 }
 
@@ -1698,15 +1702,25 @@ export function createMyakuWeb3DPlayer(canvas, options = {}) {
   return new MyakuWeb3DPlayer(canvas, options)
 }
 
+function definedOptions(options) {
+  const out = {}
+  if (!options) return out
+  for (const [key, value] of Object.entries(options)) {
+    if (value !== undefined) out[key] = value
+  }
+  return out
+}
+
 export class MyakuWeb3DPlayer {
   constructor(canvas, options) {
+    const given = definedOptions(options)
     this.canvas = canvas
     this.options = {
       wasmUrl: "myaku_web3d.wasm", gameId: 0, sceneJson: null, seed: 1, lighting: LIGHTING.DAY,
       autoAudio: true, attractMode: false, wakeOnInput: true, keyboard: "auto", pointer: true,
       autoStart: true, autoResize: true, maxPixelRatio: 2, adaptive: true,
       onHudUpdate: null, onFrame: null, onAttractChange: null, onError: (error) => console.error(error),
-      ...options,
+      ...given,
     }
     this.speaker = new Speaker()
     this.camera = new OrbitCamera()
@@ -1725,7 +1739,7 @@ export class MyakuWeb3DPlayer {
     this.engaged = false
     this.scale = 1
     this.slow = 0
-    this.source = this.options.sceneJson ? { scene: this.options.sceneJson } : { gameId: this.options.gameId }
+    this.source = this.options.sceneJson != null ? { scene: this.options.sceneJson } : { gameId: this.options.gameId }
     this.accumulatorMs = 0
     this.recoveries = 0
     this.cleanup = []
@@ -1739,21 +1753,27 @@ export class MyakuWeb3DPlayer {
   }
 
   async start() {
-    this.renderer = new Renderer3D(this.canvas)
-    this.listen()
-    const engine = await loadMyaku3DEngine(this.options.wasmUrl)
-    if (this.destroyed) return this
-    this.engine = engine
-    this.load()
-    if (this.options.autoStart) this.play()
-    else this.frame(0)
-    return this
+    try {
+      this.renderer = new Renderer3D(this.canvas)
+      this.listen()
+      const engine = await loadMyaku3DEngine(this.options.wasmUrl)
+      if (this.destroyed) return this
+      this.engine = engine
+      this.load()
+      if (this.options.autoStart) this.play()
+      else this.frame(0)
+      return this
+    } catch (error) {
+      this.destroy()
+      this.renderer = null
+      throw error
+    }
   }
 
   // --- Loading -------------------------------------------------------------------------------
 
   load() {
-    if (this.source.scene) this.engine.loadScene(this.source.scene)
+    if (this.source.scene != null) this.engine.loadScene(this.source.scene)
     else this.engine.loadGame(this.source.gameId, this.options.seed)
     this.hud = this.engine.hud()
     this.accumulatorMs = 0
@@ -1762,7 +1782,16 @@ export class MyakuWeb3DPlayer {
     this.camera.frameUp(this.hud)
     if (this.hud.lighting && this.hud.lighting !== this.lighting) this.act(LIGHTING_ACTIONS[this.lighting])
     this.dressCanvas()
-    this.options.onHudUpdate?.(this.hud)
+    this.notify(this.options.onHudUpdate, this.hud)
+  }
+
+  notify(callback, value) {
+    if (!callback) return
+    try {
+      callback(value)
+    } catch (error) {
+      this.options.onError(error)
+    }
   }
 
   /** Switches game. Throws on an unknown id and keeps the current one. */
@@ -1818,7 +1847,8 @@ export class MyakuWeb3DPlayer {
 
   pause() {
     this.running = false
-    if (this.request) cancelAnimationFrame(this.request)
+    if (this.request != null) cancelAnimationFrame(this.request)
+    this.request = null
   }
 
   loop(now) {
@@ -1856,32 +1886,53 @@ export class MyakuWeb3DPlayer {
     const { engine, canvas, renderer, camera } = this
     const frameMs = Number.isFinite(dt) ? clamp(dt * 1000, 0, MAX_FRAME_DELTA_MS) : 0
     const clampedDt = frameMs / 1000
+    const rate = this.hud.tick_rate
+    const tickRate = Number.isInteger(rate) && rate >= 30 && rate <= 240 ? rate : FIXED_TICK_HZ
+    const fixedTickMs = 1000 / tickRate
+    const fixedTickDt = 1 / tickRate
     this.accumulatorMs += frameMs
     let steps = 0
     let cues = 0
-    while (this.accumulatorMs + FIXED_TICK_EPS_MS >= FIXED_TICK_MS) {
-      this.accumulatorMs -= FIXED_TICK_MS
+    let hud = this.hud
+    while (this.accumulatorMs + FIXED_TICK_EPS_MS >= fixedTickMs) {
+      this.accumulatorMs -= fixedTickMs
       const buttons = this.attract ? BUTTON_3D.AUTOPILOT : this.keys | this.virtual.buttons
-      const held = { moveX: this.virtual.moveX, moveY: this.virtual.moveY, buttons, yaw: camera.yaw }
+      const held = { moveX: this.virtual.moveX, moveY: this.virtual.moveY, buttons, yaw: camera.steeringYaw }
       engine.setInput(held)
       for (const { action, ray } of this.actions) engine.setInput({ ...held, action, ray })
       this.actions = []
-      cues |= engine.step(FIXED_TICK_DT)
+      cues |= engine.step(fixedTickDt)
+      if (hud.follow) {
+        hud = engine.hud()
+        camera.trail(hud, fixedTickDt)
+      }
       steps += 1
     }
     if (steps > 0) {
       if (!this.attract) this.speaker.play(cues)
-      const hud = engine.hud()
+      if (!hud.follow) hud = engine.hud()
       const changed = hudChanged(this.hud, hud)
       this.hud = hud
       if (hud.lighting) this.lighting = hud.lighting
-      if (changed) this.options.onHudUpdate?.(hud)
+      if (changed) this.notify(this.options.onHudUpdate, hud)
     }
-    if (!this.hud.follow) this.steerCamera(clampedDt)
-    const view = camera.update(this.hud, clampedDt, { sway: this.attract, aspect: canvas.width / canvas.height, calm: this.calm })
-    // Read particles last: growing the memory would detach an earlier view.
-    renderer.frame({ hud: this.hud, bodies: engine.bodies(), particles: engine.particles() }, view, this.lighting, clampedDt)
-    this.options.onFrame?.(this)
+    const alpha = clamp(this.accumulatorMs / fixedTickMs, 0, 1)
+    engine.setAlpha?.(alpha)
+    let renderHud = this.hud
+    let bodies
+    let particles
+    try {
+      if (this.hud.follow) renderHud = engine.hud()
+      // Read particles last: growing the memory would detach an earlier view.
+      bodies = engine.bodies()
+      particles = engine.particles()
+    } finally {
+      engine.setAlpha?.(-1)
+    }
+    if (!renderHud.follow) this.steerCamera(clampedDt)
+    const view = camera.update(renderHud, clampedDt, { sway: this.attract, aspect: canvas.width / canvas.height, calm: this.calm })
+    renderer.frame({ hud: renderHud, bodies, particles }, view, this.lighting, clampedDt)
+    this.notify(this.options.onFrame, this)
   }
 
   /** Where nothing rolls, the movement keys turn the camera. */
@@ -2022,7 +2073,7 @@ export class MyakuWeb3DPlayer {
     this.on(canvas, "pointerdown", (event) => {
       if (event.button !== 0 && event.pointerType === "mouse") return
       const at = this.place(event)
-      if (!this.attract) canvas.setPointerCapture(event.pointerId)
+      canvas.setPointerCapture(event.pointerId)
       this.pointers.set(event.pointerId, { ...at, startX: at.x, startY: at.y, dragged: this.pointers.size > 0 })
       if (this.pointers.size > 1) for (const p of this.pointers.values()) p.dragged = true
     })
@@ -2074,12 +2125,16 @@ export class MyakuWeb3DPlayer {
     this.speaker.muted = muted
   }
 
+  detachListeners() {
+    this.cleanup.forEach((undo) => undo())
+    this.cleanup = []
+  }
+
   destroy() {
     if (this.destroyed) return
     this.destroyed = true
     this.pause()
-    this.cleanup.forEach((undo) => undo())
-    this.cleanup = []
+    this.detachListeners()
     this.speaker.close()
     this.renderer?.destroy()
     this.engine = null

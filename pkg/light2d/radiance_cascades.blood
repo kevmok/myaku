@@ -40,6 +40,10 @@ priv const NEAR_WALL: f32 = 1.5
 priv const TIE: f32 = 0.00390625
 priv const PARALLEL: f32 = 0.000001
 priv const DIAGONAL: f32 = 0.70710677
+priv const MAX_SOLVER_TOP_DIRS: u64 = 65536
+// Bound the RGBA store as well as the direction tables, including on wide, shallow grids.
+priv const MAX_SOLVER_ENTRIES: u64 = 48 * 1024 * 1024
+priv const MAX_SOLVER_PIXELS: u64 = 8_388_608
 
 @derive(Copy, Eq, Show)
 pub struct CascadeConfig {
@@ -49,13 +53,13 @@ pub struct CascadeConfig {
     pub base_probe_spacing: u32 = 2
     /// Cascade-0 rays per probe (at least 1); each cascade has 4× more.
     pub base_ray_count: u32 = 4
-    /// Diffuse bounces `K` after the emission pass.
+    /// Diffuse bounces `K` after the emission pass (at most 8).
     pub bounces: u32 = 2
     /// Anchor probes to the world origin (true) or to the window's top-left texel (false).
     pub world_snap_px: bool = true
     /// Cascade-0 interval length `L0` in lpx.
     pub base_interval: f32 = 4.0
-    /// Sphere-tracing step cap per traced segment.
+    /// Sphere-tracing step cap per traced segment (1–8192).
     pub max_trace_steps: u32 = 128
     /// Radiance of whatever lies beyond the top cascade (open sky); black by default.
     pub sky_r: f32 = 0.0
@@ -129,21 +133,30 @@ priv fn probe_cap(size: u32, s: i64) -> u32 {
     ((size.to_i64() - 1) / s + 4).to_u32()
 }
 
+priv fn sanitize_solve_inputs(mut cfg: CascadeConfig) {
+    cfg.bounces = std.num.min(cfg.bounces, 8)
+    cfg.max_trace_steps = std.num.clamp(cfg.max_trace_steps, 1, 8192)
+    cfg.sky_r = colour(cfg.sky_r)
+    cfg.sky_g = colour(cfg.sky_g)
+    cfg.sky_b = colour(cfg.sky_b)
+}
+
 priv fn CascadeConfig.sanitized(config: CascadeConfig) -> CascadeConfig {
     let cfg = config
     cfg.num_cascades = std.num.clamp(config.num_cascades, 1, 8)
     cfg.base_ray_count = std.num.max(config.base_ray_count, 1)
-    cfg.base_probe_spacing = even_spacing(config.base_probe_spacing).to_u32()
-    cfg.max_trace_steps = std.num.max(config.max_trace_steps, 1)
+    cfg.base_probe_spacing = std.num.min(even_spacing(config.base_probe_spacing), std.u32.MAX.to_i64() - 1).to_u32()
+    sanitize_solve_inputs(mut cfg)
     if !(cfg.base_interval > 0.0) || !std.f32.is_finite(cfg.base_interval) {
         cfg.base_interval = 1.0
     }
+    cfg.base_interval = std.num.min(cfg.base_interval, 1.0e30)
     cfg
 }
 
 /// Every level's shape over a `w × h` window, for a sanitized `cfg`. A ray count that overflows
 /// saturates, so callers can still measure the level and refuse it.
-priv fn cascade_levels(w: u32, h: u32, cfg: CascadeConfig) -> Vec<CascadeLevel> {
+priv fn cascade_levels(w: u32, h: u32, cfg: CascadeConfig) -> (Vec<CascadeLevel>, u64) {
     let levels: Vec<CascadeLevel> = Vec.with_capacity(cfg.num_cascades.to_u64())
     let offset: u64 = 0
     let dir_offset: u64 = 0
@@ -156,10 +169,10 @@ priv fn cascade_levels(w: u32, h: u32, cfg: CascadeConfig) -> Vec<CascadeLevel> 
         let cap_w = probe_cap(w, spacing)
         let cap_h = probe_cap(h, spacing)
         levels.push(CascadeLevel { spacing, dirs, t_min, t_max, k0x: 0, k0y: 0, grid_w: cap_w, grid_h: cap_h, cap_w, cap_h, offset, dir_offset: saturated_u32(dir_offset) })
-        offset += cap_w.to_u64() * cap_h.to_u64() * dirs.to_u64()
+        offset = std.u64.saturating_add(offset, std.u64.saturating_mul(cap_w.to_u64() * cap_h.to_u64(), dirs.to_u64()))
         dir_offset += dirs.to_u64()
     }
-    levels
+    (levels, offset)
 }
 
 priv fn saturated_u32(v: u64) -> u32 {
@@ -207,12 +220,13 @@ priv struct WindowPlacement {
     anchor_y: i64 = 0
 }
 
-/// Sanitizes `config` and the size exactly as `RadianceCascades2D.new` does.
+/// Keeps oversized ray counts visible so GPU callers can refuse the plan before allocation.
 pub fn CascadePlan2D.new(width: u32, height: u32, config: CascadeConfig) -> CascadePlan2D {
     let w = std.num.max(width, 1)
     let h = std.num.max(height, 1)
     let cfg = config.sanitized()
-    CascadePlan2D { config: cfg, width: w, height: h, levels: cascade_levels(w, h, cfg), window: WindowPlacement {} }
+    let (levels, _) = cascade_levels(w, h, cfg)
+    CascadePlan2D { config: cfg, width: w, height: h, levels, window: WindowPlacement {} }
 }
 
 pub fn CascadePlan2D.cascade_count(p: CascadePlan2D) -> u32 {
@@ -224,27 +238,56 @@ pub fn CascadePlan2D.level(p: CascadePlan2D, i: u32) -> Option<CascadeLevel> {
     p.levels.get_cloned(i.to_u64())
 }
 
-/// Lays the probe grids out for a window at world `(origin_x, origin_y)`.
+// Resolve uses twice the world coordinate and rounds down to a multiple of twice the
+// base spacing. Leave room for both operations, including on the negative side.
+priv fn fits_axis(origin: i64, size: u32) -> bool {
+    let limit = std.i64.MAX / 2 - size.to_i64() - 2 * std.u32.MAX.to_i64()
+    origin >= -limit && origin <= limit
+}
+
+/// Lays the probe grids out for a window at world `(origin_x, origin_y)`. Retains the last
+/// placement when the window cannot be represented in doubled world coordinates.
 @budget(max_heap_allocs: 0)
 pub fn CascadePlan2D.place(mut p: CascadePlan2D, origin_x: i64, origin_y: i64) {
+    if !fits_axis(origin_x, p.width) || !fits_axis(origin_y, p.height) {
+        return
+    }
     p.window = place_levels(mut p.levels, p.config, p.width, p.height, origin_x, origin_y)
 }
 
+/// Once directions fit, the total number of RGBA entries scales linearly with the base ray count.
+priv fn solver_layout(mut w: u32, mut h: u32, mut cfg: CascadeConfig) -> (Vec<CascadeLevel>, u64) {
+    let top_scale = pow_u64(4, cfg.num_cascades - 1)
+    let max_base = std.num.max(1u64, MAX_SOLVER_TOP_DIRS / top_scale).to_u32()
+    cfg.base_ray_count = std.num.min(cfg.base_ray_count, max_base)
+    let (levels, entries) = cascade_levels(w, h, cfg)
+    let per_ray = entries / cfg.base_ray_count.to_u64()
+    if w.to_u64() * h.to_u64() > MAX_SOLVER_PIXELS || per_ray > MAX_SOLVER_ENTRIES {
+        w = 1
+        h = 1
+    } else if entries > MAX_SOLVER_ENTRIES {
+        cfg.base_ray_count = (MAX_SOLVER_ENTRIES / per_ray).to_u32()
+    } else {
+        return (levels, entries)
+    }
+    cascade_levels(w, h, cfg)
+}
+
+/// Limits the CPU atlas to 48 Mi RGBA entries and the top level to 65536 directions.
+/// Windows over 8 Mi pixels or too large for even one base ray fall back to 1×1.
 pub fn RadianceCascades2D.new(width: u32, height: u32, config: CascadeConfig) -> RadianceCascades2D {
     let w = std.num.max(width, 1)
     let h = std.num.max(height, 1)
     let cfg = config.sanitized()
-    let levels = cascade_levels(w, h, cfg)
+    let (levels, entries) = solver_layout(mut w, mut h, mut cfg)
     let dir_cos: Vec<f32> = []
     let dir_sin: Vec<f32> = []
-    let entries: u64 = 0
     for l in levels {
         for j in 0..l.dirs {
             let (c, s) = ray_direction(j, l.dirs)
             dir_cos.push(c)
             dir_sin.push(s)
         }
-        entries += l.cap_w.to_u64() * l.cap_h.to_u64() * l.dirs.to_u64()
     }
     let texels = w.to_u64() * h.to_u64()
     RadianceCascades2D {
@@ -343,8 +386,8 @@ priv fn place_levels(mut levels: Vec<CascadeLevel>, cfg: CascadeConfig, width: u
         let s = l.spacing
         l.k0x = floor_div(ox - ax, s) - 1
         l.k0y = floor_div(oy - ay, s) - 1
-        let k1x = floor_div(ox + w - 1 - ax, s) + 1
-        let k1y = floor_div(oy + h - 1 - ay, s) + 1
+        let k1x = floor_div(std.i64.saturating_add(ox - ax, w - 1), s) + 1
+        let k1y = floor_div(std.i64.saturating_add(oy - ay, h - 1), s) + 1
         l.grid_w = std.num.min((k1x - l.k0x + 1).to_u32(), l.cap_w)
         l.grid_h = std.num.min((k1y - l.k0y + 1).to_u32(), l.cap_h)
     }
@@ -598,16 +641,17 @@ priv fn resolve(mut rc: RadianceCascades2D, g: GBuffer2D) {
 }
 
 /// Recomputes the irradiance field for `g` from scratch: rebuilds the scene SDF, then runs
-/// `bounces + 1` passes of top-down cascade solves and resolves. `g` must match the solver's
-/// size (a mismatched buffer leaves the field black). Allocation-free.
+/// `bounces + 1` passes of top-down cascade solves and resolves. A mismatched size or an origin
+/// outside the range of doubled world coordinates leaves the field black. Allocation-free.
 @budget(max_heap_allocs: 0)
 pub fn RadianceCascades2D.solve(mut rc: RadianceCascades2D, g: GBuffer2D) {
+    sanitize_solve_inputs(mut rc.config)
     let n = rc.irradiance.len()
     for i in 0..n {
         rc.irradiance[i] = 0.0
         rc.prev[i] = 0.0
     }
-    if g.width != rc.width || g.height != rc.height {
+    if g.width != rc.width || g.height != rc.height || !fits_axis(g.origin_x, g.width) || !fits_axis(g.origin_y, g.height) {
         return
     }
     rc.scene.rebuild_sources(g)

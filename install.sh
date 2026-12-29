@@ -7,15 +7,31 @@
 #   MYAKU_HOME        Install directory (default: $HOME/.myaku)
 #   MYAKU_VERSION     Release tag to install, e.g. v0.3.2 (default: v0.3.2)
 #   MYAKU_ARCHIVE_DIR Local directory holding release tarballs + SHA256SUMS.txt (for offline tests)
-#   MYAKU_NO_PATH     Set to 1 to skip editing shell rc files
+#   MYAKU_NO_PATH     Set to 1 to skip global symlinks and shell rc edits
 set -eu
 
 REPO="kevmok/myaku"
 VERSION="${MYAKU_VERSION:-v0.3.2}"
-INSTALL_DIR="${MYAKU_HOME:-$HOME/.myaku}"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'myaku install: %s\n' "$*" >&2; exit 1; }
+real_file() { [ ! -L "$1" ] && [ -f "$1" ]; }
+legacy_install() {
+  [ ! -L "$INSTALL_DIR/bin" ] &&
+    real_file "$INSTALL_DIR/bin/myaku" &&
+    real_file "$INSTALL_DIR/bin/libSDL3.0.dylib"
+}
+
+[ -n "${HOME:-}" ] || die "HOME is not set"
+INSTALL_DIR="${MYAKU_HOME-$HOME/.myaku}"
+[ -n "$INSTALL_DIR" ] && [ ! "$INSTALL_DIR" -ef / ] || die "MYAKU_HOME must not be empty or /"
+if ! real_file "$INSTALL_DIR/.myaku-install" && ! legacy_install; then
+  for sub in starter skills sdk; do
+    if [ -e "$INSTALL_DIR/$sub" ] || [ -L "$INSTALL_DIR/$sub" ]; then
+      die "refusing to replace $INSTALL_DIR/$sub outside an existing Myaku installation"
+    fi
+  done
+fi
 
 platform=$(uname -sm 2>/dev/null || echo "unknown")
 case "$platform" in
@@ -27,11 +43,13 @@ case "$platform" in
     ;;
 esac
 
-[ -n "${HOME:-}" ] || die "HOME is not set"
-
 ARCHIVE="myaku-${VERSION}-${HOST}.tar.gz"
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/myaku-install.XXXXXX")
-cleanup() { rm -rf "$TMP_DIR"; }
+cleanup() {
+  rm -rf "$TMP_DIR"
+  if [ -n "${STAGING:-}" ]; then rm -rf "$STAGING"; fi
+}
+STAGING=""
 trap cleanup EXIT INT TERM
 
 if [ -n "${MYAKU_ARCHIVE_DIR:-}" ]; then
@@ -64,23 +82,30 @@ STAGE="$TMP_DIR/extract/myaku"
 [ -x "$STAGE/bin/myaku" ] || die "unexpected archive layout: missing myaku/bin/myaku"
 [ -s "$STAGE/bin/libSDL3.0.dylib" ] || die "unexpected archive layout: missing myaku/bin/libSDL3.0.dylib"
 
+mkdir -p "$INSTALL_DIR"
+# Stage on the destination filesystem. A shared bin directory may contain other tools.
+STAGING=$(mktemp -d "$INSTALL_DIR/.myaku-staging.XXXXXX")
+cp -R "$STAGE"/. "$STAGING/"
+VER_OUT=$("$STAGING/bin/myaku" --version) || die "staged myaku --version failed"
+# Release tags include a leading v, while the CLI prints the bare version.
+[ "$VER_OUT" = "myaku ${VERSION#v}" ] || die "unexpected myaku --version output: $VER_OUT"
+
 mkdir -p "$INSTALL_DIR/bin"
-# Stage into INSTALL_DIR atomically per directory so upgrades preserve user files outside bin/starter/skills/sdk.
-rm -rf "$INSTALL_DIR/.staging"
-mkdir -p "$INSTALL_DIR/.staging"
-cp -R "$STAGE"/. "$INSTALL_DIR/.staging/"
-for sub in bin starter skills sdk; do
-  if [ -d "$INSTALL_DIR/.staging/$sub" ]; then
-    rm -rf "$INSTALL_DIR/$sub"
-    mv "$INSTALL_DIR/.staging/$sub" "$INSTALL_DIR/$sub"
+for file in "$STAGING/bin"/*; do
+  mv -f "$file" "$INSTALL_DIR/bin/"
+done
+
+for sub in starter skills sdk; do
+  if [ -d "$STAGING/$sub" ]; then
+    rm -rf "${INSTALL_DIR:?}/$sub"
+    mv "$STAGING/$sub" "$INSTALL_DIR/$sub"
   fi
 done
 for doc in LICENSE THIRD_PARTY_NOTICES.md README.txt; do
-  if [ -f "$INSTALL_DIR/.staging/$doc" ]; then
-    mv "$INSTALL_DIR/.staging/$doc" "$INSTALL_DIR/$doc"
+  if [ -f "$STAGING/$doc" ]; then
+    mv "$STAGING/$doc" "$INSTALL_DIR/$doc"
   fi
 done
-rm -rf "$INSTALL_DIR/.staging"
 
 # Symlink into /opt/homebrew/bin when writable so GUI apps and shells find `myaku` and `myaku-studio` immediately.
 LINKED_GLOBAL=""
@@ -111,7 +136,7 @@ if [ "${MYAKU_NO_PATH:-0}" != "1" ]; then
   done
 fi
 
-VER_OUT=$("$INSTALL_DIR/bin/myaku" --version 2>&1 || true)
+touch "$INSTALL_DIR/.myaku-install"
 say ""
 say "Installed $VER_OUT to $INSTALL_DIR/bin/myaku"
 if [ -n "$LINKED_GLOBAL" ]; then
