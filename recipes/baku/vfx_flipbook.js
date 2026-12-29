@@ -241,7 +241,7 @@ function extractForwardFlowPx(pixels, innerW, innerH) {
  * `bpy.data.images.new` + `save()`, flipping rows back to Blender bottom-to-top order.
  * Never removes any pre-existing user image.
  */
-function saveAtlasPngWithBpy(bpy, name, width, height, atlasBytes, outPath) {
+async function saveAtlasPngWithBpy(bpy, name, width, height, atlasBytes, outPath) {
   let tempName = `__myaku_tmp_${name}`;
   if (bpy.data.images.get && bpy.data.images.get(tempName)) {
     let suffix = 1;
@@ -264,9 +264,13 @@ function saveAtlasPngWithBpy(bpy, name, width, height, atlasBytes, outPath) {
       }
     }
     img.pixels = floats;
-    img.filepath_raw = outPath;
-    img.file_format = "PNG";
-    img.save();
+    if (typeof globalThis.ba !== "undefined" && globalThis.ba && globalThis.ba.image && typeof globalThis.ba.image.save === "function") {
+      await globalThis.ba.image.save({ image: img.name, path: outPath, raw: true, bit_depth: 8 });
+    } else {
+      img.filepath_raw = outPath;
+      img.file_format = "PNG";
+      img.save();
+    }
   } finally {
     if (bpy.data.images.remove) bpy.data.images.remove(img);
   }
@@ -304,9 +308,16 @@ function ensureDir(opts, dirPath) {
     opts.mkdir(dirPath);
     return;
   }
-  if (typeof globalThis.fs !== "undefined" && typeof globalThis.fs.mkdirSync === "function") {
-    globalThis.fs.mkdirSync(dirPath, { recursive: true });
-    return;
+  if (typeof globalThis.fs !== "undefined" && globalThis.fs !== null) {
+    try {
+      if ("mkdirSync" in globalThis.fs && typeof globalThis.fs.mkdirSync === "function") {
+        globalThis.fs.mkdirSync(dirPath, { recursive: true });
+        return;
+      }
+    } catch (_) {
+      // Baku's Psychoscript `fs` exposes read/write/read_bytes/write_bytes/list/exists/stat (no mkdirSync)
+      // and auto-creates parent directories on `fs.write` / Blender file outputs.
+    }
   }
   if (typeof globalThis.process !== "undefined" && typeof globalThis.process.getBuiltinModule === "function") {
     const nodeFs = globalThis.process.getBuiltinModule("node:fs");
@@ -364,7 +375,7 @@ function createDisposableBakeScene(bpyApi, origScene) {
  * `color.png` + `motion.png` atlases plus `manifest.json`, and ALWAYS restores the original
  * active scene and deletes temporary scenes/node groups in `finally`.
  */
-function runBakuFlipbookBake(opts) {
+async function runBakuFlipbookBake(opts) {
   const manifest = buildManifest(opts);
   const bpyApi = getBpy();
   if (typeof bpyApi === "undefined") {
@@ -449,16 +460,21 @@ function runBakuFlipbookBake(opts) {
     } else {
       fileOut.base_path = tmpDir;
     }
+    if ("media_type" in fileOut.format) {
+      fileOut.format.media_type = "IMAGE";
+    }
     fileOut.format.file_format = "OPEN_EXR";
     fileOut.format.color_mode = "RGBA";
     fileOut.format.color_depth = "32";
 
     let vecPrefix = "vec_";
     let vecInput = null;
+    const hasFileNameProp = "file_name" in fileOut;
     if (fileOut.file_output_items && typeof fileOut.file_output_items.new === "function") {
-      // Blender 5.x compositor file output API.
+      // Blender 5.x compositor file output API: output path is `<directory>/<file_name><item.name>.exr`.
       fileOut.file_output_items.clear();
       fileOut.file_output_items.new("RGBA", "vector");
+      if (hasFileNameProp) fileOut.file_name = "";
       vecInput = fileOut.inputs[0];
       vecPrefix = "vector";
     } else if (fileOut.file_slots && typeof fileOut.file_slots.new === "function") {
@@ -481,14 +497,25 @@ function runBakuFlipbookBake(opts) {
       const frameNum = startFrame + i;
       const frameTag = padFrameNumber(frameNum, 4);
       const colorFramePath = joinPath(tmpDir, `color_${frameTag}.png`);
-      const vecFramePath = joinPath(tmpDir, `${vecPrefix}${frameTag}.exr`);
+      let vecFramePath;
+      if (hasFileNameProp) {
+        const prefix = `frame_${frameTag}_`;
+        fileOut.file_name = prefix;
+        vecFramePath = joinPath(tmpDir, `${prefix}${vecPrefix}.exr`);
+      } else {
+        vecFramePath = joinPath(tmpDir, `${vecPrefix}${frameTag}.exr`);
+      }
 
       bakeScene.frame_set(frameNum);
       bakeScene.render.filepath = colorFramePath;
-      const renderArgs = bakeScene.name
-        ? { write_still: true, scene: bakeScene.name }
-        : { write_still: true };
-      bpyApi.ops.render.render(renderArgs);
+      if (typeof globalThis.ba !== "undefined" && globalThis.ba && globalThis.ba.render && typeof globalThis.ba.render.frame === "function") {
+        await globalThis.ba.render.frame({ path: colorFramePath });
+      } else {
+        const renderArgs = bakeScene.name
+          ? { write_still: true, scene: bakeScene.name }
+          : { write_still: true };
+        bpyApi.ops.render.render(renderArgs);
+      }
 
       const colorPixels = readImagePixelsAndRemove(bpyApi, colorFramePath);
       const vecPixels = readImagePixelsAndRemove(bpyApi, vecFramePath);
@@ -499,8 +526,8 @@ function runBakuFlipbookBake(opts) {
     }
 
     const { colorAtlas, motionAtlas } = packFlipbookAtlases(manifest, frames);
-    saveAtlasPngWithBpy(bpyApi, `${manifest.id}.color`, manifest.atlas_width, manifest.atlas_height, colorAtlas, colorPath);
-    saveAtlasPngWithBpy(bpyApi, `${manifest.id}.motion`, manifest.atlas_width, manifest.atlas_height, motionAtlas, motionPath);
+    await saveAtlasPngWithBpy(bpyApi, `${manifest.id}.color`, manifest.atlas_width, manifest.atlas_height, colorAtlas, colorPath);
+    await saveAtlasPngWithBpy(bpyApi, `${manifest.id}.motion`, manifest.atlas_width, manifest.atlas_height, motionAtlas, motionPath);
     writeManifestJson(opts, manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 
     return {
@@ -575,7 +602,7 @@ function assertEq(actual, expected, msg) {
   }
 }
 
-function runSelfTest() {
+async function runSelfTest() {
   function makeMockTree(name) {
     const tree = {
       name,
@@ -766,7 +793,7 @@ function runSelfTest() {
     // 2. Blender 4.x normal completion preserves user compositor graph & cleans up bake scene.
     const b4 = makeMockBpy({ blender5: false, innerW: 8, innerH: 8 });
     globalThis.bpy = b4.mockBpy;
-    const res4 = runBakuFlipbookBake({
+    const res4 = await runBakuFlipbookBake({
       id: "selftest.b4", columns: 2, rows: 1, frame_count: 2, cell_size: 16, padding: 4,
       max_displacement_px: 8.0, out: "mem/b4", writeFile: b4.writeFile, mkdir: b4.mkdir,
     });
@@ -785,7 +812,7 @@ function runSelfTest() {
     globalThis.bpy = b4Err.mockBpy;
     let threw = false;
     try {
-      runBakuFlipbookBake({
+      await runBakuFlipbookBake({
         id: "selftest.b4_err", columns: 2, rows: 1, frame_count: 2, cell_size: 16, padding: 4,
         max_displacement_px: 8.0, out: "mem/b4_err", writeFile: b4Err.writeFile, mkdir: b4Err.mkdir,
       });
@@ -801,7 +828,7 @@ function runSelfTest() {
     // 4. Blender 5.x compositing_node_group + file_output_items + directory path.
     const b5 = makeMockBpy({ blender5: true, innerW: 8, innerH: 8 });
     globalThis.bpy = b5.mockBpy;
-    const res5 = runBakuFlipbookBake({
+    const res5 = await runBakuFlipbookBake({
       id: "selftest.b5", columns: 2, rows: 1, frame_count: 2, cell_size: 16, padding: 4,
       max_displacement_px: 8.0, out: "mem/b5", writeFile: b5.writeFile, mkdir: b5.mkdir,
     });
@@ -854,26 +881,28 @@ const isNodeMain =
   Array.isArray(process.argv);
 
 if (isNodeMain) {
-  try {
-    const { opts, selfTest, help } = parseCliArgs(process.argv.slice(2));
-    if (help) {
-      process.stdout.write(
-        "Usage: node recipes/baku/vfx_flipbook.js (--self-test | --params '<json>' | --id ID [options])\n"
-      );
-      process.exit(0);
+  (async () => {
+    try {
+      const { opts, selfTest, help } = parseCliArgs(process.argv.slice(2));
+      if (help) {
+        process.stdout.write(
+          "Usage: node recipes/baku/vfx_flipbook.js (--self-test | --params '<json>' | --id ID [options])\n"
+        );
+        process.exit(0);
+      }
+      const result = selfTest ? await runSelfTest() : await runBakuFlipbookBake(opts);
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } catch (err) {
+      process.stderr.write(`${err && err.message ? err.message : String(err)}\n`);
+      process.exit(1);
     }
-    const result = selfTest ? runSelfTest() : runBakuFlipbookBake(opts);
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-  } catch (err) {
-    process.stderr.write(`${err && err.message ? err.message : String(err)}\n`);
-    process.exit(1);
-  }
+  })();
 } else if (typeof getBpy() !== "undefined" && typeof module === "undefined") {
   const rawParams = typeof params !== "undefined" ? params : globalThis.params;
   if (rawParams !== undefined && rawParams !== null) {
     const parsedParams = typeof rawParams === "string" ? JSON.parse(rawParams) : rawParams;
     if (parsedParams && typeof parsedParams === "object") {
-      globalThis.__myakuFlipbookResult = runBakuFlipbookBake(parsedParams);
+      return runBakuFlipbookBake(parsedParams);
     }
   }
 }
