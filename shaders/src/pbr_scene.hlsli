@@ -21,7 +21,7 @@ cbuffer PbrSceneUniform : register(b1, space3) {
     float4 lamp_pos_radius[6];
     float4 lamp_color_intensity[6];
     float4 lamp_dir_outer[6];
-    float4 lamp_inner_spot[6];
+    float4 lamp_inner_spot[6]; // inner cosine, spot flag, peak radiance (0 disables), reserved
     float4 weather; // accumulated wetness, rain intensity, snow amount, overcast
     float4 art_shadow_rim;  // shadow tint rgb, rim strength
     float4 art_haze_amount; // haze tint rgb, haze strength
@@ -79,6 +79,13 @@ float3 hemisphere(float3 n) {
     return overcast_radiance(lerp(hemi_ground.rgb, hemi_sky.rgb, n.y * 0.5 + 0.5), weather.w);
 }
 
+// Scale every channel together so limiting a bright impact preserves its hue.
+float lamp_scale(uint i, float3 radiance) {
+    float cap = lamp_inner_spot[i].z;
+    if (cap <= 0.0) return 1.0;
+    return cap / max(cap, max(radiance.r, max(radiance.g, radiance.b)));
+}
+
 // Inverse-square falloff of lamp i, with its range window, cone and shadow. Returns the direction in l.
 float lamp_falloff(uint i, float3 pos, float3 geom, float3 dx, float3 dy, float rotation, out float3 l) {
     float3 delta = lamp_pos_radius[i].xyz - pos;
@@ -95,7 +102,9 @@ float lamp_falloff(uint i, float3 pos, float3 geom, float3 dx, float3 dy, float 
         if (i == shadow_lamp)
             falloff *= shadow_filter(-1, spot_light_vp, pos, geom, l, dx, dy, rotation);
     }
-    return falloff;
+    // Bound incident light on every receiver after distance and range attenuation.
+    float4 lamp = lamp_color_intensity[i];
+    return falloff * lamp_scale(i, lamp.rgb * lamp.w * falloff);
 }
 
 float3 art_shadow_multiplier(float nl, float sun_vis) {
