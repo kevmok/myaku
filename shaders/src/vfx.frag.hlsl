@@ -18,6 +18,7 @@ cbuffer VfxFragUniform : register(b0, space3) {
     float4 polar;         // inner, outer, start and sweep in radians
     float4 uv_transform;  // scale.xy, offset.xy
     float4 animation;     // noise pan.xy, polar softness, maximum flow in base texels
+    float4 mask_opts;     // baked ramp peak, vertical falloff, eye-space depth bias, reserved
 };
 
 static const uint ERODE = 1, GRADIENT = 2, POLAR = 4, DISTORT = 8, SCROLL = 16;
@@ -47,7 +48,7 @@ float eye_distance(float z) {
 
 float depth_mask(float4 pos) {
     float z = scene_depth.SampleLevel(depth_samp, pos.xy * screen_fade.xy, 0).r;
-    float gap = eye_distance(z) - eye_distance(pos.z);
+    float gap = eye_distance(z) - eye_distance(pos.z) + mask_opts.z;
     if (!enabled(SOFT) || screen_fade.z <= 0.0) return step(0.0, gap);
     float x = saturate(gap / screen_fade.z);
     float y = 0.5 * pow(saturate(2.0 * min(x, 1.0 - x)), max(screen_fade.w, 1.0));
@@ -125,22 +126,31 @@ float4 fs_main(float4 pos : SV_Position, float2 raw : TEXCOORD0, float4 color : 
         float2 q = uv * erode.w + animation.xy;
         n *= noise2(q) * 0.7 + noise2(q * 2.13 + 7.3) * 0.3;
     }
+    n = saturate(n + mask_opts.y * (0.5 - raw.y));
     float intensity = n;
     if (enabled(POSTERIZE)) {
         float levels = max(2.0, floor(burn.w)) - 1.0;
         intensity = round(intensity * levels) / levels;
     }
     float3 rgb = color.rgb * texel.rgb;
-    if (enabled(GRADIENT)) rgb *= gradient_lut.SampleLevel(gradient_samp, float2(saturate(intensity), 0.5), 0).rgb;
+    bool baked = enabled(GRADIENT) && mask_opts.x > 0.0;
+    if (enabled(GRADIENT)) {
+        float4 ramp = gradient_lut.SampleLevel(gradient_samp, float2(saturate(intensity), 0.5), 0);
+        if (baked) {
+            // The mask is a lookup coordinate. An opaque black stop must cover the background.
+            rgb = color.rgb * ramp.rgb * mask_opts.x;
+            alpha *= ramp.a;
+        } else rgb *= ramp.rgb;
+    }
     if (enabled(ERODE)) {
         // Both edges translate with the threshold. The burn band retains width w throughout
         // the dissolve, and the mesh's own edge and tip alpha always remain in force.
         float w = max(erode.y, 1e-5), t = erode.x;
         float keep = smoothstep(t, t + w, n);
         float rim = 1.0 - smoothstep(t + w, t + 2.0 * w, n);
-        alpha *= keep * texel.a;
+        alpha *= keep * (baked ? 1.0 : texel.a);
         rgb += rim * burn.rgb;
-    } else {
+    } else if (!baked) {
         alpha *= intensity;
     }
     return float4(rgb * look.x * alpha, alpha * (1.0 - saturate(look.y)));
