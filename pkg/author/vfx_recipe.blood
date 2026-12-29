@@ -298,12 +298,109 @@ pub fn VfxLibrary.decode(recipes: str, looks: str, sets: str) -> VfxLibrary fail
     data
 }
 
-priv fn vfx_read(path: str) -> str needs { std.sys.Fs } fails { VfxError } {
-    std.sys.Fs.read_text(path) catch { _ => fail fx_error(path, "could not read UTF-8 VFX library") }
+pub const VFX_MAX_MANIFEST_BYTES: u64 = 16_777_216
+
+priv fn read_vfx_fd(fd: std.os.Fd, path: str, expected: Option<std.sys.FileId>, limit: u64)
+    -> Vec<u8> needs { std.sys.Fs } fails { VfxError } {
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => fail fx_error(path, "cannot inspect opened VFX file") }
+    if st.kind != .File || st.file_id() != expected { fail fx_error(path, "VFX file changed before open") }
+    if st.len > limit { fail fx_error(path, "VFX file exceeds $limit bytes") }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, limit) catch { _ => fail fx_error(path, "cannot read VFX file within $limit bytes") }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+/// Shared by manifests and asset reads. Blood Fs has no openat. As in myaku_mcp/artifacts,
+/// post-read identity checks detect replacements still present when the path is rechecked.
+pub fn read_anchored_vfx_file(dir: str, name: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { VfxError } {
+    if !fx_relative_path(name) || name.contains("\0") { fail fx_error(name, "invalid relative VFX path") }
+    let root = std.path.resolve(dir) catch { _ => fail fx_error(dir, "cannot resolve VFX directory") }
+    let base = std.sys.Fs.lstat(root) catch { _ => fail fx_error(dir, "cannot inspect VFX directory") }
+    if base.kind != .Dir { fail fx_error(dir, "expected a VFX directory") }
+    let parents: Vec<(str, Option<std.sys.FileId>)> = [(root.clone(), base.file_id())]
+    let at = root.clone()
+    let segments = name.split("/")
+    for i in 0..segments.len() {
+        let segment = segments[i]
+        if segment.is_empty() || segment == "." || segment == ".." { fail fx_error(name, "invalid VFX path component") }
+        at = std.path.join(at, segment)
+        let st = std.sys.Fs.lstat(at) catch { _ => fail fx_error(at, "cannot inspect VFX path") }
+        if st.kind == .Symlink { fail fx_error(at, "symlinks are forbidden in VFX paths") }
+        let resolved = std.path.resolve(at) catch { _ => fail fx_error(at, "cannot resolve VFX path") }
+        if resolved == root || !std.path.is_under_in(std.path.host_flavor(), resolved, root) {
+            fail fx_error(at, "VFX path escapes directory")
+        }
+        if i + 1 < segments.len() {
+            if st.kind != .Dir { fail fx_error(at, "expected a VFX directory") }
+            parents.push((at.clone(), st.file_id()))
+            continue
+        }
+        if st.kind != .File { fail fx_error(at, "expected a regular VFX file") }
+        let fd = std.sys.Fs.open(at, .ReadNonBlockNoFollow) catch { _ => fail fx_error(at, "cannot open VFX file") }
+        let result = try read_vfx_fd(fd, at, st.file_id(), limit)
+        std.sys.Fs.close_quiet(move fd)
+        let bytes = result?
+        for (path, id) in parents {
+            let now = std.path.resolve(path) catch { _ => fail fx_error(path, "cannot resolve VFX parent") }
+            let parent = std.sys.Fs.lstat(path) catch { _ => fail fx_error(path, "cannot inspect VFX parent") }
+            if now != path || parent.kind != .Dir || parent.file_id() != id {
+                fail fx_error(path, "VFX parent replaced during read")
+            }
+        }
+        let after = std.sys.Fs.lstat(at) catch { _ => fail fx_error(at, "cannot recheck VFX file") }
+        if after.kind != .File || after.file_id() != st.file_id() { fail fx_error(at, "VFX file replaced during read") }
+        return bytes
+    }
+    fail fx_error(name, "empty VFX path")
+}
+
+priv fn vfx_read(dir: str, name: str) -> str needs { std.sys.Fs } fails { VfxError } {
+    let bytes = read_anchored_vfx_file(dir, name, VFX_MAX_MANIFEST_BYTES)?
+    std.text.from_utf8(bytes) catch { _ => fail fx_error("$dir/$name", "expected UTF-8 VFX library") }
 }
 
 pub fn VfxLibrary.load(dir: str) -> VfxLibrary needs { std.sys.Fs } fails { VfxError } {
-    VfxLibrary.decode(vfx_read("$dir/recipes.json")?, vfx_read("$dir/looks.json")?, vfx_read("$dir/sets.json")?)?
+    VfxLibrary.decode(vfx_read(dir, "recipes.json")?, vfx_read(dir, "looks.json")?, vfx_read(dir, "sets.json")?)?
+}
+
+/// Publish verified masks before their referencing manifests. Reuse the editor's
+/// guarded, revision-checked replacements and rollback for both binary and text files.
+pub fn VfxLibrary.save_import(lib: VfxLibrary, dir: str, masks: [Vec<u8>]) needs { std.sys.Fs } fails { VfxError } {
+    let root = std.path.resolve(dir) catch { _ => fail fx_error(dir, "cannot resolve import directory") }
+    let targets: Vec<(str, Vec<u8>)> = []
+    let names: Set<str> = []
+    for bytes in masks {
+        let hash = hex_lower(std.hash.blake3(bytes))
+        let path = "$root/masks/$hash.png"
+        if names.insert(path.clone()) { targets.push((path, bytes.clone())) }
+    }
+    let mask_count = targets.len()
+    targets.push(("$root/recipes.json", std.bytes.of_str(format_vfx_recipes(lib.recipes)?)))
+    targets.push(("$root/looks.json", std.bytes.of_str(format_vfx_looks(lib.looks)?)))
+    targets.push(("$root/sets.json", std.bytes.of_str(format_vfx_sets(lib.sets)?)))
+    if mask_count > 0 {
+        std.sys.Fs.create_dir("$root/masks") catch { e => if e.kind != .Exists { fail fx_error(dir, "cannot create masks directory") } }
+        let st = std.sys.Fs.lstat("$root/masks") catch { _ => fail fx_error(dir, "cannot inspect masks directory") }
+        if st.kind != .Dir { fail fx_error(dir, "masks must be a real directory, never a symlink") }
+    }
+    let backups: Vec<StagedBackup> = []
+    for i in 0..targets.len() {
+        let (path, bytes) = targets[i]
+        if bytes.len() > VFX_MAX_MANIFEST_BYTES { fail fx_error(path, "import exceeds file size limit") }
+        let b = backup_target(path, VFX_MAX_MANIFEST_BYTES) catch { e => fail fx_error(path, "cannot stage import: $e") }
+        if i < mask_count && b.previous.is_some() && b.bytes != bytes {
+            fail fx_error(path, "existing mask does not match its content hash")
+        }
+        backups.push(move b)
+    }
+    let written: Vec<str> = []
+    for i in 0..targets.len() {
+        let (path, bytes) = targets[i]
+        replace_staged(path, backups[i].previous, bytes, false, VFX_MAX_MANIFEST_BYTES) catch { e => {
+            let result = rollback_staged(backups, written, VFX_MAX_MANIFEST_BYTES)
+            fail fx_error(path, "cannot publish import: $e ($result)")
+        } }
+        written.push(hex_lower(std.hash.blake3(bytes)))
+    }
 }
 
 /// An exact surface match wins over a fallback, independent of the order of the rules.
@@ -459,7 +556,12 @@ priv fn fx_material(s: VfxStyleDef, look: VfxLook, intensity: f32, path: str) ->
     if !s.mask_preset.is_empty() && s.mask_preset != "wispy_fbm" && s.mask_preset != "voronoi_cracks" && s.mask_preset != "cellular_smoke" {
         fail fx_error("$path.mask_preset", "unknown procedural mask")
     }
-    if !s.mask_path.is_empty() && (!fx_relative_path(s.mask_path) || !s.mask_preset.is_empty() || (!s.mask_path.ends_with(".png") && !s.mask_path.ends_with(".ktx2"))) {
+    let sources = 0u32
+    for present in [!s.mask_path.is_empty(), !s.mask_preset.is_empty(), !s.tex_recipe.is_empty(), !s.flipbook_preset.is_empty()] {
+        if present { sources += 1 }
+    }
+    if sources > 1 { fail fx_error(path, "choose at most one of mask_path, mask_preset, tex_recipe or flipbook_preset") }
+    if !s.mask_path.is_empty() && (!fx_relative_path(s.mask_path) || (!s.mask_path.ends_with(".png") && !s.mask_path.ends_with(".ktx2"))) {
         fail fx_error("$path.mask_path", "choose a PNG or KTX2 path or a procedural preset")
     }
     let mask_scale = s.mask_scale ?? 1.0
@@ -467,8 +569,10 @@ priv fn fx_material(s: VfxStyleDef, look: VfxLook, intensity: f32, path: str) ->
     if !nonneg(s.mask_falloff ?? 0.0) { fail fx_error("$path.mask_falloff", "expected nonnegative falloff") }
     if !in_unit(s.base_fade ?? 0.0) { fail fx_error("$path.base_fade", "expected root fade in 0..1") }
     if !positive(s.displace_power ?? 1.0) { fail fx_error("$path.displace_power", "expected positive displacement power") }
-    if !positive(s.fresnel_power ?? 2.5) { fail fx_error("$path.fresnel_power", "expected positive rim power") }
-    if !nonneg(s.fresnel_strength ?? 0.85) { fail fx_error("$path.fresnel_strength", "expected nonnegative rim strength") }
+    let power = s.fresnel_power ?? 2.5
+    let strength = s.fresnel_strength ?? 0.85
+    if !positive(power) || power > 15.9375 { fail fx_error("$path.fresnel_power", "expected rim power in (0, 15.9375]") }
+    if !nonneg(strength) || strength > 2.55 { fail fx_error("$path.fresnel_strength", "expected rim strength in [0, 2.55]") }
     let peak = s.gradient_peak() catch { e => fail fx_error("$path.gradient_stops", e.error) }
     if peak > 0.0 { bits |= world.VFX_GRADIENT }
     if s.gradient is .Some(g) {
@@ -497,8 +601,14 @@ priv fn fx_material(s: VfxStyleDef, look: VfxLook, intensity: f32, path: str) ->
     }
 }
 
-priv fn fx_geometry(d: VfxLayerDef, look: VfxLook, scale: f32, path: str) -> world.VfxGeometry3D fails { VfxError } {
-    let c = fx_rgb(look, d.slot, "$path.slot")?
+/// Capacity depends on geometry alone. Use the runtime geometry compiler even without a palette.
+pub fn VfxLayerDef.vertex_capacity(d: VfxLayerDef) -> u64 fails { VfxError } {
+    let geometry = fx_geometry(d, [1.0; 3], [1.0; 3], 1.0, d.id)?
+    let layer = world.VfxLayer3D { geometry, seconds: d.seconds }
+    layer.vertex_capacity()
+}
+
+priv fn fx_geometry(d: VfxLayerDef, c: [f32; 3], end: [f32; 3], scale: f32, path: str) -> world.VfxGeometry3D fails { VfxError } {
     let count: u32 = 0
     for present in [d.arc.is_some(), d.bolt.is_some(), d.trail.is_some(), d.sprite.is_some(), d.burst.is_some(), d.emitter.is_some(), d.shell.is_some(), d.mesh.is_some(), d.mesh_burst.is_some()] {
         if present { count += 1 }
@@ -605,7 +715,6 @@ priv fn fx_geometry(d: VfxLayerDef, look: VfxLook, scale: f32, path: str) -> wor
     if !nonneg(e.curl_strength) || !positive(e.curl_scale) || e.curl_octaves < 1 || e.curl_octaves > 4 {
         fail fx_error("$path.emitter.curl_octaves", "curl requires finite nonnegative strength, positive scale and 1..4 octaves")
     }
-    let end = if e.end_slot.is_empty() { c } else { fx_rgb(look, e.end_slot, "$path.emitter.end_slot")? }
     .Emitter { spec: world.VfxEmitterSpec3D {
         kind, lifetime: d.seconds, area_radius: e.area_radius * scale, area_height: e.area_height * scale
         color_start: [c[0], c[1], c[2], 1.0], color_end: [end[0], end[1], end[2], 0.0]
@@ -637,7 +746,11 @@ pub fn VfxLibrary.resolve(lib: VfxLibrary, request: VfxPlay) -> Vec<world.VfxLay
             fail fx_error("$path.frame_hold_ticks", "expected frame_hold_ticks >= 1")
         }
         let curve = fx_curve(d.curve, d.curve_keys, "$path.curve", "$path.curve_keys")?
-        let geometry = fx_geometry(d, look, request.scale, path)?
+        let color = fx_rgb(look, d.slot, "$path.slot")?
+        let end = if d.emitter is .Some(e) && !e.end_slot.is_empty() {
+            fx_rgb(look, e.end_slot, "$path.emitter.end_slot")?
+        } else { color }
+        let geometry = fx_geometry(d, color, end, request.scale, path)?
         if fx_mesh_source(d) is .Some(m) {
             // A template can be scaled independently by each layer, but an ID has one source.
             if mesh_sources.lookup(m.mesh_id) is .Some(j) && fx_mesh_source(r.layers[j]) is .Some(first) {
@@ -674,7 +787,7 @@ pub fn VfxLibrary.resolve(lib: VfxLibrary, request: VfxPlay) -> Vec<world.VfxLay
             curve, frame_hold_ticks: d.frame_hold_ticks
         }
         vertices += layer.vertex_capacity()
-        if vertices > 131072 { fail fx_error(path, "effect exceeds 131072 transient vertices") }
+        if vertices > 131072 { fail fx_error(path, "effect requests $vertices transient vertices (limit 131072)") }
         layers.push(layer)
     }
     layers

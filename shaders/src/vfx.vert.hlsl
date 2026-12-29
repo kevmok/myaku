@@ -55,7 +55,9 @@ Varyings vs_main(Vertex v) {
     }
     o.world_normal = v.normal;
     o.world_pos = p;
-    o.view_dir = float3(offsets.zw, displace_opts.w) - p;
+    // Forward-depth RH orthographic projection scales the view Z row by -1/(far-near).
+    bool ortho = abs(view_proj[3].w - 1.0) < 1e-4 && dot(view_proj[3].xyz, view_proj[3].xyz) < 1e-8;
+    o.view_dir = ortho ? -normalize(view_proj[2].xyz) : float3(offsets.zw, displace_opts.w) - p;
     o.position = mul(view_proj, float4(p, 1.0));
     o.uv = v.uv;
     o.color = v.color;
