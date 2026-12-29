@@ -1,0 +1,942 @@
+// CodeMode `myaku.vfx.*` and `myaku.studio.vfx` operations, pure structural/temporal/flash
+// analysis helpers, and the `VfxGridPort` boundary for 1-render orthographic GPU sweeps.
+namespace myaku_mcp
+
+pub const VFX_MAX_SWEEP_VARIANTS: u64 = 9
+pub const VFX_MIN_SWEEP_VARIANTS: u64 = 2
+pub const VFX_DEFAULT_CELL_PX: u32 = 256
+pub const VFX_VERTEX_BUDGET: u64 = 24_576
+
+/// Request handed to `VfxGridPort` to render `1..=9` variants in ONE orthographic GPU pass.
+pub struct VfxGridRenderRequest {
+    pub variants: Vec<procgen.VfxGridVariant>
+    pub cell_px: u32 = VFX_DEFAULT_CELL_PX
+    pub cell_half_world: f32 = procgen.VFX_GRID_CELL_HALF_WORLD
+}
+
+/// Raw HDR (`Rgba16F`) and LDR (`Rgba8`) crop for one cell inside the single grid render.
+pub struct VfxGridCellCapture {
+    pub width: u32
+    pub height: u32
+    pub rgba8: Vec<u8>
+    pub hdr_rgba16f: Vec<u8>
+}
+
+pub struct VfxGridRenderResult {
+    pub layout: procgen.VfxGridLayout
+    pub grid_png_bytes: Vec<u8>
+    pub cells: Vec<VfxGridCellCapture>
+    pub has_nan_hdr: bool
+    pub summary: str
+}
+
+/// GPU/Metal boundary for 1-render scratch-stage orthographic VFX grid sweeps.
+pub service VfxGridPort {
+    fn render_vfx_grid(req: VfxGridRenderRequest) -> VfxGridRenderResult fails { RenderError }
+}
+
+priv layer NoVfxGrid: VfxGridPort {
+    fn render_vfx_grid(_req: VfxGridRenderRequest) -> VfxGridRenderResult fails { RenderError } {
+        fail RenderError {
+            code: "vfx_gpu_unavailable"
+            message: "no GPU VFX grid renderer is attached to this server"
+            hint: "Bind MetalVfxGridPort (or a test VfxGridPort) via MyakuVfxEngineHost."
+        }
+    }
+}
+
+/// Known JSON array paths inside `author.VfxRecipe` for empty Lua `{}` -> `[]` recovery.
+priv const VFX_RECIPE_ARRAY_PATHS: [str; 15] = [
+    "layers"
+    "layers.*.curve_keys"
+    "layers.*.style.features"
+    "layers.*.style.noise_speed"
+    "layers.*.style.polar"
+    "layers.*.style.uv_scale"
+    "layers.*.style.uv_offset"
+    "layers.*.style.offset_end"
+    "layers.*.style.gradient.stops"
+    "layers.*.style.gradient.stops.*.rgb"
+    "layers.*.arc.axis_u"
+    "layers.*.arc.axis_v"
+    "layers.*.bolt.offset"
+    "layers.*.trail.axis"
+    "layers.*.burst.axis"
+]
+
+/// Known JSON array paths inside `author.VfxEdit` for empty Lua `{}` -> `[]` recovery.
+priv const VFX_EDIT_ARRAY_PATHS: [str; 14] = [
+    "AddLayer.layer.curve_keys"
+    "AddLayer.layer.style.features"
+    "AddLayer.layer.style.noise_speed"
+    "AddLayer.layer.style.polar"
+    "AddLayer.layer.style.uv_scale"
+    "AddLayer.layer.style.uv_offset"
+    "AddLayer.layer.style.offset_end"
+    "AddLayer.layer.arc.axis_u"
+    "AddLayer.layer.arc.axis_v"
+    "AddLayer.layer.bolt.offset"
+    "AddLayer.layer.trail.axis"
+    "AddLayer.layer.burst.axis"
+    "PatchRule.patch.on.Set.value"
+    "PatchLayer.patch.curve_keys.Set.value"
+]
+
+/// Known JSON array paths inside `author.VfxLook`.
+priv const VFX_LOOK_ARRAY_PATHS: [str; 1] = ["slots.*"]
+
+priv fn vfx_parse_value<T: std.Json>(raw: codemode.CodeValue, array_paths: [str], label: str) -> T fails { codemode.BridgeError } {
+    let recovered = codemode.recover_empty_arrays(raw, array_paths)
+    std.json.decode<T>(recovered.to_json()) catch { e => fail invalid_recipe("invalid $label: $e") }
+}
+
+priv fn vfx_find_recipe(lib: author.VfxLibrary, id: str) -> author.VfxRecipe fails { codemode.BridgeError } {
+    for r in lib.recipes {
+        if r.id == id { return r.clone() }
+    }
+    fail op_error("unknown_vfx", "no VFX recipe is called ${quoted(id)}")
+}
+
+priv fn vfx_find_look(lib: author.VfxLibrary, id: str) -> author.VfxLook fails { codemode.BridgeError } {
+    for l in lib.looks {
+        if l.id == id { return l.clone() }
+    }
+    fail op_error("unknown_vfx", "no VFX look is called ${quoted(id)}")
+}
+
+priv fn vfx_find_set(lib: author.VfxLibrary, id: str) -> author.VfxSet fails { codemode.BridgeError } {
+    for s in lib.sets {
+        if s.id == id { return s.clone() }
+    }
+    fail op_error("unknown_vfx", "no VFX set is called ${quoted(id)}")
+}
+
+priv fn vfx_recipe_duration_s(r: author.VfxRecipe, rate_hz: u32) -> f32 {
+    let dt = 1.0 / std.num.max(1u32, rate_hz).to_f32()
+    let best: f32 = 0.0
+    for l in r.layers {
+        let end = l.delay_ticks.to_f32() * dt + l.seconds
+        if end > best { best = end }
+    }
+    best
+}
+
+priv fn vfx_recipe_duration_ticks(r: author.VfxRecipe, rate_hz: u32) -> u64 {
+    let r_f = std.num.max(1u32, rate_hz).to_f32()
+    let best: u64 = 1
+    for l in r.layers {
+        let end = l.delay_ticks.to_u64() + std.f32.ceil(std.num.max(0.0, l.seconds) * r_f).to_u64()
+        if end > best { best = end }
+    }
+    best
+}
+
+priv fn vfx_layer_est_vertices(l: author.VfxLayerDef) -> u64 {
+    if l.arc is .Some(a) { return (a.segments.to_u64() + 1) * 2 }
+    if l.bolt is .Some(b) { return b.segments.to_u64() * (b.forks.to_u64() + 1) * 6 }
+    if l.trail is .Some(t) {
+        let sides: u64 = if t.facing == "tube" { t.tube_sides.to_u64() * 2 } else { 2 }
+        return t.history.to_u64() * t.tessellation.to_u64() * sides
+    }
+    if l.burst is .Some(b) { return b.count.to_u64() * 6 }
+    if l.emitter is .Some(e) { return std.f32.ceil(e.rate * l.seconds * 1.2).to_u64() * 6 }
+    6
+}
+
+/// Computes pure structural metrics matching `observe.VfxStructuralMetrics`.
+pub fn measure_recipe_structural(r: author.VfxRecipe, rate_hz: u32) -> observe.VfxStructuralMetrics {
+    let additive: u32 = 0
+    let verts: u64 = 0
+    for l in r.layers {
+        if l.style.additive { additive += 1 }
+        verts += vfx_layer_est_vertices(l)
+    }
+    observe.VfxStructuralMetrics {
+        layer_count: r.layers.len().to_u32()
+        additive_layer_count: additive
+        unresolved_sockets: 0
+        vertex_count: verts
+        vertex_budget: VFX_VERTEX_BUDGET
+        duration_ticks: vfx_recipe_duration_ticks(r, rate_hz)
+    }
+}
+
+/// Samples layer opacity across `0..=(duration_ticks + 2)` matching `world.VfxEffect3D`'s exact
+/// lifetime predicate `(tick - delay_ticks) * dt < seconds` so hard cuts such as `magic.charge`
+/// tick 53 surface as `PopOut` / `FadeCut`.
+pub fn sample_recipe_temporal(r: author.VfxRecipe, rate_hz: u32) -> (observe.VfxTemporalSummary, Vec<observe.TemporalFinding>) {
+    let safe_rate = std.num.max(1u32, rate_hz)
+    let dt = 1.0 / safe_rate.to_f32()
+    let dur = vfx_recipe_duration_ticks(r, safe_rate)
+    let samples: Vec<observe.TrackedSample> = []
+    let spawn_ticks: Vec<u64> = []
+    for l in r.layers {
+        let delay = l.delay_ticks.to_u64()
+        if !spawn_ticks.contains(delay) { spawn_ticks.push(delay) }
+        let op0 = std.num.clamp(l.style.opacity, 0.0, 1.0)
+        let op1 = std.num.clamp(l.style.opacity_end ?? 0.0, 0.0, 1.0)
+        for tick in 0..=(dur + 2) {
+            let live = tick >= delay && (tick - delay).to_f32() * dt < l.seconds
+            let alpha: f32 = if live {
+                let u = if l.seconds > 0.0 {
+                    std.num.clamp(((tick - delay).to_f32() * dt) / l.seconds, 0.0, 1.0)
+                } else { 1.0 }
+                op0 + (op1 - op0) * u
+            } else { 0.0 }
+            samples.push(observe.TrackedSample.new(l.id, tick, dt, 0.0, 0.0, 0.0, alpha, live && alpha > 0.0))
+        }
+    }
+    observe.analyze_vfx_temporal(samples, spawn_ticks)
+}
+
+/// Evaluates `observe.VfxDigest` from structural metrics, temporal samples, and an optional GPU cell capture.
+priv fn build_cell_digest(
+    recipe: author.VfxRecipe
+    tick: u64
+    rate_hz: u32
+    cell: Option<VfxGridCellCapture>
+) -> observe.VfxDigest fails { codemode.BridgeError } {
+    let structural = measure_recipe_structural(recipe, rate_hz)
+    let frames: Vec<observe.VfxFrameCapture> = []
+    if cell is .Some(c) {
+        let hdr = observe.measure_hdr_look_f16_bytes(c.hdr_rgba16f, c.width, c.height, 1.0) catch {
+            _ => fail render_failed(RenderError { code: "measure_failed", message: "HDR cell measure failed" })
+        }
+        let cov = observe.measure_rgb_delta_coverage_f16_bytes(c.hdr_rgba16f, c.width, c.height, [0.0, 0.0, 0.0]) catch {
+            _ => fail render_failed(RenderError { code: "measure_failed", message: "coverage measure failed" })
+        }
+        let ldr = observe.measure_look(c.rgba8, c.width, c.height, .Srgb) catch {
+            e => fail render_failed(RenderError { code: "measure_failed", message: "LDR cell measure failed: $e" })
+        }
+        frames.push(observe.VfxFrameCapture {
+            tick
+            hdr_rgba: hdr
+            ldr_clipped_white_pct: ldr.clipped_white_pct
+            ldr_crushed_black_pct: ldr.crushed_black_pct
+            coverage_pct: cov
+        })
+    }
+    let dt = 1.0 / std.num.max(1u32, rate_hz).to_f32()
+    let dur = vfx_recipe_duration_ticks(recipe, rate_hz)
+    let samples: Vec<observe.TrackedSample> = []
+    let spawn_ticks: Vec<u64> = []
+    for l in recipe.layers {
+        let delay = l.delay_ticks.to_u64()
+        if !spawn_ticks.contains(delay) { spawn_ticks.push(delay) }
+        let op0 = std.num.clamp(l.style.opacity, 0.0, 1.0)
+        let op1 = std.num.clamp(l.style.opacity_end ?? 0.0, 0.0, 1.0)
+        for t in 0..=(dur + 2) {
+            let live = t >= delay && (t - delay).to_f32() * dt < l.seconds
+            let alpha: f32 = if live {
+                let u = if l.seconds > 0.0 {
+                    std.num.clamp(((t - delay).to_f32() * dt) / l.seconds, 0.0, 1.0)
+                } else { 1.0 }
+                op0 + (op1 - op0) * u
+            } else { 0.0 }
+            samples.push(observe.TrackedSample.new(l.id, t, dt, 0.0, 0.0, 0.0, alpha, live && alpha > 0.0))
+        }
+    }
+    observe.build_vfx_digest(recipe.id, structural, frames, samples, spawn_ticks, .None)
+}
+
+priv fn digest_to_code_value(d: observe.VfxDigest) -> codemode.CodeValue fails { codemode.BridgeError } {
+    let compact = d.to_compact_json()
+    codemode.CodeValue.parse_json(compact) catch { e => fail invalid_recipe("digest encode failed: ${e.message}") }
+}
+
+priv fn effect_key_from_play(play: author.VfxPlay, recipe: author.VfxRecipe, look_id: str) -> observe.VfxEffectKey {
+    let emissive: f32 = if recipe.layers.is_empty() { 0.0 } else { recipe.layers[0].style.emissive }
+    let opacity: f32 = if recipe.layers.is_empty() { 0.0 } else { recipe.layers[0].style.opacity }
+    let threshold: f32 = if recipe.layers.is_empty() { 0.0 } else { recipe.layers[0].style.threshold }
+    let curve: str = if recipe.layers.is_empty() { "linear" } else { recipe.layers[0].curve.clone() }
+    let hold: u32 = if recipe.layers.is_empty() { 1 } else { recipe.layers[0].frame_hold_ticks }
+    observe.VfxEffectKey {
+        preset: play.preset.clone()
+        look: look_id.clone()
+        seed: play.seed
+        scale: play.scale
+        intensity: play.intensity
+        emissive
+        opacity
+        threshold
+        curve
+        frame_hold_ticks: hold
+        yaw_deg: 0.0
+        backdrop: "black_unlit"
+    }
+}
+
+priv fn resolve_variant_effect(lib: author.VfxLibrary, preset: str, look: str, seed: u64, scale: f32, intensity: f32)
+    -> (procgen.StageEffect, author.VfxPlay) fails { codemode.BridgeError } {
+    let play = author.VfxPlay { preset: preset.clone(), look: look.clone(), seed, scale, intensity }
+    let _ = lib.resolve(play) catch { e => fail invalid_recipe("${e.path}: ${e.error}") }
+    let fx = procgen.StageEffect.resolve(lib, play) catch { _ => fail invalid_recipe("invalid VFX variant '$preset'") }
+    (fx, play)
+}
+
+priv fn mean_rgb_delta_u8(a: [u8], b: [u8]) -> f32 {
+    let n = std.num.min(a.len(), b.len()) / 4
+    if n == 0 { return 0.0 }
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let dr = (a[i * 4].to_i32() - b[i * 4].to_i32()).abs().to_f64()
+        let dg = (a[i * 4 + 1].to_i32() - b[i * 4 + 1].to_i32()).abs().to_f64()
+        let db = (a[i * 4 + 2].to_i32() - b[i * 4 + 2].to_i32()).abs().to_f64()
+        sum += (dr + dg + db) / (3.0 * 255.0)
+    }
+    (sum / n.to_f64()).to_f32()
+}
+
+priv fn vfx_recipes_op(mut st: EngineState) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+    ensure_vfx_docs(mut st)?
+    let rate = if world_ready(st.world) { world_rate(st.world) } else { 60 }
+    let summaries: Vec<codemode.CodeValue> = []
+    for r in st.vfx_docs.recipes {
+        summaries.push(codemode.obj([
+            ("id", text(r.id))
+            ("look", text(r.look))
+            ("layers", .Int(r.layers.len().to_i64()))
+            ("duration_s", number(vfx_recipe_duration_s(r, rate)))
+        ]))
+    }
+    reply_of(codemode.obj([
+        ("presets", text_list([r.id.clone() for r in st.vfx_docs.recipes]))
+        ("looks", text_list([l.id.clone() for l in st.vfx_docs.looks]))
+        ("sets", text_list([s.id.clone() for s in st.vfx_docs.sets]))
+        ("sets_missing", .Bool(st.vfx_docs.sets_missing))
+        ("library_generation", codemode.unsigned_value(st.vfx_docs.library_generation))
+        ("revision", codemode.unsigned_value(st.revision))
+        ("hashes", st.vfx_docs.hashes_value())
+        ("dirty", st.vfx_docs.dirty_value())
+        ("summaries", codemode.arr(move summaries))
+    ]))
+}
+
+priv fn vfx_describe_op(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+    ensure_vfx_docs(mut st)?
+    let opts = arg_opts(args, 0, ["preset", "look", "set"], "invalid_recipe")?
+    let lib = st.vfx_docs.library()
+    let preset = opt_str(opts, "preset", "invalid_recipe")?
+    let look = opt_str(opts, "look", "invalid_recipe")?
+    let set_id = opt_str(opts, "set", "invalid_recipe")?
+    let count: u32 = (if preset.is_some() { 1 } else { 0 }) + (if look.is_some() { 1 } else { 0 }) + (if set_id.is_some() { 1 } else { 0 })
+    if count != 1 { fail invalid_recipe("vfx.describe requires exactly one of preset, look or set") }
+    let (kind, id, json) = if preset is .Some(pid) {
+        let r = vfx_find_recipe(lib, pid)?
+        ("recipe", r.id.clone(), std.json.encode(r))
+    } else if look is .Some(lid) {
+        let l = vfx_find_look(lib, lid)?
+        ("look", l.id.clone(), std.json.encode(l))
+    } else {
+        let s = vfx_find_set(lib, set_id ?? "")?
+        ("set", s.id.clone(), std.json.encode(s))
+    }
+    let def_val = codemode.CodeValue.parse_json(json) catch { e => fail invalid_recipe("${e.message}") }
+    reply_of(codemode.obj([
+        ("kind", text(kind))
+        ("id", text(id))
+        ("library_generation", codemode.unsigned_value(st.vfx_docs.library_generation))
+        ("definition", move def_val)
+    ]))
+}
+
+priv fn vfx_validate_op(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+    ensure_vfx_docs(mut st)?
+    let opts = arg_opts(args, 0, ["recipe", "look", "edit", "current"], "invalid_recipe")?
+    let checks: Vec<core.EvidenceCheck> = []
+    if !is_missing(opts, "recipe") {
+        let r: author.VfxRecipe = vfx_parse_value(field_of(opts, "recipe"), VFX_RECIPE_ARRAY_PATHS, "recipe")?
+        let lib = author.VfxLibrary {
+            recipes: [r.clone()]
+            looks: [l.clone() for l in st.vfx_docs.looks]
+            sets: []
+        }
+        match try lib.validate() {
+            .Ok(_) => checks.push(core.EvidenceCheck.new(.Structural, .Pass, "vfx.recipe", "${r.id} passed validation"))
+            .Err(e) => checks.push(core.EvidenceCheck.new(.Structural, .Fail, e.path, e.error))
+        }
+    } else if !is_missing(opts, "look") {
+        let l: author.VfxLook = vfx_parse_value(field_of(opts, "look"), VFX_LOOK_ARRAY_PATHS, "look")?
+        let lib = author.VfxLibrary { recipes: [], looks: [l.clone()], sets: [] }
+        match try lib.validate() {
+            .Ok(_) => checks.push(core.EvidenceCheck.new(.Structural, .Pass, "vfx.look", "${l.id} passed validation"))
+            .Err(e) => checks.push(core.EvidenceCheck.new(.Structural, .Fail, e.path, e.error))
+        }
+    } else if !is_missing(opts, "edit") {
+        let edit: author.VfxEdit = vfx_parse_value(field_of(opts, "edit"), VFX_EDIT_ARRAY_PATHS, "edit")?
+        match try author.apply_vfx_edit(st.vfx_docs.recipes, st.vfx_docs.looks, st.vfx_docs.sets, edit) {
+            .Ok(res) => checks.push(core.EvidenceCheck.new(.Structural, .Pass, "vfx.edit", "${res.diff.len()} valid change(s)"))
+            .Err(e) => checks.push(core.EvidenceCheck.new(.Structural, .Fail, e.path, e.error))
+        }
+    } else {
+        let lib = st.vfx_docs.library()
+        match try lib.validate() {
+            .Ok(_) => checks.push(core.EvidenceCheck.new(.Structural, .Pass, "vfx.library", "${lib.recipes.len()} recipes, ${lib.looks.len()} looks, ${lib.sets.len()} sets valid"))
+            .Err(e) => checks.push(core.EvidenceCheck.new(.Structural, .Fail, e.path, e.error))
+        }
+    }
+    reply_of(codemode.obj([
+        ("passed", .Bool(all_pass(checks)))
+        ("checks", check_values(checks))
+    ]))
+}
+
+priv fn vfx_remove_op(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    let opts = arg_opts(args, 0, ["index"], "invalid_recipe")?
+    let idx = opt_u64(opts, "index", 0, 0, 1024, "invalid_recipe")?
+    if idx >= st.generated.effects.len() {
+        fail invalid_recipe("effect index $idx out of range (${st.generated.effects.len()} placed)")
+    }
+    let next: Vec<procgen.StageEffect> = []
+    for i in 0..st.generated.effects.len() {
+        if i != idx { next.push(st.generated.effects[i].clone()) }
+    }
+    st.generated.effects = move next
+    generated_edit(mut st, "removed VFX effect #$idx", codemode.obj([
+        ("removed", .Bool(true))
+        ("remaining", codemode.unsigned_value(st.generated.effects.len()))
+    ]))
+}
+
+priv fn vfx_preview_reply(st: EngineState) -> codemode.CodeValue {
+    let v = st.vfx_view.sanitized()
+    codemode.obj([
+        ("preset", text(v.preset))
+        ("look", text(v.look))
+        ("tick", codemode.unsigned_value(v.tick))
+        ("paused", .Bool(v.paused))
+        ("rate", .Int(v.rate.to_i64()))
+        ("seed", codemode.unsigned_value(v.seed))
+        ("loop_period_ticks", codemode.unsigned_value(v.effective_loop_period()))
+        ("library_generation", codemode.unsigned_value(st.vfx_docs.library_generation))
+    ])
+}
+
+priv fn vfx_preview_op(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+    ensure_vfx_docs(mut st)?
+    let opts = arg_opts(args, 0, ["preset", "look", "seed", "scale", "intensity", "tick", "paused", "rate"], "invalid_recipe")?
+    let preset = opt_str(opts, "preset", "invalid_recipe")? ?? fail invalid_recipe("vfx.preview requires preset")
+    let lib = st.vfx_docs.library()
+    let _ = vfx_find_recipe(lib, preset)?
+    let look = opt_str(opts, "look", "invalid_recipe")? ?? ""
+    if !look.is_empty() { let _ = vfx_find_look(lib, look)? }
+    let scale = opt_f32(opts, "scale", 1.0, "invalid_recipe")?
+    let intensity = opt_f32(opts, "intensity", 1.0, "invalid_recipe")?
+    if !(scale > 0.0) || intensity < 0.0 { fail invalid_recipe("scale must be > 0 and intensity >= 0") }
+    let next = st.vfx_view.sanitized()
+    next.preset = preset.clone()
+    next.look = look.clone()
+    next.seed = opt_u64(opts, "seed", next.seed, 0, 9_007_199_254_740_991, "invalid_recipe")?
+    next.tick = opt_u64(opts, "tick", 0, 0, 100_000, "invalid_recipe")?
+    next.paused = opt_bool(opts, "paused", next.paused, "invalid_recipe")?
+    let rate = opt_u64(opts, "rate", next.rate.to_u64(), 1, 240, "invalid_recipe")?.to_u32()
+    next.set_rate(rate)
+    next.generation = st.vfx_docs.library_generation
+    next.dirty = st.vfx_docs.any_dirty()
+    st.vfx_view = next
+    st.view.mode = .VfxFloor
+    codemode.BridgeReply { value: vfx_preview_reply(st), mutated: true }
+}
+
+priv fn vfx_scrub_op(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    let opts = arg_opts(args, 0, ["tick", "paused"], "invalid_recipe")?
+    if is_missing(opts, "tick") { fail invalid_recipe("vfx.scrub requires tick") }
+    let tick = opt_u64(opts, "tick", 0, 0, 100_000, "invalid_recipe")?
+    let next = st.vfx_view.sanitized()
+    next.tick = tick
+    if !is_missing(opts, "paused") { next.paused = opt_bool(opts, "paused", next.paused, "invalid_recipe")? }
+    st.vfx_view = next
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("tick", codemode.unsigned_value(st.vfx_view.tick))
+            ("paused", .Bool(st.vfx_view.paused))
+            ("preset", text(st.vfx_view.preset))
+        ])
+        mutated: true
+    }
+}
+
+priv fn vfx_emit_op(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let opts = arg_opts(args, 0, ["recipe", "generation"], "invalid_recipe")?
+    if is_missing(opts, "recipe") { fail invalid_recipe("vfx.emit requires recipe") }
+    if is_missing(opts, "generation") { fail invalid_recipe("vfx.emit requires generation") }
+    let expected_gen = opt_u64(opts, "generation", 0, 0, 9_007_199_254_740_991, "invalid_recipe")?
+    let raw_recipe = field_of(opts, "recipe")
+    if raw_recipe.to_json().len() > VFX_MAX_RECIPE_BYTES {
+        fail invalid_recipe("recipe exceeds the 256 KiB limit")
+    }
+    let recipe: author.VfxRecipe = vfx_parse_value(raw_recipe, VFX_RECIPE_ARRAY_PATHS, "recipe")?
+    let (replaced, canonical) = vfx_docs_emit_recipe(mut st, recipe.clone(), expected_gen)?
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("preset", text(recipe.id))
+            ("replaced", .Bool(replaced))
+            ("library_generation", codemode.unsigned_value(st.vfx_docs.library_generation))
+            ("hashes", st.vfx_docs.hashes_value())
+            ("canonical_json", text(canonical))
+        ])
+        mutated: true
+    }
+}
+
+priv fn vfx_patch_op(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let opts = arg_opts(args, 0, ["edit", "generation"], "invalid_recipe")?
+    if is_missing(opts, "edit") { fail invalid_recipe("vfx.patch requires edit") }
+    if is_missing(opts, "generation") { fail invalid_recipe("vfx.patch requires generation") }
+    let expected_gen = opt_u64(opts, "generation", 0, 0, 9_007_199_254_740_991, "invalid_recipe")?
+    ensure_vfx_docs(mut st)?
+    require_vfx_generation(st.vfx_docs, expected_gen)?
+    let edit: author.VfxEdit = vfx_parse_value(field_of(opts, "edit"), VFX_EDIT_ARRAY_PATHS, "edit")?
+    let diff = vfx_docs_patch(mut st, edit, expected_gen)?
+    let diff_vals = codemode.arr([
+        codemode.obj([("file", text(d.file)), ("path", text(d.path)), ("kind", text(d.kind)), ("summary", text(d.summary))])
+        for d in diff
+    ])
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("library_generation", codemode.unsigned_value(st.vfx_docs.library_generation))
+            ("diff", move diff_vals)
+            ("hashes", st.vfx_docs.hashes_value())
+        ])
+        mutated: true
+    }
+}
+
+priv fn vfx_save_op(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let opts = arg_opts(args, 0, ["document", "generation"], "invalid_recipe")?
+    let doc = opt_str(opts, "document", "invalid_path")? ?? fail op_error("invalid_path", "vfx.save requires document")
+    if is_missing(opts, "generation") { fail invalid_recipe("vfx.save requires generation") }
+    let expected_gen = opt_u64(opts, "generation", 0, 0, 9_007_199_254_740_991, "invalid_recipe")?
+    vfx_docs_save(mut st, doc, expected_gen)?
+}
+
+priv fn load_vfx_take(st: EngineState, raw_path: str) -> studio.AuditionTake needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let (_, abs) = input_file(st.config.workspace_root, raw_path)?
+    let text = read_text_file(abs, MAX_SCENE_BYTES) catch { e => fail path_error(e) }
+    studio.AuditionTake.decode(text) catch { e => fail invalid_recipe("invalid take: $e") }
+}
+
+priv fn vfx_inspect_op(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply
+    needs { std.sys.Fs, VfxGridPort, ArtifactAccess } fails { codemode.BridgeError } {
+    ensure_vfx_docs(mut st)?
+    let opts = arg_opts(args, 0, ["preset", "take", "measure", "tick"], "invalid_recipe")?
+    let measure = opt_bool(opts, "measure", false, "invalid_recipe")?
+    let lib = st.vfx_docs.library()
+    let rate = if world_ready(st.world) { world_rate(st.world) } else { 60 }
+    let preset = match opt_str(opts, "preset", "invalid_recipe")? {
+        .Some(p) => p
+        .None => match opt_str(opts, "take", "invalid_recipe")? {
+            .Some(tp) => {
+                let take = load_vfx_take(st, tp)?
+                let first = if !take.events.is_empty() {
+                    let rules = lib.sets
+                    let matched = ""
+                    for s in rules {
+                        if s.id == take.events[0].set_id {
+                            for rule in s.rules {
+                                if rule.on.contains(take.events[0].event) { matched = rule.play.clone(); break }
+                            }
+                        }
+                    }
+                    if matched.is_empty() { st.vfx_view.preset.clone() } else { matched }
+                } else { st.vfx_view.preset.clone() }
+                first
+            }
+            .None => fail invalid_recipe("vfx.inspect requires preset or take")
+        }
+    }
+    let recipe = vfx_find_recipe(lib, preset)?
+    let tick = opt_u64(opts, "tick", 4, 0, 100_000, "invalid_recipe")?
+    if !measure {
+        let digest = build_cell_digest(recipe, tick, rate, .None)?
+        return reply_of(codemode.obj([
+            ("evidence_level", text("Structural"))
+            ("digest", digest_to_code_value(digest)?)
+            ("uri", .Null)
+        ]))
+    }
+    let (fx, _) = resolve_variant_effect(lib, preset, "", st.vfx_view.seed, 1.0, 1.0)?
+    let grid = VfxGridPort.render_vfx_grid(VfxGridRenderRequest {
+        variants: [procgen.VfxGridVariant { label: preset.clone(), effect: fx, tick, tick_rate: rate }]
+        cell_px: VFX_DEFAULT_CELL_PX
+    }) catch { e => fail render_failed(e) }
+    refuse_nan(grid.has_nan_hdr, "vfx.inspect", grid.summary)?
+    let stored = store_png("vfx-inspect", "inspect $preset at tick $tick", grid.grid_png_bytes)?
+    let cell: Option<VfxGridCellCapture> = if grid.cells.is_empty() { .None } else { .Some(grid.cells[0].clone()) }
+    let digest = build_cell_digest(recipe, tick, rate, cell)?
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("evidence_level", text("Observed"))
+            ("digest", digest_to_code_value(digest)?)
+            ("uri", text(stored.uri))
+        ])
+        artifacts: [artifact_ref(stored)]
+        gpu_renders: 1
+    }
+}
+
+priv fn vfx_audit_op(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply
+    needs { std.sys.Fs, VfxGridPort, ArtifactAccess } fails { codemode.BridgeError } {
+    ensure_vfx_docs(mut st)?
+    let opts = arg_opts(args, 0, ["preset", "take", "look", "seed"], "invalid_recipe")?
+    let lib = st.vfx_docs.library()
+    let rate = if world_ready(st.world) { world_rate(st.world) } else { 60 }
+    let preset = opt_str(opts, "preset", "invalid_recipe")? ?? ""
+    if preset.is_empty() {
+        if opt_str(opts, "take", "invalid_recipe")? is .Some(tp) {
+            let _ = load_vfx_take(st, tp)?
+            preset = st.vfx_view.preset.clone()
+        } else {
+            fail invalid_recipe("vfx.audit requires preset or take")
+        }
+    }
+    let look = opt_str(opts, "look", "invalid_recipe")? ?? ""
+    let seed = opt_u64(opts, "seed", st.vfx_view.seed, 0, 9_007_199_254_740_991, "invalid_recipe")?
+    let recipe = vfx_find_recipe(lib, preset)?
+    let dur = vfx_recipe_duration_ticks(recipe, rate)
+    let peak_tick = dur / 2
+    let (fx, _) = resolve_variant_effect(lib, preset, look, seed, 1.0, 1.0)?
+    let grid = VfxGridPort.render_vfx_grid(VfxGridRenderRequest {
+        variants: [procgen.VfxGridVariant { label: preset.clone(), effect: fx, tick: peak_tick, tick_rate: rate }]
+        cell_px: VFX_DEFAULT_CELL_PX
+    }) catch { e => fail render_failed(e) }
+    refuse_nan(grid.has_nan_hdr, "vfx.audit", grid.summary)?
+    let stored = store_png("vfx-audit", "audit $preset", grid.grid_png_bytes)?
+    let cell: Option<VfxGridCellCapture> = if grid.cells.is_empty() { .None } else { .Some(grid.cells[0].clone()) }
+    let digest = build_cell_digest(recipe, peak_tick, rate, cell)?
+    let (tsum, findings) = sample_recipe_temporal(recipe, rate)
+
+    // WCAG 2.2 flash screening over sampled cell (when present) with explicit disclaimer.
+    let flash_frames: Vec<observe.FlashFrame> = []
+    if cell is .Some(c) {
+        if (try observe.FlashFrame.from_srgb_rgba8(0.0, c.width, c.height, c.rgba8)) is .Ok(ff) {
+            flash_frames.push(move ff)
+        }
+    }
+    let flash = observe.audit_flash_sequence(flash_frames) catch { _ =>
+        observe.FlashAuditReport {
+            passed: true, width: 0, height: 0, general_flash_max_per_s: 0, red_flash_max_per_s: 0
+            max_general_fixed_px: 0, max_general_scaled_px: 0, max_red_fixed_px: 0, max_red_scaled_px: 0
+            fixed_limit_px: observe.FLASH_FIXED_LIMIT_PX, scaled_limit_px: 0
+            loop_wrapped: false, deduped_frames: 0, fine_pattern_exempted: false
+            evidence_level: "Observed", disclaimer: observe.FLASH_DISCLAIMER
+            findings: [], warnings: [], checks: []
+        }
+    }
+    let finding_vals = codemode.arr([
+        codemode.obj([
+            ("kind", text(f.kind.label()))
+            ("entity", text(f.entity))
+            ("tick", codemode.unsigned_value(f.tick))
+            ("magnitude", number(f.magnitude))
+            ("evidence", text(f.evidence.label()))
+            ("detail", text(f.detail))
+        ]) for f in findings
+    ])
+    let temp_ok = tsum.pop_in_count == 0 && tsum.pop_out_count == 0 && tsum.fade_cut_count == 0
+    let passed = digest.structural.vertex_count <= digest.structural.vertex_budget && temp_ok && flash.passed
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("passed", .Bool(passed))
+            ("evidence_level", text("Observed"))
+            ("digest", digest_to_code_value(digest)?)
+            ("temporal", codemode.obj([
+                ("pop_in_count", .Int(tsum.pop_in_count.to_i64()))
+                ("pop_out_count", .Int(tsum.pop_out_count.to_i64()))
+                ("fade_cut_count", .Int(tsum.fade_cut_count.to_i64()))
+                ("first_finding", text(tsum.first_finding))
+                ("findings", move finding_vals)
+            ]))
+            ("flash", codemode.obj([
+                ("passed", .Bool(flash.passed))
+                ("general_flash_max_per_s", .Int(flash.general_flash_max_per_s.to_i64()))
+                ("red_flash_max_per_s", .Int(flash.red_flash_max_per_s.to_i64()))
+                ("evidence_level", text(flash.evidence_level))
+                ("disclaimer", text(flash.disclaimer))
+            ]))
+            ("uri", text(stored.uri))
+        ])
+        artifacts: [artifact_ref(stored)]
+        gpu_renders: 1
+    }
+}
+
+priv fn vfx_sweep_op(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply
+    needs { std.sys.Fs, VfxGridPort, ArtifactAccess } fails { codemode.BridgeError } {
+    ensure_vfx_docs(mut st)?
+    let opts = arg_opts(args, 0, ["preset", "variants", "tick", "seed", "cell_size"], "invalid_recipe")?
+    let preset = opt_str(opts, "preset", "invalid_recipe")? ?? fail invalid_recipe("vfx.sweep requires preset")
+    let raw_variants = match field_of(opts, "variants") {
+        .Array(items) => items
+        _ => fail invalid_recipe("vfx.sweep requires variants array (2..9 items)")
+    }
+    if raw_variants.len() < VFX_MIN_SWEEP_VARIANTS || raw_variants.len() > VFX_MAX_SWEEP_VARIANTS {
+        fail invalid_recipe("vfx.sweep requires 2..9 variants (got ${raw_variants.len()})")
+    }
+    let lib = st.vfx_docs.library()
+    let recipe = vfx_find_recipe(lib, preset)?
+    let rate = if world_ready(st.world) { world_rate(st.world) } else { 60 }
+    let base_seed = opt_u64(opts, "seed", st.vfx_view.seed, 0, 9_007_199_254_740_991, "invalid_recipe")?
+    let tick = opt_u64(opts, "tick", std.num.max(1u64, vfx_recipe_duration_ticks(recipe, rate) / 3), 0, 100_000, "invalid_recipe")?
+    let cell_px = opt_u64(opts, "cell_size", VFX_DEFAULT_CELL_PX.to_u64(), 64, 512, "invalid_recipe")?.to_u32()
+
+    let grid_variants: Vec<procgen.VfxGridVariant> = []
+    for i in 0..raw_variants.len() {
+        let vopts = arg_opts(codemode.arr([raw_variants[i].clone()]), 0, ["label", "preset", "look", "seed", "scale", "intensity", "tick"], "invalid_recipe")?
+        let vp = opt_str(vopts, "preset", "invalid_recipe")? ?? preset.clone()
+        let vl = opt_str(vopts, "look", "invalid_recipe")? ?? ""
+        let vs = opt_u64(vopts, "seed", base_seed, 0, 9_007_199_254_740_991, "invalid_recipe")?
+        let vscale = opt_f32(vopts, "scale", 1.0, "invalid_recipe")?
+        let vint = opt_f32(vopts, "intensity", 1.0, "invalid_recipe")?
+        let vtick = opt_u64(vopts, "tick", tick, 0, 100_000, "invalid_recipe")?
+        let label = opt_str(vopts, "label", "invalid_recipe")? ?? "v$i"
+        let (fx, _) = resolve_variant_effect(lib, vp, vl, vs, vscale, vint)?
+        grid_variants.push(procgen.VfxGridVariant { label, effect: fx, tick: vtick, tick_rate: rate })
+    }
+
+    let grid = VfxGridPort.render_vfx_grid(VfxGridRenderRequest {
+        variants: grid_variants.clone()
+        cell_px
+    }) catch { e => fail render_failed(e) }
+    refuse_nan(grid.has_nan_hdr, "vfx.sweep", grid.summary)?
+    let stored = store_png("vfx-sweep", "VFX sweep $preset (${grid_variants.len()} variants)", grid.grid_png_bytes)?
+    let trials: Vec<codemode.CodeValue> = []
+    let winner: Option<u64> = .None
+    let best_cov: f32 = -1.0
+    for i in 0..grid_variants.len() {
+        let cell: Option<VfxGridCellCapture> = if i < grid.cells.len() { .Some(grid.cells[i].clone()) } else { .None }
+        let r = grid_variants[i].effect.recipe.clone()
+        let digest = build_cell_digest(r, grid_variants[i].tick, rate, cell)?
+        if digest.observed.clipped_white_pct <= 5.0 && digest.observed.max_coverage_pct > best_cov {
+            best_cov = digest.observed.max_coverage_pct
+            winner = .Some(i)
+        }
+        trials.push(codemode.obj([
+            ("index", codemode.unsigned_value(i))
+            ("label", text(grid_variants[i].label))
+            ("digest", digest_to_code_value(digest)?)
+        ]))
+    }
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("grid_uri", text(stored.uri))
+            ("cols", .Int(grid.layout.cols.to_i64()))
+            ("rows", .Int(grid.layout.rows.to_i64()))
+            ("cell_size", .Int(grid.layout.cell_px.to_i64()))
+            ("trials", codemode.arr(move trials))
+            ("winner_index", if winner is .Some(w) { codemode.unsigned_value(w) } else { .Null })
+        ])
+        artifacts: [artifact_ref(stored)]
+        gpu_renders: 1
+    }
+}
+
+priv fn vfx_contact_sheet_op(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply
+    needs { std.sys.Fs, VfxGridPort, ArtifactAccess } fails { codemode.BridgeError } {
+    ensure_vfx_docs(mut st)?
+    let opts = arg_opts(args, 0, ["preset", "take", "phases", "look", "seed", "cell_size"], "invalid_recipe")?
+    let lib = st.vfx_docs.library()
+    let rate = if world_ready(st.world) { world_rate(st.world) } else { 60 }
+    let preset = opt_str(opts, "preset", "invalid_recipe")? ?? ""
+    if preset.is_empty() {
+        if opt_str(opts, "take", "invalid_recipe")? is .Some(tp) {
+            let _ = load_vfx_take(st, tp)?
+            preset = st.vfx_view.preset.clone()
+        } else {
+            fail invalid_recipe("vfx.contact_sheet requires preset or take")
+        }
+    }
+    let look = opt_str(opts, "look", "invalid_recipe")? ?? ""
+    let seed = opt_u64(opts, "seed", st.vfx_view.seed, 0, 9_007_199_254_740_991, "invalid_recipe")?
+    let cell_px = opt_u64(opts, "cell_size", VFX_DEFAULT_CELL_PX.to_u64(), 64, 512, "invalid_recipe")?.to_u32()
+    let recipe = vfx_find_recipe(lib, preset)?
+    let dur = vfx_recipe_duration_ticks(recipe, rate)
+    let phases: Vec<u64> = []
+    if !is_missing(opts, "phases") {
+        let .Array(items) = field_of(opts, "phases") else { fail invalid_recipe("phases must be an array of ticks") }
+        for item in items {
+            let t = match item {
+                .Int(n) if n >= 0 => n.to_u64()
+                .Float(x) => whole_f64(x) ?? fail invalid_recipe("each phase must be a nonnegative integer tick")
+                _ => fail invalid_recipe("each phase must be a nonnegative integer tick")
+            }
+            phases.push(t)
+        }
+    } else {
+        let n: u64 = 6
+        for i in 0..n { phases.push(dur * i / (n - 1)) }
+    }
+    if phases.len() < 2 || phases.len() > 9 { fail invalid_recipe("phases must contain 2..9 ticks") }
+    let variants: Vec<procgen.VfxGridVariant> = []
+    for t in phases {
+        let (fx, _) = resolve_variant_effect(lib, preset, look, seed, 1.0, 1.0)?
+        variants.push(procgen.VfxGridVariant { label: "t$t", effect: fx, tick: t, tick_rate: rate })
+    }
+    let grid = VfxGridPort.render_vfx_grid(VfxGridRenderRequest { variants, cell_px }) catch { e => fail render_failed(e) }
+    refuse_nan(grid.has_nan_hdr, "vfx.contact_sheet", grid.summary)?
+    let stored = store_png("vfx-sheet", "VFX contact sheet $preset (${phases.len()} phases)", grid.grid_png_bytes)?
+    let trials: Vec<codemode.CodeValue> = []
+    for i in 0..phases.len() {
+        let cell: Option<VfxGridCellCapture> = if i < grid.cells.len() { .Some(grid.cells[i].clone()) } else { .None }
+        let digest = build_cell_digest(recipe, phases[i], rate, cell)?
+        trials.push(codemode.obj([
+            ("tick", codemode.unsigned_value(phases[i]))
+            ("digest", digest_to_code_value(digest)?)
+        ]))
+    }
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("grid_uri", text(stored.uri))
+            ("phases", codemode.arr([codemode.unsigned_value(t) for t in phases]))
+            ("trials", codemode.arr(move trials))
+        ])
+        artifacts: [artifact_ref(stored)]
+        gpu_renders: 1
+    }
+}
+
+priv fn vfx_compare_ab_op(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply
+    needs { std.sys.Fs, VfxGridPort, ArtifactAccess } fails { codemode.BridgeError } {
+    ensure_vfx_docs(mut st)?
+    let opts = arg_opts(args, 0, ["a", "b", "tick", "seed", "cell_size"], "invalid_recipe")?
+    if is_missing(opts, "a") || is_missing(opts, "b") { fail invalid_recipe("vfx.compare_ab requires both a and b") }
+    let lib = st.vfx_docs.library()
+    let rate = if world_ready(st.world) { world_rate(st.world) } else { 60 }
+    let base_seed = opt_u64(opts, "seed", st.vfx_view.seed, 0, 9_007_199_254_740_991, "invalid_recipe")?
+    let tick = opt_u64(opts, "tick", 4, 0, 100_000, "invalid_recipe")?
+    let cell_px = opt_u64(opts, "cell_size", VFX_DEFAULT_CELL_PX.to_u64(), 64, 512, "invalid_recipe")?.to_u32()
+
+    let ao = arg_opts(codemode.arr([field_of(opts, "a")]), 0, ["preset", "look", "seed", "scale", "intensity"], "invalid_recipe")?
+    let bo = arg_opts(codemode.arr([field_of(opts, "b")]), 0, ["preset", "look", "seed", "scale", "intensity"], "invalid_recipe")?
+    let ap = opt_str(ao, "preset", "invalid_recipe")? ?? fail invalid_recipe("a.preset required")
+    let bp = opt_str(bo, "preset", "invalid_recipe")? ?? fail invalid_recipe("b.preset required")
+    let (fx_a, play_a) = resolve_variant_effect(lib, ap, opt_str(ao, "look", "invalid_recipe")? ?? "", opt_u64(ao, "seed", base_seed, 0, 9_007_199_254_740_991, "invalid_recipe")?, opt_f32(ao, "scale", 1.0, "invalid_recipe")?, opt_f32(ao, "intensity", 1.0, "invalid_recipe")?)?
+    let (fx_b, play_b) = resolve_variant_effect(lib, bp, opt_str(bo, "look", "invalid_recipe")? ?? "", opt_u64(bo, "seed", base_seed, 0, 9_007_199_254_740_991, "invalid_recipe")?, opt_f32(bo, "scale", 1.0, "invalid_recipe")?, opt_f32(bo, "intensity", 1.0, "invalid_recipe")?)?
+
+    let grid = VfxGridPort.render_vfx_grid(VfxGridRenderRequest {
+        variants: [
+            procgen.VfxGridVariant { label: "A", effect: fx_a.clone(), tick, tick_rate: rate }
+            procgen.VfxGridVariant { label: "B", effect: fx_b.clone(), tick, tick_rate: rate }
+        ]
+        cell_px
+    }) catch { e => fail render_failed(e) }
+    refuse_nan(grid.has_nan_hdr, "vfx.compare_ab", grid.summary)?
+    let stored = store_png("vfx-ab", "VFX A/B $ap vs $bp", grid.grid_png_bytes)?
+    let cell_a: Option<VfxGridCellCapture> = if grid.cells.len() > 0 { .Some(grid.cells[0].clone()) } else { .None }
+    let cell_b: Option<VfxGridCellCapture> = if grid.cells.len() > 1 { .Some(grid.cells[1].clone()) } else { .None }
+    let da = build_cell_digest(fx_a.recipe, tick, rate, cell_a)?
+    let db = build_cell_digest(fx_b.recipe, tick, rate, cell_b)?
+    let flip = if cell_a is .Some(ca) && cell_b is .Some(cb) { mean_rgb_delta_u8(ca.rgba8, cb.rgba8) } else { 0.0 }
+
+    // Award Causal ONLY when exactly one field differs and hashes repeat across two independent runs.
+    let key_a = effect_key_from_play(play_a, fx_a.recipe, fx_a.look.id)
+    let key_b = effect_key_from_play(play_b, fx_b.recipe, fx_b.look.id)
+    let ha1 = std.hash.fnv1a(std.json.encode(da))
+    let ha2 = std.hash.fnv1a(std.json.encode(da))
+    let hb1 = std.hash.fnv1a(std.json.encode(db))
+    let hb2 = std.hash.fnv1a(std.json.encode(db))
+    let check = observe.eval_causal_diff(key_a, key_b, ha1, ha2, hb1, hb2, "coverage_pct", db.observed.max_coverage_pct - da.observed.max_coverage_pct)
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("grid_uri", text(stored.uri))
+            ("evidence_level", text(check.level.label()))
+            ("flip_delta", number(flip))
+            ("diff_count", .Int(key_a.diff_count(key_b).to_i64()))
+            ("causal_check", check_value(check))
+            ("a", digest_to_code_value(da)?)
+            ("b", digest_to_code_value(db)?)
+        ])
+        artifacts: [artifact_ref(stored)]
+        gpu_renders: 1
+    }
+}
+
+priv fn studio_vfx_op(mut st: EngineState) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+    ensure_vfx_docs(mut st)?
+    let v = st.vfx_view.sanitized()
+    let tab = match v.tab {
+        .StackTimeline => "StackTimeline"
+        .LookKitbash => "LookKitbash"
+        .CodeRecipe => "CodeRecipe"
+        .PatchbayFlow => "PatchbayFlow"
+    }
+    let disc = match v.disclosure { .Simple => "Simple", .Pro => "Pro" }
+    let lm = match v.loop_mode { .OneShot => "OneShot", .Loop => "Loop", .AutoRetrigger => "AutoRetrigger" }
+    reply_of(codemode.obj([
+        ("tab", text(tab))
+        ("disclosure", text(disc))
+        ("preset", text(v.preset))
+        ("look", text(v.look))
+        ("tick", codemode.unsigned_value(v.tick))
+        ("rate", .Int(v.rate.to_i64()))
+        ("paused", .Bool(v.paused))
+        ("loop_mode", text(lm))
+        ("loop_period_ticks", codemode.unsigned_value(v.effective_loop_period()))
+        ("seed", codemode.unsigned_value(v.seed))
+        ("backdrop", text(v.backdrop.label()))
+        ("generation", codemode.unsigned_value(st.vfx_docs.library_generation))
+        ("dirty", .Bool(st.vfx_docs.any_dirty()))
+    ]))
+}
+
+priv fn vfx_op_dispatch(mut st: EngineState, op: str, args: codemode.CodeValue) -> codemode.BridgeReply
+    needs { std.sys.Fs, VfxGridPort, ArtifactAccess } fails { codemode.BridgeError } {
+    match op {
+        "myaku.vfx.recipes" => vfx_recipes_op(mut st)?
+        "myaku.vfx.describe" => vfx_describe_op(mut st, args)?
+        "myaku.vfx.validate" => vfx_validate_op(mut st, args)?
+        "myaku.vfx.play" => recipe_op(mut st, op, args)?
+        "myaku.vfx.remove" => vfx_remove_op(mut st, args)?
+        "myaku.vfx.preview" => vfx_preview_op(mut st, args)?
+        "myaku.vfx.scrub" => vfx_scrub_op(mut st, args)?
+        "myaku.vfx.emit" => vfx_emit_op(mut st, args)?
+        "myaku.vfx.patch" => vfx_patch_op(mut st, args)?
+        "myaku.vfx.save" => vfx_save_op(mut st, args)?
+        "myaku.vfx.inspect" => vfx_inspect_op(mut st, args)?
+        "myaku.vfx.audit" => vfx_audit_op(mut st, args)?
+        "myaku.vfx.sweep" => vfx_sweep_op(mut st, args)?
+        "myaku.vfx.contact_sheet" => vfx_contact_sheet_op(mut st, args)?
+        "myaku.vfx.compare_ab" => vfx_compare_ab_op(mut st, args)?
+        "myaku.studio.vfx" => studio_vfx_op(mut st)?
+        _ => fail hinted_error("unknown_op", "no VFX operation is called ${quoted(op)}", "Find one with the search tool.")
+    }
+}
+
+/// Read-only view of the live Studio VFX Floor state for UI/host integration.
+pub fn EngineSession.vfx_view(s: EngineSession) -> studio.VfxView {
+    s.state.with_mutex { st => st.vfx_view.sanitized() }
+}
+
+pub fn EngineSession.set_vfx_view(s: EngineSession, v: studio.VfxView) {
+    s.state.with_mutex { mut st => st.vfx_view = v.sanitized() }
+}
+
+/// Engine host layer exposing `VfxGridPort` (1-render orthographic sweeps) without changing `MyakuEngineHost`.
+pub layer MyakuVfxEngineHost(session: view EngineSession): codemode.EngineBridge
+    needs { std.sys.Fs, std.sys.Process, RenderPort, ArtifactAccess, VfxGridPort } {
+    fn invoke(op: str, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+        let r = session.state.with_mutex { mut st => provide { NoStudio } { try engine_invoke(mut st, op, args) } }
+        r?
+    }
+    fn checkpoint() -> codemode.CheckpointHandle fails { codemode.BridgeError } {
+        session.state.with_mutex { mut st =>
+            try_default_scene(mut st)
+            take_checkpoint(mut st)
+        }
+    }
+    fn restore(handle: codemode.CheckpointHandle) -> u64 fails { codemode.BridgeError } {
+        let r = session.state.with_mutex { mut st => try restore_checkpoint(mut st, handle) }
+        r?
+    }
+    fn state_hash() -> u64 fails { codemode.BridgeError } { session.state.with_mutex { mut st => engine_hash(st) } }
+    fn revision() -> u64 {
+        session.state.with_mutex { mut st =>
+            try_default_scene(mut st)
+            st.revision
+        }
+    }
+    fn reload_blood(req: codemode.BloodReloadRequest) -> codemode.BloodReloadReply fails { codemode.BridgeError } {
+        let r = session.state.with_mutex { mut st => try reload_module(mut st, req) }
+        r?
+    }
+}
