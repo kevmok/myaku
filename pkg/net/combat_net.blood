@@ -1,0 +1,167 @@
+namespace myaku_net
+
+pub const MAX_REWIND_TICKS: u64 = 12
+pub const PARRY_GRACE_TICKS: u64 = 2
+
+@derive(Copy, Eq)
+pub enum ActorGuard { Idle, DeflectWindow, Blocking, Cooldown }
+
+/// Server-owned box center and positive half extents, in millimetres.
+@derive(Copy, Eq)
+pub struct CombatActor {
+    pub id: core.NetId
+    pub center: [i32; 3]
+    pub half: [u16; 3]
+    pub guard: ActorGuard = .Idle
+}
+
+@derive(Copy)
+priv struct ActorFrame {
+    tick: u64 = 0
+    count: u64 = 0
+    actors: [CombatActor; 16] = [CombatActor {
+        id: core.NetId { raw: 0 }, center: [0; 3], half: [0; 3]
+    }; 16]
+}
+
+pub struct AuthoritativeHistory {
+    priv frames: [ActorFrame; 32] = [ActorFrame {}; 32]
+    priv latest: Option<u64> = .None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn AuthoritativeHistory.record(mut h: AuthoritativeHistory, tick: u64, actors: [CombatActor]) fails { Error } {
+    if h.latest is .Some(last) && tick <= last { fail .TickRegression }
+    if actors.len() > 16 { fail .QueueOverflow }
+    for i in 0..actors.len() {
+        let a = actors[i]
+        if !a.id.is_valid() { fail .InvalidNetId }
+        for extent in a.half { if extent == 0 { fail .InvalidEntity } }
+        for j in 0..i { if actors[j].id == a.id { fail .DuplicateNetId } }
+    }
+    let slot = tick % 32
+    h.frames[slot].tick = tick
+    h.frames[slot].count = actors.len()
+    for i in 0..actors.len() { h.frames[slot].actors[i] = actors[i] }
+    h.latest = .Some(tick)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn AuthoritativeHistory.actor(h: AuthoritativeHistory, tick: u64, id: core.NetId) -> Option<CombatActor> {
+    let now = h.latest?
+    if tick > now || now - tick > MAX_REWIND_TICKS { return .None }
+    let slot = tick % 32
+    if h.frames[slot].tick != tick { return .None }
+    for i in 0..h.frames[slot].count {
+        let a = h.frames[slot].actors[i]
+        if a.id == id { return .Some(a) }
+    }
+    .None
+}
+
+/// Constructed by the server from accepted input and equipped weapon.
+/// Reach is clipped to static scenery by the live world, which never rewinds.
+@derive(Copy)
+pub struct AttackRay {
+    pub attacker: core.NetId
+    pub aim: [i16; 3]
+    pub reach_mm: u32
+    pub local_hitstop_ticks: u8 = 0
+}
+
+// Slab intersection against a finite segment. Parallel axes must be inside.
+priv fn box_contact(origin: [i32; 3], direction: [f64; 3], reach: f64, target: CombatActor) -> Option<f64> {
+    let near = 0.0
+    let far = reach
+    for i in 0..3 {
+        let delta = target.center[i].to_f64() - origin[i].to_f64()
+        let half = target.half[i].to_f64()
+        if direction[i] == 0.0 {
+            if delta < -half || delta > half { return .None }
+            continue
+        }
+        let a = (delta - half) / direction[i]
+        let b = (delta + half) / direction[i]
+        near = std.num.max(near, std.num.min(a, b))
+        far = std.num.min(far, std.num.max(a, b))
+        if far < near { return .None }
+    }
+    .Some(near)
+}
+
+/// The server supplies the verified render clock and its own snapshot buffer
+/// for this peer. Only exact authoritative history supplies hit geometry.
+/// Short melee strikes use the same finite segment as ranged hitscan.
+@budget(max_heap_allocs: 0)
+pub fn AuthoritativeHistory.resolve(h: AuthoritativeHistory, views: InterpolationBuffer,
+    render_tick: u64, attack: AttackRay, id: core.EventOccurrenceId) -> Option<HitConfirm> {
+    let now = h.latest?
+    if id.tick != now || render_tick > now || attack.reach_mm == 0 { return .None }
+    let delay = views.interp_delay_ticks.to_u64()
+    let viewed = std.u64.saturating_sub(render_tick, delay)
+    let tick = std.num.max(viewed, std.u64.saturating_sub(now, MAX_REWIND_TICKS))
+    let shooter = h.actor(tick, attack.attacker)?
+    let _ = h.actor(now, attack.attacker)?
+    let length_sq = 0.0
+    for v in attack.aim { length_sq += v.to_f64() * v.to_f64() }
+    if length_sq == 0.0 { return .None }
+    let length = std.f64.sqrt(length_sq)
+    let direction = [0.0f64; 3]
+    for i in 0..3 { direction[i] = attack.aim[i].to_f64() / length }
+    let nearest = attack.reach_mm.to_f64()
+    let defender = core.NetId.invalid()
+    let slot = tick % 32
+    for i in 0..h.frames[slot].count {
+        let a = h.frames[slot].actors[i]
+        if a.id == attack.attacker { continue }
+        let .Some(distance) = box_contact(shooter.center, direction, nearest, a) else { continue }
+        if distance == nearest && defender.is_valid() && a.id.raw >= defender.raw { continue }
+        nearest = distance
+        defender = a.id
+    }
+    if !defender.is_valid() { return .None }
+    let sample = views.sample_with_mode(defender, render_tick)?
+    if sample.mode != .Exact && sample.mode != .Interpolated { return .None }
+    let _ = h.actor(now, defender)?
+    let outcome = HitOutcome.Hit
+    // No future projections. Missing guard history fails closed.
+    for offset in 0..=std.num.min(now - tick, PARRY_GRACE_TICKS) {
+        let pose = h.actor(tick + offset, defender)?
+        if pose.guard == .DeflectWindow { outcome = .Parried }
+    }
+    .Some(HitConfirm {
+        id, view_tick: tick, attacker: attack.attacker, defender, outcome
+        local_hitstop_ticks: attack.local_hitstop_ticks
+    })
+}
+
+/// Q8 EWMA of RTT and absolute deviation. Reserve a tick for snapshot
+/// cadence, rise by at most one tick per sample, shrink after eight lows.
+@derive(Copy, Eq)
+pub struct JitterEstimator {
+    priv mean_q8: u32 = 0
+    priv deviation_q8: u32 = 0
+    priv lows: u8 = 0
+    pub interp_delay_ticks: u32 = 4
+}
+
+@budget(max_heap_allocs: 0)
+pub fn JitterEstimator.observe(mut j: JitterEstimator, rtt_ticks: u32) -> u32 {
+    let sample = std.num.clamp(rtt_ticks, 1, 120) * 256
+    if j.mean_q8 == 0 { j.mean_q8 = sample }
+    let diff = std.num.max(sample, j.mean_q8) - std.num.min(sample, j.mean_q8)
+    j.mean_q8 = (7 * j.mean_q8 + sample + 4) / 8
+    j.deviation_q8 = (7 * j.deviation_q8 + diff + 4) / 8
+    let target = std.num.clamp(1 + (j.mean_q8 + 2 * j.deviation_q8 + 511) / 512, 2, 12)
+    if target < j.interp_delay_ticks {
+        j.lows += 1
+        if j.lows == 8 {
+            j.interp_delay_ticks -= 1
+            j.lows = 0
+        }
+    } else {
+        j.lows = 0
+        if target > j.interp_delay_ticks { j.interp_delay_ticks += 1 }
+    }
+    j.interp_delay_ticks
+}
