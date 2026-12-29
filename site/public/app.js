@@ -390,7 +390,7 @@ const CAPABILITIES = [
   }
 ];
 
-const RELEASE_TAG = "v0.3.1";
+const RELEASE_TAG = "v0.3.2";
 const RELEASES = "https://github.com/kevmok/myaku/releases";
 const RELEASE_BASE = `${RELEASES}/download/${RELEASE_TAG}`;
 const CURSOR_DEEPLINK = "cursor://anysphere.cursor-deeplink/mcp/install?name=myaku&config=eyJjb21tYW5kIjoiL2Jpbi9zaCIsImFyZ3MiOlsiLWMiLCJleGVjIFwiJEhPTUUvLm15YWt1L2Jpbi9teWFrdVwiIG1jcCAtLXN0ZGlvIC0tYWxsb3ctd3JpdGVzIl19";

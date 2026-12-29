@@ -290,7 +290,7 @@ tools/export_web3d.sh --scene scenes/sandbox3d.json --out /tmp/box3d   # one Sce
 - **Editor scope.** Studio focuses on scenes, models, levels, replay and inspection. It has no asset store or general-purpose visual scripting suite.
 - **Production scale.** Myaku targets indie 2D and 3D games. AAA open-world streaming and console certification are outside the current scope.
 - **API stability.** Pre-1.0 Blood APIs can change between releases. Check the release notes before upgrading a custom game.
-- **Native platforms.** The `v0.3.1` prebuilt bundle targets macOS on Apple Silicon with Metal. The browser demos use WebAssembly. Universal macOS, Linux, Steam Deck and Windows distribution are planned for `v0.4.0`.
+- **Native platforms.** The `v0.3.2` prebuilt bundle targets macOS on Apple Silicon with Metal. The browser demos use WebAssembly. Universal macOS, Linux, Steam Deck and Windows distribution are planned for `v0.4.0`.
 - **Toolchain.** Blood is a young language. Compiling custom engine or gameplay code requires Blood `0.0.25`. The prebuilt tools can run declarative scenes and sandboxed Lua without the compiler.
 
 ---
