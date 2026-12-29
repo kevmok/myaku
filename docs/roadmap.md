@@ -4,8 +4,16 @@
 | --- | --- |
 | `v0.3.1` | Shipped together on macOS Apple Silicon. Engine fixes, gameplay, animation, Studio, rendering, audio, networking and player parity share one release. |
 | `v0.3.2` | Smooth Baku character bodies & rigs, first-class bone sockets, `HumanoidMap` gait wiring, hardened drop-in glTF import, controller motion signals, charge/guard timing primitives, mesh-first HDR VFX and standalone Studio VFX Test Floor. |
-| `v0.3.3+` | GPU vertex-delta skinning for morph targets, stabilization, polish, performance work and showcase games. |
+| `v0.3.3` | AI-first end-to-end game authoring (116 Code Mode MCP ops across 23 namespaces), One Executable Game contract (`myaku.project.{apply,run}` + `--strict-pak` player), unified VFX Studio × `v0.3.2` HDR shells/flipbooks/`AuditionTake`, declarative audio/UI/2D authoring, and gameplay-core + game-feel primitives. |
+| `v0.3.4+` | GPU vertex-delta skinning for morph targets, stabilization, polish, performance work and showcase games. |
 | `v0.4.0` | Cross-Platform Public Launch with native macOS, Linux, Steam Deck and Windows distribution. |
+
+## Shipped in `v0.3.3`
+
+- **One Executable Game Contract & MCP Trust Hardening (`pkg/author/project_contract.blood`, `pkg/myaku_mcp/project_ops.blood`, `apps/player/project_host.blood`).** External 2D and 3D Blood projects compile, run, hot-reload, and roll back cleanly on broken edits via `myaku.project.{inspect,apply,run}`, matching bit-exact simulation hashes across MCP, `myaku play --headless`, and `--strict-pak` standalone `myaku-player` bundles.
+- **VFX Studio × `v0.3.2` Unification (`pkg/world/vfx_order.blood`, `pkg/procgen/vfx_assets.blood`, `apps/lab/studio_vfx.blood`, `recipes/baku/vfx_flipbook.js`).** Unifies `v0.3.2` mesh/shell/displacement/self-occlusion features with VFX Studio's live overdraw, LUT, procedural + Baku flipbook baker (`WaterSplash`), and animated-rig `AuditionTake` combos (32 recipes, 15 HDR looks, 4 rule sets).
+- **P1 Sensory Authoring Loop (`pkg/audio/bank_runtime.blood`, `pkg/gameui/doc_loader.blood`, `pkg/anim2/doc.blood`, `pkg/author/scene2d_edit.blood`, `pkg/myaku_mcp/{audio,ui_author,scene2d,bridge_cli}_ops.blood`).** Expands Code Mode to **116 built-in operations across 23 namespaces**, adding declarative JSON audio banks + WAV capture, declarative UI docs + audit, 2D editing/animation parity, and CLI→MCP engine bridges (`motion`, `ai`, `pcg`, `destruct`, `assets.receipt`).
+- **Gameplay Core, Game Feel & Hardening.** Smooth 2D/3D traversal, Studio atomic save & PIE transaction isolation, deterministic `SurfaceTable`, and 4,042 native+Metal release tests passing under `MTL_DEBUG_LAYER=1`.
 
 ## Shipped in `v0.3.2`
 

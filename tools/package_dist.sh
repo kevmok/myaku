@@ -8,10 +8,10 @@ set -euo pipefail
 export PATH="$HOME/.blood/bin:$PATH"
 export LC_ALL=C
 
-usage() { echo "usage: tools/package_dist.sh [--version 0.3.2] [--out DIR] [--verify]"; }
+usage() { echo "usage: tools/package_dist.sh [--version 0.3.3] [--out DIR] [--verify]"; }
 die() { echo "package_dist: $*" >&2; exit 1; }
 
-version="0.3.2"
+version="0.3.3"
 out=""
 verify=false
 while (($#)); do

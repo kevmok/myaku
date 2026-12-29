@@ -13,7 +13,7 @@
   <a href="https://myaku.kevinmok.com">Live Showcase</a> ·
   <a href="docs/cheatsheet.md"><strong>Developer Cheatsheet</strong></a> ·
   <a href="#get-started">Get Started</a> ·
-  <a href="https://github.com/kevmok/myaku/releases/tag/v0.3.2">Release v0.3.2</a> ·
+  <a href="https://github.com/kevmok/myaku/releases/tag/v0.3.3">Release v0.3.3</a> ·
   <a href="#code-mode-mcp">Code Mode MCP</a> ·
   <a href="docs/architecture.md">Architecture</a>
 </p>
@@ -28,6 +28,15 @@
 </p>
 
 ---
+
+## What shipped in `v0.3.3`
+
+`v0.3.3` builds on `v0.3.2` with AI-first end-to-end game authoring across **116 built-in Code Mode MCP operations** (23 namespaces), unified VFX Studio + `v0.3.2` HDR mesh effects, one executable game contract from MCP to standalone `--strict-pak` player, and declarative audio, UI and 2D authoring loops.
+
+- **One Executable Game Contract & MCP Trust Hardening.** `myaku.project.{inspect,apply,run}` compiles, verifies, and safely rolls back custom Blood `src/main.blood` games (2D & 3D) with identical deterministic hashes across MCP `project.run`, `myaku play --headless`, and standalone `--strict-pak` `myaku-player` builds. Manifest-driven `.mpak` cooking bundles scenes, prefabs, fonts, textures, and audio banks with strict shipping-player isolation (`0` lab/MCP/Lua/Studio symbols).
+- **VFX Studio × `v0.3.2` Unification & Stylized Water-Slash Pipeline.** Restores `v0.3.2` parametric shells (`flame.dark_crown`, `slash.blade_sweep`, `impact.ground_crack`), self-occlusion ordering (`vfx_order`), procedural + Baku (`ba`) flipbook baking (`WaterSplash`), animated-rig `AuditionTake` combos (`water_slash_combo`), live VFX overdraw inspection, and 32 recipes / 15 HDR looks / 4 rule sets verified under `MTL_DEBUG_LAYER=1` (`warm hot-reload p95 = 3.38 ms` in release).
+- **P1 Sensory Authoring Loop (Audio, UI, 2D Parity & CLI→MCP Bridges).** Declarative JSON audio banks (`myaku.audio.*`) with WAV capture and adaptive music graphs, declarative `gameui` documents + layout/focus audit (`myaku.ui.*`), 2D scene editing & `Anim2Doc` sprite-sheet authoring (`myaku.scene2d.*`), and MCP bridges for `motion`, `ai`, `pcg`, `destruct`, and `assets.receipt`.
+- **Gameplay Core & Game Feel Primitives.** Smooth 2D/3D traversal (mantle/vault/ledge/arc), Studio transaction & atomic save isolation, PIE checkpoint pinning, deterministic surface tables, and audio voice rotation.
 
 ## What shipped in `v0.3.2`
 
@@ -109,7 +118,7 @@ The portable bundle includes `myaku`, `myaku-studio`, `myaku-player`, SDL3, embe
 
 ### Option 1 — Claude Desktop (No Terminal)
 
-1. Download [**`myaku-v0.3.2-macos-arm64.mcpb`**](https://github.com/kevmok/myaku/releases/download/v0.3.2/myaku-v0.3.2-macos-arm64.mcpb).
+1. Download [**`myaku-v0.3.3-macos-arm64.mcpb`**](https://github.com/kevmok/myaku/releases/download/v0.3.3/myaku-v0.3.3-macos-arm64.mcpb).
 2. Open **Claude Desktop → Settings → Extensions** and drag in the `.mcpb` file (or double-click it).
 3. Accept the default `~/MyakuGames` folder (Myaku seeds starter 2D &amp; 3D scenes automatically if empty).
 4. Ask Claude: *"Load `scenes/sandbox3d.json`, spawn a crate stack flush on the floor, take a Metal shot, and check if it collapses."*
@@ -119,7 +128,7 @@ The portable bundle includes `myaku`, `myaku-studio`, `myaku-player`, SDL3, embe
 The installer checks the archive’s SHA-256 digest and places the portable bundle in `~/.myaku`.
 
 ```sh
-curl -fsSL https://github.com/kevmok/myaku/releases/download/v0.3.2/install.sh | sh
+curl -fsSL https://github.com/kevmok/myaku/releases/download/v0.3.3/install.sh | sh
 myaku doctor
 ```
 
@@ -299,7 +308,7 @@ tools/export_web3d.sh --scene scenes/sandbox3d.json --out /tmp/box3d   # one Sce
 - **Editor scope.** Studio focuses on scenes, models, levels, replay and inspection. It has no asset store or general-purpose visual scripting suite.
 - **Production scale.** Myaku targets indie 2D and 3D games. AAA open-world streaming and console certification are outside the current scope.
 - **API stability.** Pre-1.0 Blood APIs can change between releases. Check the release notes before upgrading a custom game.
-- **Native platforms.** The `v0.3.2` prebuilt bundle targets macOS on Apple Silicon with Metal. The browser demos use WebAssembly. Universal macOS, Linux, Steam Deck and Windows distribution are planned for `v0.4.0`.
+- **Native platforms.** The `v0.3.3` prebuilt bundle targets macOS on Apple Silicon with Metal. The browser demos use WebAssembly. Universal macOS, Linux, Steam Deck and Windows distribution are planned for `v0.4.0`.
 - **Toolchain.** Blood is a young language. Compiling custom engine or gameplay code requires Blood `0.0.25`. The prebuilt tools can run declarative scenes and sandboxed Lua without the compiler.
 
 ---

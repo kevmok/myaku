@@ -1,6 +1,6 @@
-# Play and verify the v0.3.2 showcases
+# Play and verify the v0.3.3 showcases
 
-Use the lab built from this checkout. Run these commands from the v0.3.2 repository root on a Mac with Metal, SDL3 and Blood 0.0.25. The interactive scenes use the checked-in assets and cooked shaders. MP4 capture also needs FFmpeg and ffprobe on PATH.
+Use the lab built from this checkout. Run these commands from the v0.3.3 repository root on a Mac with Metal, SDL3 and Blood 0.0.25. The interactive scenes use the checked-in assets and cooked shaders. MP4 capture also needs FFmpeg and ffprobe on PATH.
 
 ```sh
 mkdir -p .myaku/bin .myaku/review
@@ -10,7 +10,7 @@ D=.myaku/review
 "$M" crypt --seed 3 --route --save "$D/journey.msav"
 ```
 
-Run `"$M" --help` for the command list and `"$M" crypt --help` for controls and capture options. Run `"$M" --version` to confirm `myaku 0.3.2`.
+Run `"$M" --help` for the command list and `"$M" crypt --help` for controls and capture options. Run `"$M" --version` to confirm `myaku 0.3.3`.
 
 For a guided run, use `"$M" crypt --seed 3 --route --tour --lag 120ms`. It lasts 33.6 seconds. A second player joins, disconnects and returns. The tour inspects the satchel, switches to Motion Comfort, remaps Interact to the right shoulder, enters the vault and answers the Keeper. The tour supplies its own input. Omit `--tour` to play.
 

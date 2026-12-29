@@ -390,7 +390,7 @@ const CAPABILITIES = [
   }
 ];
 
-const RELEASE_TAG = "v0.3.2";
+const RELEASE_TAG = "v0.3.3";
 const RELEASES = "https://github.com/kevmok/myaku/releases";
 const RELEASE_BASE = `${RELEASES}/download/${RELEASE_TAG}`;
 const CURSOR_DEEPLINK = "cursor://anysphere.cursor-deeplink/mcp/install?name=myaku&config=eyJjb21tYW5kIjoiL2Jpbi9zaCIsImFyZ3MiOlsiLWMiLCJleGVjIFwiJEhPTUUvLm15YWt1L2Jpbi9teWFrdVwiIG1jcCAtLXN0ZGlvIC0tYWxsb3ctd3JpdGVzIl19";
@@ -412,7 +412,7 @@ const MCP_SNIPPETS = {
     actions: [],
     sub: "",
     code: `Install Myaku with \`curl -fsSL ${RELEASE_BASE}/install.sh | sh\`, register ~/.myaku/bin/myaku mcp --allow-writes as an MCP server, open the starter 3D scene in ~/.myaku/starter, render a Metal screenshot, and launch Myaku Studio so I can watch live edits.`,
-    note: "Search, describe and execute cover 73 built-in operations. Dry runs restore the original simulation state."
+    note: "Search, describe and execute cover 116 built-in operations. Dry runs restore the original simulation state."
   },
   ide: {
     lead: "Run the one-line installer once, then click your editor to register Myaku:",
@@ -1093,7 +1093,7 @@ document.querySelectorAll("#lighting-presets button").forEach((btn) => {
 const cutawayVisual = document.getElementById("cutaway-visual");
 const cutawayReadout = document.getElementById("cutaway-readout");
 const CUTAWAY_COPY = {
-  dev: "Development build: Code Mode MCP (73 operations), 120 fps Myaku Studio, causal collapse ledgers, 128x72 AI vision, and Tear chaos testing.",
+  dev: "Development build: Code Mode MCP (116 operations), 120 fps Myaku Studio, causal collapse ledgers, 128x72 AI vision, and Tear chaos testing.",
   ship: "Shipping binary (myaku-player) or zero-import WebAssembly: MCP, Studio, Lua, HTTP, and lab inspectors stripped at compile time and verified via symbol gates."
 };
 
