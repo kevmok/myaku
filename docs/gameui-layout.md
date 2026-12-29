@@ -156,13 +156,12 @@ return { passed = audit.passed, findings = audit.findings, image = shot.uri }
 
 | Operation | Options | Returns | Evidence |
 |---|---|---|---|
-| `myaku.ui.emit` | `save_path` (needs write access) | `id`, `blake3`, `node_count`, `uri`, `checks` | Structural |
-| `myaku.ui.audit_doc` | `width`, `height`, `scales`, `locale`, `pseudo_loc`, `high_contrast`, `profile`, `gamepad` | `passed`, one verdict per scale, `findings`, `widgets`, `checks` | Observed |
-| `myaku.ui.preview` | the same, with one `ui_scale` and `focus_tag` | `uri` (PNG), `passed`, `finding_count`, `font`, `checks` | Observed |
+| `myaku.ui.emit` | `save_path` (needs write access) | `id`, `blake3`, `node_count`, `locale_count`, `written`, `saved_path`, `artifact_id`, `uri`, `passed`, `checks` | Structural |
+| `myaku.ui.audit_doc` | `width`, `height`, `scales`, `ui_scale`, `locale`, `pseudo_loc`, `high_contrast`, `profile`, `gamepad` | `id`, `passed`, `width`, `height`, `locale`, `profile`, `widgets`, `scales`, `findings`, `checks` | Observed |
+| `myaku.ui.preview` | `width`, `height`, `ui_scale`, `locale`, `high_contrast`, `focus_tag` | `id`, `node_count`, `uri` (PNG), `artifact_id`, `width`, `height`, `ui_scale`, `locale`, `widgets`, `passed`, `finding_count`, `checks` | Observed |
 
-Each takes exactly one of `doc` (a table or JSON text), `path`, or `preset = "arcane_sanctum"`. The defaults are
-1280x800, scales 1.0 and 2.0, and English. A reply that would pass 4096 bytes drops its last findings and sets
-`truncated`; `finding_count` stays exact.
+Each takes at most one of `doc` (a table or JSON text), `path`, or `preset = "arcane_sanctum"` (omitting all three defaults to the preset on `preview` and `audit_doc`). The defaults are
+1280x800, scales 1.0 and 2.0, and English. A reply that would pass 4096 bytes trims trailing findings and emits a `ui.findings` check recording the exact count.
 
 The functions behind `myaku ui audit`, `ui preview` and `ui example` live in `apps/lab/commands_ui.blood`.
 
@@ -196,10 +195,12 @@ ring and respond to the confirm button.
 |---|---|
 | `ui.bounds`, `ui.container_clip` | A widget leaves the screen or its container. List rows that scroll into view are fine. |
 | `ui.overlap` | Two controls, or two root panels, cover each other. |
-| `ui.text_overflow` | Text is wider than its box. |
+| `ui.text_overflow` | Text is wider or taller (wrapped height) than its box. |
 | `ui.hit_target` | A control is under 16 px, or 24 px on Steam Deck. |
-| `ui.contrast` | Text is below WCAG AA against the colour behind it, using the node's own `fg_hex` and `bg_hex`. |
+| `ui.contrast` | Text is below WCAG AA against the alpha-composited colour behind it (blending `panel_alpha` over the worst-case scene), using the node's own `fg_hex` and `bg_hex`. |
+| `ui.text_size` | Per-widget effective size (`line_h * font_scale`) falls below Steam Deck minimums (`9 px` fail / `12 px` warn). |
 | `ui.gamepad_focus` | A control cannot be reached, seen or pressed with a gamepad. |
+| `ui.focus_order` | Authored `focus_order` traversal diverges from the declared sequence. |
 | `ui.glyph_coverage` | Never fails. Warns when the font has no glyph for a character shown. |
 
 `audit_built_ui_doc` calls `observe.audit_ui` and `observe.audit_gamepad_ui` (`pkg/observe/ui_audit.blood`), then adds the
@@ -216,7 +217,7 @@ finds clipped text before a translation exists. The locale `pseudo:fr` does the 
 ```blood
 let doc = gameui.UiDocSpec.from_json(json)?
 let built = gameui.build_ui_doc(doc, .Some(catalog), "fr", settings, 1280.0, 800.0)
-let frame = built.state.update(built.tree, input)
+let frame = built.update(input)
 for a in frame.actions {
     if built.action_for(a.tag()) is .Some(action) { run_action(action) }
 }

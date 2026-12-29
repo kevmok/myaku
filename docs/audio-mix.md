@@ -182,7 +182,7 @@ Authored sound banks, adaptive music graphs, and beat markers live in canonical 
   - `modal`: surface strike synthesis (`wood`, `metal`, `glass`, `felt`, `stone`) with `velocity`, `pitch_hz`, and `decay_ms`.
   - `sfxr`: preset (`coin`, `jump`, `laser`, `explosion`, `hit`, `powerup`, `blip`, `custom`) plus optional oscillator, envelope, and filter overrides.
   - `layered`: `1..=4` child cue references with `delay_ms`, `gain`, `pan`, and `pitch_scale` (cycles rejected).
-  - `spatial`: inner cue reference with `ref_distance`, `max_distance`, `rolloff`, `pan`, `occlusion_db`, and `reverb_send`.
+  - `spatial`: inner cue reference with `ref_distance`, `max_distance`, `rolloff`, `pan`, `occlusion_db` (`0.0..=18.0` dB loss), and `reverb_send`.
   - `wav`: jailed relative `.wav` path with optional `looping`, `trim_start_ms`, and `trim_end_ms` (missing blobs fail explicitly with `BankRuntimeError.MissingWav`).
 - **`music`**: optional `MusicGraphDoc` with `bpm` validated against `MIN_MUSIC_BPM..=MAX_MUSIC_BPM` (`40.0..=240.0`) for `MusicTransport`, `beats_per_bar`, `sections` (`1..=4` stems), exhaustive `transitions`, and `stingers`.
 - **`beat_markers`**: `{ id, bar, beat, event_tag, cue_id, window_ms }` markers exported with integer sample frames for VFX and combat sync.
@@ -233,7 +233,7 @@ Deduplication runs through `eng.reconcile_ledger` (`OccurrenceLedger`) per `(ses
 
 `pkg/myaku_mcp/audio_ops.blood` defines `service AudioBankPort` plus standalone `PureAudioBankPort` (zero `myaku_audio` dependency). `apps/lab/commands_audio.blood` provides `EngineAudioBankPort` backed by the real `myaku_audio.AudioEngine`, plus `render_bank_to_wav_file` for offline showcase bounces.
 
-`observe.analyze_audio_qa` (`pkg/observe/audio_qa.blood`) checks `loudness` (`target_lufs ± lufs_tol`, default `-16.0 ± 1.0 LUFS` in `audio.audit`; `± 12.0 LU` in `render_wav`), `true_peak` (`<= -1.0 dBTP`), `clicks == 0`, `clipping == 0`, `|dc_offset| <= 0.005`, optional `loop_seam`, and `beat_sync <= 16.667 ms`.
+`observe.analyze_audio_qa` (`pkg/observe/audio_qa.blood`) checks `loudness` (`target_lufs ± lufs_tol`, default `-16.0 ± 1.0 LUFS` in `audio.audit`; `± 12.0 LU` in `render_wav`), `true_peak` (`<= -1.0 dBTP`), `clicks == 0`, `clipping == 0`, `|dc_offset| <= 0.005`, and optional `loop_seam`. Beat timing splits cleanly into `.Structural` beat-grid arithmetic (`audio.beat_grid`) and `.Observed` PCM onset detection (`audio.beat_onset_sync`, verifying actual waveform energy within `+/- window_ms`, default `16.667 ms`, around each fired cue marker).
 
 ## Verification
 
