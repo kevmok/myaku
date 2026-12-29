@@ -24,7 +24,7 @@ cbuffer VfxFragUniform : register(b0, space3) {
 static const uint ERODE = 1, GRADIENT = 2, POLAR = 4, DISTORT = 8, SCROLL = 16;
 static const uint SOFT = 32, POSTERIZE = 64, FLIPBOOK = 128, MOTION = 256;
 static const uint NOISE = 512, RIBBON = 1024, GLOW = 2048, SPARK = 4096, IGNORE_DEPTH = 8192;
-static const uint GRADIENT_BY_RGB = 16384;
+static const uint GRADIENT_BY_RGB = 16384, REFRACT = 32768;
 bool enabled(uint bit) { return (flags.x & bit) != 0; }
 
 float hash21(float2 p) {
@@ -155,6 +155,19 @@ float4 fs_main(float4 pos : SV_Position, float2 raw : TEXCOORD0, float4 color : 
         alpha *= texel.a;
     } else {
         alpha *= intensity;
+    }
+    if (enabled(REFRACT) && !enabled(MOTION)) {
+        uint rw, rh;
+        motion_tex.GetDimensions(rw, rh);
+        float2 half_texel = 0.5 / max(float2(rw, rh), float2(1.0, 1.0));
+        float2 screen_uv = pos.xy * screen_fade.xy;
+        float2 q = uv * erode.w + animation.xy;
+        float2 n_off = (float2(noise2(q), noise2(q + 19.41)) - 0.5) * 2.0;
+        float2 offset = n_off * erode.z * alpha;
+        float2 refr_uv = clamp(screen_uv + offset, half_texel, 1.0 - half_texel);
+        float3 bg = motion_tex.SampleLevel(motion_samp, refr_uv, 0).rgb;
+        float3 tint = lerp(float3(1.0, 1.0, 1.0), color.rgb, saturate(look.z));
+        return float4(bg * tint * alpha, alpha);
     }
     return float4(rgb * look.x * alpha, alpha * (1.0 - saturate(look.y)));
 }

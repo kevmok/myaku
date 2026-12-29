@@ -113,15 +113,38 @@ pub fn VfxFragUniform.to_bytes(u: VfxFragUniform) -> [u8; 144] {
 
 // One cycled buffer, 4096 triangles. Larger jobs split only on triangle boundaries.
 priv const VFX_PAGE_VERTICES: u64 = 12288
+// Dedicated opaque-pass decal buffer (4096 vertices = 256 KiB) to avoid staging overwrites
+// with post-transparent VFX pages.
+priv const VFX_DECAL_VERTICES: u64 = 4096
+
+@derive(Copy)
+priv struct VfxRefractionTarget {
+    texture: TextureHandle
+    width: u32
+    height: u32
+}
 
 priv struct VfxRenderer {
     dev: DeviceHandle
     pipe: PipelineHandle
+    decal_pipe: PipelineHandle
     nearest: SamplerHandle
     gradient: GpuTextureSlot
     buffer: BufferHandle
     staging: TransferBufferHandle
     bytes: Vec<u8>
+    decal_buffer: BufferHandle
+    decal_staging: TransferBufferHandle
+    decal_bytes: Vec<u8>
+    refraction_src: Option<VfxRefractionTarget> = .None
+}
+
+/// Number of VFX graphics pipelines owned by this renderer (strictly 2: `vfx` + `vfx_decal`).
+pub fn PbrRenderer3D.vfx_pso_count(r: PbrRenderer3D) -> u64 {
+    let n: u64 = 0
+    if r.vfx.pipe.raw != 0 { n += 1 }
+    if r.vfx.decal_pipe.raw != 0 { n += 1 }
+    n
 }
 
 priv fn init_vfx_renderer(dev: DeviceHandle, mut tracker: PsoCacheTracker)
@@ -140,6 +163,16 @@ priv fn init_vfx_renderer(dev: DeviceHandle, mut tracker: PsoCacheTracker)
         has_depth: false, depth_format: .D32Float, depth_test: false, depth_write: false, depth_compare: .Always
     }, shaders.entries[0])?
     errdefer Gpu.release_pipeline(dev, pipe)
+    // Exactly +1 PSO (`vfx_decal`) for opaque-pass ground/crack decals (forward depth, no write).
+    let decal_pipe = create_tracked_pipeline(dev, mut tracker, GraphicsPipelineDesc {
+        vertex_shader: vs, fragment_shader: fs
+        vertex_buffers: [VertexBufferLayout { slot: 0, pitch: world.VFX_VERTEX_BYTES }]
+        vertex_attrs: [attr(0, .Float3, 0), attr(1, .Float3, 12), attr(2, .Float2, 24), attr(3, .Float4, 32), attr(4, .Float4, 48)]
+        primitive: .TriangleList, cull_mode: .None, front_face: .CounterClockwise
+        color_format: .Rgba16Float, blend_mode: .Premultiplied
+        has_depth: true, depth_format: .D32Float, depth_test: true, depth_write: false, depth_compare: .LessOrEqual
+    }, shaders.entries[0])?
+    errdefer Gpu.release_pipeline(dev, decal_pipe)
     let nearest = sampler(dev, .Nearest)?
     errdefer Gpu.release_sampler(dev, nearest)
     // A neutral linear HDR contrast ramp for procedural looks. Callers may bind any Rgba16Float LUT.
@@ -155,14 +188,26 @@ priv fn init_vfx_renderer(dev: DeviceHandle, mut tracker: PsoCacheTracker)
     let buffer = Gpu.create_buffer(dev, .Vertex, size)?
     errdefer Gpu.release_buffer(dev, buffer)
     let staging = Gpu.create_transfer_buffer(dev, .Upload, size)?
-    VfxRenderer { dev, pipe, nearest, gradient, buffer, staging, bytes: Vec.filled(size.to_u64(), 0) }
+    errdefer Gpu.release_transfer_buffer(dev, staging)
+    let decal_size = VFX_DECAL_VERTICES.to_u32() * world.VFX_VERTEX_BYTES
+    let decal_buffer = Gpu.create_buffer(dev, .Vertex, decal_size)?
+    errdefer Gpu.release_buffer(dev, decal_buffer)
+    let decal_staging = Gpu.create_transfer_buffer(dev, .Upload, decal_size)?
+    VfxRenderer {
+        dev, pipe, decal_pipe, nearest, gradient, buffer, staging, bytes: Vec.filled(size.to_u64(), 0)
+        decal_buffer, decal_staging, decal_bytes: Vec.filled(decal_size.to_u64(), 0)
+    }
 }
 
 priv fn destroy_vfx_renderer(r: VfxRenderer) needs { Gpu } {
+    if r.refraction_src is .Some(t) { Gpu.release_texture(r.dev, t.texture) }
+    Gpu.release_transfer_buffer(r.dev, r.decal_staging)
+    Gpu.release_buffer(r.dev, r.decal_buffer)
     Gpu.release_transfer_buffer(r.dev, r.staging)
     Gpu.release_buffer(r.dev, r.buffer)
     release_slots(r.dev, [r.gradient])
     Gpu.release_sampler(r.dev, r.nearest)
+    Gpu.release_pipeline(r.dev, r.decal_pipe)
     Gpu.release_pipeline(r.dev, r.pipe)
 }
 
@@ -172,15 +217,41 @@ priv struct VfxCursor {
     vertex: u64 = 0
 }
 
-/// Visit the next span in draw order, skipping empty layers. The upload and draw use the
-/// same iterator so a layer spanning two pages retains its material on the second one.
-priv fn vfx_span(batches: [world.VfxBatch], mut cursor: VfxCursor, remaining: u64) -> u64 {
+@budget(max_heap_allocs: 0)
+priv fn vfx_is_refract_batch(batch: world.VfxBatch) -> bool {
+    !batch.is_decal
+        && (batch.material.features & world.VFX_REFRACT) != 0
+        && (batch.material.features & world.VFX_MOTION_VECTORS) == 0
+        && batch.material.additive == 0.0
+        && batch.count() > 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vfx_batch_matches(batch: world.VfxBatch, mode: u32) -> bool {
+    match mode {
+        // 0: non-decal, non-refract (also skips raw VFX_REFRACT when style_lines is active)
+        0 => !batch.is_decal && (batch.material.features & world.VFX_REFRACT) == 0
+        // 1: opaque-pass decals only
+        1 => batch.is_decal
+        // 2: valid refracting batches only
+        2 => vfx_is_refract_batch(batch)
+        // 3: all non-decal batches (preserving legacy motion-vector/additive fallback when no refract pass runs)
+        _ => !batch.is_decal
+    }
+}
+
+/// Visit the next span matching `mode` in draw order, skipping empty/non-matching layers.
+@budget(max_heap_allocs: 0)
+priv fn vfx_span_mode(batches: [world.VfxBatch], mut cursor: VfxCursor, remaining: u64, mode: u32) -> u64 {
     while cursor.batch < batches.len() {
-        let n = batches[cursor.batch].count()
-        if cursor.vertex < n {
-            let span = std.num.min(n - cursor.vertex, remaining)
-            cursor.vertex += span
-            return span
+        let b = batches[cursor.batch]
+        if vfx_batch_matches(b, mode) {
+            let n = b.count()
+            if cursor.vertex < n {
+                let span = std.num.min(n - cursor.vertex, remaining)
+                cursor.vertex += span
+                return span
+            }
         }
         cursor.batch += 1
         cursor.vertex = 0
@@ -188,13 +259,19 @@ priv fn vfx_span(batches: [world.VfxBatch], mut cursor: VfxCursor, remaining: u6
     0
 }
 
+/// Visit the next span in draw order, skipping empty layers. The upload and draw use the
+/// same iterator so a layer spanning two pages retains its material on the second one.
+priv fn vfx_span(batches: [world.VfxBatch], mut cursor: VfxCursor, remaining: u64) -> u64 {
+    vfx_span_mode(batches, mut cursor, remaining, 3)
+}
+
 @budget(max_heap_allocs: 0)
-priv fn pack_vfx_page(batches: [world.VfxBatch], start: VfxCursor, mut bytes: [u8]) -> u64 {
+priv fn pack_vfx_page_mode(batches: [world.VfxBatch], start: VfxCursor, mut bytes: [u8], mode: u32) -> u64 {
     let cursor = start
     let limit = bytes.len() / world.VFX_VERTEX_BYTES.to_u64() / 3 * 3
     let count: u64 = 0
     while count < limit {
-        let n = vfx_span(batches, mut cursor, limit - count)
+        let n = vfx_span_mode(batches, mut cursor, limit - count, mode)
         if n == 0 { break }
         let vertices = batches[cursor.batch].vertices
         for j in (cursor.vertex - n)..cursor.vertex {
@@ -211,10 +288,27 @@ priv fn pack_vfx_page(batches: [world.VfxBatch], start: VfxCursor, mut bytes: [u
     count
 }
 
+@budget(max_heap_allocs: 0)
+priv fn pack_vfx_page(batches: [world.VfxBatch], start: VfxCursor, mut bytes: [u8]) -> u64 {
+    pack_vfx_page_mode(batches, start, mut bytes, 3)
+}
+
 priv fn draw_vfx_span(r: PbrRenderer3D, cmd: CmdHandle, pass: RenderPassHandle, batch: world.VfxBatch,
-    proj: math.Mat4, first: u32, count: u32, reduce_flash: bool) needs { Gpu } {
+    proj: math.Mat4, first: u32, count: u32, reduce_flash: bool, is_decal: bool,
+    refract_tex: Option<TextureHandle>) needs { Gpu } {
     let m = if reduce_flash { world.reduce_flash_material(batch.material) } else { batch.material }
     if batch.motion_vectors.is_none() { m.features &= ~world.VFX_MOTION_VECTORS }
+    if is_decal {
+        // Never sample `main_depth` while it is attached to the opaque pass.
+        m.features |= world.VFX_IGNORE_DEPTH
+        m.features &= ~world.VFX_REFRACT
+    }
+    let use_refract = !is_decal
+        && refract_tex.is_some()
+        && (m.features & world.VFX_REFRACT) != 0
+        && (m.features & world.VFX_MOTION_VECTORS) == 0
+        && m.additive == 0.0
+    if !use_refract { m.features &= ~world.VFX_REFRACT }
     let vertex = VfxVertUniform {
         view_proj: columns(r.camera_vp)
         offsets: [m.normal_offset, m.tangent_offset, 0.0, 0.0]
@@ -225,26 +319,86 @@ priv fn draw_vfx_span(r: PbrRenderer3D, cmd: CmdHandle, pass: RenderPassHandle, 
     let gradient = if batch.gradient_lut is .Some(idx) { r.textures[idx] } else { r.vfx.gradient }
     let motion = r.textures[batch.motion_vectors ?? FLAT_NORMAL]
     let clamp = r.vfx.gradient.sampler
+    let slot3 = if use_refract { refract_tex ?? motion.texture } else { motion.texture }
     Gpu.push_vertex_uniform(cmd, 0, vertex.to_bytes())
     Gpu.push_fragment_uniform(cmd, 0, frag.to_bytes())
     Gpu.bind_fragment_sampler(pass, 1, base.texture, if (m.features & world.VFX_SCROLL) != 0 { clamp } else { base.sampler })
     Gpu.bind_fragment_sampler(pass, 2, gradient.texture, clamp)
-    Gpu.bind_fragment_sampler(pass, 3, motion.texture, clamp)
+    Gpu.bind_fragment_sampler(pass, 3, slot3, clamp)
     Gpu.draw_primitives(pass, count, 1, first, 0)
 }
 
-priv fn record_vfx(mut r: PbrRenderer3D, cmd: CmdHandle, desc: PbrSceneDesc, cam: Camera3D)
-    -> Option<TextureHandle> needs { Gpu } fails { GpuError } {
-    if desc.vfx_batches.is_empty() { return .None }
-    let layer: Option<TextureHandle> = .None
+/// Uploads opaque-pass decal vertices into the dedicated 4,096-vertex (256 KiB) buffer before
+/// the opaque render pass begins. Returns the uploaded vertex count.
+priv fn upload_vfx_decals(mut r: PbrRenderer3D, cmd: CmdHandle, desc: PbrSceneDesc)
+    -> u64 needs { Gpu } fails { GpuError } {
+    if desc.vfx_batches.is_empty() || r.camera_depth != .Forward { return 0 }
     let batches = desc.vfx_batches.view_of()
-    // Bounds-check texture/LUT/MV indices before recording any pass; use BufferCreationFailed
-    // because no texture is being created here (GpuError is defined outside Wave 0A scope).
     validate_vfx_batch_indices(r, batches) catch { _ => fail .BufferCreationFailed }
+    let count = pack_vfx_page_mode(batches, VfxCursor {}, mut r.vfx.decal_bytes, 1)
+    if count == 0 { return 0 }
+    let size = count.to_u32() * world.VFX_VERTEX_BYTES
+    Gpu.write_transfer_bytes(r.dev, r.vfx.decal_staging, 0, r.vfx.decal_bytes[0..size.to_u64()], true)?
+    let copy = Gpu.begin_copy_pass(cmd)?
+    Gpu.upload_to_buffer(copy, r.vfx.decal_staging, 0, r.vfx.decal_buffer, 0, size, true)
+    Gpu.end_copy_pass(copy)
+    count
+}
+
+/// Draws uploaded decals at the end of the opaque render pass (depth attached, no depth write).
+priv fn draw_vfx_decals(mut r: PbrRenderer3D, cmd: CmdHandle, pass: RenderPassHandle,
+    desc: PbrSceneDesc, cam: Camera3D, count: u64) needs { Gpu } {
+    if count == 0 || r.camera_depth != .Forward { return }
+    let batches = desc.vfx_batches.view_of()
+    let projection = cam.proj_matrix()
+    Gpu.bind_pipeline(pass, r.vfx.decal_pipe)
+    let _ = r.pso_tracker.record_bind(r.vfx.decal_pipe)
+    Gpu.bind_vertex_buffer(pass, 0, r.vfx.decal_buffer, 0)
+    // Bind a non-depth fallback texture on slot 0 so `main_depth` is never read while attached.
+    Gpu.bind_fragment_sampler(pass, 0, r.textures[WHITE_SRGB].texture, r.vfx.nearest)
+    let cursor = VfxCursor {}
+    let first: u64 = 0
+    let draws: u32 = 0
+    while first < count {
+        let n = vfx_span_mode(batches, mut cursor, count - first, 1)
+        if n == 0 { break }
+        draw_vfx_span(r, cmd, pass, batches[cursor.batch], projection, first.to_u32(), n.to_u32(), desc.reduce_flash, true, .None)
+        first += n
+        draws += 1
+    }
+    if draws > 0 { r.last_frame.record_pass(.Vfx, draws, count.to_u32(), 0) }
+}
+
+priv fn ensure_refraction_src(mut r: PbrRenderer3D, cmd: CmdHandle)
+    -> TextureHandle needs { Gpu } fails { GpuError } {
+    let width = r.post.width
+    let height = r.post.height
+    let tex: TextureHandle = if r.vfx.refraction_src is .Some(t) && t.width == width && t.height == height {
+        t.texture
+    } else {
+        let next = Gpu.create_texture(r.dev, TextureDesc {
+            format: .Rgba16Float, width, height
+            usage_sampler: true, usage_color_target: true, usage_depth_target: false
+        })?
+        if r.vfx.refraction_src is .Some(old) { Gpu.release_texture(r.dev, old.texture) }
+        r.vfx.refraction_src = .Some(VfxRefractionTarget { texture: next, width, height })
+        next
+    }
+    // Exact 1:1 identity copy via `post_downsample` with zero texel offset (zero extra PSOs).
+    let copy_u = PostTexelUniform { texel_x: 0.0, texel_y: 0.0, radius: 0.0 }.to_bytes()
+    post_pass(r.post, cmd, r.post.programs.downsample, tex, .DontCare, r.post.hdr_texture(), .None, copy_u)?
+    let _ = r.pso_tracker.record_bind(r.post.programs.downsample)
+    tex
+}
+
+priv fn record_vfx_mode(mut r: PbrRenderer3D, cmd: CmdHandle, desc: PbrSceneDesc, cam: Camera3D,
+    mode: u32, refract_tex: Option<TextureHandle>, mut layer: Option<TextureHandle>)
+    -> Option<TextureHandle> needs { Gpu } fails { GpuError } {
+    let batches = desc.vfx_batches.view_of()
     let projection = cam.proj_matrix()
     let cursor = VfxCursor {}
     while cursor.batch < batches.len() {
-        let count = pack_vfx_page(batches, cursor, mut r.vfx.bytes)
+        let count = pack_vfx_page_mode(batches, cursor, mut r.vfx.bytes, mode)
         if count == 0 { break }
         let size = count.to_u32() * world.VFX_VERTEX_BYTES
         Gpu.write_transfer_bytes(r.dev, r.vfx.staging, 0, r.vfx.bytes[0..size.to_u64()], true)?
@@ -269,8 +423,9 @@ priv fn record_vfx(mut r: PbrRenderer3D, cmd: CmdHandle, desc: PbrSceneDesc, cam
         let first: u64 = 0
         let draws: u32 = 0
         while first < count {
-            let n = vfx_span(batches, mut cursor, count - first)
-            draw_vfx_span(r, cmd, pass, batches[cursor.batch], projection, first.to_u32(), n.to_u32(), desc.reduce_flash)
+            let n = vfx_span_mode(batches, mut cursor, count - first, mode)
+            if n == 0 { break }
+            draw_vfx_span(r, cmd, pass, batches[cursor.batch], projection, first.to_u32(), n.to_u32(), desc.reduce_flash, false, refract_tex)
             first += n
             draws += 1
         }
@@ -278,6 +433,37 @@ priv fn record_vfx(mut r: PbrRenderer3D, cmd: CmdHandle, desc: PbrSceneDesc, cam
         r.last_frame.record_pass(.Vfx, draws, count.to_u32(), 0)
         if count < VFX_PAGE_VERTICES { break }
     }
-    if layer is .Some(tex) { blend_style_effects(mut r,cmd,tex)? }
+    layer
+}
+
+priv fn record_vfx(mut r: PbrRenderer3D, cmd: CmdHandle, desc: PbrSceneDesc, cam: Camera3D)
+    -> Option<TextureHandle> needs { Gpu } fails { GpuError } {
+    if desc.vfx_batches.is_empty() { return .None }
+    let batches = desc.vfx_batches.view_of()
+    // Bounds-check texture/LUT/MV indices before recording any pass; use BufferCreationFailed
+    // because no texture is being created here (GpuError is defined outside Wave 0A scope).
+    validate_vfx_batch_indices(r, batches) catch { _ => fail .BufferCreationFailed }
+    let outlined = style_lines(desc)
+    let has_refract = false
+    if !outlined {
+        for b in batches {
+            if vfx_is_refract_batch(b) {
+                has_refract = true
+                break
+            }
+        }
+    }
+    let layer: Option<TextureHandle> = .None
+    if has_refract {
+        let refract_tex = ensure_refraction_src(mut r, cmd)?
+        layer = record_vfx_mode(mut r, cmd, desc, cam, 2, .Some(refract_tex), mut layer)?
+        layer = record_vfx_mode(mut r, cmd, desc, cam, 0, .None, mut layer)?
+    } else if outlined {
+        // Reject/skip VFX_REFRACT batches when style_lines is active.
+        layer = record_vfx_mode(mut r, cmd, desc, cam, 0, .None, mut layer)?
+    } else {
+        layer = record_vfx_mode(mut r, cmd, desc, cam, 3, .None, mut layer)?
+    }
+    if layer is .Some(tex) { blend_style_effects(mut r, cmd, tex)? }
     layer
 }
