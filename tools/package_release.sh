@@ -129,32 +129,311 @@ package_custom_project() {
     local lab_bin=$3
     local run_smoke=${4:-true}
     [[ -d "$proj" ]] || die "project directory not found: $proj"
-    proj=$(cd "$proj" && pwd -P)
-    for req in game.json package.blood assets.manifest.json src; do
-        [[ -e "$proj/$req" ]] || die "project missing required $req in $proj"
-    done
+
+    local stage_dir="$scratch/project-stage"
+    local pack_root="$scratch/project-pack"
+    rm -rf "$stage_dir" "$pack_root"
+    mkdir -p "$stage_dir/src" "$pack_root"
+
+    # Canonicalize project root and validate/stage every project input with per-component
+    # symlink refusal, realpath containment, regular-file checks, O_NOFOLLOW reads, and
+    # asset-manifest integrity checks before reading or copying anything into staging.
     local meta
-    meta=$(python3 - "$proj" <<'PY'
-import json, pathlib, re, sys
-proj = pathlib.Path(sys.argv[1])
-game = json.loads((proj / "game.json").read_text())
-manifest = json.loads((proj / "assets.manifest.json").read_text())
-pkg_text = (proj / "package.blood").read_text()
+    meta=$(python3 - "$proj" "$stage_dir" "$pack_root" <<'PY'
+import json, os, pathlib, re, stat, struct, sys
+
+proj_raw = sys.argv[1]
+stage_dir = sys.argv[2]
+pack_root = sys.argv[3]
+proj_canon = os.path.realpath(proj_raw)
+if not os.path.isdir(proj_canon):
+    raise SystemExit(f"project root is not a directory: {proj_raw}")
+
+WIN_RESERVED = {"aux", "con", "prn", "nul"} | {f"com{i}" for i in range(1, 10)} | {f"lpt{i}" for i in range(1, 10)}
+
+def is_within(base, target):
+    try:
+        return os.path.commonpath([base, target]) == base and target != base
+    except ValueError:
+        return False
+
+def validate_safe_rel(rel, label="path"):
+    if not isinstance(rel, str) or not rel:
+        raise SystemExit(f"invalid {label}: expected non-empty relative string")
+    if "\\" in rel or ":" in rel or "\x00" in rel or rel.startswith("/"):
+        raise SystemExit(f"unsafe {label}: {rel!r}")
+    for ch in rel:
+        o = ord(ch)
+        if o < 32 or (127 <= o <= 159):
+            raise SystemExit(f"control character in {label}: {rel!r}")
+    parts = rel.split("/")
+    for part in parts:
+        if not part or part in (".", "..") or part.startswith(".") or part.endswith(".") or part.strip() != part:
+            raise SystemExit(f"unsafe path component {part!r} in {label}: {rel!r}")
+        stem = part.split(".", 1)[0].strip().lower()
+        if stem in WIN_RESERVED or (stem.startswith(("com", "lpt")) and stem[3:] in ("¹", "²", "³")):
+            raise SystemExit(f"reserved device name {part!r} in {label}: {rel!r}")
+    return parts
+
+def check_path(rel, require_file=True, allow_missing=False, label="path"):
+    parts = validate_safe_rel(rel, label=label)
+    cur = proj_canon
+    for i, part in enumerate(parts):
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            raise SystemExit(f"refusing symlink in {label}: {rel} (at {cur})")
+        if not os.path.lexists(cur):
+            if allow_missing:
+                return None
+            raise SystemExit(f"missing required {label}: {rel}")
+        rp = os.path.realpath(cur)
+        if not is_within(proj_canon, rp):
+            raise SystemExit(f"{label} escapes project root: {rel}")
+        st = os.lstat(cur)
+        if stat.S_ISLNK(st.st_mode):
+            raise SystemExit(f"refusing symlink in {label}: {rel}")
+        if i < len(parts) - 1:
+            if not stat.S_ISDIR(st.st_mode):
+                raise SystemExit(f"non-directory parent in {label}: {rel}")
+        elif require_file:
+            if not stat.S_ISREG(st.st_mode) or not os.path.isfile(cur):
+                raise SystemExit(f"{label} must be a regular file (not dir/FIFO/device/link): {rel}")
+        else:
+            if not stat.S_ISDIR(st.st_mode):
+                raise SystemExit(f"{label} must be a regular directory: {rel}")
+    return cur
+
+def read_nofollow(full_path, label):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(full_path, flags)
+    except OSError as exc:
+        raise SystemExit(f"cannot open {label} without following symlinks: {exc}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit(f"{label} is not a regular file")
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+def write_staged(base, rel, data):
+    dst = os.path.join(base, *rel.split("/"))
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(dst, "wb") as f:
+        f.write(data)
+
+def verify_asset_bytes(rel, data):
+    if rel.endswith(".json"):
+        try:
+            json.loads(data.decode("utf-8"))
+        except Exception as exc:
+            raise SystemExit(f"invalid JSON asset {rel}: {exc}")
+    elif rel.endswith(".glb"):
+        if len(data) < 12 or data[:4] != b"glTF":
+            raise SystemExit(f"invalid GLB header in {rel}")
+        ver, length = struct.unpack_from("<II", data, 4)
+        if ver != 2 or length != len(data):
+            raise SystemExit(f"corrupt GLB version/length in {rel}")
+    elif rel.endswith(".ttf"):
+        if len(data) < 12 or data[:4] not in (b"\x00\x01\x00\x00", b"OTTO", b"true", b"ttcf"):
+            raise SystemExit(f"invalid TTF/OTF header in {rel}")
+    elif len(data) == 0:
+        raise SystemExit(f"empty asset file {rel}")
+
+# 1. Validate core project files before reading any of them.
+game_path = check_path("game.json", require_file=True, allow_missing=False, label="game.json")
+pkg_path = check_path("package.blood", require_file=True, allow_missing=False, label="package.blood")
+ws_path = check_path("workspace.blood", require_file=True, allow_missing=True, label="workspace.blood")
+lock_path = check_path("package.lock", require_file=True, allow_missing=True, label="package.lock")
+src_root = check_path("src", require_file=False, allow_missing=False, label="src/")
+
+# 2. Walk src/ with followlinks=False, rejecting any symlink or special file anywhere under src/,
+#    and stage regular files safely into stage_dir/src/.
+for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+    rel_dir = os.path.relpath(dirpath, src_root)
+    if rel_dir != ".":
+        check_path("src/" + rel_dir.replace(os.sep, "/"), require_file=False, label="src dir")
+    for dname in list(dirnames):
+        d_full = os.path.join(dirpath, dname)
+        if os.path.islink(d_full):
+            raise SystemExit(f"refusing symlink under src/: {d_full}")
+        dst_st = os.lstat(d_full)
+        if not stat.S_ISDIR(dst_st.st_mode):
+            raise SystemExit(f"refusing non-directory under src/: {d_full}")
+        if not is_within(proj_canon, os.path.realpath(d_full)):
+            raise SystemExit(f"src/ directory escapes project root: {d_full}")
+    for fname in filenames:
+        f_full = os.path.join(dirpath, fname)
+        rel_from_src = os.path.relpath(f_full, src_root).replace(os.sep, "/")
+        rel_from_proj = f"src/{rel_from_src}"
+        if os.path.islink(f_full):
+            raise SystemExit(f"refusing symlink under src/: {rel_from_proj}")
+        f_st = os.lstat(f_full)
+        if not stat.S_ISREG(f_st.st_mode) or not os.path.isfile(f_full):
+            raise SystemExit(f"refusing non-regular file under src/: {rel_from_proj}")
+        if not is_within(proj_canon, os.path.realpath(f_full)):
+            raise SystemExit(f"src/ file escapes project root: {rel_from_proj}")
+        data = read_nofollow(f_full, rel_from_proj)
+        write_staged(stage_dir, rel_from_proj, data)
+
+# 3. Parse and validate game.json, package.blood, and custom/default assets_manifest.
+game_bytes = read_nofollow(game_path, "game.json")
+try:
+    game = json.loads(game_bytes.decode("utf-8"))
+except Exception as exc:
+    raise SystemExit(f"invalid game.json: {exc}")
+if not isinstance(game, dict):
+    raise SystemExit("game.json must be a JSON object")
+
+assets_rel_raw = game.get("assets_manifest")
+if assets_rel_raw is None or assets_rel_raw == "":
+    assets_rel = "assets.manifest.json"
+else:
+    if not isinstance(assets_rel_raw, str):
+        raise SystemExit("game.json assets_manifest must be a string")
+    assets_rel = assets_rel_raw
+if not assets_rel.endswith(".json"):
+    raise SystemExit(f"assets_manifest must end with .json: {assets_rel}")
+manifest_path = check_path(assets_rel, require_file=True, allow_missing=False, label="assets_manifest")
+
+entry_module = game.get("entry_module")
+if entry_module:
+    if not isinstance(entry_module, str) or not entry_module.startswith("src/") or not entry_module.endswith(".blood"):
+        raise SystemExit(f"invalid entry_module in game.json: {entry_module!r}")
+    check_path(entry_module, require_file=True, allow_missing=False, label="entry_module")
+
+pkg_bytes = read_nofollow(pkg_path, "package.blood")
+write_staged(stage_dir, "package.blood", pkg_bytes)
+pkg_text = pkg_bytes.decode("utf-8")
 m = re.search(r'name:\s*"([a-zA-Z0-9_]+)"', pkg_text)
 if not m:
     raise SystemExit("cannot parse package name from package.blood")
-raw_name = game.get("name", "custom-game").lower()
-bin_name = re.sub(r'[^a-z0-9_-]+', '-', raw_name).strip('-_') or "custom-game"
+if ws_path is not None:
+    _ = read_nofollow(ws_path, "workspace.blood")
+if lock_path is not None:
+    _ = read_nofollow(lock_path, "package.lock")
+
+manifest_bytes = read_nofollow(manifest_path, assets_rel)
+try:
+    manifest = json.loads(manifest_bytes.decode("utf-8"))
+except Exception as exc:
+    raise SystemExit(f"invalid asset manifest {assets_rel}: {exc}")
+if not isinstance(manifest, dict):
+    raise SystemExit(f"asset manifest {assets_rel} must be a JSON object")
+if manifest.get("schema_version") != 1:
+    raise SystemExit(f"unsupported asset manifest schema_version: {manifest.get('schema_version')!r}")
+if not isinstance(manifest.get("project_id"), str) or not manifest["project_id"].strip():
+    raise SystemExit(f"asset manifest {assets_rel} missing project_id")
+if manifest.get("dimension") not in ("2d", "3d"):
+    raise SystemExit(f"asset manifest {assets_rel} invalid dimension: {manifest.get('dimension')!r}")
+entry_scene = manifest.get("entry_scene")
+if not isinstance(entry_scene, str) or not entry_scene.endswith(".json"):
+    raise SystemExit(f"asset manifest {assets_rel} invalid entry_scene: {entry_scene!r}")
+validate_safe_rel(entry_scene, label="entry_scene")
+m_entry_mod = manifest.get("entry_module", "")
+if m_entry_mod:
+    if not isinstance(m_entry_mod, str) or not m_entry_mod.startswith("src/") or not m_entry_mod.endswith(".blood"):
+        raise SystemExit(f"asset manifest {assets_rel} invalid entry_module: {m_entry_mod!r}")
+    check_path(m_entry_mod, require_file=True, allow_missing=False, label="manifest entry_module")
+
+entries = manifest.get("entries")
+if not isinstance(entries, list) or not entries:
+    raise SystemExit(f"asset manifest {assets_rel} must declare non-empty entries")
+
+index = {}
+pack_paths = []
+seen = set()
+for idx, entry in enumerate(entries):
+    if not isinstance(entry, dict):
+        raise SystemExit(f"asset manifest entry {idx} must be an object")
+    p = entry.get("path")
+    kind = entry.get("kind")
+    required = entry.get("required", True)
+    deps = entry.get("depends_on", [])
+    if not isinstance(kind, str) or not kind.strip():
+        raise SystemExit(f"asset manifest entry {idx} missing kind")
+    if not isinstance(required, bool):
+        raise SystemExit(f"asset manifest entry {p!r} required must be a boolean")
+    if not isinstance(deps, list) or not all(isinstance(d, str) for d in deps):
+        raise SystemExit(f"asset manifest entry {p!r} depends_on must be a string list")
+    validate_safe_rel(p, label=f"manifest entry {idx}")
+    if p.startswith("showcase/"):
+        raise SystemExit(f"forbidden showcase asset path in manifest: {p}")
+    if p in index:
+        raise SystemExit(f"duplicate asset path in manifest: {p}")
+    index[p] = (idx, required, deps)
+    full = check_path(p, require_file=True, allow_missing=(not required), label=f"manifest asset '{p}'")
+    if full is None:
+        continue
+    data = read_nofollow(full, p)
+    verify_asset_bytes(p, data)
+    write_staged(pack_root, p, data)
+    if p not in seen:
+        seen.add(p)
+        pack_paths.append(p)
+
+if entry_scene not in index or not index[entry_scene][1]:
+    raise SystemExit(f"asset manifest {assets_rel} entry_scene '{entry_scene}' must be declared with required=true")
+
+# Validate depends_on references and acyclicity (Kahn).
+incoming = {p: 0 for p in index}
+for p, (_, _, deps) in index.items():
+    dep_seen = set()
+    for d in deps:
+        if d not in index:
+            raise SystemExit(f"asset '{p}' depends on undeclared '{d}'")
+        if d in dep_seen:
+            raise SystemExit(f"asset '{p}' repeats dependency '{d}'")
+        dep_seen.add(d)
+        incoming[d] += 1
+ready = [p for p, deg in incoming.items() if deg == 0]
+visited_cnt = 0
+while ready:
+    cur = ready.pop()
+    visited_cnt += 1
+    for d in index[cur][2]:
+        incoming[d] -= 1
+        if incoming[d] == 0:
+            ready.append(d)
+if visited_cnt != len(index):
+    raise SystemExit(f"asset dependency cycle in {assets_rel}")
+
+if assets_rel not in seen:
+    write_staged(pack_root, assets_rel, manifest_bytes)
+    pack_paths.append(assets_rel)
+
+raw_name = game.get("name", "custom-game")
+if not isinstance(raw_name, str):
+    raise SystemExit("game.json name must be a string")
+bin_name = re.sub(r'[^a-z0-9_-]+', '-', raw_name.lower()).strip('-_') or "custom-game"
+print(proj_canon)
 print(bin_name)
 print(m.group(1))
-print(game.get("assets_manifest", "assets.manifest.json"))
+print(assets_rel)
+for p in pack_paths:
+    print("PACK:" + p)
 PY
-) || die "failed to read project metadata from $proj"
+) || die "failed to validate project $proj"
+
     local bin_name proj_pkg assets_rel
-    bin_name=$(printf '%s\n' "$meta" | sed -n '1p')
-    proj_pkg=$(printf '%s\n' "$meta" | sed -n '2p')
-    assets_rel=$(printf '%s\n' "$meta" | sed -n '3p')
-    [[ -n "$bin_name" && -n "$proj_pkg" ]] || die "empty project binary or package name"
+    proj=$(printf '%s\n' "$meta" | sed -n '1p')
+    bin_name=$(printf '%s\n' "$meta" | sed -n '2p')
+    proj_pkg=$(printf '%s\n' "$meta" | sed -n '3p')
+    assets_rel=$(printf '%s\n' "$meta" | sed -n '4p')
+    [[ -n "$proj" && -n "$bin_name" && -n "$proj_pkg" && -n "$assets_rel" ]] || die "empty project metadata"
+
+    local pack_paths=()
+    while IFS= read -r line; do
+        [[ "$line" == PACK:* ]] && pack_paths+=("${line#PACK:}")
+    done <<< "$meta"
+    ((${#pack_paths[@]} > 0)) || die "asset manifest declared no packable assets"
 
     dst=${dst:-"$root/dist/${bin_name}-macos"}
     mkdir -p "$dst"
@@ -165,10 +444,10 @@ PY
     rm -rf "$ws"
     mkdir -p "$ws/project_pkg/src" "$ws/host_pkg" "$ws/pkg"
     cp "$root/package.lock" "$ws/package.lock"
-    cp -R "$proj/src/." "$ws/project_pkg/src/"
+    cp -R "$stage_dir/src/." "$ws/project_pkg/src/"
 
     # Copy only the transitive shipping pkg/ dependency closure into the isolated temporary workspace.
-    python3 - "$root" "$ws" "$proj/package.blood" "$proj_pkg" <<'PY'
+    python3 - "$root" "$ws" "$stage_dir/package.blood" "$proj_pkg" <<'PY'
 import json, pathlib, re, shutil, sys
 root = pathlib.Path(sys.argv[1])
 ws = pathlib.Path(sys.argv[2])
@@ -307,32 +586,8 @@ EOF
     (cd "$ws" && blood build --frozen --release host_pkg -o "$bin")
     (cd "$ws" && blood build --frozen --release --symbols host_pkg -o "$symbols_bin")
 
-    # Pack every manifest-declared project asset (plus assets.manifest.json itself).
-    local pack_paths=()
-    while IFS= read -r line; do
-        [[ -n "$line" ]] && pack_paths+=("$line")
-    done < <(python3 - "$proj/$assets_rel" "$assets_rel" <<'PY'
-import json, pathlib, sys
-mpath = pathlib.Path(sys.argv[1])
-self_rel = sys.argv[2]
-manifest = json.loads(mpath.read_text())
-seen = set()
-out = []
-for entry in manifest.get("entries", []):
-    p = entry["path"]
-    if p.startswith("/") or "\\" in p or ".." in p.split("/") or p.startswith("showcase/"):
-        raise SystemExit(f"unsafe or forbidden asset path in manifest: {p}")
-    if p not in seen:
-        seen.add(p)
-        out.append(p)
-if self_rel not in seen:
-    out.append(self_rel)
-for p in out:
-    print(p)
-PY
-)
-    ((${#pack_paths[@]} > 0)) || die "asset manifest declared no packable assets"
-    (cd "$proj" && "$lab_bin" asset pack "$pak" "${pack_paths[@]}")
+    # Pack validated project assets from the symlink-free staging root (plus assets_rel itself).
+    (cd "$pack_root" && "$lab_bin" asset pack "$pak" "${pack_paths[@]}")
     "$lab_bin" asset verify "$pak"
 
     bundle_sdl_and_sign "$bin" "$dst"
@@ -498,5 +753,39 @@ PY
     if (cd "$custom_empty" && "$nopak_dir/custom-game" --strict-pak --headless --json) > "$scratch/nopak.out" 2>&1; then
         die "custom shipping binary unexpectedly succeeded under --strict-pak without an .mpak"
     fi
+
+    # Negative test: tools/package_release.sh --project MUST reject a manifest-listed asset
+    # that is a symlink pointing outside the project root.
+    outside_secret="$scratch/outside-secret.json"
+    printf '{"secret":true}\n' > "$outside_secret"
+    sym_proj="$scratch/custom-symlink"
+    sym_out="$scratch/custom-symlink-out"
+    cp -R "$custom_proj" "$sym_proj"
+    rm -f "$sym_proj/scenarios/smoke.json"
+    ln -s "$outside_secret" "$sym_proj/scenarios/smoke.json"
+    if bash "$root/tools/package_release.sh" --project "$sym_proj" --out "$sym_out" > "$scratch/symlink-escape.log" 2>&1; then
+        die "package_release.sh --project unexpectedly accepted a symlink escaping the project root"
+    fi
+    grep -Eqi 'symlink' "$scratch/symlink-escape.log" || {
+        cat "$scratch/symlink-escape.log" >&2
+        die "package_release.sh --project failed without reporting the symlink violation"
+    }
+
+    # Verify custom assets_manifest path in game.json and skipping absent required=false entries.
+    alt_proj="$scratch/custom-alt-manifest"
+    alt_out="$scratch/custom-alt-out"
+    cp -R "$custom_proj" "$alt_proj"
+    python3 - "$alt_proj" <<'PY'
+import json, pathlib, sys
+proj = pathlib.Path(sys.argv[1])
+game = json.loads((proj / "game.json").read_text())
+game["assets_manifest"] = "custom.assets.json"
+(proj / "game.json").write_text(json.dumps(game, indent=2) + "\n")
+manifest = json.loads((proj / "assets.manifest.json").read_text())
+(proj / "assets.manifest.json").unlink()
+manifest["entries"].append({"path": "optional/missing.json", "kind": "raw_data", "required": False})
+(proj / "custom.assets.json").write_text(json.dumps(manifest, indent=2) + "\n")
+PY
+    package_custom_project "$alt_proj" "$alt_out" "$lab" true
 fi
 echo "Release verified at $out"

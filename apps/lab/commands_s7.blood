@@ -233,6 +233,197 @@ priv fn cmd_dev(o: CommandOptions) -> (str, bool) needs { std.sys.Fs, std.sys.Pr
     ("myaku-lab dev $dir\n${observe.format_checks(checks)}", lab.all_checks_passed(checks))
 }
 
+@derive(std.Json)
+priv struct ReloadProjectSeed {
+    checkpoint: author.ProjectCheckpoint
+    smoke_hash: u64
+}
+
+priv fn emit_project_reload_seed(program: str, dir_abs: str, tick: u64, env: [str])
+    -> Option<ReloadProjectSeed> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = dir_abs.clone()
+    cmd.env = .Some(env.to_vec())
+    cmd.args = ["--emit-reload-checkpoint", "$tick"]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = 30_000_000_000
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    if out.timed_out || !(out.status is .Code { code: 0 }) { return .None }
+    let seed = (try std.json.decode<ReloadProjectSeed>(out.stdout.trim())).ok()?
+    if (try seed.checkpoint.validate()).is_err() || seed.checkpoint.tick != tick { return .None }
+    .Some(seed)
+}
+
+priv fn restore_session_bytes(dir_abs: str, original: Vec<u8>) needs { std.sys.Fs } fails { LabError } {
+    let path = std.path.join(dir_abs, author.DEV_SESSION_PATH)
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? dir_abs)?
+        std.sys.Fs.write_atomic(path, original)?
+    } catch { _ => fail dev_fail("reload $dir_abs", .Storage { path }) }
+}
+
+priv fn run_project_game_reload(dir_abs: str, move state: author.DevSessionState, program: str, build_line: Option<str>)
+    -> author.ReloadTransaction needs { std.sys.Fs, std.sys.Process } fails { LabError } {
+    let session_path = std.path.join(dir_abs, author.DEV_SESSION_PATH)
+    let original = std.sys.Fs.read(session_path) catch { _ => fail dev_fail("reload $dir_abs", .Storage { path: session_path.clone() }) }
+    let env = play_clean_env()
+    let tx = author.ReloadTransaction.new(state.checkpoint.generation)
+    author.begin_reload(mut tx) catch { _ => fail dev_fail("reload $dir_abs", .ReloadProtocol) }
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try restore_session_bytes(dir_abs, original)
+        }
+    }
+
+    // If a project binary already exists before building, capture its live ProjectCheckpoint
+    // and next-tick smoke hash so the rebuilt candidate is verified cross-version.
+    let pre_seed: Option<ReloadProjectSeed> = .None
+    if (try std.sys.Fs.lstat(program)) is .Ok(st) && st.kind == .File {
+        pre_seed = emit_project_reload_seed(program, dir_abs, state.checkpoint.tick, env)
+    }
+
+    let build_code: i32 = 0
+    let build_diag = ""
+    if build_line is .Some(line) {
+        let bcmd = shell_command(line, dir_abs)
+        bcmd.env = .Some(env.clone())
+        bcmd.stdout = .Capture
+        bcmd.stderr = .Capture
+        bcmd.timeout_ns = PLAY_BUILD_TIMEOUT_NS
+        let bout = std.sys.Process.run_status(bcmd) catch {
+            e => {
+                build_code = -1
+                build_diag = "build launch failed: ${e.kind}"
+                std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+            }
+        }
+        if build_code == 0 {
+            if bout.timed_out {
+                build_code = -1
+                build_diag = bounded_diag("build timed out\n${bout.stdout}\n${bout.stderr}")
+            } else {
+                build_code = match bout.status {
+                    .Code { code } => code.to_i32()
+                    .Signal { number } => -number.to_i32()
+                    .Unknown => -1i32
+                }
+                build_diag = bounded_diag("${bout.stdout}\n${bout.stderr}")
+            }
+        }
+    }
+
+    let seed_opt = pre_seed
+    if seed_opt.is_none() {
+        if build_code != 0 {
+            author.rollback(mut tx, .BuildFailed { exit_code: build_code, diagnostic: build_diag }) catch { _ => fail dev_fail("reload $dir_abs", .ReloadProtocol) }
+            return move tx
+        }
+        if (try std.sys.Fs.lstat(program)) is .Ok(st) && st.kind == .File {
+            seed_opt = emit_project_reload_seed(program, dir_abs, state.checkpoint.tick, env)
+        }
+    }
+    let .Some(seed) = seed_opt else {
+        author.rollback(mut tx, .CandidateBootFailed) catch { _ => fail dev_fail("reload $dir_abs", .ReloadProtocol) }
+        return move tx
+    }
+
+    let host_cp = author.ReloadCheckpoint {
+        schema_version: seed.checkpoint.schema_version
+        generation: state.checkpoint.generation
+        tick: seed.checkpoint.tick
+        scene_revision: std.hash.fnv1a(seed.checkpoint.payload_json)
+        state_hash: seed.checkpoint.state_hash
+        scene_path: state.checkpoint.scene_path.clone()
+        payload_json: seed.checkpoint.encode_json()
+    }
+    try {
+        author.record_checkpoint(mut tx, host_cp, seed.smoke_hash)?
+        author.record_build_result(mut tx, build_code, build_diag)?
+    } catch { _ => fail dev_fail("reload $dir_abs", .ReloadProtocol) }
+    if tx.phase() != .BootingCandidate { return move tx }
+
+    let tmp_dir = make_private_temp_dir(play_temp_base(env), "myaku-reload")?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+    let cp_abs = std.path.join(tmp_dir, "reload-checkpoint.json")
+    std.sys.Fs.write_atomic(cp_abs, author.format_reload_checkpoint(host_cp)) catch {
+        _ => fail dev_fail("reload $dir_abs", .Storage { path: cp_abs.clone() })
+    }
+    let ccmd = std.sys.command(program)
+    ccmd.cwd = dir_abs.clone()
+    ccmd.env = .Some(env.clone())
+    ccmd.args = ["--verify-reload-checkpoint", cp_abs]
+    ccmd.stdout = .Capture
+    ccmd.stderr = .Capture
+    ccmd.timeout_ns = 30_000_000_000
+    let cout = std.sys.Process.run_status(ccmd) catch {
+        e => {
+            author.rollback(mut tx, if e.kind == .TimedOut { .CandidateTimedOut } else { .CandidateBootFailed }) catch { _ => fail dev_fail("reload $dir_abs", .ReloadProtocol) }
+            return move tx
+        }
+    }
+    if cout.timed_out {
+        author.rollback(mut tx, .CandidateTimedOut) catch { _ => fail dev_fail("reload $dir_abs", .ReloadProtocol) }
+        return move tx
+    }
+    let booted = cout.status is .Code { code: 0 }
+    author.record_candidate_boot(mut tx, booted) catch { _ => fail dev_fail("reload $dir_abs", .ReloadProtocol) }
+    if !booted { return move tx }
+    let .Ok(report) = try std.json.decode<lab.RestoredCandidateReport>(cout.stdout.trim()) else {
+        author.rollback(mut tx, .CandidateBootFailed) catch { _ => fail dev_fail("reload $dir_abs", .ReloadProtocol) }
+        return move tx
+    }
+    let restored = author.ReloadCheckpoint {
+        schema_version: report.schema_version, generation: report.generation, tick: report.tick
+        scene_revision: report.scene_revision, scene_path: report.scene_path
+        state_hash: report.state_hash, payload_json: host_cp.payload_json.clone()
+    }
+    author.validate_candidate(mut tx, restored, report.smoke_hash) catch { _ => fail dev_fail("reload $dir_abs", .ReloadProtocol) }
+    if tx.phase() == .Swapping {
+        let current = try saved_session(dir_abs)
+        if !(current is .Ok(saved) && saved == state) {
+            author.rollback(mut tx, .CheckpointFailed) catch { _ => fail dev_fail("reload $dir_abs", .ReloadProtocol) }
+            return move tx
+        }
+        let next_tx = tx.clone()
+        author.commit_swap(mut next_tx) catch { _ => fail dev_fail("reload $dir_abs", .ReloadProtocol) }
+        // `tx.baseline` carries the ProjectCheckpoint envelope while `state.checkpoint` retains
+        // the sandbox ReplaySource for `step`/`expect`/`shot`; advance the live generation once committed.
+        state.checkpoint.generation = next_tx.live_generation()
+        author.save_dev_session(dir_abs, state) catch {
+            _ => {
+                author.rollback(mut tx, .CheckpointFailed) catch { _ => fail dev_fail("reload $dir_abs", .ReloadProtocol) }
+                return move tx
+            }
+        }
+        committed = true
+        return move next_tx
+    }
+    tx
+}
+
+/// Returns the entry module when `dir` is a compiled `ProjectGame` workspace (`package.blood`,
+/// explicit `entry_module` in `game.json`, and either a kit project or a source implementing
+/// `author.ProjectGame` / `run_project_cli`). Minimal 8-file Slice 7 sandbox starters keep the
+/// `lab.run_transactional_reload` sandbox checkpoint path.
+priv fn explicit_project_entry(dir: str) -> Option<str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(std.path.join(dir, "package.blood")) ?? false) { return .None }
+    let manifest_path = std.path.join(dir, MANIFEST_PATH)
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(manifest_path)
+    let .Some(raw) = raw_opt else { return .None }
+    let .Ok(m) = try core.GameManifest.parse(raw) else { return .None }
+    if !m.has_entry_module() { return .None }
+    let entry_path = std.path.join(dir, m.entry_module)
+    if !(std.sys.Fs.exists(entry_path) ?? false) { return .None }
+    if !m.kit.is_empty() { return .Some(m.entry_module.clone()) }
+    let src_opt: Option<str> = try std.sys.Fs.read_text(entry_path)
+    if src_opt is .Some(src) && (src.contains("ProjectGame") || src.contains("run_project_cli")) {
+        return .Some(m.entry_module.clone())
+    }
+    .None
+}
+
 /// Never starts a session: without one there is nothing to keep, and a new one at tick 0 would pass
 /// for the old.
 priv fn cmd_reload(dir: str, bin: str, build_line: Option<str>) -> (str, bool)
@@ -240,31 +431,37 @@ priv fn cmd_reload(dir: str, bin: str, build_line: Option<str>) -> (str, bool)
     if !(std.sys.Fs.exists(std.path.join(dir, author.DEV_SESSION_PATH)) ?? false) {
         fail LabError { detail: "dev $dir: no live session to reload; `dev $dir` alone starts one" }
     }
-    let state = saved_session(dir)?
-    let live = lab.dev_snapshot_session(dir) catch { e => fail dev_fail("reload $dir", e) }
+    let dir_abs = std.sys.Fs.resolve(dir) catch { _ => fail LabError { detail: "cannot resolve project directory $dir" } }
+    let state = saved_session(dir_abs)?
+    let live = lab.dev_snapshot_session(dir_abs) catch { e => fail dev_fail("reload $dir", e) }
     let held = live.tick == state.checkpoint.tick && live.state_hash == state.checkpoint.state_hash
     let checks: Vec<core.EvidenceCheck> = [session_source_check(state), session_check(state, held)]
-    let project_entry = workspace_project_entry(dir)
+    let explicit_entry = explicit_project_entry(dir_abs)
+    let project_entry = workspace_project_entry(dir_abs)
     if project_entry is .Some(entry) {
         checks.push(structural(true, "Project module", "package.blood + $entry"))
     }
     let text = "myaku-lab dev $dir\n${observe.format_checks(checks)}"
     // Spelled as the file it is, so a bare name can't be mistaken for a program on PATH.
-    let program = if bin.contains("/") { bin.clone() } else { "./$bin" }
-    if project_entry.is_some() && bin.starts_with(".myaku/") && !(std.sys.Fs.exists(bin) ?? false) {
-        program = std.path.join(dir, bin)
+    let program = if explicit_entry.is_some() {
+        if bin.starts_with("/") { bin.clone() }
+        else if bin.contains("/") || bin.starts_with(".myaku/") { std.path.normalize(std.path.join(dir_abs, bin)) }
+        else { "./$bin" }
+    } else if bin.contains("/") {
+        bin.clone()
+    } else {
+        "./$bin"
     }
-    let build_cwd = ""
-    if project_entry.is_some() {
-        if build_line is .Some(line) && line.trim_view().starts_with("blood ") {
-            build_cwd = dir.clone()
-        }
+    let tx = if explicit_entry.is_some() {
+        run_project_game_reload(dir_abs, state.clone(), program, build_line)?
+    } else {
+        let build = shell_command(build_line ?? "true")
+        let candidate = std.sys.command(program)
+        lab.run_transactional_reload(dir_abs, build, candidate) catch { e => fail dev_fail("reload $dir", e) }
     }
-    let build = shell_command(build_line ?? "true", build_cwd)
-    let tx = lab.run_transactional_reload(dir, build, std.sys.command(program)) catch { e => fail dev_fail("reload $dir", e) }
     let committed = tx.outcome() is .Committed { .. }
     text.push(author.format_reload_report(tx))
-    let now = lab.dev_snapshot_session(dir) catch { e => fail dev_fail("reload $dir", e) }
+    let now = lab.dev_snapshot_session(dir_abs) catch { e => fail dev_fail("reload $dir", e) }
     let after = [
         observed(now.tick == state.checkpoint.tick && now.state_hash == state.checkpoint.state_hash, "Live session after reload",
             "tick=${now.tick} generation=${tx.live_generation()} state_hash=${now.state_hash}")
