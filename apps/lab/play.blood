@@ -1,6 +1,258 @@
 // --headless compiles and runs the project's actual src/*.blood ProjectGame when present.
-// Only --capture opens a GPU. Interactive play runs the shipping binary, even from a checkout.
+// Only --capture opens a GPU. Interactive play links src/*.blood for ProjectGame workspaces.
 namespace lab_app
+
+priv const PLAY_BUILD_TIMEOUT_NS: u64 = 120_000_000_000
+priv const PLAY_INTERACTIVE_BUILD_TIMEOUT_NS: u64 = 180_000_000_000
+priv const PLAY_RUN_TIMEOUT_NS: u64 = 60_000_000_000
+priv const MAX_PLAY_SOURCE_BYTES: u64 = 16_777_216
+priv const MAX_PLAY_OUTPUT_BYTES: u64 = 4_000
+
+priv const PLAY_CLEAN_ENV_ALLOWLIST: [str; 7] = [
+    "PATH"
+    "HOME"
+    "TMPDIR"
+    "BLOOD_DB"
+    "BLOOD_CC"
+    "BLOOD_CPU"
+    "LC_ALL"
+]
+
+priv const PLAY_READ_ALLOWLIST_ENV_SCRIPT: str =
+    r#"for k in PATH HOME TMPDIR BLOOD_DB BLOOD_CC BLOOD_CPU LC_ALL; do eval "set -- \"\${$k+x}\" \"\$$k\""; if [ "$1" = x ]; then printf '%s=%s\0' "$k" "$2"; fi; done"#
+
+priv fn play_env_allowed(key: str) -> bool {
+    for name in PLAY_CLEAN_ENV_ALLOWLIST {
+        if key == name { return true }
+    }
+    false
+}
+
+priv fn play_filter_env_entries(entries: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = []
+    for entry in entries {
+        if entry.is_empty() || entry.contains("\x00") { continue }
+        let eq = entry.find("=") catch { NotFound => continue }
+        if eq == 0 { continue }
+        let key: view str = entry[..eq]
+        if !play_env_allowed(key) { continue }
+        if seen.insert(key.to_owned()) { out.push(entry.clone()) }
+    }
+    out
+}
+
+/// Reads only `PLAY_CLEAN_ENV_ALLOWLIST` from the host process without needing `std.sys.Env`,
+/// failing closed to an empty environment so ambient credentials never leak to child builds/games.
+priv fn play_clean_env() -> Vec<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", PLAY_READ_ALLOWLIST_ENV_SCRIPT.clone()]
+    cmd.timeout_ns = 5_000_000_000
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return [] }
+    if out.timed_out || !(out.status is .Code { code: 0 }) { return [] }
+    play_filter_env_entries(out.stdout.split("\x00"))
+}
+
+priv fn bounded_diag(raw: str, max_bytes: u64 = MAX_PLAY_OUTPUT_BYTES) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() <= max_bytes { return trimmed }
+    let cut = trimmed.floor_char_boundary(max_bytes)
+    "${trimmed[..cut]}... [truncated]"
+}
+
+priv fn play_temp_base(env: [str]) -> str needs { std.sys.Fs } {
+    for entry in env {
+        if entry.starts_with("TMPDIR=") {
+            let val = entry[7..].clone()
+            if !val.is_empty() && val.starts_with("/") {
+                if (try std.sys.Fs.stat(val)) is .Ok(st) && st.kind == .Dir {
+                    if (try std.sys.Fs.resolve(val)) is .Ok(resolved) {
+                        return resolved
+                    }
+                }
+            }
+        }
+    }
+    (try std.sys.Fs.resolve("/tmp")).ok() ?? "/tmp"
+}
+
+priv fn ensure_private_dir(path: str) needs { std.sys.Fs } fails { LabError } {
+    let created = try std.sys.Fs.create_dir_mode(path, 0o700)
+    if created is .Err(e) && e.kind != .Exists {
+        fail LabError { detail: "cannot create private directory $path (${e.kind})" }
+    }
+    let st = std.sys.Fs.lstat(path) catch { _ => fail LabError { detail: "cannot inspect private directory $path" } }
+    if st.kind != .Dir {
+        fail LabError { detail: "refusing non-directory or symlink at private cache path $path" }
+    }
+    let resolved = std.sys.Fs.resolve(path) catch { _ => fail LabError { detail: "cannot resolve private directory $path" } }
+    if resolved != path {
+        fail LabError { detail: "private cache path $path contains a symlink" }
+    }
+    if st.mode != 0 && (st.mode & 0o077) != 0 {
+        fail LabError { detail: "refusing private cache directory $path with insecure permissions" }
+    }
+}
+
+priv fn make_private_temp_dir(base: str, label: str) -> str needs { std.sys.Fs } fails { LabError } {
+    let root = std.sys.Fs.resolve(base) catch { _ => fail LabError { detail: "cannot resolve temp directory $base" } }
+    for _ in 0..8 {
+        let (pid, nonce) = std.sys.Fs.temp_seed(label)
+        let dir = std.path.join(root, "$label-$pid-$nonce")
+        let made = try std.sys.Fs.create_dir_mode(dir, 0o700)
+        if made is .Ok(_) { return dir }
+    }
+    fail LabError { detail: "cannot create private temp directory under $root" }
+}
+
+priv fn play_refuse_links(root_canon: str, rel: str) needs { std.sys.Fs } fails { LabError } {
+    let at = root_canon.clone()
+    for part in rel.split("/") {
+        if part.is_empty() || part == "." || part == ".." {
+            fail LabError { detail: "unsafe relative path '$rel'" }
+        }
+        at = std.path.join(at, part)
+        let st = std.sys.Fs.lstat(at) catch {
+            e => if e.kind == .NotFound { return } else { fail LabError { detail: "cannot inspect $rel" } }
+        }
+        if st.kind == .Symlink {
+            fail LabError { detail: "refusing symlink at '$rel'" }
+        }
+        if st.kind == .Other {
+            fail LabError { detail: "refusing special file at '$rel'" }
+        }
+        let rp = std.sys.Fs.resolve(at) catch { _ => fail LabError { detail: "cannot resolve '$rel'" } }
+        if rp != at {
+            fail LabError { detail: "refusing symlink redirect in '$rel'" }
+        }
+    }
+}
+
+priv fn collect_blood_files_nofollow(root_canon: str, start_rel: str, required: bool, mut out: Vec<str>)
+    needs { std.sys.Fs } fails { LabError } {
+    play_refuse_links(root_canon, start_rel)?
+    let start_abs = std.path.join(root_canon, start_rel)
+    let start_stat = std.sys.Fs.lstat(start_abs) catch {
+        e => {
+            if !required && e.kind == .NotFound { return }
+            fail LabError { detail: "missing required directory '$start_rel'" }
+        }
+    }
+    if start_stat.kind != .Dir {
+        fail LabError { detail: "'$start_rel' must be a regular directory" }
+    }
+    let pending: Vec<str> = [start_rel.clone()]
+    while (try pending.pop()) is .Ok(rel_dir) {
+        let abs_dir = std.path.join(root_canon, rel_dir)
+        let dir_rp = std.sys.Fs.resolve(abs_dir) catch { _ => fail LabError { detail: "cannot resolve directory '$rel_dir'" } }
+        if dir_rp != abs_dir {
+            fail LabError { detail: "refusing symlink redirect at directory '$rel_dir'" }
+        }
+        let entries = std.sys.Fs.list(abs_dir) catch { _ => fail LabError { detail: "cannot list directory '$rel_dir'" } }
+        for entry in entries {
+            let rel = "$rel_dir/${entry.name}"
+            let abs = std.path.join(root_canon, rel)
+            let info = std.sys.Fs.lstat(abs) catch { _ => fail LabError { detail: "cannot inspect '$rel'" } }
+            match info.kind {
+                .Dir => {
+                    if !entry.name.starts_with(".") { pending.push(rel.clone()) }
+                }
+                .File => {
+                    if entry.name.ends_with(".blood") { out.push(rel.clone()) }
+                }
+                _ => fail LabError { detail: "refusing symlink or special file at '$rel'" }
+            }
+        }
+    }
+}
+
+priv fn hash_file_nofollow(h_in: u64, root_canon: str, rel: str) -> u64 needs { std.sys.Fs } fails { LabError } {
+    let abs = std.path.join(root_canon, rel)
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(abs, MAX_PLAY_SOURCE_BYTES) catch {
+        _ => fail LabError { detail: "cannot read regular non-symlink file '$rel'" }
+    }
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    let h = core.fnv1a_u64(h_in, rel.len())
+    h = core.fnv1a_str(h, rel)
+    h = core.fnv1a_u8(h, 0)
+    h = core.fnv1a_u64(h, bytes.len())
+    h = core.fnv1a_bytes(h, bytes)
+    core.fnv1a_u8(h, 255)
+}
+
+/// Deterministic FNV-1a over `package.blood`, optional `workspace.blood`, optional `package.lock`,
+/// `src/**/*.blood`, and optional `engine/pkg/**/*.blood`, refusing symlinks and special files.
+priv fn compute_play_build_hash(root_canon: str) -> u64 needs { std.sys.Fs } fails { LabError } {
+    play_refuse_links(root_canon, "package.blood")?
+    if !(std.sys.Fs.exists(std.path.join(root_canon, "package.blood")) ?? false) {
+        fail LabError { detail: "project is missing package.blood in $root_canon" }
+    }
+    let paths: Vec<str> = ["package.blood"]
+    for opt in ["workspace.blood", "package.lock"] {
+        play_refuse_links(root_canon, opt)?
+        if std.sys.Fs.exists(std.path.join(root_canon, opt)) ?? false {
+            paths.push(opt.clone())
+        }
+    }
+    collect_blood_files_nofollow(root_canon, "src", true, mut paths)?
+    collect_blood_files_nofollow(root_canon, "engine/pkg", false, mut paths)?
+    paths.sort_by { a, b => a.cmp(b) }
+    let h = core.FNV1A_OFFSET_BASIS
+    h = core.fnv1a_u64(h, paths.len())
+    for rel in paths {
+        h = hash_file_nofollow(h, root_canon, rel)?
+    }
+    h
+}
+
+priv fn play_project_event_name(e: kits.Event) -> str {
+    match e {
+        .Moved => "moved"
+        .Focused => "focused"
+        .Attack => "attack"
+        .Hit => "hit"
+        .Damaged => "damaged"
+        .Died => "died"
+        .Respawned => "respawned"
+        .Loot => "loot"
+        .Activated => "activated"
+        .Jump => "jump"
+        .Dash => "dash"
+        .Bounce => "bounce"
+        .Scored => "scored"
+        .Wave => "wave"
+        .Upgraded => "upgraded"
+        .Victory => "victory"
+    }
+}
+
+priv fn play_proj_bin_name(raw_name: str) -> str {
+    let lower = std.text.ascii_lower_str(raw_name)
+    let out = ""
+    let pending_dash = false
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if ok {
+            if pending_dash && !out.is_empty() { out.push("-") }
+            pending_dash = false
+            out.push(lower[i..i + 1])
+        } else {
+            pending_dash = true
+        }
+    }
+    let start: u64 = 0
+    while start < out.len() && (out.byte(start) == '-' || out.byte(start) == '_') {
+        start += 1
+    }
+    let end = out.len()
+    while end > start && (out.byte(end - 1) == '-' || out.byte(end - 1) == '_') {
+        end -= 1
+    }
+    if start >= end { "custom-game" } else { out[start..end].clone() }
+}
 
 priv const PLAY_HELP: str = """
     myaku play [DIR] [--scene PATH] [--frames N]
@@ -304,6 +556,135 @@ priv fn capture_standalone_3d(gpu: Gpu6, snapshots: [author.PresentSnapshot], di
     n
 }
 
+priv struct KitCaptureSlot {
+    paused: bool
+    menu_open: bool
+    world_runs: Vec<author.ProjectInputRun>
+}
+
+priv struct KitCaptureMirror {
+    start: kits.Game
+    tick_count: u64 = 0
+    paused: bool = false
+    menu_open: bool = false
+    saved_slot: Option<KitCaptureSlot> = .None
+    world_runs: Vec<author.ProjectInputRun> = []
+}
+
+priv fn play_record_run(mut runs: Vec<author.ProjectInputRun>, input: author.ProjectInput) {
+    let n = runs.len()
+    if n > 0 && runs[n - 1].input == input && runs[n - 1].ticks < 36000 {
+        runs[n - 1].ticks += 1
+        return
+    }
+    runs.push(author.ProjectInputRun { ticks: 1, input })
+}
+
+priv fn play_kit_natural_loss(w: kits.Game) -> bool {
+    if w.kind.is_3d() { return w.spatial[0].ended.is_some() && w.spatial[0].arena.hp == 0 }
+    match w.kind {
+        .TopDown2D => w.pixel[0].crypt[0].failed()
+        .Arcade2D => w.pixel[0].stars[0].health == 0
+        _ => false
+    }
+}
+
+priv fn new_kit_capture_mirror(w: kits.Game) -> KitCaptureMirror {
+    KitCaptureMirror { start: w.clone_checkpoint() }
+}
+
+/// Replicates `StarterGame.step` exactly for restart, save_slot, load_slot, pause, menu_confirm,
+/// and menu_cancel so capture stays in lockstep with compiled project binaries.
+priv fn kit_capture_step(mut m: KitCaptureMirror, mut w: kits.Game, input: author.ProjectInput) {
+    m.tick_count += 1
+    if input.restart {
+        w = m.start.clone_checkpoint()
+        m.paused = false
+        m.menu_open = false
+        m.world_runs.clear()
+        return
+    }
+    if input.save_slot {
+        m.saved_slot = .Some(KitCaptureSlot {
+            paused: m.paused, menu_open: m.menu_open, world_runs: m.world_runs.clone()
+        })
+    }
+    if input.load_slot {
+        if m.saved_slot is .Some(saved) {
+            let saved_paused = saved.paused
+            let saved_menu = saved.menu_open
+            let saved_runs = saved.world_runs.clone()
+            w = m.start.clone_checkpoint()
+            m.paused = saved_paused
+            m.menu_open = saved_menu
+            m.world_runs = saved_runs.clone()
+            for run in saved_runs {
+                let keys = kits.Controls {
+                    x: run.input.x, y: run.input.y
+                    primary: run.input.primary, interact: run.input.interact, alternate: run.input.alternate
+                }
+                for _ in 0..run.ticks.to_u64() { let _ = w.step(keys) }
+            }
+            return
+        }
+    }
+    if input.pause { m.paused = !m.paused }
+    if input.menu_confirm && !m.menu_open { m.menu_open = true }
+    if input.menu_cancel && m.menu_open { m.menu_open = false }
+    if !m.paused && !m.menu_open {
+        play_record_run(mut m.world_runs, input)
+        let keys = kits.Controls {
+            x: input.x, y: input.y
+            primary: input.primary, interact: input.interact, alternate: input.alternate
+        }
+        let _ = w.step(keys)
+    }
+}
+
+priv fn verify_capture_snapshot_step(
+    snapshots: [author.PresentSnapshot]
+    tick_idx: u64
+    mirror: KitCaptureMirror
+    w: kits.Game
+    want_2d: bool
+) fails { LabError } {
+    if snapshots.is_empty() { return }
+    if tick_idx >= snapshots.len() {
+        fail LabError { detail: "missing dumped snapshot at tick ${tick_idx + 1}" }
+    }
+    let (s_tick, s_paused, s_menu, s_won, s_lost) = match snapshots[tick_idx] {
+        .Dim2D { snapshot } => {
+            if !want_2d { fail LabError { detail: "expected 3D snapshot at tick ${tick_idx + 1}, got 2D" } }
+            (snapshot.tick, snapshot.paused, snapshot.menu_open, snapshot.won, snapshot.lost)
+        }
+        .Dim3D { snapshot } => {
+            if want_2d { fail LabError { detail: "expected 2D snapshot at tick ${tick_idx + 1}, got 3D" } }
+            (snapshot.tick, snapshot.paused, snapshot.menu_open, snapshot.won, snapshot.lost)
+        }
+    }
+    let expected_tick = tick_idx + 1
+    if s_tick != expected_tick || s_paused != mirror.paused || s_menu != mirror.menu_open || s_won != w.won() {
+        fail LabError { detail: "capture snapshot diverged at tick $expected_tick (snap tick=$s_tick paused=$s_paused menu=$s_menu won=$s_won; mirror paused=${mirror.paused} menu=${mirror.menu_open} won=${w.won()})" }
+    }
+    if play_kit_natural_loss(w) && !s_lost {
+        fail LabError { detail: "capture snapshot missed natural loss at tick $expected_tick" }
+    }
+}
+
+priv fn verify_final_snapshot_hash(snapshots: [author.PresentSnapshot], duration: u64, expected_hash: Option<u64>) fails { LabError } {
+    let .Some(want) = expected_hash else { return }
+    if duration == 0 || snapshots.len() != duration {
+        fail LabError { detail: "dumped snapshot count ${snapshots.len()} != scenario duration $duration" }
+    }
+    let actual = match snapshots[snapshots.len() - 1] {
+        .Dim2D { snapshot } => snapshot.state_hash
+        .Dim3D { snapshot } => snapshot.state_hash
+    }
+    if actual != want {
+        fail LabError { detail: "final snapshot state_hash $actual != report state_hash $want" }
+    }
+}
+
 priv fn kit_capture2(gpu: Gpu6, mut w: kits.Game, runs: [author.ProjectInputRun], snapshots: [author.PresentSnapshot], dir: str, stride: u64)
     -> u64 needs { std.sys.Fs, platform.Native, draw.Gpu } fails { LabError } {
     let art = kitview.Art2D.new(w.pixel[0])
@@ -313,18 +694,17 @@ priv fn kit_capture2(gpu: Gpu6, mut w: kits.Game, runs: [author.ProjectInputRun]
     let n: u64 = 0
     let duration: u64 = 0
     for run in runs { duration += run.ticks.to_u64() }
-    let paused = false
-    let menu_open = false
+    if !snapshots.is_empty() && snapshots.len() != duration {
+        fail LabError { detail: "dumped snapshot count ${snapshots.len()} != scenario duration $duration" }
+    }
+    let mirror = new_kit_capture_mirror(w)
     let tick_idx: u64 = 0
     for run in runs {
-        let keys = kits.Controls { x: run.input.x, y: run.input.y, primary: run.input.primary, interact: run.input.interact, alternate: run.input.alternate }
         for _ in 0..run.ticks.to_u64() {
-            if run.input.pause { paused = !paused }
-            if run.input.menu_confirm { menu_open = true }
-            if run.input.menu_cancel { menu_open = false }
-            if !paused && !menu_open { let _ = w.step(keys) }
+            kit_capture_step(mut mirror, mut w, run.input)
+            verify_capture_snapshot_step(snapshots, tick_idx, mirror, w, true)?
             if tick_idx % stride == 0 || tick_idx + 1 == duration {
-                let (field, sources) = art.frame(w.pixel[0], paused || menu_open)
+                let (field, sources) = art.frame(w.pixel[0], mirror.paused || mirror.menu_open)
                 if tick_idx < snapshots.len() && snapshots[tick_idx] is .Dim2D { snapshot } {
                     composite_snapshot_2d(mut field, mut sources, snapshot)
                 }
@@ -353,18 +733,17 @@ priv fn kit_capture3(gpu: Gpu6, mut w: kits.Game, runs: [author.ProjectInputRun]
     let n: u64 = 0
     let duration: u64 = 0
     for run in runs { duration += run.ticks.to_u64() }
-    let paused = false
-    let menu_open = false
+    if !snapshots.is_empty() && snapshots.len() != duration {
+        fail LabError { detail: "dumped snapshot count ${snapshots.len()} != scenario duration $duration" }
+    }
+    let mirror = new_kit_capture_mirror(w)
     let tick_idx: u64 = 0
     for run in runs {
-        let keys = kits.Controls { x: run.input.x, y: run.input.y, primary: run.input.primary, interact: run.input.interact, alternate: run.input.alternate }
         for _ in 0..run.ticks.to_u64() {
-            if run.input.pause { paused = !paused }
-            if run.input.menu_confirm { menu_open = true }
-            if run.input.menu_cancel { menu_open = false }
-            if !paused && !menu_open { let _ = w.step(keys) }
+            kit_capture_step(mut mirror, mut w, run.input)
+            verify_capture_snapshot_step(snapshots, tick_idx, mirror, w, false)?
             if tick_idx % stride == 0 || tick_idx + 1 == duration {
-                let v = kitview.frame_3d(w.spatial[0], 960, 540, overlay, paused || menu_open)
+                let v = kitview.frame_3d(w.spatial[0], 960, 540, overlay, mirror.paused || mirror.menu_open)
                 let lights = v.lights
                 if tick_idx < snapshots.len() && snapshots[tick_idx] is .Dim3D { snapshot } {
                     lights = composite_snapshot_3d(mut v.items, lights, snapshot)
@@ -393,8 +772,27 @@ priv fn tape_to_project_runs(tape: kits.Scenario) -> Vec<author.ProjectInputRun>
     out
 }
 
-priv fn capture_project(o: PlayOptions, dir: str, mut w: kits.Game, runs: [author.ProjectInputRun], snapshots: [author.PresentSnapshot], expected: Option<u64>, font_path: str)
-    -> u64 needs { std.sys.Fs, std.sys.Stdio, platform.Native, draw.Gpu } fails { LabError } {
+priv fn tape_to_project_spec(name: str, tape: kits.Scenario) -> author.ProjectScenarioSpec {
+    let expect_events: Vec<str> = []
+    for ev in tape.expect { expect_events.push(play_project_event_name(ev)) }
+    author.ProjectScenarioSpec {
+        name: name.clone(), kind: .Win, runs: tape_to_project_runs(tape), expect_events, expect_won: .Some(true)
+    }
+}
+
+priv fn capture_project(
+    o: PlayOptions
+    dir: str
+    mut w: kits.Game
+    runs: [author.ProjectInputRun]
+    snapshots: [author.PresentSnapshot]
+    expected_world_hash: Option<u64>
+    expected_snapshot_hash: Option<u64>
+    font_path: str
+) -> u64 needs { std.sys.Fs, std.sys.Stdio, platform.Native, draw.Gpu } fails { LabError } {
+    let duration: u64 = 0
+    for run in runs { duration += run.ticks.to_u64() }
+    verify_final_snapshot_hash(snapshots, duration, expected_snapshot_hash)?
     let desk = open_offscreen_6()?
     defer close_gpu_6(move desk)
     std.sys.Fs.create_dir(dir) catch { _ => fail LabError { detail: "capture needs a new directory, could not create $dir" } }
@@ -403,28 +801,58 @@ priv fn capture_project(o: PlayOptions, dir: str, mut w: kits.Game, runs: [autho
     let count = if w.kind.is_3d() {
         kit_capture3(desk.g, mut w, runs, snapshots, dir, o.stride, resolved_font)?
     } else { kit_capture2(desk.g, mut w, runs, snapshots, dir, o.stride)? }
-    if expected is .Some(hash) && w.state_hash() != hash {
+    if expected_world_hash is .Some(hash) && w.state_hash() != hash {
         fail LabError { detail: "capture and headless simulation diverged at ${w.tick()}" }
     }
     count
 }
 
-priv fn compile_project_runner(root: str) -> str needs { std.sys.Fs, std.sys.Process } fails { LabError } {
-    let bin_dir = std.path.join(root, ".myaku/bin")
-    std.sys.Fs.make_dir_all(bin_dir) catch { _ => fail LabError { detail: "cannot create $bin_dir" } }
-    let rel_out = ".myaku/bin/project-runner"
-    let has_lock = std.sys.Fs.exists(std.path.join(root, "package.lock")) ?? false
+priv fn play_cache_root(root_canon: str, env: [str]) -> str needs { std.sys.Fs } fails { LabError } {
+    let base = play_temp_base(env)
+    let root_hash = core.fnv1a_str(core.FNV1A_OFFSET_BASIS, root_canon)
+    let cache_root = std.path.join(base, "myaku-play-cache-$root_hash")
+    ensure_private_dir(cache_root)?
+    cache_root
+}
+
+priv fn compile_project_runner(root_canon: str, env: [str]) -> str needs { std.sys.Fs, std.sys.Process } fails { LabError } {
+    let build_hash = compute_play_build_hash(root_canon)?
+    let cache_root = play_cache_root(root_canon, env)?
+    let build_dir = std.path.join(cache_root, "$build_hash")
+    ensure_private_dir(build_dir)?
+    let bin_path = std.path.join(build_dir, "project-runner")
+    if (try std.sys.Fs.lstat(bin_path)) is .Ok(st) && st.kind == .File {
+        if (try std.sys.Fs.resolve(bin_path)) is .Ok(rp) && rp == bin_path {
+            return bin_path
+        }
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(bin_path)
+    let tmp_bin = std.path.join(build_dir, ".project-runner-$pid-$nonce.tmp")
+    errdefer { let _ = try std.sys.Fs.remove(tmp_bin) }
+    let has_lock = std.sys.Fs.exists(std.path.join(root_canon, "package.lock")) ?? false
     let cmd = std.sys.command("blood")
-    cmd.cwd = root.clone()
+    cmd.cwd = root_canon.clone()
+    cmd.env = .Some(env.to_vec())
     cmd.stdout = .Capture
     cmd.stderr = .Capture
-    cmd.args = if has_lock { ["build", "--frozen", ".", "-o", rel_out.clone()] } else { ["build", ".", "-o", rel_out.clone()] }
-    let out = std.sys.Process.run(cmd) catch {
-        std.sys.Nonzero { output, .. } => fail LabError { detail: "project build failed:\n${output.stderr}\n${output.stdout}" }
-        std.sys.IoError { .. } => fail LabError { detail: "failed to run blood build in $root" }
+    cmd.timeout_ns = PLAY_BUILD_TIMEOUT_NS
+    cmd.args = if has_lock { ["build", "--frozen", ".", "-o", tmp_bin.clone()] } else { ["build", ".", "-o", tmp_bin.clone()] }
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail LabError { detail: "failed to run blood build in $root_canon: ${e.kind}" }
     }
-    let _ = out
-    "./$rel_out"
+    if out.timed_out {
+        fail LabError { detail: "project build timed out after ${PLAY_BUILD_TIMEOUT_NS / 1_000_000_000}s" }
+    }
+    if !(out.status is .Code { code: 0 }) {
+        let diag = bounded_diag("${out.stderr}\n${out.stdout}")
+        fail LabError { detail: "project build failed (${out.status}):\n$diag" }
+    }
+    let built = std.sys.Fs.lstat(tmp_bin) catch { _ => fail LabError { detail: "blood build exited 0 without creating runner binary" } }
+    if built.kind != .File {
+        fail LabError { detail: "built project runner is not a regular file" }
+    }
+    std.sys.Fs.rename(tmp_bin, bin_path) catch { _ => fail LabError { detail: "cannot publish compiled runner to $bin_path" } }
+    bin_path
 }
 
 priv fn has_compiled_project_entry(root: str, manifest: core.GameManifest) -> bool needs { std.sys.Fs } {
@@ -433,93 +861,90 @@ priv fn has_compiled_project_entry(root: str, manifest: core.GameManifest) -> bo
         && (std.sys.Fs.exists(std.path.join(root, manifest.resolved_entry_module())) ?? false)
 }
 
-priv fn resolve_runner_scenario(root: str, sel: Option<str>, mut temp_files: Vec<str>) -> (Vec<str>, Option<Vec<author.ProjectInputRun>>)
+priv fn resolve_runner_scenario(tmp_dir: str, sel: Option<str>) -> (Vec<str>, Option<Vec<author.ProjectInputRun>>)
     needs { std.sys.Fs } fails { LabError } {
     let .Some(value) = sel else { return ([], .None) }
     if value.contains("/") || value.ends_with(".json") {
         let text = play_text(value)?
-        let tmp_rel = ".myaku/scenario-input.json"
-        let tmp_disk = std.path.join(root, tmp_rel)
+        let tmp_path = std.path.join(tmp_dir, "scenario-input.json")
         if (try author.ProjectScenarioSpec.parse_json(text)) is .Ok(spec) {
-            std.sys.write_text(tmp_disk, spec.encode_pretty()) catch { _ => fail LabError { detail: "cannot write $tmp_disk" } }
-            temp_files.push(tmp_disk)
-            return (["--scenario-file", tmp_rel], .Some(spec.runs))
+            std.sys.write_text(tmp_path, spec.encode_pretty()) catch { _ => fail LabError { detail: "cannot write $tmp_path" } }
+            return (["--scenario-file", tmp_path], .Some(spec.runs))
         }
         if (try kits.Scenario.parse(text)) is .Ok(tape) {
-            let runs = tape_to_project_runs(tape)
-            let spec = author.ProjectScenarioSpec { name: "custom", kind: .Win, runs: runs.clone(), expect_won: .Some(true) }
-            std.sys.write_text(tmp_disk, spec.encode_pretty()) catch { _ => fail LabError { detail: "cannot write $tmp_disk" } }
-            temp_files.push(tmp_disk)
-            return (["--scenario-file", tmp_rel], .Some(runs))
+            let spec = tape_to_project_spec("custom", tape)
+            let runs = spec.runs.clone()
+            std.sys.write_text(tmp_path, spec.encode_pretty()) catch { _ => fail LabError { detail: "cannot write $tmp_path" } }
+            return (["--scenario-file", tmp_path], .Some(runs))
         }
-        std.sys.write_text(tmp_disk, text) catch { _ => fail LabError { detail: "cannot write $tmp_disk" } }
-        temp_files.push(tmp_disk)
-        return (["--scenario-file", tmp_rel], .None)
+        std.sys.write_text(tmp_path, text) catch { _ => fail LabError { detail: "cannot write $tmp_path" } }
+        return (["--scenario-file", tmp_path], .None)
     }
     (["--scenario", value.clone()], .None)
 }
 
+priv fn decode_play_run_output(out: std.sys.Output) -> author.ProjectRunReport fails { LabError } {
+    if out.timed_out {
+        fail LabError { detail: "project runner timed out after ${PLAY_RUN_TIMEOUT_NS / 1_000_000_000}s" }
+    }
+    if !(out.status is .Code { code: 0 }) {
+        let raw = if out.stderr.trim().is_empty() { out.stdout } else { out.stderr }
+        let detail = bounded_diag(raw)
+        fail LabError { detail: "project runner exited ${out.status}:\n$detail" }
+    }
+    let report = std.json.decode<author.ProjectRunReport>(out.stdout.trim()) catch {
+        e => fail LabError { detail: "invalid project report JSON: $e\n${bounded_diag(out.stdout)}" }
+    }
+    if !report.passed {
+        fail LabError { detail: "scenario '${report.scenario}' failed: ${bounded_diag(report.error ?? "scenario failed")}" }
+    }
+    if !report.checkpoint_matched {
+        fail LabError { detail: "scenario '${report.scenario}' failed checkpoint replay verification" }
+    }
+    report
+}
+
 priv fn run_compiled_project(o: PlayOptions, manifest: core.GameManifest) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, platform.Native, draw.Gpu } fails { LabError } {
-    let runner = compile_project_runner(o.root)?
-    let temp_files: Vec<str> = []
-    defer {
-        let idx: u64 = 0
-        while idx < temp_files.len() {
-            let _ = try std.sys.Fs.remove(temp_files[idx])
-            idx += 1
-        }
-    }
-    let (scenario_args, file_runs) = resolve_runner_scenario(o.root, o.scenario, mut temp_files)?
+    let root_canon = std.sys.Fs.resolve(o.root) catch { _ => fail LabError { detail: "cannot resolve project directory ${o.root}" } }
+    let env = play_clean_env()
+    let runner = compile_project_runner(root_canon, env)?
+    let tmp_dir = make_private_temp_dir(play_temp_base(env), "myaku-play")?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+    let (scenario_args, file_runs) = resolve_runner_scenario(tmp_dir, o.scenario)?
     let args: Vec<str> = ["--json"]
     for a in scenario_args { args.push(a.clone()) }
     if o.scene is .Some(sc) {
         let scene_text = play_text(sc)?
-        let tmp_scene_rel = ".myaku/scene-input.json"
-        let tmp_scene_disk = std.path.join(o.root, tmp_scene_rel)
-        std.sys.write_text(tmp_scene_disk, scene_text) catch { _ => fail LabError { detail: "cannot write $tmp_scene_disk" } }
-        temp_files.push(tmp_scene_disk)
+        let tmp_scene = std.path.join(tmp_dir, "scene-input.json")
+        std.sys.write_text(tmp_scene, scene_text) catch { _ => fail LabError { detail: "cannot write $tmp_scene" } }
         args.push("--scene")
-        args.push(tmp_scene_rel)
+        args.push(tmp_scene)
     }
-    let dump_rel = ""
-    let dump_disk = ""
+    let dump_path = ""
     if o.capture.is_some() {
-        dump_rel = ".myaku/play-snapshots.json"
-        dump_disk = std.path.join(o.root, dump_rel)
+        dump_path = std.path.join(tmp_dir, "play-snapshots.json")
         args.push("--dump-snapshots")
-        args.push(dump_rel.clone())
-        temp_files.push(dump_disk.clone())
+        args.push(dump_path.clone())
     }
     let cmd = std.sys.command(runner)
-    cmd.cwd = o.root.clone()
+    cmd.cwd = root_canon.clone()
+    cmd.env = .Some(env.clone())
     cmd.args = args
     cmd.stdout = .Capture
     cmd.stderr = .Capture
-    let stdout = ""
-    let run_out = std.sys.Process.run(cmd) catch {
-        std.sys.Nonzero { output, .. } => {
-            if !output.stdout.trim().is_empty() {
-                output
-            } else {
-                fail LabError { detail: "project runner failed:\n${output.stderr}" }
-            }
-        }
-        std.sys.IoError { .. } => fail LabError { detail: "failed to run compiled project $runner" }
+    cmd.timeout_ns = PLAY_RUN_TIMEOUT_NS
+    let run_out = std.sys.Process.run_status(cmd) catch {
+        e => fail LabError { detail: "failed to run compiled project $runner: ${e.kind}" }
     }
-    stdout = run_out.stdout.clone()
-    let report = std.json.decode<author.ProjectRunReport>(stdout.trim()) catch {
-        e => fail LabError { detail: "invalid project report JSON: $e\n$stdout" }
-    }
+    let report = decode_play_run_output(run_out)?
     let text = "[Observed] ${report.project_name} scenario=${report.scenario} passed=${report.passed} tick=${report.ticks} win=${report.first_win_tick ?? 0} loss=${report.first_loss_tick ?? 0} paused_ticks=${report.paused_ticks} menu_opened=${report.menu_opened} events=${report.events_count} matched=${report.matched_events} checkpoint=${report.checkpoint_tick} checkpoint_matched=${report.checkpoint_matched} state_hash=${report.state_hash}\n"
-    if !report.passed {
-        fail LabError { detail: "$text${report.error ?? "scenario failed"}" }
-    }
     if o.capture is .Some(dir) {
-        let snap_text = play_text(dump_disk)?
+        let snap_text = play_text(dump_path)?
         let snapshots = std.json.decode<Vec<author.PresentSnapshot>>(snap_text) catch {
             e => fail LabError { detail: "invalid dumped snapshots JSON: $e" }
         }
+        verify_final_snapshot_hash(snapshots, report.ticks, .Some(report.state_hash))?
         let count: u64 = 0
         if kits.Kind.parse(manifest.kit) is .Some(k) {
             let runs: Vec<author.ProjectInputRun> = []
@@ -527,29 +952,40 @@ priv fn run_compiled_project(o: PlayOptions, manifest: core.GameManifest) -> u8
                 runs = fr.clone()
             } else {
                 let list_cmd = std.sys.command(runner)
-                list_cmd.cwd = o.root.clone()
+                list_cmd.cwd = root_canon.clone()
+                list_cmd.env = .Some(env.clone())
                 list_cmd.args = ["--list-scenarios", "--json"]
                 list_cmd.stdout = .Capture
                 list_cmd.stderr = .Capture
-                let list_out = std.sys.Process.run(list_cmd) catch { _ => fail LabError { detail: "failed to list project scenarios" } }
+                list_cmd.timeout_ns = PLAY_RUN_TIMEOUT_NS
+                let list_out = std.sys.Process.run_status(list_cmd) catch {
+                    e => fail LabError { detail: "failed to list project scenarios: ${e.kind}" }
+                }
+                if list_out.timed_out || !(list_out.status is .Code { code: 0 }) {
+                    let detail = bounded_diag("${list_out.stderr}\n${list_out.stdout}")
+                    fail LabError { detail: "failed to list project scenarios (${list_out.status}):\n$detail" }
+                }
                 let specs = std.json.decode<Vec<author.ProjectScenarioSpec>>(list_out.stdout.trim()) catch {
                     e => fail LabError { detail: "invalid scenario list JSON: $e" }
                 }
                 for spec in specs {
                     if spec.name == report.scenario { runs = spec.runs.clone(); break }
                 }
+                if runs.is_empty() {
+                    fail LabError { detail: "scenario '${report.scenario}' missing from --list-scenarios" }
+                }
             }
-            let scene = play_text(o.scene ?? std.path.join(o.root, manifest.entry_scene))?
+            let scene = play_text(o.scene ?? std.path.join(root_canon, manifest.entry_scene))?
             let tables: Vec<str> = []
-            for file in kits.content_paths(k) { tables.push(play_text(std.path.join(o.root, file))?) }
+            for file in kits.content_paths(k) { tables.push(play_text(std.path.join(root_canon, file))?) }
             let fresh = kits.Game.load(k, scene, tables) catch { e => fail LabError { detail: e.detail.clone() } }
-            count = capture_project(o, dir, mut fresh, runs, snapshots, .None, manifest.font_path)?
+            count = capture_project(o, dir, mut fresh, runs, snapshots, .None, .Some(report.state_hash), manifest.font_path)?
         } else {
             let desk = open_offscreen_6()?
             defer close_gpu_6(move desk)
             std.sys.Fs.create_dir(dir) catch { _ => fail LabError { detail: "capture needs a new directory, could not create $dir" } }
             errdefer { let _ = try std.sys.Fs.remove_tree(dir) }
-            let font_path = if manifest.font_path.is_empty() { "assets/fonts/JetBrainsMono-Regular.ttf" } else { std.path.join(o.root, manifest.font_path) }
+            let font_path = if manifest.font_path.is_empty() { "assets/fonts/JetBrainsMono-Regular.ttf" } else { std.path.join(root_canon, manifest.font_path) }
             count = if report.dimension == .Dim3D {
                 capture_standalone_3d(desk.g, snapshots, dir, o.stride, font_path)?
             } else {
@@ -559,6 +995,124 @@ priv fn run_compiled_project(o: PlayOptions, manifest: core.GameManifest) -> u8
         text.push("[Observed] frames=$count directory=$dir stride=${o.stride} tick_rate=${manifest.tick_rate}\n")
     }
     emit(text, true)
+}
+
+priv fn find_myaku_checkout_root() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let candidates: Vec<str> = ["."]
+    let cursor = binary_dir(.Some(own_program()))
+    for _ in 0..6 {
+        let .Some(dir) = cursor else { break }
+        candidates.push(dir.clone())
+        cursor = (try std.path.parent(dir)).ok()
+    }
+    for cand in candidates {
+        let script = std.path.join(cand, "tools/package_release.sh")
+        let player_src = std.path.join(cand, "apps/player/main.blood")
+        if (std.sys.Fs.exists(script) ?? false) && (std.sys.Fs.exists(player_src) ?? false) {
+            if (try std.sys.Fs.resolve(cand)) is .Ok(resolved) {
+                return .Some(resolved)
+            }
+        }
+    }
+    .None
+}
+
+priv fn compute_interactive_cache_key(root_canon: str, repo_root: str, manifest: core.GameManifest)
+    -> u64 needs { std.sys.Fs } fails { LabError } {
+    let h = compute_play_build_hash(root_canon)?
+    h = core.fnv1a_str(h, "interactive-player-v1")
+    h = core.fnv1a_str(h, play_proj_bin_name(manifest.name))
+    h = core.fnv1a_str(h, manifest.resolved_assets_manifest())
+    play_refuse_links(repo_root, "tools/package_release.sh")?
+    h = hash_file_nofollow(h, repo_root, "tools/package_release.sh")?
+    let host_paths: Vec<str> = []
+    if std.sys.Fs.exists(std.path.join(repo_root, "package.lock")) ?? false {
+        play_refuse_links(repo_root, "package.lock")?
+        host_paths.push("package.lock")
+    }
+    let player_dir = std.path.join(repo_root, "apps/player")
+    let entries = std.sys.Fs.list(player_dir) catch { _ => fail LabError { detail: "cannot list $player_dir" } }
+    for entry in entries {
+        if entry.name.ends_with(".blood") && !entry.name.ends_with("_tests.blood") {
+            let rel = "apps/player/${entry.name}"
+            play_refuse_links(repo_root, rel)?
+            host_paths.push(rel)
+        }
+    }
+    host_paths.sort_by { a, b => a.cmp(b) }
+    for rel in host_paths {
+        h = hash_file_nofollow(h, repo_root, rel)?
+    }
+    h
+}
+
+priv fn run_interactive_project(o: PlayOptions, manifest: core.GameManifest) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { LabError } {
+    let root_canon = std.sys.Fs.resolve(o.root) catch { _ => fail LabError { detail: "cannot resolve project directory ${o.root}" } }
+    let .Some(repo_root) = find_myaku_checkout_root() else {
+        fail LabError { detail: "project in ${o.root} declares compiled source (${manifest.resolved_entry_module()}); run 'blood run .' inside ${o.root} or run 'myaku play' from a Myaku checkout (or package with tools/package_release.sh --project DIR) so edits to src/*.blood execute" }
+    }
+    let env = play_clean_env()
+    let key = compute_interactive_cache_key(root_canon, repo_root, manifest)?
+    let cache_root = play_cache_root(root_canon, env)?
+    let slot_dir = std.path.join(cache_root, "interactive-$key")
+    ensure_private_dir(slot_dir)?
+    let bundle_dir = std.path.join(slot_dir, "bundle")
+    let bin_name = play_proj_bin_name(manifest.name)
+    let bin_path = std.path.join(bundle_dir, bin_name)
+    let have_cached = (try std.sys.Fs.lstat(bin_path)) is .Ok(st) && st.kind == .File
+        && (try std.sys.Fs.resolve(bin_path)) is .Ok(rp) && rp == bin_path
+    if !have_cached {
+        let (pid, nonce) = std.sys.Fs.temp_seed("bundle")
+        let stage_dir = std.path.join(slot_dir, ".stage-$pid-$nonce")
+        ensure_private_dir(stage_dir)?
+        errdefer { let _ = try std.sys.Fs.remove_tree(stage_dir) }
+        let script = std.path.join(repo_root, "tools/package_release.sh")
+        let build_cmd = std.sys.command("bash")
+        build_cmd.cwd = repo_root.clone()
+        build_cmd.env = .Some(env.clone())
+        build_cmd.args = [script, "--project", root_canon.clone(), "--out", stage_dir.clone()]
+        build_cmd.stdout = .Capture
+        build_cmd.stderr = .Capture
+        build_cmd.timeout_ns = PLAY_INTERACTIVE_BUILD_TIMEOUT_NS
+        let build_out = std.sys.Process.run_status(build_cmd) catch {
+            e => fail LabError { detail: "failed to build interactive project player: ${e.kind}" }
+        }
+        if build_out.timed_out {
+            fail LabError { detail: "interactive project player build timed out after ${PLAY_INTERACTIVE_BUILD_TIMEOUT_NS / 1_000_000_000}s" }
+        }
+        if !(build_out.status is .Code { code: 0 }) {
+            let diag = bounded_diag("${build_out.stderr}\n${build_out.stdout}")
+            fail LabError { detail: "interactive project player build failed (${build_out.status}):\n$diag" }
+        }
+        let staged_bin = std.path.join(stage_dir, bin_name)
+        let st_bin = std.sys.Fs.lstat(staged_bin) catch { _ => fail LabError { detail: "packaged interactive binary missing at $staged_bin" } }
+        if st_bin.kind != .File {
+            fail LabError { detail: "packaged interactive binary is not a regular file" }
+        }
+        let renamed = try std.sys.Fs.rename(stage_dir, bundle_dir)
+        if renamed is .Err(_) {
+            let race_ok = (try std.sys.Fs.lstat(bin_path)) is .Ok(rs) && rs.kind == .File
+            if !race_ok { fail LabError { detail: "cannot publish interactive project bundle to $bundle_dir" } }
+            std.sys.Fs.remove_tree(stage_dir) catch {
+                e => std.sys.Stdio.eprintln("myaku play: could not remove staging directory $stage_dir (${e.kind})")
+            }
+        }
+    }
+    let cmd = std.sys.command(bin_path)
+    cmd.cwd = root_canon.clone()
+    cmd.env = .Some(env.clone())
+    cmd.args = ["--manifest", std.path.join(root_canon, "game.json")]
+    if o.scene is .Some(override_path) {
+        let abs_scene = std.sys.Fs.resolve(override_path) catch { _ => fail LabError { detail: "cannot resolve scene override $override_path" } }
+        cmd.args.push("--scene")
+        cmd.args.push(abs_scene)
+    }
+    if o.frames is .Some(n) {
+        cmd.args.push("--frames")
+        cmd.args.push("$n")
+    }
+    child_command(mut cmd)
 }
 
 priv fn run_play(o: PlayOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, platform.Native, draw.Gpu } fails { LabError } {
@@ -579,6 +1133,9 @@ priv fn run_play(o: PlayOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         fail LabError { detail: "cannot read $actions_path" }
     }
     if !o.headless && o.capture.is_none() {
+        if has_entry {
+            return run_interactive_project(o, manifest)?
+        }
         let sibling = std.path.join(binary_dir(.Some(own_program())) ?? ".", "myaku-player")
         let cmd = std.sys.command(sibling)
         if !(std.sys.Fs.exists(sibling) ?? false) {
@@ -588,6 +1145,7 @@ priv fn run_play(o: PlayOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
             cmd = std.sys.command("blood")
             cmd.args = ["run", "apps/player", "--"]
         }
+        cmd.env = .Some(play_clean_env())
         cmd.args.push("--manifest")
         cmd.args.push(path.clone())
         if o.scene is .Some(override_path) {
@@ -621,7 +1179,7 @@ priv fn run_play(o: PlayOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
     }
     if o.capture is .Some(dir) {
         let fresh = kits.Game.load(k, scene, tables) catch { e => fail LabError { detail: e.detail.clone() } }
-        let count = capture_project(o, dir, mut fresh, tape_to_project_runs(tape), [], .Some(report.final_hash), manifest.font_path)?
+        let count = capture_project(o, dir, mut fresh, tape_to_project_runs(tape), [], .Some(report.final_hash), .None, manifest.font_path)?
         text.push("[Observed] frames=$count directory=$dir stride=${o.stride} tick_rate=60\n")
     }
     emit(text, true)
