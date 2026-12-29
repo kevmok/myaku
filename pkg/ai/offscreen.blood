@@ -1,0 +1,395 @@
+// Offscreen attack policy and anti-camera-abuse tracker.
+// Pure simulation state: never imports camera structs, gameui, or SDL.
+namespace myaku_ai
+
+/// Viewport classification derived from clip-space coordinates.
+@derive(Copy, Eq, Show)
+pub enum ScreenVisibility { OnScreen, Edge, OffScreen }
+
+/// Classify a clip-space point `(clip_x, clip_y, clip_w)` against NDC bounds `[-1, 1]`.
+/// Non-finite inputs or points behind/on the camera plane (`clip_w <= 1e-6`) are `.OffScreen`.
+/// Points inside the viewport within `clamp(edge_margin_ndc, 0.0, 0.5)` of any border are `.Edge`.
+@budget(max_heap_allocs: 0)
+pub fn classify_viewport_visibility(
+    clip_x: f32, clip_y: f32, clip_w: f32, edge_margin_ndc: f32
+) -> ScreenVisibility {
+    if !clip_x.is_finite() || !clip_y.is_finite() || !clip_w.is_finite() || clip_w <= 1e-6 {
+        return .OffScreen
+    }
+    let ndc_x = clip_x / clip_w
+    let ndc_y = clip_y / clip_w
+    if !ndc_x.is_finite() || !ndc_y.is_finite() {
+        return .OffScreen
+    }
+    let ax = ndc_x.abs()
+    let ay = ndc_y.abs()
+    if ax > 1.0 || ay > 1.0 {
+        return .OffScreen
+    }
+    let margin = if edge_margin_ndc.is_finite() {
+        std.f32.clamp(edge_margin_ndc, 0.0, 0.5)
+    } else {
+        0.0
+    }
+    let inner = 1.0 - margin
+    if ax > inner || ay > inner {
+        return .Edge
+    }
+    .OnScreen
+}
+
+/// Authored policy governing offscreen attack starts, committed windups, and wall-stare abuse.
+/// - `.OnScreen` starts cleanly with no edge warning.
+/// - `.Edge` is still inside NDC `[-1, 1]` and may start with `show_edge_warning = true`.
+/// - `.OffScreen` is blocked when `require_onscreen_to_start` is true unless warned escalation completes.
+@derive(std.Json, std.JsonSchema, Copy, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct OffscreenPolicy {
+    pub require_onscreen_to_start: bool = true
+    pub allow_committed_offscreen: bool = true
+    pub max_offscreen_stall_ticks: u32 = 90
+    pub allow_warned_escalation: bool = true
+    pub warning_lead_ticks: u32 = 18
+}
+
+/// Per-agent authoritative state for offscreen attack fairness tracking.
+@derive(Copy, Eq)
+pub struct OffscreenAgentState {
+    pub entity: core.EntityId = core.EntityId { slot: std.u32.MAX, gen: 0 }
+    pub offscreen_stall_ticks: u32 = 0
+    pub warning_ticks: u32 = 0
+    pub last_visibility: ScreenVisibility = .OffScreen
+    pub active_attack: bool = false
+}
+
+impl std.Show for OffscreenAgentState {
+    fn show(s: OffscreenAgentState, mut out: str) {
+        out.push("OffscreenAgentState { entity: (${s.entity.slot}, ${s.entity.gen}), ")
+        out.push("offscreen_stall_ticks: ${s.offscreen_stall_ticks}, warning_ticks: ${s.warning_ticks}, ")
+        out.push("last_visibility: ")
+        out.push(match s.last_visibility {
+            .OnScreen => "OnScreen"
+            .Edge => "Edge"
+            .OffScreen => "OffScreen"
+        })
+        out.push(", active_attack: ${s.active_attack} }")
+    }
+}
+
+/// Pure decision flags returned each tick.
+/// `can_start_attack` feeds `TokenCandidate.eligible` / `guardian_can_aggress`.
+/// `show_edge_warning` drives directional UI indicators and audio cues.
+@derive(Copy, Eq, Show)
+pub struct OffscreenDecision {
+    pub can_start_attack: bool = false
+    pub keep_active_attack: bool = false
+    pub show_edge_warning: bool = false
+    pub reposition_into_view: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sat_inc_u32(v: u32) -> u32 {
+    if v < std.u32.MAX { v + 1 } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn entity_cmp(a: core.EntityId, b: core.EntityId) -> Ordering {
+    if a.slot < b.slot { return .Less }
+    if a.slot > b.slot { return .Greater }
+    if a.gen < b.gen { return .Less }
+    if a.gen > b.gen { return .Greater }
+    .Equal
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hash_visibility(h: u64, vis: ScreenVisibility) -> u64 {
+    let tag: u8 = match vis {
+        .OnScreen => 0
+        .Edge => 1
+        .OffScreen => 2
+    }
+    core.fnv1a_u8(h, tag)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hash_agent_state(h: u64, s: OffscreenAgentState) -> u64 {
+    let acc = core.fnv1a_u32(h, s.entity.slot)
+    acc = core.fnv1a_u32(acc, s.entity.gen)
+    acc = core.fnv1a_u32(acc, s.offscreen_stall_ticks)
+    acc = core.fnv1a_u32(acc, s.warning_ticks)
+    acc = hash_visibility(acc, s.last_visibility)
+    core.fnv1a_bool(acc, s.active_attack)
+}
+
+/// Advance a single agent's offscreen fairness state by one fixed tick.
+///
+/// Returning to `.OnScreen` or `.Edge` clears stall and warning counters.
+/// An already-committed attack (`attack_committed == true`) is preserved when
+/// spinning the camera away whenever `policy.allow_committed_offscreen` is true.
+/// Stalling `.OffScreen` while `wants_attack` is true for `>= max_offscreen_stall_ticks`
+/// requests `reposition_into_view` and, if `allow_warned_escalation` is true, holds
+/// `show_edge_warning` for `warning_lead_ticks` ticks before permitting `can_start_attack`.
+@budget(max_heap_allocs: 0)
+pub fn step_offscreen_agent(
+    mut state: OffscreenAgentState,
+    policy: OffscreenPolicy,
+    visibility: ScreenVisibility,
+    wants_attack: bool,
+    attack_committed: bool
+) -> OffscreenDecision {
+    state.last_visibility = visibility
+    state.active_attack = attack_committed
+
+    if attack_committed {
+        state.offscreen_stall_ticks = 0
+        state.warning_ticks = 0
+        return match visibility {
+            .OnScreen => OffscreenDecision {
+                can_start_attack: true
+                keep_active_attack: true
+                show_edge_warning: false
+                reposition_into_view: false
+            }
+            .Edge => OffscreenDecision {
+                can_start_attack: true
+                keep_active_attack: true
+                show_edge_warning: true
+                reposition_into_view: false
+            }
+            .OffScreen => OffscreenDecision {
+                can_start_attack: !policy.require_onscreen_to_start
+                keep_active_attack: policy.allow_committed_offscreen
+                show_edge_warning: policy.allow_committed_offscreen
+                reposition_into_view: !policy.allow_committed_offscreen && wants_attack
+            }
+        }
+    }
+
+    match visibility {
+        .OnScreen => {
+            state.offscreen_stall_ticks = 0
+            state.warning_ticks = 0
+            OffscreenDecision {
+                can_start_attack: true
+                keep_active_attack: false
+                show_edge_warning: false
+                reposition_into_view: false
+            }
+        }
+        .Edge => {
+            state.offscreen_stall_ticks = 0
+            state.warning_ticks = 0
+            OffscreenDecision {
+                can_start_attack: true
+                keep_active_attack: false
+                show_edge_warning: wants_attack
+                reposition_into_view: false
+            }
+        }
+        .OffScreen => {
+            if !policy.require_onscreen_to_start {
+                state.offscreen_stall_ticks = 0
+                state.warning_ticks = 0
+                return OffscreenDecision {
+                    can_start_attack: true
+                    keep_active_attack: false
+                    show_edge_warning: wants_attack
+                    reposition_into_view: false
+                }
+            }
+            if !wants_attack {
+                state.offscreen_stall_ticks = 0
+                state.warning_ticks = 0
+                return OffscreenDecision {}
+            }
+            state.offscreen_stall_ticks = sat_inc_u32(state.offscreen_stall_ticks)
+            if state.offscreen_stall_ticks < policy.max_offscreen_stall_ticks {
+                state.warning_ticks = 0
+                return OffscreenDecision {}
+            }
+            if !policy.allow_warned_escalation {
+                state.warning_ticks = 0
+                return OffscreenDecision {
+                    can_start_attack: false
+                    keep_active_attack: false
+                    show_edge_warning: false
+                    reposition_into_view: true
+                }
+            }
+            let ready = state.warning_ticks >= policy.warning_lead_ticks
+            if !ready {
+                state.warning_ticks = sat_inc_u32(state.warning_ticks)
+            }
+            OffscreenDecision {
+                can_start_attack: ready
+                keep_active_attack: false
+                show_edge_warning: true
+                reposition_into_view: true
+            }
+        }
+    }
+}
+
+/// Pre-allocated, canonically sorted roster tracker with zero-allocation hot paths
+/// and deterministic checkpointing/hashing.
+pub struct OffscreenTracker {
+    priv entries: Vec<OffscreenAgentState>
+    priv count: u64 = 0
+}
+
+pub fn OffscreenTracker.new(capacity: u64) -> OffscreenTracker {
+    OffscreenTracker {
+        entries: Vec.filled<OffscreenAgentState>(capacity, OffscreenAgentState {})
+        count: 0
+    }
+}
+
+pub fn OffscreenTracker.capacity(t: OffscreenTracker) -> u64 {
+    t.entries.len()
+}
+
+pub fn OffscreenTracker.len(t: OffscreenTracker) -> u64 {
+    t.count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn OffscreenTracker.find_slot(t: OffscreenTracker, entity: core.EntityId) -> (bool, u64) {
+    let low: u64 = 0
+    let high = t.count
+    while low < high {
+        let mid = low + (high - low) / 2
+        match entity_cmp(t.entries[mid].entity, entity) {
+            .Less => { low = mid + 1 }
+            .Greater => { high = mid }
+            .Equal => { return (true, mid) }
+        }
+    }
+    (false, low)
+}
+
+/// Register `entity` in canonical `(slot, gen)` order without allocating.
+/// Returns `false` if `entity` is invalid or the tracker is full; returns `true`
+/// if newly inserted or already present (preserving existing state).
+@budget(max_heap_allocs: 0)
+pub fn OffscreenTracker.register(mut t: OffscreenTracker, entity: core.EntityId) -> bool {
+    if !entity.is_valid() { return false }
+    let (found, idx) = t.find_slot(entity)
+    if found { return true }
+    if t.count >= t.entries.len() { return false }
+    let i = t.count
+    while i > idx {
+        t.entries[i] = t.entries[i - 1]
+        i -= 1
+    }
+    t.entries[idx] = OffscreenAgentState { entity }
+    t.count += 1
+    true
+}
+
+/// Remove `entity` while preserving canonical order. Returns `false` if absent.
+@budget(max_heap_allocs: 0)
+pub fn OffscreenTracker.remove(mut t: OffscreenTracker, entity: core.EntityId) -> bool {
+    let (found, idx) = t.find_slot(entity)
+    if !found { return false }
+    let i = idx
+    while i + 1 < t.count {
+        t.entries[i] = t.entries[i + 1]
+        i += 1
+    }
+    t.count -= 1
+    t.entries[t.count] = OffscreenAgentState {}
+    true
+}
+
+@budget(max_heap_allocs: 0)
+pub fn OffscreenTracker.get(t: OffscreenTracker, entity: core.EntityId) -> Option<OffscreenAgentState> {
+    let (found, idx) = t.find_slot(entity)
+    if !found { return .None }
+    .Some(t.entries[idx])
+}
+
+@budget(max_heap_allocs: 0)
+pub fn OffscreenTracker.clear(mut t: OffscreenTracker) {
+    for i in 0..t.count {
+        t.entries[i] = OffscreenAgentState {}
+    }
+    t.count = 0
+}
+
+/// Step one agent by `EntityId`. Unregistered entities are evaluated statelessly
+/// without stall/warning accumulation or allocation.
+@budget(max_heap_allocs: 0)
+pub fn OffscreenTracker.step_agent(
+    mut t: OffscreenTracker,
+    policy: OffscreenPolicy,
+    entity: core.EntityId,
+    visibility: ScreenVisibility,
+    wants_attack: bool,
+    attack_committed: bool
+) -> OffscreenDecision {
+    let (found, idx) = t.find_slot(entity)
+    if !found {
+        let temp = OffscreenAgentState { entity }
+        return step_offscreen_agent(mut temp, policy, visibility, wants_attack, attack_committed)
+    }
+    let state = t.entries[idx]
+    let decision = step_offscreen_agent(mut state, policy, visibility, wants_attack, attack_committed)
+    t.entries[idx] = state
+    decision
+}
+
+/// Step a parallel roster slice into `out`. Returns the number of entries written.
+@budget(max_heap_allocs: 0)
+pub fn OffscreenTracker.step_roster(
+    mut t: OffscreenTracker,
+    policy: OffscreenPolicy,
+    entities: [core.EntityId],
+    visibilities: [ScreenVisibility],
+    wants_attack: [bool],
+    attack_committed: [bool],
+    mut out: [OffscreenDecision]
+) -> u64 {
+    let n = std.num.min(entities.len(), visibilities.len())
+    n = std.num.min(n, wants_attack.len())
+    n = std.num.min(n, attack_committed.len())
+    n = std.num.min(n, out.len())
+    for i in 0..n {
+        out[i] = t.step_agent(
+            policy, entities[i], visibilities[i], wants_attack[i], attack_committed[i]
+        )
+    }
+    n
+}
+
+pub fn OffscreenTracker.clone_checkpoint(t: OffscreenTracker) -> OffscreenTracker {
+    OffscreenTracker {
+        entries: t.entries.clone()
+        count: t.count
+    }
+}
+
+/// Restore checkpoint state in-place without allocating.
+/// Returns `false` without mutating `t` if `checkpoint` exceeds `t.capacity()`.
+@budget(max_heap_allocs: 0)
+pub fn OffscreenTracker.restore(mut t: OffscreenTracker, checkpoint: OffscreenTracker) -> bool {
+    if checkpoint.count > t.entries.len() { return false }
+    let prev = t.count
+    for i in 0..checkpoint.count {
+        t.entries[i] = checkpoint.entries[i]
+    }
+    for i in checkpoint.count..prev {
+        t.entries[i] = OffscreenAgentState {}
+    }
+    t.count = checkpoint.count
+    true
+}
+
+/// Deterministic FNV-1a digest over all registered agent states in canonical `(slot, gen)` order.
+@budget(max_heap_allocs: 0)
+pub fn OffscreenTracker.state_hash(t: OffscreenTracker) -> u64 {
+    let h = core.fnv1a_u64(core.FNV1A_OFFSET_BASIS, t.count)
+    for i in 0..t.count {
+        h = hash_agent_state(h, t.entries[i])
+    }
+    h
+}
