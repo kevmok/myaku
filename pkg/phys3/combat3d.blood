@@ -1,0 +1,192 @@
+// Continuous weapon query. Both poses are in world space. Planes and terrain
+// are scenery; convex bodies, including sensors, can act as hurtboxes.
+namespace phys3
+
+@derive(Copy, Eq)
+pub struct WeaponFilter3D {
+    pub mask: u32 = ALL_LAYERS
+    pub exclude: core.EntityId = core.EntityId.invalid()
+    pub sensors_only: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct WeaponHit3D {
+    pub body: core.EntityId
+    /// First contact in [0, 1] over this tick, including starting overlap.
+    pub toi: f32
+    pub point: math.Vec3
+    /// Outward from the hurtbox, toward the blade.
+    pub normal: math.Vec3
+}
+
+@derive(Copy)
+priv struct BladePath {
+    base: math.Vec3
+    delta: math.Vec3
+    axis: math.Vec3
+    tangent: math.Vec3
+    angle: f32
+    length: f32
+    stretch: f32
+    radius: f32
+}
+
+priv fn blade_path(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3, radius: f32) -> BladePath {
+    let start = b.sub(a)
+    let end = d.sub(c)
+    let axis = start.try_normalize() ?? end.try_normalize() ?? math.Vec3.X
+    let final_axis = end.try_normalize() ?? axis
+    let cross = axis.cross(final_axis)
+    let (fallback, _) = contact_tangents(axis)
+    let tangent = cross.cross(axis).try_normalize() ?? fallback
+    BladePath {
+        base: a, delta: c.sub(a), axis, tangent, angle: std.f32.atan2(cross.length(), axis.dot(final_axis))
+        length: start.length(), stretch: end.length() - start.length(), radius
+    }
+}
+
+@derive(Copy)
+priv struct WeaponDistance {
+    gap: f32
+    point: math.Vec3
+    normal: math.Vec3
+}
+
+priv fn rounded_distance(a: math.Vec3, b: math.Vec3, radius: f32) -> WeaponDistance {
+    let v = a.sub(b)
+    let normal = v.try_normalize() ?? math.Vec3.X
+    WeaponDistance { gap: v.length() - radius, normal, point: add_scaled(b, normal, radius) }
+}
+
+// Squared distance to a solid box is convex along the shaft. Bisect its
+// derivative to find the closest feature even on long, glancing segments.
+priv fn weapon_box(a: math.Vec3, b: math.Vec3, half: math.Vec3) -> WeaponDistance {
+    let delta = b.sub(a)
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for _ in 0..25 {
+        let t = (lo + hi) * 0.5
+        let p = add_scaled(a, delta, t)
+        let q = p.clamp(half.neg(), half)
+        if delta.dot(p.sub(q)) < 0.0 { lo = t } else { hi = t }
+    }
+    let p = add_scaled(a, delta, (lo + hi) * 0.5)
+    let q = p.clamp(half.neg(), half)
+    if p != q { return rounded_distance(p, q, 0.0) }
+    let gap = half.sub(p.abs())
+    let n = if gap.x <= gap.y && gap.x <= gap.z { math.Vec3.X.scale(sign_of(p.x)) }
+        else if gap.y <= gap.z { math.Vec3.Y.scale(sign_of(p.y)) } else { math.Vec3.Z.scale(sign_of(p.z)) }
+    let depth = std.f32.min(gap.x, std.f32.min(gap.y, gap.z))
+    WeaponDistance { gap: -depth, point: add_scaled(p, n, depth), normal: n }
+}
+
+priv fn weapon_hull(a: math.Vec3, b: math.Vec3, hull: Hull3D) -> WeaponDistance {
+    let (q, n, d, _) = hull_distance(hull, a)
+    let best = WeaponDistance { gap: d, point: q, normal: n }
+    if d <= 0.0 { return best }
+    for i in 0..hull.face_count {
+        let tri = hull_triangle(hull, i)
+        let (blade, surface, _) = closest_segment_triangle(a, b, tri)
+        if blade.distance_sq(surface) < best.gap * best.gap {
+            best = rounded_distance(blade, surface, 0.0)
+            if best.gap == 0.0 { best.normal = tri.normal; break }
+        }
+    }
+    best
+}
+
+priv fn weapon_distance(w: World3D, path: BladePath, shape: Shape3D, target: Sweep3D, t: f32) -> WeaponDistance {
+    let pose = sweep_pose_3d(target, t)
+    let local = pose.rotation.conjugate()
+    let (s, c) = std.f32.sin_cos(path.angle * t)
+    let dir = path.axis.scale(c).add(path.tangent.scale(s))
+    let a = local.mul_vec3(add_scaled(path.base.sub(target.p0), path.delta.sub(target.p1.sub(target.p0)), t))
+    let b = add_scaled(a, local.mul_vec3(dir), path.length + path.stretch * t)
+    let sample = match shape {
+        .Sphere { radius } => rounded_distance(closest_point_on_segment(a, b, math.Vec3.ZERO), math.Vec3.ZERO, radius)
+        .Capsule { radius, half_height } => {
+            let axis = math.Vec3.Y.scale(half_height)
+            let (p, q, _, _) = closest_segment_segment(a, b, axis.neg(), axis)
+            rounded_distance(p, q, radius)
+        }
+        .Box { half_x, half_y, half_z } => weapon_box(a, b, math.Vec3.new(half_x, half_y, half_z))
+        .Hull { id } => weapon_hull(a, b, w.hulls[id.to_u64()])
+        .Plane { .. } | .Heightfield { .. } => WeaponDistance { gap: std.f32.MAX, point: a, normal: math.Vec3.Y }
+    }
+    WeaponDistance {
+        gap: sample.gap - path.radius
+        point: pose.position.add(pose.rotation.mul_vec3(sample.point))
+        normal: pose.rotation.mul_vec3(sample.normal)
+    }
+}
+
+// At the midpoint the closest-point normal separates the two convex bodies.
+// Project relative linear travel onto that axis, then bound the additional
+// support motion by the two arc lengths. Discard only proven-empty intervals.
+// Left-first bisection resolves the first crossing, even when both ends miss.
+priv fn weapon_interval(w: World3D, path: BladePath, shape: Shape3D, target: Sweep3D,
+    angular: f32, lo: f32, hi: f32, depth: u32) -> Option<(f32, WeaponDistance)> {
+    let mid = (lo + hi) * 0.5
+    let sample = weapon_distance(w, path, shape, target, mid)
+    let relative = path.delta.sub(target.p1.sub(target.p0))
+    let bound = 0.5 * (hi - lo) * (relative.dot(sample.normal).abs() + angular)
+    if sample.gap > bound + 1e-7 { return .None }
+    // An overlap has no separating axis. In particular a centered crossing
+    // can have an arbitrary fallback normal perpendicular to the travel.
+    if depth == 24 || (hi - lo) * (relative.length() + angular) <= 1e-7 {
+        return .Some((mid, sample))
+    }
+    if weapon_interval(w, path, shape, target, angular, lo, mid, depth + 1) is .Some(hit) {
+        return .Some(hit)
+    }
+    weapon_interval(w, path, shape, target, angular, mid, hi, depth + 1)
+}
+
+/// Reserve world.body_count() entries in out_hits before the hot loop. Replaces
+/// the buffer with one hit per matching collider, sorted by TOI then entity ID.
+/// A pair of poses encodes at most a half turn. An exactly antipodal blade uses
+/// the engine's canonical tangent as its otherwise ambiguous rotation plane.
+@budget(max_heap_allocs: 0)
+pub fn sweep_weapon_capsule3d(w: World3D, prev_base: math.Vec3, prev_tip: math.Vec3,
+    curr_base: math.Vec3, curr_tip: math.Vec3, radius: f32, filter: WeaponFilter3D,
+    mut out_hits: Vec<WeaponHit3D>) {
+    out_hits.clear()
+    if !prev_base.is_finite() || !prev_tip.is_finite() || !curr_base.is_finite() || !curr_tip.is_finite()
+        || !radius.is_finite() || radius < 0.0 { return }
+    let path = blade_path(prev_base, prev_tip, curr_base, curr_tip, radius)
+    let blade_speed = path.angle * (path.length + std.f32.max(0.0, path.stretch)) + path.stretch.abs()
+    if !blade_speed.is_finite() || !path.delta.is_finite() { return }
+    let c = w.colliders.view_of()
+    let b = w.bodies.view_of()
+    for i in 0..w.colliders.len() {
+        let body = c.entity[i]
+        if body == filter.exclude || (c.layer[i] & filter.mask) == 0 || (filter.sensors_only && !c.sensor[i]) { continue }
+        let shape = c.shape[i]
+        if shape is .Plane { .. } || shape is .Heightfield { .. } { continue }
+        let .Some((_, extent)) = w.shape_extents(shape) else { continue }
+        let .Some(prev) = w.body_prev_pose(body) else { continue }
+        let target = Sweep3D { p0: prev.position, q0: prev.rotation, p1: position_of(b, i), q1: rotation_of(b, i) }
+        let dq = target.q1.mul(target.q0.conjugate())
+        let spin = if shape is .Sphere { .. } { 0.0 } else {
+            let sin_half = math.Vec3.new(dq.x, dq.y, dq.z).length()
+            2.0 * std.f32.atan2(sin_half, dq.w.abs()) * extent
+        }
+        let start = weapon_distance(w, path, shape, target, 0.0)
+        let (toi, sample) = if start.gap <= 0.0 {
+            (0.0f32, start)
+        } else {
+            let .Some(hit) = weapon_interval(w, path, shape, target, blade_speed + spin, 0.0, 1.0, 0) else { continue }
+            hit
+        }
+        let hit = WeaponHit3D { body, toi, point: sample.point, normal: sample.normal }
+        let j = out_hits.len()
+        out_hits.push(hit)
+        while j > 0 {
+            let prior = out_hits[j - 1]
+            if prior.toi < toi || (prior.toi == toi && id_less(prior.body, body)) { break }
+            out_hits[j] = prior
+            j -= 1
+        }
+        out_hits[j] = hit
+    }
+}

@@ -1,0 +1,281 @@
+namespace myaku_combat
+
+@derive(Copy, Eq)
+pub struct CombatInput {
+    pub actor: core.EntityId
+    pub press: Option<BufferedAction> = .None
+    pub guard_held: bool = false
+    pub guard_pressed: bool = false
+    pub charge_held: bool = false
+    pub cancel_charge: bool = false
+    pub on_screen: bool = true
+}
+
+/// Supply contacts in stable TOI order, with one coordinate frame for all normals.
+@derive(Copy, Eq)
+pub struct CombatContact {
+    pub attacker: core.EntityId
+    pub victim: core.EntityId
+    pub point: math.Vec3 = math.Vec3.ZERO
+    pub normal: math.Vec3 = math.Vec3.ZERO
+    pub routed_damage: Option<gameplay.DamageOutcome> = .None
+}
+
+@derive(Copy, Eq)
+pub struct Swing {
+    pub current: Option<MoveDef> = .None
+    pub frame: u32 = 0
+    pub hits: HitLog32 = HitLog32 {}
+    priv landed: bool = false
+    priv deflected: bool = false
+}
+
+pub fn Swing.idle() -> Swing { Swing {} }
+
+pub fn Swing.phase(s: Swing) -> MovePhase {
+    if s.current is .Some(m) { m.phase(s.frame) } else { .Idle }
+}
+
+priv fn Swing.cancelable(s: Swing) -> bool {
+    let .Some(m) = s.current else { return true }
+    if s.frame < m.cancel_open_tick.to_u32() { return false }
+    (m.cancel_on_hit && s.landed) || (m.cancel_on_deflect && s.deflected)
+        || (m.cancel_on_whiff && s.phase() == .Recovery && s.hits.count == 0)
+}
+
+@derive(Copy, std.SoA)
+pub struct CombatActor {
+    pub id: core.EntityId
+    pub health: i32 = 100
+    pub defense: Defense
+    pub swing: Swing = Swing {}
+    pub buffer: InputBuffer16 = InputBuffer16 {}
+    pub stop: Hitstop = Hitstop {}
+}
+
+pub struct CombatEvents {
+    pub windups: Vec<WindupStarted>
+    pub impacts: Vec<CombatImpact>
+    /// First refused contact per swing this tick, bounded by the actor count.
+    pub overflows: Vec<HitLogOverflow>
+    pub charges: Vec<ChargeNotice>
+}
+
+@derive(Copy, Eq)
+pub struct ChargeNotice {
+    pub actor: core.EntityId
+    pub event: myaku_motion.ChargeEvent
+}
+
+@derive(Copy)
+priv struct Frame {
+    frozen: bool = false
+    alive: bool = false
+    can_guard: bool = false
+    poise: i32 = 0
+    active: bool = false
+    overflow: bool = false
+}
+
+pub struct CombatWorld {
+    pub tick: u64 = 0
+    priv hz: u32
+    priv actors: CombatActor.SoA
+    priv moves: Vec<MoveDef>
+    pub events: CombatEvents
+    priv frames: Vec<Frame>
+    priv guards: Vec<myaku_motion.GuardEvent>
+    priv charges: Vec<myaku_motion.ChargeEvent>
+}
+
+@derive(Copy, Eq, Show)
+pub enum InvalidRoster { TickRate, DuplicateMove, InvalidActor }
+
+/// Roster and move definitions are immutable for the duration of a timeline.
+pub fn CombatWorld.new(hz: u32, actors: [CombatActor], moves: [MoveDef]) -> CombatWorld fails { InvalidRoster } {
+    if hz != 60 && hz != 120 { fail .TickRate }
+    let n = actors.len()
+    let rows = CombatActor.SoA.with_capacity(n)
+    for i in 0..n {
+        if !actors[i].id.is_valid() || actors[i].health < 0 { fail .InvalidActor }
+        for j in 0..i { if actors[i].id == actors[j].id { fail .InvalidActor } }
+        rows.push(actors[i])
+    }
+    let defs = Vec.with_capacity<MoveDef>(moves.len())
+    for m in moves {
+        for def in defs { if def.move_id == m.move_id { fail .DuplicateMove } }
+        defs.push(m)
+    }
+    CombatWorld {
+        hz, actors: move rows, moves: move defs
+        events: CombatEvents {
+            windups: Vec.with_capacity(n), impacts: Vec.with_capacity(n * 32)
+            overflows: Vec.with_capacity(n), charges: Vec.with_capacity(n * myaku_motion.ChargeState.MAX_STEP_EVENTS)
+        }
+        frames: Vec.filled(n, Frame {})
+        guards: Vec.with_capacity(myaku_motion.GuardState.MAX_STEP_EVENTS)
+        charges: Vec.with_capacity(myaku_motion.ChargeState.MAX_STEP_EVENTS)
+    }
+}
+
+priv fn actor_index(ids: [core.EntityId], id: core.EntityId) -> Option<u64> {
+    for i in 0..ids.len() { if ids[i] == id { return .Some(i) } }
+    .None
+}
+
+pub fn CombatWorld.actor(w: CombatWorld, id: core.EntityId) -> Option<CombatActor> {
+    let v = w.actors.view_of()
+    let i = actor_index(v.id, id)?
+    .Some(CombatActor {
+        id, health: v.health[i], defense: v.defense[i], swing: v.swing[i], buffer: v.buffer[i], stop: v.stop[i]
+    })
+}
+
+priv fn find_move(moves: [MoveDef], id: u32) -> Option<MoveDef> {
+    for m in moves { if m.move_id == id { return .Some(m) } }
+    .None
+}
+
+priv fn clear_events(mut events: CombatEvents) {
+    events.windups.clear()
+    events.impacts.clear()
+    events.overflows.clear()
+    events.charges.clear()
+}
+
+priv fn CombatEvents.next_id(events: CombatEvents, tick: u64) -> core.EventOccurrenceId {
+    core.EventOccurrenceId { tick, seq: (events.windups.len() + events.impacts.len()).to_u32() }
+}
+
+priv fn CombatWorld.begin_frames(mut w: CombatWorld, inputs: [CombatInput]) {
+    let n = w.actors.len()
+    let a = w.actors.view_of_mut()
+    for i in 0..n {
+        let id = a.id[i]
+        let input = CombatInput { actor: id }
+        let frozen = a.stop[i].advance()
+        let ready = a.health[i] > 0 && a.defense[i].broken_ticks == 0
+        let buffer = a.buffer[i]
+        // Reclaim expired slots before testing capacity, without aging a live press twice.
+        let _ = buffer.advance(w.tick, .Waiting)
+        for cmd in inputs {
+            if cmd.actor != id { continue }
+            input = cmd
+            if cmd.press is .Some(p) && p.expires_tick >= w.tick && find_move(w.moves, p.action_id).is_some() {
+                let _ = buffer.push(p)
+            }
+        }
+        let d = a.defense[i]
+        advance_defense(mut d, input, frozen, mut w.guards, mut w.charges)
+        for event in w.charges { w.events.charges.push(ChargeNotice { actor: id, event }) }
+        let swing = a.swing[i]
+        let allowed = ready && (swing.cancelable() || d.cancel_priority)
+        let phase: BufferPhase = if frozen { .Frozen } else if allowed { .Open } else { .Waiting }
+        if buffer.advance(w.tick, phase) is .Some(p) && find_move(w.moves, p.action_id) is .Some(m) {
+            swing = Swing { current: .Some(m) }
+            let occurrence = w.events.next_id(w.tick)
+            w.events.windups.push(WindupStarted {
+                id: occurrence, attacker: id, move_id: m.move_id, windup_ticks: m.windup_ticks
+                warning_tier: m.warning_tier, on_screen: input.on_screen
+            })
+        }
+        if !frozen { d.cancel_priority = false }
+        let active = ready && !frozen && swing.phase() == .Active
+        let poise = d.poise
+        if swing.current is .Some(m) { poise = std.num.max(poise, m.armor_poise) }
+        w.frames[i] = Frame { frozen, active, poise, alive: a.health[i] > 0, can_guard: ready }
+        a.buffer[i] = buffer
+        a.swing[i] = swing
+        a.defense[i] = d
+    }
+}
+
+priv fn CombatEvents.emit(mut events: CombatEvents, tick: u64, hz: u32, m: MoveDef, contact: CombatContact,
+    outcome: CombatOutcome, damage: i32, posture: i32, reason: tags.TagId) -> CombatImpact {
+    let (attack_stop, victim_stop) = stop_ticks(m, outcome, hz)
+    let impact = CombatImpact {
+        id: events.next_id(tick), attacker: contact.attacker, victim: contact.victim, move_id: m.move_id
+        outcome, weight: m.weight, damage, posture_damage: posture
+        contact_x: contact.point.x, contact_y: contact.point.y, contact_z: contact.point.z
+        normal_x: contact.normal.x, normal_y: contact.normal.y, normal_z: contact.normal.z
+        attacker_hitstop_ticks: attack_stop, victim_hitstop_ticks: victim_stop
+        cancel_reason: reason, payload_digest: 0
+    }
+    impact.payload_digest = impact.digest()
+    events.impacts.push(impact)
+    impact
+}
+
+priv fn CombatWorld.resolve(mut w: CombatWorld, contacts: [CombatContact]) {
+    let a = w.actors.view_of_mut()
+    for c in contacts {
+        let .Some(i) = actor_index(a.id, c.attacker) else { continue }
+        let .Some(j) = actor_index(a.id, c.victim) else { continue }
+        if i == j || !w.frames[i].active || !w.frames[j].alive { continue }
+        let .Some(m) = a.swing[i].current else { continue }
+        if c.routed_damage is .Some(r) && (r.source != c.attacker || r.target != c.victim || r.id.tick != w.tick) {
+            continue
+        }
+        match a.swing[i].hits.record(c.victim) {
+            .AlreadyHit => continue
+            .Overflow => {
+                if !w.frames[i].overflow {
+                    w.frames[i].overflow = true
+                    w.events.overflows.push(HitLogOverflow { attacker: c.attacker, victim: c.victim, move_id: m.move_id })
+                }
+                continue
+            }
+            .Added => {}
+        }
+        w.guards.clear()
+        let guard: myaku_motion.GuardOutcome = if w.frames[j].can_guard {
+            a.defense[j].guard.resolve_incoming_hit(mut w.guards)
+        } else { .None }
+        let (outcome, damage, posture, reason) = classify(m, c.routed_damage, guard, w.frames[j].poise)
+        let reflected = outcome == .Deflected
+        if reflected {
+            a.swing[i].deflected = true
+            a.defense[j].cancel_priority = true
+        } else if outcome != .Invulnerable && outcome != .Blocked {
+            a.swing[i].landed = true
+        }
+        let recipient = if reflected { i } else { j }
+        if deplete_posture(mut a.defense[recipient], posture) { outcome = .GuardBreak }
+        a.health[j] = std.num.max(0, a.health[j] - damage)
+        let hit = w.events.emit(w.tick, w.hz, m, c, outcome, damage, posture, reason)
+        a.stop[i].extend(hit.attacker_hitstop_ticks, 0)
+        a.stop[j].extend(0, hit.victim_hitstop_ticks)
+    }
+}
+
+priv fn CombatWorld.end_frames(mut w: CombatWorld) {
+    let n = w.actors.len()
+    let a = w.actors.view_of_mut()
+    for i in 0..n {
+        if a.health[i] == 0 || a.defense[i].broken_ticks > 0 {
+            a.swing[i] = Swing {}
+            continue
+        }
+        if w.frames[i].frozen { continue }
+        let .Some(m) = a.swing[i].current else { continue }
+        a.swing[i].frame += 1
+        let end = m.windup_ticks.to_u32() + m.active_ticks.to_u32()
+        if a.swing[i].frame == end && a.swing[i].hits.count == 0 {
+            let miss = CombatContact { attacker: a.id[i], victim: core.EntityId.invalid() }
+            let _ = w.events.emit(w.tick, w.hz, m, miss, .Whiffed, 0, 0, tags.TagId { raw: 0 })
+        }
+        if a.swing[i].phase() == .Idle { a.swing[i] = Swing {} }
+    }
+}
+
+/// Tick is the next tick to simulate. Phase eligibility and defenses are sampled
+/// before contact resolution. Only the following tick observes new freezes or stagger.
+/// The output in w.events remains valid until the next step or restore.
+@budget(max_heap_allocs: 0)
+pub fn CombatWorld.step(mut w: CombatWorld, inputs: [CombatInput], contacts: [CombatContact]) {
+    clear_events(mut w.events)
+    w.begin_frames(inputs)
+    w.resolve(contacts)
+    w.end_frames()
+    w.tick += 1
+}
