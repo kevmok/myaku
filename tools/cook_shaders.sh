@@ -490,8 +490,8 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
                 outline_dqs.vert) layout="0 16 0 0 64 80 96 0 112" ;;
                 particle_soft.vert) layout="0 16 32 0 0 64 80 96 0 112" ;;
                 particle_soft.frag) layout="0 16 32 48" ;;
-                vfx.vert) layout="0 64 80" ;;
-                vfx.frag) layout="0 16 32 48 64 80 96 112 128 144" ;;
+                vfx.vert) layout="0 64 80 96 112" ;;
+                vfx.frag) layout="0 16 32 48 64 80 96 112 128 144 160" ;;
                 terrain3d.vert) layout="0 64" ;;
                 terrain3d.frag|style_retro_terrain.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 752 768 784 800 0 256 272 288 304 320 336 0 16 80 96 112 816 352 128" ;;
                 water3d.vert) layout="0 64 80 96 112" ;;

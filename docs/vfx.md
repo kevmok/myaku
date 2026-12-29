@@ -2,6 +2,17 @@
 
 Use this path for slash arcs, sword trails, projectile wakes, bursts and animated sprites. The host consumes typed simulation events, maps an event to an effect and advances that effect once per fixed tick. Rendering the same tick for several cameras leaves its history unchanged.
 
+## Preview an effect in Studio
+
+```sh
+blood build apps/studio -o .myaku/bin/myaku-studio
+.myaku/bin/myaku-studio --mode vfx --vfx-dir prefabs/vfx --vfx-recipe flame.dark_crown --vfx-look cinder
+```
+
+The floor opens without loading a level or character. Choose a recipe and look in the left dock. Scrub to a frame to pause, step by one tick, restart, or play at 0.1×, 0.25×, 0.5× or 1×. The timeline runs at 60 Hz. Use Void to isolate the silhouette or Charcoal and Grey to see the floor lighting. Toggle bloom to check the shape beneath the glow. Studio watches `recipes.json`, `looks.json` and `sets.json` in the selected directory. An invalid edit leaves the previous effect visible and displays the error in the dock. Saving a valid edit replaces the effect.
+
+Try `slash.blade_sweep` for a pair of animated socket positions derived from the first arc, or `impact.ground_crack` for an expanding decal and spinning shards.
+
 ## Play an effect
 
 Load the three JSON files once during setup with `std.sys.Fs`. A host with packaged assets can call `VfxLibrary.decode(recipes, looks, sets)` with the three UTF-8 strings. Both entry points validate the library and return a `VfxError` with a path and a message on failure.
@@ -32,6 +43,23 @@ If the scene description persists, append and write directly into `desc.vfx_batc
 
 Call `fx.release()` to stop trail samples, attached sprites, pending layers and new births. Keep stepping until `fx.finished()` so trails and particles can fade. One-shot layers expire on their own. Call `fx.restart(origin, event_seed)` on a prewarmed slot to replace the previous history, pending births and targets. Its batch range and texture bindings stay intact. Games that cache compiled layers can use `library.resolve(request)?` and `world.VfxEffect3D.new(layers, origin, tick_rate, seed)`.
 
+## Bind masks, meshes and lights
+
+For layers with assets, prepare the effect and its per-layer textures together. This needs `std.sys.Fs` at load time and `draw.Gpu` at upload time. Call `bind_vfx` again if the renderer is replaced.
+
+```blood
+let request = author.VfxPlay { preset: "flame.dark_crown", seed: 83 }
+let data = procgen.prepare_vfx(library, request, "prefabs/vfx", 60)?
+let first = data.effect.append_batches(mut batches)
+let end = batches.len()
+renderer.bind_vfx(data.textures, mut batches[first..end])?
+let lamps = Vec.with_capacity<world.VfxTransientLight>(draw.PBR_LOCAL_LIGHTS)
+```
+
+Clear `lamps` once per frame. Call `data.effect.collect_lights(mut lamps)` for each effect, then `desc.add_vfx_lights(lamps)`. Allocate `desc.local_lights` with capacity for six lights during setup. The collector keeps the brightest flashes by peak channel times intensity, with stable ties. Authored scene lights keep their slots. A layer's `light` takes a linear RGB `color` or a palette `slot`, local `offset`, `intensity`, `range` and a fade `curve`. The flash uses intensity times one minus the sampled curve over the layer duration.
+
+Use `restart_transform(model, seed)` to orient an effect at birth, then `step_transform(model)` on each fixed tick. The layer applies `rotation_deg_xyz` about X, Y and Z in order, then its local `offset`, before the attachment transform. For a `trail` with `facing: "blade"`, supply world-space base and tip positions with `push_blade_edge(base, tip)` at birth and after each step. The pool records both endpoints, so a stationary hilt still produces a sweep. The lower-level API is `TrailPool3D.push_edge`.
+
 ## Authoring
 
 - [Recipes](../prefabs/vfx/recipes.json) declare ordered layers. Each selects one geometry and a color slot. `delay_ticks` offsets activation. `seconds` is the duration of an arc or sprite, maximum burst lifetime, trail history lifetime or nominal emitter particle lifetime. A sprite or arc with `attached: true` stays at its final values until release. Emitter `end_slot` optionally changes RGB over each particle's life.
@@ -50,6 +78,14 @@ The optional stage is `system` for an arc, bolt, sprite or trail, `particle` for
 
 ## Geometry and shading
 
+A `shell` can be an open `cylinder` (also `crown`), `cone`, `hemisphere` (also `dome`) or `world_quad` (also `decal`). Set `radial_segments` and `height_segments` to control tessellation. On a cylinder, `radius_bottom` and `radius_top` set the end radii, and `flare` adds a quadratic bow measured in metres at mid-height. U wraps once and V runs from root to tip. A quad spans twice `radius_bottom` along X and `height` along Z. Use `normal_offset` to lift it and `depth_bias` for the eye-space depth comparison. For uneven terrain, pass the populated vertex slice to `world.conform_decal` after extraction, with an offset and an XZ height query returning `Option<f32>`.
+
+A `mesh` declares `mesh_id`, expanded triangle `vertex_count`, optional `scale`, a GLB `path` relative to the recipe directory and a zero-based `primitive`. For generated geometry use `library.play` and register `mesh.vfx_mesh(id)?` with `fx.register_mesh` during setup. A `mesh_burst` has a `launch` block with the same cone, gravity, drag and size controls as a burst, plus `angular_velocity` in radians per second. Omit its nested `mesh` to use the built-in shard. Each launched copy counts toward the vertex budget.
+
+The `scale_curve`, `spin_curve`, `opacity_curve` and `erode_curve` fields select `linear` (default), `ease_in`, `ease_out`, `smoothstep`, `bell` or `knots`. For knots, supply four normalized values in the matching field such as `opacity_knots`. Values are interpolated at evenly spaced times between the two endpoints. For scrolling vertex noise use `style.displace_amplitude` in metres, `displace_scale`, two-component `displace_pan` in UV units per second, and `displace_power` for the V weight. The base stays fixed. Zero amplitude disables displacement.
+
+Set `style.mask_preset` to `wispy_fbm`, `voronoi_cracks` or `cellular_smoke` with optional `mask_seed` and `mask_scale`. Alternatively, `mask_path` loads a PNG or uncompressed linear R8 or RGBA8 KTX2. Opaque grayscale exports use red for coverage. Inline `gradient_stops` give increasing `t`, HDR `rgb` and optional `alpha` values. The loader bakes a 256×1 linear texture and restores the peak RGB in the shader. With `additive` false, an opaque black stop occludes the scene while neighbouring HDR stops feed bloom in the same draw.
+
 For lightning, play `magic.lightning` and call `fx.aim(.Some(hit_position))` as a target moves. `fx.aim(.None)` restores the authored `bolt.offset` from the moving source. A bolt uses 8, 16, 32 or 64 segments and up to eight forks. Set `width` in metres, `roughness` in fractions of the span from 0 to 0.5 and `hold_ticks` to the number of ticks between shape changes. A luminous core and its halo can share the same spine by using the same subdivision and cadence. A zero-length span writes no triangles.
 
 `world.TrailPool3D.new(max_trails, history)` owns preallocated SoA rings. Use `start`, `push_point`, `world.step_trails_3d` and `release` with a generational handle. The history records world positions independently of the camera. A teleport starts a new strip. Set `tip_length` in metres to taper width and coverage toward the leading point, including the last point left behind when a projectile hits. Camera strips face the eye per point or use the orthographic view direction. The fixed axis is the strip plane normal. Tubes transport their radial basis by double reflection. Set tessellation to 1 for straight segments or increase it for centripetal Catmull–Rom interpolation.
@@ -67,12 +103,12 @@ Existing `Scene3D.vfx` entries use the 48-byte particle renderer. The two outdoo
 
 ## Reproduce the captures
 
-Run from the checkout root on a Mac with SDL3. The optional environment variable writes five PNGs to an existing directory. The tests also check HDR readbacks, draw ordering, oversized uploads, depth intersections, burn width and motion-vector interpolation.
+Run from the checkout root on a Mac with SDL3. The optional environment variable writes eight effect PNGs to an existing directory. The Studio host test also writes the standalone floor. The tests also check HDR readbacks, draw ordering, oversized uploads, depth intersections, burn width and motion-vector interpolation.
 
 ```sh
 tools/cook_shaders.sh --spirv-cross
 out=$(mktemp -d)
 BLOOD_NO_VERDICT_CACHE=1 MYAKU_VFX_CAPTURE="$out" MTL_DEBUG_LAYER=1 blood test \
   pkg/draw/metal_tests/vfx_metal_tests.blood \
-  pkg/draw/metal_tests/vfx_showcase_tests.blood --engine native --show-output
+  pkg/draw/metal_tests/vfx_showcase_tests.blood apps/lab/studio_host_tests.blood --engine native --show-output
 ```
