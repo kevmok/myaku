@@ -12,14 +12,59 @@ pub fn vfx_view_3d(cam: Camera3D) -> world.VfxView3D {
 pub struct VfxVertUniform {
     pub view_proj: [f32; 16]
     pub offsets: [f32; 4]
+    pub motion: [f32; 4] = [0.0; 4]
 }
 
 @budget(max_heap_allocs: 0)
-pub fn VfxVertUniform.to_bytes(u: VfxVertUniform) -> [u8; 80] {
-    let bytes = [0u8; 80]
+pub fn VfxVertUniform.to_bytes(u: VfxVertUniform) -> [u8; 96] {
+    let bytes = [0u8; 96]
     store_floats(mut bytes, 0, u.view_proj)
     store_floats(mut bytes, 64, u.offsets)
+    store_floats(mut bytes, 80, u.motion)
     bytes
+}
+
+/// Validates `std140` byte layout of `VfxVertUniform` (96 B) and `VfxFragUniform` (144 B).
+pub fn validate_std140_layouts_vfx() -> Vec<core.EvidenceCheck> {
+    [
+        check_layout("VfxVertUniform", abi.C.c_decl(Option<VfxVertUniform>.None), 96,
+            [("view_proj", 0), ("offsets", 64), ("motion", 80)])
+        check_layout("VfxFragUniform", abi.C.c_decl(Option<VfxFragUniform>.None), 144,
+            [("flags", 0), ("projection", 16), ("screen_fade", 32), ("look", 48),
+             ("erode", 64), ("burn", 80), ("polar", 96), ("uv_transform", 112), ("animation", 128)])
+    ]
+}
+
+@derive(Copy, Eq, Show)
+pub enum VfxTextureSlotKind {
+    Base
+    GradientLut
+    MotionVectors
+}
+
+@derive(Copy, Eq, Show)
+pub struct VfxBindError {
+    pub batch_index: u64
+    pub slot: VfxTextureSlotKind
+    pub texture_index: u64
+    pub texture_count: u64
+}
+
+pub fn validate_vfx_batch_indices(r: PbrRenderer3D, batches: [world.VfxBatch]) fails { VfxBindError } {
+    let limit = r.textures.len()
+    for b in 0..batches.len() {
+        let batch = batches[b]
+        if batch.count() == 0 { continue }
+        if batch.texture is .Some(i) && i >= limit {
+            fail VfxBindError { batch_index: b, slot: .Base, texture_index: i, texture_count: limit }
+        }
+        if batch.gradient_lut is .Some(i) && i >= limit {
+            fail VfxBindError { batch_index: b, slot: .GradientLut, texture_index: i, texture_count: limit }
+        }
+        if batch.motion_vectors is .Some(i) && i >= limit {
+            fail VfxBindError { batch_index: b, slot: .MotionVectors, texture_index: i, texture_count: limit }
+        }
+    }
 }
 
 @repr(C)
@@ -97,15 +142,14 @@ priv fn init_vfx_renderer(dev: DeviceHandle, mut tracker: PsoCacheTracker)
     errdefer Gpu.release_pipeline(dev, pipe)
     let nearest = sampler(dev, .Nearest)?
     errdefer Gpu.release_sampler(dev, nearest)
-    // A neutral contrast ramp for procedural looks. Callers may bind any linear RGB LUT.
-    let rgba = Vec.with_capacity<u8>(1024)
+    // A neutral linear HDR contrast ramp for procedural looks. Callers may bind any Rgba16Float LUT.
+    let ramp = Vec.with_capacity<[f32; 4]>(256)
     for i in 0..256 {
         let t = i.to_f32() / 255.0
-        let c = (t * t * (3.0 - 2.0 * t) * 255.0).to_u8()
-        for _ in 0..3 { rgba.push(c) }
-        rgba.push(255)
+        let c = t * t * (3.0 - 2.0 * t)
+        ramp.push([c, c, c, 1.0])
     }
-    let gradient = upload_chain(dev, .Rgba8Unorm, [CpuMipLevel { width: 256, height: 1, rgba }], [], .ClampToEdge, .ClampToEdge)?
+    let gradient = create_hdr_lut_slot(dev, ramp)?
     errdefer release_slots(dev, [gradient])
     let size = VFX_PAGE_VERTICES.to_u32() * world.VFX_VERTEX_BYTES
     let buffer = Gpu.create_buffer(dev, .Vertex, size)?
@@ -168,10 +212,14 @@ priv fn pack_vfx_page(batches: [world.VfxBatch], start: VfxCursor, mut bytes: [u
 }
 
 priv fn draw_vfx_span(r: PbrRenderer3D, cmd: CmdHandle, pass: RenderPassHandle, batch: world.VfxBatch,
-    proj: math.Mat4, first: u32, count: u32) needs { Gpu } {
-    let m = batch.material
+    proj: math.Mat4, first: u32, count: u32, reduce_flash: bool) needs { Gpu } {
+    let m = if reduce_flash { world.reduce_flash_material(batch.material) } else { batch.material }
     if batch.motion_vectors.is_none() { m.features &= ~world.VFX_MOTION_VECTORS }
-    let vertex = VfxVertUniform { view_proj: columns(r.camera_vp), offsets: [m.normal_offset, m.tangent_offset, 0.0, 0.0] }
+    let vertex = VfxVertUniform {
+        view_proj: columns(r.camera_vp)
+        offsets: [m.normal_offset, m.tangent_offset, 0.0, 0.0]
+        motion: [m.displace_time, m.displace_amp, m.displace_scale, m.displace_root_v]
+    }
     let frag = VfxFragUniform.new(m, proj, r.post.width, r.post.height)
     let base = r.textures[batch.texture ?? WHITE_SRGB]
     let gradient = if batch.gradient_lut is .Some(idx) { r.textures[idx] } else { r.vfx.gradient }
@@ -190,12 +238,9 @@ priv fn record_vfx(mut r: PbrRenderer3D, cmd: CmdHandle, desc: PbrSceneDesc, cam
     if desc.vfx_batches.is_empty() { return .None }
     let layer: Option<TextureHandle> = .None
     let batches = desc.vfx_batches.view_of()
-    for batch in batches {
-        if batch.count() == 0 { continue }
-        for index in [batch.texture, batch.gradient_lut, batch.motion_vectors] {
-            if index is .Some(i) && i >= r.textures.len() { fail .TextureCreationFailed }
-        }
-    }
+    // Bounds-check texture/LUT/MV indices before recording any pass; use BufferCreationFailed
+    // because no texture is being created here (GpuError is defined outside Wave 0A scope).
+    validate_vfx_batch_indices(r, batches) catch { _ => fail .BufferCreationFailed }
     let projection = cam.proj_matrix()
     let cursor = VfxCursor {}
     while cursor.batch < batches.len() {
@@ -225,12 +270,12 @@ priv fn record_vfx(mut r: PbrRenderer3D, cmd: CmdHandle, desc: PbrSceneDesc, cam
         let draws: u32 = 0
         while first < count {
             let n = vfx_span(batches, mut cursor, count - first)
-            draw_vfx_span(r, cmd, pass, batches[cursor.batch], projection, first.to_u32(), n.to_u32())
+            draw_vfx_span(r, cmd, pass, batches[cursor.batch], projection, first.to_u32(), n.to_u32(), desc.reduce_flash)
             first += n
             draws += 1
         }
         Gpu.end_render_pass(pass)
-        r.last_frame.record_pass(.Particles, draws, count.to_u32(), 0)
+        r.last_frame.record_pass(.Vfx, draws, count.to_u32(), 0)
         if count < VFX_PAGE_VERTICES { break }
     }
     if layer is .Some(tex) { blend_style_effects(mut r,cmd,tex)? }

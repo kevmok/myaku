@@ -1,4 +1,5 @@
 // Feature bits are uniform over a draw. All colors are linear until the scene post pass.
+#include "camera_depth.hlsli"
 Texture2D<float4> scene_depth : register(t0, space2);
 SamplerState depth_samp : register(s0, space2);
 Texture2D<float4> base_tex : register(t1, space2);
@@ -23,6 +24,7 @@ cbuffer VfxFragUniform : register(b0, space3) {
 static const uint ERODE = 1, GRADIENT = 2, POLAR = 4, DISTORT = 8, SCROLL = 16;
 static const uint SOFT = 32, POSTERIZE = 64, FLIPBOOK = 128, MOTION = 256;
 static const uint NOISE = 512, RIBBON = 1024, GLOW = 2048, SPARK = 4096, IGNORE_DEPTH = 8192;
+static const uint GRADIENT_BY_RGB = 16384;
 bool enabled(uint bit) { return (flags.x & bit) != 0; }
 
 float hash21(float2 p) {
@@ -38,16 +40,13 @@ float noise2(float2 p) {
                 lerp(hash21(i + float2(0, 1)), hash21(i + 1), f.x), f.y);
 }
 
-// Solve z_ndc = (A*z_eye + B)/(C*z_eye + D) for positive eye distance. Also works
-// for orthographic and reversed projections. A zero denominator denotes infinity.
-float eye_distance(float z) {
-    float d = projection.x - z * projection.z;
-    return abs(d) < 1e-10 ? 1e30 : (projection.y - z * projection.w) / d;
-}
-
 float depth_mask(float4 pos) {
     float z = scene_depth.SampleLevel(depth_samp, pos.xy * screen_fade.xy, 0).r;
-    float gap = eye_distance(z) - eye_distance(pos.z);
+    float3 cam_proj = float3(projection.x, projection.y, projection.z == 0.0 ? 1.0 : 0.0);
+    bool forward_depth = cam_proj.z > 0.5 || cam_proj.x < 0.0;
+    float gap = camera_empty(z, forward_depth)
+        ? max(screen_fade.z, 1.0)
+        : camera_distance(z, cam_proj) - camera_distance(pos.z, cam_proj);
     if (!enabled(SOFT) || screen_fade.z <= 0.0) return step(0.0, gap);
     float x = saturate(gap / screen_fade.z);
     float y = 0.5 * pow(saturate(2.0 * min(x, 1.0 - x)), max(screen_fade.w, 1.0));
@@ -120,26 +119,40 @@ float4 fs_main(float4 pos : SV_Position, float2 raw : TEXCOORD0, float4 color : 
     float4 texel;
     if (enabled(FLIPBOOK)) texel = flipbook(uv);
     else texel = base_tex.SampleLevel(base_samp, uv, 0);
-    float n = texel.a;
+    float noise_mul = 1.0;
     if (enabled(NOISE)) {
         float2 q = uv * erode.w + animation.xy;
-        n *= noise2(q) * 0.7 + noise2(q * 2.13 + 7.3) * 0.3;
+        noise_mul = noise2(q) * 0.7 + noise2(q * 2.13 + 7.3) * 0.3;
     }
+    float n = texel.a * noise_mul;
     float intensity = n;
     if (enabled(POSTERIZE)) {
         float levels = max(2.0, floor(burn.w)) - 1.0;
         intensity = round(intensity * levels) / levels;
     }
     float3 rgb = color.rgb * texel.rgb;
-    if (enabled(GRADIENT)) rgb *= gradient_lut.SampleLevel(gradient_samp, float2(saturate(intensity), 0.5), 0).rgb;
+    if (enabled(GRADIENT_BY_RGB)) {
+        float mask_in = max(texel.r, max(texel.g, texel.b)) * noise_mul;
+        if (enabled(POSTERIZE)) {
+            float levels = max(2.0, floor(burn.w)) - 1.0;
+            mask_in = round(mask_in * levels) / levels;
+        }
+        float4 ramp = gradient_lut.SampleLevel(gradient_samp, float2(saturate(mask_in), 0.5), 0);
+        rgb = color.rgb * ramp.rgb;
+        alpha *= ramp.a;
+    } else if (enabled(GRADIENT)) {
+        rgb *= gradient_lut.SampleLevel(gradient_samp, float2(saturate(intensity), 0.5), 0).rgb;
+    }
     if (enabled(ERODE)) {
         // Both edges translate with the threshold. The burn band retains width w throughout
-        // the dissolve, and the mesh's own edge and tip alpha always remain in force.
+        // the dissolve, and posterized intensity drives stepped dissolves when enabled.
         float w = max(erode.y, 1e-5), t = erode.x;
-        float keep = smoothstep(t, t + w, n);
-        float rim = 1.0 - smoothstep(t + w, t + 2.0 * w, n);
-        alpha *= keep * texel.a;
+        float keep = smoothstep(t, t + w, intensity);
+        float rim = 1.0 - smoothstep(t + w, t + 2.0 * w, intensity);
+        alpha *= keep;
         rgb += rim * burn.rgb;
+    } else if (enabled(GRADIENT_BY_RGB)) {
+        alpha *= texel.a;
     } else {
         alpha *= intensity;
     }
