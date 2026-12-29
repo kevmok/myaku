@@ -261,8 +261,9 @@ float4 fs_main(Varyings v) : SV_Target0 {
         for (uint i = 0; i < min(6u, lamp_count); ++i) {
             float3 l;
             float falloff = lamp_falloff(i, v.world_pos, geom, dx, dy, rotation, l);
-            direct += direct_light(n, view, l, f0, diffuse, roughness, energy, compensation)
+            float3 reflected_lamp = direct_light(n, view, l, f0, diffuse, roughness, energy, compensation)
                 * lamp_color_intensity[i].rgb * lamp_color_intensity[i].w * falloff;
+            direct += reflected_lamp * lamp_scale(i, reflected_lamp);
         }
     }
 
