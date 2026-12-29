@@ -1,0 +1,339 @@
+// Headless `myaku audio cues|render-wav|audit` CLI commands and `EngineAudioBankPort`
+// bridging `myaku_mcp.AudioBankPort` to the real `myaku_audio.AudioBankRuntime` + `AudioEngine`.
+namespace lab_app
+
+priv fn audio_cmd_default_page_turn_wav(sample_rate: u32) -> Vec<u8> {
+    let sr = if sample_rate < 8_000 { 48_000u32 } else { sample_rate }
+    let frames = std.num.max(256, (sr.to_u64() * 120) / 1000)
+    let samples = Vec.with_capacity<f32>(frames * 2)
+    let rng = core.SeededRng.from_seed(0x5041_4745_5455_524E)
+    let prev: f32 = 0.0
+    let peak: f32 = 0.0
+    for f in 0..frames {
+        let u = f.to_f32() / std.num.max(1, frames - 1).to_f32()
+        let env = 0.5 * (1.0 - std.f32.cos(std.f32.TAU * u))
+        let noise = 2.0 * rng.next_f32_unit() - 1.0
+        let filtered = prev * 0.72 + noise * 0.28
+        prev = filtered
+        let s = filtered * env * 0.28
+        let l = s * 0.92
+        let r = s * 1.08
+        peak = std.f32.max(peak, std.f32.max(l.abs(), r.abs()))
+        samples.push(l)
+        samples.push(r)
+    }
+    myaku_audio.encode_clip_wav_i16(myaku_audio.PcmClip {
+        sample_rate: sr, channels: 2, samples: move samples, peak
+    }) ?? []
+}
+
+priv fn audio_cmd_port_err(e: myaku_audio.BankRuntimeError) -> myaku_mcp.AudioPortError {
+    match e {
+        .MissingWav { cue_id, path } => myaku_mcp.AudioPortError {
+            code: "missing_wav", message: "missing WAV asset '$path' for cue '$cue_id'"
+        }
+        .BadWav { cue_id, path, detail } => myaku_mcp.AudioPortError {
+            code: "bad_wav", message: "bad WAV '$path' for cue '$cue_id': $detail"
+        }
+        _ => myaku_mcp.AudioPortError { code: "invalid_audio", message: "$e" }
+    }
+}
+
+/// Real `myaku_audio.AudioEngine`-backed implementation of `myaku_mcp.AudioBankPort`.
+pub layer EngineAudioBankPort: myaku_mcp.AudioBankPort {
+    fn bounce(req: myaku_mcp.AudioBounceRequest) -> myaku_mcp.AudioBounceOutput fails { myaku_mcp.AudioPortError } {
+        let rt = myaku_audio.AudioBankRuntime.from_json_with_wavs(req.bank_json, req.wav_blobs) catch {
+            e => fail audio_cmd_port_err(e)
+        }
+        let events: Vec<myaku_audio.ScheduledCueEvent> = [
+            myaku_audio.ScheduledCueEvent {
+                cue_id: ev.cue_id.clone()
+                frame: ev.frame
+                tick: ev.tick
+                seq: ev.seq
+                gain: ev.gain
+                pan: ev.pan
+                section: ev.section.clone()
+            }
+            for ev in req.events
+        ]
+        let b = myaku_audio.bounce_audio_bank(mut rt, req.duration_s, events, req.auto_fire_beat_cues) catch {
+            e => fail audio_cmd_port_err(e)
+        }
+        myaku_mcp.AudioBounceOutput {
+            sample_rate: b.sample_rate
+            frames: b.frames
+            samples: move b.samples
+            wav_bytes: move b.wav_bytes
+            beat_markers: [
+                myaku_mcp.AudioBeatMarker {
+                    id: bm.id.clone(), bar: bm.bar, beat: bm.beat, time_s: bm.time_s
+                    frame: bm.frame, tick_60hz: bm.tick_60hz, event_tag: bm.event_tag.clone()
+                    cue_id: bm.cue_id.clone(), window_ms: bm.window_ms
+                }
+                for bm in b.beat_markers
+            ]
+            triggered_cues: b.triggered_cues
+            peak: b.peak
+            first_onset_frame: b.first_onset_frame
+            stereo_balance: b.stereo_balance
+        }
+    }
+}
+
+priv fn audio_cmd_load_wav_blobs(rt: myaku_audio.AudioBankRuntime, is_default: bool) -> Map<str, Vec<u8>>
+    needs { std.sys.Fs } fails { LabError } {
+    let blobs: Map<str, Vec<u8>> = Map.new()
+    for cue in rt.doc.cues {
+        if cue.kind == "wav" && cue.wav is .Some(w) && !blobs.contains(w.path) {
+            if std.sys.Fs.exists(w.path) ?? false {
+                blobs.insert(w.path.clone(), read_binary(w.path)?)
+            } else if is_default && w.path == "assets/audio/page_turn.wav" {
+                blobs.insert(w.path.clone(), audio_cmd_default_page_turn_wav(rt.doc.sample_rate))
+            } else {
+                fail LabError { detail: "missing WAV asset '${w.path}' referenced by cue '${cue.id}'" }
+            }
+        }
+    }
+    if rt.doc.music is .Some(m) {
+        for sec in m.sections {
+            for stem in sec.stems {
+                if stem.path.starts_with("synth:") || blobs.contains(stem.path) { continue }
+                blobs.insert(stem.path.clone(), read_binary(stem.path)?)
+            }
+        }
+        for sg in m.stingers {
+            if sg.clip.starts_with("synth:") || blobs.contains(sg.clip) { continue }
+            blobs.insert(sg.clip.clone(), read_binary(sg.clip)?)
+        }
+    }
+    move blobs
+}
+
+/// Renders an `author.AudioBankDoc` JSON string through the real `myaku_audio.AudioEngine`,
+/// writes the 16-bit PCM WAV atomically to `out_wav`, and returns both the bounce and QA report.
+pub fn render_bank_to_wav_file(
+    bank_json: str,
+    duration_s: f64,
+    events: [myaku_audio.ScheduledCueEvent],
+    out_wav: str,
+    auto_fire_beat_cues: bool,
+) -> (myaku_audio.BounceResult, observe.AudioQaReport) needs { std.sys.Fs } fails { LabError } {
+    check_artifact_output(out_wav)?
+    let rt0 = myaku_audio.AudioBankRuntime.from_json(bank_json) catch { e => fail LabError { detail: "$e" } }
+    let blobs = audio_cmd_load_wav_blobs(rt0, false)?
+    let rt = myaku_audio.AudioBankRuntime.from_json_with_wavs(bank_json, blobs) catch { e => fail LabError { detail: "$e" } }
+    let bounce = myaku_audio.bounce_audio_bank(mut rt, duration_s, events, auto_fire_beat_cues) catch {
+        e => fail LabError { detail: "$e" }
+    }
+    let qa = observe.analyze_audio_qa(rt.doc.id, bounce.samples, bounce.sample_rate, observe.AudioQaOptions {
+        target_lufs: -16.0, lufs_tol: 12.0, max_dbtp: -1.0
+    }) catch { e => fail LabError { detail: "$e" } }
+    write_qa_file(out_wav, bounce.wav_bytes)?
+    (move bounce, move qa)
+}
+
+priv fn audio_cmd_load_bank_json(bank_path: Option<str>) -> (str, bool) needs { std.sys.Fs } fails { LabError } {
+    match bank_path {
+        .Some(p) => (read_file(p)?, false)
+        .None => (author.AudioBankDoc.example_arcane_library().encode_pretty(), true)
+    }
+}
+
+priv fn audio_cmd_parse_f64(flag: str, value: str, lo: f64, hi: f64) -> f64 fails { LabError } {
+    let x = std.num.parse_f64(value) catch { _ => fail LabError { detail: "$flag wants a number, got '$value'" } }
+    if !x.is_finite() || x < lo || x > hi {
+        fail LabError { detail: "$flag wants a number in $lo..=$hi, got '$value'" }
+    }
+    x
+}
+
+@derive(std.Json)
+priv struct AudioAuditJsonCheck {
+    level: str
+    status: str
+    subject: str
+    detail: str
+}
+
+@derive(std.Json)
+priv struct AudioAuditJson {
+    label: str
+    sample_rate: u32
+    frames: u64
+    integrated_lufs: f32
+    true_peak_dbtp: f32
+    clipped_samples: u64
+    click_count: u64
+    dc_offset: f32
+    passed: bool
+    checks: Vec<AudioAuditJsonCheck>
+}
+
+priv fn audio_cmd_cues(args: [str]) -> (str, bool) needs { std.sys.Fs } fails { LabError } {
+    let bank_path: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--bank" && i + 1 < args.len() {
+            bank_path = .Some(args[i + 1].clone())
+            i += 2
+        } else {
+            fail LabError { detail: "usage: myaku audio cues [--bank PATH]" }
+        }
+    }
+    let (json, _) = audio_cmd_load_bank_json(bank_path)?
+    let rt = myaku_audio.AudioBankRuntime.from_json(json) catch { e => fail LabError { detail: "$e" } }
+    let markers = rt.export_beat_markers(4.0, 60)
+    let out: str = "audio bank ${rt.doc.id} (${rt.doc.sample_rate} Hz, ${rt.doc.cues.len()} cues, ${markers.len()} beat markers)\n"
+    for c in rt.doc.cues {
+        out.push("  cue ${c.id} kind=${c.kind} bus=${c.bus} priority=${c.priority} gain=${c.gain}\n")
+    }
+    if rt.doc.music is .Some(m) {
+        out.push("  music bpm=${m.bpm} beats_per_bar=${m.beats_per_bar} sections=${m.sections.len()} stingers=${m.stingers.len()}\n")
+    }
+    for bm in rt.doc.beat_markers {
+        out.push("  marker ${bm.id} bar=${bm.bar} beat=${bm.beat} tag=${bm.event_tag} cue=${bm.cue_id}\n")
+    }
+    (out, true)
+}
+
+priv fn audio_cmd_render_wav(args: [str]) -> (str, bool) needs { std.sys.Fs } fails { LabError } {
+    let bank_path: Option<str> = .None
+    let duration_s: f64 = 4.0
+    let out_wav: Option<str> = .None
+    let beats_out: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--bank" && i + 1 < args.len() {
+            bank_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if args[i] == "--duration-s" && i + 1 < args.len() {
+            duration_s = audio_cmd_parse_f64("--duration-s", args[i + 1], 0.25, 30.0)?
+            i += 2
+        } else if args[i] == "--out" && i + 1 < args.len() {
+            out_wav = .Some(args[i + 1].clone())
+            i += 2
+        } else if args[i] == "--beats-out" && i + 1 < args.len() {
+            beats_out = .Some(args[i + 1].clone())
+            i += 2
+        } else {
+            fail LabError { detail: "usage: myaku audio render-wav [--bank PATH] [--duration-s N] --out FILE.wav [--beats-out FILE.json]" }
+        }
+    }
+    let .Some(wav_path) = out_wav else {
+        fail LabError { detail: "audio render-wav requires --out FILE.wav" }
+    }
+    check_artifact_output(wav_path)?
+    let (json, is_default) = audio_cmd_load_bank_json(bank_path)?
+    let rt0 = myaku_audio.AudioBankRuntime.from_json(json) catch { e => fail LabError { detail: "$e" } }
+    let blobs = audio_cmd_load_wav_blobs(rt0, is_default)?
+    let rt = myaku_audio.AudioBankRuntime.from_json_with_wavs(json, blobs) catch { e => fail LabError { detail: "$e" } }
+    let bounce = myaku_audio.bounce_audio_bank(mut rt, duration_s, [], true) catch { e => fail LabError { detail: "$e" } }
+    write_qa_file(wav_path, bounce.wav_bytes)?
+    if beats_out is .Some(bp) {
+        check_artifact_output(bp)?
+        let encoded = std.json.encode(bounce.beat_markers)
+        write_qa_file(bp, "$encoded\n")?
+    }
+    let qa = observe.analyze_audio_qa(rt.doc.id, bounce.samples, bounce.sample_rate, observe.AudioQaOptions {
+        target_lufs: -16.0, lufs_tol: 12.0, max_dbtp: -1.0
+    }) catch { e => fail LabError { detail: "$e" } }
+    let out: str = "rendered ${wav_path} (${bounce.wav_bytes.len()} bytes, ${bounce.frames} frames @ ${bounce.sample_rate} Hz, peak=${observe.format_fixed3(bounce.peak)}, cues=${bounce.triggered_cues}, markers=${bounce.beat_markers.len()})\n"
+    out.push(qa.format())
+    (out, qa.passed)
+}
+
+priv fn audio_cmd_audit(args: [str]) -> (str, bool) needs { std.sys.Fs } fails { LabError } {
+    let bank_path: Option<str> = .None
+    let wav_path: Option<str> = .None
+    let duration_s: f64 = 4.0
+    let target_lufs: f32 = -16.0
+    let lufs_tol: f32 = 1.0
+    let json_output = false
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--bank" && i + 1 < args.len() {
+            bank_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if args[i] == "--wav" && i + 1 < args.len() {
+            wav_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if args[i] == "--duration-s" && i + 1 < args.len() {
+            duration_s = audio_cmd_parse_f64("--duration-s", args[i + 1], 0.25, 30.0)?
+            i += 2
+        } else if args[i] == "--target-lufs" && i + 1 < args.len() {
+            target_lufs = audio_cmd_parse_f64("--target-lufs", args[i + 1], -60.0, 0.0)?.to_f32()
+            i += 2
+        } else if args[i] == "--lufs-tol" && i + 1 < args.len() {
+            lufs_tol = audio_cmd_parse_f64("--lufs-tol", args[i + 1], 0.1, 24.0)?.to_f32()
+            i += 2
+        } else if args[i] == "--json" {
+            json_output = true
+            i += 1
+        } else {
+            fail LabError { detail: "usage: myaku audio audit [--bank PATH | --wav PATH] [--duration-s N] [--target-lufs N] [--lufs-tol N] [--json]" }
+        }
+    }
+    if bank_path.is_some() && wav_path.is_some() {
+        fail LabError { detail: "pass either --bank or --wav, not both" }
+    }
+    let qa = match wav_path {
+        .Some(wp) => {
+            let bytes = read_binary(wp)?
+            let clip = myaku_audio.decode_wav_clip(bytes, 48_000) catch { e => fail LabError { detail: "$wp: $e" } }
+            observe.analyze_audio_qa(wp, clip.samples, clip.sample_rate, observe.AudioQaOptions {
+                target_lufs, lufs_tol, max_dbtp: -1.0
+            }) catch { e => fail LabError { detail: "$e" } }
+        }
+        .None => {
+            let (json, is_default) = audio_cmd_load_bank_json(bank_path)?
+            let rt0 = myaku_audio.AudioBankRuntime.from_json(json) catch { e => fail LabError { detail: "$e" } }
+            let blobs = audio_cmd_load_wav_blobs(rt0, is_default)?
+            let rt = myaku_audio.AudioBankRuntime.from_json_with_wavs(json, blobs) catch { e => fail LabError { detail: "$e" } }
+            let bounce = myaku_audio.bounce_audio_bank(mut rt, duration_s, [], true) catch { e => fail LabError { detail: "$e" } }
+            observe.analyze_audio_qa(rt.doc.id, bounce.samples, bounce.sample_rate, observe.AudioQaOptions {
+                target_lufs, lufs_tol, max_dbtp: -1.0
+            }) catch { e => fail LabError { detail: "$e" } }
+        }
+    }
+    if json_output {
+        let report = AudioAuditJson {
+            label: qa.label.clone()
+            sample_rate: qa.qa.sample_rate
+            frames: qa.qa.frames
+            integrated_lufs: qa.qa.integrated_lufs
+            true_peak_dbtp: qa.qa.true_peak_dbtp
+            clipped_samples: qa.qa.clipped_samples
+            click_count: qa.qa.click_count
+            dc_offset: qa.qa.dc_offset
+            passed: qa.passed
+            checks: [
+                AudioAuditJsonCheck { level: c.level.label(), status: c.status.label(), subject: c.subject.clone(), detail: c.detail.clone() }
+                for c in qa.checks
+            ]
+        }
+        return ("${std.json.encode(report)}\n", qa.passed)
+    }
+    (qa.format(), qa.passed)
+}
+
+/// Entry point for `myaku audio cues|render-wav|audit`.
+pub fn handle_audio_command(args: [str]) -> (str, bool) needs { std.sys.Fs } {
+    if args.is_empty() {
+        return ("usage: myaku audio <cues|render-wav|audit> [options]\n", false)
+    }
+    let verb = args[0]
+    let rest = args[1..args.len()]
+    let res = try {
+        match verb {
+            "cues" => audio_cmd_cues(rest)?
+            "render-wav" => audio_cmd_render_wav(rest)?
+            "audit" => audio_cmd_audit(rest)?
+            _ => fail LabError { detail: "unknown audio action '$verb' (expected cues, render-wav, or audit)" }
+        }
+    }
+    match res {
+        .Ok(pair) => pair
+        .Err(e) => ("error: ${e.detail}\n", false)
+    }
+}

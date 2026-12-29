@@ -1,0 +1,996 @@
+// Code Mode `myaku.audio.*` operations, `AudioBankPort` boundary, pure-Blood standalone
+// `PureAudioBankPort` synthesizer, PCM WAV codec, and `observe.analyze_audio_qa` integration.
+namespace myaku_mcp
+
+pub const AUDIO_OP_ERROR: str = "invalid_audio"
+pub const AUDIO_MIN_DURATION_S: f64 = 0.25
+pub const AUDIO_MAX_DURATION_S: f64 = 30.0
+pub const AUDIO_DEFAULT_DURATION_S: f64 = 4.0
+pub const AUDIO_MAX_SCHEDULED_EVENTS: u64 = 256
+pub const AUDIO_MAX_WAV_BYTES: u64 = 67_108_864
+pub const AUDIO_DEFAULT_TARGET_LUFS: f32 = -16.0
+pub const AUDIO_DEFAULT_LUFS_TOL: f32 = 1.0
+pub const AUDIO_DEFAULT_MAX_DBTP: f32 = -1.0
+pub const AUDIO_BEAT_SYNC_LIMIT_MS: f64 = 16.667
+priv const AUDIO_SOFT_KNEE: f32 = 0.70
+priv const AUDIO_SOFT_CEILING: f32 = 0.98
+priv const AUDIO_ONSET_THRESH: f32 = 0.001
+
+priv const AUDIO_BANK_ARRAY_PATHS: [str; 8] = [
+    "buses"
+    "cues"
+    "cues.*.layered"
+    "music.sections"
+    "music.sections.*.stems"
+    "music.transitions"
+    "music.stingers"
+    "beat_markers"
+]
+
+/// Exported beat marker timestamp returned by `AudioBankPort`.
+@derive(Eq, Show, std.Json)
+pub struct AudioBeatMarker {
+    pub id: str
+    pub bar: u32
+    pub beat: f64
+    pub time_s: f64
+    pub frame: u64
+    pub tick_60hz: u64
+    pub event_tag: str
+    pub cue_id: str
+    pub window_ms: f32
+}
+
+/// Scheduled cue trigger for offline audio bank bounces.
+@derive(Eq, Show, std.Json)
+pub struct AudioCueSchedule {
+    pub cue_id: str
+    pub frame: u64
+    pub tick: u64
+    pub seq: u32
+    pub gain: f32 = 1.0
+    pub pan: f32 = 0.0
+    pub section: Option<str> = .None
+}
+
+pub struct AudioBounceRequest {
+    pub bank_json: str
+    pub duration_s: f64
+    pub events: Vec<AudioCueSchedule> = []
+    pub auto_fire_beat_cues: bool = true
+    pub wav_blobs: Map<str, Vec<u8>> = Map.new()
+}
+
+pub struct AudioBounceOutput {
+    pub sample_rate: u32
+    pub frames: u64
+    pub samples: Vec<f32>
+    pub wav_bytes: Vec<u8>
+    pub beat_markers: Vec<AudioBeatMarker>
+    pub triggered_cues: u64
+    pub peak: f32
+    pub first_onset_frame: Option<u64>
+    pub stereo_balance: f32
+}
+
+@derive(Eq, Show)
+pub struct AudioPortError {
+    pub code: str
+    pub message: str
+    pub hint: str = ""
+}
+
+/// Offline audio bank bounce boundary.
+/// `apps/lab` provides `EngineAudioBankPort` backed by the real `myaku_audio.AudioEngine`;
+/// `PureAudioBankPort` runs standalone inside `pkg/myaku_mcp` without depending on `myaku_audio`.
+pub service AudioBankPort {
+    fn bounce(req: AudioBounceRequest) -> AudioBounceOutput fails { AudioPortError }
+}
+
+// ── Pure-Blood PCM16/F32 RIFF/WAVE Codec (zero external audio deps) ──
+
+priv fn audio_soft_limit(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { return 0.0 }
+    let mag = x.abs()
+    if mag <= AUDIO_SOFT_KNEE { return x }
+    let excess = mag - AUDIO_SOFT_KNEE
+    let span = AUDIO_SOFT_CEILING - AUDIO_SOFT_KNEE
+    let shaped = std.f32.clamp(AUDIO_SOFT_KNEE + span * (excess / (excess + span)), 0.0, AUDIO_SOFT_CEILING)
+    if x < 0.0 { -shaped } else { shaped }
+}
+
+priv fn audio_encode_wav_i16(samples: [f32], sample_rate: u32) -> Vec<u8> {
+    let frames = samples.len() / 2
+    let data_bytes = (frames * 4).to_u32()
+    let out = std.bytes.Bytes.with_capacity(44 + frames * 4)
+    out.push_str("RIFF")
+    out.push_u32_le(36u32 + data_bytes)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(2u16)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(sample_rate * 4u32)
+    out.push_u16_le(4u16)
+    out.push_u16_le(16u16)
+    out.push_str("data")
+    out.push_u32_le(data_bytes)
+    for i in 0..(frames * 2) {
+        let clamped = if samples[i].is_finite() { std.f32.clamp(samples[i], -1.0, 1.0) } else { 0.0 }
+        let scaled = if clamped >= 0.0 { clamped * 32767.0 + 0.5 } else { clamped * 32767.0 - 0.5 }
+        let q = std.num.clamp(scaled.to_i64(), -32767, 32767)
+        out.push_u16_le((q & 0xFFFF).to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn audio_rd_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8)
+}
+
+priv fn audio_rd_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+}
+
+priv fn audio_tag_eq(b: [u8], off: u64, a: u8, c: u8, d: u8, e: u8) -> bool {
+    off + 4 <= b.len() && b[off] == a && b[off + 1] == c && b[off + 2] == d && b[off + 3] == e
+}
+
+priv fn audio_decode_wav_stereo(bytes: [u8]) -> (u32, Vec<f32>) fails { AudioPortError } {
+    if bytes.len() < 44
+        || !audio_tag_eq(bytes, 0, 82, 73, 70, 70)
+        || !audio_tag_eq(bytes, 8, 87, 65, 86, 69) {
+        fail AudioPortError { code: "bad_wav", message: "invalid RIFF/WAVE header" }
+    }
+    let pos: u64 = 12
+    let fmt_found = false
+    let data_found = false
+    let audio_fmt: u16 = 0
+    let channels: u16 = 0
+    let sample_rate: u32 = 0
+    let bits: u16 = 0
+    let data_off: u64 = 0
+    let data_len: u64 = 0
+    while pos + 8 <= bytes.len() {
+        let size = audio_rd_u32_le(bytes, pos + 4).to_u64()
+        let body = pos + 8
+        if body > bytes.len() || size > bytes.len() - body {
+            fail AudioPortError { code: "bad_wav", message: "truncated WAV chunk" }
+        }
+        if audio_tag_eq(bytes, pos, 102, 109, 116, 32) {
+            if size < 16 { fail AudioPortError { code: "bad_wav", message: "short fmt chunk" } }
+            audio_fmt = audio_rd_u16_le(bytes, body)
+            channels = audio_rd_u16_le(bytes, body + 2)
+            sample_rate = audio_rd_u32_le(bytes, body + 4)
+            bits = audio_rd_u16_le(bytes, body + 14)
+            fmt_found = true
+        } else if audio_tag_eq(bytes, pos, 100, 97, 116, 97) {
+            data_off = body
+            data_len = size
+            data_found = true
+            break
+        }
+        let padded = size + (size & 1)
+        pos = body + padded
+    }
+    if !fmt_found || !data_found {
+        fail AudioPortError { code: "bad_wav", message: "WAV missing fmt or data chunk" }
+    }
+    if sample_rate < 8_000 || sample_rate > 192_000 || (channels != 1 && channels != 2) {
+        fail AudioPortError { code: "bad_wav", message: "unsupported WAV rate ($sample_rate) or channels ($channels)" }
+    }
+    let ch = channels.to_u64()
+    if audio_fmt == 1 && bits == 16 {
+        let stride = ch * 2
+        let frames = data_len / stride
+        if frames == 0 { fail AudioPortError { code: "bad_wav", message: "empty WAV data" } }
+        let out = Vec.with_capacity<f32>(frames * 2)
+        for f in 0..frames {
+            let base = data_off + f * stride
+            let raw_l = audio_rd_u16_le(bytes, base).to_i32()
+            let signed_l = if raw_l >= 32768 { raw_l - 65536 } else { raw_l }
+            let l = signed_l.to_f32() / 32768.0
+            let r = if ch == 2 {
+                let raw_r = audio_rd_u16_le(bytes, base + 2).to_i32()
+                let signed_r = if raw_r >= 32768 { raw_r - 65536 } else { raw_r }
+                signed_r.to_f32() / 32768.0
+            } else { l }
+            out.push(l)
+            out.push(r)
+        }
+        return (sample_rate, move out)
+    }
+    if audio_fmt == 3 && bits == 32 {
+        let stride = ch * 4
+        let frames = data_len / stride
+        if frames == 0 { fail AudioPortError { code: "bad_wav", message: "empty WAV data" } }
+        let out = Vec.with_capacity<f32>(frames * 2)
+        for f in 0..frames {
+            let base = data_off + f * stride
+            let l = std.f32.from_bits(audio_rd_u32_le(bytes, base))
+            let r = if ch == 2 { std.f32.from_bits(audio_rd_u32_le(bytes, base + 4)) } else { l }
+            out.push(if l.is_finite() { l } else { 0.0 })
+            out.push(if r.is_finite() { r } else { 0.0 })
+        }
+        return (sample_rate, move out)
+    }
+    fail AudioPortError { code: "bad_wav", message: "unsupported WAV format=$audio_fmt bits=$bits (expected PCM16 or float32)" }
+}
+
+priv fn audio_default_page_turn_wav(sample_rate: u32) -> Vec<u8> {
+    let sr = if sample_rate < 8_000 { 48_000u32 } else { sample_rate }
+    let frames = std.num.max(256, (sr.to_u64() * 120) / 1000)
+    let samples = Vec.with_capacity<f32>(frames * 2)
+    let rng = core.SeededRng.from_seed(0x5041_4745_5455_524E)
+    let prev: f32 = 0.0
+    for f in 0..frames {
+        let u = f.to_f32() / std.num.max(1, frames - 1).to_f32()
+        let env = 0.5 * (1.0 - std.f32.cos(std.f32.TAU * u))
+        let noise = 2.0 * rng.next_f32_unit() - 1.0
+        let filtered = prev * 0.72 + noise * 0.28
+        prev = filtered
+        let s = filtered * env * 0.28
+        samples.push(s * 0.92)
+        samples.push(s * 1.08)
+    }
+    audio_encode_wav_i16(samples, sr)
+}
+
+priv fn audio_round_frame(x: f64) -> u64 {
+    if !x.is_finite() || x <= 0.0 { return 0 }
+    (x + 0.5).to_u64()
+}
+
+priv fn audio_export_markers(doc: author.AudioBankDoc, duration_s: f64, tick_rate_hz: u32 = 60) -> Vec<AudioBeatMarker> {
+    if !duration_s.is_finite() || duration_s <= 0.0 { return [] }
+    let sr = doc.sample_rate
+    let sr_f = sr.to_f64()
+    let tr = std.num.max(1u32, tick_rate_hz).to_f64()
+    let total_frames = audio_round_frame(duration_s * sr_f)
+    let (bpm, bpb): (f64, u32) = match doc.music {
+        .Some(m) => (m.bpm, std.num.max(1u32, m.beats_per_bar))
+        .None => (120.0, 4u32)
+    }
+    let fpb = (60.0 / bpm) * sr_f
+    let markers: Vec<AudioBeatMarker> = []
+    let authored_frames: Set<u64> = []
+    for bm in doc.beat_markers {
+        let abs_beat = bm.bar.to_f64() * bpb.to_f64() + bm.beat
+        let frame = audio_round_frame(abs_beat * fpb)
+        if frame < total_frames {
+            let time_s = frame.to_f64() / sr_f
+            let tick_60hz = audio_round_frame(time_s * tr)
+            authored_frames.insert(frame)
+            markers.push(AudioBeatMarker {
+                id: bm.id.clone(), bar: bm.bar, beat: bm.beat, time_s, frame, tick_60hz
+                event_tag: bm.event_tag.clone(), cue_id: bm.cue_id.clone(), window_ms: bm.window_ms
+            })
+        }
+    }
+    let beat_idx: u64 = 0
+    let bpb_u = bpb.to_u64()
+    while true {
+        let frame = audio_round_frame(beat_idx.to_f64() * fpb)
+        if frame >= total_frames { break }
+        if !authored_frames.contains(frame) {
+            let bar = (beat_idx / bpb_u).to_u32()
+            let beat_in_bar = (beat_idx % bpb_u).to_f64()
+            let time_s = frame.to_f64() / sr_f
+            let tick_60hz = audio_round_frame(time_s * tr)
+            let tag = if beat_idx % bpb_u == 0 { "beat.downbeat" } else { "beat.pulse" }
+            markers.push(AudioBeatMarker {
+                id: "grid_b${bar}_${beat_idx % bpb_u}", bar, beat: beat_in_bar, time_s, frame, tick_60hz
+                event_tag: tag, cue_id: "", window_ms: 16.667
+            })
+        }
+        beat_idx += 1
+        if beat_idx > 10_000 { break }
+    }
+    markers.sort_by { a, b =>
+        if a.frame < b.frame { .Less }
+        else if a.frame > b.frame { .Greater }
+        else if a.id < b.id { .Less }
+        else if a.id > b.id { .Greater }
+        else { .Equal }
+    }
+    markers
+}
+
+priv fn audio_bus_gain(doc: author.AudioBankDoc, bus_name: str) -> f32 {
+    let master: f32 = 1.0
+    let target: f32 = match bus_name {
+        "master" => 1.0
+        "music" => 0.75
+        "dialogue" => 1.0
+        "sfx" => 0.90
+        "ambience" => 0.65
+        "ui" => 0.80
+        _ => 0.85
+    }
+    for b in doc.buses {
+        if b.bus == "master" { master = if b.muted { 0.0 } else { b.gain } }
+        if b.bus == bus_name { target = if b.muted { 0.0 } else { b.gain } }
+    }
+    if bus_name == "master" { master } else { master * target }
+}
+
+priv fn audio_pan_gains(gain: f32, pan: f32) -> (f32, f32) {
+    let g = std.f32.clamp(gain, 0.0, 1.0)
+    let p = std.f32.clamp(pan, -1.0, 1.0)
+    let angle = (p + 1.0) * (std.f32.PI * 0.25)
+    (g * std.f32.cos(angle), g * std.f32.sin(angle))
+}
+
+priv fn audio_cue_synth_params(cue: author.SoundCueDef) -> (f64, f64) {
+    if cue.modal is .Some(m) { return (m.pitch_hz.to_f64(), m.decay_ms.to_f64()) }
+    if cue.sfxr is .Some(s) {
+        let hz = (s.base_hz ?? match s.preset {
+            "coin" => 1046.5
+            "jump" => 260.0
+            "laser" => 880.0
+            "explosion" => 110.0
+            "hit" => 320.0
+            "powerup" => 523.25
+            "blip" => 784.0
+            _ => 440.0
+        }).to_f64()
+        let ms = (s.decay_ms ?? 220.0).to_f64()
+        return (hz, ms)
+    }
+    (440.0 + (cue.seed % 5).to_f64() * 55.0, 200.0)
+}
+
+priv fn audio_mix_cue_into(
+    doc: author.AudioBankDoc,
+    cue: author.SoundCueDef,
+    start_frame: u64,
+    gain: f32,
+    pan: f32,
+    mut buf: [f32],
+    sr: u32,
+    depth: u32,
+) {
+    if depth > 8 { return }
+    let total_frames = buf.len() / 2
+    if cue.kind == "layered" {
+        for part in cue.layered {
+            if doc.find_cue(part.cue_id) is .Some(child) {
+                let off = start_frame + audio_round_frame(part.delay_ms.to_f64() * sr.to_f64() / 1000.0)
+                audio_mix_cue_into(doc, child, off, gain * part.gain, std.f32.clamp(pan + part.pan, -1.0, 1.0), mut buf, sr, depth + 1)
+            }
+        }
+        return
+    }
+    if cue.kind == "spatial" && cue.spatial is .Some(sp) {
+        if doc.find_cue(sp.inner_cue_id) is .Some(child) {
+            let occ_lin = std.f32.pow(10.0, sp.occlusion_db / 20.0)
+            audio_mix_cue_into(doc, child, start_frame, gain * occ_lin, std.f32.clamp(pan + sp.pan, -1.0, 1.0), mut buf, sr, depth + 1)
+        }
+        return
+    }
+    if start_frame >= total_frames { return }
+    let bus_g = audio_bus_gain(doc, cue.bus)
+    let (gl, gr) = audio_pan_gains(std.f32.clamp(cue.gain * gain * bus_g, 0.0, 1.0), pan)
+    let (hz, decay_ms) = audio_cue_synth_params(cue)
+    let len = std.num.max(64, audio_round_frame(decay_ms * sr.to_f64() / 1000.0))
+    let end_f = std.num.min(total_frames, start_frame + len)
+    let sr_f = sr.to_f64()
+    let atk = std.f64.max(12.0, sr_f * 0.004)
+    let two_pi = 2.0 * std.f64.PI
+    for f in start_frame..end_f {
+        let local = f - start_frame
+        let t = local.to_f64() / sr_f
+        let env = std.f64.clamp(local.to_f64() / atk, 0.0, 1.0)
+            * std.f64.exp(-t * (4.0 / std.f64.max(0.05, decay_ms / 1000.0)))
+        let sig = (std.f64.sin(two_pi * hz * t) * 0.65 + std.f64.sin(two_pi * hz * 1.5 * t) * 0.35) * env * 0.36
+        let s = sig.to_f32()
+        buf[f * 2] += s * gl
+        buf[f * 2 + 1] += s * gr
+    }
+}
+
+priv fn audio_pure_bounce(req: AudioBounceRequest) -> AudioBounceOutput fails { AudioPortError } {
+    let doc = author.AudioBankDoc.parse(req.bank_json) catch {
+        e => fail AudioPortError { code: AUDIO_OP_ERROR, message: author_detail(e) }
+    }
+    if !req.duration_s.is_finite() || req.duration_s < 0.05 || req.duration_s > 60.0 {
+        fail AudioPortError { code: AUDIO_OP_ERROR, message: "duration_s (${req.duration_s}) must be in 0.05..=60.0" }
+    }
+    for cue in doc.cues {
+        if cue.kind == "wav" && cue.wav is .Some(w) && !req.wav_blobs.contains(w.path) {
+            fail AudioPortError { code: "missing_wav", message: "missing WAV asset '${w.path}' for cue '${cue.id}'" }
+        }
+    }
+    if doc.music is .Some(m) && (m.bpm < 40.0 || m.bpm > 240.0) {
+        fail AudioPortError { code: AUDIO_OP_ERROR, message: "music.bpm (${m.bpm}) must be in 40..=240" }
+    }
+    let sr = doc.sample_rate
+    let sr_f = sr.to_f64()
+    let total_frames = std.num.max(256, audio_round_frame(req.duration_s * sr_f))
+    let samples: Vec<f32> = Vec.filled<f32>(total_frames * 2, 0.0)
+    let beat_markers = audio_export_markers(doc, req.duration_s, 60)
+
+    if doc.music is .Some(m) {
+        let mg = audio_bus_gain(doc, "music")
+        let dur_s = total_frames.to_f64() / sr_f
+        let beats = m.bpm * dur_s / 60.0
+        let two_pi = 2.0 * std.f64.PI
+        let c_r = std.f64.max(1.0, audio_round_frame(146.83 * dur_s).to_f64())
+        let c_m = std.f64.max(1.0, audio_round_frame(174.61 * dur_s).to_f64())
+        let c_5 = std.f64.max(1.0, audio_round_frame(220.0 * dur_s).to_f64())
+        let inv_f = 1.0 / total_frames.to_f64()
+        for f in 0..total_frames {
+            let u = f.to_f64() * inv_f
+            let theta = two_pi * u
+            let beat_pos = u * beats
+            let beat_frac = beat_pos - beat_pos.to_u64().to_f64()
+            let pulse = 0.72 + 0.28 * (0.5 - 0.5 * std.f64.cos(two_pi * beat_frac))
+            let pad = (std.f64.sin(theta * c_r) * 0.45 + std.f64.sin(theta * c_m) * 0.28 + std.f64.sin(theta * c_5) * 0.27)
+                * pulse * 0.30 * mg.to_f64()
+            let pan = std.f64.sin(theta * std.f64.max(1.0, beats * 0.25)) * 0.20
+            samples[f * 2] = (pad * (1.0 - pan)).to_f32()
+            samples[f * 2 + 1] = (pad * (1.0 + pan)).to_f32()
+        }
+    }
+
+    let triggered_cues: u64 = 0
+    for ev in req.events {
+        let .Some(cue) = doc.find_cue(ev.cue_id) else {
+            fail AudioPortError { code: AUDIO_OP_ERROR, message: "unknown cue '${ev.cue_id}'" }
+        }
+        audio_mix_cue_into(doc, cue, ev.frame, ev.gain, ev.pan, mut samples, sr, 0)
+        triggered_cues += 1
+    }
+    if req.auto_fire_beat_cues {
+        for bm in beat_markers {
+            if bm.cue_id.is_empty() { continue }
+            let .Some(cue) = doc.find_cue(bm.cue_id) else {
+                fail AudioPortError { code: AUDIO_OP_ERROR, message: "unknown beat marker cue '${bm.cue_id}'" }
+            }
+            audio_mix_cue_into(doc, cue, bm.frame, 1.0, 0.0, mut samples, sr, 0)
+            triggered_cues += 1
+        }
+    }
+
+    let peak: f32 = 0.0
+    let first_onset_frame: Option<u64> = .None
+    let sum_l: f64 = 0.0
+    let sum_r: f64 = 0.0
+    for f in 0..total_frames {
+        let l = audio_soft_limit(samples[f * 2])
+        let r = audio_soft_limit(samples[f * 2 + 1])
+        samples[f * 2] = l
+        samples[f * 2 + 1] = r
+        let m = std.f32.max(l.abs(), r.abs())
+        if m > peak { peak = m }
+        if first_onset_frame.is_none() && m >= AUDIO_ONSET_THRESH { first_onset_frame = .Some(f) }
+        sum_l += l.to_f64() * l.to_f64()
+        sum_r += r.to_f64() * r.to_f64()
+    }
+    let rms_l = std.f64.sqrt(sum_l / total_frames.to_f64())
+    let rms_r = std.f64.sqrt(sum_r / total_frames.to_f64())
+    let denom = rms_l + rms_r
+    let stereo_balance: f32 = if denom > 0.0 {
+        std.f32.clamp(((rms_r - rms_l) / denom).to_f32(), -1.0, 1.0)
+    } else { 0.0 }
+
+    let wav_bytes = audio_encode_wav_i16(samples, sr)
+    AudioBounceOutput {
+        sample_rate: sr, frames: total_frames, samples: move samples, wav_bytes: move wav_bytes
+        beat_markers: move beat_markers, triggered_cues, peak, first_onset_frame, stereo_balance
+    }
+}
+
+/// Real pure-Blood standalone `AudioBankPort` layer (zero `myaku_audio` dependency).
+pub layer PureAudioBankPort: AudioBankPort {
+    fn bounce(req: AudioBounceRequest) -> AudioBounceOutput fails { AudioPortError } {
+        audio_pure_bounce(req)?
+    }
+}
+
+// ── Shared Op Helpers ──
+
+priv fn audio_opts(args: codemode.CodeValue, known: [str]) -> codemode.CodeValue fails { codemode.BridgeError } {
+    if args.as_array() is .Some(items) && items.len() > 1 {
+        fail op_error(AUDIO_OP_ERROR, "expected at most one options table")
+    }
+    arg_opts(args, 0, known, AUDIO_OP_ERROR)?
+}
+
+priv fn audio_opt_f64(opts: codemode.CodeValue, key: str, fallback: f64) -> f64 fails { codemode.BridgeError } {
+    if is_missing(opts, key) { return fallback }
+    let x = opts.get_f64(key) ?? std.f64.NAN
+    if !x.is_finite() { fail op_error(AUDIO_OP_ERROR, "$key must be a finite number") }
+    x
+}
+
+priv fn audio_parse_bank_value(raw: codemode.CodeValue) -> author.AudioBankDoc fails { codemode.BridgeError } {
+    let json = match raw {
+        .Str(s) => s.clone()
+        _ => codemode.recover_empty_arrays(raw, AUDIO_BANK_ARRAY_PATHS).to_json()
+    }
+    author.AudioBankDoc.parse(json) catch { e => fail op_error(AUDIO_OP_ERROR, author_detail(e)) }
+}
+
+priv fn audio_load_bank(st: EngineState, opts: codemode.CodeValue) -> (author.AudioBankDoc, bool)
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let has_bank = !is_missing(opts, "bank")
+    let has_path = !is_missing(opts, "path")
+    if has_bank && has_path {
+        fail op_error(AUDIO_OP_ERROR, "pass either bank or path, not both")
+    }
+    if has_bank {
+        return (audio_parse_bank_value(field_of(opts, "bank"))?, false)
+    }
+    if has_path {
+        let rel = opt_str(opts, "path", AUDIO_OP_ERROR)? ?? ""
+        let (_, abs) = canonicalize_within_root(st.config.workspace_root, rel) catch { e => fail path_error(e) }
+        let json = read_text_file(abs, MAX_SCENE_BYTES) catch { e => fail path_error(e) }
+        let doc = author.AudioBankDoc.parse(json) catch { e => fail op_error(AUDIO_OP_ERROR, "$rel: ${author_detail(e)}") }
+        return (move doc, false)
+    }
+    (author.AudioBankDoc.example_arcane_library(), true)
+}
+
+priv fn audio_load_wav_blobs(st: EngineState, doc: author.AudioBankDoc, is_default: bool) -> Map<str, Vec<u8>>
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let blobs: Map<str, Vec<u8>> = Map.new()
+    for cue in doc.cues {
+        if cue.kind == "wav" && cue.wav is .Some(w) {
+            if blobs.contains(w.path) { continue }
+            let (_, abs) = canonicalize_within_root(st.config.workspace_root, w.path) catch { e => fail path_error(e) }
+            if file_exists(abs) {
+                let data = read_file(abs, AUDIO_MAX_WAV_BYTES) catch { e => fail path_error(e) }
+                blobs.insert(w.path.clone(), move data)
+            } else if is_default && w.path == "assets/audio/page_turn.wav" {
+                blobs.insert(w.path.clone(), audio_default_page_turn_wav(doc.sample_rate))
+            } else {
+                fail op_error("missing_wav", "WAV asset '${w.path}' referenced by cue '${cue.id}' does not exist")
+            }
+        }
+    }
+    if doc.music is .Some(m) {
+        for sec in m.sections {
+            for stem in sec.stems {
+                if stem.path.starts_with("synth:") || blobs.contains(stem.path) { continue }
+                let (_, abs) = canonicalize_within_root(st.config.workspace_root, stem.path) catch { e => fail path_error(e) }
+                if !file_exists(abs) {
+                    fail op_error("missing_wav", "WAV stem '${stem.path}' referenced by section '${sec.name}' does not exist")
+                }
+                let data = read_file(abs, AUDIO_MAX_WAV_BYTES) catch { e => fail path_error(e) }
+                blobs.insert(stem.path.clone(), move data)
+            }
+        }
+        for stg in m.stingers {
+            if stg.clip.starts_with("synth:") || blobs.contains(stg.clip) { continue }
+            let (_, abs) = canonicalize_within_root(st.config.workspace_root, stg.clip) catch { e => fail path_error(e) }
+            if !file_exists(abs) {
+                fail op_error("missing_wav", "WAV stinger '${stg.clip}' referenced by '${stg.event}' does not exist")
+            }
+            let data = read_file(abs, AUDIO_MAX_WAV_BYTES) catch { e => fail path_error(e) }
+            blobs.insert(stg.clip.clone(), move data)
+        }
+    }
+    move blobs
+}
+
+priv fn audio_parse_events(opts: codemode.CodeValue, sr: u32) -> Vec<AudioCueSchedule> fails { codemode.BridgeError } {
+    if is_missing(opts, "events") { return [] }
+    let items = match field_of(opts, "events") {
+        .Array(xs) => xs.clone()
+        .Object(pairs) if pairs.is_empty() => []
+        _ => fail op_error(AUDIO_OP_ERROR, "events must be an array of { cue_id, time_s|tick, gain, pan }")
+    }
+    if items.len() > AUDIO_MAX_SCHEDULED_EVENTS {
+        fail op_error(AUDIO_OP_ERROR, "at most $AUDIO_MAX_SCHEDULED_EVENTS scheduled events")
+    }
+    let out: Vec<AudioCueSchedule> = []
+    for i in 0..items.len() {
+        let ev = arg_opts(codemode.arr([items[i].clone()]), 0, ["cue_id", "time_s", "tick", "gain", "pan", "section"], AUDIO_OP_ERROR)?
+        let cue_id = opt_str(ev, "cue_id", AUDIO_OP_ERROR)? ?? fail op_error(AUDIO_OP_ERROR, "events[$i] requires cue_id")
+        let has_time = !is_missing(ev, "time_s")
+        let has_tick = !is_missing(ev, "tick")
+        let (frame, tick): (u64, u64) = if has_time {
+            let t = audio_opt_f64(ev, "time_s", 0.0)?
+            if t < 0.0 || t > 60.0 { fail op_error(AUDIO_OP_ERROR, "events[$i].time_s must be in 0..=60") }
+            (audio_round_frame(t * sr.to_f64()), audio_round_frame(t * 60.0))
+        } else if has_tick {
+            let tk = opt_u64(ev, "tick", 0, 0, 3600, AUDIO_OP_ERROR)?
+            (audio_round_frame(tk.to_f64() * sr.to_f64() / 60.0), tk)
+        } else { (0, 0) }
+        out.push(AudioCueSchedule {
+            cue_id
+            frame
+            tick
+            seq: i.to_u32()
+            gain: std.f32.clamp(opt_f32(ev, "gain", 1.0, AUDIO_OP_ERROR)?, 0.0, 2.0)
+            pan: std.f32.clamp(opt_f32(ev, "pan", 0.0, AUDIO_OP_ERROR)?, -1.0, 1.0)
+            section: opt_str(ev, "section", AUDIO_OP_ERROR)?
+        })
+    }
+    move out
+}
+
+priv fn audio_max_beat_delta_ms(doc: author.AudioBankDoc, markers: [AudioBeatMarker]) -> f64 {
+    let (bpm, bpb): (f64, u32) = match doc.music {
+        .Some(m) => (m.bpm, std.num.max(1u32, m.beats_per_bar))
+        .None => (120.0, 4u32)
+    }
+    let sr_f = doc.sample_rate.to_f64()
+    let fpb = (60.0 / bpm) * sr_f
+    let max_ms: f64 = 0.0
+    for bm in markers {
+        let abs_beat = bm.bar.to_f64() * bpb.to_f64() + bm.beat
+        let expected_f = abs_beat * fpb
+        let delta_ms = (bm.frame.to_f64() - expected_f).abs() * 1000.0 / sr_f
+        if delta_ms > max_ms { max_ms = delta_ms }
+    }
+    max_ms
+}
+
+priv fn audio_marker_json(bm: AudioBeatMarker) -> codemode.CodeValue {
+    codemode.obj([
+        ("id", text(bm.id))
+        ("bar", .Int(bm.bar.to_i64()))
+        ("beat", number64(bm.beat))
+        ("time_s", number64(bm.time_s))
+        ("frame", codemode.unsigned_value(bm.frame))
+        ("tick_60hz", codemode.unsigned_value(bm.tick_60hz))
+        ("event_tag", text(bm.event_tag))
+        ("cue_id", text(bm.cue_id))
+    ])
+}
+
+priv fn audio_measure_pcm_metrics(samples: [f32], sr: u32) -> (f32, Option<f64>, f32) {
+    let frames = samples.len() / 2
+    let peak: f32 = 0.0
+    let onset: Option<f64> = .None
+    let sum_l: f64 = 0.0
+    let sum_r: f64 = 0.0
+    for f in 0..frames {
+        let l = samples[f * 2]
+        let r = samples[f * 2 + 1]
+        let m = std.f32.max(l.abs(), r.abs())
+        if m > peak { peak = m }
+        if onset.is_none() && m >= AUDIO_ONSET_THRESH {
+            onset = .Some(f.to_f64() * 1000.0 / sr.to_f64())
+        }
+        sum_l += l.to_f64() * l.to_f64()
+        sum_r += r.to_f64() * r.to_f64()
+    }
+    let rms_l = if frames > 0 { std.f64.sqrt(sum_l / frames.to_f64()) } else { 0.0 }
+    let rms_r = if frames > 0 { std.f64.sqrt(sum_r / frames.to_f64()) } else { 0.0 }
+    let denom = rms_l + rms_r
+    let pan: f32 = if denom > 0.0 { std.f32.clamp(((rms_r - rms_l) / denom).to_f32(), -1.0, 1.0) } else { 0.0 }
+    (peak, onset, pan)
+}
+
+priv fn audio_reply(move fields: Vec<(str, codemode.CodeValue)>, level: core.EvidenceLevel) -> codemode.BridgeReply
+    fails { codemode.BridgeError } {
+    fields.push(("evidence_level", text(level.label())))
+    let value = codemode.obj(move fields)
+    if value.to_json().len() > codemode.MAX_SUMMARY_BYTES {
+        fail op_error("summary_too_large", "audio summary exceeds ${codemode.MAX_SUMMARY_BYTES} bytes")
+    }
+    codemode.BridgeReply { value, evidence_level: level }
+}
+
+// ── 4 MCP Operations ──
+
+priv fn audio_cues_op(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let opts = audio_opts(args, ["bank", "path"])?
+    let (doc, _) = audio_load_bank(st, opts)?
+    let markers = audio_export_markers(doc, AUDIO_DEFAULT_DURATION_S, 60)
+    let cues_val = codemode.arr([
+        codemode.obj([
+            ("id", text(c.id)), ("kind", text(c.kind)), ("bus", text(c.bus))
+            ("priority", text(c.priority)), ("gain", number(c.gain))
+        ])
+        for c in doc.cues
+    ])
+    let buses_val = codemode.arr([
+        codemode.obj([("bus", text(b.bus)), ("gain", number(b.gain)), ("muted", .Bool(b.muted))])
+        for b in doc.buses
+    ])
+    let music_val: codemode.CodeValue = match doc.music {
+        .Some(m) => codemode.obj([
+            ("bpm", number64(m.bpm))
+            ("beats_per_bar", .Int(m.beats_per_bar.to_i64()))
+            ("sample_rate", .Int(m.sample_rate.to_i64()))
+            ("sections", codemode.arr([text(sec.name) for sec in m.sections]))
+            ("stingers", codemode.arr([text(sg.event) for sg in m.stingers]))
+        ])
+        .None => .Null
+    }
+    let limit = std.num.min(markers.len(), 12)
+    loop (cap: u64 = limit) {
+        let bm_vals = codemode.arr([audio_marker_json(markers[i]) for i in 0..cap])
+        let truncated = cap < markers.len()
+        let fields: Vec<(str, codemode.CodeValue)> = [
+            ("id", text(doc.id))
+            ("schema_version", .Int(doc.schema_version.to_i64()))
+            ("sample_rate", .Int(doc.sample_rate.to_i64()))
+            ("content_blake3", text(doc.content_blake3()))
+            ("cue_count", codemode.unsigned_value(doc.cues.len()))
+            ("cues", cues_val.clone())
+            ("buses", buses_val.clone())
+            ("music", music_val.clone())
+            ("beat_marker_count", codemode.unsigned_value(markers.len()))
+            ("beat_markers_truncated", .Bool(truncated))
+            ("beat_markers", move bm_vals)
+        ]
+        if (try audio_reply(move fields, .Structural)) is .Ok(r) {
+            return r
+        }
+        if cap == 0 {
+            fail op_error("summary_too_large", "audio cues summary exceeds ${codemode.MAX_SUMMARY_BYTES} bytes")
+        }
+        continue(cap / 2)
+    }
+}
+
+priv fn audio_emit_op(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply
+    needs { std.sys.Fs, ArtifactAccess } fails { codemode.BridgeError } {
+    let opts = audio_opts(args, ["bank", "save_path"])?
+    if is_missing(opts, "bank") {
+        fail op_error(AUDIO_OP_ERROR, "myaku.audio.emit requires bank")
+    }
+    let doc = audio_parse_bank_value(field_of(opts, "bank"))?
+    let canonical = doc.encode_pretty()
+    let blake3 = doc.content_blake3()
+    let saved_path: codemode.CodeValue = .Null
+    if opt_str(opts, "save_path", AUDIO_OP_ERROR)? is .Some(rel) {
+        if !st.config.allow_writes {
+            fail op_error("write_disabled", "saving audio bank to workspace requires allow_writes=true")
+        }
+        let (jailed, abs) = canonicalize_within_root(st.config.workspace_root, rel) catch { e => fail path_error(e) }
+        refuse_links(st.config.workspace_root, jailed.segments()) catch { e => fail path_error(e) }
+        let parent = std.path.parent(abs) ?? ""
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch { e => fail op_error(AUDIO_OP_ERROR, io_detail(e)) }
+        }
+        std.sys.Fs.write_atomic(abs, canonical) catch { e => fail op_error(AUDIO_OP_ERROR, io_detail(e)) }
+        saved_path = text(jailed.as_str().to_owned())
+    }
+    let meta = ArtifactAccess.store_text("audio-bank", "json", "application/json", "Validated AudioBankDoc ${doc.id}", canonical) catch {
+        e => fail op_error("artifact_error", "$e")
+    }
+    let checks: Vec<core.EvidenceCheck> = [
+        core.EvidenceCheck.new(.Structural, .Pass, "audio.schema", "validated AudioBankDoc '${doc.id}' v${doc.schema_version} (${doc.cues.len()} cues, ${doc.beat_markers.len()} beat markers)")
+        core.EvidenceCheck.new(.Structural, .Pass, "audio.hash", "blake3=$blake3")
+    ]
+    audio_reply([
+        ("id", text(doc.id))
+        ("blake3", text(blake3))
+        ("cue_count", codemode.unsigned_value(doc.cues.len()))
+        ("beat_marker_count", codemode.unsigned_value(doc.beat_markers.len()))
+        ("uri", text(meta.uri))
+        ("artifact_id", text(meta.id))
+        ("saved_path", move saved_path)
+        ("checks", check_values(checks))
+    ], .Structural)?
+}
+
+priv fn audio_render_wav_op(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply
+    needs { std.sys.Fs, ArtifactAccess, AudioBankPort } fails { codemode.BridgeError } {
+    let opts = audio_opts(args, ["bank", "path", "duration_s", "events", "auto_fire_beat_cues"])?
+    let (doc, is_default) = audio_load_bank(st, opts)?
+    let duration_s = audio_opt_f64(opts, "duration_s", AUDIO_DEFAULT_DURATION_S)?
+    if duration_s < AUDIO_MIN_DURATION_S || duration_s > AUDIO_MAX_DURATION_S {
+        fail op_error(AUDIO_OP_ERROR, "duration_s must be in $AUDIO_MIN_DURATION_S..=$AUDIO_MAX_DURATION_S")
+    }
+    let events = audio_parse_events(opts, doc.sample_rate)?
+    let auto_fire = opt_bool(opts, "auto_fire_beat_cues", true, AUDIO_OP_ERROR)?
+    let wav_blobs = audio_load_wav_blobs(st, doc, is_default)?
+    let out = AudioBankPort.bounce(AudioBounceRequest {
+        bank_json: doc.encode_pretty()
+        duration_s
+        events: move events
+        auto_fire_beat_cues: auto_fire
+        wav_blobs: move wav_blobs
+    }) catch {
+        e => fail hinted_error(e.code, e.message, e.hint)
+    }
+    let meta = ArtifactAccess.store_bytes("audio", "wav", "audio/wav", "Rendered AudioBankDoc ${doc.id}", out.wav_bytes) catch {
+        e => fail op_error("artifact_error", "$e")
+    }
+    let qa = observe.analyze_audio_qa(doc.id, out.samples, out.sample_rate, observe.AudioQaOptions {
+        target_lufs: AUDIO_DEFAULT_TARGET_LUFS
+        lufs_tol: 12.0
+        max_dbtp: AUDIO_DEFAULT_MAX_DBTP
+    }) catch {
+        e => fail op_error(AUDIO_OP_ERROR, "$e")
+    }
+    let max_delta_ms = audio_max_beat_delta_ms(doc, out.beat_markers)
+    let sync_ok = max_delta_ms <= AUDIO_BEAT_SYNC_LIMIT_MS
+    let checks = qa.checks.clone()
+    checks.push(core.EvidenceCheck.new(.Observed, if sync_ok { .Pass } else { .Fail }, "audio.${doc.id}.beat_sync",
+        "max beat delta ${observe.format_fixed3(max_delta_ms.to_f32())} ms (limit 16.667 ms)"))
+    let all_ok = qa.passed && sync_ok
+    let onset_ms: codemode.CodeValue = match out.first_onset_frame {
+        .Some(fr) => number64(fr.to_f64() * 1000.0 / out.sample_rate.to_f64())
+        .None => .Null
+    }
+    let qa_summary = codemode.obj([
+        ("integrated_lufs", number(qa.qa.integrated_lufs))
+        ("true_peak_dbtp", number(qa.qa.true_peak_dbtp))
+        ("clipped_samples", codemode.unsigned_value(qa.qa.clipped_samples))
+        ("click_count", codemode.unsigned_value(qa.qa.click_count))
+        ("dc_offset", number(qa.qa.dc_offset))
+        ("beat_sync_max_delta_ms", number64(max_delta_ms))
+        ("passed", .Bool(all_ok))
+    ])
+    let limit = std.num.min(out.beat_markers.len(), 10)
+    loop (cap: u64 = limit) {
+        let bm_vals = codemode.arr([audio_marker_json(out.beat_markers[i]) for i in 0..cap])
+        let truncated = cap < out.beat_markers.len()
+        let fields: Vec<(str, codemode.CodeValue)> = [
+            ("wav_uri", text(meta.uri))
+            ("wav_artifact_id", text(meta.id))
+            ("wav_bytes", codemode.unsigned_value(out.wav_bytes.len()))
+            ("sample_rate", .Int(out.sample_rate.to_i64()))
+            ("frames", codemode.unsigned_value(out.frames))
+            ("duration_s", number64(out.frames.to_f64() / out.sample_rate.to_f64()))
+            ("triggered_cues", codemode.unsigned_value(out.triggered_cues))
+            ("beat_marker_count", codemode.unsigned_value(out.beat_markers.len()))
+            ("beat_markers_truncated", .Bool(truncated))
+            ("beat_markers", move bm_vals)
+            ("onset_latency_ms", onset_ms.clone())
+            ("peak", number(out.peak))
+            ("stereo_pan", number(out.stereo_balance))
+            ("qa", qa_summary.clone())
+            ("checks", check_values(checks))
+        ]
+        if (try audio_reply(move fields, .Observed)) is .Ok(r) {
+            return r
+        }
+        if cap == 0 {
+            fail op_error("summary_too_large", "audio render_wav summary exceeds ${codemode.MAX_SUMMARY_BYTES} bytes")
+        }
+        continue(cap / 2)
+    }
+}
+
+priv fn audio_audit_op(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply
+    needs { std.sys.Fs, ArtifactAccess, AudioBankPort } fails { codemode.BridgeError } {
+    let opts = audio_opts(args, [
+        "artifact_id", "path", "bank", "duration_s",
+        "target_lufs", "lufs_tol", "max_dbtp", "max_seam_delta",
+        "expected_onset_ms", "expected_pan"
+    ])?
+    let has_art = !is_missing(opts, "artifact_id")
+    let has_path = !is_missing(opts, "path")
+    let has_bank = !is_missing(opts, "bank")
+    let src_count: u32 = (if has_art { 1 } else { 0 }) + (if has_path { 1 } else { 0 }) + (if has_bank { 1 } else { 0 })
+    if src_count > 1 {
+        fail op_error(AUDIO_OP_ERROR, "pass only one of artifact_id, path, or bank")
+    }
+    let target_lufs = opt_f32(opts, "target_lufs", AUDIO_DEFAULT_TARGET_LUFS, AUDIO_OP_ERROR)?
+    let lufs_tol = opt_f32(opts, "lufs_tol", AUDIO_DEFAULT_LUFS_TOL, AUDIO_OP_ERROR)?
+    let max_dbtp = opt_f32(opts, "max_dbtp", AUDIO_DEFAULT_MAX_DBTP, AUDIO_OP_ERROR)?
+    let max_seam: Option<f32> = if is_missing(opts, "max_seam_delta") {
+        .None
+    } else {
+        .Some(opt_f32(opts, "max_seam_delta", 0.05, AUDIO_OP_ERROR)?)
+    }
+
+    let label: str = "audit"
+    let sr: u32 = 48_000
+    let samples: Vec<f32> = []
+    let max_delta_ms: Option<f64> = .None
+    if has_art {
+        let art_id = opt_str(opts, "artifact_id", AUDIO_OP_ERROR)? ?? ""
+        let data = ArtifactAccess.read_artifact(art_id) catch { e => fail op_error("artifact_error", "$e") }
+        let .Blob { bytes } = data.payload else {
+            fail op_error(AUDIO_OP_ERROR, "artifact '$art_id' is not a binary WAV")
+        }
+        let (dsr, dsamp) = audio_decode_wav_stereo(bytes) catch { e => fail op_error(e.code, e.message) }
+        sr = dsr
+        samples = move dsamp
+        label = art_id
+    } else if has_path && (opt_str(opts, "path", AUDIO_OP_ERROR)? ?? "").lower().ends_with(".wav") {
+        let rel = opt_str(opts, "path", AUDIO_OP_ERROR)? ?? ""
+        let (_, abs) = canonicalize_within_root(st.config.workspace_root, rel) catch { e => fail path_error(e) }
+        let bytes = read_file(abs, AUDIO_MAX_WAV_BYTES) catch { e => fail path_error(e) }
+        let (dsr, dsamp) = audio_decode_wav_stereo(bytes) catch { e => fail op_error(e.code, e.message) }
+        sr = dsr
+        samples = move dsamp
+        label = rel
+    } else {
+        let bank_opts = if has_bank { codemode.obj([("bank", field_of(opts, "bank"))]) }
+            else if has_path { codemode.obj([("path", field_of(opts, "path"))]) }
+            else { codemode.obj([]) }
+        let (doc, is_default) = audio_load_bank(st, bank_opts)?
+        let duration_s = audio_opt_f64(opts, "duration_s", AUDIO_DEFAULT_DURATION_S)?
+        if duration_s < AUDIO_MIN_DURATION_S || duration_s > AUDIO_MAX_DURATION_S {
+            fail op_error(AUDIO_OP_ERROR, "duration_s must be in $AUDIO_MIN_DURATION_S..=$AUDIO_MAX_DURATION_S")
+        }
+        let wav_blobs = audio_load_wav_blobs(st, doc, is_default)?
+        let out = AudioBankPort.bounce(AudioBounceRequest {
+            bank_json: doc.encode_pretty()
+            duration_s
+            auto_fire_beat_cues: true
+            wav_blobs: move wav_blobs
+        }) catch { e => fail hinted_error(e.code, e.message, e.hint) }
+        sr = out.sample_rate
+        samples = move out.samples
+        max_delta_ms = .Some(audio_max_beat_delta_ms(doc, out.beat_markers))
+        label = doc.id.clone()
+    }
+
+    let qa = observe.analyze_audio_qa(label, samples, sr, observe.AudioQaOptions {
+        target_lufs, lufs_tol, max_dbtp, max_seam_delta: max_seam
+    }) catch { e => fail op_error(AUDIO_OP_ERROR, "$e") }
+    let (peak, onset_opt, pan) = audio_measure_pcm_metrics(samples, sr)
+    let checks = qa.checks.clone()
+    let extra_ok = true
+    if max_delta_ms is .Some(d) {
+        let ok = d <= AUDIO_BEAT_SYNC_LIMIT_MS
+        if !ok { extra_ok = false }
+        checks.push(core.EvidenceCheck.new(.Observed, if ok { .Pass } else { .Fail }, "audio.$label.beat_sync",
+            "max beat delta ${observe.format_fixed3(d.to_f32())} ms (limit 16.667 ms)"))
+    }
+    if !is_missing(opts, "expected_onset_ms") {
+        let want = audio_opt_f64(opts, "expected_onset_ms", 0.0)?
+        let ok = match onset_opt {
+            .Some(got) => (got - want).abs() <= AUDIO_BEAT_SYNC_LIMIT_MS
+            .None => false
+        }
+        if !ok { extra_ok = false }
+        let got_txt = match onset_opt { .Some(got) => "${observe.format_fixed3(got.to_f32())} ms", .None => "silent" }
+        checks.push(core.EvidenceCheck.new(.Observed, if ok { .Pass } else { .Fail }, "audio.$label.onset_latency",
+            "onset $got_txt (expected ${observe.format_fixed3(want.to_f32())} +/- 16.667 ms)"))
+    }
+    if !is_missing(opts, "expected_pan") {
+        let want = opt_f32(opts, "expected_pan", 0.0, AUDIO_OP_ERROR)?
+        let ok = (pan - want).abs() <= 0.25
+        if !ok { extra_ok = false }
+        checks.push(core.EvidenceCheck.new(.Observed, if ok { .Pass } else { .Fail }, "audio.$label.stereo_pan",
+            "pan ${observe.format_fixed3(pan)} (expected ${observe.format_fixed3(want)} +/- 0.250)"))
+    }
+    let passed = qa.passed && extra_ok
+    let onset_val: codemode.CodeValue = match onset_opt { .Some(ms) => number64(ms), .None => .Null }
+    let delta_val: codemode.CodeValue = match max_delta_ms { .Some(ms) => number64(ms), .None => .Null }
+    audio_reply([
+        ("label", text(label))
+        ("sample_rate", .Int(sr.to_i64()))
+        ("frames", codemode.unsigned_value(qa.qa.frames))
+        ("integrated_lufs", number(qa.qa.integrated_lufs))
+        ("true_peak_dbtp", number(qa.qa.true_peak_dbtp))
+        ("clipped_samples", codemode.unsigned_value(qa.qa.clipped_samples))
+        ("click_count", codemode.unsigned_value(qa.qa.click_count))
+        ("dc_offset", number(qa.qa.dc_offset))
+        ("peak", number(peak))
+        ("onset_latency_ms", onset_val)
+        ("stereo_pan", number(pan))
+        ("beat_sync_max_delta_ms", delta_val)
+        ("passed", .Bool(passed))
+        ("checks", check_values(checks))
+    ], .Observed)?
+}
+
+// ── Final Join Wave Dispatch Hooks ──
+
+/// Dispatches `myaku.audio.{cues,emit,render_wav,audit}` using the caller-provided `AudioBankPort`.
+pub fn dispatch_audio_op(mut st: EngineState, op: str, args: codemode.CodeValue) -> codemode.BridgeReply
+    needs { std.sys.Fs, ArtifactAccess, AudioBankPort } fails { codemode.BridgeError } {
+    match op {
+        "myaku.audio.cues" => audio_cues_op(st, args)?
+        "myaku.audio.emit" => audio_emit_op(st, args)?
+        "myaku.audio.render_wav" => audio_render_wav_op(st, args)?
+        "myaku.audio.audit" => audio_audit_op(st, args)?
+        _ => fail hinted_error("unknown_op", "no audio operation is called ${quoted(op)}", "Use cues, emit, render_wav, or audit.")
+    }
+}
+
+/// Dispatches `myaku.audio.{cues,emit,render_wav,audit}` with the standalone `PureAudioBankPort`.
+pub fn dispatch_audio_op_default(mut st: EngineState, op: str, args: codemode.CodeValue) -> codemode.BridgeReply
+    needs { std.sys.Fs, ArtifactAccess } fails { codemode.BridgeError } {
+    provide { PureAudioBankPort } {
+        dispatch_audio_op(mut st, op, args)?
+    }
+}
