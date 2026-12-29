@@ -43,6 +43,8 @@ assert focus.prompt_index() == .Some(0)
 
 Feed `Focus` reachable candidates with integer angles and distances in consistent units. Map `prompt_index()` to an i18n key such as `hud.prompt.open` in presentation. Keep localized strings out of the tick.
 
+For opt-in last-chance health gating ("1 HP rescue"), keep one `gameplay.LastChanceState` per actor alongside `StatLedger` and call `stats.damage_with_last_chance(mut gate, config, health, effects, reg, mut route, hit, invulnerable)?`. When `before >= config.min_hp_before_hit` and `!gate.spent`, a lethal uncanceled blow clamps to `config.survive_hp` (`rescued = true`, `outcome.died = false`) and opens a `config.grace_invuln_ticks` grace window that cancels follow-up burst hits (`grace_blocked = true`). Healing never re-arms the gate; call `gate.reset_encounter()` explicitly between encounters and include `gate.clone_checkpoint()` / `gate.state_hash()` in world checkpoints.
+
 ## Inventory, loot and crafting
 
 Cook item IDs once. Containers hold up to 64 slots. Weight uses grams. Category caps count units. Matching item IDs with different `instance_state` values never merge.

@@ -90,6 +90,15 @@ rosters, claims, ranges or timing. NetId 1 belongs to the player.
   from the world's event stream, reserving space for six occurrences. A repeated
   or older tick, or an overflowing sequence range, returns `accepted = false`
   with no events or state mutation. Skipped ticks are never simulated implicitly.
+* For camera-aware offscreen attack fairness without importing camera or UI
+  packages into `myaku_ai`, classify each enemy's clip coordinates with
+  `myaku_ai.classify_viewport_visibility(clip_x, clip_y, clip_w, edge_margin_ndc)`
+  and step `myaku_ai.OffscreenTracker` (or standalone `step_offscreen_agent`)
+  with an `OffscreenPolicy`. Gate `TokenCandidate.eligible` / `guardian_can_aggress`
+  with `decision.can_start_attack`, keep already-committed windups alive via
+  `decision.keep_active_attack`, drive HUD/audio edge warnings from
+  `decision.show_edge_warning`, and flank stalled offscreen enemies back into
+  view when `decision.reposition_into_view` triggers.
 
 ## Work and replay contracts
 

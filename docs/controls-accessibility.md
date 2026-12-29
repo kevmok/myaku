@@ -80,7 +80,7 @@ gameui.draw_accessibility_preview(mut commands, tree, menu)
 input.set_accessibility(menu.settings)
 ```
 
-Use movement or the D-pad to navigate, primary to select, left/right to adjust sliders, and Done or pause to exit. Rasterize text at the theme's metrics. Southpaw swaps movement and look. `input.pad_controls(seat)` supplies shaped look and latched triggers. Actions named `sprint`, `crouch` and `aim` honor their hold/toggle settings before recording. Resolve `prefs.trigger(kind)` when configuring gestures for no holds, no chords, one-handed play or hold-to-repeat. Keep the resulting gesture definitions stable during a replay. Camera, post-processing, audio and offline speed options are applied by the respective hosts.
+Use movement or the D-pad to navigate, primary to select, left/right to adjust sliders, and Done or pause to exit. Rasterize text at the theme's metrics. Southpaw swaps movement and look. `input.pad_controls(seat)` supplies shaped look and latched triggers. Actions named `sprint`, `crouch` and `aim` honor their hold/toggle settings before recording. Resolve `prefs.trigger(kind)` when configuring gestures for no holds, no chords, one-handed play or hold-to-repeat. Keep the resulting gesture definitions stable during a replay. Camera, post-processing, audio, offline speed, and `aim_assist_scale` (`0.0..=1.0`, exposed as `"Aim assist"` on the Controls tab) are applied by the respective hosts (for example, multiplying `myaku_feel.BulletMagnetConfig.assist_scale`).
 
 ## Captions and sound radar
 
