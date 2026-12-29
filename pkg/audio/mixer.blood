@@ -20,6 +20,14 @@ pub const SOFT_LIMIT_CEILING: f32 = 0.98
 pub const CANCEL_FADE_FRAMES: u32 = 64
 /// Spill slots that keep a cancel fade-out playing after its voice slot is stolen.
 pub const MAX_FADE_TAILS: u64 = 8
+/// Maximum number of synchronized layers accepted by `trigger_layered_event`.
+pub const MAX_AUDIO_LAYERS: u64 = 4
+priv const LAYER_SEQ_SHIFT: u32 = 30
+priv const MIN_PLAYBACK_RATE: f32 = 0.0625
+priv const MAX_PLAYBACK_RATE: f32 = 16.0
+priv const MAX_DELAY_MS: f32 = 3_600_000.0
+priv const OCCLUSION_MAX_LOSS_DB: f32 = 18.0
+priv const OCCLUSION_MIN_CUTOFF_HZ: f32 = 450.0
 
 @derive(Copy, Eq)
 pub struct ActiveVoice {
@@ -28,6 +36,8 @@ pub struct ActiveVoice {
     pub bus: AudioBus
     pub clip_index: u64
     pub cursor_frame: u64
+    /// Output frames to wait silently before starting playback (`0` starts immediately).
+    pub delay_frames: u64 = 0
     pub playback_rate: f32 = 1.0
     pub loudness_db: f32 = 0.0
     priv phase: f64 = 0.0
@@ -154,8 +164,21 @@ priv fn mix_voice(mut v: ActiveVoice, bank: [PcmClip], mut sub: [f32], frames: u
         v = ActiveVoice.idle()
         return
     }
+    let start: u64 = 0
+    if v.delay_frames > 0 {
+        if v.fade_remaining_frames > 0 && v.cursor_frame == 0 && v.phase == 0.0 {
+            v = ActiveVoice.idle()
+            return
+        }
+        let wait = std.num.min(frames, v.delay_frames)
+        v.delay_frames -= wait
+        if wait >= frames {
+            return
+        }
+        start = wait
+    }
     let length = bank[v.clip_index].frames()
-    for f in 0..frames {
+    for f in start..frames {
         let (l, r) = sample_stereo(bank[v.clip_index], v.cursor_frame, v.phase.to_f32())
         let (fl, fr) = occluded_sample(mut v.filter, l, r)
         let env = next_hdr_gain(mut v.hdr)
@@ -558,7 +581,9 @@ priv fn trigger_voice_seq(
     let target_slot = pick_voice_slot(eng.voices)
     let victim = eng.voices[target_slot]
     if victim.active && victim.fade_total_frames > 0 {
-        spill_fade_tail(mut eng.fade_tails, victim)
+        if !(victim.delay_frames > 0 && victim.cursor_frame == 0 && victim.phase == 0.0) {
+            spill_fade_tail(mut eng.fade_tails, victim)
+        }
     }
     let seq = eng.next_voice_seq
     eng.next_voice_seq += 1
@@ -670,6 +695,205 @@ pub fn AudioEngine.set_voice_occlusion(mut eng: AudioEngine, seq: u64, state: Oc
         }
     }
     false
+}
+
+/// One synchronized layer descriptor for `trigger_layered_event` / `play_predicted_layered_event`.
+@derive(Copy, Eq, Show)
+pub struct AudioLayer {
+    pub clip_index: u64
+    pub delay_ms: f32 = 0.0
+    pub gain: f32 = 1.0
+    pub playback_rate: f32 = 1.0
+}
+
+priv fn sanitize_playback_rate(rate: f32) -> f32 {
+    if !std.f32.is_finite(rate) || rate <= 0.0 {
+        1.0
+    } else {
+        std.f32.clamp(rate, MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE)
+    }
+}
+
+priv fn occlusion_from_amount(amount: f32) -> OcclusionState {
+    if !std.f32.is_finite(amount) || amount <= 0.0 {
+        return OcclusionState {}
+    }
+    let frac = std.f32.clamp(amount, 0.0, 1.0)
+    OcclusionState {
+        fraction: frac
+        gain: audio.db_to_lin(-OCCLUSION_MAX_LOSS_DB * frac)
+        cutoff_hz: OPEN_CUTOFF_HZ * std.f32.exp(std.f32.ln(OCCLUSION_MIN_CUTOFF_HZ / OPEN_CUTOFF_HZ) * frac)
+        pan_bias: 0.0
+    }
+}
+
+// `OccurrenceLedger` stores one `voice_seq` per `OccurrenceKey`. Layer 0 keeps `base` verbatim,
+// while layers 1..MAX_AUDIO_LAYERS toggle the top two bits of `id.seq` on the same `(session_id,
+// producer, tick)` so `reconcile_audio` confirms or cancels the whole group together without
+// changing `reconcile.blood`. Callers must keep base `id.seq` values below `2^30` to avoid alias.
+priv fn layered_occurrence_key(base: OccurrenceKey, layer_index: u64) -> OccurrenceKey {
+    OccurrenceKey {
+        session_id: base.session_id
+        producer: base.producer
+        id: core.EventOccurrenceId {
+            tick: base.id.tick
+            seq: base.id.seq ^ ((layer_index & 3).to_u32() << LAYER_SEQ_SHIFT)
+        }
+    }
+}
+
+priv fn start_delayed_voice_seq(
+    mut eng: AudioEngine,
+    bus: AudioBus,
+    clip_index: u64,
+    delay_frames: u64,
+    gain: f32,
+    pan: f32,
+    playback_rate: f32,
+    occlusion: f32,
+) -> u64 {
+    let (l, r) = pan_gains(gain, pan)
+    let seq = trigger_voice_seq(mut eng, false, bus, clip_index, gain, l, r)
+    if seq == 0 {
+        return 0
+    }
+    let rate = sanitize_playback_rate(playback_rate)
+    let occ = occlusion_from_amount(occlusion)
+    for v in mut eng.voices {
+        if v.active && v.started_seq == seq {
+            v.delay_frames = delay_frames
+            v.playback_rate = rate
+            if (bus == .Sfx || bus == .Ambience) && occ.fraction > 0.0 {
+                retarget_occlusion(mut v.filter, occ, eng.spec.sample_rate, true)
+            }
+            break
+        }
+    }
+    seq
+}
+
+/// Plays a confirmed clip once per `key`, waiting `delay_frames` output frames before onset.
+/// Returns the nonzero voice sequence on success, or `0` if invalid, inaudible, or already consumed.
+@budget(max_heap_allocs: 0)
+pub fn AudioEngine.trigger_clip_delayed(
+    mut e: AudioEngine,
+    key: OccurrenceKey,
+    clip_index: u64,
+    delay_frames: u64,
+    gain: f32,
+    pan: f32,
+    bus: AudioBus,
+    playback_rate: f32 = 1.0,
+    occlusion: f32 = 0.0,
+) -> u64 {
+    let level = clamp_gain(gain)
+    if level <= 0.0 || clip_index >= e.clips.len() || e.voices.is_empty() {
+        return 0
+    }
+    if e.reconcile_ledger.record_confirmed(key) != .PlayNew {
+        return 0
+    }
+    let seq = start_delayed_voice_seq(mut e, bus, clip_index, delay_frames, level, pan, playback_rate, occlusion)
+    e.reconcile_ledger.set_voice_seq(key, seq)
+    seq
+}
+
+/// Plays a predicted clip once per `key`, waiting `delay_frames` output frames before onset.
+/// Recorded as `.Predicted` so `reconcile_audio` confirms or cancels it (de-clicking an active
+/// voice, or retiring a still-delayed unstarted voice immediately with zero click).
+@budget(max_heap_allocs: 0)
+pub fn AudioEngine.play_predicted_clip_delayed(
+    mut e: AudioEngine,
+    key: OccurrenceKey,
+    clip_index: u64,
+    delay_frames: u64,
+    gain: f32,
+    pan: f32,
+    bus: AudioBus,
+    playback_rate: f32 = 1.0,
+    occlusion: f32 = 0.0,
+) -> u64 {
+    let level = clamp_gain(gain)
+    if level <= 0.0 || clip_index >= e.clips.len() || e.voices.is_empty() {
+        return 0
+    }
+    if !e.reconcile_ledger.record_predicted(key, e.next_voice_seq) {
+        return 0
+    }
+    start_delayed_voice_seq(mut e, bus, clip_index, delay_frames, level, pan, playback_rate, occlusion)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn trigger_layered_impl(
+    mut e: AudioEngine,
+    key: OccurrenceKey,
+    layers: [AudioLayer],
+    gain: f32,
+    pan: f32,
+    bus: AudioBus,
+    occlusion: f32,
+    predicted: bool,
+) -> u32 {
+    let base_gain = clamp_gain(gain)
+    if base_gain <= 0.0 || layers.is_empty() || e.voices.is_empty() {
+        return 0
+    }
+    let count = std.num.min(layers.len(), MAX_AUDIO_LAYERS)
+    let triggered: u32 = 0
+    for i in 0..count {
+        let layer = layers[i]
+        let layer_gain = clamp_gain(base_gain * clamp_gain(layer.gain))
+        if layer_gain <= 0.0 || layer.clip_index >= e.clips.len() {
+            continue
+        }
+        let delay_frames = ms_to_frames_u64(sanitize_f32(layer.delay_ms, 0.0, MAX_DELAY_MS, 0.0), e.spec.sample_rate)
+        let layer_key = layered_occurrence_key(key, i)
+        let seq = if predicted {
+            e.play_predicted_clip_delayed(
+                layer_key, layer.clip_index, delay_frames, layer_gain, pan, bus, layer.playback_rate, occlusion
+            )
+        } else {
+            e.trigger_clip_delayed(
+                layer_key, layer.clip_index, delay_frames, layer_gain, pan, bus, layer.playback_rate, occlusion
+            )
+        }
+        if seq != 0 {
+            triggered += 1
+        }
+    }
+    triggered
+}
+
+/// Triggers up to `MAX_AUDIO_LAYERS` (4) confirmed synchronized layers derived from `key`.
+/// Negative or non-finite `delay_ms` values clamp to `0` frames; invalid clips are skipped.
+/// Returns the number of layers triggered.
+@budget(max_heap_allocs: 0)
+pub fn AudioEngine.trigger_layered_event(
+    mut e: AudioEngine,
+    key: OccurrenceKey,
+    layers: [AudioLayer],
+    gain: f32,
+    pan: f32,
+    bus: AudioBus,
+    occlusion: f32 = 0.0,
+) -> u32 {
+    trigger_layered_impl(mut e, key, layers, gain, pan, bus, occlusion, false)
+}
+
+/// Predicted form of `trigger_layered_event`. Each layer is recorded as `.Predicted` under its
+/// derived sub-key sharing `session_id`, `producer`, and `id.tick`, so `reconcile_audio` confirms
+/// or cancels every layer (active and still-delayed) as a unit. Keep base `id.seq` below `2^30`.
+@budget(max_heap_allocs: 0)
+pub fn AudioEngine.play_predicted_layered_event(
+    mut e: AudioEngine,
+    key: OccurrenceKey,
+    layers: [AudioLayer],
+    gain: f32,
+    pan: f32,
+    bus: AudioBus,
+    occlusion: f32 = 0.0,
+) -> u32 {
+    trigger_layered_impl(mut e, key, layers, gain, pan, bus, occlusion, true)
 }
 
 // Prediction and confirmation both derive jitter from the full occurrence.
@@ -1052,6 +1276,10 @@ priv fn fade_out_voice(mut voices: [ActiveVoice], voice_seq: u64) {
     }
     for voice in mut voices {
         if voice.active && voice.started_seq == voice_seq {
+            if voice.delay_frames > 0 && voice.cursor_frame == 0 && voice.phase == 0.0 {
+                voice = ActiveVoice.idle()
+                return
+            }
             if voice.fade_total_frames == 0 {
                 voice.fade_total_frames = CANCEL_FADE_FRAMES
                 voice.fade_remaining_frames = CANCEL_FADE_FRAMES
@@ -1062,10 +1290,11 @@ priv fn fade_out_voice(mut voices: [ActiveVoice], voice_seq: u64) {
 }
 
 /// Applies a server reconciliation for `session_id`: its predicted keys listed in
-/// `confirmed_keys` become `Confirmed` without sounding again (other sessions' keys are
-/// ignored), and every other prediction at `tick >= from_tick`
-/// is cancelled, fading its still-playing voice out over `CANCEL_FADE_FRAMES`. Confirmed
-/// occurrences are never touched. Returns how many predictions were cancelled.
+/// `confirmed_keys` (and any layered sub-keys derived from them) become `Confirmed` without
+/// sounding again (other sessions' keys are ignored), and every other prediction at
+/// `tick >= from_tick` is cancelled—fading active voices out over `CANCEL_FADE_FRAMES` and
+/// immediately retiring still-delayed unstarted voices. Confirmed occurrences are never touched.
+/// Returns how many predictions were cancelled.
 pub fn AudioEngine.reconcile_audio(
     mut eng: AudioEngine,
     session_id: u32,
@@ -1075,6 +1304,9 @@ pub fn AudioEngine.reconcile_audio(
     for i in 0..confirmed_keys.len() {
         if confirmed_keys[i].session_id == session_id {
             let _ = eng.reconcile_ledger.confirm_if_predicted(confirmed_keys[i])
+            for layer in 1..MAX_AUDIO_LAYERS {
+                let _ = eng.reconcile_ledger.confirm_if_predicted(layered_occurrence_key(confirmed_keys[i], layer))
+            }
         }
     }
     eng.cancel_scratch.clear()
