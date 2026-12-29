@@ -1,0 +1,871 @@
+// Isolated build, smoke-verified atomic multi-file reload, and compiled execution
+// for executable Blood `ProjectGame` workspaces (`myaku.project.apply`, `myaku.project.run`,
+// and compiled `myaku.gameplay.verify`).
+namespace myaku_mcp
+
+priv const MAX_PROJECT_EDIT_FILES: u64 = 64
+priv const MIN_PROJECT_BUILD_TIMEOUT_NS: u64 = 60_000_000_000
+priv const MIN_PROJECT_RUN_TIMEOUT_NS: u64 = 30_000_000_000
+priv const PROJECT_RUNNER_REL: str = ".myaku/bin/project-runner"
+priv const PROJECT_RUNNER_HASH_REL: str = ".myaku/bin/project-runner.hash"
+priv const MAX_RUNNER_OUTPUT_BYTES: u64 = 4_000
+
+/// Strict allowlist passed to every `blood build` and compiled project subprocess.
+/// Everything else (AWS_*, OPENAI_*, ANTHROPIC_*, GITHUB_*, MYAKU_*, etc.) is stripped.
+priv const CLEAN_ENV_ALLOWLIST: [str; 7] = [
+    "PATH"
+    "HOME"
+    "TMPDIR"
+    "BLOOD_DB"
+    "BLOOD_CC"
+    "BLOOD_CPU"
+    "LC_ALL"
+]
+
+priv const READ_ALLOWLIST_ENV_SCRIPT: str =
+    r#"for k in PATH HOME TMPDIR BLOOD_DB BLOOD_CC BLOOD_CPU LC_ALL; do eval "set -- \"\${$k+x}\" \"\$$k\""; if [ "$1" = x ]; then printf '%s=%s\0' "$k" "$2"; fi; done"#
+
+priv struct StagedProjectFile {
+    rel: codemode.JailedPath
+    abs: str
+    content: str
+}
+
+priv struct ProjectFileBackup {
+    rel: str
+    abs: str
+    previous: Option<Vec<u8>>
+    new_bytes: Vec<u8>
+}
+
+priv struct ProjectBuildResult {
+    ok: bool
+    summary: str
+    audit: Vec<str>
+}
+
+priv struct ProjectExecOutcome {
+    ok: bool
+    report: Option<author.ProjectRunReport>
+    summary: str
+    audit: Vec<str>
+}
+
+/// Filters raw `KEY=VALUE` entries down to `CLEAN_ENV_ALLOWLIST`, rejecting duplicates,
+/// missing `=`, empty keys, and NUL bytes.
+priv fn clean_env_from_entries(entries: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = []
+    for entry in entries {
+        if entry.is_empty() || entry.contains("\x00") { continue }
+        let eq = entry.find("=") catch { NotFound => continue }
+        if eq == 0 { continue }
+        let key: view str = entry[..eq]
+        if !has_name(CLEAN_ENV_ALLOWLIST, key) { continue }
+        if seen.insert(key.to_owned()) { out.push(entry.clone()) }
+    }
+    out
+}
+
+/// Reads only `CLEAN_ENV_ALLOWLIST` from the host process without requiring `std.sys.Env`
+/// on the engine bridge layers. Fails closed to an empty environment on any error so ambient
+/// credentials can never leak into a build or compiled game binary.
+priv fn clean_project_env() -> Vec<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", READ_ALLOWLIST_ENV_SCRIPT.clone()]
+    cmd.timeout_ns = 5_000_000_000
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return [] }
+    if out.timed_out || !(out.status is .Code { code: 0 }) { return [] }
+    clean_env_from_entries(out.stdout.split("\x00"))
+}
+
+priv fn project_dir_for_rel(root_canon: str, rel_proj: str) -> Option<str> needs { std.sys.Fs } {
+    if rel_proj.is_empty() || rel_proj == "." { return .None }
+    let (_, abs) = (try canonicalize_within_root(root_canon, rel_proj)).ok()?
+    if file_exists(std.path.join(abs, "package.blood")) { .Some(abs) } else { .None }
+}
+
+priv fn active_project_dir(st: EngineState) -> str needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let root_canon = canonical_root(st.config.workspace_root) catch { e => fail path_error(e) }
+    if file_exists(std.path.join(root_canon, "package.blood")) { return root_canon }
+    if !st.source.path.is_empty() {
+        if project_dir_for_rel(root_canon, project_root(st.source.path)) is .Some(dir) { return dir }
+    }
+    if st.config.default_scene is .Some(scene) {
+        if project_dir_for_rel(root_canon, project_root(scene)) is .Some(dir) { return dir }
+    }
+    fail op_error("project_invalid", "no Blood project (package.blood) found at workspace root or active scene project")
+}
+
+/// Returns the active project directory only when `game.json` declares `entry_module` and both
+/// `package.blood` and the resolved entry module exist without symlinks.
+priv fn active_compiled_project_dir(st: EngineState) -> Option<str> needs { std.sys.Fs } {
+    let root_canon = (try canonical_root(st.config.workspace_root)).ok()?
+    let candidates: Vec<str> = []
+    if !st.source.path.is_empty() {
+        let rel = project_root(st.source.path)
+        if !rel.is_empty() && rel != "." {
+            if project_dir_for_rel(root_canon, rel) is .Some(dir) { candidates.push(dir) }
+        }
+    }
+    if file_exists(std.path.join(root_canon, "package.blood")) && !candidates.contains(root_canon) {
+        candidates.push(root_canon.clone())
+    }
+    for dir in candidates {
+        let manifest_path = std.path.join(dir, "game.json")
+        if !file_exists(manifest_path) { continue }
+        if (try refuse_links(dir, ["game.json"])).is_err() { continue }
+        let .Ok(raw) = try read_text_file(manifest_path, 262_144) else { continue }
+        let .Ok(manifest) = try core.GameManifest.parse(raw) else { continue }
+        if !manifest.has_entry_module() { continue }
+        let entry = manifest.entry_module.clone()
+        if !core.is_project_entry_module(entry) { continue }
+        if (try refuse_links(dir, ["package.blood"])).is_err() { continue }
+        if (try refuse_links(dir, entry.split("/"))).is_err() { continue }
+        if file_exists(std.path.join(dir, "package.blood")) && file_exists(std.path.join(dir, entry)) {
+            return .Some(dir.clone())
+        }
+    }
+    .None
+}
+
+priv fn collect_src_blood_files(project_dir: str) -> Vec<str> needs { std.sys.Fs } fails { codemode.BridgeError } {
+    refuse_links(project_dir, ["src"]) catch { e => fail path_error(e) }
+    let src_abs = std.path.join(project_dir, "src")
+    let src_stat = std.sys.Fs.lstat(src_abs) catch { _ => fail op_error("project_invalid", "project is missing src/ directory") }
+    if src_stat.kind != .Dir { fail op_error("project_invalid", "src/ must be a regular directory") }
+    let out: Vec<str> = []
+    let pending: Vec<str> = ["src"]
+    while (try pending.pop()) is .Ok(rel_dir) {
+        let abs_dir = std.path.join(project_dir, rel_dir)
+        let _ = real_dir_id(abs_dir) catch { e => fail path_error(e) }
+        let entries = std.sys.Fs.list(abs_dir) catch { e => fail path_error(artifact_io(e)) }
+        for entry in entries {
+            let rel = "$rel_dir/${entry.name}"
+            let abs = std.path.join(project_dir, rel)
+            let info = std.sys.Fs.lstat(abs) catch { e => fail path_error(artifact_io(e)) }
+            match info.kind {
+                .Dir => {
+                    if !entry.name.starts_with(".") { pending.push(rel.clone()) }
+                }
+                .File => {
+                    if entry.name.ends_with(".blood") { out.push(rel.clone()) }
+                }
+                _ => fail op_error("invalid_path", "symlink or special file refused at '$rel'")
+            }
+        }
+    }
+    out
+}
+
+/// Deterministic FNV-1a over sorted `package.blood`, optional `workspace.blood`, and all `src/**/*.blood`
+/// paths and raw bytes.
+priv fn compute_project_build_hash(project_dir: str) -> u64 needs { std.sys.Fs } fails { codemode.BridgeError } {
+    refuse_links(project_dir, ["package.blood"]) catch { e => fail path_error(e) }
+    if !file_exists(std.path.join(project_dir, "package.blood")) {
+        fail op_error("project_invalid", "project is missing package.blood")
+    }
+    let paths: Vec<str> = ["package.blood"]
+    let ws_path = std.path.join(project_dir, "workspace.blood")
+    refuse_links(project_dir, ["workspace.blood"]) catch { e => fail path_error(e) }
+    if file_exists(ws_path) { paths.push("workspace.blood") }
+    for rel in collect_src_blood_files(project_dir)? { paths.push(rel.clone()) }
+    paths.sort_by { a, b => a.cmp(b) }
+    let h = core.FNV1A_OFFSET_BASIS
+    h = core.fnv1a_u64(h, paths.len())
+    for rel in paths {
+        let abs = std.path.join(project_dir, rel)
+        let bytes = read_file(abs, MAX_MODULE_BYTES) catch { e => fail path_error(e) }
+        h = core.fnv1a_u64(h, rel.len())
+        h = core.fnv1a_str(h, rel)
+        h = core.fnv1a_u8(h, 0)
+        h = core.fnv1a_u64(h, bytes.len())
+        h = core.fnv1a_bytes(h, bytes)
+        h = core.fnv1a_u8(h, 255)
+    }
+    h
+}
+
+priv fn build_project_runner(project_dir: str, out_bin: str, timeout_ns: u64, env: [str]) -> ProjectBuildResult
+    needs { std.sys.Fs, std.sys.Process } {
+    let locked = file_exists(std.path.join(project_dir, "package.lock"))
+    let cmd = std.sys.command("blood")
+    cmd.args = if locked {
+        ["build", "--frozen", ".", "-o", out_bin.clone()]
+    } else {
+        ["build", ".", "-o", out_bin.clone()]
+    }
+    cmd.cwd = project_dir.clone()
+    cmd.env = .Some(env.to_vec())
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = std.num.max(timeout_ns, MIN_PROJECT_BUILD_TIMEOUT_NS)
+    let mode = if locked { "--frozen" } else { "unlocked" }
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => {
+            let msg = io_detail(e)
+            return ProjectBuildResult {
+                ok: false, summary: "blood build failed to launch: $msg"
+                audit: ["[Observed] build ($mode): failed to launch: $msg"]
+            }
+        }
+    }
+    if out.timed_out {
+        return ProjectBuildResult {
+            ok: false, summary: "blood build timed out"
+            audit: ["[Observed] build ($mode): timed out after ${cmd.timeout_ns / 1_000_000_000}s"]
+        }
+    }
+    if !(out.status is .Code { code: 0 }) {
+        let raw = if out.stderr.is_empty() { out.stdout } else { out.stderr }
+        let detail = codemode.sanitize_untrusted_field("", raw, MAX_RUNNER_OUTPUT_BYTES)
+        return ProjectBuildResult {
+            ok: false, summary: "blood build failed (${out.status})"
+            audit: ["[Observed] build ($mode): exited ${out.status}: $detail"]
+        }
+    }
+    let built_ok = (try std.sys.Fs.lstat(out_bin)) is .Ok(st) && st.kind == .File
+    if !built_ok {
+        return ProjectBuildResult {
+            ok: false, summary: "blood build exited 0 without creating output binary"
+            audit: ["[Observed] build ($mode): output binary missing at $out_bin"]
+        }
+    }
+    ProjectBuildResult {
+        ok: true, summary: "isolated build succeeded ($mode, clean env: ${env.len()} vars)"
+        audit: ["[Observed] build ($mode): exited 0 in ${out.elapsed_ms}ms with ${env.len()} allowlisted env vars"]
+    }
+}
+
+priv fn ensure_project_binary(st: EngineState, project_dir: str, env: [str]) -> (str, u64, Vec<str>)
+    needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
+    let hash = compute_project_build_hash(project_dir)?
+    refuse_links(project_dir, PROJECT_RUNNER_REL.split("/")) catch { e => fail path_error(e) }
+    refuse_links(project_dir, PROJECT_RUNNER_HASH_REL.split("/")) catch { e => fail path_error(e) }
+    let bin_dir = make_real_dirs(project_dir, [".myaku", "bin"]) catch { e => fail path_error(e) }
+    let bin_path = std.path.join(bin_dir, "project-runner")
+    let hash_path = std.path.join(bin_dir, "project-runner.hash")
+    if file_exists(bin_path) && file_exists(hash_path) {
+        let info = std.sys.Fs.lstat(bin_path) catch { e => fail path_error(artifact_io(e)) }
+        let stored = (try read_text_file(hash_path, 128)).ok()
+        if info.kind == .File && stored is .Some(text) && text.trim_view() == "$hash" {
+            return (bin_path, hash, ["[Structural] cache: reused compiled project-runner for build_hash $hash"])
+        }
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(bin_path)
+    let tmp_bin = std.path.join(bin_dir, ".project-runner-$pid-$nonce.tmp")
+    errdefer { let _ = try std.sys.Fs.remove(tmp_bin) }
+    let build = build_project_runner(project_dir, tmp_bin, st.options.command_timeout_ns, env)
+    if !build.ok {
+        fail op_error("project_build_failed", "${build.summary}: ${std.text.join(build.audit, "; ")}")
+    }
+    let _ = real_dir_id(bin_dir) catch { e => fail path_error(e) }
+    std.sys.Fs.rename(tmp_bin, bin_path) catch { e => fail path_error(artifact_io(e)) }
+    write_anchored(hash_path, "$hash") catch { e => fail path_error(e) }
+    (bin_path, hash, build.audit)
+}
+
+priv fn list_project_scenarios(bin_path: str, project_dir: str, timeout_ns: u64, env: [str]) -> Vec<str>
+    needs { std.sys.Process } fails { codemode.BridgeError } {
+    let cmd = std.sys.command(bin_path)
+    cmd.args = ["--list-scenarios", "--json"]
+    cmd.cwd = project_dir.clone()
+    cmd.env = .Some(env.to_vec())
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = std.num.max(timeout_ns, MIN_PROJECT_RUN_TIMEOUT_NS)
+    let out = std.sys.Process.run_status(cmd) catch { e => fail op_error("project_run_failed", "cannot list scenarios: ${io_detail(e)}") }
+    if out.timed_out { fail op_error("project_run_failed", "listing scenarios timed out") }
+    if !(out.status is .Code { code: 0 }) {
+        let raw = if out.stderr.is_empty() { out.stdout } else { out.stderr }
+        fail op_error("project_run_failed", "listing scenarios failed: ${codemode.sanitize_untrusted_field("", raw, MAX_RUNNER_OUTPUT_BYTES)}")
+    }
+    let specs = std.json.decode<Vec<author.ProjectScenarioSpec>>(out.stdout.trim()) catch {
+        e => fail op_error("project_run_failed", "invalid scenario list JSON: $e")
+    }
+    [s.name.clone() for s in specs]
+}
+
+priv fn execute_project_binary(
+    bin_path: str
+    project_dir: str
+    scenario: Option<str>
+    scenario_file: Option<str>
+    dump_path: Option<str>
+    timeout_ns: u64
+    env: [str]
+) -> ProjectExecOutcome needs { std.sys.Process } {
+    let cmd = std.sys.command(bin_path)
+    let args: Vec<str> = []
+    if scenario_file is .Some(path) {
+        args.push("--scenario-file")
+        args.push(path.clone())
+    } else if scenario is .Some(name) {
+        args.push("--scenario")
+        args.push(name.clone())
+    }
+    if dump_path is .Some(path) {
+        args.push("--dump-snapshots")
+        args.push(path.clone())
+    }
+    args.push("--json")
+    cmd.args = args
+    cmd.cwd = project_dir.clone()
+    cmd.env = .Some(env.to_vec())
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = std.num.max(timeout_ns, MIN_PROJECT_RUN_TIMEOUT_NS)
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => {
+            let msg = io_detail(e)
+            return ProjectExecOutcome {
+                ok: false, report: .None, summary: "project runner failed to launch: $msg"
+                audit: ["[Observed] run: failed to launch: $msg"]
+            }
+        }
+    }
+    if out.timed_out {
+        return ProjectExecOutcome {
+            ok: false, report: .None, summary: "project runner timed out"
+            audit: ["[Observed] run: timed out after ${cmd.timeout_ns / 1_000_000_000}s"]
+        }
+    }
+    let decoded = try std.json.decode<author.ProjectRunReport>(out.stdout.trim())
+    let .Ok(report) = decoded else {
+        let raw = if out.stderr.is_empty() { out.stdout } else { out.stderr }
+        let detail = codemode.sanitize_untrusted_field("", raw, MAX_RUNNER_OUTPUT_BYTES)
+        return ProjectExecOutcome {
+            ok: false, report: .None, summary: "project runner returned invalid report JSON (exit ${out.status})"
+            audit: ["[Observed] run: exit ${out.status}, invalid JSON: $detail"]
+        }
+    }
+    let exited_ok = out.status is .Code { code: 0 }
+    let ok = exited_ok && report.passed && report.checkpoint_matched
+    let audit: Vec<str> = [
+        "[Observed] run: scenario=${report.scenario} exit=${out.status} passed=${report.passed} checkpoint_matched=${report.checkpoint_matched} state_hash=${report.state_hash} events=${report.events_count} elapsed=${out.elapsed_ms}ms"
+    ]
+    if report.error is .Some(detail) {
+        audit.push("[Observed] run error: ${codemode.sanitize_untrusted_field("", detail, MAX_RUNNER_OUTPUT_BYTES)}")
+    }
+    let summary = if ok {
+        "scenario '${report.scenario}' passed at tick ${report.ticks} (state_hash=${report.state_hash})"
+    } else if report.error is .Some(detail) {
+        "scenario '${report.scenario}' failed: ${codemode.sanitize_untrusted_field("", detail, 300)}"
+    } else if !report.checkpoint_matched {
+        "scenario '${report.scenario}' failed checkpoint replay verification"
+    } else {
+        "scenario '${report.scenario}' exited ${out.status} with passed=${report.passed}"
+    }
+    ProjectExecOutcome { ok, report: .Some(report), summary, audit }
+}
+
+priv fn scenario_kind_slug(kind: author.ProjectScenarioKind) -> str {
+    match kind {
+        .Win => "win"
+        .ExpectedLoss => "expected_loss"
+        .Interruption => "interruption"
+        .Menu => "menu"
+        .SaveRestore => "save_restore"
+        .Smoke => "smoke"
+    }
+}
+
+priv fn optional_u64_value(v: Option<u64>) -> codemode.CodeValue {
+    match v {
+        .Some(n) => codemode.unsigned_value(n)
+        .None => .Null
+    }
+}
+
+priv fn parse_staged_project_files(root_canon: str, opts: codemode.CodeValue) -> Vec<StagedProjectFile>
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let .Some(.Array(items)) = opts.get_field("files") else {
+        fail op_error("project_invalid", "files must be an array of 1 to $MAX_PROJECT_EDIT_FILES { path, content } entries")
+    }
+    if items.is_empty() || items.len() > MAX_PROJECT_EDIT_FILES {
+        fail op_error("project_invalid", "files must contain 1 to $MAX_PROJECT_EDIT_FILES entries")
+    }
+    let out: Vec<StagedProjectFile> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        let .Object(pairs) = item else { fail op_error("project_invalid", "files[$i] must be an object with path and content") }
+        for pair in pairs {
+            if pair.0 != "path" && pair.0 != "content" {
+                fail op_error("project_invalid", "files[$i] contains unsupported key ${quoted(pair.0)}")
+            }
+        }
+        let .Some(raw_path) = item.get_str("path") else { fail op_error("project_invalid", "files[$i].path must be a string") }
+        let .Some(content) = item.get_str("content") else { fail op_error("project_invalid", "files[$i].content must be a string") }
+        if content.len() > MAX_MODULE_BYTES {
+            fail op_error("project_invalid", "files[$i].content exceeds $MAX_MODULE_BYTES bytes")
+        }
+        let rel = codemode.JailedPath.parse_project_edit_target(raw_path) catch {
+            e => fail op_error("invalid_path", "${quoted(raw_path)}: $e")
+        }
+        for prior in out {
+            if codemode.paths_collide_lexical(prior.rel.as_str(), rel.as_str()) {
+                fail op_error("project_invalid", "duplicate or colliding path ${quoted(raw_path)}")
+            }
+        }
+        refuse_links(root_canon, rel.segments()) catch { e => fail path_error(e) }
+        let abs = walk_within(root_canon, rel.segments(), raw_path) catch { e => fail path_error(e) }
+        let _ = codemode.validate_canonical_project_edit(root_canon, abs) catch {
+            e => fail op_error("invalid_path", "${quoted(raw_path)}: resolves outside allowed project edit targets ($e)")
+        }
+        if rel.extension() == .Some("json") {
+            let (label, checks) = author.validate_project_json_asset(rel.as_str().to_owned(), content)
+            for check in checks {
+                if check.status == .Fail {
+                    fail op_error("project_invalid", "${rel.as_str()} ($label): ${check.detail}")
+                }
+            }
+        }
+        out.push(StagedProjectFile { rel, abs, content: content.clone() })
+    }
+    out
+}
+
+priv fn project_apply_reply(
+    applied: bool
+    committed: bool
+    rolled_back: bool
+    generation: u64
+    revision: u64
+    files_written: [str]
+    build_ok: bool
+    smoke_passed: bool
+    scenario: str
+    state_hash: u64
+    build_hash: u64
+    events_count: u64
+    checkpoint_matched: bool
+    summary: str
+    audit: [str]
+) -> codemode.BridgeReply {
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("applied", .Bool(applied))
+            ("committed", .Bool(committed))
+            ("rolled_back", .Bool(rolled_back))
+            ("generation", codemode.unsigned_value(generation))
+            ("revision", codemode.unsigned_value(revision))
+            ("files_written", text_list(files_written))
+            ("build_ok", .Bool(build_ok))
+            ("smoke_passed", .Bool(smoke_passed))
+            ("scenario", text(scenario))
+            ("state_hash", hash_string(state_hash))
+            ("build_hash", hash_string(build_hash))
+            ("events_count", codemode.unsigned_value(events_count))
+            ("checkpoint_matched", .Bool(checkpoint_matched))
+            ("summary", text(summary))
+            ("audit", text_list(audit))
+            ("evidence_level", text("Observed"))
+        ])
+        mutated: committed
+    }
+}
+
+priv fn write_staged_project_file(stage: str, file: StagedProjectFile) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let segs = file.rel.segments()
+    if segs.len() > 1 {
+        let parents = [segs[i].clone() for i in 0..segs.len() - 1]
+        let _ = make_real_dirs(stage, parents) catch { e => fail path_error(e) }
+    }
+    let staged_abs = std.path.join(stage, file.rel.as_str().to_owned())
+    write_anchored(staged_abs, file.content) catch { e => fail path_error(e) }
+}
+
+priv fn publish_staged_binary(root_canon: str, staged_bin: str, build_hash: u64) -> Option<Vec<u8>>
+    needs { std.sys.Fs } fails { ArtifactError } {
+    refuse_links(root_canon, PROJECT_RUNNER_REL.split("/"))?
+    refuse_links(root_canon, PROJECT_RUNNER_HASH_REL.split("/"))?
+    let bin_dir = make_real_dirs(root_canon, [".myaku", "bin"])?
+    let bin_path = std.path.join(bin_dir, "project-runner")
+    let hash_path = std.path.join(bin_dir, "project-runner.hash")
+    let prev_hash: Option<Vec<u8>> = if file_exists(hash_path) { .Some(read_file(hash_path, 128)?) } else { .None }
+    let (pid, nonce) = std.sys.Fs.temp_seed(bin_path)
+    let tmp_bin = std.path.join(bin_dir, ".project-runner-$pid-$nonce.tmp")
+    errdefer { let _ = try std.sys.Fs.remove(tmp_bin) }
+    let _ = std.sys.Fs.copy_file(staged_bin, tmp_bin) catch { e => fail artifact_io(e) }
+    let _ = real_dir_id(bin_dir)?
+    std.sys.Fs.rename(tmp_bin, bin_path) catch { e => fail artifact_io(e) }
+    write_anchored(hash_path, "$build_hash")?
+    prev_hash
+}
+
+priv fn undo_project_commit(st: EngineState, backups: [ProjectFileBackup], written: u64, cause: str)
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let problems: Vec<str> = []
+    let i = written
+    while i > 0 {
+        i -= 1
+        let b = backups[i]
+        if (try restore_file(st, b.abs, b.previous)) is .Err(e) {
+            problems.push("${b.rel}: ${path_error(e).message}")
+        }
+    }
+    if problems.is_empty() { return }
+    let error = restore_failed("project commit rollback failed: ${std.text.join(problems, "; ")}")
+    error.causal_trace = .Some(codemode.obj([("cause", text(cause)), ("disk", text_list(problems))]).to_json())
+    fail error
+}
+
+priv fn project_apply(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply
+    needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
+    let opts = arg_opts(args, 0, ["files", "scenario", "dry_run", "base_revision"], "project_invalid")?
+    let dry_run = opt_bool(opts, "dry_run", false, "project_invalid")?
+    if !dry_run { require_writes(st)? }
+    if !is_missing(opts, "base_revision") {
+        let expected = opt_u64(opts, "base_revision", st.revision, 0, 9_007_199_254_740_991, "project_invalid")?
+        if expected != st.revision {
+            fail op_error("revision_conflict", "expected revision $expected, found ${st.revision}")
+        }
+    }
+    let scenario_opt = opt_str(opts, "scenario", "project_invalid")?
+    if scenario_opt is .Some(name) && name.trim_view().is_empty() {
+        fail op_error("project_invalid", "scenario must not be empty")
+    }
+    let root_canon = canonical_root(st.config.workspace_root) catch { e => fail path_error(e) }
+    if !file_exists(std.path.join(root_canon, "package.blood")) {
+        fail op_error("project_invalid", "workspace root is missing package.blood")
+    }
+    let files = parse_staged_project_files(root_canon, opts)?
+    let stage = open_stage(st, root_canon) catch { e => fail path_error(e) }
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+
+    stage_workspace(root_canon, stage) catch { e => fail path_error(e) }
+    for file in files { write_staged_project_file(stage, file)? }
+    let build_hash = compute_project_build_hash(stage)?
+    let audit: Vec<str> = [
+        "[Structural] stage: staged ${files.len()} file(s) outside workspace (build_hash=$build_hash)"
+    ]
+    let env = clean_project_env()
+    let staged_bin_dir = make_real_dirs(stage, [".myaku", "bin"]) catch { e => fail path_error(e) }
+    let staged_bin = std.path.join(staged_bin_dir, "project-runner")
+    let build = build_project_runner(stage, staged_bin, st.options.command_timeout_ns, env)
+    for line in build.audit { audit.push(line.clone()) }
+    if !build.ok {
+        audit.push("[Observed] rollback: live workspace untouched after build failure")
+        return project_apply_reply(
+            false, false, true, st.generation, st.revision, []
+            false, false, scenario_opt ?? "", 0, build_hash, 0, false
+            build.summary, audit
+        )
+    }
+    let exec = execute_project_binary(staged_bin, stage, scenario_opt, .None, .None, st.options.command_timeout_ns, env)
+    for line in exec.audit { audit.push(line.clone()) }
+    let scenario_name = if exec.report is .Some(r) { r.scenario.clone() } else { scenario_opt ?? "" }
+    let state_hash = if exec.report is .Some(r) { r.state_hash } else { 0 }
+    let events_count = if exec.report is .Some(r) { r.events_count } else { 0 }
+    let checkpoint_matched = if exec.report is .Some(r) { r.checkpoint_matched } else { false }
+    if !exec.ok {
+        audit.push("[Observed] rollback: live workspace untouched after smoke failure")
+        return project_apply_reply(
+            false, false, true, st.generation, st.revision, []
+            true, false, scenario_name, state_hash, build_hash, events_count, checkpoint_matched
+            exec.summary, audit
+        )
+    }
+    if dry_run {
+        audit.push("[Structural] dry_run: verified in stage; live workspace untouched")
+        return project_apply_reply(
+            false, false, true, st.generation, st.revision, []
+            true, true, scenario_name, state_hash, build_hash, events_count, checkpoint_matched
+            "dry run passed for ${files.len()} file(s); workspace unchanged", audit
+        )
+    }
+
+    // Back up original bytes of every target before mutating the live workspace.
+    let backups: Vec<ProjectFileBackup> = []
+    for file in files {
+        refuse_links(root_canon, file.rel.segments()) catch { e => fail path_error(e) }
+        let prev: Option<Vec<u8>> = if file_exists(file.abs) {
+            .Some(read_file(file.abs, MAX_MODULE_BYTES) catch { e => fail path_error(e) })
+        } else {
+            .None
+        }
+        backups.push(ProjectFileBackup {
+            rel: file.rel.as_str().to_owned(), abs: file.abs.clone()
+            previous: prev, new_bytes: std.bytes.of_str(file.content)
+        })
+    }
+    let written: u64 = 0
+    let write_res: Result<(), ArtifactError> = try {
+        for b in backups {
+            ensure_parent(st, b.abs)?
+            write_anchored(b.abs, b.new_bytes)?
+            written += 1
+        }
+    }
+    if write_res is .Err(e) {
+        let msg = path_error(e).message
+        undo_project_commit(st, backups, written, msg)?
+        fail path_error(e)
+    }
+    let hash_path = std.path.join(root_canon, PROJECT_RUNNER_HASH_REL)
+    let prev_hash_bytes = publish_staged_binary(root_canon, staged_bin, build_hash) catch {
+        e => {
+            let msg = path_error(e).message
+            undo_project_commit(st, backups, written, msg)?
+            fail path_error(e)
+        }
+    }
+    let files_written: Vec<str> = []
+    for b in backups {
+        st.writes.push(DiskWrite {
+            seq: st.next_write, path: b.abs.clone(), previous: b.previous.clone()
+            written_hash: std.hash.fnv1a(b.new_bytes)
+        })
+        st.next_write += 1
+        files_written.push(b.rel.clone())
+    }
+    st.writes.push(DiskWrite {
+        seq: st.next_write, path: hash_path, previous: prev_hash_bytes
+        written_hash: std.hash.fnv1a("$build_hash")
+    })
+    st.next_write += 1
+    st.generation += 1
+    st.revision += 1
+    audit.push("[Observed] commit: atomically wrote ${files_written.len()} file(s) and updated cached project-runner (generation=${st.generation})")
+    project_apply_reply(
+        true, true, false, st.generation, st.revision, files_written
+        true, true, scenario_name, state_hash, build_hash, events_count, checkpoint_matched
+        "committed ${files_written.len()} file(s) as generation ${st.generation} (${exec.summary})", audit
+    )
+}
+
+priv fn project_run(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply
+    needs { std.sys.Fs, std.sys.Process, ArtifactAccess } fails { codemode.BridgeError } {
+    let opts = arg_opts(args, 0, ["scenario", "scenario_file", "list", "dump_snapshots"], "project_invalid")?
+    let list_only = opt_bool(opts, "list", false, "project_invalid")?
+    let dump_snapshots = opt_bool(opts, "dump_snapshots", false, "project_invalid")?
+    let scenario_opt = opt_str(opts, "scenario", "project_invalid")?
+    let scenario_file_opt = opt_str(opts, "scenario_file", "project_invalid")?
+    if scenario_opt.is_some() && scenario_file_opt.is_some() {
+        fail op_error("project_invalid", "pass scenario or scenario_file, not both")
+    }
+    if list_only && dump_snapshots {
+        fail op_error("project_invalid", "dump_snapshots requires executing a scenario")
+    }
+    let project_dir = active_project_dir(st)?
+    let scenario_file_abs: Option<str> = .None
+    if scenario_file_opt is .Some(raw) {
+        let (_, abs) = canonicalize_within_root(project_dir, raw) catch { e => fail path_error(e) }
+        if !file_exists(abs) { fail op_error("project_invalid", "scenario_file ${quoted(raw)} does not exist") }
+        scenario_file_abs = .Some(abs)
+    }
+    let env = clean_project_env()
+    let (bin_path, build_hash, _) = ensure_project_binary(st, project_dir, env)?
+    let scenarios = list_project_scenarios(bin_path, project_dir, st.options.command_timeout_ns, env)?
+    if list_only {
+        return reply_of(codemode.obj([
+            ("passed", .Bool(true))
+            ("project_name", text(""))
+            ("dimension", text(""))
+            ("scenario", text(""))
+            ("kind", text("list"))
+            ("ticks", codemode.unsigned_value(0))
+            ("first_win_tick", .Null)
+            ("first_loss_tick", .Null)
+            ("paused_ticks", codemode.unsigned_value(0))
+            ("menu_opened", .Bool(false))
+            ("checkpoint_tick", codemode.unsigned_value(0))
+            ("checkpoint_matched", .Bool(false))
+            ("state_hash", hash_string(0))
+            ("build_hash", hash_string(build_hash))
+            ("events_count", codemode.unsigned_value(0))
+            ("matched_events", codemode.unsigned_value(0))
+            ("event_names", text_list([]))
+            ("scenarios", text_list(scenarios))
+            ("evidence_level", text("Observed"))
+        ]))
+    }
+    let snap_stage: Option<str> = .None
+    let dump_path: Option<str> = .None
+    if dump_snapshots {
+        let s = open_stage(st, project_dir) catch { e => fail path_error(e) }
+        dump_path = .Some(std.path.join(s, "snapshots.json"))
+        snap_stage = .Some(s)
+    }
+    defer {
+        if snap_stage is .Some(s) { let _ = try std.sys.Fs.remove_tree(s) }
+    }
+    let exec = execute_project_binary(bin_path, project_dir, scenario_opt, scenario_file_abs, dump_path, st.options.command_timeout_ns, env)
+    let .Some(report) = exec.report else {
+        fail op_error("project_run_failed", "${exec.summary}: ${std.text.join(exec.audit, "; ")}")
+    }
+    let artifacts: Vec<codemode.ArtifactRef> = []
+    if dump_path is .Some(p) && file_exists(p) {
+        let snap_text = read_text_file(p, MAX_ARTIFACT_BYTES) catch { e => fail path_error(e) }
+        let stored = ArtifactAccess.store_text("project-snapshots", "json", "application/json", "Presentation snapshots for ${report.scenario}", snap_text) catch {
+            e => fail artifact_failed(e)
+        }
+        artifacts.push(artifact_ref(stored))
+    }
+    let passed = exec.ok && report.passed && report.checkpoint_matched
+    codemode.BridgeReply {
+        value: codemode.obj([
+            ("passed", .Bool(passed))
+            ("project_name", text(report.project_name))
+            ("dimension", text(report.dimension.slug()))
+            ("scenario", text(report.scenario))
+            ("kind", text(scenario_kind_slug(report.kind)))
+            ("ticks", codemode.unsigned_value(report.ticks))
+            ("first_win_tick", optional_u64_value(report.first_win_tick))
+            ("first_loss_tick", optional_u64_value(report.first_loss_tick))
+            ("paused_ticks", codemode.unsigned_value(report.paused_ticks))
+            ("menu_opened", .Bool(report.menu_opened))
+            ("checkpoint_tick", codemode.unsigned_value(report.checkpoint_tick))
+            ("checkpoint_matched", .Bool(report.checkpoint_matched))
+            ("state_hash", hash_string(report.state_hash))
+            ("build_hash", hash_string(build_hash))
+            ("events_count", codemode.unsigned_value(report.events_count))
+            ("matched_events", codemode.unsigned_value(report.matched_events))
+            ("event_names", text_list(report.event_names))
+            ("scenarios", text_list(scenarios))
+            ("evidence_level", text("Observed"))
+        ])
+        artifacts
+    }
+}
+
+priv fn run_compiled_project_verify(st: EngineState, project_dir: str, scenario: Option<str>, scenario_json: Option<str>) -> codemode.BridgeReply
+    needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
+    let env = clean_project_env()
+    let (bin_path, build_hash, _) = ensure_project_binary(st, project_dir, env)?
+    let temp_stage: Option<str> = .None
+    let scenario_file: Option<str> = .None
+    if scenario_json is .Some(raw_json) {
+        let s = open_stage(st, project_dir) catch { e => fail path_error(e) }
+        let file = std.path.join(s, "scenario.json")
+        write_anchored(file, raw_json) catch { e => fail path_error(e) }
+        scenario_file = .Some(file)
+        temp_stage = .Some(s)
+    }
+    defer {
+        if temp_stage is .Some(s) { let _ = try std.sys.Fs.remove_tree(s) }
+    }
+    let exec = execute_project_binary(bin_path, project_dir, scenario, scenario_file, .None, st.options.command_timeout_ns, env)
+    let .Some(report) = exec.report else {
+        fail op_error("project_run_failed", "${exec.summary}: ${std.text.join(exec.audit, "; ")}")
+    }
+    if !exec.ok || !report.passed || !report.checkpoint_matched {
+        fail op_error("project_run_failed", exec.summary)
+    }
+    reply_of(codemode.obj([
+        ("ticks", codemode.unsigned_value(report.ticks))
+        ("matched", codemode.unsigned_value(report.matched_events))
+        ("first_win", codemode.unsigned_value(report.first_win_tick ?? 0))
+        ("checkpoint", codemode.unsigned_value(report.checkpoint_tick))
+        ("state_hash", hash_string(report.state_hash))
+        ("build_hash", hash_string(build_hash))
+        ("compiled_runner", .Bool(true))
+        ("evidence_level", text("Observed"))
+    ]))
+}
+
+priv fn project_op_dispatch(mut st: EngineState, op: str, args: codemode.CodeValue) -> Option<codemode.BridgeReply>
+    needs { std.sys.Fs, std.sys.Process, ArtifactAccess } fails { codemode.BridgeError } {
+    match op {
+        "myaku.project.apply" => {
+            let level = catalog_evidence(st, op)?
+            let reply = project_apply(mut st, args) catch { e => fail explained(st, op, e) }
+            reply.evidence_level = level
+            .Some(move reply)
+        }
+        "myaku.project.run" => {
+            let level = catalog_evidence(st, op)?
+            let reply = project_run(st, args) catch { e => fail explained(st, op, e) }
+            reply.evidence_level = level
+            .Some(move reply)
+        }
+        "myaku.gameplay.verify" => {
+            let level = catalog_evidence(st, op)?
+            ensure_default_scene(mut st) catch { e => fail explained(st, op, e) }
+            let reply = verify_kit_or_project(st, args) catch { e => fail explained(st, op, e) }
+            reply.evidence_level = level
+            .Some(move reply)
+        }
+        _ => .None
+    }
+}
+
+/// Engine host layer exposing `VfxGridPort` and isolated compiled `ProjectGame` ops.
+pub layer MyakuProjectVfxEngineHost(session: view EngineSession): codemode.EngineBridge
+    needs { std.sys.Fs, std.sys.Process, RenderPort, ArtifactAccess, VfxGridPort } {
+    fn invoke(op: str, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+        let r = session.state.with_mutex { mut st =>
+            provide { NoStudio } {
+                try {
+                    match project_op_dispatch(mut st, op, args)? {
+                        .Some(reply) => move reply
+                        .None => engine_invoke(mut st, op, args)?
+                    }
+                }
+            }
+        }
+        r?
+    }
+    fn checkpoint() -> codemode.CheckpointHandle fails { codemode.BridgeError } {
+        session.state.with_mutex { mut st =>
+            try_default_scene(mut st)
+            take_checkpoint(mut st)
+        }
+    }
+    fn restore(handle: codemode.CheckpointHandle) -> u64 fails { codemode.BridgeError } {
+        let r = session.state.with_mutex { mut st => try restore_checkpoint(mut st, handle) }
+        r?
+    }
+    fn state_hash() -> u64 fails { codemode.BridgeError } { session.state.with_mutex { mut st => engine_hash(st) } }
+    fn revision() -> u64 {
+        session.state.with_mutex { mut st =>
+            try_default_scene(mut st)
+            st.revision
+        }
+    }
+    fn reload_blood(req: codemode.BloodReloadRequest) -> codemode.BloodReloadReply fails { codemode.BridgeError } {
+        let r = session.state.with_mutex { mut st => try reload_module(mut st, req) }
+        r?
+    }
+}
+
+/// Headless engine host layer supporting isolated compiled `ProjectGame` ops with `NoStudio, NoVfxGrid`.
+pub layer MyakuProjectEngineHost(session: view EngineSession): codemode.EngineBridge
+    needs { std.sys.Fs, std.sys.Process, RenderPort, ArtifactAccess } {
+    fn invoke(op: str, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+        let r = session.state.with_mutex { mut st =>
+            provide { NoStudio, NoVfxGrid } {
+                try {
+                    match project_op_dispatch(mut st, op, args)? {
+                        .Some(reply) => move reply
+                        .None => engine_invoke(mut st, op, args)?
+                    }
+                }
+            }
+        }
+        r?
+    }
+    fn checkpoint() -> codemode.CheckpointHandle fails { codemode.BridgeError } {
+        session.state.with_mutex { mut st =>
+            try_default_scene(mut st)
+            take_checkpoint(mut st)
+        }
+    }
+    fn restore(handle: codemode.CheckpointHandle) -> u64 fails { codemode.BridgeError } {
+        let r = session.state.with_mutex { mut st => try restore_checkpoint(mut st, handle) }
+        r?
+    }
+    fn state_hash() -> u64 fails { codemode.BridgeError } { session.state.with_mutex { mut st => engine_hash(st) } }
+    fn revision() -> u64 {
+        session.state.with_mutex { mut st =>
+            try_default_scene(mut st)
+            st.revision
+        }
+    }
+    fn reload_blood(req: codemode.BloodReloadRequest) -> codemode.BloodReloadReply fails { codemode.BridgeError } {
+        let r = session.state.with_mutex { mut st => try reload_module(mut st, req) }
+        r?
+    }
+}
