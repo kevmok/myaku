@@ -1,0 +1,211 @@
+// Headless rig checks share the same joint mapping and contact inference.
+namespace lab_app
+
+priv const MOTION_SUBJECT: core.EntityId = core.EntityId { slot: 1, gen: 0 }
+
+priv fn command_rig(path: str, clips: bool) -> draw.ImportedRig needs { std.sys.Fs } fails { LabError } {
+    let bytes = read_binary(path)?
+    draw.import_glb_rig(bytes, 0, clips) catch { e => fail LabError { detail: "$path could not be imported ($e)" } }
+}
+
+priv fn skeletal_clip(rig: draw.ImportedRig, name: Option<str>) -> Option<u64> {
+    for i in 0..rig.clips.len() {
+        let c = rig.clips[i]
+        if name is .Some(wanted) && c.name != wanted { continue }
+        if c.duration_s > 0.0 && (!c.channels.is_empty() || !c.ancestor_channels.is_empty()) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mapped_legs(map: myaku_motion.BipedJointMap) -> Vec<observe.LegChain> {
+    let out: Vec<observe.LegChain> = []
+    for chain in [map.left_leg, map.right_leg] {
+        out.push(observe.LegChain { foot_id: out.len().to_u8(), hip: chain.root, knee: chain.mid, foot: chain.tip })
+    }
+    out
+}
+
+priv fn mapping_check(subject: str, map: myaku_motion.BipedJointMap) -> core.EvidenceCheck {
+    let missing = [bone.label() for bone in map.missing_bones]
+    let detail = if map.mapping_valid {
+        "hips=${map.pelvis}, feet=${map.left_leg.tip},${map.right_leg.tip}"
+    } else if missing.is_empty() { "hip, knee and foot must be descendants in order" }
+    else { "incomplete hip or leg chains, missing slots: ${std.text.join(missing, ", ")}" }
+    structural(map.mapping_valid, subject, detail)
+}
+
+/// A glTF channel carries no foot intent. Infer it once, before any injected displacement.
+priv fn infer_contacts(skel: myaku_motion.Skeleton, mut clip: myaku_motion.AnimClip, map: myaku_motion.BipedJointMap)
+    fails { LabError } {
+    if clip.duration_s * studio.PLAYBACK_HZ > observe.MAX_LEDGER_TICKS.to_f32() {
+        fail LabError { detail: "clip exceeds the motion ledger limit" }
+    }
+    clip.markers = observe.synthesize_foot_markers_from_clip(skel, clip, mapped_legs(map), observe.FootMarkerSynthConfig {})
+}
+
+@derive(std.Json)
+priv struct MotionCheck {
+    level: str
+    status: str
+    subject: str
+    detail: str
+}
+
+@derive(std.Json)
+priv struct RetargetReview {
+    source: str
+    target: str
+    clip: str
+    passed: bool
+    ledger_samples: u64
+    checks: Vec<MotionCheck>
+}
+
+priv fn review_retarget(o: CommandOptions, mut checks: Vec<core.EvidenceCheck>) -> (str, u64)
+    needs { std.sys.Fs } fails { LabError } {
+    let source = command_rig(o.source, true)?
+    let target = command_rig(o.target, false)?
+    let from = myaku_motion.BipedJointMap.from_skeleton(source.skeleton)
+    let to = myaku_motion.BipedJointMap.from_skeleton(target.skeleton)
+    checks.push(mapping_check("retarget.source", from))
+    checks.push(mapping_check("retarget.target", to))
+    let i = skeletal_clip(source, o.clip) ?? fail LabError { detail: "no playable skeletal clip matching '${o.clip ?? "first"}'" }
+    let name = source.clips[i].name.clone()
+    if !from.mapping_valid || !to.mapping_valid { return (name, 0) }
+    infer_contacts(source.skeleton, mut source.clips[i], from)?
+    let clip = source.clips[i]
+    let rate = if o.ticks is .Some(n) { n.to_f32() / clip.duration_s } else { studio.PLAYBACK_HZ }
+    if !(rate > 0.0 && rate <= 1000.0) {
+        fail LabError { detail: "tick count must give a sample rate above zero and at most 1000 Hz" }
+    }
+    checks.push(structural(true, "retarget.clip", "$name at ${observe.format_fixed3(rate)} Hz"))
+    checks.push(observed(!clip.markers.is_empty(), "retarget.contacts", "${clip.markers.len()} inferred foot markers"))
+    if clip.markers.is_empty() { return (name, 0) }
+    let result = observe.retarget_clip_with_ledger(source.skeleton, clip, target.skeleton,
+        observe.RetargetConfig { entity: MOTION_SUBJECT, sample_rate_hz: rate }) catch {
+        e => fail LabError { detail: "cannot bake '$name' ($e)" }
+    }
+    for c in result.report.checks { checks.push(c.clone()) }
+    checks.push(observed(result.report.plant_intervals > 0, "retarget.coverage",
+        "${result.report.plant_intervals} planted intervals, ${result.ledger.len()} samples, leg scale ${observe.format_fixed3(result.report.scale)}"))
+    (name, result.ledger.len())
+}
+
+priv fn cmd_retarget(o: CommandOptions) -> (str, bool) needs { std.sys.Fs } {
+    let checks: Vec<core.EvidenceCheck> = []
+    let (clip, ledger_samples) = review_retarget(o, mut checks) catch { e => {
+        checks.push(structural(false, "retarget.input", e.detail))
+        (o.clip.clone() ?? "", 0u64)
+    } }
+    let passed = observe.checks_pass(checks)
+    if o.json_output {
+        let report = RetargetReview {
+            source: o.source.clone(), target: o.target.clone(), clip, passed, ledger_samples
+            checks: [MotionCheck { level: c.level.label(), status: c.status.label(), subject: c.subject.clone(), detail: c.detail.clone() } for c in checks]
+        }
+        return ("${std.json.encode(report)}\n", passed)
+    }
+    (lab.format_checks_report("myaku retarget ${o.source} -> ${o.target}", checks), passed)
+}
+
+priv fn gait_ledger(skel: myaku_motion.Skeleton, map: myaku_motion.BipedJointMap, ticks: u64,
+    mut ankles: Vec<math.Vec3>) -> myaku_motion.MotionLedger {
+    let controller = myaku_motion.GaitController.new(skel, map, myaku_motion.GaitStyle {}, 1)
+    let pose = myaku_motion.LocalPose.from_skeleton(skel)
+    let palette = myaku_motion.JointPalette.from_skeleton(skel)
+    let ledger = myaku_motion.MotionLedger.new(ticks + 1)
+    let flat = myaku_motion.FootGroundSample { hit: true }
+    let dt = 1.0 / studio.PLAYBACK_HZ
+    let velocity = math.Vec3.Z.scale(studio.GaitAudition {}.speed_mps)
+    let step = velocity.scale(dt)
+    let legs = mapped_legs(map)
+    let previous_pivot = [2u8, 2u8]
+    for tick in 0..=ticks {
+        let root = step.scale(tick.to_f32())
+        let report = controller.step(skel, root, math.Quat.IDENTITY, velocity, flat, flat, dt, mut pose)
+        myaku_motion.compute_palette(skel, pose, math.Mat4.from_translation(root), mut palette)
+        let feet: Vec<myaku_motion.FootState> = []
+        for leg in legs {
+            let at = palette.joint_position(leg.foot.to_u64())
+            // Track continuous ankle motion for jump checks. Slip is measured at the active
+            // sole pivot, including the actual IK error. A heel-to-toe handoff starts a new plant.
+            ankles.push(at)
+            let id = leg.foot_id.to_u64()
+            let rocker = if id == 0 { report.rocker_l } else { report.rocker_r }
+            let contact = at.add(rocker.contact_world.sub(rocker.ankle_world))
+            feet.push(myaku_motion.FootState {
+                foot_id: leg.foot_id, joint_index: leg.foot, world_pos: contact, speed: 0.0
+                planted: rocker.planted && previous_pivot[id] == rocker.pivot
+            })
+            previous_pivot[id] = rocker.pivot
+        }
+        ledger.record(myaku_motion.LedgerRecord {
+            tick, dt_s: dt, entity: MOTION_SUBJECT, clip_index: 0, phase: controller.phase.phase
+            outgoing_clip_index: 0, blend_weight: 1.0, target_root_vel: velocity, active_hit_windows: []
+            root_pos: root, root_displacement: if tick == 0 { math.Vec3.ZERO } else { step }, feet: move feet
+        })
+    }
+    ledger
+}
+
+priv fn temporal_model(o: CommandOptions, ticks: u64) -> (str, bool) needs { std.sys.Fs } fails { LabError } {
+    let rig = command_rig(o.model, true)?
+    let map = myaku_motion.BipedJointMap.from_skeleton(rig.skeleton)
+    let check = mapping_check("temporal.rig", map)
+    if !map.mapping_valid { return (observe.format_checks([check]), false) }
+    let label = "procedural gait"
+    let ankles: Vec<math.Vec3> = []
+    let source = if skeletal_clip(rig, .None) is .Some(i) {
+        infer_contacts(rig.skeleton, mut rig.clips[i], map)?
+        let clip = rig.clips[i]
+        label = clip.name.clone()
+        let cycles = std.f32.ceil(ticks.to_f32() / (studio.PLAYBACK_HZ * clip.duration_s))
+        if !(cycles <= observe.MAX_LEDGER_TICKS.to_f32()) { fail LabError { detail: "clip is too short to sample" } }
+        observe.record_clip_ledger(rig.skeleton, clip, observe.ClipPlayback {
+            entity: MOTION_SUBJECT, pelvis_joint: map.pelvis, cycles: cycles.to_u32()
+        }) catch { e => fail LabError { detail: "cannot sample ${o.model} ($e)" } }
+    } else { gait_ledger(rig.skeleton, map, ticks, mut ankles) }
+    let temporal = observe.TemporalAnalyzer.new(observe.TemporalThresholds { osc_min_speed: lab.BAKE_RIPPLE_MPS })
+    let ledger = myaku_motion.MotionLedger.new(ticks + 1)
+    let samples: Vec<observe.TrajectorySample> = []
+    let events: Vec<observe.DigestEvent> = []
+    let stance = [0u64, 0u64]
+    let down = [false, false]
+    for tick in 0..=ticks {
+        if tick >= source.len() { break }
+        let .Some(row) = source.get_recent(source.len() - 1 - tick) else { break }
+        let shift = if o.inject_slip { math.Vec3.X.scale(lab.CHARACTER_SKATE_MPS * tick.to_f32() * row.dt_s) } else { math.Vec3.ZERO }
+        row.root_pos = row.root_pos.add(shift)
+        let at = row.root_pos
+        let _ = temporal.observe(observe.TrackedSample.new("root", tick, row.dt_s, at.x, at.y, at.z, 1.0, true))
+        samples.push(observe.TrajectorySample { tick, pos: at })
+        for f in mut row.feet {
+            let foot = f.foot_id.to_u64()
+            f.world_pos = f.world_pos.add(shift)
+            let pos = if ankles.is_empty() { f.world_pos } else { ankles[tick * 2 + foot].add(shift) }
+            let _ = temporal.observe(observe.TrackedSample.new("foot-$foot", tick, row.dt_s, pos.x, pos.y, pos.z, 1.0, true))
+            if f.planted { stance[foot] += 1 }
+            if down[foot] != f.planted {
+                events.push(observe.DigestEvent { tick, reason: if f.planted { .Contact } else { .Lift } })
+                down[foot] = f.planted
+            }
+        }
+        ledger.record(move row)
+    }
+    let checks: Vec<core.EvidenceCheck> = [check]
+    for c in temporal.checks() { checks.push(c.clone()) }
+    let slips = observe.analyze_motion_ledger_slip(ledger, FOOT_SLIP_LIMIT_M)
+    for f in slips { checks.push(f.check()) }
+    checks.push(observed(slips.is_empty(), "temporal.foot-slip", "${slips.len()} findings"))
+    checks.push(observed(ledger.len() == ticks + 1 && stance[0] > 0 && stance[1] > 0, "temporal.coverage",
+        "${ledger.len()} samples, planted-foot samples left=${stance[0]} right=${stance[1]}"))
+    let text = "myaku temporal ${o.model}, $label, $ticks ticks at 60 Hz\n"
+    text.push(temporal.format())
+    if o.digest {
+        let digest = observe.compress_trajectory3("root", samples, events, DIGEST_MAX_ERROR_M) catch { e => fail observe_fail("trajectory digest", e) }
+        checks.push(digest_check(digest, samples, events))
+        text.push(digest.format())
+    }
+    text.push(observe.format_checks(checks))
+    (text, observe.checks_pass(checks))
+}
