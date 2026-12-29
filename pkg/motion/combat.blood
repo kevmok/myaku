@@ -659,3 +659,427 @@ pub fn HitstopState.state_hash(h: HitstopState) -> u64 {
     }
     out
 }
+
+@derive(Copy, Eq, Show)
+pub enum TimingError {
+    /// A full charge takes at least one tick, and `min_hold_ticks` cannot exceed it.
+    InvalidChargeTicks
+    /// `Pow` needs a finite exponent above zero.
+    InvalidChargeCurve
+    /// Up to 8 tiers, strictly increasing within `(0, 1]`.
+    InvalidChargeTiers
+    /// `min_deflect_ticks` cannot exceed `deflect_window_ticks`.
+    InvalidDeflectWindow
+}
+
+/// Maps held time in `0..1` to charge in `0..1`. Every curve starts at 0, ends at 1, and never
+/// falls in between.
+@derive(Copy, Eq, Show)
+pub enum ChargeCurve {
+    Linear
+    /// Quadratic: slow start.
+    EaseIn
+    /// Quadratic: slow finish.
+    EaseOut
+    Smoothstep
+    /// `t^exponent`. Above 1 starts slowly, below 1 starts fast.
+    Pow { exponent: f32 }
+}
+
+/// Charge at held time `t`. Out-of-range and non-finite times and results clamp into `0..1`.
+@budget(max_heap_allocs: 0)
+pub fn ChargeCurve.evaluate(curve: ChargeCurve, t: f32) -> f32 {
+    let u = clamp01(t)
+    if u == 0.0 || u == 1.0 {
+        return u
+    }
+    // Rounding once, from f64, keeps the flat ends of the curves from dipping by a bit.
+    let x = u.to_f64()
+    let y = match curve {
+        .Linear => x
+        .EaseIn => x * x
+        .EaseOut => x * (2.0 - x)
+        .Smoothstep => x * x * (3.0 - 2.0 * x)
+        .Pow { exponent } => std.f64.pow(x, exponent.to_f64())
+    }
+    clamp01(y.to_f32())
+}
+
+/// Hold-to-charge timing. Durations are whole simulation ticks, and a button counts as held for one
+/// tick on the tick it goes down.
+@derive(Copy, Eq)
+pub struct ChargeConfig {
+    /// Letting go sooner than this cancels instead of releasing.
+    pub min_hold_ticks: u32 = 0
+    /// Held ticks that reach a ratio of 1.
+    pub full_charge_ticks: u32
+    /// Held ticks past full that overcharge. `0` never overcharges and holds at 1 indefinitely.
+    pub overcharge_ticks: u32 = 0
+    /// Releases on the tick it overcharges. Otherwise the charge stays held, and its release is
+    /// marked `overcharged`.
+    pub auto_release_on_overcharge: bool = false
+    pub curve: ChargeCurve = .Linear
+    /// Curved ratios at which tiers 1, 2, ... are reached. Only the first `tier_count` are used.
+    pub tiers: [f32; 8] = [0.0; 8]
+    pub tier_count: u8 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChargeEvent {
+    Started
+    /// Tiers count from 1. `ratio` is the curved ratio this tick, at or above the tier's threshold.
+    TierReached { tier: u8, ratio: f32 }
+    Released { hold_ticks: u32, raw_ratio: f32, curved_ratio: f32, tier: u8, overcharged: bool }
+    /// Cancelled, or let go before `min_hold_ticks`.
+    Cancelled { hold_ticks: u32 }
+}
+
+@derive(Copy, Eq)
+priv enum ChargeEnding {
+    None
+    Release
+    Cancel
+}
+
+/// One hold-to-charge button.
+@derive(Copy, Eq)
+pub struct ChargeState {
+    priv config: ChargeConfig
+    priv charging: bool
+    priv hold_ticks: u32
+    priv reached: u8
+    /// How the charge ended while frozen, reported on the first tick after.
+    priv ending: ChargeEnding
+    /// The button is still down from a charge that is over, so it must come up before the next.
+    priv spent: bool
+}
+
+/// Most events one `step` can append: an ending, a new start, 8 tiers, and an automatic release.
+pub const ChargeState.MAX_STEP_EVENTS: u64 = 11
+
+pub fn ChargeState.new(config: ChargeConfig) -> ChargeState fails { TimingError } {
+    if config.full_charge_ticks == 0 || config.min_hold_ticks > config.full_charge_ticks {
+        fail .InvalidChargeTicks
+    }
+    if config.curve is .Pow { exponent } && !(exponent > 0.0 && exponent.is_finite()) {
+        fail .InvalidChargeCurve
+    }
+    if config.tier_count > 8 {
+        fail .InvalidChargeTiers
+    }
+    let last: f32 = 0.0
+    for i in 0..config.tier_count.to_u64() {
+        if !(config.tiers[i] > last && config.tiers[i] <= 1.0) {
+            fail .InvalidChargeTiers
+        }
+        last = config.tiers[i]
+    }
+    ChargeState { config, charging: false, hold_ticks: 0, reached: 0, ending: .None, spent: false }
+}
+
+pub fn ChargeState.is_charging(c: ChargeState) -> bool {
+    c.charging
+}
+
+/// Held time over `full_charge_ticks`, in `0..1`, or `0` when not charging.
+pub fn ChargeState.raw_ratio(c: ChargeState) -> f32 {
+    if c.hold_ticks >= c.config.full_charge_ticks {
+        1.0
+    } else {
+        c.hold_ticks.to_f32() / c.config.full_charge_ticks.to_f32()
+    }
+}
+
+/// `raw_ratio` through the configured curve.
+pub fn ChargeState.ratio(c: ChargeState) -> f32 {
+    c.config.curve.evaluate(c.raw_ratio())
+}
+
+/// Highest tier reached by this charge, or `0`.
+pub fn ChargeState.tier(c: ChargeState) -> u8 {
+    c.reached
+}
+
+priv fn ChargeState.overcharged(c: ChargeState) -> bool {
+    let over = c.config.overcharge_ticks
+    over > 0 && c.hold_ticks.to_u64() >= c.config.full_charge_ticks.to_u64() + over.to_u64()
+}
+
+priv fn ChargeState.finish(mut c: ChargeState, cancelled: bool, mut events: Vec<ChargeEvent>) {
+    let hold_ticks = c.hold_ticks
+    if cancelled || hold_ticks < c.config.min_hold_ticks {
+        events.push(.Cancelled { hold_ticks })
+    } else {
+        events.push(.Released { hold_ticks, raw_ratio: c.raw_ratio(), curved_ratio: c.ratio(), tier: c.reached, overcharged: c.overcharged() })
+    }
+    c.charging = false
+    c.hold_ticks = 0
+    c.reached = 0
+}
+
+/// One tick. `held` is the button's level. `cancel` ends the charge without a release and wins over
+/// letting go on the same tick. After a cancel or an automatic release the button must come up before
+/// it can charge again.
+///
+/// While `frozen` (hitstop) the charge stands still and nothing is reported. Letting go or cancelling
+/// is still recorded, and takes effect on the first tick after. A press that both starts and ends
+/// within a freeze never charges.
+///
+/// Events are appended in occurrence order. Reserve room in `events` for `MAX_STEP_EVENTS` more
+/// first: having to grow it breaks the zero-allocation budget, which traps.
+@budget(max_heap_allocs: 0)
+pub fn ChargeState.step(mut c: ChargeState, held: bool, cancel: bool, frozen: bool, mut events: Vec<ChargeEvent>) {
+    if c.charging && c.ending == .None {
+        c.ending = if cancel { .Cancel } else if !held { .Release } else { .None }
+    }
+    c.spent = held && (c.spent || cancel)
+    if frozen {
+        return
+    }
+    if c.ending != .None {
+        c.finish(c.ending == .Cancel, mut events)
+        c.ending = .None
+    }
+    if !held || c.spent {
+        return
+    }
+    if !c.charging {
+        c.charging = true
+        events.push(.Started)
+    }
+    if c.hold_ticks < std.u32.MAX {
+        c.hold_ticks += 1
+    }
+    let ratio = c.ratio()
+    while c.reached < c.config.tier_count && ratio >= c.config.tiers[c.reached.to_u64()] {
+        c.reached += 1
+        events.push(.TierReached { tier: c.reached, ratio })
+    }
+    if c.config.auto_release_on_overcharge && c.overcharged() {
+        c.finish(false, mut events)
+        c.spent = true
+    }
+}
+
+pub fn ChargeState.state_hash(c: ChargeState) -> u64 {
+    let cfg = c.config
+    let h = hash_u32(hash_u32(hash_u32(FNV_OFFSET_BASIS, cfg.min_hold_ticks), cfg.full_charge_ticks), cfg.overcharge_ticks)
+    h = hash_bool(h, cfg.auto_release_on_overcharge)
+    h = match cfg.curve {
+        .Linear => hash_u32(h, 0)
+        .EaseIn => hash_u32(h, 1)
+        .EaseOut => hash_u32(h, 2)
+        .Smoothstep => hash_u32(h, 3)
+        .Pow { exponent } => hash_f32(hash_u32(h, 4), exponent)
+    }
+    h = hash_u32(h, cfg.tier_count.to_u32())
+    for i in 0..cfg.tier_count.to_u64() {
+        h = hash_f32(h, cfg.tiers[i])
+    }
+    h = hash_u32(hash_u32(hash_bool(h, c.charging), c.hold_ticks), c.reached.to_u32())
+    h = hash_u32(h, match c.ending {
+        .None => 0
+        .Release => 1
+        .Cancel => 2
+    })
+    hash_bool(h, c.spent)
+}
+
+/// Guard timing. Durations are whole simulation ticks, and `0` turns a feature off.
+@derive(Copy, Eq)
+pub struct GuardConfig {
+    /// Ticks from a press, counting the press itself, that deflect.
+    pub deflect_window_ticks: u32
+    /// Shortest window repeated presses can shrink it to. At `0` they can remove it.
+    pub min_deflect_ticks: u32 = 0
+    /// Ticks each spam press takes off the window.
+    pub spam_step_ticks: u32 = 0
+    /// A press this many ticks or fewer after the one before is a spam press.
+    pub spam_window_ticks: u32 = 0
+    /// Ticks after the last spam press that restore the full window. The window never recovers while
+    /// the next press would still count as spam, however short this is.
+    pub spam_recovery_ticks: u32 = 0
+    /// Holding past the window keeps blocking. Otherwise the guard drops when the window closes.
+    pub allow_block_fallback: bool = false
+    /// Ticks after the guard goes down before it can come up again.
+    pub cooldown_ticks: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum GuardPhase {
+    Idle
+    DeflectWindow
+    Blocking
+    Cooldown
+}
+
+@derive(Copy, Eq, Show)
+pub enum GuardOutcome {
+    /// The guard is down.
+    None
+    /// `remaining_window_ticks` counts this tick, so it is 1 on the window's last tick.
+    Deflected { remaining_window_ticks: u32, spam_level: u32 }
+    Blocked
+}
+
+@derive(Copy, Eq, Show)
+pub enum GuardEvent {
+    DeflectOpened { window_ticks: u32, spam_level: u32 }
+    BlockStarted
+    Deflected { remaining_window_ticks: u32, spam_level: u32 }
+    Blocked
+    /// Let go, or the window closed without a block to fall back to.
+    GuardLowered
+    CooldownEnded
+}
+
+/// One guard button: a deflect window on the press, an optional block behind it, and a window that
+/// shrinks when the button is mashed.
+@derive(Copy, Eq)
+pub struct GuardState {
+    priv config: GuardConfig
+    priv phase: GuardPhase
+    /// Ticks left in the deflect window or the cooldown, counting this one.
+    priv phase_ticks: u32
+    priv spam_level: u32
+    /// Ticks for which another press is spam, and until the spam level clears.
+    priv spam_ticks: u32
+    priv recovery_ticks: u32
+    /// Pressed while frozen, and still held.
+    priv pressed_frozen: bool
+}
+
+/// Most events one `step` can append. Each hit resolved adds one more at most.
+pub const GuardState.MAX_STEP_EVENTS: u64 = 2
+
+pub fn GuardState.new(config: GuardConfig) -> GuardState fails { TimingError } {
+    if config.min_deflect_ticks > config.deflect_window_ticks {
+        fail .InvalidDeflectWindow
+    }
+    GuardState { config, phase: .Idle, phase_ticks: 0, spam_level: 0, spam_ticks: 0, recovery_ticks: 0, pressed_frozen: false }
+}
+
+pub fn GuardState.phase(g: GuardState) -> GuardPhase {
+    g.phase
+}
+
+/// Length of the deflect window at the current spam level.
+pub fn GuardState.effective_deflect_ticks(g: GuardState) -> u32 {
+    let cfg = g.config
+    let lost = g.spam_level.to_u64() * cfg.spam_step_ticks.to_u64()
+    if lost >= (cfg.deflect_window_ticks - cfg.min_deflect_ticks).to_u64() {
+        cfg.min_deflect_ticks
+    } else {
+        cfg.deflect_window_ticks - lost.to_u32()
+    }
+}
+
+priv fn GuardState.lower(mut g: GuardState, mut events: Vec<GuardEvent>) {
+    events.push(.GuardLowered)
+    g.phase_ticks = g.config.cooldown_ticks
+    g.phase = if g.phase_ticks > 0 { .Cooldown } else { .Idle }
+}
+
+priv fn GuardState.block(mut g: GuardState, mut events: Vec<GuardEvent>) {
+    g.phase = .Blocking
+    events.push(.BlockStarted)
+}
+
+priv fn ticked(ticks: u32) -> u32 {
+    if ticks > 0 { ticks - 1 } else { 0 }
+}
+
+/// One tick. `guard_held` is the button's level and `guard_pressed` is true on the tick it goes down.
+/// Resolve the tick's hits after this. A press while the guard is already up means the button was let
+/// go in between. A press during the cooldown cannot deflect but still counts as spam. With
+/// `allow_block_fallback`, a button held without a usable press blocks.
+///
+/// While `frozen` (hitstop) every timer stands still and nothing is reported. A press is still
+/// recorded, and takes effect on the first tick after if the button is still down.
+///
+/// Events are appended in occurrence order. Reserve room in `events` for `MAX_STEP_EVENTS` more
+/// first: having to grow it breaks the zero-allocation budget, which traps.
+@budget(max_heap_allocs: 0)
+pub fn GuardState.step(mut g: GuardState, guard_held: bool, guard_pressed: bool, frozen: bool, mut events: Vec<GuardEvent>) {
+    let pressed = guard_pressed || (g.pressed_frozen && guard_held)
+    g.pressed_frozen = frozen && pressed
+    if frozen {
+        return
+    }
+    let cfg = g.config
+
+    let spam = pressed && g.spam_ticks > 0
+    g.spam_ticks = ticked(g.spam_ticks)
+    g.recovery_ticks = ticked(g.recovery_ticks)
+    if g.recovery_ticks == 0 {
+        g.spam_level = 0
+    }
+    if spam {
+        if g.spam_level < std.u32.MAX {
+            g.spam_level += 1
+        }
+        // One tick past the spam window, so the next spam press always finds this one's level.
+        let outlast = if cfg.spam_window_ticks < std.u32.MAX { cfg.spam_window_ticks + 1 } else { std.u32.MAX }
+        g.recovery_ticks = std.num.max(cfg.spam_recovery_ticks, outlast)
+    }
+    if pressed {
+        g.spam_ticks = cfg.spam_window_ticks
+    }
+
+    g.phase_ticks = ticked(g.phase_ticks)
+    if g.phase == .Cooldown && g.phase_ticks == 0 {
+        g.phase = .Idle
+        events.push(.CooldownEnded)
+    }
+    let up = g.phase == .DeflectWindow || g.phase == .Blocking
+    let closed = g.phase == .DeflectWindow && g.phase_ticks == 0
+    if up && (pressed || !guard_held || (closed && !cfg.allow_block_fallback)) {
+        g.lower(mut events)
+    } else if closed {
+        g.block(mut events)
+    }
+    if g.phase != .Idle {
+        return
+    }
+    let window = g.effective_deflect_ticks()
+    if pressed && window > 0 {
+        g.phase = .DeflectWindow
+        g.phase_ticks = window
+        events.push(.DeflectOpened { window_ticks: window, spam_level: g.spam_level })
+    } else if cfg.allow_block_fallback && (pressed || guard_held) {
+        g.block(mut events)
+    }
+}
+
+/// What the guard does to a hit landing this tick, after `step`. Hits never use up the window, so
+/// every hit of a flurry inside it is deflected. Allocates only if `events` is full.
+pub fn GuardState.resolve_incoming_hit(mut state: GuardState, mut events: Vec<GuardEvent>) -> GuardOutcome {
+    match state.phase {
+        .DeflectWindow => {
+            let remaining_window_ticks = state.phase_ticks
+            let spam_level = state.spam_level
+            events.push(.Deflected { remaining_window_ticks, spam_level })
+            .Deflected { remaining_window_ticks, spam_level }
+        }
+        .Blocking => {
+            events.push(.Blocked)
+            .Blocked
+        }
+        .Idle | .Cooldown => .None
+    }
+}
+
+pub fn GuardState.state_hash(g: GuardState) -> u64 {
+    let cfg = g.config
+    let h = hash_u32(hash_u32(hash_u32(FNV_OFFSET_BASIS, cfg.deflect_window_ticks), cfg.min_deflect_ticks), cfg.spam_step_ticks)
+    h = hash_u32(hash_u32(h, cfg.spam_window_ticks), cfg.spam_recovery_ticks)
+    h = hash_u32(hash_bool(h, cfg.allow_block_fallback), cfg.cooldown_ticks)
+    h = hash_u32(h, match g.phase {
+        .Idle => 0
+        .DeflectWindow => 1
+        .Blocking => 2
+        .Cooldown => 3
+    })
+    h = hash_u32(hash_u32(hash_u32(h, g.phase_ticks), g.spam_level), g.spam_ticks)
+    hash_bool(hash_u32(h, g.recovery_ticks), g.pressed_frozen)
+}

@@ -89,6 +89,29 @@ priv fn extract_yaw_swing_twist(prev_q: math.Quat, cur_q: math.Quat) -> (math.Qu
     (q_yaw, d_yaw)
 }
 
+/// Thresholds for the motion signals in `CharacterStep3D` and `CharacterStep2D`. They never change
+/// how a character moves.
+@derive(Copy, Eq)
+pub struct MotionSignalConfig {
+    /// Horizontal speed in m/s below which a character has no movement direction.
+    pub min_speed: f32 = 0.01
+    /// Change of horizontal speed in m/s^2 that counts as accelerating or braking. Position
+    /// rounding alone reads as about 0.05 m/s^2 at 60 Hz 100 m from the origin, and grows with
+    /// distance and the square of the tick rate.
+    pub min_accel: f32 = 0.5
+    /// Folds last tick's realized velocity into `state_hash`. Only the acceleration signals read
+    /// it, never the simulation, and checkpoints always carry it. It is off by default so that
+    /// hashes recorded before the signals existed still match. Turn it on when gameplay branches on
+    /// acceleration or braking.
+    pub hash_history: bool = false
+}
+
+priv fn hash_signal_config(h: u64, cfg: MotionSignalConfig) -> u64 {
+    // Preserve the byte stream from before motion signals for old tapes.
+    if cfg == (MotionSignalConfig {}) { return h }
+    hash_bool(hash_f32(hash_f32(h, cfg.min_speed), cfg.min_accel), cfg.hash_history)
+}
+
 // ===========================================================================
 // 3D Kinematic Collide-and-Slide Character Controller
 // ===========================================================================
@@ -129,6 +152,7 @@ pub struct CharacterConfig3D {
     pub max_push_strength: f32 = 0.0
     pub move_model: MoveModel = .Direct
     pub traversal: TraversalConfig = TraversalConfig {}
+    pub signals: MotionSignalConfig = MotionSignalConfig {}
 }
 
 /// Install a jump derived at this world's fixed tick rate. Other movement,
@@ -181,11 +205,44 @@ pub struct CharacterInput3D {
     pub knockback: math.Vec3 = math.Vec3 {}
 }
 
+/// How the character really moved this tick, measured in world space from its committed positions.
+/// It includes platform carry, stair steps and depenetration. Subtract `last_platform_vel` for
+/// motion relative to a platform. Resizing the hull for a crouch is not motion.
+///
+/// The facing frame is the engine's: `+Z` is forward at yaw `0`, `+X` is the character's left, and
+/// positive yaw turns left. Every field is finite, and a step with an invalid `dt` reports zeros.
+@derive(Copy, Eq)
+pub struct MotionSignals3D {
+    /// Displacement over `dt`. Zero against a wall, whatever speed was asked for.
+    pub realized_velocity: math.Vec3 = math.Vec3.ZERO
+    pub realized_speed: f32 = 0.0
+    /// Speed in the XZ plane.
+    pub realized_horizontal_speed: f32 = 0.0
+    /// Unit direction of horizontal travel as `[right, forward]` of the facing yaw. Zero below
+    /// `MotionSignalConfig.min_speed`.
+    pub local_move_dir: [f32; 2] = [0.0; 2]
+    /// Rate of change of `realized_horizontal_speed` in m/s^2, negative when slowing down.
+    pub acceleration: f32 = 0.0
+    /// Rate of change of `realized_velocity`, including turns and vertical motion.
+    pub acceleration_vec: math.Vec3 = math.Vec3.ZERO
+    /// `acceleration` is beyond `MotionSignalConfig.min_accel` in either direction.
+    pub accelerating: bool = false
+    pub braking: bool = false
+    /// Shortest yaw change in `[-pi, pi]` that would face the move input, or `0` without one.
+    pub facing_error_rad: f32 = 0.0
+    /// Downward speed in m/s going into the ground on the `just_landed` tick, otherwise `0`. It is
+    /// also `0` when a mantle sets the character down.
+    pub landing_impact_speed: f32 = 0.0
+    pub just_landed: bool = false
+    pub just_left_ground: bool = false
+}
+
 /// Observed decisions for this step, outside the authoritative checkpoint.
 @derive(Copy, Eq)
 pub struct CharacterStep3D {
     pub jump: myaku_feel.JumpTrigger = .None
     pub corner_offset: math.Vec3 = math.Vec3.ZERO
+    pub signals: MotionSignals3D = MotionSignals3D {}
 }
 
 @derive(Eq)
@@ -207,6 +264,8 @@ pub struct CharacterState3D {
     pub crouch_half_height: Option<f32> = .None
     pub regrab_ticks: u32 = 0
     pub mantle: Option<Mantle3D> = .None
+    /// `MotionSignals3D.realized_velocity` of the last step. See `MotionSignalConfig.hash_history`.
+    pub last_realized_velocity: math.Vec3 = math.Vec3.ZERO
 }
 
 pub struct CharacterController3D {
@@ -283,7 +342,49 @@ pub fn CharacterController3D.state_hash(c: CharacterController3D) -> u64 {
         h = hash_mantle(h, route.phase, route.support, route.apex_y)
         h = hash_vec3(hash_vec3(hash_vec3(h, route.start), route.landing), route.normal)
     }
+    h = hash_signal_config(h, cfg.signals)
+    if cfg.signals.hash_history { h = hash_vec3(h, c.state.last_realized_velocity) }
     h
+}
+
+/// Measures the step that moved the character from `start` to its committed position, and keeps
+/// its velocity for the next step's acceleration. `fall_speed` is the downward speed the step
+/// began its sweep with.
+@budget(max_heap_allocs: 0)
+priv fn measure_motion3(mut c: CharacterController3D, start: math.Vec3, was_grounded: bool,
+    fall_speed: f32, stick: math.Vec3, dt: f32) -> MotionSignals3D {
+    let cfg = c.config.signals
+    let prev = c.state.last_realized_velocity
+    let v = finite_vec3(c.state.position.sub(start).scale(1.0 / dt))
+    c.state.last_realized_velocity = v
+    let speed = finite_or_zero((v.x * v.x + v.z * v.z).sqrt())
+    let prev_speed = finite_or_zero((prev.x * prev.x + prev.z * prev.z).sqrt())
+    let accel = finite_or_zero((speed - prev_speed) / dt)
+    let (s, k) = std.f32.sin_cos(finite_or_zero(c.state.yaw))
+    let local: [f32; 2] = [0.0; 2]
+    if speed > 0.0 && speed >= cfg.min_speed {
+        local = [(v.z * s - v.x * k) / speed, (v.x * s + v.z * k) / speed]
+    }
+    // Turning the input into the facing frame first gives the shortest angle however far the yaw
+    // has wound up. Adding zero clears a negative zero, which would flip the sign of an about-face.
+    let facing_error = if stick.x == 0.0 && stick.z == 0.0 { 0.0 } else {
+        std.f32.atan2(stick.x * k - stick.z * s + 0.0, stick.x * s + stick.z * k)
+    }
+    let landed = c.state.grounded && !was_grounded
+    MotionSignals3D {
+        realized_velocity: v
+        realized_speed: finite_or_zero(v.length())
+        realized_horizontal_speed: speed
+        local_move_dir: local
+        acceleration: accel
+        acceleration_vec: finite_vec3(v.sub(prev).scale(1.0 / dt))
+        accelerating: accel > 0.0 && accel >= cfg.min_accel
+        braking: accel < 0.0 && -accel >= cfg.min_accel
+        facing_error_rad: finite_or_zero(facing_error)
+        landing_impact_speed: if landed { std.f32.max(finite_or_zero(fall_speed), 0.0) } else { 0.0 }
+        just_landed: landed
+        just_left_ground: was_grounded && !c.state.grounded
+    }
 }
 
 /// Excludes the controller's own body layer when casting, or uses `solid_mask` directly.
@@ -382,8 +483,10 @@ pub fn CharacterController3D.step_observed(
     let hh = ctrl.active_half_height()
     let cfg = ctrl.config
     let was_grounded = ctrl.state.grounded
+    let began_grounded = was_grounded
     let prev_vel = ctrl.state.velocity
-    let pose = ctrl.state.position
+    let start = ctrl.state.position
+    let pose = start
     let yaw = ctrl.state.yaw + finite_or_zero(input.yaw)
     let yaw_rot = math.Quat.from_rotation_y(yaw)
     let mask = cfg.solid_mask
@@ -433,7 +536,7 @@ pub fn CharacterController3D.step_observed(
     if ctrl.state.mantle is .Some(route) {
         advance_mantle3(mut ctrl, mut world, pose, route, dt)
         commit3(mut ctrl, mut world, tick, yaw, yaw_rot)
-        return CharacterStep3D {}
+        return CharacterStep3D { signals: measure_motion3(mut ctrl, start, began_grounded, 0.0, stick, dt) }
     }
     // Driven movement clears jump buffering and stale platform carry.
     if drive is .Some(_) {
@@ -515,6 +618,8 @@ pub fn CharacterController3D.step_observed(
         world.note_controller_impulse(ctrl.body, kind, move_dv, math.Vec3.ZERO)
         v_cur = vel
     }
+
+    let fall_speed = -vel.y
 
     // 4. Start-solid depenetration (always excludes self; clamped to `depenetrate_max` per tick).
     if world.capsule_depenetration_excluding(pose, cfg.radius, hh, yaw_rot, mask, ctrl.body) is .Some((_, push, pn)) {
@@ -766,6 +871,7 @@ pub fn CharacterController3D.step_observed(
     ctrl.state.ground = ground
     ctrl.state.ground_normal = ground_n
     commit3(mut ctrl, mut world, tick, yaw, yaw_rot)
+    report.signals = measure_motion3(mut ctrl, start, began_grounded, fall_speed, stick, dt)
     report
 }
 
@@ -809,6 +915,7 @@ pub struct CharacterConfig2D {
     pub max_push_strength: f32 = 0.0
     pub move_model: MoveModel = .Direct
     pub traversal: TraversalConfig = TraversalConfig {}
+    pub signals: MotionSignalConfig = MotionSignalConfig {}
 }
 
 pub fn CharacterConfig2D.with_jump(config: CharacterConfig2D, jump: myaku_feel.DerivedJumpKinematics) -> CharacterConfig2D {
@@ -854,10 +961,34 @@ pub struct CharacterInput2D {
     pub knockback: math.Vec2 = math.Vec2 {}
 }
 
+/// How the character really moved this tick, measured in world space from its committed positions.
+/// It includes platform carry, stair steps and corner correction. Resizing the hull for a crouch is
+/// not motion. Every field is finite, and a step with an invalid `dt` reports zeros.
+@derive(Copy, Eq)
+pub struct MotionSignals2D {
+    /// Displacement over `dt`. Zero against a wall, whatever speed was asked for.
+    pub realized_vx: f32 = 0.0
+    pub realized_vy: f32 = 0.0
+    pub realized_speed: f32 = 0.0
+    /// `1` moving toward `+X`, `-1` toward `-X`, and `0` below `MotionSignalConfig.min_speed`. The 2D
+    /// controller has no facing, so multiply by the sprite's own facing sign for forward and back.
+    pub local_move_x: f32 = 0.0
+    /// Rate of change of `realized_vx` in m/s^2, so slowing down while moving toward `-X` is positive.
+    pub acceleration_x: f32 = 0.0
+    /// `realized_vx` lost magnitude at `MotionSignalConfig.min_accel` or faster.
+    pub braking: bool = false
+    /// Downward speed in m/s going into the ground on the `just_landed` tick, otherwise `0`. It is
+    /// also `0` when a mantle sets the character down.
+    pub landing_impact_speed: f32 = 0.0
+    pub just_landed: bool = false
+    pub just_left_ground: bool = false
+}
+
 @derive(Copy, Eq)
 pub struct CharacterStep2D {
     pub jump: myaku_feel.JumpTrigger = .None
     pub corner_dx: f32 = 0.0
+    pub signals: MotionSignals2D = MotionSignals2D {}
 }
 
 @derive(Copy, Eq)
@@ -879,6 +1010,8 @@ pub struct CharacterState2D {
     pub crouch_half_height: Option<f32> = .None
     pub regrab_ticks: u32 = 0
     pub mantle: Option<Mantle2D> = .None
+    /// `MotionSignals2D.realized_vx` of the last step. See `MotionSignalConfig.hash_history`.
+    pub last_realized_vx: f32 = 0.0
 }
 
 pub struct CharacterController2D {
@@ -943,7 +1076,33 @@ pub fn CharacterController2D.state_hash(c: CharacterController2D) -> u64 {
         h = hash_f32(hash_f32(h, route.start.x), route.start.y)
         h = hash_f32(hash_f32(h, route.landing.x), route.landing.y)
     }
+    h = hash_signal_config(h, cfg.signals)
+    if cfg.signals.hash_history { h = hash_f32(h, c.state.last_realized_vx) }
     h
+}
+
+/// The 2D counterpart of `measure_motion3`.
+@budget(max_heap_allocs: 0)
+priv fn measure_motion2(mut c: CharacterController2D, start_x: f32, start_y: f32, was_grounded: bool,
+    fall_speed: f32, dt: f32) -> MotionSignals2D {
+    let cfg = c.config.signals
+    let prev = c.state.last_realized_vx
+    let vx = finite_or_zero((c.state.x - start_x) / dt)
+    let vy = finite_or_zero((c.state.y - start_y) / dt)
+    c.state.last_realized_vx = vx
+    let slowing = finite_or_zero((prev.abs() - vx.abs()) / dt)
+    let landed = c.state.grounded && !was_grounded
+    MotionSignals2D {
+        realized_vx: vx
+        realized_vy: vy
+        realized_speed: finite_or_zero((vx * vx + vy * vy).sqrt())
+        local_move_x: if vx == 0.0 || vx.abs() < cfg.min_speed { 0.0 } else if vx > 0.0 { 1.0 } else { -1.0 }
+        acceleration_x: finite_or_zero((vx - prev) / dt)
+        braking: slowing > 0.0 && slowing >= cfg.min_accel
+        landing_impact_speed: if landed { std.f32.max(finite_or_zero(fall_speed), 0.0) } else { 0.0 }
+        just_landed: landed
+        just_left_ground: was_grounded && !c.state.grounded
+    }
 }
 
 @budget(max_heap_allocs: 0)
@@ -973,10 +1132,13 @@ pub fn CharacterController2D.step_observed(
     let skin = std.f32.max(cfg.skin, 0.001)
     let mask = cfg.solid_mask
     let was_grounded = ctrl.state.grounded
+    let began_grounded = was_grounded
     let prev_vx = ctrl.state.vx
     let prev_vy = ctrl.state.vy
-    let px = ctrl.state.x
-    let py = ctrl.state.y
+    let start_x = ctrl.state.x
+    let start_y = ctrl.state.y
+    let px = start_x
+    let py = start_y
     let tick = world.tick()
 
     // 1. Moving platform swept velocity + orbital rotation carry.
@@ -1019,7 +1181,7 @@ pub fn CharacterController2D.step_observed(
     if ctrl.state.mantle is .Some(route) {
         advance_mantle2(mut ctrl, mut world, pos, route, dt)
         commit2(mut ctrl, mut world, tick)
-        return CharacterStep2D {}
+        return CharacterStep2D { signals: measure_motion2(mut ctrl, start_x, start_y, began_grounded, 0.0, dt) }
     }
     // Driven movement clears jump buffering and stale platform carry.
     if drive is .Some(_) {
@@ -1112,6 +1274,7 @@ pub fn CharacterController2D.step_observed(
         cvx = vx
         cvy = vy
     }
+    let fall_speed = -vy
 
     // 3. Swept collide-and-slide (up to 4 deduplicated planes, OVERCLIP, 2-plane corner stop,
     //    opt-in dynamic body push, always excluding self).
@@ -1344,6 +1507,7 @@ pub fn CharacterController2D.step_observed(
     ctrl.state.grounded = grounded
     ctrl.state.ground = ground
     commit2(mut ctrl, mut world, tick)
+    report.signals = measure_motion2(mut ctrl, start_x, start_y, began_grounded, fall_speed, dt)
     report
 }
 
