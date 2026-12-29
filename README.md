@@ -46,7 +46,7 @@ Build a playable game, edit it in Studio, and use the same input recording to ch
 - **Tune movement.** [Jump forgiveness, impact feedback and camera rigs](docs/animation-and-feel.md) work alongside `pkg/anim2` sprite animation, 3D retargeting, layered motion and active ragdolls. Joint limits, stick input and nested focus have new regression checks.
 - **Shape the world.** Try [13 interactive labs](docs/worlds.md) with fracture, debris, grapples, vehicles and procedural terrain. Ten rendering styles, weather, trails and slash effects share the renderer with the shipping player.
 - **Play and verify.** [Lantern Crypt and Outpost](docs/playable-showcases.md) exercise co-op, dialogue, saves, spatial audio and accessible menus. Inspect AI decisions, test generated routes and replay network failures.
-- **Author through MCP.** [Three tools](#code-mode-mcp) expose 73 built-in operations. Generate props, change a palette or try an effect, then [cook the scene](docs/stylized-procgen.md) into an `.mpak` for the standalone player.
+- **Author through MCP.** [Three tools](#code-mode-mcp) expose **116 built-in operations** across 2D/3D authoring, compiled project execution (`myaku.project.{apply,run}`), unified VFX Studio + `AuditionTake`, declarative audio (`myaku.audio.*`), declarative UI (`myaku.ui.*`), 2D parity (`myaku.scene2d.*`), QA playtest/feel, and CLI engine bridges (`motion`, `ai`, `pcg`, `destruct`, `assets.receipt`). Generate assets, tune parameters, verify deterministically, and pack into a manifest-verified `.mpak` for the standalone player.
 
 See the [release roadmap](docs/roadmap.md) for the engineering details, stabilization work and cross-platform launch plan.
 
@@ -157,15 +157,24 @@ myaku-studio --scene ~/.myaku/starter/scenes/cozy_iso3d.json
 
 <a id="code-mode-mcp"></a>
 
-## Code Mode MCP with three tools and 73 built-in operations
+## Code Mode MCP with three tools and 116 built-in operations
 
 The three tools also expose enabled local extensions under `myaku.ext.<id>.*`.
 
 | Tool | Purpose |
 |---|---|
-| `search` | Find `myaku.*` operations by keyword, synonym, or namespace (`scene`, `level`, `gameplay`, `sim`, `physics`, `nav`, `observe`, `render`, `procgen`, `vfx`, `net`, `ui`, `assets`, `studio`, `ext`). |
+| `search` | Find `myaku.*` operations by keyword, synonym, or namespace (`scene`, `scene2d`, `level`, `gameplay`, `sim`, `physics`, `nav`, `observe`, `render`, `procgen`, `vfx`, `audio`, `ui`, `assets`, `net`, `studio`, `qa.playtest`, `qa.feel`, `project`, `motion`, `ai`, `pcg`, `destruct`, `ext`). |
 | `describe` | Read exact parameter types, concrete return shapes, error recovery hints, and Lua 5.1 examples before running code. |
 | `execute` | Run sandboxed Lua 5.1 inside a bit-exact rollback transaction (dry-run by default), or transactionally verify &amp; reload a compiled Blood module (`language: "blood"`). |
+
+### AI-First Authoring &amp; Verification Loops (`116` Built-In Ops)
+
+- **One Executable Game (`myaku.project.{apply,run}`):** Apply validated project edits with atomic rollback and run compiled custom 2D/3D games headlessly with identical state hashes across MCP `project.run`, `myaku play --headless`, and `--strict-pak` shipped `myaku-player`.
+- **Unified VFX Studio &amp; `AuditionTake` (`myaku.vfx.*`, `myaku.studio.vfx`):** 15 VFX ops (`recipes`, `describe`, `validate`, `play`, `remove`, `preview`, `scrub`, `emit`, `patch`, `inspect`, `audit`, `sweep`, `contact_sheet`, `compare_ab`, `save`) sharing unified shader ABI + Fresnel cel-rim, `vfx_order`, procedural masks/LUTs, and 1-render orthographic Metal contact sheets (`myaku vfx fmt|check|audit`).
+- **Declarative Audio (`myaku.audio.*`):** Inspect cues (`audio.cues`), emit validated `AudioBankDoc` JSON (`audio.emit`), bounce 48 kHz stereo PCM WAVs (`audio.render_wav`), and audit LUFS / true peak / clicks / DC offset / beat sync (`audio.audit`, or `myaku audio cues|render-wav|audit`).
+- **Declarative UI (`myaku.ui.*`):** Emit validated `UiDocument` JSON (`ui.emit`), rasterize scaled locale previews (`ui.preview`), and audit contrast, focus order, Steam Deck targets, and pseudo-localization across scales (`ui.audit_doc`, or `myaku ui preview|example|audit --doc|--preset`).
+- **2D Authoring Parity (`myaku.scene2d.*` &amp; 2D `scene.{spawn,place_on}`):** Full 2D entity spawn/place-on (`scene2d.spawn`, `scene2d.place_on`, plus 2D fallback on `scene.{spawn,place_on}`), Dual-Grid &amp; Tiled `.tmj` editing (`scene2d.tilemap_edit`), trigger-to-door links (`scene2d.trigger_link`), 2D Radiance Cascades light docs (`scene2d.light_edit`), and compiled `Anim2Doc` validation (`scene2d.anim2_doc`).
+- **Engine Bridges &amp; Provenance (`motion`, `ai`, `pcg`, `destruct`, `assets.receipt`):** Skeletal retargeting &amp; foot-slip audits (`motion.{retarget,temporal}`), Lantern Crypt counterfactual AI explanations (`ai.{why,audit}`), dungeon softlock/clearance verification (`pcg.verify`), watertight fracture baking (`destruct.{bake,watertight}`), and deterministic BLAKE3 provenance receipts (`assets.receipt`, or `myaku receipt create|verify`).
 
 See [Stylized procedural scenes](docs/stylized-procgen.md) for a Lua sweep, a Metal contact sheet, and a shipping player build from the same scene.
 

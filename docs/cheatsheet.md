@@ -1,7 +1,7 @@
 # Myaku (脈) Developer Cheatsheet — v0.3.2
 
 > **100% Pure Blood (`0.0.25`) · SDL3 GPU (Metal on Apple Silicon) · MIT License · 0% Royalties · Zero Telemetry**
-> Seven playable starters · 11 showcase scenes · 13 interactive lab worlds · 73 built-in Code Mode operations · bit-exact rollback (`post_hash == pre_hash`) · isolated `myaku-player`
+> Seven playable starters · 11 showcase scenes · 13 interactive lab worlds · 116 built-in Code Mode operations · bit-exact rollback (`post_hash == pre_hash`) · isolated `myaku-player`
 
 ---
 
@@ -61,6 +61,8 @@ For the [v0.3.2 showcases](playable-showcases.md) use the lab binary from this c
 | **Nav Why** | `myaku nav why [--3d] [--lock-door] [--agent-size N]` | Explains path or exact blocking obstacle + clearance |
 | **Patch / Diff** | `myaku patch crate '{"mass":2}' --dry-run\|--save` · `myaku compare` | Checked edit, A/B replay diff, `--verify-checkpoint` |
 | **Look & FLIP** | `myaku look compare A.png B.png` · `myaku ui audit --locale fr` | Luminance, RMSE, CPU LDR-FLIP (`flip.*`), WCAG/focus audit |
+| **Audio & UI Docs** | `myaku audio cues\|render-wav\|audit` · `myaku ui preview\|example\|audit --preset arcane_sanctum` | Declarative `AudioBankDoc` PCM WAV synthesis/QA and `UiDocument` multi-scale Steam Deck audit |
+| **VFX & Receipts** | `myaku vfx fmt\|check\|audit --dir prefabs/vfx` · `myaku receipt create\|verify` | Unified VFX library validation and deterministic BLAKE3 `AssetReceipt` provenance |
 | **Record** | `myaku record courtyard3d --out clip.mp4 --ticks 120` | Synced BT.709 H.264 + 48 kHz AAC (`--still T` for PNG) |
 | **Export Web** | `tools/export_web.sh [--scene PATH]` · `tools/export_web3d.sh` | Zero-import `wasm32` (`~232 KB` 2D / `~534 KB` 3D gz) |
 | **Export Native** | `myaku asset pack out.mpak` · `tools/package_release.sh --verify` | Packs `.mpak`, proves 0 lab/MCP/Lua symbols in `myaku-player` |
@@ -68,11 +70,11 @@ For the [v0.3.2 showcases](playable-showcases.md) use the lab binary from this c
 
 ---
 
-## 3. Code Mode MCP with 3 tools, 73 built-in operations and Lua 5.1 recipes
+## 3. Code Mode MCP with 3 tools, 116 built-in operations and Lua 5.1 recipes
 
 | Tool | Role | Key Rules |
 |---|---|---|
-| `search({ query, namespace?, limit? })` | Find `myaku.*` operations by keyword or synonym | Includes `level`, `gameplay`, `procgen`, `vfx` and enabled `ext` operations. |
+| `search({ query, namespace?, limit? })` | Find `myaku.*` operations by keyword or synonym | Covers all 116 built-in ops across 23 namespaces (`limit` up to `128`) plus enabled `ext` operations. |
 | `describe({ paths })` | Exact params, concrete return shapes, Lua examples | Supports wildcards (`physics.*`, `render.*`); zero untyped `any` |
 | `execute({ language?, code, dry_run?, commit?, base_revision? })` | Sandboxed Lua 5.1 tx or `language: "blood"` reload | **Dry-run by default**; bit-exact rollback (`post_hash == pre_hash`) on any error/NaN; media returns `myaku://artifacts/...` `ResourceLink` |
 
@@ -116,21 +118,25 @@ local shot   = myaku.render.shot({ width = 320, height = 180 })            -- re
 return { segments = digest.segments, missing = vis.missing_expected, uri = shot.uri }
 ```
 
-### `myaku.*` Operation Index (Core Namespaces)
+### `myaku.*` Operation Index (116 Built-In Operations)
 
-- **`scene`** — `load` `entities` `digest` `inspect` `spawn` `place_on` `align_flush` `patch` `apply` `frame_camera` `set_light` `set_presentation` `validate` `save` `reload`
-- **`level`** — `example` `apply` `audit` `walk`
-- **`gameplay`** — `verify` `loot_preview`
-- **`ext.<id>`** — locked project operations when the host opts in with `--plugins`
-- **`sim`:** `meta` `step` `checkpoint` `restore` `hash` `replay` `compare` `expect` `sweep` `random`
-- **`physics`:** `why` `why_collapse` `impulses` `raycast`
-- **`nav`:** `path` `why` `audit` `obstacles`
-- **`observe`:** `visibility` `temporal` `digest` `luma_stats` `diff_frames`
-- **`render`** — `shot` `contact_sheet` `compare_lighting` `record_clip` `art_direction`
-- **`procgen`** — `rock` `tree` `tile` `prop` `clear` `cook`
-- **`vfx`** — `recipes` `play`
-- **`net`:** `tear_campaign` `compare_peers` `desync` · **`ui`:** `audit` `locales` · **`assets`:** `validate` `pack`
-- **`studio`:** `focus` `feed` `revert` `model` `bones` `clip` `view` `materials` `patch_material`
+- **`scene` (15):** `load` `entities` `digest` `inspect` `spawn` `place_on` `align_flush` `patch` `apply` `frame_camera` `set_light` `set_presentation` `validate` `save` `reload` (`spawn` & `place_on` support both 3D and 2D worlds)
+- **`scene2d` (6):** `spawn` `place_on` `tilemap_edit` `trigger_link` `light_edit` `anim2_doc`
+- **`project` (2):** `apply` `run` (compiled custom project edit + headless verification matching `myaku play --headless` and `--strict-pak` player)
+- **`level` (4):** `example` `apply` `audit` `walk` · **`gameplay` (2):** `verify` `loot_preview`
+- **`sim` (10):** `meta` `step` `checkpoint` `restore` `hash` `replay` `compare` `expect` `sweep` `random`
+- **`physics` (4):** `why` `why_collapse` `impulses` `raycast` · **`nav` (4):** `path` `why` `audit` `obstacles`
+- **`observe` (5):** `visibility` `temporal` `digest` `luma_stats` `diff_frames`
+- **`render` (5):** `shot` `contact_sheet` `compare_lighting` `record_clip` `art_direction`
+- **`procgen` (6):** `rock` `tree` `tile` `prop` `clear` `cook`
+- **`vfx` (15):** `recipes` `describe` `validate` `play` `remove` `preview` `scrub` `emit` `patch` `inspect` `audit` `sweep` `contact_sheet` `compare_ab` `save`
+- **`audio` (4):** `cues` `emit` `render_wav` `audit`
+- **`ui` (5):** `audit` `locales` `emit` `preview` `audit_doc`
+- **`assets` (3):** `validate` `pack` `receipt` · **`net` (3):** `tear_campaign` `compare_peers` `desync`
+- **`studio` (10):** `focus` `feed` `revert` `model` `bones` `clip` `view` `materials` `patch_material` `vfx`
+- **`qa.playtest` (3):** `soak` `fuzz` `shrink` · **`qa.feel` (3):** `frame_data` `telegraph` `ab_replay`
+- **`motion` (2):** `retarget` `temporal` · **`ai` (2):** `why` `audit` · **`pcg` (1):** `verify` · **`destruct` (2):** `bake` `watertight`
+- **`ext.<id>`:** locked project operations when the host opts in with `--plugins`
 
 ---
 

@@ -88,10 +88,13 @@ Both protocol eras (`2026-07-28` stateless and `2025-11-25` stateful with
 Always work through the three tools in order:
 
 1. **`search({ query, namespace?, limit? })`** — find relevant `myaku.*`
-   operations by keyword or synonym (for example `"tower collapse"`,
-   `"screenshot"`, or `"sweep"`), optionally filtered to a namespace
-   (`scene`, `sim`, `physics`, `nav`, `observe`, `render`, `net`, `ui`,
-   `assets`).
+   operations across all **116 built-in operations** by keyword or synonym
+   (for example `"tower collapse"`, `"screenshot"`, `"wav synth"`,
+   `"steam deck locale"`, or `"sweep"`), optionally filtered to a namespace
+   (`scene`, `scene2d`, `level`, `gameplay`, `sim`, `physics`, `nav`,
+   `observe`, `render`, `procgen`, `vfx`, `audio`, `ui`, `assets`, `net`,
+   `studio`, `qa.playtest`, `qa.feel`, `project`, `motion`, `ai`, `pcg`,
+   `destruct`, `qa`, `ext`; `limit` up to `128`).
 2. **`describe({ paths })`** — inspect exact parameter types, **concrete
    return shapes** (no untyped `any` payloads), error recovery hints, and
    short Lua 5.1 examples before writing a script. Wildcards like `physics.*`
@@ -150,6 +153,42 @@ return { found = false, trials = #best.trials }
   *Causal* evidence clearly distinguished in summaries.
 - **Pass `base_revision`** when committing edits so stale assumptions fail
   cleanly with `revision_conflict`.
+
+### Project, VFX, Audio, UI, 2D &amp; Engine Bridge Loops
+
+- **One Executable Game (`myaku.project.apply`, `myaku.project.run`):**
+  Validate and atomically apply edits to custom compiled 2D/3D Blood projects
+  (`project.apply`, rolling back automatically on broken edits) and execute
+  compiled scenarios (`project.run`) producing the exact same deterministic
+  state hashes as `myaku play --headless` and `--strict-pak` `myaku-player`.
+- **Unified VFX Studio &amp; `AuditionTake` (`myaku.vfx.*`, `myaku.studio.vfx`):**
+  List/validate/emit/patch/save recipes (`vfx.{recipes,describe,validate,emit,patch,save}`),
+  preview/scrub/inspect/audit (`vfx.{play,remove,preview,scrub,inspect,audit}`),
+  and render 1-pass orthographic Metal grids (`vfx.{sweep,contact_sheet,compare_ab}`)
+  with procedural masks, HDR ramps, Fresnel cel-rim, and `AuditionTake` rig
+  context. CLI equivalent: `myaku vfx fmt|check|audit --dir prefabs/vfx`.
+- **Declarative Audio (`myaku.audio.*`):** Inspect cues (`audio.cues`),
+  validate/store/save `AudioBankDoc` JSON (`audio.emit`, omitting `save_path`
+  for dry-run artifact validation), bounce stereo 48 kHz WAVs (`audio.render_wav`),
+  and verify LUFS / true-peak / clicks / DC offset / beat sync (`audio.audit`).
+  CLI: `myaku audio cues|render-wav|audit`.
+- **Declarative UI (`myaku.ui.*`):** Validate/store/save `UiDocument` JSON
+  (`ui.emit`), render PNG previews (`ui.preview`), and audit contrast, focus
+  order, Steam Deck hit targets, and pseudo-localization across scales
+  (`ui.audit_doc`). CLI: `myaku ui preview|example|audit --doc|--preset`.
+- **2D Authoring Parity (`myaku.scene2d.*`):** Spawn/place entities
+  (`scene2d.spawn`, `scene2d.place_on`, also routed automatically from
+  `scene.{spawn,place_on}` on loaded 2D worlds), edit Dual-Grid / Tiled
+  tilemaps (`scene2d.tilemap_edit`), link triggers to doors (`scene2d.trigger_link`),
+  edit 2D Radiance Cascades light docs (`scene2d.light_edit`), and compile
+  `Anim2Doc` flipbooks/cutouts/Aseprite sheets (`scene2d.anim2_doc`).
+- **Engine Bridges &amp; Receipts (`motion`, `ai`, `pcg`, `destruct`, `assets.receipt`):**
+  Run skeletal retargeting &amp; foot-slip audits (`motion.{retarget,temporal}`),
+  counterfactual AI explanations (`ai.why` returns Observed by default and
+  Causal with `counterfactual_hp`; `ai.audit` is Causal), dungeon softlock
+  verification (`pcg.verify`), fracture baking/watertight checks
+  (`destruct.{bake,watertight}`), and BLAKE3 provenance receipts
+  (`assets.receipt`, CLI: `myaku receipt create|verify`).
 
 ### Transactional Blood module reload (`language: "blood"`)
 

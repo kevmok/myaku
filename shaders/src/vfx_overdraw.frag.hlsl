@@ -13,7 +13,7 @@ Texture2D<float4> motion_tex : register(t3, space2);
 SamplerState motion_samp : register(s3, space2);
 
 cbuffer VfxOverdrawUniform : register(b0, space3) {
-    uint4 flags;          // features, atlas columns, atlas rows, reserved
+    uint4 flags;          // features, columns | rim power << 16, rows | rim strength << 16, reserved
     float4 projection;    // projection matrix z.z, w.z, z.w, w.w
     float4 screen_fade;   // 1 / screen size, fade distance, contrast
     float4 look;          // emission, additive, opacity, fractional frame
@@ -22,12 +22,13 @@ cbuffer VfxOverdrawUniform : register(b0, space3) {
     float4 polar;         // inner, outer, start and sweep in radians
     float4 uv_transform;  // scale.xy, offset.xy
     float4 animation;     // noise pan.xy, polar softness, maximum flow in base texels
+    float4 mask_opts;     // baked ramp peak, vertical falloff, eye-space depth bias, root fade
 };
 
 static const uint ERODE = 1, GRADIENT = 2, POLAR = 4, DISTORT = 8, SCROLL = 16;
 static const uint SOFT = 32, POSTERIZE = 64, FLIPBOOK = 128, MOTION = 256;
 static const uint NOISE = 512, RIBBON = 1024, GLOW = 2048, SPARK = 4096, IGNORE_DEPTH = 8192;
-static const uint GRADIENT_BY_RGB = 16384;
+static const uint GRADIENT_BY_RGB = 16384, FRESNEL_RIM = 65536;
 bool enabled(uint bit) { return (flags.x & bit) != 0; }
 
 float hash21(float2 p) {
@@ -49,7 +50,7 @@ float depth_mask(float4 pos) {
     bool forward_depth = cam_proj.z > 0.5 || cam_proj.x < 0.0;
     float gap = camera_empty(z, forward_depth)
         ? max(screen_fade.z, 1.0)
-        : camera_distance(z, cam_proj) - camera_distance(pos.z, cam_proj);
+        : camera_distance(z, cam_proj) - camera_distance(pos.z, cam_proj) + mask_opts.z;
     if (!enabled(SOFT) || screen_fade.z <= 0.0) return step(0.0, gap);
     float x = saturate(gap / screen_fade.z);
     float y = 0.5 * pow(saturate(2.0 * min(x, 1.0 - x)), max(screen_fade.w, 1.0));
@@ -78,7 +79,7 @@ float2 cell_uv(float2 uv, uint frame, uint2 grid, float2 size) {
 }
 
 float4 flipbook(float2 uv) {
-    uint2 grid = clamp(flags.yz, uint2(1, 1), uint2(4096, 4096));
+    uint2 grid = clamp(flags.yz & 0xFFFFu, uint2(1, 1), uint2(4096, 4096));
     uint last = grid.x * grid.y - 1;
     float f = clamp(look.w, 0.0, float(last));
     uint current = uint(f);
@@ -99,10 +100,19 @@ float4 flipbook(float2 uv) {
     return lerp(base_tex.SampleLevel(base_samp, a, 0), base_tex.SampleLevel(base_samp, b, 0), phase);
 }
 
-float4 fs_main(float4 pos : SV_Position, float2 raw : TEXCOORD0, float4 color : TEXCOORD1) : SV_Target0 {
+float3 unit_or(float3 v, float3 fallback) {
+    float d = dot(v, v);
+    return d > 1e-12 ? v * rsqrt(d) : fallback;
+}
+
+float4 fs_main(float4 pos : SV_Position, float2 raw : TEXCOORD0, float4 color : TEXCOORD1,
+               float3 world_normal : TEXCOORD2, float3 world_pos : TEXCOORD3,
+               float3 view_dir : TEXCOORD4) : SV_Target0 {
     float2 uv = raw * uv_transform.xy + uv_transform.zw;
     float2 p = raw * 2.0 - 1.0;
     float alpha = saturate(color.a * look.z);
+    if (mask_opts.y > 0.0) alpha *= pow(saturate(1.0 - raw.y), mask_opts.y);
+    if (mask_opts.w > 0.0) alpha *= smoothstep(0.0, mask_opts.w, raw.y);
     if (!enabled(IGNORE_DEPTH)) alpha *= depth_mask(pos);
     if (enabled(RIBBON)) alpha *= 1.0 - smoothstep(0.0, 1.0, abs(p.x));
     if (enabled(GLOW)) alpha *= exp(-4.0 * dot(p, p)) * (1.0 - smoothstep(0.8, 1.0, length(p)));
@@ -130,16 +140,28 @@ float4 fs_main(float4 pos : SV_Position, float2 raw : TEXCOORD0, float4 color : 
         float levels = max(2.0, floor(burn.w)) - 1.0;
         intensity = round(intensity * levels) / levels;
     }
-    if (by_rgb) {
+    bool baked = mask_opts.x > 0.0 && (by_rgb || enabled(GRADIENT));
+    if (by_rgb || baked) {
         float4 ramp = gradient_lut.SampleLevel(gradient_samp, float2(saturate(intensity), 0.5), 0);
-        alpha *= texel.a * ramp.a;
+        alpha *= by_rgb ? texel.a * ramp.a : ramp.a;
     }
     if (enabled(ERODE)) {
         float w = max(erode.y, 1e-5), t = erode.x;
         float keep = smoothstep(t, t + w, intensity);
         alpha *= keep;
-    } else if (!by_rgb) {
+    } else if (!by_rgb && !baked) {
         alpha *= intensity;
+    }
+    if (enabled(FRESNEL_RIM)) {
+        float f_power = float(flags.y >> 16) / 16.0;
+        float f_strength = float(flags.z >> 16) / 100.0;
+        float3 V = unit_or(view_dir, float3(0, 0, 1));
+        float3 face = cross(ddx(world_pos), ddy(world_pos));
+        float3 N = unit_or(world_normal, unit_or(face, V));
+        float ndotv = abs(dot(N, V));
+        float fres = pow(saturate(1.0 - ndotv), f_power);
+        float rim_band = smoothstep(0.32, 0.72, fres) * f_strength;
+        alpha = saturate(alpha + rim_band * 0.45 * alpha);
     }
     float contributing = alpha > 1e-4 ? 1.0 : 0.0;
     return float4(1.0, contributing, 0.0, 0.0);
