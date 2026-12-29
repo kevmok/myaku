@@ -7,13 +7,13 @@
 //
 // Reproduce from the repository root:
 //   ba --session myaku-humanoid script recipes/baku/humanoid_base.js --root "$PWD"
-//   ba --session myaku-humanoid script recipes/baku/humanoid_base.js --root "$PWD" --params '{"qa":".myaku/review/humanoid_base_qa.png"}'
+//   ba --session myaku-humanoid script recipes/baku/humanoid_base.js --root "$PWD" --params '{"qa":".myaku/review/humanoid_base_qa.png","handQa":".myaku/review/humanoid_base_hand_qa.png"}'
 //   ba --session myaku-humanoid session.shutdown
 //
 // params.dims takes any humanoidDimensions fields, params.out another path for the GLB.
 
 import { Vector } from 'mathutils';
-import { TAU, add, clamp01, dot, fbm2, lerp, mix3, mul, norm, smoothstep, sub } from './cozy_kit.js';
+import { TAU, add, clamp01, cross, dot, fbm2, lerp, mix3, mul, norm, smoothstep, sub } from './cozy_kit.js';
 import { bodyRegion, buildHumanoidBody } from './body_kit.js';
 import { bindSkin, buildArmature, exportMyakuGlb, lerp3, plantFoot, rigPoser, skinStats } from './rig_standard.js';
 import { surfaceAtlas } from './wardrobe_kit.js';
@@ -31,6 +31,10 @@ for (const action of Array.from(D.actions)) D.actions.remove(action);
 const body = await buildHumanoidBody(args.dims ?? {}, { name: 'HumanoidBase' });
 const { ob, dims, mesh, uvs } = body;
 const { joints: J, unit: u } = dims;
+const { euler, genus, pieces, open_edges, degenerate, min } = body.report;
+if (euler !== 2 || genus !== 0 || pieces !== 1 || open_edges || degenerate || min[2] !== 0) {
+  throw new Error(`HumanoidBase must be one closed genus-0 skin standing on z = 0: ${JSON.stringify(body.report)}`);
+}
 
 // ---------------------------------------------------------------------------------------------
 // Material: matte clay with a fitted base layer and hairline rings at the joints. Everything is
@@ -163,7 +167,7 @@ pose.clip('ArticulationCheck', 150, (_, f) => {
 const clips = pose.finish();
 
 // ---------------------------------------------------------------------------------------------
-// Check the skinned soles, export, and optionally draw the review sheet
+// Check the skinned soles, export, and optionally draw the review sheets
 // ---------------------------------------------------------------------------------------------
 
 const ground = [];
@@ -187,7 +191,7 @@ C.scene.frame_set(1);
 
 const glb = exportMyakuGlb({ out: OUT, armature: rig, meshes: [ob] });
 
-if (args.qa) {
+if (args.qa || args.handQa) {
   const views = [
     ['Front A-pose', null, [0, -4.6, 1.05], [0, 0, 0.90], 78],
     ['Side silhouette', null, [4.6, 0, 1.05], [0, 0, 0.90], 78],
@@ -195,7 +199,16 @@ if (args.qa) {
     ['Deep crouch', ['ArticulationCheck', 27], [2.9, -3.0, 1.10], [0, -0.16, 0.66], 86],
     ['Overhead twist', ['ArticulationCheck', 75], [1.6, -4.4, 1.35], [0, 0, 1.10], 62],
     ['Sprint stride', ['ArticulationCheck', 112], [4.3, -1.6, 1.05], [0, -0.20, 0.90], 72],
-  ];
+  ].map(([label, at, location, target, lens]) => ({ label, at, view: { location: mul(location, u), target: mul(target, u), lens } }));
+  // Each hand square on to its palm and its back, and from below the fingertips. A bridge between
+  // two fingers hides the background in at least one of them.
+  const palm = norm(cross(dims.foreDir, [0, -1, 0])), middle = lerp3(J.wrist, J.fingertip, 0.58);
+  const handViews = both.flatMap(([side, s]) => [
+    ['back', mul(palm, -1), dims.foreDir], ['palm', palm, dims.foreDir], ['fingertips', norm(add(dims.foreDir, mul(palm, -0.35))), palm],
+  ].map(([face, from, down]) => {
+    const m = (v) => [v[0] * s, v[1], v[2]];
+    return { label: `${side} ${face}`, at: null, view: { location: m(add(middle, mul(from, 0.32 * dims.hand / 0.19))), target: m(middle), lens: 46, up: m(mul(down, -1)) } };
+  }));
   C.scene.render.engine = 'BLENDER_EEVEE';
   C.scene.eevee.taa_render_samples = 48;
   const world = D.worlds.new('qa');
@@ -223,16 +236,19 @@ if (args.qa) {
   floor.node_tree.nodes.get('Principled BSDF').inputs.get('Roughness').default_value = 0.9;
   C.active_object.data.materials.append(floor);
   // Each clip starts on frame 1, so views of different clips are separate renders joined at the end.
-  const tiles = [];
-  for (const [label, at, location, target, lens] of views) {
-    for (const track of rig.animation_data.nla_tracks) track.mute = !at || track.name !== at[0];
-    if (at) C.scene.frame_set(at[1]);
-    else pose.apply();
-    const path = `${fs.stat('.').path}/${args.qa}`.replace(/\.png$/, `_${tiles.length + 1}.png`);
-    await ba.render.frame({ path, width: 640, height: 800, view: { location: mul(location, u), target: mul(target, u), lens }, attach: 'none' });
-    tiles.push({ path, label });
+  for (const [file, shots] of [[args.qa, views], [args.handQa, handViews]]) {
+    if (!file) continue;
+    const sheet = `${fs.stat('.').path}/${file}`, tiles = [];
+    for (const { label, at, view } of shots) {
+      for (const track of rig.animation_data.nla_tracks) track.mute = !at || track.name !== at[0];
+      if (at) C.scene.frame_set(at[1]);
+      else pose.apply();
+      const path = sheet.replace(/\.png$/, `_${tiles.length + 1}.png`);
+      await ba.render.frame({ path, width: 640, height: 800, view, attach: 'none' });
+      tiles.push({ path, label });
+    }
+    await ba.render.contact_sheet({ path: sheet, images: tiles.map((t) => t.path), labels: tiles.map((t) => t.label), cols: 3, tile_width: 640, tile_height: 800 });
   }
-  await ba.render.contact_sheet({ path: `${fs.stat('.').path}/${args.qa}`, images: tiles.map((t) => t.path), labels: tiles.map((t) => t.label), cols: 3, tile_width: 640, tile_height: 800 });
 }
 
 return { ...glb, report: body.report, skin: skinStats(body.skin), texture_coverage: Number(atlas.coverage.toFixed(3)), bones: body.bones.length, ground };

@@ -380,9 +380,10 @@ function alongPath(p, path) {
 ///                  along a line that fades at both ends, for the muscles and creases that a pile
 ///                  of shells would leave hard-edged
 ///   floor          clamp the lowest forms to z = 0, giving flat soles
+///   genus          holes the finished skin must have, or null to allow any number
 /// Forms must straddle x = 0 as one piece and only the x >= 0 half is used.
 export async function fuseForms(name, forms, {
-  voxel = 0.005, smooth = 6, triangles = 5000, detail = null, crisp = null, strokes = [], floor = false, relaxPasses = 6, detailBias = 0.01,
+  voxel = 0.005, smooth = 6, triangles = 5000, detail = null, crisp = null, strokes = [], floor = false, relaxPasses = 6, detailBias = 0.01, genus = null,
 } = {}) {
   const temp = D.objects.new(`${name}_forms`, D.meshes.new(`${name}_forms`));
   C.scene.collection.objects.link(temp);
@@ -485,13 +486,16 @@ export async function fuseForms(name, forms, {
   const mesh = { positions: Float32Array.from(all), face_vertices: Int32Array.from(faces), face_sizes: new Int32Array(faces.length / 3).fill(3), mirror };
   const report = meshReport(mesh);
   if (report.open_edges || report.degenerate || report.pieces !== 1) throw new Error(`fuseForms: ${name} is not one clean closed skin: ${JSON.stringify(report)}`);
+  if (genus !== null && report.genus !== genus) throw new Error(`fuseForms: ${name} has genus ${report.genus}, expected ${genus}. Forms closer than a voxel (${voxel} m) bridge: ${JSON.stringify(report)}`);
   const ob = D.objects.new(name, D.meshes.new(name));
   C.scene.collection.objects.link(ob);
   await bulk.mesh_upload({ object: name, positions: mesh.positions, face_vertices: mesh.face_vertices, face_sizes: mesh.face_sizes, smooth: true });
   return { ob, mesh, report: { ...report, dense_triangles: dense.tri.length / 3 * 2 } };
 }
 
-/// Topology and size facts for a triangle mesh.
+/// Topology and size facts for a triangle mesh. `euler` is V - E + F and `genus` counts the holes
+/// through a closed mesh: 0 for a sphere, 1 for each handle or fused pair of fingers. It is null
+/// while the mesh is open.
 export function meshReport({ positions, face_vertices: tri }) {
   const n = positions.length / 3;
   const P = (v) => [positions[v * 3], positions[v * 3 + 1], positions[v * 3 + 2]];
@@ -517,10 +521,12 @@ export function meshReport({ positions, face_vertices: tri }) {
       root[find(u)] = find(v);
     }
   }
-  let open = 0;
+  let open = 0, undirected = 0;
   for (const [key, count] of edges) {
     const [u, v] = key.split(',');
-    if (count !== 1 || edges.get(`${v},${u}`) !== 1) open++;
+    const back = edges.get(`${v},${u}`);
+    if (count !== 1 || back !== 1) open++;
+    if (Number(u) < Number(v) || !back) undirected++;
   }
   const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < positions.length; i++) {
@@ -530,7 +536,8 @@ export function meshReport({ positions, face_vertices: tri }) {
   let pieces = 0;
   for (let v = 0; v < n; v++) if (find(v) === v) pieces++;
   const r = (v) => Number(v.toFixed(5));
-  return { vertices: n, triangles: tri.length / 3, open_edges: open, degenerate, pieces, volume: r(volume), area: r(area), thinnest_deg: r((thinnest * 180) / Math.PI), min: lo.map(r), max: hi.map(r) };
+  const euler = n - undirected + tri.length / 3;
+  return { vertices: n, edges: undirected, triangles: tri.length / 3, euler, genus: open ? null : pieces - euler / 2, open_edges: open, degenerate, pieces, volume: r(volume), area: r(area), thinnest_deg: r((thinnest * 180) / Math.PI), min: lo.map(r), max: hi.map(r) };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -828,9 +835,10 @@ function handForms(forms, d) {
   addMuscleBlob(forms, { from: at(0.012, 0.018, 0.005), to: at(0.060, 0.036, 0.008), radius: [0.017 * k, 0.015 * k], normal: palm }); // thumb base
   addMuscleBlob(forms, { from: at(0.012, -0.020, 0.005), to: at(0.070, -0.028, 0.005), radius: [0.013 * k, 0.013 * k], normal: palm }); // heel of the hand
 
-  // Relaxed fingers: each joint curls a little further and the tips fan apart, so the gaps
-  // survive the remesh all the way to the webbing.
-  for (const [t, start, length, spread, r] of [[0.0325, 0.082, 0.98, 0.075, 0.0094], [0.0112, 0.086, 1.07, 0.020, 0.0096], [-0.0104, 0.084, 1.0, -0.035, 0.0092], [-0.0308, 0.078, 0.80, -0.090, 0.0084]]) {
+  // Relaxed fingers: each joint curls a little further and the tips fan apart. Neighbours start
+  // about a voxel apart and only spread from there. A gap that hovers near the voxel size fuses in
+  // places and leaves holes through the hand.
+  for (const [t, start, length, spread, r] of [[0.0338, 0.082, 0.98, 0.140, 0.0086], [0.0116, 0.086, 1.07, 0.040, 0.0088], [-0.0106, 0.084, 1.0, -0.055, 0.0085], [-0.0320, 0.078, 0.80, -0.150, 0.0082]]) {
     const points = [at(start, t, 0.001)];
     let bend = 0;
     [[0.040, 0.16], [0.026, 0.24], [0.019, 0.20]].forEach(([segment, more], i) => {
@@ -947,6 +955,7 @@ export function humanoidSculpt(dims) {
   return {
     smooth: 28,
     floor: true,
+    genus: 0,
     detail: (p) => Math.max(
       0.12,
       region(p) === 'hand' ? 0.95 : 0,
@@ -968,7 +977,8 @@ export function humanoidSculpt(dims) {
 /// bindSkin, so wardrobe parts can copy its weights first.
 export async function buildHumanoidBody(params = {}, { name = 'Body', triangles = 5400, voxel = 0.0045 } = {}) {
   const dims = humanoidDimensions(params);
-  const { ob, mesh, report } = await fuseForms(name, humanoidForms(dims), { voxel: voxel * dims.unit, triangles, ...humanoidSculpt(dims) });
+  // Small hands bring the fingers closer together, so the voxels shrink with them.
+  const { ob, mesh, report } = await fuseForms(name, humanoidForms(dims), { voxel: voxel * dims.unit * Math.min(1, dims.handScale), triangles, ...humanoidSculpt(dims) });
 
   const bones = humanoidBones(dims);
   const skin = humanoidSkin(mesh, dims, bones);

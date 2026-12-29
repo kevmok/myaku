@@ -730,7 +730,9 @@ export function exportMyakuGlb({ out, armature = null, meshes, animations = true
     export_frame_range: false,
     export_frame_step: 1,
     export_force_sampling: true,
-    export_optimize_animation_size: false,
+    // A track that never moves keeps only its first and last key. Those two hold the same pose and
+    // the clip's full length.
+    export_optimize_animation_size: true,
   });
 
   const file = fs.read_bytes(out);

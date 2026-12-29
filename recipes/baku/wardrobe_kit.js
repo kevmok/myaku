@@ -441,7 +441,10 @@ export async function dressBody({ name, body, parts, place = null, material = nu
     const n = welded.length / 3;
     let skin = { bones, n, w: new Float32Array(n * B) };
     if (part.weights) {
-      own.forEach((v, i) => part.weights.bones.forEach((b, k) => { skin.w[i * B + bones.indexOf(b)] = part.weights.rows[v][k]; }));
+      const slots = part.weights.bones.map((b) => bones.indexOf(b));
+      const lost = part.weights.bones.filter((_, k) => slots[k] < 0);
+      if (lost.length) throw new Error(`dressBody: ${name} part ${swatch ?? parts.findIndex((p) => p.part === part)} is weighted to ${lost.join(', ')}, which the body skin lacks. It has ${bones.join(', ')}`);
+      own.forEach((v, i) => slots.forEach((slot, k) => { skin.w[i * B + slot] = part.weights.rows[v][k]; }));
     } else if (follow === 'body' || follow === 'capsule') {
       skin = follow === 'body' ? weightsFromBody(welded, body) : capsuleSkin(welded, body.bones);
       if (smooth) smoothSkin(skin, vertexNeighbours(welded, faces, new Int32Array(faces.length / 3).fill(3)), { iterations: smooth });

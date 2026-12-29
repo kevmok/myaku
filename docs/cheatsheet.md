@@ -1,4 +1,4 @@
-# Myaku (脈) Developer Cheatsheet — v0.3.1
+# Myaku (脈) Developer Cheatsheet — v0.3.2
 
 > **100% Pure Blood (`0.0.25`) · SDL3 GPU (Metal on Apple Silicon) · MIT License · 0% Royalties · Zero Telemetry**
 > Seven playable starters · 11 showcase scenes · 13 interactive lab worlds · 73 built-in Code Mode operations · bit-exact rollback (`post_hash == pre_hash`) · isolated `myaku-player`
@@ -7,11 +7,11 @@
 
 ## 1. 60-Second Install
 
-The installer pins v0.3.1. For local development, follow [Build from a checkout](playable-kits.md#build-from-a-checkout).
+The installer pins v0.3.2. For local development, follow [Build from a checkout](playable-kits.md#build-from-a-checkout).
 
 ```sh
 # macOS Apple Silicon (installs the CLI, Studio, player, SDK and starter scenes in ~/.myaku)
-curl -fsSL https://github.com/kevmok/myaku/releases/download/v0.3.1/install.sh | sh
+curl -fsSL https://github.com/kevmok/myaku/releases/download/v0.3.2/install.sh | sh
 
 # Wire into your coding agent (3-tool Code Mode MCP)
 claude mcp add myaku -- "$HOME/.myaku/bin/myaku" mcp --allow-writes
@@ -20,14 +20,14 @@ myaku mcp --print-client-config cursor --allow-writes
 myaku mcp --print-client-config vscode --allow-writes
 ```
 
-- **Claude Desktop (zero terminal):** Download `myaku-v0.3.1-macos-arm64.mcpb` → drag into **Settings → Extensions** → accept `~/MyakuGames`.
+- **Claude Desktop (zero terminal):** Download `myaku-v0.3.2-macos-arm64.mcpb` → drag into **Settings → Extensions** → accept `~/MyakuGames`.
 - **From source (custom `.blood` gameplay / Linux / contributors):** Use Blood `0.0.25`, SDL3 and Clang 16+. The [source build](../README.md#build-test--verify) runs native and VM-only tests separately.
 
 ---
 
 ## 2. CLI Commands (`myaku` / `myaku-studio` / `tools/`)
 
-For the [v0.3.1 showcases](playable-showcases.md) use the lab binary from this checkout. The examples use `myaku` for `.myaku/bin/myaku`.
+For the [v0.3.2 showcases](playable-showcases.md) use the lab binary from this checkout. The examples use `myaku` for `.myaku/bin/myaku`.
 
 | Task | Command | What to check |
 | --- | --- | --- |
@@ -171,12 +171,12 @@ All gameplay and engine modules are 100% pure Blood (`0.0.25`), using `@derive(s
 
 ---
 
-## 6. Honest Non-Goals & Current Limitations (v0.3.1)
+## 6. Honest Non-Goals & Current Limitations (v0.3.2)
 
 Myaku is **pre-1.0** and intentionally narrow. It is probably **not** the right engine if you need:
 
 - **A mature GUI-first editor with an asset store today:** Use Godot, Unity, or Unreal. (`myaku-studio` is an early live scene/model workbench.)
 - **AAA photoreal open-world streaming or console certification:** Out of scope. Myaku targets crisp, deterministic indie 2D/3D worlds.
 - **Guaranteed API stability across minor versions:** Pre-1.0 APIs will break as we learn from real games; every release includes migration notes.
-- **Prebuilt Windows / Linux binaries on day one:** `v0.3.1` prebuilt bundles are macOS Apple Silicon (Metal) only. Non-Mac users can run the zero-import WebAssembly demos in the browser immediately; Vulkan (SPIR-V) and D3D12 (DXIL) cross-platform binaries are next on the roadmap.
+- **Prebuilt Windows / Linux binaries on day one:** `v0.3.2` prebuilt bundles are macOS Apple Silicon (Metal) only. Non-Mac users can run the zero-import WebAssembly demos in the browser immediately; Vulkan (SPIR-V) and D3D12 (DXIL) cross-platform binaries are next on the roadmap.
 - **A bet that hides the language:** The engine is 100% pure Blood (`0.0.25`), which is a young language. You do **not** need Blood to build games with the Lua 5.1 sandbox or declarative JSON scenes, and the entire repo is MIT-licensed.
