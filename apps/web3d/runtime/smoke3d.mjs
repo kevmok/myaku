@@ -37,8 +37,8 @@ expect(WebAssembly.Module.imports(module).length === 0, "the module must import 
 const names = WebAssembly.Module.exports(module).map((e) => e.name)
 for (const name of [
   "memory", "blood_alloc", "blood_free", "myaku_web3d_load_game", "myaku_web3d_load_scene_json", "myaku_web3d_set_input",
-  "myaku_web3d_step", "myaku_web3d_copy_bodies", "myaku_web3d_copy_particles", "myaku_web3d_get_hud_json",
-  "myaku_web3d_last_error", "myaku_web3d_synth_sfx",
+  "myaku_web3d_step", "myaku_web3d_set_alpha", "myaku_web3d_copy_bodies", "myaku_web3d_copy_particles",
+  "myaku_web3d_get_hud_json", "myaku_web3d_last_error", "myaku_web3d_synth_sfx",
 ]) expect(names.includes(name), `missing export ${name}`)
 console.log(`wasm      ${wasm.length} bytes, 0 imports, ${names.length} exports`)
 
@@ -232,6 +232,41 @@ for (const path of scenePaths) {
     expect(cur.tick === ref.tick && cur.state_hash === ref.state_hash, `${hz} Hz diverged from 60 Hz (${cur.tick} vs ${ref.tick}, ${cur.state_hash} vs ${ref.state_hash})`)
   }
   console.log(`parity    60/120/144/240 Hz -> ${ref.tick} ticks, hash ${ref.state_hash}`)
+}
+
+// Verify 3D presentation alpha interpolation without changing state_hash.
+{
+  const engine = await loadMyaku3DEngine(module)
+  engine.loadGame(1, 7)
+  engine.setInput({ buttons: BUTTON_3D.UP })
+  for (let i = 0; i < 20; i++) engine.step(DT)
+  const baseHash = engine.hud().state_hash
+  const sample = (alpha) => {
+    engine.setAlpha(alpha)
+    const hud = engine.hud()
+    const bodies = engine.bodies()
+    const data = bodies.data.slice()
+    engine.setAlpha(-1)
+    return { hud, count: bodies.count, data }
+  }
+  const s0 = sample(0)
+  const s5 = sample(0.5)
+  const s1 = sample(1)
+  expect(s0.hud.state_hash === baseHash && s5.hud.state_hash === baseHash && s1.hud.state_hash === baseHash, "setAlpha changed state_hash")
+  expect(s0.count === s5.count && s5.count === s1.count, "body count changed with alpha")
+  let moved = 0
+  for (let i = 0; i < s0.count; i++) {
+    const at = i * BODY_STRIDE
+    const dz = s1.data[at + 2] - s0.data[at + 2]
+    if (Math.abs(dz) > 0.005) {
+      expect(Math.abs(s5.data[at + 2] - (s0.data[at + 2] + s1.data[at + 2]) * 0.5) < 1e-3, "alpha 0.5 body position was not midway")
+      moved += 1
+    }
+  }
+  expect(moved > 0, "alpha 0 and 1 gave identical 3D poses")
+  expect(Math.abs(s1.hud.cam_z - s0.hud.cam_z) > 0.005, "alpha 0 and 1 gave identical follow cam_z")
+  expect(Math.abs(s5.hud.cam_z - (s0.hud.cam_z + s1.hud.cam_z) * 0.5) < 2e-3, "alpha 0.5 follow cam_z was not midway")
+  console.log(`interp    alpha 0/0.5/1 smooth across ${moved} moving 3D bodies and follow camera`)
 }
 
 console.log("ok: web3d smoke passed")

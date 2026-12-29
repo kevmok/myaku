@@ -157,6 +157,11 @@ export class MyakuEngine {
     return this.wasm.myaku_web_step(dt) >>> 0
   }
 
+  /** Overrides snapshot interpolation (0..1); negative or non-finite restores the tick clock. */
+  setAlpha(alpha) {
+    this.wasm.myaku_web_set_alpha?.(alpha)
+  }
+
   bodies() {
     let count = this.wasm.myaku_web_copy_bodies(this.bodyPtr, this.bodyRoom * BODY_STRIDE)
     while (count === this.bodyRoom) {
@@ -1457,15 +1462,25 @@ export function createMyakuWebPlayer(canvas, options = {}) {
   return new MyakuWebPlayer(canvas, options)
 }
 
+function definedOptions(options) {
+  const out = {}
+  if (!options) return out
+  for (const [key, value] of Object.entries(options)) {
+    if (value !== undefined) out[key] = value
+  }
+  return out
+}
+
 export class MyakuWebPlayer {
   constructor(canvas, options) {
+    const given = definedOptions(options)
     this.canvas = canvas
     this.options = {
       wasmUrl: "myaku_web.wasm", gameId: 0, sceneJson: null, seed: null,
-      autoAudio: true, attractMode: false, wakeOnInput: true, keyboard: !options.attractMode, pointer: true,
+      autoAudio: true, attractMode: false, wakeOnInput: true, keyboard: !given.attractMode, pointer: true,
       autoStart: true, autoResize: true, maxPixelRatio: 2,
       onHudUpdate: null, onFrame: null, onError: (error) => console.error(error),
-      ...options,
+      ...given,
     }
     this.renderer = new Renderer(canvas)
     this.speaker = new Speaker()
@@ -1478,7 +1493,7 @@ export class MyakuWebPlayer {
     this.pointer = { px: 0, py: 0, down: false, button: 0 }
     this.virtual = { ...NO_INPUT }
     this.virtualPointer = null
-    this.source = this.options.sceneJson ? { scene: this.options.sceneJson } : { gameId: this.options.gameId }
+    this.source = this.options.sceneJson != null ? { scene: this.options.sceneJson } : { gameId: this.options.gameId }
     this.accumulatorMs = 0
     this.recoveries = 0
     this.cleanup = []
@@ -1490,26 +1505,42 @@ export class MyakuWebPlayer {
   }
 
   async start() {
-    const engine = await loadMyakuEngine(this.options.wasmUrl)
-    if (this.destroyed) return this
-    this.engine = engine
-    this.load()
-    if (this.options.autoStart) this.play()
-    else this.frame(0)
-    return this
+    try {
+      const engine = await loadMyakuEngine(this.options.wasmUrl)
+      if (this.destroyed) return this
+      this.engine = engine
+      this.load()
+      if (this.options.autoStart) this.play()
+      else this.frame(0)
+      return this
+    } catch (error) {
+      this.engine = null
+      this.detachListeners()
+      throw error
+    }
   }
 
   // --- Loading -------------------------------------------------------------------------------
 
   load() {
     const seed = this.options.seed ?? Math.floor(Math.random() * 0xffffffff)
-    if (this.source.scene) this.engine.loadScene(this.source.scene)
+    if (this.source.scene != null) this.engine.loadScene(this.source.scene)
     else this.engine.loadArcade(this.source.gameId, seed)
     this.hud = this.engine.hud()
     this.pilot = createAutopilot(this.hud.game_id)
     this.renderer.reset()
     this.accumulatorMs = 0
     this.taps = 0
+    this.notify(this.options.onHudUpdate, this.hud)
+  }
+
+  notify(callback, value) {
+    if (!callback) return
+    try {
+      callback(value)
+    } catch (error) {
+      this.options.onError(error)
+    }
   }
 
   /** Switches game. Throws on an unknown id and keeps the current one. */
@@ -1602,10 +1633,22 @@ export class MyakuWebPlayer {
       if (!this.attract) this.speaker.play(cues)
       const changed = hudChanged(this.hud, hud)
       this.hud = hud
-      if (changed) this.options.onHudUpdate?.(hud)
+      if (changed) this.notify(this.options.onHudUpdate, hud)
     }
-    this.renderer.frame({ hud: this.hud, bodies: engine.bodies(), particles: engine.particles() }, frameMs / 1000, { attract: this.attract })
-    this.options.onFrame?.(this)
+    const alpha = clamp(this.accumulatorMs / FIXED_TICK_MS, 0, 1)
+    engine.setAlpha?.(alpha)
+    let renderHud = this.hud
+    let bodies
+    let particles
+    try {
+      renderHud = engine.hud()
+      bodies = engine.bodies()
+      particles = engine.particles()
+    } finally {
+      engine.setAlpha?.(-1)
+    }
+    this.renderer.frame({ hud: renderHud, bodies, particles }, frameMs / 1000, { attract: this.attract })
+    this.notify(this.options.onFrame, this)
   }
 
   /** A trap poisons the instance, so carry on in a new one. Gives up if that keeps happening. */
@@ -1724,6 +1767,7 @@ export class MyakuWebPlayer {
       this.pointer.py = ((event.clientY - box.top) / box.height) * this.canvas.height
     }
     this.on(this.canvas, "pointerdown", (event) => {
+      if (event.button !== 0 && event.pointerType === "mouse") return
       track(event)
       this.canvas.setPointerCapture(event.pointerId)
       const waking = this.attract
@@ -1751,17 +1795,24 @@ export class MyakuWebPlayer {
     this.speaker.muted = muted
   }
 
+  detachListeners() {
+    this.cleanup.forEach((undo) => undo())
+    this.cleanup = []
+  }
+
   destroy() {
     this.destroyed = true
     this.pause()
-    this.cleanup.forEach((undo) => undo())
-    this.cleanup = []
+    this.detachListeners()
     this.speaker.close()
     this.engine = null
   }
 }
 
-const HUD_WATCHED = ["game_id", "score", "best", "combo", "lives", "wave", "body_count", "game_over", "status"]
+const HUD_WATCHED = [
+  "game_id", "title", "subtitle", "controls_hint", "score", "best", "combo", "lives", "wave", "body_count",
+  "game_over", "status",
+]
 
 function hudChanged(before, after) {
   return HUD_WATCHED.some((key) => before[key] !== after[key])
