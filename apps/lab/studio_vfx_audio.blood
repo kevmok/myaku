@@ -1,0 +1,343 @@
+// Host-side onset-compensated audio cue lane for VFX Floor audition takes.
+// Consumes `studio.AuditionAudioCue` pure plans; never lives inside `pkg/studio`.
+// Fires ONLY on half-open forward transport intervals `(prev_tick, cur_tick]` when actively playing forward.
+namespace lab_app
+
+pub const VFX_AUDIO_SAMPLE_RATE: u32 = 48_000
+pub const VFX_AUDIO_MAX_QUEUED: u64 = 128
+
+/// Maps an authored surface ID onto the nearest available `myaku_audio.SurfaceMaterial`.
+/// Surfaces without a dedicated physical modal model (`water`, `sand`, `snow`) set `approximate: true`.
+@derive(Eq, Show)
+pub struct VfxSurfaceAudioMap {
+    pub material: myaku_audio.SurfaceMaterial
+    pub approximate: bool
+    pub note: str
+}
+
+/// Maps `surface.water`, `surface.sand`, `surface.snow` and standard surfaces to `SurfaceMaterial` tags.
+pub fn map_vfx_surface_audio(surface_id: str) -> VfxSurfaceAudioMap {
+    let lower = std.text.ascii_lower_str(surface_id.trim())
+    if lower == "surface.water" || lower == "water" {
+        return VfxSurfaceAudioMap {
+            material: .Glass
+            approximate: true
+            note: "approximate: water mapped to Glass"
+        }
+    }
+    if lower == "surface.sand" || lower == "sand" {
+        return VfxSurfaceAudioMap {
+            material: .Felt
+            approximate: true
+            note: "approximate: sand mapped to Felt"
+        }
+    }
+    if lower == "surface.snow" || lower == "snow" {
+        return VfxSurfaceAudioMap {
+            material: .Felt
+            approximate: true
+            note: "approximate: snow mapped to Felt"
+        }
+    }
+    let short = if lower.starts_with("surface.") { lower[8..lower.len()].clone() } else { lower }
+    if short == "brushed_steel" {
+        return VfxSurfaceAudioMap {
+            material: .Metal
+            approximate: false
+            note: ""
+        }
+    }
+    let exact = short == "wood" || short == "oak" || short == "timber" || short == "plank"
+        || short == "metal" || short == "steel" || short == "iron" || short == "brass"
+        || short == "glass" || short == "crystal"
+        || short == "felt" || short == "cloth" || short == "fabric" || short == "rubber"
+        || short == "stone" || short == "rock" || short == "concrete" || short == "brick"
+    let mat = myaku_audio.SurfaceMaterial.from_name(short)
+    VfxSurfaceAudioMap {
+        material: mat
+        approximate: !exact
+        note: if exact { "" } else { "approximate: $surface_id mapped to $mat" }
+    }
+}
+
+/// One onset-compensated scheduled cue record emitted on the forward transport lane.
+@derive(Eq, Show)
+pub struct VfxAudioCueEntry {
+    pub id: core.EventOccurrenceId
+    pub tick: u64
+    pub event: str
+    pub preset: str
+    pub surface_id: str
+    pub material: myaku_audio.SurfaceMaterial
+    pub approximate: bool
+    pub note: str
+    pub is_footstep: bool
+    pub loop_epoch: u64
+    /// Target timeline sample frame corresponding to `cue.tick` at `sample_rate` / `tick_rate_hz`.
+    pub target_frame: u64
+    /// Measured transient onset offset (seconds and frames) of the synthesized buffer.
+    pub onset_s: f32
+    pub onset_frames: u64
+    /// Timeline start frame where buffer playback begins (`target_frame - onset_frames`, clamped >= 0).
+    pub start_frame: u64
+    /// Source frames skipped when `onset_frames > target_frame`.
+    pub skip_frames: u64
+    pub volume: f32
+    pub pitch_jitter: f32
+}
+
+/// Returns the stereo frame index holding the largest absolute sample peak in `clip`.
+pub fn measure_pcm_peak_frame(clip: myaku_audio.PcmClip) -> u64 {
+    let frames = clip.frames()
+    let best_frame: u64 = 0
+    let best_amp: f32 = -1.0
+    for f in 0..frames {
+        let base = f * 2
+        let al = std.f32.abs(clip.samples[base])
+        let ar = std.f32.abs(clip.samples[base + 1])
+        let amp = std.f32.max(al, ar)
+        if amp > best_amp {
+            best_amp = amp
+            best_frame = f
+        }
+    }
+    best_frame
+}
+
+/// Returns the stereo frame index holding the largest absolute sample peak in an interleaved stereo buffer.
+pub fn peak_frame_stereo(samples: [f32]) -> u64 {
+    let frames = samples.len() / 2
+    let best_frame: u64 = 0
+    let best_amp: f32 = -1.0
+    for f in 0..frames {
+        let base = f * 2
+        let al = std.f32.abs(samples[base])
+        let ar = std.f32.abs(samples[base + 1])
+        let amp = std.f32.max(al, ar)
+        if amp > best_amp {
+            best_amp = amp
+            best_frame = f
+        }
+    }
+    best_frame
+}
+
+/// Pre-baked `ModalMaterial` impact + footstep bank with measured transient onset offsets.
+/// Footstep offsets come directly from `myaku_audio.FootstepBank.new` (`audio.measure_transient_offset_s`).
+/// Impact offsets are measured directly from the synthesized `PcmClip` samples (never hardcoded).
+pub struct VfxAudioCueBank {
+    pub sample_rate: u32
+    pub impact_clips: Vec<myaku_audio.PcmClip>
+    pub impact_onset_frames: [u64; 5]
+    pub impact_onset_s: [f32; 5]
+    pub footsteps: myaku_audio.FootstepBank
+}
+
+pub fn VfxAudioCueBank.new(sample_rate: u32 = VFX_AUDIO_SAMPLE_RATE) -> VfxAudioCueBank {
+    let sr = if sample_rate == 0u32 { VFX_AUDIO_SAMPLE_RATE } else { sample_rate }
+    let impact_clips = Vec.with_capacity<myaku_audio.PcmClip>(myaku_audio.SURFACE_MATERIAL_COUNT)
+    let impact_onset_frames: [u64; 5] = [0; 5]
+    let impact_onset_s: [f32; 5] = [0.0; 5]
+    let sr_f = sr.to_f32()
+    for idx in 0..myaku_audio.SURFACE_MATERIAL_COUNT {
+        let mat = myaku_audio.SurfaceMaterial.by_bank_index(idx)
+        let clip = myaku_audio.synthesize_material_impact(sr, mat, 0)
+        let peak_f = measure_pcm_peak_frame(clip)
+        impact_onset_frames[idx] = peak_f
+        impact_onset_s[idx] = peak_f.to_f32() / sr_f
+        impact_clips.push(move clip)
+    }
+    // `FootstepBank.new` invokes `audio.measure_transient_offset_s(buf, .Peak)` for every clip.
+    let footsteps = myaku_audio.FootstepBank.new(sr)
+    VfxAudioCueBank {
+        sample_rate: sr
+        impact_clips: move impact_clips
+        impact_onset_frames
+        impact_onset_s
+        footsteps: move footsteps
+    }
+}
+
+pub fn VfxAudioCueBank.onset_for(bank: VfxAudioCueBank, mat: myaku_audio.SurfaceMaterial, is_footstep: bool) -> (u64, f32) {
+    if is_footstep {
+        let off_s = bank.footsteps.offset_s(mat)
+        let off_f = bank.footsteps.offset_frames(mat)
+        (off_f, off_s)
+    } else {
+        let idx = mat.bank_index()
+        (bank.impact_onset_frames[idx], bank.impact_onset_s[idx])
+    }
+}
+
+priv fn round_target_frame(tick: u64, sample_rate: u32, tick_rate_hz: u32) -> u64 {
+    let rate = std.num.max(1u32, tick_rate_hz).to_u64()
+    let sr = std.num.max(1u32, sample_rate).to_u64()
+    (tick * sr + rate / 2) / rate
+}
+
+priv fn is_footstep_event(event: str) -> bool {
+    let lower = std.text.ascii_lower_str(event)
+    lower.contains("foot") || lower.contains("land")
+}
+
+/// Host-side onset-compensated audio cue scheduler keyed to forward transport intervals only.
+pub struct VfxAudioLane {
+    pub bank: VfxAudioCueBank
+    pub loop_epoch: u64 = 0
+    pub last_tick: Option<u64> = .None
+    pub at_loop_start: bool = true
+    pub queued: Vec<VfxAudioCueEntry> = []
+    pub total_pushed: u64 = 0
+    pub has_approximate: bool = false
+    priv fired_keys: Set<(u64, u64, u32)> = Set.new()
+}
+
+pub fn VfxAudioLane.new(sample_rate: u32 = VFX_AUDIO_SAMPLE_RATE) -> VfxAudioLane {
+    VfxAudioLane { bank: VfxAudioCueBank.new(sample_rate) }
+}
+
+pub fn VfxAudioLane.reset(mut lane: VfxAudioLane) {
+    lane.loop_epoch = 0
+    lane.last_tick = .None
+    lane.at_loop_start = true
+    lane.queued.clear()
+    lane.total_pushed = 0
+    lane.has_approximate = false
+    lane.fired_keys.clear()
+}
+
+/// Clears pending forward interval state on seek, scrub, jump, or backward transport. Pushes 0 cues.
+pub fn VfxAudioLane.notify_seek(mut lane: VfxAudioLane, target_tick: u64) {
+    lane.last_tick = .Some(target_tick)
+    lane.at_loop_start = false
+}
+
+/// Marks entry into a fresh forward loop epoch so tick-0 cues fire cleanly on the next loop pass.
+pub fn VfxAudioLane.notify_loop_wrap(mut lane: VfxAudioLane) {
+    lane.loop_epoch += 1
+    lane.last_tick = .None
+    lane.at_loop_start = true
+    lane.fired_keys.clear()
+}
+
+/// Builds an onset-compensated cue entry using measured buffer transient onset (never hardcoded).
+pub fn VfxAudioLane.schedule_cue(lane: VfxAudioLane, cue: studio.AuditionAudioCue, tick_rate_hz: u32) -> VfxAudioCueEntry {
+    let mapping = map_vfx_surface_audio(cue.surface_id)
+    let is_foot = is_footstep_event(cue.event)
+    let (onset_frames, onset_s) = lane.bank.onset_for(mapping.material, is_foot)
+    let target_frame = round_target_frame(cue.tick, lane.bank.sample_rate, tick_rate_hz)
+    let (start_frame, skip_frames): (u64, u64) = if target_frame >= onset_frames {
+        (target_frame - onset_frames, 0)
+    } else {
+        (0, onset_frames - target_frame)
+    }
+    VfxAudioCueEntry {
+        id: cue.id
+        tick: cue.tick
+        event: cue.event.clone()
+        preset: cue.preset.clone()
+        surface_id: cue.surface_id.clone()
+        material: mapping.material
+        approximate: mapping.approximate
+        note: mapping.note.clone()
+        is_footstep: is_foot
+        loop_epoch: lane.loop_epoch
+        target_frame
+        onset_s
+        onset_frames
+        start_frame
+        skip_frames
+        volume: cue.volume
+        pitch_jitter: cue.pitch_jitter
+    }
+}
+
+priv fn VfxAudioLane.push_entry(mut lane: VfxAudioLane, move entry: VfxAudioCueEntry) {
+    if entry.approximate { lane.has_approximate = true }
+    lane.total_pushed += 1
+    lane.queued.push(move entry)
+    if lane.queued.len() > VFX_AUDIO_MAX_QUEUED {
+        let _ = lane.queued.try_remove(0)
+    }
+}
+
+/// Evaluates the half-open forward transport interval `(prev_tick, cur_tick]`.
+/// When `playing_forward == false` or `cur_tick <= prev_tick` (scrub/jump/backward), pushes **0** cues.
+/// When `prev_tick == .None && lane.at_loop_start && playing_forward`, fires cues in `[0, cur_tick]`.
+pub fn VfxAudioLane.advance(
+    mut lane: VfxAudioLane
+    prev_tick: Option<u64>
+    cur_tick: u64
+    playing_forward: bool
+    cues: [studio.AuditionAudioCue]
+    tick_rate_hz: u32
+) -> u64 {
+    if !playing_forward {
+        lane.notify_seek(cur_tick)
+        return 0
+    }
+    let pushed: u64 = 0
+    if prev_tick is .Some(pt) {
+        if cur_tick <= pt {
+            lane.notify_seek(cur_tick)
+            return 0
+        }
+        for cue in cues {
+            if cue.tick > pt && cue.tick <= cur_tick {
+                let key = (lane.loop_epoch, cue.id.tick, cue.id.seq)
+                if lane.fired_keys.insert(key) {
+                    lane.push_entry(lane.schedule_cue(cue, tick_rate_hz))
+                    pushed += 1
+                }
+            }
+        }
+    } else if lane.at_loop_start {
+        for cue in cues {
+            if cue.tick <= cur_tick {
+                let key = (lane.loop_epoch, cue.id.tick, cue.id.seq)
+                if lane.fired_keys.insert(key) {
+                    lane.push_entry(lane.schedule_cue(cue, tick_rate_hz))
+                    pushed += 1
+                }
+            }
+        }
+    } else {
+        lane.last_tick = .Some(cur_tick)
+        return 0
+    }
+    lane.last_tick = .Some(cur_tick)
+    lane.at_loop_start = false
+    pushed
+}
+
+/// Mixes one scheduled cue entry additively into an interleaved stereo `[f32]` buffer at unity rate,
+/// honoring `entry.start_frame` and `entry.skip_frames` so its measured transient lands at `entry.target_frame`.
+pub fn VfxAudioLane.mix_entry_add(lane: VfxAudioLane, entry: VfxAudioCueEntry, mut out_stereo: [f32]) {
+    let out_frames = out_stereo.len() / 2
+    if entry.start_frame >= out_frames { return }
+    let clip = if entry.is_footstep {
+        lane.bank.footsteps.clips[myaku_audio.footstep_clip_index(entry.material, 0)]
+    } else {
+        lane.bank.impact_clips[entry.material.bank_index()]
+    }
+    let clip_frames = clip.frames()
+    if entry.skip_frames >= clip_frames { return }
+    let gain = std.num.clamp(entry.volume, 0.0, 1.0)
+    let avail_src = clip_frames - entry.skip_frames
+    let avail_dst = out_frames - entry.start_frame
+    let n = std.num.min(avail_src, avail_dst)
+    for i in 0..n {
+        let src_base = (entry.skip_frames + i) * 2
+        let dst_base = (entry.start_frame + i) * 2
+        out_stereo[dst_base] += clip.samples[src_base] * gain
+        out_stereo[dst_base + 1] += clip.samples[src_base + 1] * gain
+    }
+}
+
+/// Returns true if any authored cue surface maps approximately (e.g. `water`, `sand`, `snow`).
+pub fn cues_have_approximate_surface(cues: [studio.AuditionAudioCue]) -> bool {
+    for cue in cues {
+        if map_vfx_surface_audio(cue.surface_id).approximate { return true }
+    }
+    false
+}

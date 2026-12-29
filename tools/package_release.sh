@@ -84,7 +84,7 @@ fi
 if grep -E 'myaku://artifacts|Mcp-Session-Id|server/discover|io\.modelcontextprotocol|codemode|myaku_mcp|forbidden_origin|forbidden_host|why_collapse|DiskArtifactStore|LiveMcpBridge|JailedPath|MyakuEngineHost|__myaku_dispatch|lua\.Vm|HttpMcpState|LoopbackHttp|jsonrpc|mcp_stdio' "$scratch/strings"; then
     die "MCP/CodeMode/Lua/HTTP strings in shipping executable"
 fi
-if grep -E 'myaku-studio-contract/|NeutralStudio|ModelWorkbench|ui metal:|blood_ui_|ui_app|studio_app|studio_bloodui|studio_sdl_gameui' "$scratch/strings"; then
+if grep -E 'myaku-studio-contract/|NeutralStudio|ModelWorkbench|VfxFloor|VfxAudition|AuditionTake|VfxOverdrawUniform|vfx_overdraw|vfx_sheet|vfx_bundle|studio_vfx|ui metal:|blood_ui_|ui_app|studio_app|studio_bloodui|studio_sdl_gameui' "$scratch/strings"; then
     die "Studio or Blood UI strings in shipping executable"
 fi
 if grep -E 'myaku\.plugin\.abi@|myaku\.ext\.|__myaku_extensions' "$scratch/strings"; then
@@ -104,7 +104,7 @@ if grep -E '_blood_(ui|mac)_' "$scratch/shipped-symbols" "$scratch/symbols"; the
     die "Blood UI native host in shipping executable"
 fi
 # ui.authority, ui.tokens and ui.doc are allowed: gameui depends on them.
-if grep -E '_blood[$](studio[a-z0-9_]*|ui|ui[._](app|engine|desktop|handoff|inbox|render_plan|terminal|web|smoke|kit|motion|canvas)[a-z0-9_.]*)_' "$scratch/symbols"; then
+if grep -E '_blood[$](studio[a-z0-9_]*|ui|ui[._](app|engine|desktop|handoff|inbox|render_plan|terminal|web|smoke|kit|motion|canvas)[a-z0-9_.]*)_|VfxFloor|VfxAudition|AuditionTake|VfxOverdrawUniform|vfx_overdraw|vfx_sheet|vfx_bundle|studio_vfx' "$scratch/symbols"; then
     die "Studio or Blood UI symbols in shipping executable"
 fi
 # Catches a dependency even when dead code removal hides its symbols.

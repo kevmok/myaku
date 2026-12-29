@@ -1,0 +1,387 @@
+// Frame-cadence, BLAKE3 content-hashed hot-reload watcher for the 3 jailed VFX files:
+//   prefabs/vfx/recipes.json
+//   prefabs/vfx/looks.json
+//   prefabs/vfx/sets.json
+// Detects same-size and same-mtime edits, suppresses own-write echoes and formatting-only edits,
+// keeps last-good VFX rendered cleanly on syntax/partial/missing errors, and raises explicit
+// conflicts instead of overwriting dirty local edits.
+namespace lab_app
+
+pub const VFX_DIR_REL: str = "prefabs/vfx"
+pub const VFX_RECIPES_FILE: str = "recipes.json"
+pub const VFX_LOOKS_FILE: str = "looks.json"
+pub const VFX_SETS_FILE: str = "sets.json"
+pub const VFX_MAX_FILE_BYTES: u64 = 1024 * 1024
+pub const VFX_POLL_INTERVAL_NS: u64 = 16_000_000
+pub const VFX_ERROR_MAX_CHARS: u64 = 160
+
+@derive(Eq, Show)
+pub enum VfxReloadStatus {
+    Idle
+    Pending
+    Loaded { generation: u64 }
+    Failed { error: str }
+    Conflict { external_hashes: author.VfxDocHashes }
+}
+
+pub fn VfxReloadStatus.badge(status: VfxReloadStatus) -> str {
+    match status {
+        .Idle => "Idle"
+        .Pending => "Pending"
+        .Loaded { generation } => "Gen #$generation"
+        .Failed { .. } => "Failed"
+        .Conflict { .. } => "Conflict"
+    }
+}
+
+pub struct VfxRawDocs {
+    pub recipes: str
+    pub looks: str
+    pub sets: str
+    pub hashes: [str; 3]
+}
+
+pub enum VfxReloadEvent {
+    Quiet
+    Pending
+    Reloaded {
+        lib: author.VfxLibrary
+        doc_hashes: author.VfxDocHashes
+        raw_hashes: [str; 3]
+        summary: str
+    }
+    Failed { error: str }
+    Conflict {
+        external_lib: author.VfxLibrary
+        external_doc_hashes: author.VfxDocHashes
+        external_raw_hashes: [str; 3]
+        summary: str
+    }
+}
+
+pub struct VfxIoError {
+    pub message: str
+}
+
+priv fn vfx_io_err(raw: str) -> VfxIoError {
+    VfxIoError { message: sanitize_vfx_error(raw) }
+}
+
+/// Sanitizes an error message to a single printable line of at most 160 characters.
+pub fn sanitize_vfx_error(raw: str) -> str {
+    let cleaned = studio.feed_summary(raw)
+    if cleaned.is_empty() { "VFX reload failed" } else { cleaned }
+}
+
+/// Walks every relative component under `root` via `lstat` before any canonicalization,
+/// refusing symlinks (including same-directory symlinks) and non-directory parents.
+priv fn reject_symlinks_rel(root: str, raw_rel: str, allow_missing_leaf: bool) needs { std.sys.Fs } fails { VfxIoError } {
+    let jailed = codemode.JailedPath.parse(raw_rel) catch {
+        _ => fail vfx_io_err("VFX path '$raw_rel' is invalid or escapes workspace")
+    }
+    let root_canon = std.sys.Fs.resolve(root) catch {
+        _ => fail vfx_io_err("workspace root unavailable")
+    }
+    let segs = jailed.segments()
+    let cur = root_canon
+    for i in 0..segs.len() {
+        cur = std.path.join(cur, segs[i])
+        let is_leaf = i + 1 == segs.len()
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if st.kind == .Symlink {
+                    fail vfx_io_err("symlink refused at '$raw_rel'")
+                }
+                if !is_leaf && st.kind != .Dir {
+                    fail vfx_io_err("parent path of '$raw_rel' is not a directory")
+                }
+            }
+            .Err(e) => {
+                if allow_missing_leaf && is_leaf && e.kind == .NotFound { return }
+                if e.kind == .NotFound { fail vfx_io_err("$raw_rel missing") }
+                fail vfx_io_err("cannot stat '$raw_rel'")
+            }
+        }
+    }
+}
+
+priv fn vfx_dir_canon(root: str, dir_rel: str) -> str needs { std.sys.Fs } fails { VfxIoError } {
+    reject_symlinks_rel(root, dir_rel, false)?
+    let (_, canon) = myaku_mcp.canonicalize_within_root(root, dir_rel) catch {
+        _ => fail vfx_io_err("VFX directory '$dir_rel' escaped workspace")
+    }
+    let st = std.sys.Fs.lstat(canon) catch { _ => fail vfx_io_err("VFX directory '$dir_rel' unavailable") }
+    if st.kind != .Dir { fail vfx_io_err("VFX directory '$dir_rel' is not a real directory") }
+    canon
+}
+
+/// Reads one jailed regular VFX JSON file (`<= 1 MiB`), refusing symlinks and special files.
+pub fn read_vfx_file_jailed(root: str, dir_rel: str, name: str) -> (str, str) needs { std.sys.Fs } fails { VfxIoError } {
+    let rel = "$dir_rel/$name"
+    reject_symlinks_rel(root, rel, false)?
+    let dir_canon = vfx_dir_canon(root, dir_rel)?
+    let (_, canon) = myaku_mcp.canonicalize_within_root(root, rel) catch {
+        _ => fail vfx_io_err("$name is outside workspace")
+    }
+    if canon != std.path.join(dir_canon, name) {
+        fail vfx_io_err("$name must reside directly in $dir_rel")
+    }
+    let st = std.sys.Fs.lstat(canon) catch { e => {
+        if e.kind == .NotFound { fail vfx_io_err("$name missing") }
+        fail vfx_io_err("$name cannot be stat'd")
+    } }
+    if st.kind != .File { fail vfx_io_err("$name is not a regular file") }
+    if st.len > VFX_MAX_FILE_BYTES { fail vfx_io_err("$name exceeds 1 MiB limit") }
+    let fd = std.sys.Fs.open(canon, .ReadNonBlockNoFollow) catch { _ => fail vfx_io_err("$name cannot be opened") }
+    let read_res: Result<Vec<u8>, VfxIoError> = try {
+        let fd_st = std.sys.Fs.stat_fd(fd) catch { _ => fail vfx_io_err("$name stat failed") }
+        if fd_st.kind != .File { fail vfx_io_err("$name is not a regular file") }
+        if fd_st.len > VFX_MAX_FILE_BYTES { fail vfx_io_err("$name exceeds 1 MiB limit") }
+        let bytes = std.sys.Fs.read_regular_bounded_fd(fd, VFX_MAX_FILE_BYTES) catch { _ => fail vfx_io_err("$name read failed or grew >1 MiB") }
+        let after = std.sys.Fs.lstat(canon) catch { _ => fail vfx_io_err("$name disappeared during read") }
+        if after.kind != .File || after.file_id() != fd_st.file_id() {
+            fail vfx_io_err("$name replaced during read")
+        }
+        bytes.view_of().to_vec()
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let bytes = read_res?
+    let text = std.text.from_utf8(bytes) catch { _ => fail vfx_io_err("$name is not valid UTF-8") }
+    let digest = author.vfx_blake3_hex(text)
+    (move text, move digest)
+}
+
+/// Reads all 3 jailed VFX library documents and returns their raw contents + BLAKE3 hashes.
+pub fn read_vfx_raw_docs(root: str, dir_rel: str) -> VfxRawDocs needs { std.sys.Fs } fails { VfxIoError } {
+    let (recipes, h0) = read_vfx_file_jailed(root, dir_rel, VFX_RECIPES_FILE)?
+    let (looks, h1) = read_vfx_file_jailed(root, dir_rel, VFX_LOOKS_FILE)?
+    let (sets, h2) = read_vfx_file_jailed(root, dir_rel, VFX_SETS_FILE)?
+    VfxRawDocs { recipes, looks, sets, hashes: [h0, h1, h2] }
+}
+
+/// Atomically replaces one jailed VFX file in the same directory (temp file -> write_all -> close -> rename).
+pub fn write_vfx_file_atomic(root: str, dir_rel: str, name: str, content: str) -> str needs { std.sys.Fs } fails { VfxIoError } {
+    let bytes = std.bytes.of_str(content)
+    if bytes.len() > VFX_MAX_FILE_BYTES { fail vfx_io_err("$name exceeds 1 MiB limit") }
+    let rel = "$dir_rel/$name"
+    reject_symlinks_rel(root, rel, true)?
+    let dir_canon = vfx_dir_canon(root, dir_rel)?
+    let (_, target) = myaku_mcp.canonicalize_within_root(root, rel) catch {
+        _ => fail vfx_io_err("$name is outside workspace")
+    }
+    if target != std.path.join(dir_canon, name) {
+        fail vfx_io_err("$name must reside directly in $dir_rel")
+    }
+    let existing = try std.sys.Fs.lstat(target)
+    if existing is .Ok(st) && st.kind != .File {
+        fail vfx_io_err("$name is a link or non-regular file")
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(target)
+    let tmp = std.path.join(dir_canon, ".${name}.$pid-$nonce.tmp")
+    let fd = std.sys.Fs.open(tmp, .CreateNew) catch { _ => fail vfx_io_err("cannot create temp file for $name") }
+    errdefer { let _ = try std.sys.Fs.remove(tmp) }
+    let wrote = try {
+        std.sys.Fs.write_all(fd, bytes) catch { _ => fail vfx_io_err("cannot write temp file for $name") }
+        std.sys.Fs.stat_fd(fd) catch { _ => fail vfx_io_err("cannot stat temp file for $name") }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let _ = wrote?
+    reject_symlinks_rel(root, rel, true)?
+    let check_dir = vfx_dir_canon(root, dir_rel)?
+    if check_dir != dir_canon { fail vfx_io_err("$dir_rel was replaced during save") }
+    let check_target = try std.sys.Fs.lstat(target)
+    if check_target is .Ok(st) && st.kind != .File {
+        fail vfx_io_err("$name became a non-regular file during save")
+    }
+    std.sys.Fs.rename(tmp, target) catch { _ => fail vfx_io_err("cannot rename temp file onto $name") }
+    author.vfx_blake3_hex(content)
+}
+
+priv fn changed_files_summary(old_h: [str; 3], new_h: [str; 3]) -> str {
+    let names: Vec<str> = []
+    let labels: [str; 3] = [VFX_RECIPES_FILE, VFX_LOOKS_FILE, VFX_SETS_FILE]
+    for i in 0..3 {
+        if old_h[i] != new_h[i] { names.push(labels[i].clone()) }
+    }
+    if names.is_empty() { "VFX reloaded" } else { "Reloaded ${std.text.join(names, ", ")}" }
+}
+
+pub struct VfxWatcher {
+    pub root: str
+    pub dir_rel: str = VFX_DIR_REL
+    pub status: VfxReloadStatus = .Idle
+    last_poll_ns: u64 = 0
+    has_polled: bool = false
+    pub last_raw_hashes: [str; 3]
+    pub last_doc_hashes: author.VfxDocHashes
+    pending_error_sig: Option<str> = .None
+    last_failed_error: Option<str> = .None
+    own_write_hashes: Option<[str; 3]> = .None
+    last_conflict_raw: Option<[str; 3]> = .None
+    pub conflict_doc_hashes: Option<author.VfxDocHashes> = .None
+    pub conflict_raw_hashes: Option<[str; 3]> = .None
+    pub conflict_lib: Vec<author.VfxLibrary> = []
+}
+
+pub fn VfxWatcher.new(root: str, dir_rel: str, raw_hashes: [str; 3], doc_hashes: author.VfxDocHashes) -> VfxWatcher {
+    VfxWatcher {
+        root: root.clone()
+        dir_rel: dir_rel.clone()
+        last_raw_hashes: raw_hashes.clone()
+        last_doc_hashes: doc_hashes.clone()
+    }
+}
+
+/// Records an explicit Save so the subsequent poll suppresses our own-write echo.
+pub fn VfxWatcher.note_own_write(mut w: VfxWatcher, raw_hashes: [str; 3], doc_hashes: author.VfxDocHashes) {
+    w.own_write_hashes = .Some(raw_hashes.clone())
+    w.last_raw_hashes = raw_hashes.clone()
+    w.last_doc_hashes = doc_hashes.clone()
+    w.pending_error_sig = .None
+    w.last_failed_error = .None
+    w.clear_conflict()
+    w.status = .Idle
+}
+
+/// Clears any staged external conflict (after Keep Mine or Load Disk).
+pub fn VfxWatcher.clear_conflict(mut w: VfxWatcher) {
+    w.last_conflict_raw = .None
+    w.conflict_doc_hashes = .None
+    w.conflict_raw_hashes = .None
+    w.conflict_lib.clear()
+}
+
+/// Marks the staged external disk version as accepted (used by Load Disk).
+pub fn VfxWatcher.accept_conflict(mut w: VfxWatcher, raw_hashes: [str; 3], doc_hashes: author.VfxDocHashes, generation: u64) {
+    w.last_raw_hashes = raw_hashes.clone()
+    w.last_doc_hashes = doc_hashes.clone()
+    w.pending_error_sig = .None
+    w.last_failed_error = .None
+    w.clear_conflict()
+    w.status = .Loaded { generation }
+}
+
+/// Stages an external disk conflict discovered outside `poll` (e.g. during a Save preflight check).
+pub fn VfxWatcher.stage_conflict(
+    mut w: VfxWatcher
+    external_lib: author.VfxLibrary
+    external_doc_hashes: author.VfxDocHashes
+    external_raw_hashes: [str; 3]
+) {
+    w.last_conflict_raw = .Some(external_raw_hashes.clone())
+    w.conflict_raw_hashes = .Some(external_raw_hashes.clone())
+    w.conflict_doc_hashes = .Some(external_doc_hashes.clone())
+    w.conflict_lib.clear()
+    w.conflict_lib.push(external_lib.clone())
+    w.status = .Conflict { external_hashes: external_doc_hashes.clone() }
+}
+
+/// Marks the current disk bytes as acknowledged while preserving dirty local edits (used by Keep Mine).
+pub fn VfxWatcher.dismiss_conflict_keep_mine(mut w: VfxWatcher) {
+    if w.conflict_raw_hashes is .Some(rh) {
+        w.last_raw_hashes = rh.clone()
+    }
+    if w.conflict_doc_hashes is .Some(dh) {
+        w.last_doc_hashes = dh.clone()
+    }
+    w.pending_error_sig = .None
+    w.last_failed_error = .None
+    w.clear_conflict()
+    w.status = .Idle
+}
+
+priv fn VfxWatcher.handle_error(mut w: VfxWatcher, error_msg: str) -> VfxReloadEvent {
+    let err = sanitize_vfx_error(error_msg)
+    if w.pending_error_sig != .Some(err.clone()) {
+        w.pending_error_sig = .Some(err.clone())
+        w.status = .Pending
+        return .Pending
+    }
+    // Second consecutive poll sees the same failure: emit once per distinct error.
+    if w.last_failed_error == .Some(err.clone()) {
+        return .Quiet
+    }
+    w.last_failed_error = .Some(err.clone())
+    w.status = .Failed { error: err.clone() }
+    .Failed { error: err }
+}
+
+/// Polls the 3 jailed VFX files using BLAKE3 content hashes at frame cadence (`<= 16 ms`).
+/// Pass `force: true` in deterministic unit tests or after manual triggers.
+pub fn VfxWatcher.poll(mut w: VfxWatcher, now_ns: u64, local_dirty: bool, force: bool = false) -> VfxReloadEvent needs { std.sys.Fs } {
+    if !force && w.has_polled && now_ns >= w.last_poll_ns && now_ns - w.last_poll_ns < VFX_POLL_INTERVAL_NS {
+        return .Quiet
+    }
+    w.has_polled = true
+    w.last_poll_ns = now_ns
+
+    let docs = match try read_vfx_raw_docs(w.root, w.dir_rel) {
+        .Ok(d) => d
+        .Err(err) => return w.handle_error(err.message)
+    }
+
+    if docs.hashes == w.last_raw_hashes {
+        w.pending_error_sig = .None
+        w.last_failed_error = .None
+        if w.status is .Pending | .Failed { .. } {
+            w.status = .Idle
+        }
+        return .Quiet
+    }
+
+    if w.own_write_hashes == .Some(docs.hashes.clone()) {
+        w.last_raw_hashes = docs.hashes
+        w.own_write_hashes = .None
+        w.pending_error_sig = .None
+        w.last_failed_error = .None
+        return .Quiet
+    }
+
+    // Parse and validate before deciding semantic equality or conflict.
+    let lib = match try author.VfxLibrary.decode(docs.recipes, docs.looks, docs.sets) {
+        .Ok(l) => l
+        .Err(e) => return w.handle_error("${e.path}: ${e.error}")
+    }
+    let doc_hashes = match try author.compute_vfx_doc_hashes(lib.recipes, lib.looks, lib.sets) {
+        .Ok(h) => h
+        .Err(e) => return w.handle_error("${e.path}: ${e.error}")
+    }
+
+    // Valid read clears any prior transient syntax/IO failure state.
+    w.pending_error_sig = .None
+    w.last_failed_error = .None
+
+    // Formatting-only edit: raw bytes changed, canonical semantic BLAKE3 hashes match.
+    if doc_hashes == w.last_doc_hashes {
+        w.last_raw_hashes = docs.hashes
+        w.clear_conflict()
+        w.status = .Idle
+        return .Quiet
+    }
+
+    // Never silently overwrite dirty local edits.
+    if local_dirty {
+        if w.last_conflict_raw == .Some(docs.hashes.clone()) {
+            return .Quiet
+        }
+        let summary = "Disk changed (${changed_files_summary(w.last_raw_hashes, docs.hashes)}) while local edits are dirty"
+        w.last_conflict_raw = .Some(docs.hashes.clone())
+        w.conflict_raw_hashes = .Some(docs.hashes.clone())
+        w.conflict_doc_hashes = .Some(doc_hashes.clone())
+        w.conflict_lib.clear()
+        w.conflict_lib.push(lib.clone())
+        w.status = .Conflict { external_hashes: doc_hashes.clone() }
+        return .Conflict {
+            external_lib: lib
+            external_doc_hashes: doc_hashes
+            external_raw_hashes: docs.hashes
+            summary
+        }
+    }
+
+    let summary = changed_files_summary(w.last_raw_hashes, docs.hashes)
+    w.last_raw_hashes = docs.hashes.clone()
+    w.last_doc_hashes = doc_hashes.clone()
+    w.clear_conflict()
+    .Reloaded { lib, doc_hashes, raw_hashes: docs.hashes, summary }
+}

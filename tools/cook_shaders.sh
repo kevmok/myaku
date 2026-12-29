@@ -345,6 +345,13 @@ pub fn embedded_studio_msl_shaders() -> Vec<Vec<u8>> {
     greybox_grid_msl(mut blobs)
     blobs
 }
+
+/// Lab-only two-channel VFX overdraw fragment stage (never linked into player).
+pub fn embedded_vfx_overdraw_msl_shaders() -> Vec<Vec<u8>> {
+    let blobs: Vec<Vec<u8>> = []
+    vfx_overdraw_msl(mut blobs)
+    blobs
+}
 BLOOD
 
 manifests=("$tmp/manifest.json" "$tmp/studio.json")
@@ -368,12 +375,12 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
     style_lit:frag style_terrain:frag style_retro style_retro_lbs:vert style_retro_dqs:vert \
     style_retro_instanced:vert style_retro_wind:vert style_retro_depth:frag style_retro_terrain \
     style_resolve:frag style_point:frag style_tensor:frag style_tensor_blur:frag style_oil:frag vfx particle_analytic \
-    debug_draw greybox_grid:frag; do
+    debug_draw greybox_grid:frag vfx_overdraw:frag; do
     name=${program%%:*}
     # The player reads the main manifest and its binding table. Keep even the
     # names and paths of Studio's optional shaders out of both.
     group=0
-    case "$name" in debug_draw|greybox_grid) group=1 ;; esac
+    case "$name" in debug_draw|greybox_grid|vfx_overdraw) group=1 ;; esac
     exts="vert frag"
     if [[ $program == *:* ]]; then exts=${program#*:}; fi
     printf '\npriv fn %s_msl(mut blobs: Vec<Vec<u8>>) {\n' "$name" >> "$fallback"
@@ -417,6 +424,7 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
             contact_filter.frag) samplers=2 contact_filter_fs=$index ;;
             terrain3d.frag) uniforms=3 samplers=9 ;;
             vfx.frag) samplers=4 ;;
+            vfx_overdraw.frag) samplers=4 ;;
             water3d.frag) uniforms=3 samplers=5 ;;
             sky_hdr.frag) samplers=1 ;;
             pbr3d_wind_instanced.vert|depth_wind_instanced.vert) storage=1 ;;
@@ -490,8 +498,9 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
                 outline_dqs.vert) layout="0 16 0 0 64 80 96 0 112" ;;
                 particle_soft.vert) layout="0 16 32 0 0 64 80 96 0 112" ;;
                 particle_soft.frag) layout="0 16 32 48" ;;
-                vfx.vert) layout="0 64 80 96 112" ;;
-                vfx.frag) layout="0 16 32 48 64 80 96 112 128 144 160" ;;
+                vfx.vert) layout="0 64 80 96" ;;
+                vfx.frag) layout="0 16 32 48 64 80 96 112 128 144" ;;
+                vfx_overdraw.frag) layout="0 16 32 48 64 80 96 112 128 144" ;;
                 terrain3d.vert) layout="0 64" ;;
                 terrain3d.frag|style_retro_terrain.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 752 768 784 800 0 256 272 288 304 320 336 0 16 80 96 112 816 352 128" ;;
                 water3d.vert) layout="0 64 80 96 112" ;;
