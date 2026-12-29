@@ -10,7 +10,7 @@ Texture2D<float4> motion_tex : register(t3, space2);
 SamplerState motion_samp : register(s3, space2);
 
 cbuffer VfxFragUniform : register(b0, space3) {
-    uint4 flags;          // features, atlas columns, atlas rows, reserved
+    uint4 flags;          // features, atlas columns, atlas rows, peak radiance as float bits (0 disables)
     float4 projection;    // projection matrix z.z, w.z, z.w, w.w
     float4 screen_fade;   // 1 / screen size, fade distance, contrast
     float4 look;          // emission, additive, opacity, fractional frame
@@ -124,24 +124,22 @@ float4 fs_main(float4 pos : SV_Position, float2 raw : TEXCOORD0, float4 color : 
         float2 q = uv * erode.w + animation.xy;
         noise_mul = noise2(q) * 0.7 + noise2(q * 2.13 + 7.3) * 0.3;
     }
-    float n = texel.a * noise_mul;
-    float intensity = n;
+    // Erosion, the burn rim and the gradient share one noisy, optionally stepped mask.
+    bool by_rgb = enabled(GRADIENT_BY_RGB);
+    float intensity = (by_rgb ? max(texel.r, max(texel.g, texel.b)) : texel.a) * noise_mul;
     if (enabled(POSTERIZE)) {
         float levels = max(2.0, floor(burn.w)) - 1.0;
         intensity = round(intensity * levels) / levels;
     }
     float3 rgb = color.rgb * texel.rgb;
-    if (enabled(GRADIENT_BY_RGB)) {
-        float mask_in = max(texel.r, max(texel.g, texel.b)) * noise_mul;
-        if (enabled(POSTERIZE)) {
-            float levels = max(2.0, floor(burn.w)) - 1.0;
-            mask_in = round(mask_in * levels) / levels;
+    if (by_rgb || enabled(GRADIENT)) {
+        float4 ramp = gradient_lut.SampleLevel(gradient_samp, float2(saturate(intensity), 0.5), 0);
+        if (by_rgb) {
+            rgb = color.rgb * ramp.rgb;
+            alpha *= texel.a * ramp.a;
+        } else {
+            rgb *= ramp.rgb;
         }
-        float4 ramp = gradient_lut.SampleLevel(gradient_samp, float2(saturate(mask_in), 0.5), 0);
-        rgb = color.rgb * ramp.rgb;
-        alpha *= ramp.a;
-    } else if (enabled(GRADIENT)) {
-        rgb *= gradient_lut.SampleLevel(gradient_samp, float2(saturate(intensity), 0.5), 0).rgb;
     }
     if (enabled(ERODE)) {
         // Both edges translate with the threshold. The burn band retains width w throughout
@@ -151,11 +149,11 @@ float4 fs_main(float4 pos : SV_Position, float2 raw : TEXCOORD0, float4 color : 
         float rim = 1.0 - smoothstep(t + w, t + 2.0 * w, intensity);
         alpha *= keep;
         rgb += rim * burn.rgb;
-    } else if (enabled(GRADIENT_BY_RGB)) {
-        alpha *= texel.a;
-    } else {
+    } else if (!by_rgb) {
         alpha *= intensity;
     }
+    rgb *= look.x;
+    float additive = saturate(look.y);
     if (enabled(REFRACT) && !enabled(MOTION)) {
         uint rw, rh;
         motion_tex.GetDimensions(rw, rh);
@@ -167,7 +165,14 @@ float4 fs_main(float4 pos : SV_Position, float2 raw : TEXCOORD0, float4 color : 
         float2 refr_uv = clamp(screen_uv + offset, half_texel, 1.0 - half_texel);
         float3 bg = motion_tex.SampleLevel(motion_samp, refr_uv, 0).rgb;
         float3 tint = lerp(float3(1.0, 1.0, 1.0), color.rgb, saturate(look.z));
-        return float4(bg * tint * alpha, alpha);
+        rgb = bg * tint;
+        additive = 0.0;
     }
-    return float4(rgb * look.x * alpha, alpha * (1.0 - saturate(look.y)));
+    // Limit the composed linear signal, preserving hue and premultiplied coverage.
+    if (flags.w != 0) {
+        float cap = asfloat(flags.w);
+        rgb *= cap / max(cap, max(rgb.r, max(rgb.g, rgb.b)));
+        alpha = saturate(alpha);
+    }
+    return float4(rgb * alpha, alpha * (1.0 - additive));
 }
