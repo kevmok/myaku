@@ -1,6 +1,6 @@
 # Game Feel & Combat Primitives — Commit-Pinned Wave Plan
 
-**Status:** In Progress  
+**Status:** Ready for merge (`game-feel-primitives`, verified at `ae16465`)  
 **Baseline:** `game-feel-primitives` (`b285b62`, branched from `main` at `b285b6260621fce3b24f20231fdbba1ce088099f` — *Merge Myaku VFX Studio (Waves 0-4)*)  
 **Toolchain:** `blood 0.0.25`
 
@@ -104,3 +104,46 @@ After Wave 2 is green:
 2. Fix all proven findings on `game-feel-primitives` (targeted review-fix commits).
 3. Re-run all Wave 2 Structural, Observed, and Causal gates.
 4. Close this plan with **Measured** results and **Departures from this plan**.
+
+---
+
+## 5. Measured Results
+
+Verified on integration branch `game-feel-primitives` at `ae16465` (base `b285b62`, 0 merge conflicts across all 11 parallel worktrees):
+
+### Wave 1 Feature Commits (Merged Cleanly)
+- **Track A (`5dc5d40`):** `pkg/phys2/combat2d.blood`, `pkg/phys3/combat3d.blood`, `pkg/motion/combat.blood` + tests.
+- **Track B (`a132ea2`):** `pkg/core/accessibility.blood`, `pkg/feel/{package,aim_assist,pickup_magnet}.blood`, `pkg/gameui/accessibility_menu.blood` + tests.
+- **Track C (`69cf5b9`):** `pkg/gameplay/last_chance.blood` + tests.
+- **Track D (`971cc61`):** `pkg/char/{dash,lib}.blood` + tests.
+- **Track E (`a6ce70c`):** `pkg/cam/lead3d.blood` + tests.
+- **Track F (`50180d9`):** `pkg/ai/offscreen.blood` + tests.
+- **Track G (`2964a3f`):** `pkg/audio/mixer.blood` + tests.
+
+### Wave 3 Cross-Family Review & Hardening Commits
+- Independent read-only reviews by `gpt-6.3-astra @high` (Tracks A, D, E, G: 0 P0, 7 P1, 5 P2) and `claude-opus-5-6 @high` (Tracks B, C, F, Docs: 0 P0, 3 P1, 8 P2).
+- **Fix 1 (`fa84e4a`):** Audio explicit `layer_index` reconciliation (zero sequence bit-aliasing), unemitted voice silent cancel & fractional-rate occlusion smoothing, and onset-split HDR exclusion for silent delayed voices (`pkg/audio`: 115/115).
+- **Fix 2 (`8a5b4db`):** Ground/rising-platform dash support preservation, buffered-jump arbitration, mantle cooldown/landing refill, and disabled-config hash invariance (`pkg/char` + `pkg/kits`: 83/83).
+- **Fix 3 (`6d8aedd`):** Relative parallelism epsilon & exact endpoint `lerp_capsule_3d` in `phys3`, and non-compounding `unscaled_target` / `last_anchor` / zero-`max_lead_m` fixes in `cam` (`pkg/phys3` + `pkg/cam`: 317/317).
+- **Fix 4 (`c452ffb`):** Cone-bounded bullet magnetism + same-entity dedup, `cancel_on_los_lost` latch gating, `StatSpec.min` lethality check, `OffscreenObservation` + `OffscreenDecision.eligible(attack_committed)` + `offscreen_permitted` windup survival (`pkg/feel` + `pkg/gameplay` + `pkg/ai`: 93/93).
+- **Docs (`a0584e7`, `ae16465`):** Updated `docs/animation-and-feel.md`, `docs/gameplay.md`, `docs/controls-accessibility.md`, `docs/decision-ai.md`, and `docs/audio-mix.md`.
+
+### Final Evidence-Tiered Gate Results (`ae16465`)
+| Evidence | Gate | Result |
+|---|---|---|
+| **Structural** | `blood check --frozen` (entire workspace incl. `apps/player`, `apps/lab`, `apps/studio`) | `ok: check` (exit 0) |
+| **Structural** | `blood lint --frozen` across all 11 touched packages | `ok: 0 lint findings` |
+| **Structural** | `caps: []` / `test_caps: []` preserved on `myaku_feel`, `gameplay`, `myaku_ai`; zero SDL3/lab/inspector imports in `pkg/` diff | Pass (0 violations) |
+| **Observed** | `blood test --frozen --engine native pkg/core pkg/feel pkg/gameplay pkg/phys2 pkg/phys3 pkg/motion pkg/char pkg/cam pkg/ai pkg/audio pkg/gameui pkg/observe pkg/kits` | `1254 / 1254 passed` (`0 failed`, `0 skipped`, `0 refused`) |
+| **Observed** | Warmed `@budget(max_heap_allocs: 0)` kernel & `std.perf.heap_allocs()` checks across all 7 tracks | Pass (`0` heap allocs in warmed hot paths) |
+| **Observed** | Steam Deck 1280×800 `audit_accessibility_menu` at all 5 presets + `ui_scale: 2.0` (`pkg/observe`) | Pass (`0` `HitTarget` / `TextTooSmall` / clipping findings) |
+| **Causal** | Legacy replay & golden digest preservation (`pkg/kits`, `pkg/char`, `pkg/motion`, `pkg/audio`) | Pass (zero golden digest edits) |
+
+---
+
+## 6. Departures from This Plan
+
+1. **Extended `pkg/audio/reconcile.blood` in Wave 3 Fix 1 (`fa84e4a`):** Wave 1 Track G initially kept `reconcile.blood` untouched by XORing bits 30–31 of `id.seq`, which Astra's review proved aliases unrelated full-width hashed sequences (`multiplayer2d.blood:210`). Adding a defaulted `layer_index: u8 = 0` to `OccurrenceEntry` eliminated all aliasing while keeping existing callers unchanged.
+2. **Grouped offscreen booleans into `OffscreenObservation` (`c452ffb`):** Replacing adjacent `(wants_attack, attack_committed)` parameters with `OffscreenObservation` and adding `OffscreenDecision.eligible(attack_committed)` resolved Opus's `EncounterSim` windup-cancellation bug and eliminated the 2 `lint[bool_param_flag]` advisories so the entire touched workspace passes with `0 lint findings`.
+3. **Cone-bounded grazing bullet magnetism (`c452ffb`):** Rather than snapping grazing targets all the way to `target.point` (which allowed >4° or backwards snaps on large melee-range targets), grazing corrections rotate toward `target.point` by `min(center_deg, effective_cone_deg)` and reject targets behind the aim ray (`dot <= 0.0`).
+4. **Public config parameter naming (`config` vs `cfg`):** New public functions use `config:` instead of `cfg:` to satisfy `lint[banned_knob_name]` and match existing Myaku conventions.
