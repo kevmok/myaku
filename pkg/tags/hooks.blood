@@ -99,6 +99,8 @@ pub struct DamageHookRule {
     pub entry: HookEntry
     pub action: DamageHookAction
     pub emit_followup_tag: TagId = TAG_INVALID
+    /// Optional additional predicate on the incoming damage tag.
+    pub query_index: Option<u64> = .None
 }
 
 @derive(Copy, Eq)
@@ -114,6 +116,7 @@ pub struct HookDeltaRecord {
 
 pub struct DamagePipeline {
     pub rules: Vec<DamageHookRule> = []
+    pub queries: Vec<Vec<TagQueryOp>> = []
 }
 
 pub struct DamagePipelineResult {
@@ -130,6 +133,13 @@ pub fn DamagePipeline.new() -> DamagePipeline {
 
 pub fn DamagePipeline.register(mut p: DamagePipeline, rule: DamageHookRule) {
     p.rules.push(rule)
+}
+
+/// Attach a predicate without changing the Copy layout of the instructions.
+/// Use prepare_for to check it against the compiled registry.
+pub fn DamagePipeline.register_query(mut p: DamagePipeline, rule: DamageHookRule, move query: Vec<TagQueryOp>) {
+    p.rules.push(DamageHookRule { query_index: .Some(p.queries.len()), ..rule })
+    p.queries.push(move query)
 }
 
 priv fn compare_hook_entries(a: HookEntry, b: HookEntry) -> Ordering {
@@ -198,34 +208,61 @@ priv fn ordered_rules(p: DamagePipeline) -> Vec<DamageHookRule> {
 }
 
 @derive(Copy, Eq, Show)
-pub enum DamageRuleError { DuplicateKey, InvalidChannel, InvalidClamp }
+pub enum DamageRuleError { DuplicateKey, InvalidChannel, InvalidClamp, InvalidPhase, InvalidQuery, InvalidTag }
 
 /// Frozen rules and reusable result buffers. Prepare once per dispatch lane
 /// after registration. Handlers and follow-ups remain valid until the next hit.
 pub struct PreparedDamage {
     priv ordered: Vec<DamageHookRule>
+    priv queries: Vec<Vec<TagQueryOp>>
     priv executed: Vec<u16>
     priv followups: Vec<TagId>
 }
 
 pub fn DamagePipeline.prepare(p: DamagePipeline) -> PreparedDamage fails { DamageRuleError } {
+    prepare_rules(p, .None)?
+}
+
+/// Validate tag references and RPN predicates against the registry for this revision.
+pub fn DamagePipeline.prepare_for(p: DamagePipeline, reg: TagRegistry) -> PreparedDamage fails { DamageRuleError } {
+    prepare_rules(p, .Some(reg))?
+}
+
+priv fn prepare_rules(p: DamagePipeline, registry: Option<view TagRegistry>) -> PreparedDamage fails { DamageRuleError } {
+    for query in p.queries {
+        let .Some(reg) = registry else { fail .InvalidQuery }
+        if !validate_tag_query(reg, query) { fail .InvalidQuery }
+    }
     let ordered = ordered_rules(p)
     for i in 0..ordered.len() {
         if i > 0 && compare_hook_entries(ordered[i - 1].entry, ordered[i].entry) == .Equal {
             fail .DuplicateKey
         }
-        match ordered[i].action {
+        let rule = ordered[i]
+        let phase = rule.entry.phase
+        if rule.query_index is .Some(q) && q >= p.queries.len() { fail .InvalidQuery }
+        if rule.emit_followup_tag != TAG_INVALID && phase != .PostCommit { fail .InvalidPhase }
+        if registry is .Some(reg) && (rule.entry.required_tag.raw.to_u64() > reg.len() ||
+            rule.emit_followup_tag.raw.to_u64() > reg.len()) { fail .InvalidTag }
+        match rule.action {
+            .Cancel { reason } => {
+                if phase != .Invulnerability && phase != .Incoming { fail .InvalidPhase }
+                if registry is .Some(reg) && reason.raw.to_u64() > reg.len() { fail .InvalidTag }
+            }
             .AddChannel { channel, amount } => {
+                if phase != .Modify { fail .InvalidPhase }
                 if !amount.is_finite() || channel == .Clamp || channel == .Cancel { fail .InvalidChannel }
             }
             .SetClamp { min, max } => {
+                if phase != .Modify && phase != .PreCommit { fail .InvalidPhase }
                 if !min.is_finite() || !max.is_finite() || min < 0.0 || min > max { fail .InvalidClamp }
             }
-            _ => {}
+            .AuditOnly => {}
         }
     }
     PreparedDamage {
         ordered: move ordered
+        queries: p.queries.clone()
         executed: Vec.with_capacity<u16>(p.rules.len())
         followups: Vec.with_capacity<TagId>(p.rules.len())
     }
@@ -245,7 +282,7 @@ pub fn PreparedDamage.clear_output(mut p: PreparedDamage) {
 pub fn PreparedDamage.execute(mut p: PreparedDamage, reg: TagRegistry, initial: DamageContainer) -> DamageContainer {
     p.clear_output()
     let deltas: Vec<HookDeltaRecord> = []
-    run_ordered(p.ordered, reg, initial, false, mut p.executed, mut p.followups, mut deltas)
+    run_ordered(p.ordered, p.queries, reg, initial, false, mut p.executed, mut p.followups, mut deltas)
 }
 
 /// Runs the 5-stage DamageContainer pipeline:
@@ -262,7 +299,7 @@ pub fn DamagePipeline.execute(
     let executed: Vec<u16> = []
     let followups: Vec<TagId> = []
     let evidence: Vec<core.EvidenceCheck> = []
-    let container = run_ordered(ordered, reg, initial, record_causal, mut executed, mut followups, mut deltas)
+    let container = run_ordered(ordered, p.queries, reg, initial, record_causal, mut executed, mut followups, mut deltas)
     for rec in deltas { evidence.push(format_delta_evidence(rec)) }
     DamagePipelineResult {
         container
@@ -277,6 +314,7 @@ pub fn DamagePipeline.execute(
 // formatting lives exclusively in the diagnostic caller.
 priv fn run_ordered(
     ordered: [DamageHookRule]
+    queries: [Vec<TagQueryOp>]
     reg: TagRegistry
     initial: DamageContainer
     record_causal: bool
@@ -299,6 +337,10 @@ priv fn run_ordered(
         // Tag filter: TAG_INVALID matches all damage tags; otherwise O(1) Euler-tour match.
         if entry.required_tag.raw != 0 && !reg.matches(entry.required_tag, d.damage_tag) {
             continue
+        }
+
+        if rule.query_index is .Some(q) {
+            if q >= queries.len() || !eval_query(reg, .None, .None, d.damage_tag, queries[q]) { continue }
         }
 
         // Cancel finality: once canceled in Invulnerability/Incoming, skip non-audit handlers.
