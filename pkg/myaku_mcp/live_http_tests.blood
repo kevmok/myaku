@@ -225,6 +225,121 @@ test "[Causal] creator HTTP run and apply accept custom scenes and keep captured
                 if !result.contains("\"smoke_passed\":true") { std.sys.Stdio.eprintln(result) }
                 assert result.contains("\"committed\":true") && result.contains("\"smoke_passed\":true")
                 assert file_exists("$root/src/cancelled.blood")
+
+                // Stateless MCP 2026-07-28 requests cannot publish private session captures and
+                // must never leak frames into stateful sessions, while headless run still works.
+                let stateless_capture = tool_frame("execute", codemode.obj([
+                    ("code", text("return myaku.project.run({scenario='proof',capture=true})"))
+                    ("commit", .Bool(false)), ("dry_run", .Bool(true))
+                ]).to_json(), true)
+                let denied_cap = drive_socket(mut live, session, bridge, config, port, LIVE_AUTH, stateless_capture)?
+                assert denied_cap.contains("capture_requires_session") && !denied_cap.contains("creator-frame-")
+                assert (bridge.queue.with_mutex { q => q.frames.entries.is_empty() && q.frames.blobs.is_empty() })
+                assert !drive_socket(mut live, session, bridge, config, port, b, list)?.contains("creator-frame-")
+                let stateless_run = tool_frame("execute", codemode.obj([
+                    ("code", text("return myaku.project.run({scenario='proof'})"))
+                    ("commit", .Bool(false)), ("dry_run", .Bool(true))
+                ]).to_json(), true)
+                let ok_stateless = wire_text(drive_socket(mut live, session, bridge, config, port, LIVE_AUTH, stateless_run)?)?
+                assert ok_stateless.contains("\"passed\":true")
+            }
+        }
+    }
+}
+
+@timeout(ms: 120_000)
+test "[Causal] untouched input mutation mid-publication fails post-edit digest and rolls back authored files" {
+    provide { std.sys.Host, std.sys.Threads.Live, StubRenderPort(false), MemArtifactStore } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-midpub-conflict")?
+        defer dir.close_quiet()
+        let base = std.sys.Fs.resolve(dir.path())?
+        let root = "$base/game"
+        std.sys.Fs.make_dir_all("$base/work")?
+        seed_compiled_project(root)?
+        let config = test_config(root, true)
+        let owner = EngineSession.new(config)
+        defer owner.close()
+        let orig_main = std.sys.Fs.read_text("$root/src/main.blood")?
+        let edits = codemode.obj([("files", .Array([
+            codemode.obj([("path", text("src/part_a.blood")), ("content", text("namespace game_proj_test\npub fn part_a() -> u64 { 1 }\n"))])
+            codemode.obj([("path", text("src/part_b.blood")), ("content", text("namespace game_proj_test\npub fn part_b() -> u64 { 2 }\n"))])
+        ]))])
+        let files = parse_staged_project_files(root, edits)?
+        let expected_post = ""
+        let stage = project_build.make_private_temp_dir("$base/work", "stage")?
+        defer project_build.remove_tree_quiet(stage)
+        stage_workspace(root, stage, true)?
+        for f in files { write_staged_project_file(stage, f)? }
+        expected_post = project_input_digest(stage)?
+        let broken_main = "$orig_main\npub fn broken() -> u64 { absent }\n"
+        let outcome: Result<(), codemode.BridgeError> = owner.state.with_mutex { mut st =>
+            let snap = snapshot_project(st, root, files) catch { e => return .Err(e) }
+            snap.input_digest = project_input_digest(root) catch { e => return .Err(e) }
+            try publish_project(mut st, snap, files, { n =>
+                if n == 2 {
+                    // Mutate untouched src/main.blood AFTER first file was renamed into place.
+                    assert file_exists("$root/src/part_a.blood")
+                    std.sys.Fs.write_atomic("$root/src/main.blood", broken_main) catch { e => return .Err(artifact_io(e)) }
+                }
+                if n == 0 {
+                    let post = try project_input_digest(snap.journal.root)
+                    if !(post is .Ok(d) && d == expected_post) {
+                        return .Err(ArtifactError.Io { detail: "conflict: project inputs changed during publication" })
+                    }
+                }
+                .Ok(())
+            })
+        }
+        assert outcome is .Err(e) && e.code == "project_conflict"
+        assert !file_exists("$root/src/part_a.blood") && !file_exists("$root/src/part_b.blood")
+        assert !file_exists(pending_journal_file(root))
+        assert std.sys.Fs.read_text("$root/src/main.blood")? == broken_main
+    }
+}
+
+@timeout(ms: 300_000)
+test "[Causal] unpinned checkout creator fixtures run and dry-run apply cleanly over live HTTP" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, UnavailableSceneGpu, MemArtifactStore } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-unpinned-creator")?
+        defer dir.close_quiet()
+        let base = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.make_dir_all("$base/work")?
+        for (rel_root, pkg_ns, dim) in [
+            ("tests/creator/arcade_aim2d", "arcade_aim2d", "2d")
+            ("tests/creator/pingpong3d", "pingpong3d", "3d")
+        ] {
+            let root = std.sys.Fs.resolve(rel_root)?
+            let config = ServerConfig { default_scene: .Some("scenes/main.json"), ..test_config(root, true) }
+            let owner = EngineSession.with_options(config, EngineOptions {
+                staging_dir: "$base/work", command_timeout_ns: 120_000_000_000
+            })
+            defer owner.close()
+            owner.open_scene()?
+            let session = owner.for_mcp(true)
+            defer session.close()
+            let bridge = LiveMcpBridge.new()
+            defer bridge.release()
+            let live = LiveProjectHost.open(bridge, project_build.detect_host_target(), "$base/work")?
+            let listener = bind_loopback_http(HttpServerConfig { server: config.clone(), token_override: .Some(TEST_TOKEN) })?
+            defer listener.close()?
+            let port = listener.port
+            provide { MyakuProjectEngineHost(session) } {
+                scope {
+                    let server = fork { try serve_live_http_on_listener(listener, bridge) }
+                    defer { assert server.join_ok().is_ok() }
+                    defer bridge.close()
+                    let headers = legacy_headers(port)?
+                    let meta = wire_text(drive_socket(mut live, session, bridge, config, port, headers, execute_frame("return myaku.sim.meta()"))?)?
+                    assert meta.contains("\"creator\":true") && meta.contains("\"dimension\":\"$dim\"")
+                    let run = wire_text(drive_socket(mut live, session, bridge, config, port, headers, execute_frame("return myaku.project.run({scenario='proof'})"))?)?
+                    if !run.contains("\"passed\":true") { std.sys.Stdio.eprintln(run) }
+                    assert run.contains("\"passed\":true") && run.contains("\"checkpoint_matched\":true")
+                    let dry_apply = "return myaku.project.apply({files={{path='src/dry_check.blood',content='namespace $pkg_ns\\npub fn dry_check() -> u64 { 1 }\\n'}},scenario='proof',dry_run=true})"
+                    let applied = wire_text(drive_socket(mut live, session, bridge, config, port, headers, execute_frame(dry_apply))?)?
+                    if !applied.contains("\"smoke_passed\":true") { std.sys.Stdio.eprintln(applied) }
+                    assert applied.contains("\"build_ok\":true") && applied.contains("\"smoke_passed\":true") && applied.contains("\"committed\":false")
+                    assert !file_exists("$root/src/dry_check.blood")
+                }
             }
         }
     }
