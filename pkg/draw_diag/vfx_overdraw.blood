@@ -1,0 +1,420 @@
+// Lab-only two-channel VFX overdraw pass.
+// Reports Observed fragment counts only (never fabricates GPU milliseconds).
+namespace draw_diag
+
+@derive(Copy)
+pub struct DiagPassHandles {
+    pub pipe: draw.PipelineHandle
+    pub decal_pipe: draw.PipelineHandle
+}
+
+@repr(C)
+@align(16)
+@derive(abi.C)
+pub struct VfxOverdrawUniform {
+    pub flags: [u32; 4]
+    pub projection: [f32; 4]
+    pub screen_fade: [f32; 4]
+    pub look: [f32; 4]
+    pub erode: [f32; 4]
+    pub burn: [f32; 4]
+    pub polar: [f32; 4]
+    pub uv_transform: [f32; 4]
+    pub animation: [f32; 4]
+    pub mask_opts: [f32; 4] = [0.0; 4]
+}
+
+pub fn VfxOverdrawUniform.new(m: world.VfxMaterial, proj: math.Mat4, w: u32, h: u32) -> VfxOverdrawUniform {
+    let cols = m.columns
+    let rows = m.rows
+    if (m.features & world.VFX_FRESNEL_RIM) != 0 {
+        let power = if m.fresnel_power.is_finite() { m.fresnel_power } else { 2.5 }
+        let strength = if m.fresnel_strength.is_finite() { m.fresnel_strength } else { 0.85 }
+        cols = (cols & 0xffff) | (std.num.clamp((power * 16.0).round(), 1.0, 255.0).to_u32() << 16)
+        rows = (rows & 0xffff) | (std.num.clamp((strength * 100.0).round(), 0.0, 255.0).to_u32() << 16)
+    }
+    VfxOverdrawUniform {
+        flags: [m.features, cols, rows, 0]
+        projection: [proj.z_axis.z, proj.w_axis.z, proj.z_axis.w, proj.w_axis.w]
+        screen_fade: [1.0 / std.num.max(1, w).to_f32(), 1.0 / std.num.max(1, h).to_f32(), m.soft_fade, m.fade_contrast]
+        look: [m.emissive, m.additive, m.opacity, m.frame]
+        erode: [m.threshold, m.band, m.distortion, m.noise_scale]
+        burn: [m.burn[0], m.burn[1], m.burn[2], m.posterize]
+        polar: m.polar
+        uv_transform: [m.uv_scale[0], m.uv_scale[1], m.uv_offset[0], m.uv_offset[1]]
+        animation: [m.noise_offset[0], m.noise_offset[1], m.polar_softness, m.max_displacement_px]
+        mask_opts: [m.ramp_peak, m.mask_falloff, m.depth_bias, m.base_fade]
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn VfxOverdrawUniform.to_bytes(u: VfxOverdrawUniform) -> [u8; 160] {
+    let bytes = [0u8; 160]
+    draw.store_words(mut bytes, 0, u.flags)
+    draw.store_floats(mut bytes, 16, u.projection)
+    draw.store_floats(mut bytes, 32, u.screen_fade)
+    draw.store_floats(mut bytes, 48, u.look)
+    draw.store_floats(mut bytes, 64, u.erode)
+    draw.store_floats(mut bytes, 80, u.burn)
+    draw.store_floats(mut bytes, 96, u.polar)
+    draw.store_floats(mut bytes, 112, u.uv_transform)
+    draw.store_floats(mut bytes, 128, u.animation)
+    draw.store_floats(mut bytes, 144, u.mask_opts)
+    bytes
+}
+
+/// Validates `std140` byte layout of `VfxOverdrawUniform` (160 B).
+pub fn validate_std140_layout_overdraw() -> core.EvidenceCheck {
+    draw.check_layout("VfxOverdrawUniform", abi.C.c_decl(Option<VfxOverdrawUniform>.None), 160,
+        [("flags", 0), ("projection", 16), ("screen_fade", 32), ("look", 48),
+         ("erode", 64), ("burn", 80), ("polar", 96), ("uv_transform", 112), ("animation", 128), ("mask_opts", 144)])
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VfxOverdrawStats {
+    pub evidence: str
+    pub width: u32
+    pub height: u32
+    pub total_pixels: u64
+    pub covered_pixels: u64
+    pub sum_r: u64
+    pub sum_g: u64
+    pub max_r: u32
+    pub mean_r: f64
+    pub p50_r: u32
+    pub p95_r: u32
+    pub p99_r: u32
+    pub wasted_ratio: f64
+    pub pct_ge_4: f64
+    pub pct_ge_8: f64
+    pub pct_ge_16: f64
+    pub pct_ge_32: f64
+    pub pct_ge_64: f64
+    pub pct_ge_256: f64
+    pub saturated_2048_pixels: u64
+}
+
+pub struct VfxOverdrawCapture {
+    pub stats: VfxOverdrawStats
+    pub r_counts: Vec<f32>
+    pub g_counts: Vec<f32>
+}
+
+pub fn decode_rg16f(bytes: [u8], pixel_count: u64) -> Vec<f32> fails { draw.GpuError } {
+    if bytes.len() % 4 != 0 || bytes.len() / 4 != pixel_count { fail .TransferFailed }
+    [draw.f16_to_f32(std.bytes.load_u16_le(bytes, i * 2)) for i in 0..bytes.len() / 2]
+}
+
+priv fn percentile_sorted(sorted: [u32], pct: u64) -> u32 {
+    if sorted.is_empty() { return 0 }
+    let idx = ((sorted.len() - 1) * pct) / 100
+    sorted[idx]
+}
+
+pub fn compute_vfx_overdraw_stats(width: u32, height: u32, rg_f32: [f32]) -> VfxOverdrawStats {
+    let total = width.to_u64() * height.to_u64()
+    assert rg_f32.len() == total * 2
+    let r_vals: Vec<u32> = []
+    let sum_r: u64 = 0
+    let sum_g: u64 = 0
+    let max_r: u32 = 0
+    let ge_4: u64 = 0
+    let ge_8: u64 = 0
+    let ge_16: u64 = 0
+    let ge_32: u64 = 0
+    let ge_64: u64 = 0
+    let ge_256: u64 = 0
+    let saturated: u64 = 0
+
+    for i in 0..total {
+        let rf = rg_f32[i * 2]
+        let gf = rg_f32[i * 2 + 1]
+        let r_safe = if rf.is_finite() && rf > 0.0 { rf } else { 0.0 }
+        let g_safe = if gf.is_finite() && gf > 0.0 { gf } else { 0.0 }
+        if r_safe >= 2048.0 { saturated += 1 }
+        let ri = r_safe.round().to_u32()
+        let gi = g_safe.round().to_u32()
+        if ri > 0 {
+            r_vals.push(ri)
+            sum_r += ri.to_u64()
+            sum_g += gi.to_u64()
+            if ri > max_r { max_r = ri }
+            if ri >= 4 { ge_4 += 1 }
+            if ri >= 8 { ge_8 += 1 }
+            if ri >= 16 { ge_16 += 1 }
+            if ri >= 32 { ge_32 += 1 }
+            if ri >= 64 { ge_64 += 1 }
+            if ri >= 256 { ge_256 += 1 }
+        }
+    }
+
+    r_vals.sort()
+    let covered = r_vals.len()
+    let mean_r: f64 = if covered > 0 { sum_r.to_f64() / covered.to_f64() } else { 0.0 }
+    let wasted_ratio: f64 = if sum_r > 0 {
+        let wasted = if sum_r > sum_g { sum_r - sum_g } else { 0 }
+        wasted.to_f64() / sum_r.to_f64()
+    } else { 0.0 }
+    let denom = if covered > 0 { covered.to_f64() } else { 1.0 }
+
+    VfxOverdrawStats {
+        evidence: "Observed"
+        width, height, total_pixels: total, covered_pixels: covered
+        sum_r, sum_g, max_r, mean_r
+        p50_r: percentile_sorted(r_vals, 50)
+        p95_r: percentile_sorted(r_vals, 95)
+        p99_r: percentile_sorted(r_vals, 99)
+        wasted_ratio
+        pct_ge_4: if covered > 0 { ge_4.to_f64() * 100.0 / denom } else { 0.0 }
+        pct_ge_8: if covered > 0 { ge_8.to_f64() * 100.0 / denom } else { 0.0 }
+        pct_ge_16: if covered > 0 { ge_16.to_f64() * 100.0 / denom } else { 0.0 }
+        pct_ge_32: if covered > 0 { ge_32.to_f64() * 100.0 / denom } else { 0.0 }
+        pct_ge_64: if covered > 0 { ge_64.to_f64() * 100.0 / denom } else { 0.0 }
+        pct_ge_256: if covered > 0 { ge_256.to_f64() * 100.0 / denom } else { 0.0 }
+        saturated_2048_pixels: saturated
+    }
+}
+
+pub fn init_vfx_overdraw_handles(dev: draw.DeviceHandle, mut tracker: draw.PsoCacheTracker)
+    -> Result<Option<DiagPassHandles>, draw.GpuError> needs { draw.Gpu } {
+    let caps = draw.Gpu.capabilities(dev)
+    if !caps.supports_rgba16f_target { return .Ok(.None) }
+    let .Ok(studio) = try studio_shaders(dev) else { return .Err(.ShaderCreationFailed) }
+    let vfx_shaders = draw.embedded_shipping_msl_shaders_vfx()
+    if vfx_shaders.target != studio.format() { return .Err(.ShaderCreationFailed) }
+    let vs = try draw.stage_from(dev, vfx_shaders, vfx_shaders.entries[0])
+    let .Ok(vs_h) = vs else { return .Err(.ShaderCreationFailed) }
+    defer draw.Gpu.release_shader(dev, vs_h)
+    let fs_res = try viewport_shader(dev, studio, "vfx_overdraw.fragment")
+    let .Ok(fs_h) = fs_res else { return .Err(.ShaderCreationFailed) }
+    defer draw.Gpu.release_shader(dev, fs_h)
+    let key = vfx_shaders.entries[0] ^ 0x4f56455244524157
+    let attrs: Vec<draw.VertexAttr> = [draw.attr(0, .Float3, 0), draw.attr(1, .Float3, 12), draw.attr(2, .Float2, 24),
+        draw.attr(3, .Float4, 32), draw.attr(4, .Float4, 48)]
+    let pipe_res = try draw.create_tracked_pipeline(dev, mut tracker, draw.GraphicsPipelineDesc {
+        vertex_shader: vs_h, fragment_shader: fs_h
+        vertex_buffers: [draw.VertexBufferLayout { slot: 0, pitch: world.VFX_VERTEX_BYTES }]
+        vertex_attrs: attrs.clone()
+        primitive: .TriangleList, cull_mode: .None, front_face: .CounterClockwise
+        color_format: .Rg16Float, blend_mode: .Additive
+        has_depth: false, depth_format: .D32Float, depth_test: false, depth_write: false, depth_compare: .Always
+    }, key)
+    let .Ok(pipe) = pipe_res else { return .Err(.PipelineCreationFailed) }
+    let decal_res = try draw.create_tracked_pipeline(dev, mut tracker, draw.GraphicsPipelineDesc {
+        vertex_shader: vs_h, fragment_shader: fs_h
+        vertex_buffers: [draw.VertexBufferLayout { slot: 0, pitch: world.VFX_VERTEX_BYTES }]
+        vertex_attrs: attrs
+        primitive: .TriangleList, cull_mode: .None, front_face: .CounterClockwise
+        color_format: .Rg16Float, blend_mode: .Additive
+        has_depth: true, depth_format: .D32Float, depth_test: true, depth_write: false, depth_compare: .LessOrEqual
+    }, key ^ 1)
+    let .Ok(decal_pipe) = decal_res else {
+        draw.Gpu.release_pipeline(dev, pipe)
+        return .Err(.PipelineCreationFailed)
+    }
+    .Ok(.Some(DiagPassHandles { pipe, decal_pipe }))
+}
+
+priv fn draw_vfx_overdraw_span(r: draw.PbrRenderer3D, cmd: draw.CmdHandle, pass: draw.RenderPassHandle,
+    batch: world.VfxBatch, proj: math.Mat4, first: u32, count: u32, reduce_flash: bool,
+    depth_attached: bool, eye: math.Vec3 = math.Vec3.ZERO) needs { draw.Gpu } {
+    let m = if reduce_flash { world.reduce_flash_material(batch.material) } else { batch.material }
+    if batch.motion_vectors.is_none() { m.features &= ~world.VFX_MOTION_VECTORS }
+    if depth_attached {
+        m.features |= world.VFX_IGNORE_DEPTH
+        m.features &= ~world.VFX_REFRACT
+    } else if batch.is_decal {
+        m.features &= ~(world.VFX_IGNORE_DEPTH | world.VFX_SOFT_FADE)
+    }
+    let vertex = draw.VfxVertUniform {
+        view_proj: draw.columns(r.camera_vp())
+        offsets: [m.normal_offset, m.tangent_offset, eye.x, eye.y]
+        motion: [m.displace_time, m.displace_amp, m.displace_scale, m.displace_root_v]
+        displace_opts: [m.displace_pan[0], m.displace_pan[1], m.displace_power, eye.z]
+    }
+    let (pw, ph) = r.post_size()
+    let frag = VfxOverdrawUniform.new(m, proj, pw, ph)
+    draw.Gpu.push_vertex_uniform(cmd, 0, vertex.to_bytes())
+    draw.Gpu.push_fragment_uniform(cmd, 0, frag.to_bytes())
+    r.vfx_bind_batch_samplers(pass, batch, m.features)
+    draw.Gpu.draw_primitives(pass, count, 1, first, 0)
+}
+
+priv fn record_vfx_overdraw_paged(mut r: draw.PbrRenderer3D, cmd: draw.CmdHandle, desc: draw.PbrSceneDesc,
+    batches: [world.VfxBatch], projection: math.Mat4, eye: math.Vec3, clear: draw.ColorTarget,
+    handles: DiagPassHandles, mode: u32, mut cleared: bool) needs { draw.Gpu } fails { draw.GpuError } {
+    let cursor = draw.VfxCursor {}
+    while cursor.batch < batches.len() {
+        let count = r.vfx_upload_page(cmd, batches, cursor, mode)?
+        if count == 0 { break }
+        let target_desc = if cleared { draw.ColorTarget { load_op: .Load, ..clear } } else { clear }
+        cleared = true
+        let pass = draw.Gpu.begin_render_pass(cmd, target_desc, .None)?
+        draw.Gpu.bind_pipeline(pass, handles.pipe)
+        r.record_pso_bind(handles.pipe)
+        draw.Gpu.bind_vertex_buffer(pass, 0, r.vfx_page_buffer(), 0)
+        draw.Gpu.bind_fragment_sampler(pass, 0, r.main_depth(), r.vfx_nearest())
+        let first: u64 = 0
+        while first < count {
+            let n = draw.vfx_span_mode(batches, mut cursor, count - first, mode)
+            if n == 0 { break }
+            draw_vfx_overdraw_span(r, cmd, pass, batches[cursor.batch], projection, first.to_u32(), n.to_u32(), desc.reduce_flash, false, eye)
+            first += n
+        }
+        draw.Gpu.end_render_pass(pass)
+        if count < draw.VFX_PAGE_VERTICES { break }
+    }
+}
+
+priv fn record_vfx_overdraw(mut r: draw.PbrRenderer3D, cmd: draw.CmdHandle, desc: draw.PbrSceneDesc,
+    cam: draw.Camera3D, target: draw.TextureHandle, handles: DiagPassHandles)
+    needs { draw.Gpu } fails { draw.GpuError } {
+    let clear = draw.ColorTarget {
+        texture: target, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 0.0
+        load_op: .Clear, store_op: .Store
+    }
+    if desc.vfx_batches.is_empty() {
+        let empty = draw.Gpu.begin_render_pass(cmd, clear, .None)?
+        draw.Gpu.end_render_pass(empty)
+        return
+    }
+    let batches = desc.vfx_batches.view_of()
+    r.validate_vfx_batches(batches) catch { _ => fail .BufferCreationFailed }
+    let projection = cam.proj_matrix()
+    let eye = cam.eye_position()
+    let cleared = false
+
+    let total_decal_verts: u64 = 0
+    for b in batches {
+        if b.is_decal { total_decal_verts += b.count() }
+    }
+
+    if r.camera_depth() == .Forward && total_decal_verts > 0 && total_decal_verts <= draw.VFX_DECAL_VERTICES {
+        let decal_count = r.vfx_upload_decals(cmd, batches)?
+        if decal_count > 0 {
+            let target_desc = if cleared { draw.ColorTarget { load_op: .Load, ..clear } } else { clear }
+            cleared = true
+            let pass = draw.Gpu.begin_render_pass(cmd, target_desc, .Some(draw.depth_target(r.camera_depth(), r.main_depth(), .Load, .Store)))?
+            draw.Gpu.bind_pipeline(pass, handles.decal_pipe)
+            r.record_pso_bind(handles.decal_pipe)
+            draw.Gpu.bind_vertex_buffer(pass, 0, r.vfx_decal_buffer(), 0)
+            draw.Gpu.bind_fragment_sampler(pass, 0, r.vfx_white_texture(), r.vfx_nearest())
+            let cursor = draw.VfxCursor {}
+            let first: u64 = 0
+            while first < decal_count {
+                let n = draw.vfx_span_mode(batches, mut cursor, decal_count - first, 1)
+                if n == 0 { break }
+                draw_vfx_overdraw_span(r, cmd, pass, batches[cursor.batch], projection, first.to_u32(), n.to_u32(), desc.reduce_flash, true, eye)
+                first += n
+            }
+            draw.Gpu.end_render_pass(pass)
+        }
+    } else if total_decal_verts > 0 {
+        record_vfx_overdraw_paged(mut r, cmd, desc, batches, projection, eye, clear, handles, 1, mut cleared)?
+    }
+
+    let outlined = draw.style_lines(desc)
+    let has_refract = false
+    if !outlined {
+        for b in batches {
+            if draw.vfx_is_refract_batch(b) {
+                has_refract = true
+                break
+            }
+        }
+    }
+    if has_refract {
+        record_vfx_overdraw_paged(mut r, cmd, desc, batches, projection, eye, clear, handles, 2, mut cleared)?
+        record_vfx_overdraw_paged(mut r, cmd, desc, batches, projection, eye, clear, handles, 0, mut cleared)?
+    } else if outlined {
+        record_vfx_overdraw_paged(mut r, cmd, desc, batches, projection, eye, clear, handles, 0, mut cleared)?
+    } else {
+        record_vfx_overdraw_paged(mut r, cmd, desc, batches, projection, eye, clear, handles, 3, mut cleared)?
+    }
+
+    if !cleared {
+        let empty = draw.Gpu.begin_render_pass(cmd, clear, .None)?
+        draw.Gpu.end_render_pass(empty)
+    }
+}
+
+priv fn build_overdraw_capture(width: u32, height: u32, rg_bytes: [u8]) -> VfxOverdrawCapture fails { draw.GpuError } {
+    let pixel_count = width.to_u64() * height.to_u64()
+    let rg = decode_rg16f(rg_bytes, pixel_count)?
+    let stats = compute_vfx_overdraw_stats(width, height, rg)
+    let r_counts = Vec.with_capacity<f32>(pixel_count)
+    let g_counts = Vec.with_capacity<f32>(pixel_count)
+    for i in 0..pixel_count {
+        r_counts.push(rg[i * 2])
+        g_counts.push(rg[i * 2 + 1])
+    }
+    VfxOverdrawCapture { stats, r_counts, g_counts }
+}
+
+pub fn LabPbrRenderer3D.capture_frame_with_overdraw(mut r: LabPbrRenderer3D, desc: draw.PbrSceneDesc,
+    items: [draw.PbrItem3D], skinned_items: [draw.PbrSkinnedItem3D], joint_matrices: [math.Mat4],
+    additive_particles: [draw.ParticleGpu], alpha_particles: [draw.ParticleGpu], hud_batch: draw.Batch2D,
+    quads: [draw.TextQuad]) -> (PbrCaptureResult, VfxOverdrawCapture) needs { draw.Gpu } fails { draw.GpuError } {
+    let .Some(handles) = r.diag_handles else { fail .PipelineCreationFailed }
+    let (dev, width, height) = (r.inner.dev(), r.inner.width, r.inner.height)
+    let format = r.inner.format()
+    if !draw.valid_viewport(width, height) || width.to_u64() * height.to_u64() > std.u32.MAX.to_u64() / 8 {
+        fail .TextureCreationFailed
+    }
+    let frame = desc.style.view(desc.style_options, desc.camera, width, height)
+    let (ow, oh) = (frame.width, frame.height)
+    let size = width * height * 4
+    let od_size = ow * oh * 4
+    let target = draw.Gpu.create_texture(dev, draw.TextureDesc {
+        format, width, height, usage_sampler: false, usage_color_target: true, usage_depth_target: false
+    })?
+    defer draw.Gpu.release_texture(dev, target)
+    let od_target = draw.Gpu.create_texture(dev, draw.TextureDesc {
+        format: .Rg16Float, width: ow, height: oh, usage_sampler: false, usage_color_target: true, usage_depth_target: false
+    })?
+    defer draw.Gpu.release_texture(dev, od_target)
+    let dst = draw.Gpu.create_transfer_buffer(dev, .Download, size)?
+    defer draw.Gpu.release_transfer_buffer(dev, dst)
+    let od_dst = draw.Gpu.create_transfer_buffer(dev, .Download, od_size)?
+    defer draw.Gpu.release_transfer_buffer(dev, od_dst)
+    let cmd = draw.Gpu.acquire_command_buffer(dev)?
+    let copy = try {
+        r.inner.record_pbr(cmd, target, desc, items, skinned_items, joint_matrices,
+            additive_particles, alpha_particles, hud_batch, quads, no_diag_overlay)?
+        record_vfx_overdraw(mut r.inner, cmd, desc, frame.camera, od_target, handles)?
+        draw.Gpu.begin_copy_pass(cmd)?
+    } catch {
+        e => {
+            draw.Gpu.cancel_command_buffer(cmd)?
+            fail e
+        }
+    }
+    draw.Gpu.download_from_texture(copy, target, 0, 0, width, height, dst, 0)
+    draw.Gpu.download_from_texture(copy, od_target, 0, 0, ow, oh, od_dst, 0)
+    draw.Gpu.end_copy_pass(copy)
+    let fence = draw.Gpu.submit_and_acquire_fence(cmd)?
+    defer draw.Gpu.release_fence(dev, fence)
+    if !draw.Gpu.query_fence(dev, fence) {
+        draw.Gpu.wait_for_fence(dev, fence)?
+    }
+    let rgba8 = draw.Gpu.read_transfer_bytes(dev, dst, 0, size)?
+    let rg_bytes = draw.Gpu.read_transfer_bytes(dev, od_dst, 0, od_size)?
+    if rgba8.len() != size.to_u64() || rg_bytes.len() != od_size.to_u64() { fail .TransferFailed }
+    if is_bgra(format)? { swap_red_blue(mut rgba8) }
+    let (hw, hh) = r.inner.post_size()
+    let hdr_rgba16f = download_rgba16f(dev, r.inner.hdr_texture(), hw, hh)?
+    if draw.pixel_style(desc.style) {
+        if frame.border > 0 || width != ow || height != oh {
+            hdr_rgba16f = draw.crop_style_hdr(hdr_rgba16f, frame, width, height)
+        }
+    }
+    let od_cap = build_overdraw_capture(ow, oh, rg_bytes)?
+    (PbrCaptureResult { width, height, rgba8, hdr_rgba16f }, od_cap)
+}
+
+pub fn LabPbrRenderer3D.capture_vfx_overdraw(mut r: LabPbrRenderer3D, desc: draw.PbrSceneDesc,
+    items: [draw.PbrItem3D], skinned_items: [draw.PbrSkinnedItem3D], joint_matrices: [math.Mat4])
+    -> VfxOverdrawCapture needs { draw.Gpu } fails { draw.GpuError } {
+    let (_, od) = r.capture_frame_with_overdraw(desc, items, skinned_items, joint_matrices, [], [], draw.Batch2D.new(), [])?
+    od
+}

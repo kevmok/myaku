@@ -51,6 +51,9 @@ pub struct HttpMcpState {
     priv token: str
     priv server: ServerConfig
     priv max_sessions: u64
+    // The synchronous adapter borrows the host store for one owner at a time.
+    // The live route never takes this lock, including control notifications.
+    priv direct: std.sync.Shared<std.sync.Mutex<bool>>
     priv sessions: std.sync.Shared<std.sync.Mutex<Vec<LegacySession>>>
 }
 
@@ -59,6 +62,29 @@ pub fn HttpMcpState.new(config: HttpServerConfig) -> HttpMcpState
     validate_loopback_host(config.host)?
     if config.max_sessions == 0 { fail .Config }
     let _ = create_session(config.server) catch { _ => fail .Config }
+    if !config.server.workspace_root.is_empty() && config.server.default_scene is .Some(scene) {
+        let ws_canon = canonical_root(config.server.workspace_root) catch { _ => fail .Config }
+        let flavor = std.path.host_flavor()
+        let target = if std.path.is_abs_in(flavor, scene) {
+            scene.clone()
+        } else {
+            std.path.join_in(flavor, ws_canon, scene)
+        }
+        match try resolve_workspace_project_raw(ws_canon, target, true) {
+            .Ok(_) => {}
+            .Err(.InvalidManifest { .. }) | .Err(.MissingCompiledEntry { .. }) | .Err(.MissingScene { .. }) => {
+                // Allow restricted recovery startup when a pending commit/rollback journal exists
+                // so an authorized `myaku.project.apply({dry_run=false, ...})` can recover disk state;
+                // still enforce workspace containment and symlink refusal on the default scene path.
+                if !has_pending_recovery_journal(ws_canon, .Some(scene.clone())) { fail .Config }
+                let norm_target = std.path.normalize_in(flavor, target)
+                if !std.path.is_under_in(flavor, norm_target, ws_canon) { fail .Config }
+                let rel_scene = std.path.relative_in(flavor, ws_canon, norm_target).replace("\\", "/")
+                if (try refuse_links(ws_canon, rel_scene.split("/"))).is_err() { fail .Config }
+            }
+            .Err(_) => fail .Config
+        }
+    }
     let token = config.token_override.clone() ?? generate_bearer_token()
     if token.is_empty() { fail .Config }
     for i in 0..token.len() {
@@ -67,12 +93,14 @@ pub fn HttpMcpState.new(config: HttpServerConfig) -> HttpMcpState
     if config.token_file is .Some(path) { write_token_file(path, token)? }
     HttpMcpState {
         token, server: config.server.clone(), max_sessions: config.max_sessions
+        direct: std.sync.Shared.new_mutex(false)
         sessions: std.sync.Shared.new_mutex(Vec.new_linear<LegacySession>())
     }
 }
 
 pub fn HttpMcpState.release(move state: HttpMcpState) {
-    let HttpMcpState { sessions, token, .. } = move state
+    let HttpMcpState { sessions, token, direct, .. } = move state
+    direct.release_mutex()
     std.text.zeroize(mut token)
     sessions.release_mutex_with { move table =>
         table.drain_with { move entry => entry.release() }
@@ -132,8 +160,48 @@ priv fn is_json_request(req: http.Request) -> bool {
     value.split(";")[0].trim_view().eq_ignore_ascii_case("application/json")
 }
 
-priv fn feed_http(mut session: mcp.Session, body: [u8]) -> http.Response needs { McpDispatch } {
-    if session.feed(body) is .Some(event) { dispatch_event(mut session, move event) }
+priv service HttpEvents {
+    fn acquire(key: str) {}
+    fn release(key: str) {}
+    fn revoke(key: str) {}
+    fn cancel(key: str, id: str) {}
+    fn handle(mut session: mcp.Session, move event: mcp.Event, key: str)
+}
+
+priv layer DirectHttpEvents(config: ServerConfig): HttpEvents needs { codemode.EngineBridge, ArtifactAccess } {
+    fn revoke(key: str) { ArtifactAccess.purge_owner(key) }
+    fn handle(mut session: mcp.Session, move event: mcp.Event, key: str) {
+        ArtifactAccess.set_frame_owner(key)
+        defer ArtifactAccess.set_frame_owner("")
+        provide { PolicyDispatch(config, transport_policy(config), key) } { dispatch_event(mut session, move event) }
+    }
+}
+
+// A live HTTP thread has no engine services. The tick applies its own
+// session's policy at dispatch_op_with_policy, before any transaction.
+priv layer LiveHttpEvents(bridge: LiveMcpBridge): HttpEvents needs { std.sys.Clock } {
+    fn handle(mut session: mcp.Session, move event: mcp.Event, key: str) {
+        provide { TickDispatch(bridge, key) } { dispatch_event(mut session, move event) }
+    }
+    fn acquire(key: str) {
+        bridge.queue.with_mutex { mut q =>
+            let n = q.holders.lookup(key) ?? 0
+            q.holders.insert(key.clone(), n + 1)
+        }
+    }
+    fn release(key: str) {
+        bridge.queue.with_mutex { mut q =>
+            let n = q.holders.remove(key) ?? 0
+            if n > 1 { q.holders.insert(key.clone(), n - 1) }
+            else { let _ = q.revoked_sessions.remove(key) }
+        }
+    }
+    fn revoke(key: str) { cancel_session(bridge, key) }
+    fn cancel(key: str, id: str) { cancel_rpc(bridge, key, id) }
+}
+
+priv fn feed_http(mut session: mcp.Session, body: [u8], key: str = "") -> http.Response needs { HttpEvents } {
+    if session.feed(body) is .Some(event) { HttpEvents.handle(mut session, move event, key) }
     let frames = session.take_outbound()
     if frames.is_empty() { return http_empty(202) }
     http_json(200, frames[0].bytes.to_str() ?? "")
@@ -153,7 +221,7 @@ priv fn session_index(table: [LegacySession], id: str) -> Option<u64> {
 }
 
 // Keep sessions in least-recently-used order. A failed handshake never displaces a client.
-priv fn start_session(state: HttpMcpState, body: [u8]) -> http.Response needs { std.sys.Random, McpDispatch } {
+priv fn start_session(state: HttpMcpState, body: [u8]) -> http.Response needs { std.sys.Random, HttpEvents } {
     let doc = std.json.Doc.parse_bytes(body) catch { std.json.Bad { .. } => return http_error(400, "bad_request") }
     let modern = is_modern_request(doc.root())
     if !modern {
@@ -161,7 +229,7 @@ priv fn start_session(state: HttpMcpState, body: [u8]) -> http.Response needs { 
         if method.as_str() != .Some("initialize") { return http_error(400, "missing_session") }
     }
     let session = create_session(state.server) catch { mcp.Error { .. } => return http_error(500, "session_config") }
-    let response = feed_http(mut session, body)
+    let response = feed_http(mut session, body, if modern { STATELESS_HTTP_OWNER } else { "" })
     if modern || !(session.phase() is .Initializing) { return response }
     let bytes = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return http_error(500, "session_id") }
     if bytes.len() != 16 { return http_error(500, "session_id") }
@@ -169,6 +237,7 @@ priv fn start_session(state: HttpMcpState, body: [u8]) -> http.Response needs { 
     state.sessions.with_mutex { mut table =>
         if session_index(table.view_linear(), id).is_some() { return http_error(500, "session_id") }
         if table.len_linear() >= state.max_sessions && table.try_remove(0) is .Some(oldest) {
+            HttpEvents.revoke(oldest.id)
             oldest.release()
         }
         table.push_linear(LegacySession { id: id.clone(), session: std.sync.Shared.new_mutex(move session) })
@@ -176,7 +245,7 @@ priv fn start_session(state: HttpMcpState, body: [u8]) -> http.Response needs { 
     }
 }
 
-priv fn route_http(state: HttpMcpState, req: http.Request) -> http.Response needs { std.sys.Random, McpDispatch } {
+priv fn route_http(state: HttpMcpState, req: http.Request) -> http.Response needs { std.sys.Random, HttpEvents } {
     if (try http.header(req.rx.view_of(), req.head, "Origin")).is_ok() {
         return http_error(403, "forbidden_origin")
     }
@@ -204,9 +273,11 @@ priv fn route_http(state: HttpMcpState, req: http.Request) -> http.Response need
         let .Some(i) = session_index(table.view_linear(), id) else { return .None }
         let .Some(entry) = table.try_remove(i) else { return .None }
         if delete {
+            HttpEvents.revoke(id)
             let LegacySession { session, .. } = move entry
             return .Some(move session)
         }
+        HttpEvents.acquire(id)
         let session = entry.session.share()
         table.push_linear(move entry)
         .Some(move session)
@@ -214,22 +285,34 @@ priv fn route_http(state: HttpMcpState, req: http.Request) -> http.Response need
     let .Some(session) = move found else { return http_error(404, "unknown_session") }
     defer session.release_mutex()
     if delete { return http_empty(204) }
-    session.try_with_mutex { mut current => feed_http(mut current, req.body_bytes()) } ?? http_error(409, "session_busy")
+    defer HttpEvents.release(id)
+    // The owning RPC waits for the tick with the MCP session locked. Control
+    // notifications must use the independent bridge lock, even while busy.
+    if (try std.json.Doc.parse_bytes(req.body_bytes())) is .Ok(doc)
+        && doc.root().get("method") is .Some(method) && method.as_str() == .Some("notifications/cancelled") {
+        if doc.root().get("params") is .Some(params) && params.get("requestId") is .Some(rpc) {
+            if rpc.as_str() is .Some(value) { HttpEvents.cancel(id, value) }
+            else if rpc.as_i64() is .Some(n) { HttpEvents.cancel(id, "$n") }
+        }
+        return http_empty(202)
+    }
+    session.try_with_mutex { mut current => feed_http(mut current, req.body_bytes(), id) } ?? http_error(409, "session_busy")
 }
 
 pub fn handle_http_request(state: HttpMcpState, req: http.Request) -> http.Response
     needs { std.sys.Random, codemode.EngineBridge, ArtifactAccess } {
-    provide { DirectDispatch(state.server) } { route_http(state, req) }
+    state.direct.with_mutex { _ => provide { DirectHttpEvents(state.server) } { route_http(state, req) } }
 }
 
 pub fn handle_http_request_via_bridge(state: HttpMcpState, bridge: LiveMcpBridge, req: http.Request) -> http.Response
     needs { std.sys.Random, std.sys.Clock } {
-    provide { TickDispatch(bridge) } { route_http(state, req) }
+    provide { LiveHttpEvents(bridge) } { route_http(state, req) }
 }
 
 priv fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/mcp", 1)?
     b.add(.Delete, "/mcp", 2)?
+    b.add(.Get, "/mcp", 3)?
 }
 
 pub layer HttpMcpApp(state: HttpMcpState): http.App needs { std.sys.Random, codemode.EngineBridge, ArtifactAccess } {
@@ -284,6 +367,11 @@ priv fn serve_options(server: LoopbackHttp) -> http.ServeOptions {
 pub fn serve_http_on_listener(server: LoopbackHttp, signals: std.sys.SignalWatcher)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, codemode.EngineBridge, ArtifactAccess }
     fails { McpTransportError } {
+    defer {
+        server.state.sessions.with_mutex { table =>
+            for entry in table.view_linear() { ArtifactAccess.purge_owner(entry.id) }
+        }
+    }
     provide { HttpMcpApp(server.state) } {
         http.serve_on_signals(server.fd, signals, serve_options(server), { _ => .Continue }) catch {
             std.sys.IoError { .. } => fail .Io
@@ -292,13 +380,49 @@ pub fn serve_http_on_listener(server: LoopbackHttp, signals: std.sys.SignalWatch
     }
 }
 
-/// Run on the HTTP worker. Closing the bridge wakes outstanding calls and stops the listener.
+// Each reply can wait on the tick or a compiled runner. Keep the socket
+// reactor free to accept a second client's discovery, heartbeat or edit.
+priv layer LiveRequests(state: HttpMcpState, bridge: LiveMcpBridge): http.WorkerHandler needs { std.sys.Random, std.sys.Clock } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(handle_http_request_via_bridge(state, bridge, req))
+    }
+}
+
+priv layer LiveRoutes: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Post, "/mcp", 1, .Worker {})?
+        b.add_with_plan(.Delete, "/mcp", 2, .Worker {})?
+        b.add_with_plan(.Get, "/mcp", 3, .Worker {})?
+    }
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(http_empty(404))
+    }
+}
+
+priv layer LiveShutdown(bridge: LiveMcpBridge): http.Ticker {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if bridge.is_closed() { .Stop } else { .Continue }
+    }
+}
+
 pub fn serve_live_http_on_listener(server: LoopbackHttp, bridge: LiveMcpBridge)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { McpTransportError } {
-    provide { LiveHttpMcpApp(server.state, bridge) } {
-        http.serve_on(server.fd, serve_options(server), { _ => if bridge.is_closed() { .Stop } else { .Continue } }) catch {
-            std.sys.IoError { .. } => fail .Io
-            _ => fail .Config
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { McpTransportError } {
+    let pool = http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: 32 }
+    }) catch { _ => fail .Config }
+    defer pool.release()
+    provide { LiveRequests(server.state, bridge), http.SseHub.None } {
+        scope {
+            let workers = fork { pool.run() }
+            defer workers.join_ok()
+            defer pool.close()
+            defer bridge.close()
+            provide { LiveRoutes, LiveShutdown(bridge), http.WorkerLane.FromPool(pool), http.PipeLane.None } {
+                http.serve_exchange_on(server.fd, serve_options(server)) catch {
+                    std.sys.IoError { .. } => fail .Io
+                    _ => fail .Config
+                }
+            }
         }
     }
 }

@@ -13,7 +13,7 @@
   <a href="https://myaku.kevinmok.com">Live Showcase</a> ·
   <a href="docs/cheatsheet.md"><strong>Developer Cheatsheet</strong></a> ·
   <a href="#get-started">Get Started</a> ·
-  <a href="https://github.com/kevmok/myaku/releases/tag/v0.3.3">Release v0.3.3</a> ·
+  <a href="https://github.com/kevmok/myaku/releases/tag/v0.3.4">Release v0.3.4</a> ·
   <a href="#code-mode-mcp">Code Mode MCP</a> ·
   <a href="docs/architecture.md">Architecture</a>
 </p>
@@ -28,6 +28,15 @@
 </p>
 
 ---
+
+## What shipped in `v0.3.4`
+
+`v0.3.4` turns Myaku into a standalone **Creator Engine** on macOS Apple Silicon targeting Blood `0.0.28` and official pinned SDL `3.4.22`, while keeping all seven `v0.3.3` starter kits bit-exact (`42/42` scenarios, `21/21` codecs). See the [upgrade guide](docs/cheatsheet.md#upgrading-existing-v033-projects-to-v034) before migrating an existing `v0.3.3` game.
+
+- **Pure Seeded Creator Protocol & Quiet Presenter Host.** Extracted `pkg/project` (`caps: []`), canonical `ProjectTickInputTape` (`schema_version: 2`, mouse/aim/wheel/32-slot bindings), and unified shipping `pkg/project_host` (`AudioStartPolicy.Quiet`, `RestoreAudioPolicy.{Rewind,Rollback}`) with strict shipping isolation (`pkg/content`, `pkg/inspector`, `pkg/draw_diag`, `pkg/audio_cook`, `tools/shipping_audit` baseline `0` findings).
+- **Side-by-Side Immutable SDK, Shell-Free Installed Play & Pure-Blood Packager.** `install.sh` installs digest-verified SDKs under `~/.myaku/sdks/<ver>-<digest12>/`; projects pin their SDK in `myaku.toolchain.json` (`myaku sdk pin` / `myaku sdk fetch`), build/run headlessly or live without a Myaku checkout or shell scripts, and ship relocated `--strict-pak` bundles via `myaku package --verify`.
+- **Responsive MCP Worker, Capability-Filtered Discovery & Opt-In Frame Capture.** Long-running `project.run`/`project.apply` operations execute off the tick loop with `DELETE`/`notifications/cancelled` cancellation, child reaping, mid-publication input-digest guards, single-source-of-truth capability filtering across all 5 hosts, and opt-in session-private Metal frame capture (`capture=true`).
+- **Strict Target Shader Loading & Automated First Creator Proof.** Logical stage registry (`94` main / `81` shipping + `4` Studio stages) intersects backend support strictly with zero lab/Studio shaders in shipping packs; `tools/creator_proof --first-creator-proof` verifies 2D (`arcade_aim2d`) and 3D (`pingpong3d`) creator games across 18 installed CLI/MCP/relocated-player reports and 974 SHA-256 artifacts.
 
 ## What shipped in `v0.3.3`
 
@@ -65,11 +74,15 @@ See the [release roadmap](docs/roadmap.md) for the engineering details, stabiliz
 
 ```sh
 myaku new lantern --template topdown2d
-myaku play lantern
+# For v0.3.4 pinned projects on a fresh machine. Skip once cached.
+if [ -f lantern/myaku.toolchain.json ]; then myaku sdk fetch lantern; fi
 myaku play lantern --headless
+myaku play lantern --headless --json
 cd lantern
 myaku studio
 ```
+
+The `v0.3.4` installer keeps verified SDKs side by side under `~/.myaku/sdks/<version>-<digest12>/`. New games record the SDK in `myaku.toolchain.json` and dependencies in `package.lock`. With Blood `0.0.28` on `PATH`, one explicit fetch populates `BLOOD_PKG_CACHE` for headless play, live play, capture and packaging. You can then work offline without a Myaku checkout. Legacy vendored projects skip the SDK fetch step.
 
 In Lantern Crypt, walk north and then east, pick up the lantern with **E**
 and brave the embers. **Space** swings your sword and **Shift** dashes.
@@ -118,7 +131,7 @@ The portable bundle includes `myaku`, `myaku-studio`, `myaku-player`, SDL3, embe
 
 ### Option 1 — Claude Desktop (No Terminal)
 
-1. Download [**`myaku-v0.3.3-macos-arm64.mcpb`**](https://github.com/kevmok/myaku/releases/download/v0.3.3/myaku-v0.3.3-macos-arm64.mcpb).
+1. Download [**`myaku-v0.3.4-macos-arm64.mcpb`**](https://github.com/kevmok/myaku/releases/download/v0.3.4/myaku-v0.3.4-macos-arm64.mcpb).
 2. Open **Claude Desktop → Settings → Extensions** and drag in the `.mcpb` file (or double-click it).
 3. Accept the default `~/MyakuGames` folder (Myaku seeds starter 2D &amp; 3D scenes automatically if empty).
 4. Ask Claude: *"Load `scenes/sandbox3d.json`, spawn a crate stack flush on the floor, take a Metal shot, and check if it collapses."*
@@ -128,7 +141,7 @@ The portable bundle includes `myaku`, `myaku-studio`, `myaku-player`, SDL3, embe
 The installer checks the archive’s SHA-256 digest and places the portable bundle in `~/.myaku`.
 
 ```sh
-curl -fsSL https://github.com/kevmok/myaku/releases/download/v0.3.3/install.sh | sh
+curl -fsSL https://github.com/kevmok/myaku/releases/download/v0.3.4/install.sh | sh
 myaku doctor
 ```
 
@@ -255,15 +268,24 @@ Prebuilt macOS arm64 users do **not** need Blood unless they want to compile cus
 
 ### Prerequisites
 
-- [**Blood `0.0.25`**](https://github.com/anomalyco/blood/releases) (`blood --version`)
-- **SDL3** (`brew install sdl3` on macOS)
+- [**Blood `0.0.28`**](https://github.com/anomalyco/blood/releases) (`blood --version`)
+- **SDL 3.4.22** from the verified release archive below (`python3` is required by `tools/sdl3_pin.sh`; Linux builds also need `cmake`, `ninja-build`, `pkg-config`, `binutils` (`readelf`), and X11/Wayland/audio/Vulkan development headers: `libasound2-dev libdbus-1-dev libudev-dev libx11-dev libxext-dev libxrandr-dev libxi-dev libxfixes-dev libxcursor-dev libxss-dev libxtst-dev libwayland-dev libxkbcommon-dev libvulkan-dev`)
 - **Clang 16+** (Xcode Command Line Tools on macOS)
+
+On macOS, checkout binaries load the verified library from the cache. Set `MYAKU_SDL3_CACHE` to an external directory before setup to override its location. Play and packaging scripts never silently download SDL3—run `tools/sdl3_pin.sh --fetch` once to populate and verify the cache, then `eval "$(tools/sdl3_pin.sh --env)"` per shell. The packaging scripts copy the library beside each executable and remove the cache path from its load commands. Use `--backend-version` on the CLI, Studio, or a player to check the loaded version.
 
 ### Build, Test &amp; Verify
 
 ```sh
 git clone https://github.com/kevmok/myaku.git
 cd myaku
+
+# First-time setup: download and SHA-256 verify SDL 3.4.22 into ~/.cache/myaku.
+tools/sdl3_pin.sh --fetch
+
+# Run once per shell (offline once cached).
+native_env=$(tools/sdl3_pin.sh --env) && eval "$native_env"
+blood run --frozen apps/player -- --backend-version  # 3004022
 
 # Type-check and lint (0 errors, 0 lint findings)
 blood check && blood lint
@@ -308,8 +330,8 @@ tools/export_web3d.sh --scene scenes/sandbox3d.json --out /tmp/box3d   # one Sce
 - **Editor scope.** Studio focuses on scenes, models, levels, replay and inspection. It has no asset store or general-purpose visual scripting suite.
 - **Production scale.** Myaku targets indie 2D and 3D games. AAA open-world streaming and console certification are outside the current scope.
 - **API stability.** Pre-1.0 Blood APIs can change between releases. Check the release notes before upgrading a custom game.
-- **Native platforms.** The `v0.3.3` prebuilt bundle targets macOS on Apple Silicon with Metal. The browser demos use WebAssembly. Universal macOS, Linux, Steam Deck and Windows distribution are planned for `v0.4.0`.
-- **Toolchain.** Blood is a young language. Compiling custom engine or gameplay code requires Blood `0.0.25`. The prebuilt tools can run declarative scenes and sandboxed Lua without the compiler.
+- **Native platforms.** The `v0.3.4` prebuilt bundle targets macOS on Apple Silicon with Metal. The browser demos use WebAssembly. Universal macOS, Linux, Steam Deck and Windows distribution are planned for `v0.3.5`–`v0.3.6`.
+- **Toolchain.** Blood is a young language. Compiling custom engine or gameplay code requires Blood `0.0.28`. The prebuilt tools can run declarative scenes and sandboxed Lua without the compiler.
 
 ---
 

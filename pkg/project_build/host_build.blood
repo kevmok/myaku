@@ -1,0 +1,218 @@
+namespace project_build
+
+/// Resolve the pin first with resolve_project_sdk. Supply the host environment as
+/// KEY=VALUE entries and the absolute CLI location for bundled runtime discovery.
+/// The cache directory belongs to the user and must be outside both input trees.
+pub struct InstalledBuildRequest {
+    pub project_root: str
+    pub toolchain: ResolvedToolchain
+    pub cache_dir: str
+    pub host_env: Vec<str>
+    pub installed_bin: Option<str> = .None
+    pub scene_override: Option<str> = .None
+    pub capture: bool = false
+    pub frames: Option<u64> = .None
+    pub timeout_ns: u64 = 180_000_000_000
+}
+
+@derive(Eq, Show)
+pub struct CompiledArtifact {
+    pub bin_path: str
+    pub exe_identity: ExecutableIdentity
+    pub cooked_identity: CookedDataIdentity
+    pub presentation_identity: PresentationIdentity
+    pub cache_hit: bool
+    // Compiler subprocess time. No clock capability is needed by the build service.
+    pub build_elapsed_ms: u64
+    pub sdl_runtime_dir: Option<str>
+}
+
+priv fn require_success(req: ToolRunRequest, step: str) -> ToolRunOutput
+    needs { std.sys.Process } fails { BuildError } {
+    let out = run_tool_bounded(req)?
+    if out.timed_out || out.truncated || !(out.status is .Code { code: 0 }) {
+        let reason = if out.timed_out { "timeout" } else if out.truncated { "output capture limit exceeded" } else { "${out.status}" }
+        let hint = if step == "pkg fetch" { "\nPopulate the locked package cache with 'myaku sdk fetch' before building offline." } else { "" }
+        fail .Process { program: req.program.clone(), detail: "$step failed ($reason): ${out.stderr}\n${out.stdout}$hint" }
+    }
+    out
+}
+
+priv fn binary_digest(path: str) -> str needs { std.sys.Fs } fails { BuildError } {
+    let st = std.sys.Fs.lstat(path) catch { e => fail .Io { path: path.clone(), detail: "$e" } }
+    if !std.os.windows() && st.mode != 0 && (st.mode & 0o111) == 0 {
+        fail .ForbiddenContent { path: path.clone(), detail: "missing executable permission" }
+    }
+    let bytes = read_regular_nofollow(path, 512 * 1024 * 1024)?
+    if bytes.is_empty() { fail .ForbiddenContent { path: path.clone(), detail: "empty executable" } }
+    sha256_hex(bytes)
+}
+
+priv fn verify_slot(artifact: CompiledArtifact, slot: str, sdl: Option<SdlLinkPaths>)
+    needs { std.sys.Fs } fails { BuildError } {
+    let _ = check_no_symlinks_to_dir(slot)?
+    // In particular, do not allow a stray assets.mpak to shadow project data.
+    let entries = std.sys.Fs.list(slot) catch { e => fail .Io { path: slot.clone(), detail: "$e" } }
+    let expected: u64 = if sdl.is_some() { 3 } else { 2 }
+    if entries.len() != expected {
+        fail .InvalidManifest { path: slot.clone(), detail: "unexpected build cache contents" }
+    }
+    let receipt = read_text_nofollow(std.path.join(slot, "identity"), 256)?
+    let digest = binary_digest(artifact.bin_path)?
+    if receipt != "${artifact.exe_identity.digest}\n$digest\n" {
+        fail .InvalidManifest { path: slot.clone(), detail: "damaged build cache entry, remove this directory to rebuild" }
+    }
+    if sdl is .Some(runtime) {
+        let path = std.path.join(slot, runtime_name(artifact.exe_identity.host_target))
+        let actual = sha256_hex(read_regular_nofollow(path)?)
+        if runtime.runtime_sha256 != actual {
+            fail .DigestMismatch { path, expected: runtime.runtime_sha256.clone(), actual }
+        }
+    }
+}
+
+// std.os.host_cpu wires a native service internally in Blood 0.0.28. Keep this
+// build path usable by callers with only Fs and Process, including MCP layers.
+priv fn installed_host_target(root: str) -> str needs { std.sys.Fs, std.sys.Process } fails { BuildError } {
+    if std.os.windows() {
+        let exe = std.sys.Process.self_path() catch { e => fail .Io { path: "self", detail: "$e" } }
+        let fd = std.sys.Fs.open(exe, .ReadNonBlockNoFollow) catch { e => fail .Io { path: exe.clone(), detail: "$e" } }
+        defer std.sys.Fs.close_quiet(move fd)
+        let dos = std.sys.Fs.read_exact_at(fd, 0, 64) catch { e => fail .Io { path: exe.clone(), detail: "$e" } }
+        let offset = std.bytes.load_u32_le(dos, 60).to_u64()
+        let pe = std.sys.Fs.read_exact_at(fd, offset, 6) catch { e => fail .Io { path: exe.clone(), detail: "$e" } }
+        if std.bytes.load_u16_le(dos, 0) == 0x5a4d && std.bytes.load_u32_le(pe, 0) == 0x4550 {
+            match std.bytes.load_u16_le(pe, 4) {
+                0x8664 => return "windows-x86_64"
+                0xaa64 => return "windows-arm64"
+                _ => {}
+            }
+        }
+        fail .InvalidManifest { path: exe, detail: "unsupported PE machine" }
+    }
+    let os = if std.os.macos() { "macos" } else if std.os.linux() { "linux" } else { "unknown" }
+    for path in ["/usr/bin/uname", "/bin/uname"] {
+        if !input_exists(path)? { continue }
+        let out = require_success(ToolRunRequest {
+            program: path.clone(), args: ["-m"], env: [], cwd: root.clone()
+            timeout_ns: 2_000_000_000, max_diag_bytes: 256
+        }, "host architecture")?
+        match std.os.machine_arch(out.stdout.trim()) {
+            .Some(.Aarch64) => return "$os-arm64"
+            .Some(.X86_64) => return "$os-x86_64"
+            .None => fail .Process { program: path.clone(), detail: "unsupported CPU: ${out.stdout.trim()}" }
+        }
+    }
+    fail .MissingFile { path: "/usr/bin/uname or /bin/uname" }
+}
+
+// Canonicalize only the existing prefix, including trusted OS root aliases.
+// Guard the complete destination before creating even the first missing directory.
+priv fn prepare_build_cache(raw: str, root: str, sdk: str) -> str needs { std.sys.Fs } fails { BuildError } {
+    let path = normalize_abs(raw)?
+    let prefix = path.clone()
+    while (try std.sys.Fs.lstat(prefix)) is .Err(e) {
+        if e.kind != .NotFound { fail .Io { path: prefix, detail: "$e" } }
+        prefix = parent_of(prefix) ?? fail .InvalidPath { path, detail: "no existing cache parent" }
+    }
+    let parent = check_no_symlinks_to_dir(prefix)?
+    let cache = if path == prefix { parent } else { std.path.join(parent, std.path.relative(prefix, path)) }
+    if path_is_same_or_under(cache, root) || path_is_same_or_under(cache, sdk) {
+        fail .InvalidPath { path, detail: "build cache must be outside the project and SDK" }
+    }
+    ensure_dir_no_symlink(cache)?
+}
+
+priv fn build_installed(req: InstalledBuildRequest, mode: BuildTargetMode)
+    -> CompiledArtifact needs { std.sys.Fs, std.sys.Process } fails { BuildError } {
+    let root = check_no_symlinks_to_dir(req.project_root)?
+    let .PinnedSdk { pin } = detect_project_toolchain_source(root)? else {
+        fail .InvalidManifest { path: TOOLCHAIN_PIN_FILENAME, detail: "installed builds require a pinned SDK" }
+    }
+    let .Some(sdk) = req.toolchain.manifest else {
+        fail .InvalidManifest { path: SDK_MANIFEST_FILENAME, detail: "resolve the installed SDK before building" }
+    }
+    validate_sdk_manifest(sdk)?
+    pin_matches_manifest(pin, sdk)?
+    let target = installed_host_target(root)?
+    if sdk.host_target != target {
+        fail .InvalidManifest { path: SDK_MANIFEST_FILENAME, detail: "installed SDK targets ${sdk.host_target}, expected $target" }
+    }
+    let compiler = resolve_executable_path("blood", env_value(req.host_env, "PATH"), req.toolchain.compiler_path, target)?
+    let (game, game_hash) = game_inputs(root)?
+    let cooked = cooked_inputs(root, game, game_hash, req.scene_override)?
+    let sdk_dir = check_no_symlinks_to_dir(req.toolchain.sdk_dir)?
+    let cache = prepare_build_cache(req.cache_dir, root, sdk_dir)?
+    let scratch = make_private_temp_dir(cache, ".build")?
+    defer remove_tree_quiet(scratch)
+    let interactive = mode == .InteractiveHost
+    let staged = materialize_project_stage(sdk, sdk_dir, root, std.path.join(scratch, "ws"), StageOptions {
+        include_host: interactive, include_dev_runner: mode == .CaptureRunner
+        optional_packages: pin.optional_packages.clone()
+    })?
+    let contract = detect_project_contract(staged.project_pkg_dir, game.dimension)?
+    let presentation = compute_presentation_identity(game.dimension, contract.mode(), mode, req.frames, req.capture)
+    let needs_sdl = interactive || staged.staged_sdk_packages.contains("pkg/platform")
+    let (env, sdl) = build_clean_tool_env(req.host_env, CleanEnvPolicy {
+        installed_bin: req.installed_bin.clone(), stage_parent: .Some(scratch.clone())
+        target_links: sdk.target_links.clone(), resolve_sdl: needs_sdl, host_target: target.clone()
+    })?
+    if needs_sdl && sdl.is_none() {
+        fail .MissingFile { path: "${runtime_name(target)} (restore bundled SDL3 beside Myaku or install the pinned SDL3 cache)" }
+    }
+    let _ = verify_compiler_for_pin(compiler, .Some(env.clone()), pin, sdk, .Some(staged.stage_dir.clone()))?
+    let runtime_digest = if sdl is .Some(paths) { paths.runtime_sha256.clone() } else { "" }
+    let identity = compute_executable_identity(sdk, staged, mode, compiler, runtime_digest, target)?
+    let slot = std.path.join(cache, identity.digest[0..24].clone())
+    let name = exe_name(if interactive { "myaku-player" } else { "project-runner" }, identity.host_target)
+    let artifact = CompiledArtifact {
+        bin_path: std.path.join(slot, name), exe_identity: identity, cooked_identity: cooked
+        presentation_identity: presentation, cache_hit: false, build_elapsed_ms: 0
+        sdl_runtime_dir: if sdl.is_some() { .Some(slot.clone()) } else { .None }
+    }
+    if input_exists(slot)? {
+        verify_slot(artifact, slot, sdl)?
+        artifact.cache_hit = true
+        return artifact
+    }
+
+    let output = make_private_temp_dir(scratch, "publish")?
+    let tmp_bin = std.path.join(output, name)
+    let db = std.path.join(scratch, "blood-db")
+    let target = if interactive { "host_pkg" } else { staged.dev_runner_member ?? "project_pkg" }
+    let cmd = ToolRunRequest {
+        program: compiler, cwd: staged.stage_dir.clone(), env, timeout_ns: req.timeout_ns
+        args: ["pkg", "fetch", "--offline"]
+    }
+    let fetch = require_success(cmd, "pkg fetch")?
+    cmd.args = ["--db", db, "build", "--frozen", target, "-o", tmp_bin.clone()]
+    let build = require_success(cmd, "build")?
+    artifact.build_elapsed_ms = fetch.elapsed_ms + build.elapsed_ms
+    let digest = binary_digest(tmp_bin)?
+    if sdl is .Some(paths) {
+        let dest = std.path.join(output, runtime_name(artifact.exe_identity.host_target))
+        copy_checked(paths.runtime_path, dest, paths.runtime_sha256)?
+    }
+    let receipt = "${artifact.exe_identity.digest}\n$digest\n"
+    write_file_create_new(std.path.join(output, "identity"), std.bytes.of_str(receipt))?
+    // Publish the executable, receipt and runtime in one rename. A concurrent
+    // winner must pass exactly the same checks as an ordinary cache hit.
+    std.sys.Fs.rename(output, slot) catch { e => {
+        if !input_exists(slot)? { fail .Io { path: slot.clone(), detail: "cache publish failed: $e" } }
+        verify_slot(artifact, slot, sdl)?
+    } }
+    artifact
+}
+
+/// Build the project's own CLI entry, or the private snapshot runner when capture is set.
+pub fn build_installed_project_runner(req: InstalledBuildRequest)
+    -> CompiledArtifact needs { std.sys.Fs, std.sys.Process } fails { BuildError } {
+    build_installed(req, if req.capture { .CaptureRunner } else { .ProjectRunner })?
+}
+
+/// Build a standalone player. Launch with --manifest <absolute game.json> and
+/// apply_player_runtime_env(..., artifact.bin_path, artifact.sdl_runtime_dir).
+pub fn build_installed_interactive_host(req: InstalledBuildRequest)
+    -> CompiledArtifact needs { std.sys.Fs, std.sys.Process } fails { BuildError } {
+    build_installed(req, .InteractiveHost)?
+}

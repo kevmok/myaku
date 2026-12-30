@@ -1,0 +1,318 @@
+// Installed creator packaging. Keep the build service independent of both the
+// authoring graph and the shipping container. The CLI supplies their cooker.
+namespace project_build
+
+pub struct PackageGameOptions {
+    pub project_root: str
+    pub out_dir: str
+    pub verify: bool = false
+    pub scenario: Option<str> = .None
+    pub asset_allow_path: Option<str> = .None
+    pub sdk_dir: Option<str> = .None
+    pub default_sdk_dir: Option<str> = .None
+    pub store_roots: Vec<str> = []
+    pub installed_bin: Option<str> = .None
+    pub host_env: Vec<str>
+    pub temp_parent: str
+}
+
+pub struct PackagePayload {
+    pub bin_name: str
+    pub pak: Vec<u8>
+    pub asset_count: u64
+    pub shader_count: u64
+    pub scenario: Option<str> = .None
+}
+
+pub service GamePackCooker {
+    /// Return a fully verified archive. When requested, materialize the same
+    /// project bytes in the private comparison runner's data directory.
+    fn cook(root: str, sdk: InstalledSdk, allow: Option<str>, runner_data: Option<str>)
+        -> PackagePayload fails { BuildError }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PackageGameResult {
+    pub out_dir: str
+    pub bin_name: str
+    pub binary_sha256: str
+    pub pak_sha256: str
+    pub lock_sha256: str
+    pub sdk_digest: str
+    pub compiler_version: str
+    pub compiler_commit: str
+    pub stdlib_vintage: str
+    pub host_target: str
+    pub sdl_sha256: str
+    pub license_sha256: str
+    pub notices_sha256: str
+    pub asset_count: u64
+    pub shader_count: u64
+    pub scenario: Option<str> = .None
+    pub state_hash: Option<u64> = .None
+    pub verified: bool = false
+}
+
+priv fn fresh_output(path: str) -> str needs { std.sys.Fs } fails { BuildError } {
+    let out = check_parents_no_symlinks(path)?
+    std.sys.Fs.lstat(out) catch { e => {
+        if e.kind == .NotFound { return out }
+        fail .Io { path: out, detail: "$e" }
+    } }
+    fail .InvalidPath { path: out, detail: "package output must be a fresh directory" }
+}
+
+priv fn package_sdk(root: str, opts: PackageGameOptions) -> (InstalledSdk, ProjectToolchainPin)
+    needs { std.sys.Fs } fails { BuildError } {
+    let path = std.path.join(root, TOOLCHAIN_PIN_FILENAME)
+    if (try std.sys.Fs.lstat(path)) is .Err(e) && e.kind == .NotFound {
+        // Checkout projects can explicitly select an immutable export
+        // without writing a pin. An environment hint alone cannot opt in.
+        let dir = opts.sdk_dir.clone() ?? fail .MissingFile { path }
+        let sdk = resolve_default_sdk([], .Some(dir))?
+        return (sdk, pin_from_manifest(sdk.manifest))
+    }
+    // An explicit SDK is authoritative. Do not mask a bad override with
+    // another copy in the installation store.
+    let stores = if opts.sdk_dir.is_some() { [] } else { opts.store_roots.clone() }
+    let hint = if opts.sdk_dir.is_some() { opts.sdk_dir.clone() } else { opts.default_sdk_dir.clone() }
+    let tc = resolve_project_sdk(root, stores, hint)?
+    let .PinnedSdk { pin } = tc.source else { fail .MissingFile { path: TOOLCHAIN_PIN_FILENAME } }
+    let manifest = tc.manifest ?? fail .MissingFile { path: SDK_MANIFEST_FILENAME }
+    (InstalledSdk { sdk_dir: tc.sdk_dir, manifest, already_existed: true }, pin)
+}
+
+priv fn check_bin_name(name: str) fails { BuildError } {
+    if !core.is_project_relative_path(name) || name.contains("/") || name.len() > 240
+        || std.text.ascii_lower_str(name) == "license" {
+        fail .InvalidPath { path: name.clone(), detail: "invalid or reserved game executable name" }
+    }
+    let end = if name.ends_with(".exe") { name.len() - 4 } else { name.len() }
+    for i in 0..end {
+        let c = name.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' { continue }
+        fail .InvalidPath { path: name.clone(), detail: "invalid executable character" }
+    }
+}
+
+// The build environment checks the installed runtime against the target
+// checksum. Packaging also requires that checksum to exist. A source archive
+// digest alone cannot authenticate a compiled shared library.
+priv fn require_runtime_pin(links: [SdkTargetLink], target: str, version: str) fails { BuildError } {
+    for link in links {
+        if link.library == "SDL3" && link.version == version
+            && (link.platform == target || target.starts_with("${link.platform}-"))
+            && (link.archive == runtime_name(target) || !link.slice_sha256.is_empty()) {
+            return
+        }
+    }
+    fail .InvalidManifest { path: SDK_MANIFEST_FILENAME, detail: "missing SDL3 $version runtime checksum for $target" }
+}
+
+priv fn copy_notice(sdk: InstalledSdk, dest: str, name: str) -> str needs { std.sys.Fs } fails { BuildError } {
+    for notice in sdk.manifest.notices {
+        if notice.path == name && notice.bytes > 0 {
+            copy_checked(std.path.join(sdk.sdk_dir, name), std.path.join(dest, name), notice.sha256)?
+            return notice.sha256.clone()
+        }
+    }
+    fail .MissingNotice { name: name.clone() }
+}
+
+priv const MAX_BUNDLE_PAK_BYTES: u64 = 320 * 1024 * 1024
+
+// The trusted receipt is returned to the caller, never read from the bundle.
+// Its SHA-256 binds the bytes of the exact archive the cooker opened and
+// checked, including TOC, every chunk and all padding.
+priv fn check_bundle_files(dir: str, r: PackageGameResult) needs { std.sys.Fs } fails { BuildError } {
+    check_bin_name(r.bin_name)?
+    let runtime = runtime_name(r.host_target)
+    let names: Vec<str> = [r.bin_name.clone(), "assets.mpak", runtime.clone(), SDK_LICENSE_REL, SDK_NOTICES_REL]
+    let listing = std.sys.Fs.list_lossless(dir) catch { e => fail .Io { path: dir.clone(), detail: "$e" } }
+    if !listing.invalid.is_empty() { fail .UnexpectedFile { path: dir.clone() } }
+    for entry in listing.entries {
+        if !names.contains(entry.name) { fail .UnexpectedFile { path: std.path.join(dir, entry.name) } }
+    }
+    if listing.entries.len() != names.len() { fail .MissingFile { path: dir.clone() } }
+    let bin = std.path.join(dir, r.bin_name)
+    let digest = binary_digest(bin)?
+    if digest != r.binary_sha256 {
+        fail .DigestMismatch { path: bin, expected: r.binary_sha256.clone(), actual: digest }
+    }
+    for (name, expected) in [
+        ("assets.mpak", r.pak_sha256.clone()), (runtime, r.sdl_sha256.clone())
+        (SDK_LICENSE_REL, r.license_sha256.clone()), (SDK_NOTICES_REL, r.notices_sha256.clone())
+    ] {
+        let path = std.path.join(dir, name)
+        let bytes = read_regular_nofollow(path, if name == "assets.mpak" { MAX_BUNDLE_PAK_BYTES } else { MAX_SDK_FILE_BYTES })?
+        if bytes.is_empty() { fail .ForbiddenContent { path, detail: "empty bundle file" } }
+        verify_bytes_sha256(bytes, ProvisioningChecksum { label: path, expected_sha256: expected.clone() })?
+    }
+}
+
+priv fn select_package_scenario(
+    specs: [project.ProjectScenarioSpec], requested: Option<str>, runner: str, cooked: Option<str> = .None
+)
+    -> str fails { BuildError } {
+    let names: Vec<str> = []
+    for spec in specs {
+        if !spec.requires_checkpoint() { continue }
+        spec.validate() catch { e => fail .Process { program: runner.clone(), detail: "invalid declared scenario: $e" } }
+        names.push(spec.name.clone())
+    }
+    if requested is .Some(name) {
+        if names.contains(name) { return name.clone() }
+        fail .Process { program: runner.clone(), detail: "no declared checkpoint scenario named '$name'" }
+    }
+    // Keep a declared starter's cooked smoke scenario ahead of its built-in play demo.
+    // A filename alone can never select an undeclared scenario or displace proof.
+    if names.contains("proof") { return "proof" }
+    if cooked == .Some("smoke") && names.contains("smoke") { return "smoke" }
+    for name in ["play", "smoke"] {
+        if names.contains(name) { return name.clone() }
+    }
+    if names.is_empty() { fail .Process { program: runner.clone(), detail: "no declared checkpoint scenario" } }
+    names[0].clone()
+}
+
+priv fn discover_package_scenario(
+    runner: str, cwd: str, env: [str], requested: Option<str>, cooked: Option<str>
+)
+    -> str needs { std.sys.Process } fails { BuildError } {
+    let result = require_success(ToolRunRequest {
+        program: runner.clone(), cwd: cwd.clone(), args: ["--list-scenarios", "--json"], env: env.to_vec()
+        timeout_ns: 60_000_000_000, max_diag_bytes: DEFAULT_CAPTURE_BYTES
+    }, "headless package verification: list scenarios")?
+    let specs = std.json.decode<Vec<project.ProjectScenarioSpec>>(result.stdout) catch {
+        e => fail .Process { program: runner.clone(), detail: "invalid declared scenario list: $e" }
+    }
+    select_package_scenario(specs, requested, runner, cooked)?
+}
+
+priv fn run_package_report(bin: str, cwd: str, env: [str], scenario: Option<str>, player: bool)
+    -> project.ProjectRunReport needs { std.sys.Process } fails { BuildError } {
+    let args: Vec<str> = if player { ["--strict-pak", "--headless", "--json"] } else { ["--json"] }
+    if scenario is .Some(name) { args.push("--scenario"); args.push(name.clone()) }
+    let result = require_success(ToolRunRequest {
+        program: bin.clone(), cwd: cwd.clone(), args, env: env.to_vec()
+        timeout_ns: 60_000_000_000, max_diag_bytes: 4 * 1024 * 1024
+    }, "headless package verification")?
+    let report = std.json.decode<project.ProjectRunReport>(result.stdout) catch {
+        e => fail .Process { program: bin.clone(), detail: "invalid project report: $e" }
+    }
+    project.validate_project_report(report, project.ProjectReportExpectation {
+        scenario: scenario.clone(), require_checkpoint: .Some(true)
+    }) catch { e => fail .Process { program: bin.clone(), detail: "invalid project report: $e" } }
+    if !report.passed || !report.checkpoint_matched {
+        fail .Process { program: bin.clone(), detail: "scenario or checkpoint failed" }
+    }
+    report
+}
+
+/// Re-verify a staged or relocated bundle against its trusted build receipt.
+/// The runtime gets a fresh empty CWD and no inherited loader overrides.
+pub fn verify_packaged_game_bundle(
+    bundle_dir: str, receipt: PackageGameResult, temp_parent: str, host_env: [str] = []
+) -> project.ProjectRunReport needs { std.sys.Fs, std.sys.Process } fails { BuildError } {
+    let dir = check_no_symlinks_to_dir(bundle_dir)?
+    check_bundle_files(dir, receipt)?
+    let bin = std.path.join(dir, receipt.bin_name)
+    let cwd = make_private_temp_dir(temp_parent, ".myaku-verify")?
+    defer remove_tree_quiet(cwd)
+    let env = apply_player_runtime_env(host_env, bin, .Some(dir.clone()))
+    let _ = require_success(ToolRunRequest {
+        program: bin.clone(), cwd: cwd.clone(), args: ["--strict-pak", "--verify-assets"]
+        env: env.clone(), timeout_ns: 60_000_000_000
+    }, "packaged asset verification")?
+    let report = run_package_report(bin, cwd, env, receipt.scenario, true)?
+    if receipt.state_hash is .Some(expected) && expected != report.state_hash {
+        fail .Process { program: bin, detail: "project state_hash $expected, packaged state_hash ${report.state_hash}" }
+    }
+    check_bundle_files(dir, receipt)?
+    report
+}
+
+pub fn package_creator_game(opts: PackageGameOptions)
+    -> PackageGameResult needs { std.sys.Fs, std.sys.Process, GamePackCooker } fails { BuildError } {
+    let out = fresh_output(opts.out_dir)?
+    let parent = parent_of(out) ?? fail .InvalidPath { path: out, detail: "missing output parent" }
+    let root = check_no_symlinks_to_dir(opts.project_root)?
+    let (sdk, pin) = package_sdk(root, opts)?
+    let m = sdk.manifest
+    let target = installed_host_target(root)?
+    if target != m.host_target {
+        fail .InvalidManifest { path: SDK_MANIFEST_FILENAME, detail: "expected $target SDK, found ${m.host_target}" }
+    }
+    require_runtime_pin(m.target_links, target, pin.sdl_version)?
+    let temp = check_no_symlinks_to_dir(opts.temp_parent)?
+    if path_is_same_or_under(out, sdk.sdk_dir) || path_is_same_or_under(temp, sdk.sdk_dir) || path_is_same_or_under(temp, root) {
+        fail .InvalidPath { path: out, detail: "package would modify SDK or use project as scratch" }
+    }
+    let scratch = make_private_temp_dir(temp, ".myaku-build")?
+    defer remove_tree_quiet(scratch)
+    let data: Option<str> = if opts.verify { .Some(make_private_temp_dir(scratch, "data")?) } else { .None }
+    let payload = GamePackCooker.cook(root, sdk, opts.asset_allow_path, data)?
+    check_bin_name(payload.bin_name)?
+    let name = exe_name(payload.bin_name, target)
+    let stage = materialize_project_stage(m, sdk.sdk_dir, root, std.path.join(scratch, "ws"), StageOptions {
+        include_host: true, optional_packages: pin.optional_packages.clone()
+    })?
+    let (env, paths) = build_clean_tool_env(opts.host_env, CleanEnvPolicy {
+        installed_bin: opts.installed_bin.clone(), stage_parent: .Some(scratch.clone())
+        target_links: m.target_links.clone(), host_target: target.clone()
+    })?
+    let sdl = paths ?? fail .MissingFile { path: runtime_name(target) }
+    let compiler = resolve_executable_path("blood", env_value(env, "PATH"), .None, target)?
+    let _ = verify_compiler_for_pin(compiler, .Some(env.clone()), pin, m, .Some(stage.stage_dir.clone()))?
+    let lock_sha256 = sha256_hex(read_regular_nofollow(stage.lock_path, MAX_LOCK_BYTES)?)
+    let cmd = ToolRunRequest {
+        program: compiler, cwd: stage.stage_dir.clone(), env, args: ["pkg", "fetch", "--offline"]
+    }
+    let _ = require_success(cmd, "pkg fetch")?
+    let bundle = make_private_temp_dir(parent, ".myaku-package")?
+    errdefer remove_tree_quiet(bundle)
+    let bin = std.path.join(bundle, name)
+    let db = std.path.join(scratch, "db")
+    cmd.args = ["--db", db.clone(), "build", "--frozen", "--release", "host_pkg", "-o", bin.clone()]
+    let _ = require_success(cmd, "shipping host build")?
+    copy_checked(sdl.runtime_path, std.path.join(bundle, runtime_name(target)), sdl.runtime_sha256)?
+    write_file_create_new(std.path.join(bundle, "assets.mpak"), payload.pak)?
+    let receipt = PackageGameResult {
+        out_dir: out.clone(), bin_name: name, binary_sha256: binary_digest(bin)?, pak_sha256: sha256_hex(payload.pak)
+        lock_sha256, sdk_digest: m.sdk_digest.clone(), compiler_version: m.compiler_version.clone()
+        compiler_commit: m.compiler_commit.clone(), stdlib_vintage: m.stdlib_vintage.clone()
+        host_target: target.clone(), sdl_sha256: sdl.runtime_sha256.clone()
+        license_sha256: copy_notice(sdk, bundle, SDK_LICENSE_REL)?
+        notices_sha256: copy_notice(sdk, bundle, SDK_NOTICES_REL)?
+        asset_count: payload.asset_count, shader_count: payload.shader_count, scenario: opts.scenario.clone()
+    }
+    if data is .Some(reference_dir) {
+        // Blood only wires entry capabilities for a root package. The
+        // interactive stage strips that entry, so use a second locked root
+        // for the reference build, with exactly the same SDK and path deps.
+        let reference = materialize_project_stage(m, sdk.sdk_dir, root, std.path.join(scratch, "ref-ws"), StageOptions {
+            optional_packages: pin.optional_packages.clone()
+        })?
+        let runner = std.path.join(scratch, exe_name("reference", target))
+        cmd.cwd = reference.stage_dir.clone()
+        cmd.args = ["pkg", "fetch", "--offline"]
+        let _ = require_success(cmd, "pkg fetch")?
+        cmd.args = ["--db", std.path.join(scratch, "ref-db"), "build", "--frozen", "--release", "project_pkg", "-o", runner.clone()]
+        let _ = require_success(cmd, "reference project build")?
+        let runner_env = apply_player_runtime_env(opts.host_env, runner, .Some(bundle.clone()))
+        // File names can be arbitrary overlays. Only the game declares runnable scenarios.
+        receipt.scenario = .Some(discover_package_scenario(runner, reference_dir, runner_env, opts.scenario, payload.scenario)?)
+        let expected = run_package_report(runner, reference_dir, runner_env, receipt.scenario, false)?
+        receipt.state_hash = .Some(expected.state_hash)
+        let observed = verify_packaged_game_bundle(bundle, receipt, scratch, opts.host_env)?
+        if observed != expected {
+            fail .Process { program: bin, detail: "packaged report differs from project runner" }
+        }
+        receipt.verified = true
+    } else {
+        check_bundle_files(bundle, receipt)?
+    }
+    let _ = fresh_output(out)?
+    std.sys.Fs.rename(bundle, out) catch { e => fail .Io { path: out, detail: "package publish failed: $e" } }
+    receipt
+}

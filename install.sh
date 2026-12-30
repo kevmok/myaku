@@ -1,17 +1,17 @@
 #!/bin/sh
 # Myaku (脈) installer for macOS Apple Silicon.
 # Usage:
-#   curl -fsSL https://github.com/kevmok/myaku/releases/download/v0.3.3/install.sh | sh
+#   curl -fsSL https://github.com/kevmok/myaku/releases/download/v0.3.4/install.sh | sh
 #
 # Environment overrides:
 #   MYAKU_HOME        Install directory (default: $HOME/.myaku)
-#   MYAKU_VERSION     Release tag to install, e.g. v0.3.3 (default: v0.3.3)
+#   MYAKU_VERSION     Release tag to install, e.g. v0.3.4 (default: v0.3.4)
 #   MYAKU_ARCHIVE_DIR Local directory holding release tarballs + SHA256SUMS.txt (for offline tests)
 #   MYAKU_NO_PATH     Set to 1 to skip global symlinks and shell rc edits
 set -eu
 
 REPO="kevmok/myaku"
-VERSION="${MYAKU_VERSION:-v0.3.3}"
+VERSION="${MYAKU_VERSION:-v0.3.4}"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'myaku install: %s\n' "$*" >&2; exit 1; }
@@ -26,7 +26,7 @@ legacy_install() {
 INSTALL_DIR="${MYAKU_HOME-$HOME/.myaku}"
 [ -n "$INSTALL_DIR" ] && [ ! "$INSTALL_DIR" -ef / ] || die "MYAKU_HOME must not be empty or /"
 if ! real_file "$INSTALL_DIR/.myaku-install" && ! legacy_install; then
-  for sub in starter skills sdk; do
+  for sub in starter skills sdk sdks; do
     if [ -e "$INSTALL_DIR/$sub" ] || [ -L "$INSTALL_DIR/$sub" ]; then
       die "refusing to replace $INSTALL_DIR/$sub outside an existing Myaku installation"
     fi
@@ -48,8 +48,10 @@ TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/myaku-install.XXXXXX")
 cleanup() {
   rm -rf "$TMP_DIR"
   if [ -n "${STAGING:-}" ]; then rm -rf "$STAGING"; fi
+  if [ -n "${CUR_TMP:-}" ]; then rm -f "$CUR_TMP"; fi
 }
 STAGING=""
+CUR_TMP=""
 trap cleanup EXIT INT TERM
 
 if [ -n "${MYAKU_ARCHIVE_DIR:-}" ]; then
@@ -90,17 +92,111 @@ VER_OUT=$("$STAGING/bin/myaku" --version) || die "staged myaku --version failed"
 # Release tags include a leading v, while the CLI prints the bare version.
 [ "$VER_OUT" = "myaku ${VERSION#v}" ] || die "unexpected myaku --version output: $VER_OUT"
 
+read_manifest_field() {
+  awk -v key="\"$2\"" '
+    {
+      pos = index($0, key)
+      if (pos > 0) {
+        s = substr($0, pos + length(key))
+        if (s ~ /^[[:space:]]*:[[:space:]]*"/) {
+          sub(/^[[:space:]]*:[[:space:]]*"/, "", s)
+          sub(/".*$/, "", s)
+          print s
+          exit
+        }
+      }
+    }
+  ' "$1"
+}
+
+validate_sdk_slot_fields() {
+  _manifest="$1"
+  real_file "$_manifest" || die "missing SDK manifest $_manifest"
+  _ver=$(read_manifest_field "$_manifest" "engine_version")
+  _dig=$(read_manifest_field "$_manifest" "sdk_digest")
+  case "$_ver" in
+    ""|*[!0-9A-Za-z._+-]*|.*|*..*) die "invalid engine_version '$_ver' in $_manifest" ;;
+  esac
+  case "$_dig" in
+    *[!0-9a-f]*) die "invalid sdk_digest in $_manifest" ;;
+  esac
+  [ "${#_dig}" -eq 64 ] || die "sdk_digest must be 64 lowercase hex characters in $_manifest"
+  printf '%s %s\n' "$_ver" "$_dig"
+}
+
+SDK_SLOT=""
+SDK_VER=""
+SDK_DIGEST=""
+LEGACY_SDK=0
+if [ -d "$STAGING/sdk" ]; then
+  [ ! -L "$STAGING/sdk" ] || die "unexpected symlink in staged sdk"
+  if [ -e "$STAGING/sdk/sdk-manifest.json" ] || [ -L "$STAGING/sdk/sdk-manifest.json" ]; then
+    sdk_fields=$(validate_sdk_slot_fields "$STAGING/sdk/sdk-manifest.json") || exit 1
+    set -- $sdk_fields
+    SDK_VER="$1"
+    SDK_DIGEST="$2"
+    SDK_PREFIX=$(printf '%s' "$SDK_DIGEST" | cut -c1-12)
+    SDK_SLOT="${SDK_VER}-${SDK_PREFIX}"
+    if [ -L "$INSTALL_DIR/sdks" ] || { [ -e "$INSTALL_DIR/sdks" ] && [ ! -d "$INSTALL_DIR/sdks" ]; }; then
+      die "refusing to use non-directory or symlink $INSTALL_DIR/sdks"
+    fi
+    if [ -L "$INSTALL_DIR/sdks/$SDK_SLOT" ]; then
+      die "existing immutable SDK slot $INSTALL_DIR/sdks/$SDK_SLOT is a symlink; remove it and retry"
+    fi
+    if [ -e "$INSTALL_DIR/sdks/$SDK_SLOT" ]; then
+      [ -d "$INSTALL_DIR/sdks/$SDK_SLOT" ] || die "existing immutable SDK slot $INSTALL_DIR/sdks/$SDK_SLOT is not a directory"
+      existing_fields=$(validate_sdk_slot_fields "$INSTALL_DIR/sdks/$SDK_SLOT/sdk-manifest.json") || exit 1
+      set -- $existing_fields
+      [ "$1" = "$SDK_VER" ] && [ "$2" = "$SDK_DIGEST" ] || die "existing immutable SDK slot $INSTALL_DIR/sdks/$SDK_SLOT failed manifest verification; refusing to overwrite (remove '$INSTALL_DIR/sdks/$SDK_SLOT' and retry)"
+      if [ -n "$(find "$INSTALL_DIR/sdks/$SDK_SLOT" -type l 2>/dev/null)" ]; then
+        die "existing immutable SDK slot $INSTALL_DIR/sdks/$SDK_SLOT contains a symlink; refusing to overwrite (remove '$INSTALL_DIR/sdks/$SDK_SLOT' and retry)"
+      fi
+      if ! diff -rq "$STAGING/sdk" "$INSTALL_DIR/sdks/$SDK_SLOT" >/dev/null 2>&1; then
+        die "existing immutable SDK slot $INSTALL_DIR/sdks/$SDK_SLOT failed full integrity check; refusing to overwrite (remove '$INSTALL_DIR/sdks/$SDK_SLOT' and retry)"
+      fi
+    fi
+    if [ -e "$INSTALL_DIR/sdks/current.json" ] || [ -L "$INSTALL_DIR/sdks/current.json" ]; then
+      real_file "$INSTALL_DIR/sdks/current.json" || die "existing $INSTALL_DIR/sdks/current.json is not a regular file"
+    fi
+  else
+    # Preserve pre-0.3.12 manifest-less sdk/ tarball install compatibility.
+    LEGACY_SDK=1
+  fi
+fi
+
 mkdir -p "$INSTALL_DIR/bin"
 for file in "$STAGING/bin"/*; do
   mv -f "$file" "$INSTALL_DIR/bin/"
 done
 
-for sub in starter skills sdk; do
+for sub in starter skills; do
   if [ -d "$STAGING/$sub" ]; then
     rm -rf "${INSTALL_DIR:?}/$sub"
     mv "$STAGING/$sub" "$INSTALL_DIR/$sub"
   fi
 done
+if [ "$LEGACY_SDK" -eq 1 ]; then
+  rm -rf "${INSTALL_DIR:?}/sdk"
+  mv "$STAGING/sdk" "$INSTALL_DIR/sdk"
+elif [ -n "$SDK_SLOT" ]; then
+  mkdir -p "$INSTALL_DIR/sdks"
+  if [ -d "$INSTALL_DIR/sdks/$SDK_SLOT" ]; then
+    rm -rf "$STAGING/sdk"
+  else
+    mv "$STAGING/sdk" "$INSTALL_DIR/sdks/$SDK_SLOT"
+  fi
+  CUR_TMP=$(mktemp "$INSTALL_DIR/sdks/.current.XXXXXX")
+  cat > "$CUR_TMP" <<CURJSON
+{
+  "schema_version": 1,
+  "sdk_version": "$SDK_VER",
+  "sdk_digest": "$SDK_DIGEST",
+  "slot": "$SDK_SLOT"
+}
+CURJSON
+  mv -f "$CUR_TMP" "$INSTALL_DIR/sdks/current.json"
+  CUR_TMP=""
+fi
 for doc in LICENSE THIRD_PARTY_NOTICES.md README.txt; do
   if [ -f "$STAGING/$doc" ]; then
     mv "$STAGING/$doc" "$INSTALL_DIR/$doc"
@@ -148,7 +244,14 @@ say "  Claude Code:  claude mcp add myaku -- \"$INSTALL_DIR/bin/myaku\" mcp --al
 say "  Codex:        codex mcp add myaku -- \"$INSTALL_DIR/bin/myaku\" mcp --allow-writes"
 say "  Cursor:       \"$INSTALL_DIR/bin/myaku\" mcp --print-client-config cursor --allow-writes"
 say "  VS Code:      \"$INSTALL_DIR/bin/myaku\" mcp --print-client-config vscode --allow-writes"
-say "  Starter game: myaku new lantern --template topdown2d && myaku play lantern"
+if [ -n "$SDK_SLOT" ]; then
+  say "  Starter game: myaku new first --template 2d && myaku sdk fetch first && myaku play first --headless --json && myaku play first --frames 3"
+  say "  Playable kit: myaku new lantern --template topdown2d && myaku sdk fetch lantern && myaku play lantern"
+  say "  Skip 'myaku sdk fetch' once the locked packages are cached."
+else
+  say "  Starter game: myaku new first --template 2d && myaku play first --headless --json && myaku play first --frames 3"
+  say "  Playable kit: myaku new lantern --template topdown2d && myaku play lantern"
+fi
 say "  Live window:  \"$INSTALL_DIR/bin/myaku\" dev \"$INSTALL_DIR/starter\" --mcp-http --allow-writes"
 if [ -x "$INSTALL_DIR/bin/myaku-studio" ]; then
   say "  Myaku Studio: myaku studio"

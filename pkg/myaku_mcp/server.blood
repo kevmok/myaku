@@ -60,8 +60,8 @@ priv struct ExecuteArgs {
     language: Option<str> = .None
     code: str
     target: Option<str> = .None
-    dry_run: Option<bool> = .None
-    commit: Option<bool> = .None
+    dry_run: bool = codemode.DEFAULT_DRY_RUN
+    commit: bool = codemode.DEFAULT_COMMIT
     base_revision: Option<u64> = .None
     max_steps: Option<u64> = .None
     max_gpu_renders: Option<u64> = .None
@@ -173,8 +173,63 @@ priv struct Handled {
 
 priv fn tool_reply(move result: mcp.Tool.Result) -> Handled { Handled { outcome: .Tool(move result) } }
 
-priv fn execute_tool(move args: ExecuteArgs, config: ServerConfig) -> Handled
+/// Backward-compatible default catalog policy for existing 3-argument `handle_event` callers.
+/// Preserves the unfiltered 116-op core catalog (and enables plugins only when loaded in `config.plugins`).
+pub fn default_catalog_policy(config: ServerConfig) -> codemode.CatalogPolicy {
+    codemode.CatalogPolicy {
+        allow_plugins: !config.plugins.operations().is_empty()
+        ..codemode.CatalogPolicy.unfiltered()
+    }
+}
+
+/// Named capability options for deriving a strict `CatalogPolicy` from `ServerConfig`.
+@derive(Copy, Eq, Show)
+pub struct PolicyViewOptions {
+    pub allow_project_exec: bool = false
+    pub allow_plugins: bool = false
+}
+
+/// Strict capability-filtered catalog policy derived from `ServerConfig` and optional execution/plugin grants.
+/// Used by `JA14` hosts when enforcing read-only, exec-only, writer, and plugin views.
+pub fn strict_catalog_policy(
+    config: ServerConfig
+    options: PolicyViewOptions = PolicyViewOptions {}
+) -> codemode.CatalogPolicy {
+    let base = if config.allow_writes {
+        codemode.CatalogPolicy.writer(options.allow_plugins)
+    } else if options.allow_project_exec {
+        codemode.CatalogPolicy.exec_only()
+    } else {
+        codemode.CatalogPolicy.read_only()
+    }
+    codemode.CatalogPolicy {
+        allow_mutating: config.allow_mutating ?? base.allow_mutating
+        allow_vfx_writes: config.allow_vfx_writes || config.allow_writes
+        allow_plugins: options.allow_plugins
+        ..base
+    }
+}
+
+/// Policy-filtered `myaku://catalog` resource JSON derived from the exact same `catalog_view`
+/// used by `search` and `describe`.
+pub fn catalog_resource_json(config: ServerConfig, policy: codemode.CatalogPolicy) -> str {
+    codemode.catalog_resource_json(policy, config.plugins.operations())
+}
+
+priv fn render_budget(args: ExecuteArgs, config: ServerConfig) -> u64 {
+    if config.max_gpu_renders == 0 || args.max_gpu_renders == .Some(0) { return 0 }
+    codemode.clamp_max_gpu_renders(args.max_gpu_renders ?? config.max_gpu_renders, config.max_gpu_renders)
+}
+
+priv fn execute_tool(move args: ExecuteArgs, config: ServerConfig, policy: codemode.CatalogPolicy) -> Handled
     needs { codemode.EngineBridge, ArtifactAccess } {
+    if !policy.allow_execute {
+        return tool_reply(mcp.Tool.Result.error(std.json.encode(codemode.ExecuteErrorInfo {
+            code: "execute_disabled", kind: "Policy"
+            message: "execute is disabled by catalog policy"
+            hint: "Enable allow_execute on the catalog policy."
+        })))
+    }
     let language: codemode.ExecuteLanguage = match args.language ?? "lua" {
         "lua" => .Lua
         "blood" => .Blood
@@ -183,16 +238,27 @@ priv fn execute_tool(move args: ExecuteArgs, config: ServerConfig) -> Handled
     if language == .Blood && (args.target.clone() ?? "").trim_view().is_empty() {
         return tool_reply(mcp.Tool.Result.error("Blood reload requires a non-empty target"))
     }
+    if language == .Blood && !policy.allow_writes && args.commit && !args.dry_run {
+        return tool_reply(mcp.Tool.Result.error(std.json.encode(codemode.ExecuteErrorInfo {
+            code: "writes_disabled", kind: "Policy"
+            message: "Blood reload commit is disabled by catalog policy"
+            hint: "Use a writer policy with allow_writes=true."
+        })))
+    }
     let steps = args.max_steps ?? codemode.DEFAULT_MAX_STEPS
     if steps == 0 || steps > codemode.MAX_ALLOWED_STEPS {
         return tool_reply(mcp.Tool.Result.error("max_steps is outside the allowed range"))
     }
-    let max_renders = codemode.clamp_max_gpu_renders(args.max_gpu_renders ?? config.max_gpu_renders, config.max_gpu_renders)
+    let max_renders = render_budget(args, config)
+    let plugin_names = if policy.allow_plugins { config.plugins.names() } else { [] }
+    let plugin_ops: Vec<codemode.ExtensionOp> = if policy.allow_plugins { config.plugins.operations().to_owned() } else { [] }
     let r = codemode.execute_tx(codemode.ExecuteRequest {
         language, code: move args.code, target: move args.target
-        extensions: config.plugins.names()
-        dry_run: args.dry_run ?? true, commit: args.commit ?? false
-        allow_writes: config.allow_writes, allow_vfx_writes: config.allow_vfx_writes
+        extensions: move plugin_names, extension_ops: move plugin_ops
+        policy: .Some(policy.clone())
+        dry_run: args.dry_run, commit: args.commit
+        allow_writes: config.allow_writes && policy.allow_writes
+        allow_vfx_writes: config.allow_vfx_writes && policy.allow_vfx_writes
         base_revision: args.base_revision, max_steps: steps, max_gpu_renders: max_renders
     })
     let out = finalize_text_or_spill("execute", execution_summary(r), codemode.MAX_SUMMARY_BYTES)
@@ -210,8 +276,8 @@ priv fn invalid_arguments(bad: std.json.Bad) -> mcp.Tool.Result {
     mcp.Tool.Result.error(codemode.sanitize_untrusted_field("Invalid arguments", bad.format()))
 }
 
-/// Every tool but `execute`, which `dispatch_op` runs because it has a transaction to report.
-priv fn call_tool(name: str, raw: str, config: ServerConfig) -> mcp.Tool.Result
+/// Every tool but `execute`, which `dispatch_op_with_policy` runs because it has a transaction to report.
+priv fn call_tool(name: str, raw: str, config: ServerConfig, policy: codemode.CatalogPolicy) -> mcp.Tool.Result
     needs { ArtifactAccess } {
     try {
         match name {
@@ -220,7 +286,7 @@ priv fn call_tool(name: str, raw: str, config: ServerConfig) -> mcp.Tool.Result
                 if a.limit == 0 || a.limit > codemode.MAX_SEARCH_LIMIT {
                     return mcp.Tool.Result.error("limit must be between 1 and ${codemode.MAX_SEARCH_LIMIT}")
                 }
-                let hits = codemode.search_catalog(a.query, a.ns, a.limit, config.plugins.operations())
+                let hits = codemode.search_catalog_with_policy(a.query, policy, a.ns, a.limit, config.plugins.operations())
                 finalize_text_or_spill(name, std.json.encode(hits))
             }
             "describe" => {
@@ -233,7 +299,7 @@ priv fn call_tool(name: str, raw: str, config: ServerConfig) -> mcp.Tool.Result
                         return mcp.Tool.Result.error("Each path must fit in ${codemode.MAX_DESCRIBE_PATH_LEN} bytes")
                     }
                 }
-                finalize_text_or_spill(name, std.json.encode(codemode.describe_ops(a.paths, config.plugins.operations())))
+                finalize_text_or_spill(name, std.json.encode(codemode.describe_ops_with_policy(a.paths, policy, config.plugins.operations())))
             }
             _ => mcp.Tool.Result.error("unknown tool ${codemode.sanitize_untrusted_field("", name)}")
         }
@@ -245,7 +311,7 @@ priv fn call_tool(name: str, raw: str, config: ServerConfig) -> mcp.Tool.Result
 priv const CATALOG_URI: str = "myaku://catalog"
 priv const SCENE_URI: str = "myaku://scene/current"
 
-priv fn list_resources() -> LiveOutcome needs { ArtifactAccess } {
+priv fn list_resources(owner: str = "") -> LiveOutcome needs { ArtifactAccess } {
     let items: Vec<mcp.Resource> = [
         mcp.Resource { uri: CATALOG_URI, name: "catalog", mime_type: .Some("application/json") }
         mcp.Resource { uri: SCENE_URI, name: "current", mime_type: .Some("application/json") }
@@ -254,6 +320,8 @@ priv fn list_resources() -> LiveOutcome needs { ArtifactAccess } {
         return .RpcError(jsonrpc.RpcError.internal_error("Could not list artifacts"))
     }
     for a in artifacts {
+        if session_frame(a.id) && (owner == STATELESS_HTTP_OWNER || a.owner != owner) { continue }
+        if !a.owner.is_empty() && a.owner != owner { continue }
         items.push(mcp.Resource {
             uri: a.uri.clone(), name: codemode.sanitize_untrusted_field("", a.name)
             description: .Some(codemode.sanitize_untrusted_field("", a.description))
@@ -263,11 +331,20 @@ priv fn list_resources() -> LiveOutcome needs { ArtifactAccess } {
     .Resources(move items)
 }
 
-priv fn current_scene_json() -> str needs { codemode.EngineBridge } {
+priv fn current_scene_json(config: ServerConfig, policy: codemode.CatalogPolicy) -> str needs { codemode.EngineBridge } {
     let w = std.json.Writer.new()
     w.begin_object()
+    let ext_ops = config.plugins.operations()
     for op in ["myaku.sim.meta", "myaku.scene.entities"] {
         w.key(if op == "myaku.sim.meta" { "meta" } else { "entities" })
+        let allowed = match codemode.find_op_spec(op, ext_ops) {
+            .Some(spec) => codemode.policy_allows_op(policy, spec)
+            .None => false
+        }
+        if !allowed {
+            w.null()
+            continue
+        }
         match try codemode.EngineBridge.invoke(op, .Array([])) {
             .Ok(reply) => write_clean_value(mut w, reply.value)
             .Err(_) => w.null()
@@ -279,11 +356,11 @@ priv fn current_scene_json() -> str needs { codemode.EngineBridge } {
 
 priv fn artifact_base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .Standard) }
 
-priv fn read_resource(uri: str, config: ServerConfig) -> LiveOutcome needs { codemode.EngineBridge, ArtifactAccess } {
+priv fn read_resource(uri: str, config: ServerConfig, policy: codemode.CatalogPolicy, owner: str = "") -> LiveOutcome needs { codemode.EngineBridge, ArtifactAccess } {
     if uri == CATALOG_URI || uri == SCENE_URI {
         let text = if uri == CATALOG_URI {
-            std.json.encode(codemode.search_catalog("", .None, codemode.MAX_SEARCH_LIMIT, config.plugins.operations()))
-        } else { current_scene_json() }
+            catalog_resource_json(config, policy)
+        } else { current_scene_json(config, policy) }
         return .ResourceContents([.Text { uri: uri.clone(), mime_type: .Some("application/json"), text }])
     }
     if !uri.starts_with(ARTIFACT_URI_PREFIX) { return .RpcError(mcp.resource_not_found(uri)) }
@@ -296,6 +373,9 @@ priv fn read_resource(uri: str, config: ServerConfig) -> LiveOutcome needs { cod
             return .RpcError(jsonrpc.RpcError.internal_error("Could not read artifact"))
         }
     }
+    if data.meta.id != id || data.meta.uri != uri
+        || (session_frame(id) && (owner == STATELESS_HTTP_OWNER || data.meta.owner != owner))
+        || (!data.meta.owner.is_empty() && data.meta.owner != owner) { return .RpcError(mcp.resource_not_found(uri)) }
     let mime_type: Option<str> = .Some(move data.meta.mime_type)
     let content: mcp.Resource.Contents = match move data.payload {
         .Text(text) => .Text { uri: uri.clone(), mime_type, text }
@@ -305,24 +385,40 @@ priv fn read_resource(uri: str, config: ServerConfig) -> LiveOutcome needs { cod
 }
 
 priv fn dispatch_op(op: LiveOp, config: ServerConfig) -> Handled needs { codemode.EngineBridge, ArtifactAccess } {
+    dispatch_op_with_policy(op, config, transport_policy(config))
+}
+
+priv fn dispatch_op_with_policy(op: LiveOp, config: ServerConfig, policy: codemode.CatalogPolicy, owner: str = "") -> Handled needs { codemode.EngineBridge, ArtifactAccess } {
     match op {
         .CallTool { name, arguments_raw } if name == "execute" => match try std.json.decode<ExecuteArgs>(arguments_raw) {
-            .Ok(args) => execute_tool(args, config)
-            .Err(bad) => tool_reply(invalid_arguments(bad))
+            .Ok(args) => execute_tool(args, config, policy)
+            .Err(bad) => tool_reply(mcp.Tool.Result.error(std.json.encode(codemode.ExecuteErrorInfo {
+                code: "invalid_arguments", kind: "Request"
+                message: codemode.sanitize_untrusted_field("Invalid arguments", bad.format())
+                hint: "Check execute arguments against the schema. dry_run and commit must be booleans."
+            })))
         }
-        .CallTool { name, arguments_raw } => tool_reply(call_tool(name, arguments_raw, config))
-        .ListResources => Handled { outcome: list_resources() }
-        .ReadResource(uri) => Handled { outcome: read_resource(uri, config) }
+        .CallTool { name, arguments_raw } => tool_reply(call_tool(name, arguments_raw, config, policy))
+        .ListResources => Handled { outcome: list_resources(owner) }
+        .ReadResource(uri) => Handled { outcome: read_resource(uri, config, policy, owner) }
     }
 }
 
 priv service McpDispatch {
-    fn run(op: LiveOp) -> LiveOutcome
+    fn run(op: LiveOp, id: str) -> LiveOutcome
+    fn cancel(id: str) {}
 }
 
 priv layer DirectDispatch(config: ServerConfig): McpDispatch needs { codemode.EngineBridge, ArtifactAccess } {
-    fn run(op: LiveOp) -> LiveOutcome {
+    fn run(op: LiveOp, _id: str) -> LiveOutcome {
         let handled = dispatch_op(op, config)
+        move handled.outcome
+    }
+}
+
+priv layer PolicyDispatch(config: ServerConfig, policy: codemode.CatalogPolicy, owner: str): McpDispatch needs { codemode.EngineBridge, ArtifactAccess } {
+    fn run(op: LiveOp, _id: str) -> LiveOutcome {
+        let handled = dispatch_op_with_policy(op, config, policy, owner)
         move handled.outcome
     }
 }
@@ -331,26 +427,55 @@ priv fn respond(mut session: mcp.Session, id: mcp.CallId, move outcome: LiveOutc
     let _ = match move outcome {
         .Tool(result) => session.reply_tool(id, move result)
         .Resources(items) => session.reply_resources(id, mcp.Page<mcp.Resource> { items })
-        .ResourceContents(contents) => session.reply_resource_contents(id, move contents)
+        .ResourceContents(contents) => match try session.reply_resource_contents(id, move contents) {
+            .Ok(status) => status
+            .Err(_) => session.reply_error(id, jsonrpc.RpcError.internal_error("Failed to send resource contents"))
+        }
         .RpcError(error) => session.reply_error(id, move error)
         .Closed => session.reply_error(id, jsonrpc.RpcError.internal_error("Live bridge closed"))
     }
 }
 
+priv fn rpc_key(id: jsonrpc.Id) -> str {
+    match id {
+        .Str(value) => value.clone()
+        .Int(value) => "$value"
+        .Null => ""
+    }
+}
+
 priv fn dispatch_event(mut session: mcp.Session, move event: mcp.Event) needs { McpDispatch } {
     match move event {
-        .CallTool(call) => respond(mut session, call.id, McpDispatch.run(.CallTool {
-            name: move call.name, arguments_raw: move call.arguments_raw
-        }))
-        .ListResources(request) => respond(mut session, request.id, McpDispatch.run(.ListResources))
-        .ReadResource(request) => respond(mut session, request.id, McpDispatch.run(.ReadResource(move request.uri)))
+        .CallTool(call) => {
+            let id = rpc_key(session.request_id(call.id) ?? .Null)
+            respond(mut session, call.id, McpDispatch.run(.CallTool {
+                name: move call.name, arguments_raw: move call.arguments_raw
+            }, id))
+        }
+        .ListResources(request) => {
+            let id = rpc_key(session.request_id(request.id) ?? .Null)
+            respond(mut session, request.id, McpDispatch.run(.ListResources, id))
+        }
+        .ReadResource(request) => {
+            let id = rpc_key(session.request_id(request.id) ?? .Null)
+            respond(mut session, request.id, McpDispatch.run(.ReadResource(move request.uri), id))
+        }
         .ListPrompts(request) => { let _ = session.reply_prompts(request.id, mcp.Page<mcp.Prompt> { items: [] }) }
         .GetPrompt(request) => { let _ = session.reply_error(request.id, jsonrpc.RpcError.method_not_found()) }
-        .Initialized | .Cancelled | .LogLevelChanged => ()
+        .Request { request } => { let _ = session.reply_error(request.id, jsonrpc.RpcError.method_not_found()) }
+        .Cancelled { request_id, .. } => McpDispatch.cancel(rpc_key(request_id))
+        .Initialized | .LogLevelChanged => ()
     }
 }
 
 pub fn handle_event(mut session: mcp.Session, move event: mcp.Event, config: ServerConfig)
     needs { codemode.EngineBridge, ArtifactAccess } {
     provide { DirectDispatch(config) } { dispatch_event(mut session, move event) }
+}
+
+/// Handles an MCP event enforcing an explicit `CatalogPolicy` uniformly across `search`,
+/// `describe`, `myaku://catalog`, `myaku://scene/current`, and `execute` dispatch.
+pub fn handle_event_with_policy(mut session: mcp.Session, move event: mcp.Event, config: ServerConfig, policy: codemode.CatalogPolicy)
+    needs { codemode.EngineBridge, ArtifactAccess } {
+    provide { PolicyDispatch(config, policy, "") } { dispatch_event(mut session, move event) }
 }

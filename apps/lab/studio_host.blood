@@ -44,6 +44,8 @@ pub linear struct StudioHost {
     desk: GpuDesk6
     session: myaku_mcp.EngineSession
     bridge: myaku_mcp.LiveMcpBridge
+    projects: myaku_mcp.LiveProjectHost
+    artifacts: std.sync.Mutex<myaku_mcp.ArtifactStoreState>
     signals: std.sys.SignalWatcher
     config: myaku_mcp.ServerConfig
     shelf: ModelShelf
@@ -67,7 +69,7 @@ pub linear struct StudioHost {
     vfx_pic: Vec<VfxFloorPicture> = []
     /// Feed sequence IDs originating from explicit human VFX Floor edits (presented as `.Human`).
     vfx_human_seqs: Vec<u64> = []
-    ring: Vec<draw.AsyncColorReadbackRing> = []
+    ring: Vec<draw_diag.AsyncColorReadbackRing> = []
     /// Fences of presented frames that nobody waits for.
     fences: Vec<draw.FenceHandle> = []
     pace: LivePace
@@ -103,7 +105,7 @@ pub linear struct StudioHost {
     tool: studio.GizmoMode = .Translate
     grid: bool = false
     hover: Option<(f32, f32)> = .None
-    debug: draw.DebugRenderer
+    debug: draw_diag.DebugRenderer
     /// The part of the view no panel covers, in physical pixels. Labels stay inside it.
     clear: Option<draw.Rect2D> = .None
     message: str = ""
@@ -137,11 +139,28 @@ pub linear struct StudioHost {
 // Opening
 
 priv fn studio_config(a: StudioArgs) -> myaku_mcp.ServerConfig needs { std.sys.Fs } fails { LabError } {
-    let config = mcp_server_config(McpOptions { scene: .Some(a.scene.clone()), plugins: a.plugins }, a.workspace)?
+    let ws_canon = std.sys.Fs.resolve(a.workspace) catch { _ => fail LabError { detail: "cannot resolve workspace ${a.workspace}" } }
+    let flavor = std.path.host_flavor()
+    let target = if std.path.is_abs_in(flavor, a.scene) {
+        a.scene.clone()
+    } else {
+        std.path.join_in(flavor, ws_canon, a.scene)
+    }
+    let resolved = author.resolve_project_root(author.ProjectResolveRequest {
+        target_path: target
+        explicit_root: a.project_root.clone()
+        authorized_root: .Some(ws_canon.clone())
+        allow_loose_scene: true
+    }) catch {
+        e => fail LabError { detail: "${e.code()}: ${e.detail()}" }
+    }
+    let rel_from_ws = std.path.relative_in(flavor, ws_canon, resolved.scene_abs).replace("\\", "/")
+    let config = mcp_server_config(McpOptions { scene: .Some(rel_from_ws), plugins: a.plugins, project_root: a.project_root.clone() }, ws_canon)?
     config.allow_vfx_writes = a.allow_vfx_writes
+    config.allow_mutating = a.allow_mutating
     // Scene- and VFX-only launches need no GLB. SetMode opens the Workbench model on demand.
     if a.mode != .ModelWorkbench && a.model == studio.DEFAULT_MODEL { return config }
-    let (_, model) = myaku_mcp.canonicalize_within_root(a.workspace, a.model) catch { _ => fail LabError { detail: "--model ${a.model} must be a file inside ${a.workspace}" } }
+    let (_, model) = myaku_mcp.canonicalize_within_root(config.workspace_root, a.model) catch { _ => fail LabError { detail: "--model ${a.model} must be a file inside ${config.workspace_root}" } }
     if !(std.sys.Fs.exists(model) ?? false) { fail LabError { detail: "there is no model at ${a.model}" } }
     config
 }
@@ -172,10 +191,38 @@ pub fn run_studio(args: StudioArgs, prototype: str, surface: StudioSurface, body
     platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll
     std.sys.Clock, std.sys.Signals, std.sys.Random, std.tasks.Tasks
 } fails { LabError } {
+    run_studio_with_projects(args, prototype, surface, { _ => .Ok(.None) }) { mut h => body(mut h) }?
+}
+
+/// A trusted embedding host can grant native execution separately from file
+/// publication. Open the worker on the supplied bridge before the listener
+/// starts. The default Studio launcher grants neither capability.
+pub struct StudioProjectGrant {
+    pub worker: myaku_mcp.LiveProjectHost
+    pub allow_writes: bool = false
+}
+
+@inline
+pub fn run_studio_with_projects(
+    args: StudioArgs, prototype: str, surface: StudioSurface
+    start: (myaku_mcp.LiveMcpBridge) -> Result<Option<StudioProjectGrant>, LabError>
+    body: (mut StudioHost) -> Result<(), LabError>
+) needs {
+    platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll
+    std.sys.Clock, std.sys.Signals, std.sys.Random, std.tasks.Tasks
+} fails { LabError } {
     let config = studio_config(args)?
     check_outputs(args)?
+    let ext_artifacts_path = if config.artifacts_dir == ".myaku/mcp-artifacts" {
+        let dir = open_external_artifacts_dir(config.workspace_root, "myaku-studio-artifacts")?
+        config.artifacts_dir = dir.clone()
+        dir
+    } else { "" }
+    defer { if !ext_artifacts_path.is_empty() { let _ = try std.sys.Fs.remove_tree(ext_artifacts_path) } }
     let bridge = myaku_mcp.LiveMcpBridge.new()
     defer bridge.release()
+    let grant = start(bridge)?
+    if grant is .Some(g) { config.allow_writes = g.allow_writes }
     let listener = open_studio_listener(args, config)?
     defer close_studio_listener(move listener)
     let url: Option<str> = if listener is .Some(l) { .Some("http://$LOOPBACK_HOST:${l.port}/mcp") } else { .None }
@@ -183,7 +230,7 @@ pub fn run_studio(args: StudioArgs, prototype: str, surface: StudioSurface, body
         let server = fork { serve_studio(listener, bridge) }
         let ran = try {
             defer bridge.close()
-            let h = open_studio(args, prototype, surface, config, bridge, url)?
+            let h = open_studio(args, prototype, surface, config, bridge, url, move grant)?
             defer h.close()
             body(mut h)?
             h.write_report()?
@@ -205,7 +252,7 @@ priv fn open_studio_listener(args: StudioArgs, config: myaku_mcp.ServerConfig) -
 
 /// Serves MCP, if the arguments asked for it, until the Studio closes the bridge.
 priv fn serve_studio(listener: Option<myaku_mcp.LoopbackHttp>, bridge: myaku_mcp.LiveMcpBridge) -> Result<(), myaku_mcp.McpTransportError> needs {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks
 } {
     if listener is .Some(l) {
         let served = try myaku_mcp.serve_live_http_on_listener(l, bridge)
@@ -242,10 +289,26 @@ priv fn offscreen_viewport(args: StudioArgs) -> StudioViewport {
     StudioViewport { width: w, height: h, logical_width: args.width, logical_height: args.height, scale: std.num.max(w.to_f32() / args.width.to_f32(), 1.0) }
 }
 
-priv fn open_studio(args: StudioArgs, prototype: str, surface: StudioSurface, config: myaku_mcp.ServerConfig, bridge: myaku_mcp.LiveMcpBridge, url: Option<str>) -> StudioHost needs {
+priv fn asset_root_for(config: myaku_mcp.ServerConfig, explicit_root: Option<str> = .None) -> str needs { std.sys.Fs } {
+    if config.default_scene is .Some(rel) {
+        let flavor = std.path.host_flavor()
+        let target = if std.path.is_abs_in(flavor, rel) { rel.clone() } else { std.path.join_in(flavor, config.workspace_root, rel) }
+        if (try author.resolve_project_root(author.ProjectResolveRequest {
+            target_path: target
+            explicit_root: explicit_root.clone()
+            authorized_root: .Some(config.workspace_root.clone())
+            allow_loose_scene: true
+        })) is .Ok(r) && r.manifest.is_some() {
+            return r.root_canon
+        }
+    }
+    config.workspace_root.clone()
+}
+
+priv fn open_studio(args: StudioArgs, prototype: str, surface: StudioSurface, config: myaku_mcp.ServerConfig, bridge: myaku_mcp.LiveMcpBridge, url: Option<str>, move grant: Option<StudioProjectGrant>) -> StudioHost needs {
     platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals
 } fails { LabError } {
-    let (manifest, face) = game_assets_with_fallback(args.workspace, bundled_font_path((try std.sys.Process.self_path()).ok()))?
+    let (manifest, face) = game_assets_with_fallback(asset_root_for(config, args.project_root), bundled_font_path((try std.sys.Process.self_path()).ok()))?
     let desk = match surface {
         .Window { title } => open_gpu_6(Window6 { title: title.clone(), width: args.width, height: args.height, resizable: true, hidden: args.hidden, debug: false }, manifest, if args.immediate { .Immediate } else { .Vsync })?
         .Offscreen => open_offscreen_6()?
@@ -255,20 +318,28 @@ priv fn open_studio(args: StudioArgs, prototype: str, surface: StudioSurface, co
     let windowed = surface != .Offscreen
     let view = if windowed { open_viewport(args, g) } else { offscreen_viewport(args) }
     let glyphs = draw.TextOverlay.new_unicode(face.clone(), UI_FONT_PX, view.scale) catch { e => fail atlas_fail(e) }
-    let ring: Vec<draw.AsyncColorReadbackRing> = []
+    let ring: Vec<draw_diag.AsyncColorReadbackRing> = []
     errdefer destroy_rings(g.dev, mut ring)
-    if !windowed { ring.push(draw.AsyncColorReadbackRing.create(g.dev, g.format, view.width, view.height) catch { e => fail gpu_fail("offscreen view", e) }) }
+    if !windowed { ring.push(draw_diag.AsyncColorReadbackRing.create(g.dev, g.format, view.width, view.height) catch { e => fail gpu_fail("offscreen view", e) }) }
     let now = std.sys.Clock.now()
     let pace = LivePace.new(codemode.obj([("path", .Str(args.scene.clone()))]), now)?
-    let session = myaku_mcp.EngineSession.with_options(config, myaku_mcp.EngineOptions { seed: DEFAULT_SESSION_SEED, allow_vfx_writes: args.allow_vfx_writes })
+    let host_sdk_env = read_lab_host_sdk_env()
+    let sdk_roots = lab_sdk_store_roots((try std.sys.Process.self_path()).ok(), host_sdk_env)
+    let session = myaku_mcp.EngineSession.with_options(config, myaku_mcp.EngineOptions {
+        seed: DEFAULT_SESSION_SEED, allow_project_exec: grant.is_some()
+        allow_vfx_writes: args.allow_vfx_writes
+        sdk_store_roots: sdk_roots
+        default_sdk_dir: host_sdk_env.myaku_sdk_dir
+    })
     errdefer session.close()
     session.open_scene() catch { e => fail LabError { detail: "cannot open ${args.scene}: ${e.message}" } }
+    let active_scene = if session.scene_status() is .Some(s) { s.path.clone() } else { config.default_scene ?? args.scene.clone() }
     let flat = session.scene_status() is .Some(s) && !s.is_3d
-    let paused = flat || project_kit(config.workspace_root, args.scene).is_some()
+    let paused = flat || project_kit(config.workspace_root, active_scene)?.is_some()
     session.set_view(studio.StudioView { mode: args.mode, model_path: args.model.clone(), scene_paused: paused })
     let bench: Vec<StudioBench> = if args.bench is .Some(scenario) { [StudioBench { scenario }] } else { [] }
-    let debug = draw.DebugRenderer.init(g.dev, g.format) catch { e => fail gpu_fail("Studio viewport pipelines", e) }
-    errdefer draw.DebugRenderer.destroy(move debug)
+    let debug = draw_diag.DebugRenderer.init(g.dev, g.format) catch { e => fail gpu_fail("Studio viewport pipelines", e) }
+    errdefer draw_diag.DebugRenderer.destroy(move debug)
     let vfx: Vec<VfxAudition> = []
     if args.mode == .VfxFloor {
         let snap = session.vfx_sync_snapshot()
@@ -276,8 +347,11 @@ priv fn open_studio(args: StudioArgs, prototype: str, surface: StudioSurface, co
         session.set_vfx_view(aud.view.sanitized())
         vfx.push(move aud)
     }
+    let artifacts = myaku_mcp.open_artifact_store(config) catch { e => fail artifact_fail(e) }
     let signals = open_stop_signals()?
     StudioHost {
+        artifacts: std.sync.Mutex.new(move artifacts)
+        projects: match move grant { .Some(g) => move g.worker, .None => myaku_mcp.LiveProjectHost.without_exec() }
         args: args.clone(), prototype: prototype.clone(), desk: move desk, session: move session, bridge: bridge.share(), signals: move signals
         config: config.clone(), shelf: new_shelf(config.workspace_root), g, windowed, url: url.clone(), glyphs, view, ring: move ring
         vfx: move vfx
@@ -285,16 +359,18 @@ priv fn open_studio(args: StudioArgs, prototype: str, surface: StudioSurface, co
     }
 }
 
-priv fn destroy_rings(dev: draw.DeviceHandle, mut rings: Vec<draw.AsyncColorReadbackRing>) needs { draw.Gpu, std.sys.Stdio } {
+priv fn destroy_rings(dev: draw.DeviceHandle, mut rings: Vec<draw_diag.AsyncColorReadbackRing>) needs { draw.Gpu, std.sys.Stdio } {
     wait_idle(dev)
     for r in mut rings { r.destroy() }
     rings.clear()
 }
 
 priv fn StudioHost.close(move h: StudioHost) needs { platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Signals } {
-    let StudioHost { desk, session, bridge, signals, shelf, scene, turntable, vfx_pic, ring, fences, g, debug, .. } = move h
+    let StudioHost { desk, session, bridge, signals, shelf, scene, turntable, vfx_pic, ring, fences, g, debug, artifacts, .. } = move h
+    let _ = std.sync.Mutex.into_inner(move artifacts)
+    bridge.close()
     wait_idle(g.dev)
-    draw.DebugRenderer.destroy(move debug)
+    draw_diag.DebugRenderer.destroy(move debug)
     for f in fences { draw.Gpu.release_fence(g.dev, f) }
     destroy_rings(g.dev, mut ring)
     close_vfx_picture(mut vfx_pic, g)
@@ -541,8 +617,10 @@ priv fn StudioHost.advance(mut h: StudioHost, now: u64) needs {
 priv fn StudioHost.answer(mut h: StudioHost) needs {
     platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock
 } fails { LabError } {
+    h.bridge.note_tick(std.sys.Clock.now())
+    h.projects.sync(h.session, h.bridge)
     for _ in 0..STUDIO_OPS_PER_FRAME {
-        if h.bridge.pending() == 0 || h.answer_one()? { break }
+        if (h.bridge.pending() == 0 && h.projects.outstanding() == 0) || h.answer_one()? { break }
     }
     if h.session.scene_status() is .Some(s) {
         h.pace.follow(codemode.obj([("path", .Str(s.path)), ("tick_rate", .Int(s.tick_rate.to_i64()))]))?
@@ -553,16 +631,21 @@ priv fn StudioHost.answer(mut h: StudioHost) needs {
 priv fn StudioHost.answer_one(mut h: StudioHost) -> bool needs {
     platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock
 } fails { LabError } {
+    let remote = h.session.for_mcp(true)
+    defer remote.close()
     let done: Vec<(FiledScript, studio.EditTimes)> = []
     let committed = false
     let wall = wall_ms()
     h.sync_vfx_view()
+    let projects = std.mem.replace(mut h.projects, myaku_mcp.LiveProjectHost.without_exec())
+    defer { h.projects = move projects }
+    let outstanding = projects.outstanding()
     let ran = provide {
         MetalRenderPort(h.lender()), MetalVfxGridPort(h.lender()), EngineAudioBankPort, LabCliBridgePort, LabAnim2Port
-        myaku_mcp.DiskArtifactStore(h.config), StudioModels(h.shelf)
+        myaku_mcp.OpenDiskArtifacts(h.artifacts), StudioModels(h.shelf)
     } {
-        provide { myaku_mcp.StudioFullEngineHost(h.session) } {
-            h.bridge.drain_observed(1, h.config, { =>
+        provide { myaku_mcp.StudioFullEngineHost(remote) } {
+            projects.drain_one(remote, h.bridge, h.config, { =>
                 begin_models(h.shelf)
                 h.session.begin_change()
             }, { op =>
@@ -571,8 +654,9 @@ priv fn StudioHost.answer_one(mut h: StudioHost) -> bool needs {
                 done.push((file_script(h.session, h.shelf, op.execute, wall), times))
             })
         }
-    } catch { e => fail artifact_fail(e) }
-    h.requests += ran
+    }
+    if ran == 0 { return true }
+    if projects.outstanding() <= outstanding { h.requests += ran }
     if committed {
         adopt_mcp_transport(mut h)?
     }
@@ -816,7 +900,7 @@ priv fn StudioHost.sync_workbench_lighting(mut h: StudioHost, preset: studio.Lig
     if h.workbench_controls.tod.enabled {
         let clean = h.workbench_controls.tod.clamped()
         if h.tod_applied != .Some(clean) {
-            h.turntable[0].renderer.update_sky_ibl(clean.eval().sky) catch { e => fail gpu_fail("Workbench TOD lighting", e) }
+            h.turntable[0].renderer.inner.update_sky_ibl(clean.eval().sky) catch { e => fail gpu_fail("Workbench TOD lighting", e) }
             h.tod_applied = .Some(clean)
             h.turntable[0].lighting = .None
         }
@@ -1269,7 +1353,9 @@ priv fn StudioHost.compose_model(mut h: StudioHost, cam: studio.OrbitCamera, vie
     let gkey = h.gait_key.clone()
     let gstate = h.gait_state
     let bones: Vec<studio.BoneState> = []
-    let drawn: Option<(draw.PbrSceneDesc, Vec<math.Mat4>, Vec<studio.OverlayLabel>)> = h.shelf.book.with_mutex { b =>
+    let book = h.shelf.book.share()
+    defer std.sync.Shared.release_mutex(move book)
+    let drawn: Option<(draw.PbrSceneDesc, Vec<math.Mat4>, Vec<studio.OverlayLabel>)> = book.with_mutex { b =>
         let .Some(i) = shelved(b, view.model_path) else { return .None }
         if b.models[i].generation != generation || (copy == 1 && b.models[i].previous.is_empty()) { return .None }
         let m = if copy == 1 { b.models[i].previous[0] } else { b.models[i].model }
@@ -1351,9 +1437,9 @@ priv fn StudioHost.compose_vfx(mut h: StudioHost, cam: studio.OrbitCamera) -> Op
     if vfx_audition_needs_texture_bind(h.vfx[0]) {
         draw.Gpu.wait_for_idle(h.g.dev) catch { e => fail gpu_fail("VFX Floor texture retire", e) }
         h.release_done_fences()
-        h.vfx_pic[0].renderer.release_to(h.vfx_pic[0].vfx_upload_mark)
+        h.vfx_pic[0].renderer.inner.release_to(h.vfx_pic[0].vfx_upload_mark)
         vfx_audition_clear_batch_textures(mut h.vfx[0])
-        vfx_audition_bind_textures(mut h.vfx[0], mut h.vfx_pic[0].renderer, true) catch {
+        vfx_audition_bind_textures(mut h.vfx[0], mut h.vfx_pic[0].renderer.inner, true) catch {
             e => fail gpu_fail("VFX Floor textures", e)
         }
     }
@@ -1456,7 +1542,7 @@ pub fn StudioHost.render_viewport_to_swapchain(mut h: StudioHost, hud: draw.Batc
     true
 }
 
-priv fn present_view(mut r: draw.PbrRenderer3D, g: Gpu6, mut debug: draw.DebugRenderer, c: ViewContents, acquired: () -> ()) -> Option<draw.FenceHandle> needs { draw.Gpu } fails { draw.GpuError } {
+priv fn present_view(mut r: draw_diag.LabPbrRenderer3D, g: Gpu6, mut debug: draw_diag.DebugRenderer, c: ViewContents, acquired: () -> ()) -> Option<draw.FenceHandle> needs { draw.Gpu } fails { draw.GpuError } {
     let f = c.seen.frame
     r.render_frame_fenced_with(g.win, f.desc, f.items, f.skinned, f.joints, f.additive, f.alpha, c.marks, c.text, acquired) { mut scene, cmd, dst =>
         try debug.record(mut scene, cmd, dst)
@@ -1488,7 +1574,7 @@ priv fn StudioHost.count_left_out(mut h: StudioHost) {
 /// that have come back, tightly packed RGBA, top row first. `.None` means nothing new: show the last
 /// image again. It waits for the GPU only for a frame that carries an edit. Give the frame's ID to
 /// `presented` once it is on screen.
-pub fn StudioHost.render_viewport_offscreen_rgba(mut h: StudioHost) -> Option<draw.CompletedColorFrame> needs {
+pub fn StudioHost.render_viewport_offscreen_rgba(mut h: StudioHost) -> Option<draw_diag.CompletedColorFrame> needs {
     platform.Native, draw.Gpu, std.sys.Clock
 } fails { LabError } {
     if h.ring.is_empty() { fail LabError { detail: "this Studio draws to a window" } }
@@ -1533,7 +1619,7 @@ pub fn StudioHost.render_viewport_offscreen_rgba(mut h: StudioHost) -> Option<dr
 /// Waits for the newest frame that `render_viewport_offscreen_rgba` has queued and returns its pixels. It
 /// draws nothing and only adds to the frame's waiting time. `.None` when nothing is on its way. Use it when
 /// the last image will not do: for the first frame, and after a resize, which drops the images under way.
-pub fn StudioHost.wait_offscreen_rgba(mut h: StudioHost) -> Option<draw.CompletedColorFrame> needs { draw.Gpu, std.sys.Clock } fails { LabError } {
+pub fn StudioHost.wait_offscreen_rgba(mut h: StudioHost) -> Option<draw_diag.CompletedColorFrame> needs { draw.Gpu, std.sys.Clock } fails { LabError } {
     if h.ring.is_empty() { fail LabError { detail: "this Studio draws to a window" } }
     let blocked = std.sys.Clock.now()
     let image = h.ring[0].wait_latest() catch { e => fail LabError { detail: "reading the view: $e" } }
@@ -1543,7 +1629,7 @@ pub fn StudioHost.wait_offscreen_rgba(mut h: StudioHost) -> Option<draw.Complete
     image
 }
 
-priv fn offscreen_view(mut r: draw.PbrRenderer3D, mut debug: draw.DebugRenderer, mut ring: draw.AsyncColorReadbackRing, id: u64, c: ViewContents) -> bool needs { draw.Gpu } fails { draw.GpuError } {
+priv fn offscreen_view(mut r: draw_diag.LabPbrRenderer3D, mut debug: draw_diag.DebugRenderer, mut ring: draw_diag.AsyncColorReadbackRing, id: u64, c: ViewContents) -> bool needs { draw.Gpu } fails { draw.GpuError } {
     let f = c.seen.frame
     r.render_offscreen_with(mut ring, id, f.desc, f.items, f.skinned, f.joints, f.additive, f.alpha, c.marks, c.text) { mut scene, cmd, dst =>
         try debug.record(mut scene, cmd, dst)
@@ -2070,7 +2156,7 @@ pub fn StudioHost.pick(mut h: StudioHost, x: f32, y: f32) -> StudioPick needs { 
     if bone_near(s, x, y) is .Some(b) { return StudioPick { bone: .Some(b), ..nothing } }
     if s.on_show is .VfxFloor { .. } { return nothing }
     let (px, py) = (x.to_u32(), y.to_u32())
-    let asked: Result<draw.PickHit, draw.GpuError> = match s.on_show {
+    let asked: Result<draw_diag.PickHit, draw.GpuError> = match s.on_show {
         .LiveScene { .. } => try pick_in(mut h.scene.live[0].stage.renderer, s, px, py)
         .KeptScene { id } => try pick_in(mut h.scene.kept[kept_at(h.scene, id) ?? 0].view.stage.renderer, s, px, py)
         .Turntable { .. } => try pick_in(mut h.turntable[0].renderer, s, px, py)
@@ -2096,7 +2182,7 @@ pub fn StudioHost.pick(mut h: StudioHost, x: f32, y: f32) -> StudioPick needs { 
 }
 
 /// The renderer may have moved on to another size since the frame. The next frame sets its own.
-priv fn pick_in(mut r: draw.PbrRenderer3D, s: SeenFrame, x: u32, y: u32) -> draw.PickHit needs { draw.Gpu } fails { draw.GpuError } {
+priv fn pick_in(mut r: draw_diag.LabPbrRenderer3D, s: SeenFrame, x: u32, y: u32) -> draw_diag.PickHit needs { draw.Gpu } fails { draw.GpuError } {
     r.resize(s.width, s.height)?
     let f = s.frame
     r.pick_object(f.desc.camera, f.items, f.skinned, f.joints, f.desc.dual_quats, x, y)?
@@ -2243,6 +2329,8 @@ pub struct StudioSnapshot {
     pub flat: Option<StudioPanel2D> = .None
     pub build: BuildPalette = BuildPalette {}
     pub game: StudioKit3D = StudioKit3D {}
+    /// Non-empty when Studio is showing a built-in kit preview rather than a creator-compiled game.
+    pub kit_preview: str = ""
     pub focus: studio.StudioFocus
     pub scene_name: str = ""
     pub scene_tick: u64 = 0
@@ -2350,9 +2438,15 @@ pub fn StudioHost.snapshot(h: StudioHost) -> StudioSnapshot {
         s.revision = x.revision
     }
     if h.shown.is_empty() && h.scene.refused is .Some(r) { s.scene_problem = .Some(r.1.clone()) }
-    if !h.scene.flat.is_empty() { snapshot_flat(h, mut s) }
+    if !h.scene.flat.is_empty() {
+        snapshot_flat(h, mut s)
+        s.kit_preview = kit_preview_label_2d(h.scene.flat[0].kit)
+    }
     s.game = game_panel_3d(h.scene.game)
-    if s.game.active { s.scene_tick_max = std.num.max(s.scene_tick_max, s.game.duration) }
+    if s.game.active {
+        s.scene_tick_max = std.num.max(s.scene_tick_max, s.game.duration)
+        s.kit_preview = s.game.preview_label.clone()
+    }
     let copy = if h.is_reload() && h.shown[0].side == .Before { 1u64 } else { 0 }
     if shelf_look(h.shelf, view, copy) is .Some(l) {
         let m = l.summary

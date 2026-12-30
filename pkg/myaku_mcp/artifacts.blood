@@ -16,6 +16,9 @@ priv const ARTIFACT_INDEX_FILE: str = "index.json"
 priv const MAX_ARTIFACT_INDEX_BYTES: u64 = 1_048_576
 /// Marks an index as this store's own, so that some other `index.json` is never taken for one.
 priv const ARTIFACT_INDEX_FORMAT: str = "myaku-artifacts-1"
+/// Owner sentinel for stateless HTTP requests (`2026-07-28` without `Mcp-Session-Id`).
+/// Stateless HTTP has no session lifecycle to bind or revoke private capture resources.
+priv const STATELESS_HTTP_OWNER: str = "__stateless_http__"
 
 /// RFC 4648 base64 with the standard alphabet and padding.
 pub fn encode_base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .Standard) }
@@ -146,11 +149,12 @@ priv fn read_anchored(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } fails
 }
 
 /// Writes a file that must not exist yet, so nothing already there is overwritten or followed.
-priv fn create_file(path: str, bytes: [u8]) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn create_file(path: str, bytes: [u8], durable: bool = false) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .CreateNew)?
     errdefer { let _ = try std.sys.Fs.remove(path) }
     let written: Result<Option<std.sys.FileId>, std.sys.IoError> = try {
         std.sys.Fs.write_all(fd, bytes)?
+        if durable { std.sys.Fs.sync(fd, .Stable)? }
         std.sys.Fs.stat_fd(fd)?.file_id()
     }
     std.sys.Fs.close_quiet(move fd)
@@ -165,29 +169,50 @@ priv fn check_replaceable(path: str, over_link: bool) needs { std.sys.Fs } fails
     fail .PathViolation { detail: "$path is a link or not a regular file, so it is not overwritten" }
 }
 
+/// Project replacements recheck the identity immediately before rename or unlink.
+priv struct FileGuard {
+    expected: Option<std.sys.Stat>
+}
+
+priv fn guarded_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { ArtifactError } {
+    let stat = std.sys.Fs.lstat(path) catch {
+        e => if e.kind == .NotFound { return .None } else { fail artifact_io(e) }
+    }
+    if stat.kind != .File { fail .PathViolation { detail: "$path is not a regular file" } }
+    .Some(stat)
+}
+
+priv fn sync_parent_dir(path: str) needs { std.sys.Fs } fails { ArtifactError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_dir(path))) catch { e => fail artifact_io(e) }
+}
+
 /// Replaces the file at `path` in one rename. The rename never follows a link, but one is refused
 /// unless `over_link`, which a rollback uses to put a file back over a planted link.
-priv fn write_anchored(path: str, bytes: [u8], over_link: bool = false) needs { std.sys.Fs } fails { ArtifactError } {
+priv fn write_anchored(path: str, bytes: [u8], over_link: bool = false, guard: Option<FileGuard> = .None) needs { std.sys.Fs } fails { ArtifactError } {
     let dir = parent_dir(path)
     let dir_id = real_dir_id(dir)?
     check_replaceable(path, over_link)?
     let (pid, nonce) = std.sys.Fs.temp_seed(path)
     let staged = std.path.join(dir, ".myaku-$pid-$nonce.tmp")
-    let id = create_file(staged, bytes) catch { e => fail artifact_io(e) }
+    let id = create_file(staged, bytes, guard.is_some()) catch { e => fail artifact_io(e) }
     errdefer { let _ = try std.sys.Fs.remove(staged) }
     if real_dir_id(dir)? != dir_id { fail .PathViolation { detail: "$dir was replaced during a write" } }
     check_replaceable(path, over_link)?
+    if guard is .Some(g) && guarded_stat(path)? != g.expected { fail .Io { detail: "conflict: $path changed before replacement" } }
     std.sys.Fs.rename(staged, path) catch { e => fail artifact_io(e) }
+    if guard.is_some() { sync_parent_dir(path)? }
     let now = std.sys.Fs.lstat(path) catch { e => fail artifact_io(e) }
     if real_dir_id(dir)? != dir_id || now.file_id() != id { fail .PathViolation { detail: "$path was replaced during a write" } }
 }
 
 /// Deletes the plain file at `path`. With `over_link` a link there goes too, but never its target.
-priv fn remove_anchored(path: str, over_link: bool = false) needs { std.sys.Fs } fails { ArtifactError } {
+priv fn remove_anchored(path: str, over_link: bool = false, guard: Option<FileGuard> = .None) needs { std.sys.Fs } fails { ArtifactError } {
     let _ = real_dir_id(parent_dir(path))?
     let st = std.sys.Fs.lstat(path) catch { e => if e.kind == .NotFound { return } else { fail artifact_io(e) } }
     if st.kind != .File && !(over_link && st.kind == .Symlink) { fail .PathViolation { detail: "$path is not a regular file, so it is not removed" } }
+    if guard is .Some(g) && g.expected != .Some(st) { fail .Io { detail: "conflict: $path changed before removal" } }
     std.sys.Fs.remove(path) catch { e => fail artifact_io(e) }
+    if guard.is_some() { sync_parent_dir(path)? }
 }
 
 /// Like `canonicalize_within_root`, for a module that `language: "blood"` replaces. The resolved path
@@ -237,6 +262,7 @@ pub struct ArtifactStoreState {
     priv names: Vec<str> = []
     /// The directory as configured, which `rel_path` shows.
     priv dir_label: str = ""
+    priv frame_owner: str = ""
     priv next_seq: u64 = 1
     priv entries: Vec<StoredArtifact> = []
     priv blobs: Map<str, Vec<u8>> = Map.new()
@@ -272,7 +298,11 @@ priv fn plan_artifact(st: ArtifactStoreState, label: ArtifactLabel, size_bytes: 
     if !is_artifact_token(label.prefix, 64, true) { fail .InvalidId { detail: "the prefix must be lowercase letters, digits, - or _" } }
     if !is_artifact_token(label.ext, 16, false) { fail .InvalidId { detail: "the extension must be lowercase letters and digits" } }
     let id = codemode.JailedPath.parse_artifact_id("${label.prefix}-${st.next_seq}.${label.ext}") catch { e => fail .InvalidId { detail: "$e" } }
+    if session_frame(id) && st.frame_owner == STATELESS_HTTP_OWNER {
+        fail .PathViolation { detail: "capture_requires_session: HTTP frame capture requires an initialized MCP session" }
+    }
     StoredArtifact {
+        owner: if session_frame(id) { st.frame_owner.clone() } else { "" }
         uri: "$ARTIFACT_URI_PREFIX$id", name: id.clone(), mime_type: label.mime_type.clone()
         description: label.description.clone(), size_bytes
         rel_path: if st.dir_label.is_empty() { id.clone() } else { "${st.dir_label}/$id" }
@@ -320,8 +350,12 @@ priv fn artifact_data(move meta: StoredArtifact, move bytes: Vec<u8>) -> Artifac
     ArtifactData { meta: move meta, payload: .Blob { bytes: move bytes } }
 }
 
+// Frame handles expire with the active ArtifactAccess layer, even when a
+// persistent artifact directory is reopened. They share the same FIFO limits.
+priv fn session_frame(id: str) -> bool { id.starts_with("creator-frame-") && id.ends_with(".png") }
+
 priv fn save_artifact_index(st: ArtifactStoreState) needs { std.sys.Fs } fails { ArtifactError } {
-    let index = ArtifactIndex { format: ARTIFACT_INDEX_FORMAT, next_seq: st.next_seq, entries: st.entries.clone() }
+    let index = ArtifactIndex { format: ARTIFACT_INDEX_FORMAT, next_seq: st.next_seq, entries: [e.clone() for e in st.entries if !session_frame(e.id) && e.owner.is_empty()] }
     write_anchored(std.path.join(st.dir, ARTIFACT_INDEX_FILE), std.json.encode(index))?
 }
 
@@ -360,6 +394,7 @@ priv fn load_artifact_entries(mut st: ArtifactStoreState) needs { std.sys.Fs } f
     let rows: Vec<(u64, StoredArtifact)> = []
     let seen: Set<str> = Set.new()
     for e in index.entries {
+        if session_frame(e.id) || !e.owner.is_empty() { continue }
         let .Ok(id) = try codemode.JailedPath.parse_artifact_id(e.id) else { continue }
         let .Some(seq) = artifact_seq(id) else { continue }
         let .Ok(info) = try std.sys.Fs.lstat(std.path.join(st.dir, id)) else { continue }
@@ -424,6 +459,7 @@ priv fn artifact_file(st: ArtifactStoreState, id: str) -> str needs { std.sys.Fs
 /// store's any more, so it stays.
 priv fn delete_artifacts(st: ArtifactStoreState, ids: [str]) needs { std.sys.Fs } fails { ArtifactError } {
     for id in ids {
+        if session_frame(id) { continue }
         let path = artifact_file(st, id)?
         remove_anchored(path) catch { e => if !(e is .PathViolation { detail: _ }) { fail e } }
     }
@@ -432,7 +468,11 @@ priv fn delete_artifacts(st: ArtifactStoreState, ids: [str]) needs { std.sys.Fs 
 priv fn disk_store(mut st: ArtifactStoreState, label: ArtifactLabel, data: [u8]) -> StoredArtifact
     needs { std.sys.Fs } fails { ArtifactError } {
     // Nothing the live store holds changes until the file and the index are both on disk.
+    // Copy only the index, never the session's potentially large PNG buffers.
+    let blobs: Map<str, Vec<u8>> = Map.new()
+    std.mem.swap(mut blobs, mut st.blobs)
     let next = st.clone()
+    std.mem.swap(mut blobs, mut st.blobs)
     let there = std.sys.Fs.exists(next.dir) catch { e => fail artifact_io(e) }
     if !there {
         // Clearing `.myaku/` under a running server is fine: the store starts again, ids go on.
@@ -441,7 +481,8 @@ priv fn disk_store(mut st: ArtifactStoreState, label: ArtifactLabel, data: [u8])
         next.entries = []
     }
     let meta = plan_artifact(next, label, data.len())?
-    loop {
+    let ephemeral = session_frame(meta.id)
+    while !ephemeral {
         let path = artifact_file(next, meta.id)?
         let made = try create_file(path, data)
         match made {
@@ -457,12 +498,16 @@ priv fn disk_store(mut st: ArtifactStoreState, label: ArtifactLabel, data: [u8])
         delete_artifacts(next, [meta.id.clone()]) catch { left => fail .Io { detail: "$e, and ${meta.id} was left behind: $left" } }
         fail e
     } }
+    if there { std.mem.swap(mut next.blobs, mut st.blobs) }
+    for id in evicted { let _ = next.blobs.remove(id) }
+    if ephemeral { next.blobs.insert(meta.id.clone(), data.to_vec()) }
     st = move next
     delete_artifacts(st, evicted)?
     meta
 }
 
 priv fn disk_read(st: ArtifactStoreState, raw_id: str) -> ArtifactData needs { std.sys.Fs } fails { ArtifactError } {
+    if session_frame(raw_id) { return memory_read(st, raw_id)? }
     let meta = find_artifact(st, raw_id)?
     let path = artifact_file(st, meta.id)?
     let there = std.sys.Fs.exists(path) catch { e => fail artifact_io(e) }
@@ -484,6 +529,14 @@ priv fn memory_read(st: ArtifactStoreState, raw_id: str) -> ArtifactData fails {
     artifact_data(move meta, move bytes)
 }
 
+priv fn purge_frames(mut st: ArtifactStoreState, owner: str) {
+    if owner.is_empty() { return }
+    for entry in st.entries {
+        if entry.owner == owner { let _ = st.blobs.remove(entry.id) }
+    }
+    st.entries = [entry.clone() for entry in st.entries if entry.owner != owner]
+}
+
 priv fn shared_disk_store(config: ServerConfig) -> std.sync.Mutex<ArtifactStoreState> needs { std.sys.Fs } fails { ArtifactError } {
     let st = open_artifact_store(config)?
     std.sync.Mutex.new(move st)
@@ -503,6 +556,8 @@ pub layer DiskArtifactStore(config: ServerConfig): ArtifactAccess needs { std.sy
         let r = state.with { mut st => try disk_store(mut st, artifact_label(prefix, ext, (mime_type.clone(), description.clone())), text) }
         r?
     }
+    fn set_frame_owner(owner: str) { state.with { mut st => st.frame_owner = owner.clone() } }
+    fn purge_owner(owner: str) { state.with { mut st => purge_frames(mut st, owner) } }
     fn list_artifacts() -> Vec<StoredArtifact> { state.with { mut st => st.entries.clone() } }
     fn read_artifact(id: str) -> ArtifactData fails { ArtifactError } {
         let r = state.with { mut st => try disk_read(st, id) }
@@ -524,9 +579,74 @@ pub layer MemArtifactStore: ArtifactAccess {
         let r = state.with { mut st => try memory_store(mut st, artifact_label(prefix, ext, (mime_type.clone(), description.clone())), bytes) }
         r?
     }
+    fn set_frame_owner(owner: str) { state.with { mut st => st.frame_owner = owner.clone() } }
+    fn purge_owner(owner: str) { state.with { mut st => purge_frames(mut st, owner) } }
     fn list_artifacts() -> Vec<StoredArtifact> { state.with { mut st => st.entries.clone() } }
     fn read_artifact(id: str) -> ArtifactData fails { ArtifactError } {
         let r = state.with { mut st => try memory_read(st, id) }
         r?
     }
+}
+
+/// Borrow a store whose lifetime spans multiple tick-scoped service bindings.
+pub layer OpenDiskArtifacts(state: view std.sync.Mutex<ArtifactStoreState>): ArtifactAccess needs { std.sys.Fs } {
+    fn store_bytes(prefix: str, ext: str, mime_type: str, description: str, data: Vec<u8>) -> StoredArtifact fails { ArtifactError } {
+        let r = state.with { mut st => try disk_store(mut st, artifact_label(prefix, ext, (mime_type.clone(), description.clone())), data) }
+        r?
+    }
+    fn store_text(prefix: str, ext: str, mime_type: str, description: str, text: str) -> StoredArtifact fails { ArtifactError } {
+        let r = state.with { mut st => try disk_store(mut st, artifact_label(prefix, ext, (mime_type.clone(), description.clone())), text) }
+        r?
+    }
+    fn set_frame_owner(owner: str) { state.with { mut st => st.frame_owner = owner.clone() } }
+    fn purge_owner(owner: str) { state.with { mut st => purge_frames(mut st, owner) } }
+    fn list_artifacts() -> Vec<StoredArtifact> { state.with { mut st => st.entries.clone() } }
+    fn read_artifact(id: str) -> ArtifactData fails { ArtifactError } {
+        let r = state.with { mut st => try disk_read(st, id) }
+        r?
+    }
+}
+
+// The live server can revoke a session while the tick is busy. Keep owned
+// PNGs in the bridge's bounded memory store so revocation purges them
+// immediately, without borrowing engine services from the HTTP thread.
+priv layer LiveArtifacts(bridge: LiveMcpBridge, owner: str, live_id: u64): ArtifactAccess needs { ArtifactAccess } {
+    fn store_bytes(prefix: str, ext: str, mime_type: str, description: str, data: Vec<u8>) -> StoredArtifact fails { ArtifactError } {
+        if prefix.starts_with("creator-frame-") && owner == STATELESS_HTTP_OWNER {
+            fail .PathViolation { detail: "capture_requires_session: HTTP frame capture requires an initialized MCP session" }
+        }
+        if owner.is_empty() || !prefix.starts_with("creator-frame-") {
+            return ArtifactAccess.store_bytes(prefix, ext, mime_type, description, data)?
+        }
+        let result: Result<StoredArtifact, ArtifactError> = bridge.queue.with_mutex { mut q =>
+            if q.closed || q.revoked_sessions.contains(owner) { return .Err(.Io { detail: "Session closed" }) }
+            let authorized = for r in q.requests {
+                if r.id == live_id && r.session_key == owner { break true }
+            } else { false }
+            if !authorized { return .Err(.Io { detail: "Request cancelled" }) }
+            q.frames.frame_owner = owner.clone()
+            try memory_store(mut q.frames, artifact_label(prefix, ext, (mime_type.clone(), description.clone())), data)
+        }
+        result?
+    }
+    fn list_artifacts() -> Vec<StoredArtifact> fails { ArtifactError } {
+        let entries = ArtifactAccess.list_artifacts()?
+        if owner == STATELESS_HTTP_OWNER { return entries }
+        let frames = bridge.queue.with_mutex { q => [e.clone() for e in q.frames.entries if e.owner == owner] }
+        for frame in frames { entries.push(frame.clone()) }
+        entries
+    }
+    fn read_artifact(id: str) -> ArtifactData fails { ArtifactError } {
+        if session_frame(id) {
+            if owner == STATELESS_HTTP_OWNER { fail .NotFound { id: id.clone() } }
+            let result: Option<Result<ArtifactData, ArtifactError>> = bridge.queue.with_mutex { q =>
+                let .Ok(meta) = try find_artifact(q.frames, id) else { return .None }
+                if meta.owner != owner { return .Some(.Err(.NotFound { id: id.clone() })) }
+                .Some(try memory_read(q.frames, id))
+            }
+            if result is .Some(data) { return data? }
+        }
+        ArtifactAccess.read_artifact(id)?
+    }
+    ..
 }

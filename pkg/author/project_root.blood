@@ -1,0 +1,1018 @@
+// Bounded, read-only project root resolver shared by CLI, Studio, and MCP hosts.
+// Performs zero filesystem writes and refuses symlink escapes and conflicting manifests.
+namespace author
+
+pub const MAX_PROJECT_ROOT_ANCESTORS: u64 = 64
+pub const MAX_PROJECT_MANIFEST_BYTES: u64 = 262_144
+
+@derive(Eq, Show)
+pub struct ProjectResolveRequest {
+    pub target_path: str
+    pub explicit_root: Option<str> = .None
+    pub authorized_root: Option<str> = .None
+    pub allow_loose_scene: bool = false
+    pub max_ancestors: u64 = MAX_PROJECT_ROOT_ANCESTORS
+}
+
+@derive(Eq, Show)
+pub enum ProjectEntryStatus {
+    CompiledReady { module_path: str }
+    PrebuiltKit { kit: str }
+    ManifestOnly
+    LooseScene
+}
+
+pub fn ProjectEntryStatus.is_compiled_ready(status: ProjectEntryStatus) -> bool {
+    status is .CompiledReady { .. }
+}
+
+pub fn ProjectEntryStatus.is_loose_scene(status: ProjectEntryStatus) -> bool {
+    status is .LooseScene
+}
+
+@derive(Eq)
+pub struct ResolvedProjectRoot {
+    pub root_canon: str
+    pub scene_abs: str
+    pub rel_scene: str
+    pub manifest: Option<core.GameManifest>
+    pub entry_status: ProjectEntryStatus
+    pub explicit_root_used: bool
+    pub ancestor_depth: u64
+}
+
+@derive(Eq, Show)
+pub enum ProjectRootError {
+    InvalidInput { detail: str }
+    OutsideAuthorizedRoot { path: str, authorized_root: str }
+    SymlinkEscape { path: str, detail: str }
+    AncestorLimitExceeded { max_ancestors: u64 }
+    ConflictingManifests { primary_root: str, conflicting_root: str, detail: str }
+    InvalidManifest { path: str, detail: str }
+    MissingCompiledEntry { root: str, module_path: str, detail: str }
+    MissingScene { root: str, scene: str, detail: str }
+    ProjectNotFound { target: str, detail: str }
+    IoFailed { path: str, detail: str }
+}
+
+pub fn ProjectRootError.code(err: ProjectRootError) -> str {
+    match err {
+        .InvalidInput { .. } => "invalid_input"
+        .OutsideAuthorizedRoot { .. } => "outside_authorized_root"
+        .SymlinkEscape { .. } => "symlink_escape"
+        .AncestorLimitExceeded { .. } => "ancestor_limit_exceeded"
+        .ConflictingManifests { .. } => "conflicting_manifests"
+        .InvalidManifest { .. } => "invalid_manifest"
+        .MissingCompiledEntry { .. } => "missing_compiled_entry"
+        .MissingScene { .. } => "missing_scene"
+        .ProjectNotFound { .. } => "project_not_found"
+        .IoFailed { .. } => "io_failed"
+    }
+}
+
+pub fn ProjectRootError.detail(err: ProjectRootError) -> str {
+    match err {
+        .InvalidInput { detail } => detail.clone()
+        .OutsideAuthorizedRoot { path, authorized_root } => "'$path' is outside authorized root '$authorized_root'"
+        .SymlinkEscape { path, detail } => "'$path': $detail"
+        .AncestorLimitExceeded { max_ancestors } => "project root search exceeded limit of $max_ancestors ancestors"
+        .ConflictingManifests { primary_root, conflicting_root, detail } => "conflicting game.json manifests '$primary_root' and '$conflicting_root': $detail"
+        .InvalidManifest { path, detail } => "invalid manifest '$path': $detail"
+        .MissingCompiledEntry { root, module_path, detail } => "missing compiled entry '$module_path' in '$root': $detail"
+        .MissingScene { root, scene, detail } => "missing scene '$scene' in '$root': $detail"
+        .ProjectNotFound { target, detail } => "no project root found for '$target': $detail"
+        .IoFailed { path, detail } => "I/O error for '$path': $detail"
+    }
+}
+
+priv struct CandidateManifest {
+    dir: str
+    manifest: core.GameManifest
+    depth: u64
+    claims_scene: bool
+}
+
+priv struct TargetInspection {
+    start_dir: str
+    target_is_dir: bool
+    scene_file_name: str
+    scene_abs_hint: str
+    scene_missing: bool
+    scene_not_regular: bool
+}
+
+priv fn has_nul(s: str) -> bool {
+    let bytes: [u8] = s
+    for i in 0..bytes.len {
+        if bytes[i] == 0 { return true }
+    }
+    false
+}
+
+priv fn io_detail(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .IsDir => "is a directory"
+        .NotDir => "not a directory"
+        .Exists => "already exists"
+        _ => "input/output error"
+    }
+}
+
+priv fn io_err(path: str, e: std.sys.IoError) -> ProjectRootError {
+    .IoFailed { path: path.clone(), detail: io_detail(e) }
+}
+
+priv fn to_slash_path(p: str) -> str {
+    if std.path.host_flavor() == .Windows {
+        p.replace("\\", "/")
+    } else {
+        p.clone()
+    }
+}
+
+priv fn path_is_same_or_under(path: str, base: str) -> bool {
+    let flavor = std.path.host_flavor()
+    let norm_p = std.path.normalize_in(flavor, path)
+    let norm_b = std.path.normalize_in(flavor, base)
+    if norm_p == norm_b { return true }
+    std.path.is_under_in(flavor, norm_p, norm_b)
+}
+
+priv fn is_windows_drive_abs(path: str) -> bool {
+    if std.path.host_flavor() != .Windows || path.len() < 2 { return false }
+    let b0 = path.byte(0)
+    let is_alpha = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')
+    is_alpha && path.byte(1) == ':'
+}
+
+priv fn join_stack_path(prefix: str, stack: [str], flavor: std.path.PathFlavor) -> str {
+    if stack.is_empty() {
+        return if prefix.is_empty() { "." } else { prefix.clone() }
+    }
+    let cur = prefix.clone()
+    for seg in stack {
+        cur = if cur.is_empty() { seg.clone() } else { std.path.join_in(flavor, cur, seg) }
+    }
+    cur
+}
+
+/// Walks a raw path BEFORE collapsing `..` segments, verifying with `lstat` that no
+/// traversed component (especially any component popped by `..`) is a symbolic link
+/// other than a trusted top-level POSIX OS root alias (`/var`, `/tmp`, `/etc` -> `/private/<seg>`).
+priv fn check_raw_traversal_no_symlink(raw: str) needs { std.sys.Fs } fails { ProjectRootError } {
+    let flavor = std.path.host_flavor()
+    let norm_slashes = to_slash_path(raw)
+    let prefix = ""
+    let rest = norm_slashes.clone()
+    let stack: Vec<str> = []
+    let is_posix_abs = false
+    if flavor != .Windows && norm_slashes.starts_with("/") {
+        prefix = "/"
+        is_posix_abs = true
+        rest = norm_slashes[1..].clone()
+    } else if is_windows_drive_abs(norm_slashes) {
+        prefix = "${norm_slashes[0..2]}/"
+        rest = if norm_slashes.len() > 2 { norm_slashes[2..].clone() } else { "" }
+    } else {
+        let cwd = std.sys.Fs.resolve(".") catch { e => fail io_err(raw, e) }
+        let cwd_s = to_slash_path(cwd)
+        if flavor != .Windows && cwd_s.starts_with("/") {
+            prefix = "/"
+            is_posix_abs = true
+            let cwd_tail = cwd_s[1..].clone()
+            for p in cwd_tail.split("/") {
+                if !p.is_empty() && p != "." { stack.push(p.clone()) }
+            }
+        } else if is_windows_drive_abs(cwd_s) {
+            prefix = "${cwd_s[0..2]}/"
+            if cwd_s.len() > 2 {
+                let cwd_tail = cwd_s[2..].clone()
+                for p in cwd_tail.split("/") {
+                    if !p.is_empty() && p != "." { stack.push(p.clone()) }
+                }
+            }
+        } else if cwd_s != "." && !cwd_s.is_empty() {
+            for p in cwd_s.split("/") {
+                if !p.is_empty() && p != "." { stack.push(p.clone()) }
+            }
+        }
+    }
+    let raw_parts: Vec<str> = [p.clone() for p in rest.split("/") if !p.is_empty() && p != "."]
+    // Find index of the last `..` segment so we strictly validate every prefix before traversal.
+    let last_dotdot: Option<u64> = .None
+    for idx in 0..raw_parts.len() {
+        if raw_parts[idx] == ".." { last_dotdot = .Some(idx) }
+    }
+    let .Some(dotdot_end) = last_dotdot else { return }
+    for idx in 0..dotdot_end + 1 {
+        let part = raw_parts[idx]
+        if part == ".." {
+            if !stack.is_empty() {
+                stack.truncate(stack.len() - 1)
+            }
+            continue
+        }
+        stack.push(part.clone())
+        let cur = join_stack_path(prefix, stack, flavor)
+        let st = std.sys.Fs.lstat(cur) catch { e => {
+            if e.kind == .NotFound {
+                fail .ProjectNotFound { target: raw.clone(), detail: "path component before traversal does not exist" }
+            }
+            fail io_err(cur, e)
+        } }
+        if st.kind == .Symlink {
+            if is_posix_abs && stack.len() == 1 {
+                let target = std.sys.Fs.resolve(cur) catch { e => fail io_err(cur, e) }
+                if is_trusted_os_root_alias(part, target) {
+                    stack.clear()
+                    stack.push("private")
+                    stack.push(part.clone())
+                    continue
+                }
+            }
+            fail .SymlinkEscape { path: cur, detail: "path component before '..' is a symbolic link" }
+        }
+        if st.kind != .Dir {
+            fail .InvalidInput { detail: "'$cur' before '..' is not a directory" }
+        }
+    }
+}
+
+priv fn normalize_abs(path: str) -> str needs { std.sys.Fs } fails { ProjectRootError } {
+    check_raw_traversal_no_symlink(path)?
+    let flavor = std.path.host_flavor()
+    if std.path.is_abs_in(flavor, path) {
+        std.path.normalize_in(flavor, path)
+    } else {
+        let cwd = std.sys.Fs.resolve(".") catch { e => fail io_err(path, e) }
+        std.path.normalize_in(flavor, std.path.join_in(flavor, cwd, path))
+    }
+}
+
+priv fn parent_of(path: str) -> Option<str> {
+    let flavor = std.path.host_flavor()
+    let p = try std.path.parent_in(flavor, path)
+    match p {
+        .Ok(dir) => {
+            if dir == path { .None } else { .Some(dir) }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn file_name_of(path: str) -> str {
+    let flavor = std.path.host_flavor()
+    match try std.path.file_name_in(flavor, path) {
+        .Ok(name) => name
+        .Err(_) => ""
+    }
+}
+
+priv fn split_rel_segments(rel: str) -> Vec<str> {
+    let norm = to_slash_path(rel)
+    let out: Vec<str> = []
+    for part in norm.split("/") {
+        if !part.is_empty() && part != "." {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+/// Checks every path segment below `root_canon` using `lstat` so no symlink
+/// directory or file can redirect reads outside `root_canon` (or anywhere else).
+priv fn walk_no_symlink_from_root(
+    root_canon: str,
+    rel: str,
+    expect_leaf_file: bool
+) -> (str, Option<std.sys.FileKind>) needs { std.sys.Fs } fails { ProjectRootError } {
+    let flavor = std.path.host_flavor()
+    let segs = split_rel_segments(rel)
+    let cur = root_canon.clone()
+    for i in 0..segs.len() {
+        let is_last = i + 1 == segs.len()
+        let seg = segs[i]
+        cur = std.path.join_in(flavor, cur, seg)
+        let st = std.sys.Fs.lstat(cur) catch { e => {
+            if e.kind == .NotFound { return (cur, .None) }
+            fail io_err(cur, e)
+        } }
+        if st.kind == .Symlink {
+            fail .SymlinkEscape { path: cur, detail: "path component is a symbolic link" }
+        }
+        if !is_last && st.kind != .Dir {
+            return (cur, .None)
+        }
+        if is_last {
+            let resolved = std.sys.Fs.resolve(cur) catch { e => fail io_err(cur, e) }
+            if !path_is_same_or_under(resolved, root_canon) {
+                fail .SymlinkEscape { path: cur, detail: "resolved path escapes '$root_canon'" }
+            }
+            if expect_leaf_file && st.kind != .File {
+                return (resolved, .Some(st.kind))
+            }
+            return (resolved, .Some(st.kind))
+        }
+    }
+    (cur, .Some(.Dir))
+}
+
+priv fn is_trusted_os_root_alias(seg: str, resolved: str) -> bool {
+    std.path.host_flavor() != .Windows && resolved == "/private/$seg"
+}
+
+/// Walks an absolute (or MemFs-relative) directory component-by-component using `lstat`,
+/// rejecting every symlink except trusted top-level OS root aliases (`/var` -> `/private/var`,
+/// `/tmp` -> `/private/tmp`, `/etc` -> `/private/etc`).
+priv fn walk_dir_no_symlink_unbounded(abs: str, raw_dir: str) -> str needs { std.sys.Fs } fails { ProjectRootError } {
+    let flavor = std.path.host_flavor()
+    if abs == "/" {
+        return std.sys.Fs.resolve(abs) catch { e => fail io_err(raw_dir, e) }
+    }
+    let is_posix_abs = flavor != .Windows && abs.starts_with("/")
+    let is_win_drive = is_windows_drive_abs(abs)
+    let cur = if is_posix_abs {
+        "/"
+    } else if is_win_drive {
+        "${abs[0..2]}/"
+    } else {
+        ""
+    }
+    let tail = if is_posix_abs {
+        abs[1..].clone()
+    } else if is_win_drive {
+        if abs.len() > 2 { abs[2..].clone() } else { "" }
+    } else {
+        abs.clone()
+    }
+    let segs = split_rel_segments(tail)
+    if segs.is_empty() {
+        let st = std.sys.Fs.lstat(abs) catch { e => {
+            if e.kind == .NotFound {
+                fail .ProjectNotFound { target: raw_dir.clone(), detail: "directory does not exist" }
+            }
+            fail io_err(raw_dir, e)
+        } }
+        if st.kind == .Symlink {
+            fail .SymlinkEscape { path: abs.clone(), detail: "directory component is a symbolic link" }
+        }
+        if st.kind != .Dir {
+            fail .InvalidInput { detail: "'$raw_dir' is not a directory" }
+        }
+        return std.sys.Fs.resolve(abs) catch { e => fail io_err(raw_dir, e) }
+    }
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        cur = if cur.is_empty() { seg.clone() } else { std.path.join_in(flavor, cur, seg) }
+        let st = std.sys.Fs.lstat(cur) catch { e => {
+            if e.kind == .NotFound {
+                fail .ProjectNotFound { target: raw_dir.clone(), detail: "directory does not exist" }
+            }
+            fail io_err(cur, e)
+        } }
+        if st.kind == .Symlink {
+            if is_posix_abs && i == 0 {
+                let target = std.sys.Fs.resolve(cur) catch { e => fail io_err(cur, e) }
+                if is_trusted_os_root_alias(seg, target) {
+                    cur = target
+                    continue
+                }
+            }
+            fail .SymlinkEscape { path: cur, detail: "directory component is a symbolic link" }
+        }
+        if st.kind != .Dir {
+            fail .InvalidInput { detail: "'$cur' is not a directory" }
+        }
+    }
+    std.sys.Fs.resolve(cur) catch { e => fail io_err(cur, e) }
+}
+
+/// Canonicalizes `raw_dir` and verifies that no symlink component is traversed (allowing
+/// only trusted top-level OS root aliases like `/var` -> `/private/var`). When `auth_canon`
+/// is set, also enforces containment inside `auth_canon`.
+priv fn canonicalize_dir_checked(
+    raw_dir: str,
+    auth_canon: Option<str>
+) -> str needs { std.sys.Fs } fails { ProjectRootError } {
+    let flavor = std.path.host_flavor()
+    let abs = normalize_abs(raw_dir)?
+    match auth_canon {
+        .None => walk_dir_no_symlink_unbounded(abs, raw_dir)?
+        .Some(auth) => {
+            // Collect ancestor chain from `abs` upward so we can detect whether
+            // `abs` originated under `auth` even across OS root symlinks like `/var`.
+            let suffix: Vec<str> = []
+            let probe = abs.clone()
+            let matched = false
+            loop (steps: u64 = 0) {
+                if probe == auth {
+                    matched = true
+                    break
+                }
+                let probe_res = try walk_dir_no_symlink_unbounded(probe, raw_dir)
+                if probe_res is .Ok(pr) && pr == auth {
+                    matched = true
+                    break
+                }
+                if steps > MAX_PROJECT_ROOT_ANCESTORS * 4 {
+                    break
+                }
+                let name = file_name_of(probe)
+                match parent_of(probe) {
+                    .Some(par) => {
+                        if !name.is_empty() { suffix.push(name) }
+                        probe = par
+                        continue(steps + 1)
+                    }
+                    .None => break
+                }
+            }
+            if !matched {
+                // Never follow an unverified external symlink into `auth`: walk component-by-component
+                // to distinguish symlink escapes, genuine out-of-root paths, and missing directories.
+                match try walk_dir_no_symlink_unbounded(abs, raw_dir) {
+                    .Ok(res) => {
+                        if !path_is_same_or_under(res, auth) {
+                            fail .OutsideAuthorizedRoot { path: res, authorized_root: auth.clone() }
+                        }
+                        fail .AncestorLimitExceeded { max_ancestors: MAX_PROJECT_ROOT_ANCESTORS }
+                    }
+                    .Err(.SymlinkEscape { path, detail }) => fail .SymlinkEscape { path, detail }
+                    .Err(.ProjectNotFound { .. }) => {
+                        if !path_is_same_or_under(abs, auth) {
+                            fail .OutsideAuthorizedRoot { path: abs, authorized_root: auth.clone() }
+                        }
+                        fail .ProjectNotFound { target: raw_dir.clone(), detail: "directory does not exist" }
+                    }
+                    .Err(e) => fail e
+                }
+            }
+            // Walk downward from `auth` using `lstat` so every symlink below `auth` is refused.
+            let cur = auth.clone()
+            let i = suffix.len()
+            while i > 0 {
+                i -= 1
+                cur = std.path.join_in(flavor, cur, suffix[i])
+                let st = std.sys.Fs.lstat(cur) catch { e => {
+                    if e.kind == .NotFound {
+                        fail .ProjectNotFound { target: raw_dir.clone(), detail: "directory does not exist" }
+                    }
+                    fail io_err(cur, e)
+                } }
+                if st.kind == .Symlink {
+                    fail .SymlinkEscape { path: cur, detail: "directory component is a symbolic link" }
+                }
+                if st.kind != .Dir {
+                    fail .InvalidInput { detail: "'$cur' is not a directory" }
+                }
+            }
+            let canon = std.sys.Fs.resolve(cur) catch { e => fail io_err(cur, e) }
+            if !path_is_same_or_under(canon, auth) {
+                fail .OutsideAuthorizedRoot { path: canon, authorized_root: auth.clone() }
+            }
+            canon
+        }
+    }
+}
+
+priv fn validate_authorized_root(raw: Option<str>) -> Option<str> needs { std.sys.Fs } fails { ProjectRootError } {
+    let .Some(r) = raw else { return .None }
+    if r.trim().is_empty() || has_nul(r) {
+        fail .InvalidInput { detail: "authorized_root must be a non-empty path without NUL bytes" }
+    }
+    let abs = normalize_abs(r)?
+    let canon = std.sys.Fs.resolve(abs) catch { e => {
+        if e.kind == .NotFound {
+            fail .InvalidInput { detail: "authorized_root '$r' does not exist" }
+        }
+        fail io_err(r, e)
+    } }
+    let st = std.sys.Fs.stat(canon) catch { e => fail io_err(canon, e) }
+    if st.kind != .Dir {
+        fail .InvalidInput { detail: "authorized_root '$r' is not a directory" }
+    }
+    .Some(canon)
+}
+
+/// Checks whether a normalized path appears to name a JSON scene file rather than a directory.
+priv fn looks_like_scene_file(path: str) -> bool {
+    let name = file_name_of(path)
+    !name.is_empty() && name.ends_with(".json")
+}
+
+/// Inspects `req.target_path` without following a symlink at the target leaf.
+priv fn inspect_target(
+    raw_target: str,
+    auth_canon: Option<str>
+) -> TargetInspection needs { std.sys.Fs } fails { ProjectRootError } {
+    let flavor = std.path.host_flavor()
+    let abs = normalize_abs(raw_target)?
+    let lstat_res = try std.sys.Fs.lstat(abs)
+    match lstat_res {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                // If an authorized root is active, check whether the symlink itself
+                // lives inside it (symlink escape) or is wholly outside it.
+                if auth_canon.is_some() {
+                    if parent_of(abs) is .Some(par) {
+                        let _ = canonicalize_dir_checked(par, auth_canon)?
+                    }
+                }
+                fail .SymlinkEscape { path: abs, detail: "target path is a symbolic link" }
+            }
+            if st.kind == .Dir {
+                let dir_canon = canonicalize_dir_checked(abs, auth_canon)?
+                return TargetInspection {
+                    start_dir: dir_canon
+                    target_is_dir: true
+                    scene_file_name: ""
+                    scene_abs_hint: ""
+                    scene_missing: false
+                    scene_not_regular: false
+                }
+            }
+            let par = parent_of(abs) ?? fail .InvalidInput { detail: "target file '$raw_target' has no parent directory" }
+            let par_canon = canonicalize_dir_checked(par, auth_canon)?
+            let fname = file_name_of(abs)
+            if fname.is_empty() {
+                fail .InvalidInput { detail: "target path '$raw_target' has no file name" }
+            }
+            let scene_abs = std.path.join_in(flavor, par_canon, fname)
+            TargetInspection {
+                start_dir: par_canon
+                target_is_dir: false
+                scene_file_name: fname
+                scene_abs_hint: scene_abs
+                scene_missing: false
+                scene_not_regular: st.kind != .File
+            }
+        }
+        .Err(e) => {
+            if e.kind != .NotFound {
+                fail io_err(abs, e)
+            }
+            // If the target looks like a missing `.json` scene file whose parent directory
+            // exists, preserve the parent so we can report `.MissingScene` with the owning root.
+            if looks_like_scene_file(abs) {
+                if parent_of(abs) is .Some(par) {
+                    let par_check = try canonicalize_dir_checked(par, auth_canon)
+                    match par_check {
+                        .Ok(par_canon) => {
+                            let fname = file_name_of(abs)
+                            return TargetInspection {
+                                start_dir: par_canon
+                                target_is_dir: false
+                                scene_file_name: fname.clone()
+                                scene_abs_hint: std.path.join_in(flavor, par_canon, fname)
+                                scene_missing: true
+                                scene_not_regular: false
+                            }
+                        }
+                        .Err(err) => {
+                            match err {
+                                .OutsideAuthorizedRoot { .. } | .SymlinkEscape { .. } => fail err
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            if auth_canon.is_some() {
+                let _ = canonicalize_dir_checked(abs, auth_canon)?
+            }
+            fail .ProjectNotFound { target: raw_target.clone(), detail: "target path does not exist" }
+        }
+    }
+}
+
+/// Reads and parses `dir/game.json` using nofollow bounded reads, rejecting symlinks,
+/// oversized files, non-regular files, and invalid manifests.
+priv fn read_manifest_if_present(dir: str) -> Option<core.GameManifest> needs { std.sys.Fs } fails { ProjectRootError } {
+    let flavor = std.path.host_flavor()
+    let path = std.path.join_in(flavor, dir, "game.json")
+    let st = std.sys.Fs.lstat(path) catch { e => {
+        if e.kind == .NotFound { return .None }
+        fail io_err(path, e)
+    } }
+    if st.kind == .Symlink {
+        fail .SymlinkEscape { path, detail: "game.json must not be a symbolic link" }
+    }
+    if st.kind != .File {
+        fail .InvalidManifest { path, detail: "game.json is not a regular file" }
+    }
+    if st.len > MAX_PROJECT_MANIFEST_BYTES {
+        fail .InvalidManifest { path, detail: "game.json (${st.len} bytes) exceeds limit of $MAX_PROJECT_MANIFEST_BYTES bytes" }
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_PROJECT_MANIFEST_BYTES) catch { e => {
+        if e.kind == .Invalid {
+            fail .SymlinkEscape { path, detail: "refused symlink or non-regular game.json" }
+        }
+        fail io_err(path, e)
+    } }
+    let after = std.sys.Fs.lstat(path) catch { e => fail io_err(path, e) }
+    if after.kind != .File || after.file_id() != st.file_id() {
+        fail .SymlinkEscape { path, detail: "game.json changed or became a symlink during read" }
+    }
+    let text = std.text.from_utf8_slice(raw.view_of()) catch { _ => {
+        fail .InvalidManifest { path, detail: "game.json is not valid UTF-8" }
+    } }
+    let manifest = core.GameManifest.parse(text) catch { e => {
+        fail .InvalidManifest { path, detail: "$e" }
+    } }
+    .Some(manifest)
+}
+
+/// Checks whether `manifest` located at `root_dir` declares `target_scene_abs` as its `entry_scene`.
+priv fn manifest_claims_scene(root_dir: str, manifest: core.GameManifest, target_scene_abs: str) -> bool {
+    if target_scene_abs.is_empty() || manifest.entry_scene.is_empty() { return false }
+    if !core.is_project_relative_path(manifest.entry_scene) { return false }
+    let flavor = std.path.host_flavor()
+    let entry_abs = std.path.normalize_in(flavor, std.path.join_in(flavor, root_dir, manifest.entry_scene))
+    let target_norm = std.path.normalize_in(flavor, target_scene_abs)
+    entry_abs == target_norm
+}
+
+priv fn manifest_explicitly_claims(c: CandidateManifest, start_dir: str) -> bool {
+    c.dir == start_dir
+        || c.claims_scene
+        || c.manifest.has_entry_module()
+        || !c.manifest.kit.trim().is_empty()
+}
+
+/// Verifies `package.blood` and `manifest.resolved_entry_module()` when `entry_module` is declared.
+/// Never falls back to `kit` or any starter if either file is missing.
+priv fn check_entry_status(
+    root_canon: str,
+    manifest: core.GameManifest
+) -> ProjectEntryStatus needs { std.sys.Fs } fails { ProjectRootError } {
+    if manifest.has_entry_module() {
+        let module_path = manifest.resolved_entry_module()
+        if !core.is_project_entry_module(module_path) {
+            fail .InvalidManifest {
+                path: std.path.join_in(std.path.host_flavor(), root_canon, "game.json")
+                detail: "invalid entry_module '$module_path'"
+            }
+        }
+        let (_, pkg_kind) = walk_no_symlink_from_root(root_canon, "package.blood", true)?
+        let (_, mod_kind) = walk_no_symlink_from_root(root_canon, module_path, true)?
+        let missing_package = match pkg_kind {
+            .Some(.File) => false
+            _ => true
+        }
+        let missing_module = match mod_kind {
+            .Some(.File) => false
+            _ => true
+        }
+        if missing_package || missing_module {
+            let reason = if missing_package && missing_module {
+                "missing package.blood and '$module_path'"
+            } else if missing_package {
+                "missing package.blood"
+            } else {
+                "missing '$module_path'"
+            }
+            fail .MissingCompiledEntry { root: root_canon.clone(), module_path, detail: reason }
+        }
+        return .CompiledReady { module_path }
+    }
+    if !manifest.kit.trim().is_empty() {
+        return .PrebuiltKit { kit: manifest.kit.clone() }
+    }
+    .ManifestOnly
+}
+
+priv fn rel_scene_for(root_canon: str, scene_abs: str) -> str {
+    let flavor = std.path.host_flavor()
+    to_slash_path(std.path.relative_in(flavor, root_canon, scene_abs))
+}
+
+/// Validates and canonicalizes the target scene path below `root_canon`.
+priv fn resolve_scene_for_root(
+    root_canon: str,
+    manifest: core.GameManifest,
+    target: TargetInspection
+) -> (str, str) needs { std.sys.Fs } fails { ProjectRootError } {
+    if target.target_is_dir {
+        let entry = manifest.entry_scene
+        if entry.trim().is_empty() || !core.is_project_relative_path(entry) {
+            fail .InvalidManifest {
+                path: std.path.join_in(std.path.host_flavor(), root_canon, "game.json")
+                detail: "invalid entry_scene '$entry'"
+            }
+        }
+        let (scene_path, kind_opt) = walk_no_symlink_from_root(root_canon, entry, true)?
+        match kind_opt {
+            .Some(.File) => return (scene_path, to_slash_path(entry))
+            .Some(_) => fail .MissingScene { root: root_canon.clone(), scene: entry.clone(), detail: "entry_scene is not a regular file" }
+            .None => fail .MissingScene { root: root_canon.clone(), scene: entry.clone(), detail: "entry_scene file does not exist" }
+        }
+    }
+    let rel = rel_scene_for(root_canon, target.scene_abs_hint)
+    if rel.is_empty() || rel == "." || rel.starts_with("../") || rel == ".." {
+        fail .SymlinkEscape { path: target.scene_abs_hint.clone(), detail: "scene path is outside project root '$root_canon'" }
+    }
+    if target.scene_missing {
+        fail .MissingScene { root: root_canon.clone(), scene: rel, detail: "scene file does not exist" }
+    }
+    if target.scene_not_regular {
+        fail .MissingScene { root: root_canon.clone(), scene: rel, detail: "scene path is not a regular file" }
+    }
+    let (scene_path, kind_opt) = walk_no_symlink_from_root(root_canon, rel, true)?
+    match kind_opt {
+        .Some(.File) => (scene_path, rel)
+        .Some(_) => fail .MissingScene { root: root_canon.clone(), scene: rel, detail: "scene path is not a regular file" }
+        .None => fail .MissingScene { root: root_canon.clone(), scene: rel, detail: "scene file does not exist" }
+    }
+}
+
+/// For directory opens, walks strictly intervening subdirectories between `root_canon`
+/// and `manifest.entry_scene`'s parent directory so a nested `game.json` owning the
+/// declared entry scene triggers `.ConflictingManifests` symmetrically with direct scene opens.
+priv fn check_no_nested_manifests_toward_scene(
+    root_canon: str,
+    manifest: core.GameManifest,
+    max_ancestors: u64
+) needs { std.sys.Fs } fails { ProjectRootError } {
+    let entry = manifest.entry_scene
+    if entry.trim().is_empty() || !core.is_project_relative_path(entry) { return }
+    let segs = split_rel_segments(entry)
+    if segs.len() <= 1 { return }
+    let flavor = std.path.host_flavor()
+    let cur = root_canon.clone()
+    let depth: u64 = 0
+    for i in 0..segs.len() - 1 {
+        depth += 1
+        if depth > max_ancestors {
+            fail .AncestorLimitExceeded { max_ancestors }
+        }
+        cur = std.path.join_in(flavor, cur, segs[i])
+        let st = std.sys.Fs.lstat(cur) catch { e => {
+            if e.kind == .NotFound { return }
+            fail io_err(cur, e)
+        } }
+        if st.kind == .Symlink {
+            fail .SymlinkEscape { path: cur, detail: "path component is a symbolic link" }
+        }
+        if st.kind != .Dir { return }
+        if read_manifest_if_present(cur)? is .Some(_) {
+            fail .ConflictingManifests {
+                primary_root: root_canon.clone()
+                conflicting_root: cur
+                detail: "nested game.json conflicts with outer manifest claiming '$entry'"
+            }
+        }
+    }
+}
+
+priv fn finalize_project(
+    root_canon: str,
+    manifest: core.GameManifest,
+    target: TargetInspection,
+    explicit_root_used: bool,
+    ancestor_depth: u64,
+    max_ancestors: u64
+) -> ResolvedProjectRoot needs { std.sys.Fs } fails { ProjectRootError } {
+    if target.target_is_dir {
+        check_no_nested_manifests_toward_scene(root_canon, manifest, max_ancestors)?
+    }
+    let entry_status = check_entry_status(root_canon, manifest)?
+    let (scene_abs, rel_scene) = resolve_scene_for_root(root_canon, manifest, target)?
+    ResolvedProjectRoot {
+        root_canon: root_canon.clone()
+        scene_abs
+        rel_scene
+        manifest: .Some(manifest.clone())
+        entry_status
+        explicit_root_used
+        ancestor_depth
+    }
+}
+
+priv fn effective_scene_abs_for_manifest(root_dir: str, manifest: core.GameManifest) -> str {
+    if manifest.entry_scene.trim().is_empty() || !core.is_project_relative_path(manifest.entry_scene) {
+        return ""
+    }
+    let flavor = std.path.host_flavor()
+    std.path.normalize_in(flavor, std.path.join_in(flavor, root_dir, manifest.entry_scene))
+}
+
+priv fn resolve_explicit_root(
+    raw_explicit: str,
+    auth_canon: Option<str>,
+    target: TargetInspection,
+    max_ancestors: u64
+) -> ResolvedProjectRoot needs { std.sys.Fs } fails { ProjectRootError } {
+    if raw_explicit.trim().is_empty() || has_nul(raw_explicit) {
+        fail .InvalidInput { detail: "explicit_root must be a non-empty path without NUL bytes" }
+    }
+    let exp_canon = canonicalize_dir_checked(raw_explicit, auth_canon)?
+    let manifest_opt = read_manifest_if_present(exp_canon)?
+    let manifest = manifest_opt ?? fail .ProjectNotFound {
+        target: exp_canon.clone()
+        detail: "explicit project root does not contain game.json"
+    }
+    if !path_is_same_or_under(target.start_dir, exp_canon) {
+        fail .ConflictingManifests {
+            primary_root: exp_canon
+            conflicting_root: target.start_dir.clone()
+            detail: "target path is outside explicit project root"
+        }
+    }
+    // Check strictly inner directories between `start_dir` and `exp_canon` for conflicting manifests.
+    let cur = target.start_dir.clone()
+    let depth: u64 = 0
+    while cur != exp_canon {
+        if depth > max_ancestors {
+            fail .AncestorLimitExceeded { max_ancestors }
+        }
+        if read_manifest_if_present(cur)? is .Some(_) {
+            fail .ConflictingManifests {
+                primary_root: exp_canon
+                conflicting_root: cur
+                detail: "nested game.json conflicts with explicit project root"
+            }
+        }
+        let next = parent_of(cur) ?? fail .ConflictingManifests {
+            primary_root: exp_canon
+            conflicting_root: target.start_dir.clone()
+            detail: "target path is not descended from explicit project root"
+        }
+        cur = next
+        depth += 1
+    }
+    if depth > max_ancestors {
+        fail .AncestorLimitExceeded { max_ancestors }
+    }
+    // Check strictly outer ancestors up to `auth_canon` (if any) for manifests claiming the same scene,
+    // including directory opens via the explicit manifest's declared `entry_scene`.
+    let effective_scene_abs = if target.target_is_dir {
+        effective_scene_abs_for_manifest(exp_canon, manifest)
+    } else {
+        target.scene_abs_hint.clone()
+    }
+    if !effective_scene_abs.is_empty() {
+        let outer_cur = if auth_canon is .Some(auth) && exp_canon == auth {
+            Option<str>.None
+        } else {
+            parent_of(exp_canon)
+        }
+        let outer_depth = depth + 1
+        while outer_cur is .Some(od) && outer_depth <= max_ancestors {
+            if read_manifest_if_present(od)? is .Some(om) {
+                if manifest_claims_scene(od, om, effective_scene_abs) {
+                    fail .ConflictingManifests {
+                        primary_root: exp_canon
+                        conflicting_root: od
+                        detail: "ancestor game.json also claims the same target scene"
+                    }
+                }
+            }
+            if auth_canon is .Some(auth) && od == auth {
+                break
+            }
+            outer_cur = parent_of(od)
+            outer_depth += 1
+        }
+    }
+    finalize_project(exp_canon, manifest, target, true, depth, max_ancestors)?
+}
+
+/// Resolves a project root (or authorized loose scene) purely from read-only filesystem checks.
+/// Never writes, creates directories, touches timestamps, or falls back to starters.
+pub fn resolve_project_root(req: ProjectResolveRequest) -> ResolvedProjectRoot needs { std.sys.Fs } fails { ProjectRootError } {
+    if req.target_path.trim().is_empty() || has_nul(req.target_path) {
+        fail .InvalidInput { detail: "target_path must be a non-empty path without NUL bytes" }
+    }
+    if req.max_ancestors > MAX_PROJECT_ROOT_ANCESTORS {
+        fail .AncestorLimitExceeded { max_ancestors: MAX_PROJECT_ROOT_ANCESTORS }
+    }
+    let auth_canon = validate_authorized_root(req.authorized_root)?
+    let target = inspect_target(req.target_path, auth_canon)?
+    if req.explicit_root is .Some(exp) {
+        return resolve_explicit_root(exp, auth_canon, target, req.max_ancestors)?
+    }
+
+    // Walk upward from `target.start_dir` to `auth_canon` (or filesystem root),
+    // bounded by `req.max_ancestors`, without stopping early so conflicts are detected.
+    let found: Vec<CandidateManifest> = []
+    let cur = target.start_dir.clone()
+    let depth: u64 = 0
+    let reached_ceiling = false
+    loop {
+        if read_manifest_if_present(cur)? is .Some(m) {
+            let claims_scene = !target.target_is_dir && manifest_claims_scene(cur, m, target.scene_abs_hint)
+            found.push(CandidateManifest {
+                dir: cur.clone()
+                manifest: m
+                depth
+                claims_scene
+            })
+        }
+        if auth_canon is .Some(auth) && cur == auth {
+            reached_ceiling = true
+            break
+        }
+        let par_opt = parent_of(cur)
+        match par_opt {
+            .None => {
+                reached_ceiling = true
+                break
+            }
+            .Some(par) => {
+                if depth >= req.max_ancestors {
+                    break
+                }
+                cur = par
+                depth += 1
+            }
+        }
+    }
+
+    if target.target_is_dir && !found.is_empty() {
+        let effective_scene_abs = effective_scene_abs_for_manifest(found[0].dir, found[0].manifest)
+        if !effective_scene_abs.is_empty() {
+            for idx in 0..found.len() {
+                if manifest_claims_scene(found[idx].dir, found[idx].manifest, effective_scene_abs) {
+                    found[idx].claims_scene = true
+                }
+            }
+        }
+    }
+
+    let explicit_claimants: Vec<CandidateManifest> = []
+    for c in found {
+        if manifest_explicitly_claims(c, target.start_dir) {
+            explicit_claimants.push(c.clone())
+        }
+    }
+
+    if explicit_claimants.len() >= 2 {
+        fail .ConflictingManifests {
+            primary_root: explicit_claimants[0].dir.clone()
+            conflicting_root: explicit_claimants[1].dir.clone()
+            detail: "multiple claiming game.json manifests exist along the ancestor chain"
+        }
+    }
+    if explicit_claimants.len() == 1 {
+        let win = explicit_claimants[0].clone()
+        return finalize_project(win.dir, win.manifest, target, false, win.depth, req.max_ancestors)?
+    }
+    if found.len() >= 2 {
+        fail .ConflictingManifests {
+            primary_root: found[0].dir.clone()
+            conflicting_root: found[1].dir.clone()
+            detail: "multiple game.json manifests exist along the ancestor chain"
+        }
+    }
+    if found.len() == 1 {
+        let win = found[0].clone()
+        return finalize_project(win.dir, win.manifest, target, false, win.depth, req.max_ancestors)?
+    }
+
+    // No manifest was found in the inspected range.
+    if !reached_ceiling {
+        fail .AncestorLimitExceeded { max_ancestors: req.max_ancestors }
+    }
+    if req.allow_loose_scene && !target.target_is_dir {
+        if !target.scene_file_name.ends_with(".json") {
+            fail .InvalidInput { detail: "loose scene '${target.scene_file_name}' must be a .json file" }
+        }
+        if target.scene_missing {
+            fail .MissingScene {
+                root: target.start_dir
+                scene: target.scene_file_name
+                detail: "loose scene file does not exist"
+            }
+        }
+        if target.scene_not_regular {
+            fail .MissingScene {
+                root: target.start_dir
+                scene: target.scene_file_name
+                detail: "loose scene path is not a regular file"
+            }
+        }
+        let (scene_abs, kind_opt) = walk_no_symlink_from_root(target.start_dir, target.scene_file_name, true)?
+        if !(kind_opt is .Some(.File)) {
+            fail .MissingScene {
+                root: target.start_dir
+                scene: target.scene_file_name
+                detail: "loose scene path is not a regular file"
+            }
+        }
+        return ResolvedProjectRoot {
+            root_canon: target.start_dir
+            scene_abs
+            rel_scene: to_slash_path(target.scene_file_name)
+            manifest: .None
+            entry_status: .LooseScene
+            explicit_root_used: false
+            ancestor_depth: depth
+        }
+    }
+    fail .ProjectNotFound {
+        target: req.target_path.clone()
+        detail: "no claiming game.json found within authorized bounds"
+    }
+}

@@ -1,0 +1,387 @@
+namespace myaku_mcp
+
+priv fn worker_input(root: str) -> ProjectWorkSnapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { project_build.BuildError } {
+    let env = read_host_project_env().env
+    let compiler = project_build.resolve_executable_path("blood", project_env_value(env, "PATH"))?
+    ProjectWorkSnapshot {
+        project_root: root.clone(), host_env: env, host_target: project_build.detect_host_target()
+        toolchain: project_build.resolve_project_sdk(root, [], .None, .Some(compiler))?
+        scenario: .Some("smoke"), base_revision: 0, workspace_gen: 0
+        deadline_ns: std.sys.Clock.now() + 180_000_000_000, build_flags: ["--dev"]
+    }
+}
+
+priv fn await_work(bridge: LiveMcpBridge) -> ProjectWorkOutcome needs { std.sys.Clock } fails { NotFound } {
+    let end = std.sys.Clock.now() + 180_000_000_000
+    while std.sys.Clock.now() < end {
+        if bridge.poll_completed_work() is .Some(out) { return out }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    fail NotFound {}
+}
+
+priv fn checked_smoke(bridge: LiveMcpBridge, input: ProjectWorkSnapshot) -> ProjectWorkOutcome
+    needs { std.sys.Clock, std.sys.Stdio } fails { ProjectWorkError, NotFound } {
+    let id = bridge.submit_project_work(input.clone())?
+    let out = await_work(bridge)?
+    if out.error is .Some(reason) {
+        std.sys.Stdio.eprintln("worker $reason: ${out.detail}")
+        fail reason
+    }
+    assert out.work_id == id && out.report.is_some() && !out.commit
+    out
+}
+
+@timeout(ms: 240_000)
+test "project worker verifies warm builds and independently invalidates cooked scene data" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let project_dir = std.r#test.TempDir.with_prefix("myaku-worker-real")?
+        defer project_dir.close_quiet()
+        let staging = std.r#test.TempDir.with_prefix("myaku-worker-cache")?
+        defer staging.close_quiet()
+        let root = std.sys.Fs.resolve(project_dir.path())?
+        seed_compiled_project(root)?
+        let pkg = test_project_package_blood().replace("caps: [.Env,", "caps: [.Clock, .Env,")
+        let source = test_project_source("tick_pulse", 1).replace("needs { std.sys.Env,", "needs { std.sys.Clock, std.sys.Env,")
+        let blocked = source.replace("let args = std.os.args()", """
+            let args = std.os.args()
+            if args.contains("--scenario") && (std.sys.Fs.exists("delay") ?? false) {
+                std.sys.Fs.write_atomic("../blocked", "smoke") catch { _ => return 8 }
+                std.sys.Clock.sleep(std.time.millis(30000))
+            }
+        """)
+        std.sys.Fs.write_atomic("$root/package.blood", pkg)?
+        std.sys.Fs.write_atomic("$root/src/main.blood", blocked)?
+        let bridge = LiveMcpBridge.new()
+        defer bridge.release()
+        bridge.attach_project_worker(staging.path())?
+        let input = worker_input(root)?
+        let t0 = std.sys.Clock.now()
+        let cold = checked_smoke(bridge, input)?
+        let t1 = std.sys.Clock.now()
+        let warm = checked_smoke(bridge, input)?
+        let t2 = std.sys.Clock.now()
+        std.sys.Stdio.eprintln("[Observed] cold/warm build ${cold.build_ms}/${warm.build_ms} ms, end-to-end ${(t1-t0)/1_000_000}/${(t2-t1)/1_000_000} ms")
+        assert !cold.exe_cache_hit && !cold.cook_cache_hit
+        assert warm.exe_cache_hit && warm.cook_cache_hit
+        assert cold.scene_pack == warm.scene_pack && !warm.scene_pack.is_empty()
+        let archive = assets.MpakArchive.open(warm.scene_pack.clone()) catch { _ => fail NotFound {} }
+        let partition = archive.read_verified(assets.asset_id_from_path("scenes/main.json")) catch { _ => fail NotFound {} }
+        assert std.text.from_utf8_slice(partition)? == std.sys.Fs.read_text("$root/scenes/main.json")?
+        assert warm.exe_identity == cold.exe_identity && warm.cooked_identity == cold.cooked_identity
+        let scene = std.sys.Fs.read_text("$root/scenes/main.json")?
+        input.edits = [ProjectWorkEdit { path: "scenes/main.json", content: "$scene\n" }]
+        input.expected_cook = warm.cooked_identity.clone()
+        let drift = bridge.submit_project_work(input.clone())?
+        assert_rejected(bridge, drift, .Stale)?
+        input.expected_cook = .None
+        input.expected_exe = warm.exe_identity.clone()
+        let changed = checked_smoke(bridge, input)?
+        assert changed.scene_pack != warm.scene_pack
+        assert changed.exe_cache_hit && !changed.cook_cache_hit
+        assert changed.exe_identity == warm.exe_identity && changed.cooked_identity != warm.cooked_identity
+        assert std.sys.Fs.read_text("$root/scenes/main.json")? == scene
+        input.cooker_version = "myaku-scene-v2"
+        let recooked = checked_smoke(bridge, input)?
+        assert recooked.exe_cache_hit && !recooked.cook_cache_hit
+
+        // Stop inside the real scenario runner, after metadata and list.
+        std.sys.Fs.write_atomic("$root/delay", "wait")?
+        let smoking = bridge.submit_project_work(input.clone())?
+        let child = wait_blocked_child(bridge, smoking)?
+        assert std.sys.Fs.read_text("${child.1}/blocked")? == "smoke"
+        assert bridge.cancel_project_work(smoking)
+        assert_rejected(bridge, smoking, .Cancelled)?
+        assert_reaped(child)
+        std.sys.Fs.remove("$root/delay")?
+
+        // Wait for a successful, commit-eligible smoke before cancelling it.
+        std.sys.Fs.write_atomic("$root/replay", "prior suffix")?
+        input.dry_run = false
+        input.commit = true
+        let cancelled = bridge.submit_project_work(input.clone())?
+        wait_for_work_phase(bridge, cancelled, true)?
+        assert bridge.cancel_project_work(cancelled)
+        assert_rejected(bridge, cancelled, .Cancelled)?
+        assert bridge.state().revision == 0 && std.sys.Fs.read_text("$root/scenes/main.json")? == scene
+
+        // Save during staging/build. A successful old result cannot overwrite it.
+        let racing = bridge.submit_project_work(input.clone())?
+        wait_for_work_phase(bridge, racing, false)?
+        std.sys.Fs.write_atomic("$root/scenes/main.json", "$scene  ")?
+        assert bridge.bump_revision() == 1
+        wait_for_work_phase(bridge, racing, true)?
+        assert_rejected(bridge, racing, .Stale)?
+        assert std.sys.Fs.read_text("$root/scenes/main.json")? == "$scene  "
+        assert std.sys.Fs.read_text("$root/replay")? == "prior suffix"
+        assert bridge.state().revision == 1
+        assert !file_exists("$root/runner-relative-marker")
+        assert std.sys.Fs.list(staging.path())?.is_empty()
+        bridge.close()
+    }
+}
+
+// A real child that signals only after entering its build phase. No extra
+// production command variant or mock cancellation path is needed.
+priv const BLOCKED_COMPILER: str = r#"namespace blocked
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    if args[0] == "--version" {
+        std.sys.Stdio.write_out("blood 0.0.28 (#fixture, store vintage #fixture)") catch { _ => return 1 }
+        return 0
+    }
+    std.sys.Fs.write_atomic("../blocked", "ready") catch { _ => return 2 }
+    let short = std.sys.Fs.exists("short") ?? false
+    std.sys.Clock.sleep(std.time.millis(if short { 2000 } else { 30000 }))
+    return 3
+}
+"#
+
+priv fn blocked_fixture(base: str) -> ProjectWorkSnapshot needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, project_build.BuildError, kits.KitError } {
+    let tool = "$base/tool"
+    let root = "$base/game"
+    std.sys.Fs.make_dir_all("$tool/src")?
+    std.sys.Fs.write_atomic("$tool/package.blood", r#"Package { name: "blocked", entry: "blocked.main", caps: [.Env, .Fs, .Clock, .Stdio] }"#)?
+    std.sys.Fs.write_atomic("$tool/src/main.blood", BLOCKED_COMPILER)?
+    let bin = std.path.join(tool, if std.os.windows() { "blocked.exe" } else { "blocked" })
+    let _ = mcp_test_run_bin(tool, "blood", ["--db", "$tool/db", "build", "--dev", ".", "-o", bin.clone()])?
+    std.sys.Fs.make_dir_all("$root/engine/pkg")?
+    std.sys.Fs.make_dir_all("$root/src")?
+    std.sys.Fs.make_dir_all("$root/scenes")?
+    std.sys.Fs.make_dir_all("$base/staging")?
+    std.sys.Fs.write_atomic("$root/package.blood", test_project_package_blood())?
+    std.sys.Fs.write_atomic("$root/src/main.blood", "original")?
+    std.sys.Fs.write_atomic("$root/replay", "suffix")?
+    let manifest = core.GameManifest {
+        name: "proj_test", dimension: "2d", entry_scene: "scenes/main.json", entry_module: core.DEFAULT_ENTRY_MODULE
+        ..core.GameManifest.slice0_defaults()
+    }
+    std.sys.Fs.write_atomic("$root/game.json", std.json.encode(manifest))?
+    std.sys.Fs.write_atomic("$root/scenes/main.json", kits.scene_2d(.TopDown2D)?.encode_pretty())?
+    let input = worker_input(root)?
+    input.toolchain.compiler_path = .Some(bin)
+    input.edits = [ProjectWorkEdit { path: "src/main.blood", content: "candidate" }]
+    input.dry_run = false
+    input.commit = true
+    input
+}
+
+priv fn wait_blocked_child(bridge: LiveMcpBridge, id: u64) -> (u32, str)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { NotFound } {
+    let deadline = std.sys.Clock.now() + 30_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let (pid, stage) = bridge.queue.with_mutex { q =>
+            let .Some(w) = q.worker else { return (0u32, "") }
+            w.state.with_mutex { jobs =>
+                if jobs.active == id { return (jobs.child_pid, jobs.stage.clone()) }
+                (0u32, "")
+            }
+        }
+        if pid != 0 && file_exists("$stage/blocked") {
+            assert (try std.sys.Process.kill(pid.to_u64(), 0)).is_ok()
+            return (pid, stage)
+        }
+        if bridge.poll_completed_work() is .Some(out) {
+            std.sys.Stdio.eprintln("build finished before barrier: ${out.detail}")
+            fail NotFound {}
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fail NotFound {}
+}
+
+priv fn assert_reaped(child: (u32, str)) needs { std.sys.Fs, std.sys.Process } {
+    assert (try std.sys.Process.kill(child.0.to_u64(), 0)) is .Err(e) && e.code == std.os.ESRCH
+    assert (try std.sys.Fs.lstat(child.1)) is .Err(e) && e.kind == .NotFound
+}
+
+priv fn assert_rejected(bridge: LiveMcpBridge, id: u64, reason: ProjectWorkError) needs { std.sys.Clock } fails { NotFound } {
+    let out = await_work(bridge)?
+    assert out.work_id == id && out.error == .Some(reason)
+    assert !out.commit && out.report.is_none() && out.snapshots.is_none() && out.scene_pack.is_empty()
+}
+
+@timeout(ms: 60_000)
+test "[Causal] cancel queued and compiling work, switch workspace, expire and close without leaking children or stages" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-cancel-worker")?
+        defer dir.close_quiet()
+        let base = std.sys.Fs.resolve(dir.path())?
+        let input = blocked_fixture(base)?
+        let bridge = LiveMcpBridge.new()
+        defer bridge.release()
+        bridge.attach_project_worker("$base/staging", 1)?
+        let active = bridge.submit_project_work(input.clone())?
+        let child = wait_blocked_child(bridge, active)?
+        let queued = bridge.submit_project_work(input.clone())?
+        assert (try bridge.submit_project_work(input.clone())) is .Err(.Busy)
+        assert bridge.cancel_project_work(queued)
+        assert_rejected(bridge, queued, .Cancelled)?
+        assert wait_blocked_child(bridge, active)? == child
+        let early = input.clone()
+        early.deadline_ns = std.sys.Clock.now() + 100_000_000
+        let overdue = bridge.submit_project_work(move early)?
+        assert_rejected(bridge, overdue, .Expired)?
+        assert wait_blocked_child(bridge, active)? == child
+        assert bridge.cancel_project_work(active)
+        assert_rejected(bridge, active, .Cancelled)?
+        assert_reaped(child)
+        let switching = bridge.submit_project_work(input.clone())?
+        let switched = wait_blocked_child(bridge, switching)?
+        assert bridge.switch_workspace() == 1
+        assert_rejected(bridge, switching, .Stale)?
+        assert_reaped(switched)
+        assert (try bridge.submit_project_work(input.clone())) is .Err(.Stale)
+        input.workspace_gen = 1
+        input.deadline_ns = std.sys.Clock.now() + 1_500_000_000
+        let expiring = bridge.submit_project_work(input.clone())?
+        let expired = wait_blocked_child(bridge, expiring)?
+        assert_rejected(bridge, expiring, .Expired)?
+        assert_reaped(expired)
+        input.deadline_ns = std.sys.Clock.now() + 60_000_000_000
+        let closing = bridge.submit_project_work(input.clone())?
+        let closed = wait_blocked_child(bridge, closing)?
+        let _ = bridge.submit_project_work(input.clone())?
+        bridge.close()
+        assert_reaped(closed)
+        assert bridge.poll_completed_work().is_none()
+        assert (try bridge.submit_project_work(move input)) is .Err(.BridgeClosed)
+        assert std.sys.Fs.list("$base/staging")?.is_empty()
+        assert bridge.state().revision == 0
+        assert std.sys.Fs.read_text("$base/game/src/main.blood")? == "original"
+        assert std.sys.Fs.read_text("$base/game/replay")? == "suffix"
+    }
+}
+
+priv fn wait_for_work_phase(bridge: LiveMcpBridge, id: u64, ready: bool) needs { std.sys.Clock } fails { NotFound } {
+    let end = std.sys.Clock.now() + 30_000_000_000
+    while std.sys.Clock.now() < end {
+        let reached = bridge.queue.with_mutex { q =>
+            let .Some(w) = q.worker else { return false }
+            w.state.with_mutex { jobs =>
+                if !ready { return jobs.active == id && !jobs.stage.is_empty() }
+                for out in jobs.completed {
+                    if out.work_id == id {
+                        assert out.commit && out.report.is_some() && out.error.is_none()
+                        return true
+                    }
+                }
+                false
+            }
+        }
+        if reached { return }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    fail NotFound {}
+}
+
+test "each independent worker build input misses the verified executable cache" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-worker-identity")?
+        defer dir.close_quiet()
+        let root = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.make_dir_all("$root/engine/pkg/nested/dependency")?
+        std.sys.Fs.make_dir_all("$root/src")?
+        let inputs = ["src/main.blood", "engine/pkg/nested/dependency/lib.blood", "package.lock"]
+        for rel in inputs { std.sys.Fs.write_atomic("$root/$rel", "original")? }
+        let snapshot = worker_input(root)?
+        let build = WorkerBuild {
+            cwd: root.clone(), target: ".", frozen: true, fetch: false, env: []
+            identity: project_build.ExecutableIdentity {
+                digest: "compiler bytes", compiler_version: "0.0.28", compiler_commit: "commit", stdlib_vintage: "vintage"
+                sdk_digest: "sdk", stage_digest: source_digest(root)?, host_abi_version: 1
+                host_target: snapshot.host_target.clone(), mode: .ProjectRunner
+            }
+        }
+        let key = build.identity.clone()
+        key.digest = worker_executable_key(snapshot, build, "/bin/compiler", "lock")
+        let entry = WorkerCache {
+            exe: .Some(key.clone()), bytes: std.bytes.of_str("binary"), digest: project_build.sha256_hex("binary")
+        }
+        assert verified_runner(entry, key)
+        for index in 0..16 {
+            let request = snapshot.clone()
+            let plan = build.clone()
+            let compiler = "/bin/compiler"
+            let lock = "lock"
+            match index {
+                0 | 1 | 2 => {
+                    let file = "$root/${inputs[index]}"
+                    std.sys.Fs.write_atomic(file, "originaL")?
+                    plan.identity.stage_digest = source_digest(root)?
+                    std.sys.Fs.write_atomic(file, "original")?
+                }
+                3 => plan.identity.compiler_version = "0.0.29"
+                4 => plan.identity.compiler_commit = "other"
+                5 => plan.identity.stdlib_vintage = "other"
+                6 => plan.identity.sdk_digest = "new sdk"
+                7 => plan.identity.host_abi_version += 1
+                8 => request.build_flags = ["--release"]
+                9 => plan.identity.host_target = "other"
+                10 => plan.identity.mode = .CaptureRunner
+                11 => plan.identity.digest = "new compiler bytes"
+                12 => compiler = "/other/compiler"
+                13 => request.project_root = "/other/game"
+                14 => request.toolchain.sdk_dir = "/other/sdk"
+                _ => lock = "other"
+            }
+            let candidate = plan.identity.clone()
+            candidate.digest = worker_executable_key(request, plan, compiler, lock)
+            assert candidate.digest != key.digest && !verified_runner(entry, candidate)
+        }
+        entry.bytes[0] = 0
+        assert !verified_runner(entry, key)
+    }
+}
+
+test "[Causal] live worker starts build, run and capture budgets at dequeue" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("myaku-dequeue")?
+        defer tmp.close_quiet()
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Fs.make_dir_all("$root/engine/pkg")?
+        std.sys.write_text("$root/package.blood", test_project_package_blood())?
+        let input = worker_input(root)?
+        input.command_timeout_ns = 1
+        input.queue_deadline_ns = 900_000_000_000
+        let now = input.queue_deadline_ns - 1
+        start_execution(mut input, now)
+        assert input.deadline_ns == now + MIN_PROJECT_BUILD_TIMEOUT_NS + MIN_PROJECT_RUN_TIMEOUT_NS
+        input.capture_frames = true
+        start_execution(mut input, now)
+        assert input.deadline_ns == now + MIN_PROJECT_BUILD_TIMEOUT_NS + MIN_PROJECT_RUN_TIMEOUT_NS + project_build.CAPTURE_TIMEOUT_NS
+        start_execution(mut input, now + 2)
+        assert input.deadline_ns == input.queue_deadline_ns
+    }
+}
+
+test "[Causal] staged input digest binds transitive path packages, data additions and deletions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("myaku-inputs")?
+        defer tmp.close_quiet()
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let root = "$base/game"
+        for dir in ["game", "a", "b", "scratch", "game/assets", "game/.myaku"] {
+            std.sys.Fs.make_dir_all("$base/$dir")?
+        }
+        std.sys.write_text("$root/package.blood", r#"Package { name: "game", deps: [Dep { name: "a", source: .Path { path: "../a" } }] }"#)?
+        std.sys.write_text("$base/a/package.blood", r#"Package { name: "a", deps: [Dep { name: "b", source: .Path { path: "../b" } }] }"#)?
+        std.sys.write_text("$base/b/package.blood", r#"Package { name: "b" }"#)?
+        std.sys.write_text("$base/b/lib.blood", "namespace b")?
+        let stage = stage_worker_inputs(root, "$base/scratch")?
+        let digest = project_input_digest(root)?
+        assert digest == project_input_digest(stage)?
+        std.sys.write_text("$root/.myaku/hidden.blood", "ignored")?
+        assert digest == project_input_digest(root)?
+        std.sys.write_text("$root/assets/extra.bin", "new")?
+        assert digest != project_input_digest(root)?
+        std.sys.Fs.remove("$root/assets/extra.bin")?
+        assert digest == project_input_digest(root)?
+        std.sys.write_text("$base/b/lib.blood", "namespace changed")?
+        assert digest != project_input_digest(root)? && digest == project_input_digest(stage)?
+        std.sys.Fs.remove("$base/b/lib.blood")?
+        assert digest != project_input_digest(root)?
+    }
+}

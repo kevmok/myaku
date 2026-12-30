@@ -1,0 +1,648 @@
+// Project publication and script rollback use guarded per-file replacements backed by a
+// durable undo journal under .myaku/project-commit/pending.json.
+namespace myaku_mcp
+
+priv struct ProjectFileState {
+    stat: Option<std.sys.Stat>
+    bytes: Option<Vec<u8>>
+    digest: str
+}
+
+priv struct ProjectSnapshot {
+    input_digest: str = ""
+    root_id: Option<std.sys.FileId>
+    has_manifest: bool
+    before: Vec<ProjectFileState>
+    journal: ProjectJournal
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct JournalTarget {
+    rel: str
+    abs: str
+    previous_b64: Option<str>
+    previous_digest: str
+    planned_digest: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ProjectJournal {
+    phase: str
+    root: str
+    generation: u64
+    revision: u64
+    targets: Vec<JournalTarget>
+}
+
+priv enum RestoreOutcome {
+    Restored
+    PreservedExternal { detail: str }
+}
+
+priv struct UndoSummary {
+    restored_rels: Vec<str>
+    preserved: Vec<str>
+}
+
+priv fn project_digest(bytes: [u8]) -> str { std.enc.hex_32(std.hash.blake3(bytes)) }
+
+priv fn project_file_state(path: str) -> ProjectFileState needs { std.sys.Fs } fails { ArtifactError } {
+    let stat = guarded_stat(path)?
+    if stat.is_none() { return ProjectFileState { stat, bytes: .None, digest: "" } }
+    let bytes = read_anchored(path, MAX_MODULE_BYTES)?
+    if guarded_stat(path)? != stat { fail .Io { detail: "conflict: $path changed while reading" } }
+    ProjectFileState { stat, digest: project_digest(bytes), bytes: .Some(move bytes) }
+}
+
+priv fn check_project_path(root: str, rel: str, abs: str) needs { std.sys.Fs } fails { ArtifactError } {
+    let path = codemode.JailedPath.parse_project_edit_target(rel) catch { e => fail path_violation(rel, "$e") }
+    refuse_links(root, path.segments())?
+    if walk_within(root, path.segments(), rel)? != abs { fail path_violation(rel, "project path changed") }
+    let _ = codemode.validate_canonical_project_edit(root, abs) catch { e => fail path_violation(rel, "$e") }
+}
+
+priv fn resolve_journal_target_abs(root: str, rel: str) -> str needs { std.sys.Fs } fails { ArtifactError } {
+    let path = codemode.JailedPath.parse_project_edit_target(rel) catch { e => fail path_violation(rel, "$e") }
+    refuse_links(root, path.segments())?
+    let abs = walk_within(root, path.segments(), rel)?
+    let _ = codemode.validate_canonical_project_edit(root, abs) catch { e => fail path_violation(rel, "$e") }
+    abs
+}
+
+priv fn pending_journal_file(root: str) -> str {
+    std.path.join(std.path.join(std.path.join(root, ".myaku"), "project-commit"), "pending.json")
+}
+
+/// Read-only check used by non-mutating and non-apply paths so a torn workspace
+/// is never silently staged, executed, verified, or overwritten. Uses lstat so
+/// symlinks (including dangling ones) are caught without creating any directory.
+priv fn fail_if_pending_journal(root: str) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let path = pending_journal_file(root)
+    match try std.sys.Fs.lstat(path) {
+        .Ok(_) => fail restore_failed("pending project recovery journal at $path; run an authorized myaku.project.apply({dry_run=false, ...}) to recover before running or staging")
+        .Err(e) => {
+            if e.kind == .NotFound { return }
+            fail path_error(artifact_io(e))
+        }
+    }
+}
+
+/// Checks that `proj_root` lies within `ws_root` with zero symlink components along the relative path.
+priv fn check_project_within_workspace(ws_root: str, proj_root: str) needs { std.sys.Fs } fails { ArtifactError } {
+    if proj_root == ws_root { return }
+    if !codemode.validate_realpath_within(ws_root, proj_root) {
+        fail .PathViolation { detail: "project root '$proj_root' escapes workspace '$ws_root'" }
+    }
+    let rel = std.path.relative_in(std.path.host_flavor(), ws_root, proj_root).replace("\\", "/")
+    if rel.is_empty() || rel == "." || rel.starts_with("../") || rel == ".." {
+        fail .PathViolation { detail: "project root '$proj_root' escapes workspace '$ws_root'" }
+    }
+    refuse_links(ws_root, rel.split("/"))?
+}
+
+/// Collects candidate project roots (canonical `workspace_root` plus bounded non-symlink
+/// ancestors of `scene_rels` up to `workspace_root`) using read-only checks only.
+priv fn candidate_roots_for(ws_root: str, scene_rels: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    if ws_root.is_empty() { return roots }
+    let .Ok(ws_canon) = try canonical_root(ws_root) else { return roots }
+    let flavor = std.path.host_flavor()
+    for rel_scene in scene_rels {
+        let target = if std.path.is_abs_in(flavor, rel_scene) {
+            rel_scene.clone()
+        } else {
+            std.path.join_in(flavor, ws_canon, rel_scene)
+        }
+        if (try resolve_workspace_project_raw(ws_canon, target, true)) is .Ok(resolved) {
+            if resolved.manifest.is_some() && !roots.contains(resolved.root_canon) {
+                roots.push(resolved.root_canon.clone())
+            }
+        }
+        // Also walk lexical ancestors below `ws_canon` (lstat-only, bounded) so a torn
+        // nested `game.json` still surfaces its `<nested>/.myaku/project-commit/pending.json`.
+        let norm_target = std.path.normalize_in(flavor, target)
+        let cursor = match try std.path.parent_in(flavor, norm_target) {
+            .Ok(p) => p
+            .Err(_) => continue
+        }
+        let depth: u64 = 0
+        while depth <= author.MAX_PROJECT_ROOT_ANCESTORS && cursor != ws_canon {
+            if !std.path.is_under_in(flavor, cursor, ws_canon) { break }
+            let rel_dir = std.path.relative_in(flavor, ws_canon, cursor).replace("\\", "/")
+            if !rel_dir.is_empty() && rel_dir != "." && (try refuse_links(ws_canon, rel_dir.split("/"))).is_ok() {
+                if (try std.sys.Fs.lstat(cursor)) is .Ok(st_dir) && st_dir.kind == .Dir {
+                    if (try std.sys.Fs.resolve(cursor)) is .Ok(dir_canon) && dir_canon == cursor && !roots.contains(dir_canon) {
+                        roots.push(dir_canon)
+                    }
+                }
+            }
+            match try std.path.parent_in(flavor, cursor) {
+                .Ok(next) => {
+                    if next == cursor { break }
+                    cursor = next
+                    depth += 1
+                }
+                .Err(_) => break
+            }
+        }
+    }
+    if !roots.contains(ws_canon) { roots.push(ws_canon) }
+    roots
+}
+
+/// Returns `true` ONLY when `<root>/.myaku/project-commit/pending.json` is a confirmed
+/// regular file inside real `.myaku` and `project-commit` directories (never confusing
+/// `ENOTDIR` or other inspection failures with journal presence).
+priv fn has_confirmed_pending_journal(root: str) -> bool needs { std.sys.Fs } {
+    let myaku_dir = std.path.join(root, ".myaku")
+    let .Ok(st1) = try std.sys.Fs.lstat(myaku_dir) else { return false }
+    if st1.kind != .Dir { return false }
+    let commit_dir = std.path.join(myaku_dir, "project-commit")
+    let .Ok(st2) = try std.sys.Fs.lstat(commit_dir) else { return false }
+    if st2.kind != .Dir { return false }
+    let ppath = std.path.join(commit_dir, "pending.json")
+    let .Ok(st3) = try std.sys.Fs.lstat(ppath) else { return false }
+    st3.kind == .File
+}
+
+/// Returns `true` when any candidate project root under `ws_root` (bounded non-symlink ancestors
+/// of `scene_opt` plus `ws_root` itself) holds a confirmed pending `.myaku/project-commit/pending.json`
+/// recovery journal. Strictly read-only (lstat only; never creates directories).
+pub fn has_pending_recovery_journal(ws_root: str, scene_opt: Option<str> = .None) -> bool needs { std.sys.Fs } {
+    let scenes: Vec<str> = []
+    if scene_opt is .Some(s) && !s.is_empty() { scenes.push(s.clone()) }
+    for dir in candidate_roots_for(ws_root, scenes) {
+        if has_confirmed_pending_journal(dir) { return true }
+    }
+    false
+}
+
+/// Collects candidate project roots for an active session (`st.source.path`, `st.config.default_scene`,
+/// and `st.config.workspace_root`).
+priv fn session_candidate_roots(st: EngineState) -> Vec<str> needs { std.sys.Fs } {
+    let scene_rels: Vec<str> = []
+    if !st.source.path.is_empty() { scene_rels.push(st.source.path.clone()) }
+    if st.config.default_scene is .Some(scene) { scene_rels.push(scene.clone()) }
+    candidate_roots_for(st.config.workspace_root, scene_rels)
+}
+
+/// Collects read-only pending-journal errors across the active/default nested project roots
+/// and the session workspace root. Uses lstat only and never creates directories or modifies disk.
+priv fn session_pending_journal_errors(st: EngineState) -> Vec<str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    for dir in session_candidate_roots(st) {
+        if (try fail_if_pending_journal(dir)) is .Err(e) {
+            errors.push(e.message.clone())
+        }
+    }
+    errors
+}
+
+priv fn fail_if_session_pending_journal(st: EngineState) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let errors = session_pending_journal_errors(st)
+    if !errors.is_empty() { fail restore_failed(std.text.join(errors, "; ")) }
+}
+
+priv fn snapshot_project(st: EngineState, root: str, files: [StagedProjectFile]) -> ProjectSnapshot
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let ws_root = canonical_root(st.config.workspace_root) catch { e => fail path_error(e) }
+    let proj_root = canonical_root(root) catch { e => fail path_error(e) }
+    if proj_root != root { fail op_error("project_conflict", "project root is not canonical") }
+    check_project_within_workspace(ws_root, proj_root) catch { e => fail path_error(e) }
+    let root_id = real_dir_id(proj_root) catch { e => fail path_error(e) }
+    let has_manifest = (try std.sys.Fs.lstat(std.path.join(proj_root, "game.json"))).is_ok()
+    let before: Vec<ProjectFileState> = []
+    let targets: Vec<JournalTarget> = []
+    for file in files {
+        let rel = file.rel.as_str().to_owned()
+        check_project_path(proj_root, rel, file.abs) catch { e => fail path_error(e) }
+        let state = project_file_state(file.abs) catch { e => fail path_error(e) }
+        for other in targets {
+            if check_disk_collision(file.abs, other.abs) { fail op_error("project_invalid", "colliding edit targets at $rel") }
+        }
+        targets.push(JournalTarget {
+            rel, abs: file.abs.clone(), previous_digest: state.digest.clone()
+            previous_b64: if state.bytes is .Some(raw) { .Some(encode_base64(raw)) } else { .None }
+            planned_digest: project_digest(file.content)
+        })
+        before.push(move state)
+    }
+    let journal = ProjectJournal {
+        phase: "publishing", root: proj_root, generation: st.generation, revision: st.revision, targets
+    }
+    ProjectSnapshot { root_id, has_manifest, before, journal }
+}
+
+priv fn validate_inputs(snap: ProjectSnapshot) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    if snap.input_digest.is_empty() { return }
+    let current = project_input_digest(snap.journal.root) catch { _ => fail op_error("project_conflict", "Project inputs disappeared") }
+    if current != snap.input_digest { fail op_error("project_conflict", "Project inputs changed during verification") }
+}
+
+priv fn revalidate_project(st: EngineState, snap: ProjectSnapshot, files: [StagedProjectFile])
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    validate_inputs(snap)?
+    if st.generation != snap.journal.generation || st.revision != snap.journal.revision {
+        fail op_error("revision_conflict", "project moved from generation ${snap.journal.generation}, revision ${snap.journal.revision} to ${st.generation}, ${st.revision}")
+    }
+    let ws_root = canonical_root(st.config.workspace_root) catch { e => fail path_error(e) }
+    let root = canonical_root(snap.journal.root) catch { e => fail path_error(e) }
+    if root != snap.journal.root {
+        fail op_error("project_conflict", "project root or target set changed during verification")
+    }
+    check_project_within_workspace(ws_root, root) catch { e => fail path_error(e) }
+    let id = real_dir_id(root) catch { e => fail path_error(e) }
+    if id != snap.root_id || files.len() != snap.before.len() {
+        fail op_error("project_conflict", "project root or target set changed during verification")
+    }
+    // Re-verify live project root ownership before publication so a concurrent change
+    // or deletion of an untouched manifest or ancestor cannot silently invalidate the selected root.
+    if snap.has_manifest || (try std.sys.Fs.lstat(std.path.join(root, "game.json"))).is_ok() {
+        let live = resolve_workspace_project_raw(ws_root, root, false) catch {
+            e => fail op_error("project_conflict", "project ownership changed during verification: ${e.code()}: ${e.detail()}")
+        }
+        if live.root_canon != root || !live.entry_status.is_compiled_ready() {
+            fail op_error("project_conflict", "project root ownership changed during verification")
+        }
+    }
+    for i in 0..files.len() {
+        let target = snap.journal.targets[i]
+        check_project_path(root, target.rel, target.abs) catch { e => fail path_error(e) }
+        let current = project_file_state(target.abs) catch { e => fail path_error(e) }
+        let prior = snap.before[i]
+        if files[i].abs != target.abs || project_digest(files[i].content) != target.planned_digest
+            || prior.stat != current.stat || prior.digest != current.digest || prior.bytes != current.bytes {
+            fail op_error("project_conflict", "${target.rel} changed during verification")
+        }
+    }
+}
+
+// Keep the lock and journal in the trusted workspace's private metadata.
+// A shared temporary directory must never be a source of recovery instructions.
+priv fn journal_path(root: str) -> str needs { std.sys.Fs } fails { ArtifactError } {
+    let _ = real_dir_id(root)?
+    let base = make_real_dirs(root, [".myaku"])?
+    let dir = std.path.join(base, "project-commit")
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => if e.kind != .Exists { fail artifact_io(e) } }
+    let _ = real_dir_id(dir)?
+    let stat = std.sys.Fs.lstat(dir) catch { e => fail artifact_io(e) }
+    if stat.mode & 0o077 != 0 { fail .PathViolation { detail: "$dir must be private" } }
+    sync_parent_dir(base)?
+    sync_parent_dir(dir)?
+    std.path.join(dir, "pending.json")
+}
+
+priv fn write_project_journal(path: str, journal: ProjectJournal) needs { std.sys.Fs } fails { ArtifactError } {
+    if guarded_stat(path)?.is_some() { fail .Io { detail: "pending project recovery at $path" } }
+    let _ = real_dir_id(parent_dir(path))?
+    std.sys.Fs.write_durable(path, std.json.encode(journal), .Stable) catch { e => {
+        // Remove any partially persisted file left if the parent directory flush failed.
+        if (try std.sys.Fs.remove(path)) is .Err(rm_err) && rm_err.kind != .NotFound {
+            fail .Io { detail: "write $path failed (${io_detail(e)}); cleanup failed (${io_detail(rm_err)})" }
+        }
+        fail artifact_io(e)
+    } }
+}
+
+priv fn finish_journal(path: str) needs { std.sys.Fs } fails { ArtifactError } {
+    remove_anchored(path)?
+    sync_parent_dir(path)?
+}
+
+/// Idempotent for incomplete recovery. An external edit, including removal of a
+/// previously present file, is preserved as a final outcome without blocking
+/// journal retirement.
+priv fn restore_project_target(path: str, previous: Option<Vec<u8>>, planned_digest: str)
+    -> RestoreOutcome needs { std.sys.Fs } fails { ArtifactError } {
+    let now = project_file_state(path)?
+    if now.bytes == previous { return .Restored }
+    if now.bytes.is_none() || now.digest != planned_digest {
+        return .PreservedExternal { detail: "$path changed externally, preserving the intervening edit" }
+    }
+    let guard = FileGuard { expected: now.stat }
+    match previous {
+        .Some(bytes) => write_anchored(path, bytes, false, .Some(guard))?
+        .None => remove_anchored(path, false, .Some(guard))?
+    }
+    if project_file_state(path)?.bytes != previous {
+        fail .Io { detail: "$path changed during rollback" }
+    }
+    .Restored
+}
+
+priv fn decode_journal_previous(target: JournalTarget) -> Option<Vec<u8>> fails { ArtifactError } {
+    if target.previous_b64 is .Some(encoded) {
+        let raw = std.enc.base64_decode_vec(encoded, .Standard) catch {
+            _ => fail ArtifactError.Io { detail: "invalid recovery bytes" }
+        }
+        if raw.len() > MAX_MODULE_BYTES || project_digest(raw) != target.previous_digest {
+            fail ArtifactError.Io { detail: "invalid prior digest" }
+        }
+        return .Some(move raw)
+    }
+    if !target.previous_digest.is_empty() {
+        fail ArtifactError.Io { detail: "missing recovery bytes" }
+    }
+    .None
+}
+
+priv fn undo_project_commit(journal: ProjectJournal, path: str, count: u64, cause: str, current_root: str)
+    -> UndoSummary needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let restored_rels: Vec<str> = []
+    let preserved: Vec<str> = []
+    let hard_errors: Vec<str> = []
+    let i = count
+    while i > 0 {
+        i -= 1
+        let target = journal.targets[i]
+        let outcome: Result<RestoreOutcome, ArtifactError> = try {
+            let target_abs = resolve_journal_target_abs(current_root, target.rel)?
+            let previous = decode_journal_previous(target)?
+            restore_project_target(target_abs, previous, target.planned_digest)?
+        }
+        match outcome {
+            .Ok(.Restored) => restored_rels.push(target.rel.clone())
+            .Ok(.PreservedExternal { detail }) => preserved.push("${target.rel}: $detail")
+            .Err(e) => hard_errors.push("${target.rel}: ${path_error(e).message}")
+        }
+    }
+    if hard_errors.is_empty() {
+        if (try finish_journal(path)) is .Err(e) {
+            hard_errors.push("retire journal $path: ${path_error(e).message}")
+        }
+    }
+    if hard_errors.is_empty() {
+        return UndoSummary { restored_rels, preserved }
+    }
+    let error = restore_failed("project recovery failed (journal remains at $path): ${std.text.join(hard_errors, "; ")}")
+    error.causal_trace = .Some(codemode.obj([
+        ("cause", text(cause))
+        ("journal", text(path))
+        ("disk", text_list(hard_errors))
+        ("preserved", text_list(preserved))
+    ]).to_json())
+    fail error
+}
+
+priv fn is_conflict_artifact_error(e: ArtifactError) -> bool {
+    match e {
+        .Io { detail } => detail.starts_with("conflict: ")
+        _ => false
+    }
+}
+
+/// Called only for authorized writes, before taking a fresh build snapshot.
+/// Returns the relative paths restored when an interrupted journal was recovered cleanly.
+priv fn recover_interrupted_journal(st: EngineState, root: str) -> Vec<str> needs { std.sys.Fs } fails { codemode.BridgeError } {
+    require_writes(st)?
+    let pending_file = pending_journal_file(root)
+    match try std.sys.Fs.lstat(pending_file) {
+        .Ok(info) => {
+            if info.kind != .File {
+                fail restore_failed("pending project journal at $pending_file is not a regular file")
+            }
+        }
+        .Err(e) => {
+            if e.kind == .NotFound { return [] }
+            fail path_error(artifact_io(e))
+        }
+    }
+    let path = journal_path(root) catch { e => fail path_error(e) }
+    let lock = std.sys.Fs.lock_path(path) catch { e => fail path_error(artifact_io(e)) }
+    defer std.sys.Fs.Lock.release(move lock)
+    let pending = guarded_stat(path) catch { e => fail path_error(e) }
+    if pending.is_none() { return [] }
+    let raw = read_text_file(path, MAX_PROJECT_EDIT_FILES * (MAX_MODULE_BYTES * 2 + 16384)) catch { e => fail path_error(e) }
+    let journal = std.json.decode<ProjectJournal>(raw) catch { _ => fail restore_failed("invalid project journal at $path") }
+    let valid_phase = journal.phase == "publishing" || journal.phase == "rolling_back"
+    if !valid_phase || journal.targets.is_empty() || journal.targets.len() > MAX_PROJECT_EDIT_FILES {
+        fail restore_failed("unexpected project journal at $path")
+    }
+    let resolved_targets: Vec<str> = []
+    for i in 0..journal.targets.len() {
+        let target = journal.targets[i]
+        if target.planned_digest.len() != 64 || target.previous_b64.is_some() != (target.previous_digest.len() == 64) {
+            fail restore_failed("invalid target digest in project journal at $path")
+        }
+        let abs = resolve_journal_target_abs(root, target.rel) catch {
+            e => fail restore_failed("invalid target in project journal at $path: ${path_error(e).message}")
+        }
+        for prev_abs in resolved_targets {
+            if codemode.paths_collide_lexical(abs, prev_abs) {
+                fail restore_failed("duplicate target in project journal at $path")
+            }
+        }
+        resolved_targets.push(move abs)
+    }
+    let summary = undo_project_commit(journal, path, journal.targets.len(), "interrupted project ${journal.phase}", root)?
+    if !summary.preserved.is_empty() {
+        let err = op_error("project_conflict", "recovered interrupted project journal while preserving external edits (journal retired): ${std.text.join(summary.preserved, "; ")}")
+        err.causal_trace = .Some(codemode.obj([
+            ("cause", text("interrupted project ${journal.phase}"))
+            ("restored", text_list(summary.restored_rels))
+            ("preserved", text_list(summary.preserved))
+        ]).to_json())
+        fail err
+    }
+    summary.restored_rels
+}
+
+priv fn publish_project(mut st: EngineState, snap: ProjectSnapshot, files: [StagedProjectFile],
+    before_write: (u64) -> Result<(), ArtifactError>) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    require_writes(st)?
+    let path = journal_path(snap.journal.root) catch { e => fail path_error(e) }
+    let lock = std.sys.Fs.lock_path(path) catch { e => fail path_error(artifact_io(e)) }
+    defer std.sys.Fs.Lock.release(move lock)
+    revalidate_project(st, snap, files)?
+    write_project_journal(path, snap.journal) catch { e => fail path_error(e) }
+    let attempted: u64 = 0
+    let published: Result<(), ArtifactError> = try {
+        for i in 0..files.len() {
+            let target = snap.journal.targets[i]
+            before_write(i + 1)?
+            check_project_path(snap.journal.root, target.rel, target.abs)?
+            ensure_parent(st, target.abs)?
+            // A failure can occur after rename, including a failed directory sync.
+            attempted = i + 1
+            write_anchored(target.abs, files[i].content, false, .Some(FileGuard { expected: snap.before[i].stat }))?
+        }
+        for target in snap.journal.targets {
+            if project_file_state(target.abs)?.digest != target.planned_digest {
+                fail ArtifactError.Io { detail: "conflict: ${target.rel} changed during publication" }
+            }
+        }
+        // Zero is the final commit point. An intervening cancellation must
+        // still roll back the last rename while the undo journal exists.
+        before_write(0)?
+        finish_journal(path)?
+    }
+    if published is .Err(e) {
+        let was_conflict = is_conflict_artifact_error(e)
+        let cause = path_error(e)
+        let summary = undo_project_commit(snap.journal, path, attempted, cause.message, snap.journal.root)?
+        if was_conflict || !summary.preserved.is_empty() {
+            let detail = if summary.preserved.is_empty() {
+                cause.message.clone()
+            } else {
+                "${cause.message}; preserved external edits: ${std.text.join(summary.preserved, "; ")}"
+            }
+            let err = op_error("project_conflict", detail)
+            err.causal_trace = .Some(codemode.obj([
+                ("cause", text(cause.message))
+                ("restored", text_list(summary.restored_rels))
+                ("preserved", text_list(summary.preserved))
+            ]).to_json())
+            fail err
+        }
+        fail cause
+    }
+    for i in 0..files.len() {
+        let target = snap.journal.targets[i]
+        st.writes.push(DiskWrite {
+            seq: st.next_write, path: target.abs.clone(), previous: snap.before[i].bytes.clone()
+            written_hash: std.hash.fnv1a(files[i].content), project_digest: .Some(target.planned_digest.clone())
+            project_root: .Some(snap.journal.root.clone())
+        })
+        st.next_write += 1
+    }
+    st.generation += 1
+    st.revision += 1
+}
+
+/// Durably journals and executes rollback of project writes produced during an enclosing
+/// Lua transaction. Collapses repeated applies to the same target into earliest `previous`
+/// and latest `planned_digest`. If interrupted mid-rollback, `pending.json` (phase
+/// `rolling_back`) stays on disk so a fresh session recovers remaining targets idempotently.
+priv fn rollback_project_writes(
+    st: EngineState, writes: [DiskWrite], before_revert: (u64) -> Result<(), ArtifactError>
+) -> (Vec<str>, Vec<DiskWrite>) needs { std.sys.Fs } {
+    if writes.is_empty() { return ([], []) }
+    let ws_root = canonical_root(st.config.workspace_root) catch { e => {
+        return ([path_error(e).message], writes.to_vec())
+    } }
+    let chosen_root = writes[0].project_root.clone() ?? ws_root.clone()
+    let root = canonical_root(chosen_root) catch { e => {
+        return ([path_error(e).message], writes.to_vec())
+    } }
+    if root != chosen_root {
+        return (["project root moved before rollback"], writes.to_vec())
+    }
+    if (try check_project_within_workspace(ws_root, root)) is .Err(e) {
+        return ([path_error(e).message], writes.to_vec())
+    }
+
+    // Collapse contiguous writes (received in ascending seq order) per target path when
+    // each write's `previous` matches the prior write's `planned_digest`. If an external
+    // edit intervened between two applies (A->B, external E, E->D), never merge across E:
+    // restore back to E, preserve the intervening edit, and report the broken chain.
+    let collapsed_targets: Vec<JournalTarget> = []
+    let collapsed_previous: Vec<Option<Vec<u8>>> = []
+    let collapsed_writes: Vec<DiskWrite> = []
+    let prep_problems: Vec<str> = []
+    let pre_preserved_problems: Vec<str> = []
+    let pre_kept: Vec<DiskWrite> = []
+    for w in writes {
+        let .Some(digest) = w.project_digest else { continue }
+        if !codemode.validate_realpath_within(root, w.path) || root == w.path {
+            prep_problems.push("project root moved before rollback")
+            continue
+        }
+        let rel = w.path[root.len() + 1..].clone()
+        if (try check_project_path(root, rel, w.path)) is .Err(e) {
+            prep_problems.push(path_error(e).message.clone())
+            continue
+        }
+        let prev_digest = if w.previous is .Some(ref_bytes) { project_digest(ref_bytes) } else { "" }
+        let prev_b64: Option<str> = if w.previous is .Some(ref_bytes) { .Some(encode_base64(ref_bytes)) } else { .None }
+        let found_idx: Option<u64> = .None
+        for idx in 0..collapsed_targets.len() {
+            if collapsed_targets[idx].rel == rel {
+                found_idx = .Some(idx)
+                break
+            }
+        }
+        if found_idx is .Some(idx) {
+            let continuous = w.previous.is_some() && prev_digest == collapsed_targets[idx].planned_digest
+            if continuous {
+                collapsed_targets[idx].planned_digest = digest.clone()
+                collapsed_writes[idx].seq = w.seq
+                collapsed_writes[idx].project_digest = .Some(digest.clone())
+            } else {
+                pre_preserved_problems.push("${w.path} changed externally between project applies, preserving the intervening edit")
+                pre_kept.push(collapsed_writes[idx].clone())
+                collapsed_targets[idx] = JournalTarget {
+                    rel, abs: w.path.clone(), previous_b64: prev_b64, previous_digest: prev_digest
+                    planned_digest: digest.clone()
+                }
+                collapsed_previous[idx] = w.previous.clone()
+                collapsed_writes[idx] = w.clone()
+            }
+        } else {
+            collapsed_targets.push(JournalTarget {
+                rel, abs: w.path.clone(), previous_b64: prev_b64, previous_digest: prev_digest
+                planned_digest: digest.clone()
+            })
+            collapsed_previous.push(w.previous.clone())
+            collapsed_writes.push(w.clone())
+        }
+    }
+    if !prep_problems.is_empty() {
+        return (prep_problems, writes.to_vec())
+    }
+    if collapsed_targets.is_empty() { return ([], []) }
+
+    let path = journal_path(root) catch { e => return ([path_error(e).message.clone()], writes.to_vec()) }
+    let lock = std.sys.Fs.lock_path(path) catch { e => return ([path_error(artifact_io(e)).message.clone()], writes.to_vec()) }
+    defer std.sys.Fs.Lock.release(move lock)
+
+    let journal = ProjectJournal {
+        phase: "rolling_back", root: root.clone(), generation: st.generation, revision: st.revision
+        targets: collapsed_targets
+    }
+    if (try write_project_journal(path, journal)) is .Err(e) {
+        return ([path_error(e).message.clone()], writes.to_vec())
+    }
+
+    let preserved_problems: Vec<str> = pre_preserved_problems
+    let hard_errors: Vec<str> = []
+    let kept: Vec<DiskWrite> = pre_kept
+    let step: u64 = 0
+    let i = journal.targets.len()
+    while i > 0 {
+        i -= 1
+        step += 1
+        let target = journal.targets[i]
+        let prev_bytes = collapsed_previous[i].clone()
+        let outcome: Result<RestoreOutcome, ArtifactError> = try {
+            before_revert(step)?
+            let target_abs = resolve_journal_target_abs(root, target.rel)?
+            restore_project_target(target_abs, prev_bytes, target.planned_digest)?
+        }
+        match outcome {
+            .Ok(.Restored) => {}
+            .Ok(.PreservedExternal { detail }) => {
+                preserved_problems.push(detail)
+                kept.push(collapsed_writes[i].clone())
+            }
+            .Err(e) => {
+                hard_errors.push("${target.rel}: ${path_error(e).message}")
+                for r in 0..=i { kept.push(collapsed_writes[r].clone()) }
+                // Stop reverting further files on a hard error so the journal remains intact for recovery.
+                break
+            }
+        }
+    }
+
+    if hard_errors.is_empty() {
+        if (try finish_journal(path)) is .Err(e) {
+            hard_errors.push("retire rollback journal $path: ${path_error(e).message}")
+        }
+    }
+
+    let all_problems: Vec<str> = []
+    for p in preserved_problems { all_problems.push(p.clone()) }
+    for h in hard_errors { all_problems.push("$h (journal remains at $path)") }
+    (all_problems, kept)
+}

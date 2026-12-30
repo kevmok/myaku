@@ -5,13 +5,17 @@
 #   3. install.sh                        (SHA-256 verified macOS one-line installer)
 #   4. SHA256SUMS.txt                    (Checksums for release archives)
 set -euo pipefail
-export PATH="$HOME/.blood/bin:$PATH"
+command -v blood >/dev/null 2>&1 || export PATH="$PATH:$HOME/.blood/bin"
 export LC_ALL=C
 
-usage() { echo "usage: tools/package_dist.sh [--version 0.3.3] [--out DIR] [--verify]"; }
+usage() { echo "usage: tools/package_dist.sh [--version X.Y.Z] [--out DIR] [--verify]"; }
 die() { echo "package_dist: $*" >&2; exit 1; }
 
-version="0.3.3"
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+manifest_version=$(sed -n 's/^pub const ENGINE_VERSION: str = "\([^"]*\)".*/\1/p' "$root/pkg/core/manifest.blood")
+[[ -n "$manifest_version" ]] || die "cannot read ENGINE_VERSION from pkg/core/manifest.blood"
+
+version="$manifest_version"
 out=""
 verify=false
 while (($#)); do
@@ -31,8 +35,8 @@ while (($#)); do
         *) usage >&2; exit 2 ;;
     esac
 done
+[[ "$version" == "$manifest_version" ]] || die "--version '$version' disagrees with pkg/core/manifest.blood ENGINE_VERSION '$manifest_version'"
 
-root=$(cd "$(dirname "$0")/.." && pwd -P)
 out=${out:-"$root/dist/release-v$version"}
 mkdir -p "$out"
 out=$(cd "$out" && pwd -P)
@@ -45,38 +49,23 @@ cd "$root"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/myaku-dist.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
-sdl="libSDL3.0.dylib"
-link="@executable_path/$sdl"
+source "$root/tools/sdl3_macos.sh"
+use_pinned_sdl
 
-echo "Building portable release myaku (apps/lab) and myaku-studio (apps/studio)..."
+echo "Building portable release myaku (apps/lab), myaku-studio (apps/studio), myaku-player (apps/player), build_sdk, and shipping_audit..."
 mkdir -p "$scratch/bin"
 myaku_bin="$scratch/bin/myaku"
 studio_bin="$scratch/bin/myaku-studio"
 kit_player="$scratch/bin/myaku-player"
-blood build --release apps/lab -o "$myaku_bin"
-blood build --release apps/studio -o "$studio_bin"
-blood build --release apps/player -o "$kit_player"
+build_sdk_bin="$scratch/bin/build_sdk"
+shipping_audit_bin="$scratch/bin/shipping_audit"
+blood build --frozen --release apps/lab -o "$myaku_bin"
+blood build --frozen --release apps/studio -o "$studio_bin"
+blood build --frozen --release apps/player -o "$kit_player"
+blood build --frozen --release tools/build_sdk -o "$build_sdk_bin"
+blood build --frozen --release tools/shipping_audit -o "$shipping_audit_bin"
 
-original=$(otool -L "$myaku_bin" | awk '/\/libSDL3[.]0[.]dylib / {print $1}')
-[[ "$original" == /* && -f "$original" ]] || die "cannot locate linked SDL3 ($original)"
-cp "$original" "$scratch/bin/$sdl"
-chmod u+w "$scratch/bin/$sdl"
-install_name_tool -id "$link" "$scratch/bin/$sdl"
-for binary in "$myaku_bin" "$studio_bin" "$kit_player"; do
-    install_name_tool -change "$original" "$link" "$binary"
-done
-for binary in "$scratch/bin/$sdl" "$myaku_bin" "$studio_bin" "$kit_player"; do
-    codesign --force --sign - "$binary"
-    codesign --verify --strict "$binary"
-done
-
-for binary in "$myaku_bin" "$studio_bin" "$kit_player"; do
-    otool -L "$binary" | tail -n +2 > "$scratch/links"
-    grep -Fq "$link " "$scratch/links" || die "missing bundled SDL3 link in $binary"
-    if grep -E '/opt/homebrew|/usr/local' "$scratch/links"; then
-        die "nonportable Homebrew/usr-local dependency in $binary"
-    fi
-done
+bundle_sdl_and_sign "$myaku_bin" "$studio_bin" "$kit_player"
 
 ver_out=$("$myaku_bin" --version)
 [[ "$ver_out" == "myaku $version" ]] || die "expected 'myaku $version', got '$ver_out'"
@@ -170,26 +159,33 @@ STARTER_AGENTS
 tar_stage="$scratch/tarball/myaku"
 mkdir -p "$tar_stage/bin" "$tar_stage/skills/myaku-game"
 cp -p "$myaku_bin" "$studio_bin" "$kit_player" "$scratch/bin/$sdl" "$tar_stage/bin/"
-# Use the generator's dependency closure, including its exact Blood package lock.
-"$myaku_bin" new sdk_sample --template toy2d --out "$scratch/sdk-sample" >/dev/null
-mv "$scratch/sdk-sample/engine" "$tar_stage/sdk"
-mkdir -p "$tar_stage/sdk/starters"
-cp "$scratch/sdk-sample/package.lock" "$tar_stage/sdk/starters/playable.lock"
-cp -R "$scratch/sdk-sample/assets" "$tar_stage/sdk/assets"
+# Export the content-addressed shipping runtime+host SDK closure directly from the
+# reviewed isolation policy (zero pkg/author, zero tests, zero Studio shaders) and audit it.
+"$build_sdk_bin" --root "$root" --out "$tar_stage/sdk" --version "$version"
+"$shipping_audit_bin" --sdk "$tar_stage/sdk"
 cp -R "$starter" "$tar_stage/starter"
 cp "$root/skills/myaku-game/SKILL.md" "$tar_stage/skills/myaku-game/SKILL.md"
 cp "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$tar_stage/"
-cat > "$tar_stage/README.txt" <<README
-Myaku v$version (macOS Apple Silicon)
-
+printf 'Myaku v%s (macOS Apple Silicon)\n\n' "$version" > "$tar_stage/README.txt"
+cat >> "$tar_stage/README.txt" <<'README'
 Keep bin/myaku, bin/myaku-player, bin/myaku-studio and bin/libSDL3.0.dylib together.
-Keep the sdk directory next to bin to create playable projects.
+Keep the immutable sdks/ (or sdk/) closure and starter/ directory next to bin to create
+and build pinned playable projects (`myaku.toolchain.json`).
 
 Quickstart:
   ./bin/myaku doctor
+  ./bin/myaku new first --template 2d
+  ./bin/myaku sdk fetch first
+  ./bin/myaku play first --headless --json
+  ./bin/myaku play first --frames 3
+  ./bin/myaku play first
+  ./bin/myaku package first --out first-release --verify
+  ./bin/myaku new second --template 3d
+  ./bin/myaku play second --headless --json
+  ./bin/myaku play second --frames 3
   ./bin/myaku new lantern --template topdown2d
-  ./bin/myaku play lantern
   ./bin/myaku play lantern --headless
+  ./bin/myaku play lantern --headless --json
   (cd lantern && ../bin/myaku studio)
   (cd starter && ../bin/myaku worlds crossing --style anime-cel)
   ./bin/myaku --version
@@ -198,6 +194,10 @@ Quickstart:
   ./bin/myaku-studio --scene ./starter/scenes/cozy_iso3d.json
   ./bin/myaku-studio --mode workbench --model ./starter/assets/models/hero_explorer.glb
   ./bin/myaku mcp --print-client-config claude --allow-writes
+
+Install the pinned Blood compiler on PATH for compiled projects. The fetch
+step can be skipped when the locked dependencies are already cached.
+Change STEP_SCORE in first/src/main.blood to 2 and replay to see a faster bounce.
 
 Full guide: https://github.com/kevmok/myaku
 README
@@ -291,8 +291,32 @@ rm -f "$out/$mcpb_name"
 # Artifact 3 & 4: install.sh + SHA256SUMS.txt
 # ---------------------------------------------------------------------------
 # The downloadable installer must default to its own release, including when
-# testing an unpublished build. Leave the checkout's public download pin alone.
-sed -E "s/v[0-9]+\\.[0-9]+\\.[0-9]+/v$version/g" "$root/install.sh" > "$out/install.sh"
+# testing an unpublished build. Replace only the exact release version fields.
+python3 - "$root/install.sh" "$out/install.sh" "$version" <<'PYEOF'
+import pathlib, sys
+src, dst, ver = sys.argv[1:]
+lines = pathlib.Path(src).read_text().splitlines(keepends=True)
+out_lines = []
+replaced_default = 0
+replaced_curl = 0
+replaced_env_comment = 0
+for line in lines:
+    if line.startswith('VERSION="${MYAKU_VERSION:-v'):
+        out_lines.append(f'VERSION="${{MYAKU_VERSION:-v{ver}}}"\n')
+        replaced_default += 1
+    elif line.startswith("#   curl -fsSL https://github.com/kevmok/myaku/releases/download/v"):
+        out_lines.append(f"#   curl -fsSL https://github.com/kevmok/myaku/releases/download/v{ver}/install.sh | sh\n")
+        replaced_curl += 1
+    elif line.startswith("#   MYAKU_VERSION     Release tag to install,"):
+        out_lines.append(f"#   MYAKU_VERSION     Release tag to install, e.g. v{ver} (default: v{ver})\n")
+        replaced_env_comment += 1
+    else:
+        out_lines.append(line)
+assert replaced_default == 1, f"expected 1 VERSION default in install.sh, replaced {replaced_default}"
+assert replaced_curl == 1, f"expected 1 curl example in install.sh, replaced {replaced_curl}"
+assert replaced_env_comment == 1, f"expected 1 MYAKU_VERSION comment in install.sh, replaced {replaced_env_comment}"
+pathlib.Path(dst).write_text("".join(out_lines))
+PYEOF
 chmod +x "$out/install.sh"
 (
     cd "$out"
@@ -309,7 +333,23 @@ if $verify; then
     [[ "$("$test_home/bin/myaku-studio" --version)" == "myaku-studio $version" ]] || die "installed myaku-studio --version mismatch"
     "$test_home/bin/myaku-studio" --help >/dev/null || die "installed myaku-studio --help failed"
 
-    # Exercise the installed SDK without access to a source checkout.
+    # 1a. Verify the installed immutable SDK slot, current.json pointer, and shipping_audit --sdk.
+    [[ -f "$test_home/sdks/current.json" && ! -L "$test_home/sdks/current.json" ]] || die "missing installed sdks/current.json"
+    installed_sdk_dir=$(python3 - "$test_home" "$version" <<'PYEOF'
+import json, pathlib, sys
+home, ver = pathlib.Path(sys.argv[1]), sys.argv[2]
+cur = json.loads((home / "sdks" / "current.json").read_text())
+assert cur["schema_version"] == 1 and cur["sdk_version"] == ver, cur
+slot = home / "sdks" / cur["slot"]
+assert slot.is_dir() and not slot.is_symlink(), slot
+m = json.loads((slot / "sdk-manifest.json").read_text())
+assert m["engine_version"] == ver and m["sdk_digest"] == cur["sdk_digest"], (cur, m)
+print(slot)
+PYEOF
+    )
+    "$shipping_audit_bin" --sdk "$installed_sdk_dir"
+
+    # Exercise the installed immutable SDK without access to a source checkout.
     mkdir -p "$scratch/games"
     # The subshell must stop on the first error. Putting it on the left of
     # || would disable errexit throughout the entire sequence.
@@ -319,17 +359,270 @@ if $verify; then
         cli="$test_home/bin/myaku"
         cd "$scratch/games"
         "$cli" metrics audit
+        verify_installed_live() {
+            local game="$1" log="$scratch/$1-inst-live.log"
+            env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
+                MYAKU_HOME="$test_home" "$cli" play "$game" --frames 3 > "$log" 2>&1
+            grep -Eq '^myaku-player: presented=[1-3] \(frames=3\); exiting cleanly$' "$log"
+        }
         for kit in toy2d arcade2d topdown2d platformer2d cozy3d sandbox3d character3d; do
-            "$cli" new "$kit" --template "$kit"
-            "$cli" play "$kit" --headless | tee "$scratch/$kit-headless.log"
-            (cd "$kit" && blood run game) | tee "$scratch/$kit-source.log"
-            hash=$(sed -n 's/.*state_hash=\([0-9][0-9]*\)$/\1/p' "$scratch/$kit-headless.log")
-            [[ -n "$hash" ]] || die "no replay hash for $kit"
-            grep -q " hash=$hash$" "$scratch/$kit-source.log" || die "$kit source and installed replay differ"
-            "$cli" play "$kit" --frames 2
-            (cd "$kit" && "$cli" studio --hidden --auto-exit-frames 3 --screenshot-out "$scratch/$kit.png")
+            env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR \
+                MYAKU_HOME="$test_home" "$cli" new "$kit" --template "$kit"
+            test -f "$kit/myaku.toolchain.json"
+            test -f "$kit/package.lock"
+            test ! -e "$kit/engine"
+            test ! -e "$kit/workspace.blood"
+            env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
+                MYAKU_HOME="$test_home" "$cli" play "$kit" --headless --json > "$scratch/$kit-cli.json"
+            env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
+                MYAKU_HOME="$test_home" "$cli" play "$kit" --headless > "$scratch/$kit-headless.log"
+            python3 - "$kit" "$scratch/$kit-cli.json" "$scratch/$kit-headless.log" "$root/tests/compat/v033/untouched_cli_digests.json" "$version" "$kit/myaku.toolchain.json" <<'PYEOF'
+import json, re, sys
+kit, cli_path, human_path, ref_path, ver, pin_path = sys.argv[1:]
+cli = json.load(open(cli_path))
+ref = json.load(open(ref_path))[kit]["play"]
+pin = json.load(open(pin_path))
+assert pin["schema_version"] == 1 and pin["sdk_version"] == ver, pin
+for field in (
+    "project_name", "dimension", "scenario", "kind", "passed", "ticks",
+    "first_win_tick", "first_loss_tick", "paused_ticks", "menu_opened",
+    "state_hash", "events_count", "matched_events", "event_names",
+    "checkpoint_tick", "checkpoint_matched",
+):
+    assert field in cli, f"{kit} missing required report field {field}"
+assert cli["passed"] is True and cli["checkpoint_matched"] is True, cli
+for field in (
+    "project_name", "scenario", "passed", "ticks", "first_win_tick",
+    "first_loss_tick", "paused_ticks", "menu_opened", "state_hash",
+    "events_count", "matched_events", "event_names", "checkpoint_tick",
+    "checkpoint_matched",
+):
+    assert cli[field] == ref[field], f"{kit} installed pinned SDK diverged on {field}: got {cli[field]!r}, expected {ref[field]!r}"
+human = open(human_path).read()
+assert re.search(rf'(?:^|\s)state_hash={ref["state_hash"]}(?:\s|$)', human), (
+    f"{kit} human output missing exact token state_hash={ref['state_hash']}: {human!r}"
+)
+PYEOF
+            verify_installed_live "$kit"
+            (cd "$kit" && MYAKU_HOME="$test_home" "$cli" studio --hidden --auto-exit-frames 3 --screenshot-out "$scratch/$kit.png")
             test -s "$scratch/$kit.png"
         done
+
+        # Verify minimal 2d/3d templates emit pinned SDK projects without checkout paths,
+        # carry pinned instructions and run through the installed headless and interactive hosts.
+        cold_home="$scratch/cold-home"
+        cold_pkg_cache="$scratch/cold-pkg-cache"
+        mkdir -p "$cold_home" "$cold_pkg_cache"
+        for tmpl in 2d 3d; do
+            env -u MYAKU_SDK_DIR MYAKU_HOME="$test_home" "$cli" new "min_$tmpl" --template "$tmpl"
+            test -f "min_$tmpl/myaku.toolchain.json"
+            test -f "min_$tmpl/package.lock"
+            test -s "min_$tmpl/assets.manifest.json"
+            if grep -Fq "../myaku" "min_$tmpl/package.blood"; then die "min_$tmpl/package.blood leaked ../myaku"; fi
+            grep -Fq "myaku sdk run" "min_$tmpl/AGENTS.md" || die "min_$tmpl/AGENTS.md missing pinned instructions"
+            env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
+                MYAKU_HOME="$test_home" "$cli" play "min_$tmpl" --headless --json > "$scratch/min_$tmpl-cli.json"
+            grep -Fq '"passed":true' "$scratch/min_$tmpl-cli.json"
+            grep -Fq '"checkpoint_verified":true' "$scratch/min_$tmpl-cli.json"
+            verify_installed_live "min_$tmpl"
+        done
+
+        # A declared asset can sort ahead of smoke without being a runnable checkpoint.
+        cp min_2d/scenarios/{smoke,boss}.json
+        python3 - min_2d/assets.manifest.json <<'PYEOF'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+graph = json.loads(path.read_text())
+graph["entries"].append({"path": "scenarios/boss.json", "kind": "scenario", "required": True})
+graph["entries"].sort(key=lambda e: e["path"])
+path.write_text(json.dumps(graph))
+PYEOF
+        for game in min_2d toy2d; do
+            env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
+                MYAKU_HOME="$test_home" "$cli" package "$game" --out "$scratch/$game-release" --verify --json > "$scratch/$game-package.json"
+            python3 - "$scratch/$game-package.json" <<'PYEOF'
+import json, sys
+receipt = json.load(open(sys.argv[1]))
+assert receipt["verified"] and receipt["scenario"] == "play", receipt
+PYEOF
+        done
+
+        # Empty HOME cannot resolve a workspace pin via the user's default toolchain.
+        compiler_version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["compiler_version"])' "$installed_sdk_dir/sdk-manifest.json")
+        cold_path="$HOME/.blood/toolchains/v$compiler_version:$PATH"
+        cold_cli() {
+            env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
+                HOME="$cold_home" PATH="$cold_path" BLOOD_TOOLCHAIN=local BLOOD_PKG_CACHE="$cold_pkg_cache" MYAKU_HOME="$test_home" "$cli" "$@"
+        }
+        if cold_cli play toy2d --headless --json > "$scratch/cold-cache-toy2d.log" 2>&1; then
+            die "pinned play succeeded with an empty package cache"
+        fi
+        grep -Fq "myaku sdk fetch" "$scratch/cold-cache-toy2d.log"
+
+        # Seed only the local Git mirror, leaving all extracted packages absent.
+        # A cache restored without Git metadata can still exercise fetch from its verified packages.
+        warm_cache=${BLOOD_PKG_CACHE:-$HOME/.cache/blood/v1/pkgs}
+        if [[ -d "$warm_cache/git" ]]; then
+            mkdir -p "$cold_pkg_cache/git"
+            cp -R "$warm_cache/git/." "$cold_pkg_cache/git/"
+        else
+            cp -R "$warm_cache/." "$cold_pkg_cache/"
+        fi
+        cold_cli sdk fetch toy2d > "$scratch/cold-fetch.log"
+        grep -Fq "sdk fetch ok" "$scratch/cold-fetch.log"
+        # Offline play can extract from a mirror itself. Remove it before checking recovery.
+        if [[ -d "$cold_pkg_cache/git" ]]; then mv "$cold_pkg_cache/git" "$scratch/fetch-mirror"; fi
+        python3 - "$installed_sdk_dir/sdk.lock" "$cold_pkg_cache" <<'PYEOF'
+import pathlib, re, sys
+lock, cache = map(pathlib.Path, sys.argv[1:])
+hashes = re.findall(r'hash:\s*"blake3:([0-9a-f]{64})"', lock.read_text())
+assert hashes and all((cache / digest / "package.blood").is_file() for digest in hashes), "incomplete SDK fetch"
+PYEOF
+        cold_cli play toy2d --headless --json > "$scratch/cold-recovered.json"
+        cmp "$scratch/toy2d-cli.json" "$scratch/cold-recovered.json"
+
+        # Astra M6 / Opus M9: pinned kit --capture works via private non-shipping dev runner.
+        env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
+            MYAKU_HOME="$test_home" "$cli" play toy2d --capture "$scratch/toy2d-pinned-cap" --stride 30 > "$scratch/toy2d-pinned-cap.log"
+        grep -Fq "frames=" "$scratch/toy2d-pinned-cap.log"
+        test -n "$(find "$scratch/toy2d-pinned-cap" -name '*.png' | head -n 1)"
+
+        # Opus B1 / Astra M3: unpacked portable tarball (bin/, sdk/, starter/ — no install.sh!) with empty HOME.
+        portable_dir="$scratch/portable-unpack"
+        mkdir -p "$portable_dir"
+        tar -xzf "$out/$tar_name" -C "$portable_dir"
+        portable_cli="$portable_dir/myaku/bin/myaku"
+        env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u MYAKU_HOME -u BLOOD_DB \
+            HOME="$cold_home" "$portable_cli" new toy2d --template toy2d --out "$scratch/games/portable_toy"
+        env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u MYAKU_HOME -u BLOOD_DB \
+            HOME="$cold_home" PATH="$cold_path" BLOOD_TOOLCHAIN=local BLOOD_PKG_CACHE="$warm_cache" \
+            "$portable_cli" play "$scratch/games/portable_toy" --headless --json > "$scratch/portable-toy.json"
+        cmp "$scratch/toy2d-cli.json" "$scratch/portable-toy.json"
+        (cd "$scratch/games/portable_toy" && env -u MYAKU_HOME -u MYAKU_SDK_DIR HOME="$cold_home" \
+            "$portable_cli" studio --hidden --auto-exit-frames 3 --screenshot-out "$scratch/portable-toy.png")
+        test -s "$scratch/portable-toy.png"
+
+        # Wave 5 Final: two side-by-side immutable SDKs (0.3.3-prev + current), older pin outranks newer default,
+        # relocation to path with spaces + non-ASCII, offline rebuild twice from fresh stages, preserved v1 vendored project,
+        # and causal tamper/missing-notice/switch-pin controls.
+        prev_sdk_export="$scratch/sdk-0.3.3-prev"
+        "$build_sdk_bin" --root "$root" --out "$prev_sdk_export" --version "0.3.3-prev"
+        (cd "$root" && "$shipping_audit_bin" --sdk "$prev_sdk_export")
+        prev_slot_name=$(python3 - "$prev_sdk_export/sdk-manifest.json" <<'PYEOF'
+import json, sys
+m = json.load(open(sys.argv[1]))
+print(f'{m["engine_version"]}-{m["sdk_digest"][:12]}')
+PYEOF
+        )
+        prev_sdk_slot="$test_home/sdks/$prev_slot_name"
+        cp -R "$prev_sdk_export" "$prev_sdk_slot"
+        MYAKU_HOME="$test_home" "$cli" new prev_toy --template toy2d --sdk "$prev_sdk_slot"
+        reloc_parent="$scratch/games/Myaku 游戏"
+        reloc_proj="$reloc_parent/space dir"
+        mkdir -p "$reloc_parent"
+        mv "$scratch/games/prev_toy" "$reloc_proj"
+        # Rebuild offline twice from separate fresh stages after wiping local build cache.
+        rm -rf "$reloc_proj/.myaku"
+        env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
+            MYAKU_HOME="$test_home" "$cli" play "$reloc_proj" --headless --json > "$scratch/reloc-run1.json"
+        rm -rf "$reloc_proj/.myaku"
+        env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
+            MYAKU_HOME="$test_home" "$cli" play "$reloc_proj" --headless --json > "$scratch/reloc-run2.json"
+        cmp "$scratch/reloc-run1.json" "$scratch/reloc-run2.json"
+        # Causal 1: corrupt 1 byte in older SDK -> fail closed with digest_mismatch (zero fallback to newer current.json).
+        cp "$prev_sdk_slot/pkg/core/ids.blood" "$scratch/core-ids.orig"
+        printf 'X' >> "$prev_sdk_slot/pkg/core/ids.blood"
+        set +e
+        MYAKU_HOME="$test_home" "$cli" play "$reloc_proj" --headless --json > "$scratch/corrupt-sdk.log" 2>&1
+        corrupt_rc=$?
+        set -e
+        test "$corrupt_rc" -ne 0
+        grep -Fq "digest_mismatch" "$scratch/corrupt-sdk.log"
+        mv "$scratch/core-ids.orig" "$prev_sdk_slot/pkg/core/ids.blood"
+        # Causal 2: remove THIRD_PARTY_NOTICES.md -> fail closed with missing_notice.
+        mv "$prev_sdk_slot/THIRD_PARTY_NOTICES.md" "$scratch/notices.orig"
+        set +e
+        MYAKU_HOME="$test_home" "$cli" play "$reloc_proj" --headless --json > "$scratch/missing-notice.log" 2>&1
+        notice_rc=$?
+        set -e
+        test "$notice_rc" -ne 0
+        grep -Fq "missing_notice" "$scratch/missing-notice.log"
+        mv "$scratch/notices.orig" "$prev_sdk_slot/THIRD_PARTY_NOTICES.md"
+        # Opus M5: package_release.sh --project refuses a pinned project when its pinned SDK is absent.
+        set +e
+        env -u MYAKU_HOME -u MYAKU_SDK_DIR HOME="$cold_home" \
+            BLOOD_PKG_CACHE="${BLOOD_PKG_CACHE:-$HOME/.cache/blood/v1/pkgs}" \
+            bash "$root/tools/package_release.sh" --lab-bin "$myaku_bin" --project "$reloc_proj" --out "$scratch/pkg-pin-fail" > "$scratch/pkg-pin-fail.log" 2>&1
+        pkg_pin_fail_rc=$?
+        set -e
+        test "$pkg_pin_fail_rc" -ne 0
+        grep -Fq "pin_not_found" "$scratch/pkg-pin-fail.log"
+        # Causal 3: switch pin to current version via `myaku sdk pin` -> succeeds while prior SDK remains untouched.
+        python3 - "$prev_sdk_slot" "$scratch/prev-before.sha" <<'PYEOF'
+import hashlib, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+rows = []
+for p in sorted(root.rglob("*")):
+    if p.is_file():
+        rows.append(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(root).as_posix()}")
+pathlib.Path(sys.argv[2]).write_text("\n".join(rows) + "\n")
+PYEOF
+        MYAKU_HOME="$test_home" "$cli" sdk pin "$reloc_proj" --sdk "$installed_sdk_dir"
+        env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
+            MYAKU_HOME="$test_home" "$cli" play "$reloc_proj" --headless --json > "$scratch/switched-run.json"
+        cmp "$scratch/reloc-run1.json" "$scratch/switched-run.json"
+        python3 - "$prev_sdk_slot" "$scratch/prev-before.sha" <<'PYEOF'
+import hashlib, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+rows = []
+for p in sorted(root.rglob("*")):
+    if p.is_file():
+        rows.append(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(root).as_posix()}")
+actual = "\n".join(rows) + "\n"
+assert actual == pathlib.Path(sys.argv[2]).read_text(), "prior immutable SDK mutated on pin switch"
+PYEOF
+
+        # Preserved legacy v1 vendored project (engine/pkg + workspace.blood, no myaku.toolchain.json).
+        vendored_proj="$scratch/games/vendored_toy2d"
+        (cd "$root" && "$myaku_bin" new vendored_toy2d --template toy2d --engine-path "$root" --out "$vendored_proj")
+        test -d "$vendored_proj/engine/pkg"
+        test ! -e "$vendored_proj/myaku.toolchain.json"
+        (
+            cd "$vendored_proj"
+            unset LIBRARY_PATH DYLD_LIBRARY_PATH LD_LIBRARY_PATH MYAKU_SDL3_CACHE
+            export BLOOD_DB="$scratch/db-vendored"
+            blood pkg fetch
+            blood check --frozen
+            blood lint --frozen
+            blood build --frozen . -o "$scratch/vendored_toy2d.exe"
+            "$scratch/vendored_toy2d.exe" --scenario play --json > "$scratch/vendored-built.json"
+        )
+        env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
+            MYAKU_HOME="$test_home" "$cli" play "$vendored_proj" --headless --json > "$scratch/vendored-cli.json"
+        python3 - "$scratch/vendored-built.json" "$scratch/vendored-cli.json" <<'PYEOF'
+import json, sys
+a, b = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
+assert a["state_hash"] == b["state_hash"] and b["passed"] is True and b["checkpoint_matched"] is True, (a, b)
+PYEOF
+
+        # Checkout compiled live play (2D + 3D) with the verified pinned SDK must present >= 1 frame.
+        for kit in toy2d cozy3d; do
+            (cd "$root" && MYAKU_HOME="$test_home" "$myaku_bin" play "$scratch/games/$kit" --frames 3) > "$scratch/$kit-checkout-live.log" 2>&1
+            grep -Eq '^myaku-player: presented=[1-3] \(frames=3\); exiting cleanly$' "$scratch/$kit-checkout-live.log"
+        done
+        # Installed CLI compiler-free prebuilt play (valid prebuilt kit without compiled entry, blood absent from PATH).
+        prebuilt_proj="$scratch/games/prebuilt_toy2d"
+        cp -R "$scratch/games/toy2d" "$prebuilt_proj"
+        rm -rf "$prebuilt_proj/src" "$prebuilt_proj/package.blood" "$prebuilt_proj/workspace.blood" "$prebuilt_proj/package.lock" "$prebuilt_proj/myaku.toolchain.json" "$prebuilt_proj/engine"
+        python3 - "$prebuilt_proj/game.json" <<'PYEOF'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+m = json.loads(p.read_text())
+m["entry_module"] = ""
+p.write_text(json.dumps(m, indent=2) + "\n")
+PYEOF
+        (cd "$scratch/games" && env PATH="/usr/bin:/bin" "$cli" play "$prebuilt_proj" --frames 3) > "$scratch/installed-prebuilt-live.log" 2>&1
+        grep -Eq '^myaku-player: presented=[1-3] \(frames=3\); exiting cleanly$' "$scratch/installed-prebuilt-live.log"
         cd topdown2d
         "$cli" plugins new torch scenes/main.json lantern
         "$cli" plugins lock torch
@@ -375,17 +668,17 @@ PYEOF
     [[ "$("$scratch/symlink_bin/myaku" --version)" == "myaku $version" ]] || die "symlinked myaku failed"
     [[ "$("$scratch/symlink_bin/myaku-studio" --version)" == "myaku-studio $version" ]] || die "symlinked myaku-studio failed"
 
-    # 2b. Verify `myaku-player --version` and foreign-CWD auto-.mpak discovery.
+    # 2b. Verify `myaku-player --version`, compiler-free prebuilt play, and foreign-CWD auto-.mpak discovery.
     player_dir="$scratch/player_release"
-    bash "$root/tools/package_release.sh" --out "$player_dir"
+    bash "$root/tools/package_release.sh" --lab-bin "$myaku_bin" --out "$player_dir"
     player_ver_out=$("$player_dir/myaku-player" --version)
     [[ "$player_ver_out" == "myaku-player $version" ]] || die "expected 'myaku-player $version', got '$player_ver_out'"
     foreign_cwd="$scratch/foreign_player_cwd"
     mkdir -p "$foreign_cwd"
-    (cd "$foreign_cwd" && "$player_dir/myaku-player" --frames 3) 2>&1 | tee "$scratch/player_auto.log"
+    (cd "$foreign_cwd" && env PATH="/usr/bin:/bin" "$player_dir/myaku-player" --frames 3) 2>&1 | tee "$scratch/player_auto.log"
     grep -Eq '^myaku-player: presented=[1-3] \(frames=3\); exiting cleanly$' "$scratch/player_auto.log" ||
         die "myaku-player foreign-CWD auto-.mpak 2D presentation failed"
-    (cd "$foreign_cwd" && "$player_dir/myaku-player" --sandbox3d --frames 3) 2>&1 | tee "$scratch/player_auto3d.log"
+    (cd "$foreign_cwd" && env PATH="/usr/bin:/bin" "$player_dir/myaku-player" --sandbox3d --frames 3) 2>&1 | tee "$scratch/player_auto3d.log"
     grep -Eq '^myaku-player: presented=[1-3] \(frames=3\); exiting cleanly$' "$scratch/player_auto3d.log" ||
         die "myaku-player foreign-CWD auto-.mpak 3D presentation failed"
     # Confirm auto-discovery actually opens and verifies the sibling assets.mpak (tampered copy exits 3).
@@ -484,9 +777,14 @@ assert r1["result"]["serverInfo"]["version"] == version, r1
 tool_names = [t["name"] for t in r2["result"]["tools"]]
 assert tool_names == ["search", "describe", "execute"], tool_names
 search_hits = json.loads(search_res["result"]["content"][0]["text"])
-assert search_hits["total_ops"] == 93 and len(search_hits["matches"]) == 10, search_hits
+assert search_hits["total_ops"] == 116 and len(search_hits["matches"]) == 10, search_hits
 hits = json.loads(catalog_res["result"]["contents"][0]["text"])
-assert hits["total_ops"] == len({op["path"] for op in hits["matches"]}) == 93, hits["total_ops"]
+paths = {op["path"] for op in hits["matches"]}
+namespaces = {op["ns"] for op in hits["matches"]}
+assert len(hits["matches"]) == len(paths) == hits["total_ops"] == 116, (
+    len(hits["matches"]), len(paths), hits["total_ops"]
+)
+assert len(namespaces) == 23, sorted(namespaces)
 result = execution["result"]
 assert not result.get("isError", False), result
 body = json.loads(result["content"][0]["text"])

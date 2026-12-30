@@ -35,6 +35,10 @@ pub struct EngineOptions {
     pub reload_candidate: Option<std.sys.Command> = .None
     /// Where a dry run copies the workspace to. It must lie outside the workspace.
     pub staging_dir: str = "/tmp"
+    /// Additional immutable SDK store roots searched when resolving `myaku.toolchain.json`.
+    pub sdk_store_roots: Vec<str> = []
+    /// Optional default verified SDK directory (used only when matching a project pin).
+    pub default_sdk_dir: Option<str> = .None
     /// Permit native project builds and runs on a server with workspace writes disabled.
     pub allow_project_exec: bool = false
     /// Opt-in server-owned VFX document write authority (separate from global `allow_writes`).
@@ -87,6 +91,7 @@ priv struct RunHistory {
 }
 
 priv struct SceneSource {
+    creator: Option<core.GameManifest> = .None
     path: str = ""
     prefab_paths: Vec<str> = []
     file_hash: u64 = 0
@@ -123,6 +128,9 @@ priv struct DiskWrite {
     path: str
     previous: Option<Vec<u8>>
     written_hash: u64
+    project_digest: Option<str> = .None
+    /// Canonical project root owning a `project.apply` write (may be nested inside `workspace_root`).
+    project_root: Option<str> = .None
 }
 
 priv struct PieBranch {
@@ -151,6 +159,7 @@ pub struct EngineState {
     priv next_checkpoint: u64 = 1
     priv writes: Vec<DiskWrite> = []
     priv next_write: u64 = 1
+    priv human_saves: u64 = 0
     priv generation: u64 = 0
     /// Exclusively created, outside the workspace. Cache lifetime is independent of rollback.
     priv project_cache: str = ""
@@ -181,7 +190,11 @@ pub struct EngineState {
 }
 
 /// A handle to one engine session. Clone it with `share` and end each with `close`.
-pub linear struct EngineSession { priv state: std.sync.Shared<std.sync.Mutex<EngineState>> }
+pub linear struct EngineSession {
+    priv state: std.sync.Shared<std.sync.Mutex<EngineState>>
+    priv remote: bool = false
+    priv cooperative: bool = false
+}
 
 pub fn EngineSession.new(config: ServerConfig) -> EngineSession {
     EngineSession.with_options(config, EngineOptions {})
@@ -195,18 +208,50 @@ pub fn EngineSession.with_options(config: ServerConfig, options: EngineOptions) 
     EngineSession { state: std.sync.Shared.new_mutex(move state) }
 }
 
-pub fn EngineSession.share(s: EngineSession) -> EngineSession { EngineSession { state: s.state.share() } }
+pub fn EngineSession.share(s: EngineSession) -> EngineSession { EngineSession { state: s.state.share(), remote: s.remote, cooperative: s.cooperative } }
+
+/// The simulation and local editor retain their own handle. Remote handles
+/// enforce the same grants even for an invocation outside the Lua runner.
+pub fn EngineSession.for_mcp(s: EngineSession, cooperative: bool = false) -> EngineSession {
+    EngineSession { state: s.state.share(), remote: true, cooperative: cooperative || s.cooperative }
+}
+
+priv fn host_policy(config: ServerConfig, exec: bool) -> codemode.CatalogPolicy {
+    strict_catalog_policy(config, PolicyViewOptions {
+        allow_project_exec: exec, allow_plugins: !config.plugins.operations().is_empty()
+    })
+}
+
+pub fn EngineSession.catalog_policy(s: EngineSession) -> codemode.CatalogPolicy {
+    s.state.with_mutex { st => host_policy(st.config, st.options.allow_project_exec) }
+}
+
+priv fn check_host_op(session: EngineSession, st: EngineState, op: str) fails { codemode.BridgeError } {
+    if !session.remote { return }
+    let policy = host_policy(st.config, st.options.allow_project_exec)
+    for spec in st.ops {
+        if spec.path != op { continue }
+        if codemode.policy_denial_reason(policy, spec) is .Some(e) {
+            fail hinted_error(e.code, e.message, e.hint)
+        }
+        if session.cooperative && codemode.is_project_op(op) {
+            fail op_error("mixed_project_script", "Use one standalone project operation per live execute request.")
+        }
+        return
+    }
+    fail op_error("op_denied", "Operation is outside the host catalog")
+}
 
 /// Releases a handle without filesystem access. Hosts running compiled projects should
 /// release the last handle with `close_with_cleanup` to remove the private build cache.
 pub fn EngineSession.close(move s: EngineSession) {
-    let EngineSession { state } = move s
+    let EngineSession { state, .. } = move s
     std.sync.Shared.release_mutex(move state)
 }
 
 /// Keep the cache available to other live handles. Only the final release may remove it.
 pub fn EngineSession.close_with_cleanup(move s: EngineSession) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let EngineSession { state } = move s
+    let EngineSession { state, .. } = move s
     let cache = ""
     state.release_mutex_with { move st => cache = st.project_cache }
     if !cache.is_empty() { std.sys.Fs.remove_tree(cache)? }
@@ -487,7 +532,7 @@ priv struct Placed {
     awake: bool = false
 }
 
-priv fn placed_3d(sb: lab.Sandbox3D, r: author.ResolvedEntity3D) -> Placed {
+priv fn placed_3d(sb: lab.Sandbox3D, r: content.ResolvedEntity3D) -> Placed {
     match sb.body_of(r.id) {
         .Some(b) => Placed {
             position: b.pose.position, rotation: b.pose.rotation, velocity: b.velocity, spin: b.angular_velocity
@@ -499,7 +544,7 @@ priv fn placed_3d(sb: lab.Sandbox3D, r: author.ResolvedEntity3D) -> Placed {
 
 priv fn turn_about_z(angle: f32) -> math.Quat { math.Quat { z: std.f32.sin(angle * 0.5), w: std.f32.cos(angle * 0.5) } }
 
-priv fn placed_2d(sb: lab.Sandbox2D, e: author.EntityDef2D) -> Placed {
+priv fn placed_2d(sb: lab.Sandbox2D, e: content.EntityDef2D) -> Placed {
     match sb.body_of(e.id) {
         .Some(b) => Placed {
             position: math.Vec3.new(b.pose.x, b.pose.y, 0.0), rotation: turn_about_z(b.pose.angle)
@@ -690,55 +735,116 @@ priv fn read_text_file(path: str, max: u64) -> str needs { std.sys.Fs } fails { 
 /// Only a 3D scene has gravity along z.
 priv fn looks_3d(json: str) -> bool { json.contains("\"gravity_z\"") }
 
+priv fn is_creator_project(root: str, dimension: str) -> bool needs { std.sys.Fs } {
+    match try project_build.detect_project_contract(root, dimension) {
+        .Ok(.Creator2D { .. }) | .Ok(.Creator3D { .. }) => true
+        _ => false
+    }
+}
+
 priv fn load_scene_file(root: str, raw_path: str, seed: u64) -> LoadedScene needs { std.sys.Fs } fails { codemode.BridgeError } {
     let (rel, abs) = canonicalize_within_root(root, raw_path) catch { e => fail path_error(e) }
     if rel.extension() != .Some("json") { fail op_error("invalid_path", "${quoted(raw_path)} is not a .json scene") }
+    let root_canon = canonical_root(root) catch { e => fail path_error(e) }
+    for dir in candidate_roots_for(root_canon, [rel.as_str().to_owned()]) {
+        fail_if_pending_journal(dir)?
+    }
+    let lexical_abs = std.path.join_in(std.path.host_flavor(), root_canon, rel.as_str().to_owned())
+    let resolved = resolve_scene_for_load(root_canon, lexical_abs, abs)?
     let json = read_text_file(abs, MAX_SCENE_BYTES) catch { e => fail path_error(e) }
     let path = rel.as_str().to_owned()
+    if resolved.manifest is .Some(game) && game.has_entry_module()
+        && std.path.join(resolved.root_canon, game.entry_scene) == abs && is_creator_project(resolved.root_canon, game.dimension) {
+        let _ = std.json.Doc.parse(json) catch { _ => fail op_error("scene_invalid", "Invalid creator scene JSON") }
+        return LoadedScene { world: World {}, source: SceneSource {
+            path, file_hash: std.hash.fnv1a(json), creator: .Some(game.clone())
+        } }
+    }
     if !looks_3d(json) {
-        let scene = author.Scene2D.parse(json) catch { e => fail op_error("scene_invalid", "$path: ${author_detail(e)}") }
+        let scene = content.Scene2D.parse(json) catch { e => fail op_error("scene_invalid", "$path: ${author_detail(author.from_content_error(e))}") }
         let sb = lab.Sandbox2D.from_scene(move scene, seed, true) catch { e => fail op_error("scene_invalid", "$path: ${sandbox_detail(e)}") }
         return LoadedScene { world: World { flat: [move sb] }, source: SceneSource { path, file_hash: std.hash.fnv1a(json) } }
     }
     let base = surface.Registry.default_catalog()
-    let scene = author.Scene3D.decode(json) catch { e => fail op_error("scene_invalid", "$path: ${author_detail(e)}") }
-    let effective = scene.effective_surfaces(base) catch { e => fail op_error("scene_invalid", "$path: ${author_detail(e)}") }
-    let (prefabs, prefab_paths) = load_prefabs(root, path, effective)?
-    let auto_framed = author.ensure_frame1_defaults(mut scene, json, prefabs, base) catch { e => fail op_error("scene_invalid", author_detail(e)) }
-    scene.validate(prefabs, base) catch { e => fail op_error("scene_invalid", "$path: ${author_detail(e)}") }
+    let scene = content.Scene3D.decode(json) catch { e => fail op_error("scene_invalid", "$path: ${author_detail(author.from_content_error(e))}") }
+    let effective = scene.effective_surfaces(base) catch { e => fail op_error("scene_invalid", "$path: ${author_detail(author.from_content_error(e))}") }
+    let (prefabs, prefab_paths) = load_prefabs(root_canon, resolved, effective)?
+    let auto_framed = content.ensure_frame1_defaults(mut scene, json, prefabs, base) catch { e => fail op_error("scene_invalid", author_detail(author.from_content_error(e))) }
+    scene.validate(prefabs, base) catch { e => fail op_error("scene_invalid", "$path: ${author_detail(author.from_content_error(e))}") }
     let sb = lab.Sandbox3D.from_scene(move scene, move prefabs, move base, seed, true) catch {
         e => fail op_error("scene_invalid", "$path: ${sandbox_detail(e)}")
     }
     LoadedScene { auto_framed, world: World { solid: [move sb] }, source: SceneSource { path, prefab_paths, file_hash: std.hash.fnv1a(json) } }
 }
 
-/// Every prefab in the `prefabs/` directory beside the scene's own, or the workspace's.
-priv fn load_prefabs(root: str, scene_path: str, surfaces: surface.Registry) -> (author.PrefabLibrary, Vec<str>) needs { std.sys.Fs } fails { codemode.BridgeError } {
-    let project = std.path.parent(std.path.parent(scene_path) ?? "") ?? ""
-    let dir = if project.is_empty() || project == "." { "prefabs" } else { std.path.join(project, "prefabs") }
-    let (_, abs) = canonicalize_within_root(root, dir) catch { e => fail path_error(e) }
-    let names: Vec<str> = if file_exists(abs) {
-        let entries = std.sys.Fs.list(abs) catch { e => fail op_error("scene_invalid", io_detail(e)) }
-        [e.name.clone() for e in entries if e.name.ends_with(".json")]
-    } else { [] }
-    if names.is_empty() && dir != "prefabs" {
-        dir = "prefabs"
-        let (_, shared) = canonicalize_within_root(root, dir) catch { e => fail path_error(e) }
-        if !file_exists(shared) { return (author.PrefabLibrary.new(), []) }
-        let entries = std.sys.Fs.list(shared) catch { e => fail op_error("scene_invalid", io_detail(e)) }
-        names = [e.name.clone() for e in entries if e.name.ends_with(".json")]
+/// Lists `.json` prefab files inside `<root_canon>/<dir>`, refusing any symlink directory
+/// or symlink prefab component along the path.
+priv fn list_prefab_dir_checked(root_canon: str, dir: str) -> Vec<str> needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let segs = dir.split("/")
+    refuse_links(root_canon, segs) catch { e => fail path_error(e) }
+    let (_, abs) = canonicalize_within_root(root_canon, dir) catch { e => fail path_error(e) }
+    let st = std.sys.Fs.lstat(abs) catch {
+        e => {
+            if e.kind == .NotFound { return [] }
+            fail path_error(artifact_io(e))
+        }
     }
-    if names.is_empty() { return (author.PrefabLibrary.new(), []) }
+    if st.kind == .Symlink { fail path_error(path_violation(dir, "$abs is a link, and prefabs may not be read through one")) }
+    if st.kind != .Dir { fail op_error("invalid_path", "$dir is not a directory") }
+    let entries = std.sys.Fs.list(abs) catch { e => fail op_error("scene_invalid", io_detail(e)) }
+    let names: Vec<str> = []
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        let file_segs: Vec<str> = []
+        for s in segs { file_segs.push(s.clone()) }
+        file_segs.push(e.name.clone())
+        refuse_links(root_canon, file_segs) catch { err => fail path_error(err) }
+        names.push(e.name.clone())
+    }
+    names
+}
+
+/// Loads 3D prefabs consistently with CLI `load_prefabs`:
+/// - Declared projects (`resolved.manifest.is_some()`): strictly `<resolved.root_canon>/prefabs/`
+///   only (never crossing the declared project boundary into outer workspace prefabs).
+/// - Authorized loose scenes (`resolved.manifest.is_none()`): first sibling `prefabs/` beside
+///   the scene directory (when contained within `root_canon`), then workspace `prefabs/`.
+priv fn load_prefabs(root_canon: str, resolved: author.ResolvedProjectRoot, surfaces: surface.Registry) -> (content.PrefabLibrary, Vec<str>) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let flavor = std.path.host_flavor()
+    let dir = ""
+    let names: Vec<str> = []
+    if resolved.manifest.is_some() {
+        let rel = std.path.relative_in(flavor, root_canon, resolved.root_canon).replace("\\", "/")
+        dir = if rel.is_empty() || rel == "." { "prefabs" } else { "$rel/prefabs" }
+        names = list_prefab_dir_checked(root_canon, dir)?
+    } else {
+        if (try std.path.parent_in(flavor, resolved.root_canon)) is .Ok(par)
+            && !par.is_empty()
+            && (par == root_canon || std.path.is_under_in(flavor, par, root_canon)) {
+            let par_rel = std.path.relative_in(flavor, root_canon, par).replace("\\", "/")
+            let sibling_dir = if par_rel.is_empty() || par_rel == "." { "prefabs" } else { "$par_rel/prefabs" }
+            let sibling_names = list_prefab_dir_checked(root_canon, sibling_dir)?
+            if !sibling_names.is_empty() {
+                dir = sibling_dir
+                names = sibling_names
+            }
+        }
+        if names.is_empty() {
+            dir = "prefabs"
+            names = list_prefab_dir_checked(root_canon, dir)?
+        }
+    }
+    if names.is_empty() { return (content.PrefabLibrary.new(), []) }
     names.sort()
     let texts: Vec<str> = []
     let paths: Vec<str> = []
     for name in names {
         let rel = "$dir/$name"
-        let (_, file) = canonicalize_within_root(root, rel) catch { e => fail path_error(e) }
+        let (_, file) = canonicalize_within_root(root_canon, rel) catch { e => fail path_error(e) }
         texts.push(read_text_file(file, MAX_SCENE_BYTES) catch { e => fail path_error(e) })
         paths.push(rel)
     }
-    let library = author.PrefabLibrary.parse(texts, surfaces) catch { e => fail op_error("scene_invalid", "$dir: ${author_detail(e)}") }
+    let library = content.PrefabLibrary.parse(texts, surfaces) catch { e => fail op_error("scene_invalid", "$dir: ${author_detail(author.from_content_error(e))}") }
     (library, paths)
 }
 
@@ -770,7 +876,7 @@ priv fn install_scene(mut st: EngineState, move loaded: LoadedScene) {
         st.entity_revs.insert(id.clone(), st.revision)
     }
     st.history = RunHistory {}
-    st.note = if auto_framed { author.FRAME1_NOTE } else { "loaded ${st.source.path}" }
+    st.note = if auto_framed { content.FRAME1_NOTE } else { "loaded ${st.source.path}" }
     drop_stale_selection(mut st)
 }
 
@@ -796,6 +902,11 @@ priv fn require_world(st: EngineState) fails { codemode.BridgeError } {
 
 // myaku.scene
 
+priv fn scene_info(st: EngineState) -> (str, str, i64) {
+    if st.source.creator is .Some(game) { return (game.name.clone(), game.dimension.clone(), game.tick_rate.to_i64()) }
+    (st.world.scene_name(), st.world.dimension(), st.world.tick_rate().to_i64())
+}
+
 priv fn scene_load(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
     let path = arg_str(args, 0, "path", "invalid_path")?
     let loaded = load_scene_file(st.config.workspace_root, path, st.seed)?
@@ -803,13 +914,14 @@ priv fn scene_load(mut st: EngineState, args: codemode.CodeValue) -> codemode.Br
     st.default_tried = true
     install_scene(mut st, move loaded)
     let hash = sim_hash(st)
+    let (name, dimension, rate) = scene_info(st)
     let fields: Vec<(str, codemode.CodeValue)> = [
-        ("path", text(st.source.path)), ("name", text(st.world.scene_name())), ("dimension", text(st.world.dimension()))
-        ("tick_rate", .Int(st.world.tick_rate().to_i64())), ("tick", codemode.unsigned_value(0))
+        ("path", text(st.source.path)), ("name", text(name)), ("dimension", text(dimension))
+        ("tick_rate", .Int(rate)), ("tick", codemode.unsigned_value(0))
         ("entity_count", .Int(st.world.entity_names().len().to_i64()))
         ("revision", codemode.unsigned_value(st.revision)), ("state_hash", hash_string(hash)), ("hash", hash_string(hash))
     ]
-    if auto_framed { fields.push(("note", text(author.FRAME1_NOTE))) }
+    if auto_framed { fields.push(("note", text(content.FRAME1_NOTE))) }
     codemode.BridgeReply {
         value: codemode.obj(move fields)
         mutated: true
@@ -903,7 +1015,7 @@ priv fn scene_inspect(st: EngineState, args: codemode.CodeValue) -> codemode.Bri
     let fields: Vec<codemode.CodeValue> = []
     for sb in st.world.solid {
         let .Some(r) = sb.resolved_of(id) else { continue }
-        for field in author.EXPLAIN_FIELDS {
+        for field in content.EXPLAIN_FIELDS {
             let x = sb.session.explain(id, field) catch { e => fail op_error("engine_error", author_detail(e)) }
             fields.push(field_row(field, text(x.value), x.provenance_label(), x.prefab_default))
         }
@@ -981,7 +1093,7 @@ priv fn patch_tuning(mut t: SolverTuning, field: str, v: codemode.CodeValue) -> 
     true
 }
 
-priv fn patch_global_3d(mut s: author.Scene3D, field: str, v: codemode.CodeValue) -> bool fails { codemode.BridgeError } {
+priv fn patch_global_3d(mut s: content.Scene3D, field: str, v: codemode.CodeValue) -> bool fails { codemode.BridgeError } {
     if field == "tick_rate" {
         s.tick_rate = value_u32(field, v, 1, 1000)?
         return true
@@ -1008,7 +1120,7 @@ priv fn patch_global_3d(mut s: author.Scene3D, field: str, v: codemode.CodeValue
     true
 }
 
-priv fn patch_global_2d(mut s: author.Scene2D, field: str, v: codemode.CodeValue) -> bool fails { codemode.BridgeError } {
+priv fn patch_global_2d(mut s: content.Scene2D, field: str, v: codemode.CodeValue) -> bool fails { codemode.BridgeError } {
     match field {
         "tick_rate" => s.tick_rate = value_u32(field, v, 1, 1000)?
         "gravity_x" => s.gravity_x = value_f32(field, v, "invalid_patch")?
@@ -1076,8 +1188,8 @@ priv fn sync_joints_2d(mut sb: lab.Sandbox2D) {
 }
 
 /// Makes `next` the authored scene and carries what changed into the running world.
-priv fn adopt_scene_3d(mut sb: lab.Sandbox3D, next: author.Scene3D, code: str) fails { codemode.BridgeError } {
-    next.validate(sb.session.prefabs, surface.Registry.default_catalog()) catch { e => fail op_error(code, author_detail(e)) }
+priv fn adopt_scene_3d(mut sb: lab.Sandbox3D, next: content.Scene3D, code: str) fails { codemode.BridgeError } {
+    next.validate(sb.session.prefabs, surface.Registry.default_catalog()) catch { e => fail op_error(code, author_detail(author.from_content_error(e))) }
     let old = sb.session.authored.clone()
     sb.session.authored = next.clone()
     sb.session.revision += 1
@@ -1097,7 +1209,7 @@ priv fn adopt_scene_3d(mut sb: lab.Sandbox3D, next: author.Scene3D, code: str) f
     }
 }
 
-priv fn adopt_scene_2d(mut sb: lab.Sandbox2D, next: author.Scene2D, code: str) fails { codemode.BridgeError } {
+priv fn adopt_scene_2d(mut sb: lab.Sandbox2D, next: content.Scene2D, code: str) fails { codemode.BridgeError } {
     let old = sb.session.authored.clone()
     let base = sb.session.revision
     let _ = sb.session.replace_checked(base, next.clone(), "patch scene", false) catch { e => fail op_error(code, author_detail(e)) }
@@ -1150,7 +1262,7 @@ priv fn unsupported_field(field: str, supported: str) -> codemode.BridgeError {
     }
 }
 
-priv fn patch_springs_3d(mut s: author.Scene3D, id: str, fields: [(str, codemode.CodeValue)]) fails { codemode.BridgeError } {
+priv fn patch_springs_3d(mut s: content.Scene3D, id: str, fields: [(str, codemode.CodeValue)]) fails { codemode.BridgeError } {
     let touched = false
     for sp in mut s.springs {
         if !spring_selected(id, [sp.id.clone(), sp.entity_a.clone(), sp.entity_b.clone()]) { continue }
@@ -1167,7 +1279,7 @@ priv fn patch_springs_3d(mut s: author.Scene3D, id: str, fields: [(str, codemode
     if !touched && !fields.is_empty() { fail invalid_patch("no spring is attached to ${quoted(id)}, so ${fields[0].0} has nothing to change") }
 }
 
-priv fn patch_springs_2d(mut s: author.Scene2D, id: str, fields: [(str, codemode.CodeValue)]) fails { codemode.BridgeError } {
+priv fn patch_springs_2d(mut s: content.Scene2D, id: str, fields: [(str, codemode.CodeValue)]) fails { codemode.BridgeError } {
     let touched = false
     for sp in mut s.springs {
         if !spring_selected(id, [sp.id.clone(), sp.entity_a.clone(), sp.entity_b.clone()]) { continue }
@@ -1268,7 +1380,7 @@ priv fn patch_fields_2d(mut sb: lab.Sandbox2D, mut tuning: SolverTuning, id: str
     if next.springs != sb.session.authored.springs {
         if !receipt.applied { return adopt_scene_2d(mut sb, next, "invalid_patch")? }
         // Keep the same undo entry for the spring and the body it is attached to.
-        next.validate() catch { e => fail invalid_patch(author_detail(e)) }
+        next.validate() catch { e => fail invalid_patch(author_detail(author.from_content_error(e))) }
         sb.session.authored.springs = move next.springs
         sync_joints_2d(mut sb)
     }
@@ -1285,7 +1397,7 @@ priv fn read_rgb(opts: codemode.CodeValue, key: str, code: str) -> Option<[f32; 
     .Some(rgb)
 }
 
-priv fn light_scene(scene: author.Scene3D, opts: codemode.CodeValue) -> author.Scene3D fails { codemode.BridgeError } {
+priv fn light_scene(scene: content.Scene3D, opts: codemode.CodeValue) -> content.Scene3D fails { codemode.BridgeError } {
     let code = "invalid_light"
     let next = scene.clone()
     let id = opt_str(opts, "id", code)? ?? "sun"
@@ -1316,7 +1428,7 @@ priv fn light_scene(scene: author.Scene3D, opts: codemode.CodeValue) -> author.S
         next.sun_dir_z = d.z
     }
     if color is .Some(c) {
-        let look = next.presentation ?? author.Presentation3D {}
+        let look = next.presentation ?? content.Presentation3D {}
         look.sun_color = .Some(c)
         next.presentation = .Some(look)
     }
@@ -1324,11 +1436,11 @@ priv fn light_scene(scene: author.Scene3D, opts: codemode.CodeValue) -> author.S
     next
 }
 
-priv fn presentation_scene(scene: author.Scene3D, opts: codemode.CodeValue) -> author.Scene3D fails { codemode.BridgeError } {
+priv fn presentation_scene(scene: content.Scene3D, opts: codemode.CodeValue) -> content.Scene3D fails { codemode.BridgeError } {
     let code = "invalid_presentation"
     if object_pairs(opts).is_empty() { fail op_error(code, "pass at least one of ${std.text.join([k.clone() for k in PRESENTATION_KEYS], ", ")}") }
     let next = scene.clone()
-    let look = next.presentation ?? author.Presentation3D {}
+    let look = next.presentation ?? content.Presentation3D {}
     look.tone_map = opt_str(opts, "tone_map", code)? ?? look.tone_map
     look.outlines = opt_bool(opts, "outlines", look.outlines, code)?
     look.pcss = opt_bool(opts, "pcss", look.pcss, code)?
@@ -1495,7 +1607,7 @@ priv fn scene_spawn(mut st: EngineState, args: codemode.CodeValue) -> codemode.B
     let y = opt_f32(opts, "y", 0.0, "invalid_patch")?
     let z = opt_f32(opts, "z", 0.0, "invalid_patch")?
     let yaw_deg = opt_f32(opts, "yaw_deg", 0.0, "invalid_patch")?
-    let (qx, qy, qz, qw) = author.quat_from_yaw_deg(yaw_deg)
+    let (qx, qy, qz, qw) = content.quat_from_yaw_deg(yaw_deg)
     for key in ["qx", "qy", "qz", "qw"] {
         if !is_missing(opts, key) && !is_missing(opts, "yaw_deg") { fail invalid_patch("use yaw_deg or quaternion fields") }
     }
@@ -1520,7 +1632,7 @@ priv fn scene_spawn(mut st: EngineState, args: codemode.CodeValue) -> codemode.B
     }
     let place_on = opt_str(opts, "place_on", "invalid_patch")?
 
-    let inst = author.EntityInstance3D {
+    let inst = content.EntityInstance3D {
         id: id.clone(), prefab, x, y, z, qx, qy, qz, qw, kind, shape
         surface_id, half_x, half_y, half_z, radius, mass, scale_x, scale_y, scale_z
     }
@@ -1772,9 +1884,9 @@ priv fn scene_apply(mut st: EngineState, args: codemode.CodeValue) -> codemode.B
     }
 }
 
-priv fn live_entity(sb: lab.Sandbox3D, move r: author.ResolvedEntity3D) -> author.ResolvedEntity3D {
+priv fn live_entity(sb: lab.Sandbox3D, move r: content.ResolvedEntity3D) -> content.ResolvedEntity3D {
     let p = placed_3d(sb, r)
-    author.ResolvedEntity3D {
+    content.ResolvedEntity3D {
         x: p.position.x, y: p.position.y, z: p.position.z
         qx: p.rotation.x, qy: p.rotation.y, qz: p.rotation.z, qw: p.rotation.w, ..r
     }
@@ -1790,12 +1902,12 @@ priv fn scene_frame_camera(mut st: EngineState, args: codemode.CodeValue) -> cod
     let base = st.revision
     let sb = st.world.solid[0]
     let next = sb.session.authored.clone()
-    let selected: Vec<author.ResolvedEntity3D> = []
+    let selected: Vec<content.ResolvedEntity3D> = []
     for id in ids {
         let .Some(r) = sb.resolved_of(id) else { fail unknown_entity(st, id) }
         selected.push(live_entity(sb, move r))
     }
-    author.frame_camera_3d(mut next, selected, sb.camera.viewport_w / sb.camera.viewport_h) catch { e => fail invalid_patch(author_detail(e)) }
+    content.frame_camera_3d(mut next, selected, sb.camera.viewport_w / sb.camera.viewport_h) catch { e => fail invalid_patch(author_detail(author.from_content_error(e))) }
     let changed = next != sb.session.authored || sb.camera_mode != .Orbit || st.view.scene_camera.is_some()
     if changed {
         adopt_scene_3d(mut st.world.solid[0], next, "invalid_patch")?
@@ -2011,7 +2123,7 @@ priv fn scene_checks(w: World) -> Vec<core.EvidenceCheck> {
         let rules = try s.validate(sb.session.prefabs, base)
         checks.push(match rules {
             .Ok(_) => structural(true, "schema", "${s.entities.len()} entities, ${s.springs.len()} springs, ${s.ball_sockets.len()} ball sockets and ${s.lights.len()} lights are valid")
-            .Err(e) => structural(false, "schema", author_detail(e))
+            .Err(e) => structural(false, "schema", author_detail(author.from_content_error(e)))
         })
         let built = try lab.validate_scene_physics_3d(s, sb.session.prefabs, sb.session.surfaces)
         checks.push(match built {
@@ -2024,7 +2136,7 @@ priv fn scene_checks(w: World) -> Vec<core.EvidenceCheck> {
         let rules = try s.validate()
         checks.push(match rules {
             .Ok(_) => structural(true, "schema", "${s.entities.len()} entities and ${s.springs.len()} springs are valid")
-            .Err(e) => structural(false, "schema", author_detail(e))
+            .Err(e) => structural(false, "schema", author_detail(author.from_content_error(e)))
         })
         let built = try lab.Sandbox2D.from_scene(s.clone(), 1, false)
         checks.push(match built {
@@ -2091,19 +2203,48 @@ priv fn revert_write(st: EngineState, w: DiskWrite) needs { std.sys.Fs } fails {
     }
 }
 
-/// Undoes writes made since `mark`, newest first, and returns what could not be undone. A file someone
-/// else has changed since is left alone, and does not keep the other files from being put back.
+priv fn flush_project_rollback_run(st: EngineState, mut project_rev: Vec<DiskWrite>, mut problems: Vec<str>, mut kept: Vec<DiskWrite>) needs { std.sys.Fs } {
+    if project_rev.is_empty() { return }
+    let project_asc: Vec<DiskWrite> = []
+    let k = project_rev.len()
+    while k > 0 {
+        k -= 1
+        project_asc.push(project_rev[k].clone())
+    }
+    project_rev.clear()
+    let (proj_problems, proj_kept) = rollback_project_writes(st, project_asc, { _ => .Ok(()) })
+    for msg in proj_problems { problems.push(msg.clone()) }
+    for kw in proj_kept { kept.push(kw.clone()) }
+}
+
+/// Undoes writes made since `mark`, newest first, and returns what could not be undone. Contiguous
+/// project-write runs use a durable rollback journal so an interrupted rollback recovers across
+/// sessions while preserving strict newest-first order relative to non-project writes.
+/// A file someone else has changed since is preserved, and does not keep other files from rollback.
 priv fn revert_writes(mut st: EngineState, mark: u64) -> Vec<str> needs { std.sys.Fs } {
     let problems: Vec<str> = []
     let kept: Vec<DiskWrite> = []
+    let project_rev: Vec<DiskWrite> = []
+    let project_rev_root: Option<str> = .None
     while st.writes.len() > 0 && st.writes[st.writes.len() - 1].seq >= mark {
         let w = st.writes[st.writes.len() - 1].clone()
         st.writes.retain({ other => other.seq != w.seq })
-        if (try revert_write(st, w)) is .Err(e) {
-            problems.push(path_error(e).message.clone())
-            kept.push(w)
+        if w.project_digest.is_some() {
+            if !project_rev.is_empty() && project_rev_root != w.project_root {
+                flush_project_rollback_run(st, mut project_rev, mut problems, mut kept)
+            }
+            project_rev_root = w.project_root.clone()
+            project_rev.push(move w)
+        } else {
+            flush_project_rollback_run(st, mut project_rev, mut problems, mut kept)
+            project_rev_root = .None
+            if (try revert_write(st, w)) is .Err(e) {
+                problems.push(path_error(e).message.clone())
+                kept.push(w)
+            }
         }
     }
+    flush_project_rollback_run(st, mut project_rev, mut problems, mut kept)
     while kept.len() > 0 {
         let w = kept[kept.len() - 1].clone()
         kept.retain({ other => other.seq != w.seq })
@@ -2171,7 +2312,7 @@ priv fn write_scene(mut st: EngineState, raw: str, human: bool) -> codemode.Brid
             fail op_error("scene_changed", "$rel changed on disk. Reload it before saving.")
         }
         let old = std.bytes.to_str(bytes) catch { _ => fail op_error("invalid_path", "${quoted(rel)} is not UTF-8 text") }
-        let same = if st.world.is_3d() { (try author.Scene3D.decode(old)).is_ok() } else { !looks_3d(old) && (try author.Scene2D.parse(old)).is_ok() }
+        let same = if st.world.is_3d() { (try content.Scene3D.decode(old)).is_ok() } else { !looks_3d(old) && (try content.Scene2D.parse(old)).is_ok() }
         if !same { fail op_error("invalid_path", "${quoted(rel)} exists and is not a ${st.world.dimension()} scene, so it is not overwritten") }
     } else if rel == st.source.path { fail op_error("scene_changed", "$rel was removed on disk.") }
     let checks = scene_checks(st.world)
@@ -2181,6 +2322,7 @@ priv fn write_scene(mut st: EngineState, raw: str, human: bool) -> codemode.Brid
     let replaced = if human {
         write_anchored(abs, json) catch { e => fail path_error(e) }
         note_studio_save(mut st, rel, std.hash.fnv1a(json))
+        st.human_saves += 1
         true
     } else {
         let replaced = record_write(mut st, abs, json)?
@@ -2218,15 +2360,17 @@ priv fn scene_reload(mut st: EngineState) -> codemode.BridgeReply needs { std.sy
 // myaku.sim
 
 priv fn sim_meta(st: EngineState) -> codemode.BridgeReply fails { codemode.BridgeError } {
-    require_world(st)?
+    if st.source.creator.is_none() { require_world(st)? }
+    let (name, dimension, rate) = scene_info(st)
     let hash = sim_hash(st)
     let presentation = presentation_hash(st)
     reply_of(codemode.obj([
         ("sim_hash", hash_string(hash)), ("source_revision", codemode.unsigned_value(st.revision))
         ("presentation_hash", hash_string(presentation)), ("editor_hash", hash_string(combined_hash(hash, presentation)))
-        ("scene", text(st.source.path)), ("path", text(st.source.path)), ("name", text(st.world.scene_name()))
-        ("dimension", text(st.world.dimension())), ("tick", codemode.unsigned_value(st.world.tick()))
-        ("tick_rate", .Int(st.world.tick_rate().to_i64())), ("seed", .Str("${st.seed}")), ("revision", codemode.unsigned_value(st.revision))
+        ("scene", text(st.source.path)), ("path", text(st.source.path)), ("name", text(name))
+        ("creator", .Bool(st.source.creator.is_some()))
+        ("dimension", text(dimension)), ("tick", codemode.unsigned_value(st.world.tick()))
+        ("tick_rate", .Int(rate)), ("seed", .Str("${st.seed}")), ("revision", codemode.unsigned_value(st.revision))
         ("entity_count", .Int(st.world.entity_names().len().to_i64())), ("hash", hash_string(hash)), ("state_hash", hash_string(hash))
         ("allow_writes", .Bool(st.config.allow_writes))
     ]))
@@ -2448,6 +2592,9 @@ priv fn install_state(mut st: EngineState, s: SavedState) {
 priv fn restore_checkpoint(mut st: EngineState, handle: codemode.CheckpointHandle) -> u64 needs { std.sys.Fs } fails { codemode.BridgeError } {
     let i = saved_index(st, handle.id, handle.state_hash)?
     let problems = revert_writes(mut st, st.saved[i].next_write)
+    for msg in session_pending_journal_errors(st) {
+        if !problems.contains(msg) { problems.push(msg.clone()) }
+    }
     let saved = st.saved[i].view.clone()
     install_state(mut st, st.saved[i])
     st.history = st.saved[i].history.duplicate()
@@ -2604,15 +2751,62 @@ priv fn tape_detail(e: lab.TapeError) -> str {
     }
 }
 
-/// A tape as the script wrote it: `{ seed, total_ticks, actions }`, or the JSON of a recorded file.
-priv fn read_tape(st: EngineState, v: codemode.CodeValue) -> (RunTape, u64, u64) fails { codemode.BridgeError } {
-    if !is_missing(v, "schema_version") {
+priv fn load_workspace_action_map_id(st: EngineState) -> Option<core.ActionMapId>
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let prefix = if !st.config.workspace_root.is_empty() && !st.source.path.is_empty() {
+        match try resolve_scene_project_info(st.config.workspace_root, st.source.path, false) {
+            .Ok(.Some((p, _, _))) => p
+            _ => ""
+        }
+    } else {
+        ""
+    }
+    let raw_opt: Option<str> = if !st.config.workspace_root.is_empty() {
+        if !prefix.is_empty() {
+            kit_asset(st.config.workspace_root, prefix, "actions.json", false)?
+        } else {
+            kit_asset(st.config.workspace_root, "", "actions.json", false)?
+        }
+    } else {
+        .None
+    }
+    if raw_opt is .Some(raw) {
+        let map = core.ActionMap.parse(raw) catch { e => fail tape_error("invalid actions.json: $e") }
+        let id = map.identity() catch { e => fail tape_error("invalid actions.json identity: $e") }
+        return .Some(id)
+    }
+    let def_id = core.ActionMap.defaults().identity() catch {
+        e => fail tape_error("invalid default action map identity: $e")
+    }
+    .Some(def_id)
+}
+
+/// A tape as the script wrote it: `{ seed, total_ticks, actions }`, a legacy recorded file,
+/// or a canonical v2 `ProjectTickInputTape` (object or raw JSON string).
+priv fn read_tape(st: EngineState, v: codemode.CodeValue) -> (RunTape, u64, u64) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let raw_json = match v {
+        .Str(s) => s.clone()
+        _ => v.to_json()
+    }
+    if project.is_v2_tick_tape_json(raw_json) {
+        let expected_map = load_workspace_action_map_id(st)?
+        let v2 = lab.parse_v2_tick_tape(raw_json, expected_map) catch { e => fail tape_error(tape_detail(e)) }
         for sb in st.world.solid {
-            let tape = lab.InputTape3D.parse(v.to_json()) catch { e => fail tape_error(tape_detail(e)) }
+            let tape = lab.InputTape3D.from_v2_tick_tape(v2) catch { e => fail tape_error(tape_detail(e)) }
             lab.InputTape3D.validate_for_scene(tape, sb.session.authored) catch { e => fail tape_error(tape_detail(e)) }
             return (RunTape { solid: .Some(tape.clone()) }, tape.seed, tape.total_ticks)
         }
-        let tape = lab.InputTape.parse(v.to_json()) catch { e => fail tape_error(tape_detail(e)) }
+        let tape = lab.InputTape.from_v2_tick_tape(v2) catch { e => fail tape_error(tape_detail(e)) }
+        tape.validate() catch { e => fail tape_error(tape_detail(e)) }
+        return (RunTape { flat: .Some(tape.clone()) }, tape.seed, tape.total_ticks)
+    }
+    if (try std.json.Cursor.new(raw_json).field("schema_version")).is_ok() {
+        for sb in st.world.solid {
+            let tape = lab.InputTape3D.parse(raw_json) catch { e => fail tape_error(tape_detail(e)) }
+            lab.InputTape3D.validate_for_scene(tape, sb.session.authored) catch { e => fail tape_error(tape_detail(e)) }
+            return (RunTape { solid: .Some(tape.clone()) }, tape.seed, tape.total_ticks)
+        }
+        let tape = lab.InputTape.parse(raw_json) catch { e => fail tape_error(tape_detail(e)) }
         tape.validate() catch { e => fail tape_error(tape_detail(e)) }
         return (RunTape { flat: .Some(tape.clone()) }, tape.seed, tape.total_ticks)
     }
@@ -2646,7 +2840,7 @@ priv fn read_tape(st: EngineState, v: codemode.CodeValue) -> (RunTape, u64, u64)
     (RunTape { flat: .Some(tape) }, seed, total_ticks)
 }
 
-priv fn sim_replay(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
+priv fn sim_replay(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
     require_world(st)?
     let (tape, seed, ticks) = read_tape(st, arg_at(args, 0))?
     if ticks > MAX_STEP_TICKS { fail tape_error("total_ticks must be at most $MAX_STEP_TICKS") }
@@ -2760,7 +2954,7 @@ priv fn expectation_entities(w: World, h: RunHistory, focus: Option<studio.Camer
         for e in sb.session.authored.entities {
             let .Some(r) = sb.resolved_of(e.id) else { continue }
             let p = placed_3d(sb, r)
-            let (x, y, z, xx, yy, zz) = author.resolved_world_aabb(live_entity(sb, move r))
+            let (x, y, z, xx, yy, zz) = content.resolved_world_aabb(live_entity(sb, move r))
             let margin: f32 = 0.5
             for corner in 0u64..8 {
                 let v = math.Vec3.new(if corner & 1 == 0 { x } else { xx }, if corner & 2 == 0 { y } else { yy }, if corner & 4 == 0 { z } else { zz })
@@ -3685,7 +3879,7 @@ priv fn render_source(st: EngineState, w: World, still: bool) -> RenderSource {
     let json = ""
     for sb in w.solid {
         let scene = sb.session.authored.clone()
-        let moving: Vec<author.ImpulseStrikeDef3D> = []
+        let moving: Vec<content.ImpulseStrikeDef3D> = []
         for e in mut scene.entities {
             let .Some(b) = sb.body_of(e.id) else { continue }
             if b.kind == .Static { continue }
@@ -3697,14 +3891,14 @@ priv fn render_source(st: EngineState, w: World, still: bool) -> RenderSource {
             e.qz = b.pose.rotation.z
             e.qw = b.pose.rotation.w
             if b.kind == .Dynamic && !b.sleeping {
-                moving.push(author.ImpulseStrikeDef3D { tick: 0, entity_id: e.id.clone(), vx: b.velocity.x, vy: b.velocity.y, vz: b.velocity.z })
+                moving.push(content.ImpulseStrikeDef3D { tick: 0, entity_id: e.id.clone(), vx: b.velocity.x, vy: b.velocity.y, vz: b.velocity.z })
             }
         }
         if scene.presentation is .Some(p) {
             let look = p.clone()
             for s in p.impulse_strikes {
                 if s.tick < tick { continue }
-                let later = author.ImpulseStrikeDef3D { tick: s.tick - tick, ..s.clone() }
+                let later = content.ImpulseStrikeDef3D { tick: s.tick - tick, ..s.clone() }
                 moving = [m.clone() for m in moving if later.tick != 0 || m.entity_id != later.entity_id]
                 moving.push(later)
             }
@@ -3747,7 +3941,13 @@ priv fn artifact_failed(e: ArtifactError) -> codemode.BridgeError {
     match e {
         .NotFound { id } => op_error("unknown_artifact", "no artifact is called ${quoted(id)}")
         .InvalidId { detail } => op_error("unknown_artifact", detail)
-        .PathViolation { detail } => op_error("unknown_artifact", detail)
+        .PathViolation { detail } => {
+            if detail.contains("capture_requires_session") {
+                op_error("capture_requires_session", detail)
+            } else {
+                op_error("unknown_artifact", detail)
+            }
+        }
         .TooLarge { size_bytes, max_bytes } => op_error("artifact_failed", "$size_bytes bytes is above the artifact limit of $max_bytes")
         .Io { detail } => op_error("artifact_failed", detail)
     }
@@ -4357,7 +4557,7 @@ priv fn run_net_session(st: EngineState, opts: codemode.CodeValue) -> NetRun nee
     let code = "tick_unavailable"
     let ticks = opt_u64(opts, "ticks", 90, 1, 3000, code)?
     let seed = opt_u64(opts, "seed", st.seed, 0, 9_007_199_254_740_992, code)?
-    let preset: gameui.NetFaultPreset = match opt_str(opts, "fault", code)? ?? "clean" {
+    let preset: inspector.NetFaultPreset = match opt_str(opts, "fault", code)? ?? "clean" {
         "clean" => .Clean
         "jitter" => .Jitter
         "lossy" => .Lossy
@@ -4559,18 +4759,18 @@ priv fn view_tree(st: EngineState, view_name: str, cat: i18n.Catalog) -> gameui.
             if w.flat[0].selected_entity.is_none() && !w.flat[0].session.authored.entities.is_empty() {
                 w.flat[0].selected_entity = .Some(w.flat[0].session.authored.entities[0].id.clone())
             }
-            gameui.build_inspector(mut tree, w.flat[0].inspector_model(w.flat[0].session.revision))
+            inspector.build_inspector(mut tree, w.flat[0].inspector_model(w.flat[0].session.revision))
         }
         "inspector3d" => {
             let w = if st.world.solid.is_empty() { load_scene_file(root, DEFAULT_SCENE_3D, st.seed)?.world } else { st.world.duplicate() }
             if w.solid[0].selected_entity.is_none() && !w.solid[0].session.authored.entities.is_empty() {
                 w.solid[0].selected_entity = .Some(w.solid[0].session.authored.entities[0].id.clone())
             }
-            gameui.build_inspector_3d(mut tree, w.solid[0].build_inspector_model(w.solid[0].session.revision))
+            inspector.build_inspector_3d(mut tree, w.solid[0].build_inspector_model(w.solid[0].session.revision))
         }
         "net" => {
             let run = run_net_session(st, codemode.obj([("ticks", .Int(30))]))?
-            gameui.build_net_inspector(mut tree, run.session.build_net_inspector_model())
+            inspector.build_net_inspector(mut tree, run.session.build_net_inspector_model())
         }
         other => fail op_error("no_ui", "view ${quoted(other)} is not hud, inspector2d, inspector3d or net")
     }
@@ -4902,19 +5102,27 @@ priv struct ReloadVerdict {
 /// `text` with every path below `from` moved to `to`.
 priv fn moved_path(raw: str, from: str, to: str) -> str { if raw == from { to.clone() } else { raw.replace("$from/", "$to/") } }
 
-/// The configured command, run in `tree`. For a staged tree, paths into the live workspace are pointed
-/// at the copy, so that a build does not write its output to the workspace.
-priv fn command_in(st: EngineState, cmd: std.sys.Command, tree: str) -> std.sys.Command needs { std.sys.Fs } fails { ArtifactError } {
+/// The configured command, run in `tree`. Only when `tree` is a staged copy distinct from
+/// `live_root` are paths under `live_root` pointed at `tree`, so an in-place commit in a nested
+/// project never rewrites its own working directory.
+priv fn command_in(st: EngineState, cmd: std.sys.Command, live_root: str, tree: str) -> std.sys.Command needs { std.sys.Fs } fails { ArtifactError } {
     let out = cmd.clone()
     if out.timeout_ns == 0 { out.timeout_ns = st.options.command_timeout_ns }
-    if out.cwd.is_empty() { out.cwd = tree.clone() }
-    let live = canonical_root(st.config.workspace_root)?
-    for root in [live, std.path.normalize(st.config.workspace_root)] {
-        if !root.starts_with("/") || root == tree { continue }
-        out.program = moved_path(out.program, root, tree)
-        out.cwd = moved_path(out.cwd, root, tree)
-        out.args = [moved_path(a, root, tree) for a in out.args]
+    if tree != live_root {
+        let roots: Vec<str> = [live_root.clone()]
+        let ws_canon = canonical_root(st.config.workspace_root)?
+        let ws_norm = std.path.normalize(st.config.workspace_root)
+        if live_root == ws_canon && ws_norm != live_root && ws_norm.starts_with("/") {
+            roots.push(ws_norm)
+        }
+        for root in roots {
+            if !root.starts_with("/") || root == tree { continue }
+            out.program = moved_path(out.program, root, tree)
+            if !out.cwd.is_empty() { out.cwd = moved_path(out.cwd, root, tree) }
+            out.args = [moved_path(a, root, tree) for a in out.args]
+        }
     }
+    if out.cwd.is_empty() { out.cwd = tree.clone() }
     out
 }
 
@@ -4961,11 +5169,11 @@ priv fn no_candidate(ok: bool, why: str) -> ReloadVerdict {
 
 /// Builds the configured candidate from `tree` and has it restore the open dev session by itself. With
 /// no candidate, the session's own checkpoint is replayed here, which says nothing about the module.
-priv fn run_dev_session(st: EngineState, tree: str) -> ReloadVerdict needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
+priv fn run_dev_session(st: EngineState, live_root: str, tree: str) -> ReloadVerdict needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
     if dev_session_file(tree)?.is_none() { return no_candidate(true, "no dev session is open") }
     if st.options.reload_build is .Some(build) && st.options.reload_candidate is .Some(candidate) {
-        let build_cmd = command_in(st, build, tree) catch { e => fail path_error(e) }
-        let candidate_cmd = command_in(st, candidate, tree) catch { e => fail path_error(e) }
+        let build_cmd = command_in(st, build, live_root, tree) catch { e => fail path_error(e) }
+        let candidate_cmd = command_in(st, candidate, live_root, tree) catch { e => fail path_error(e) }
         let tx = lab.run_transactional_reload(tree, build_cmd, candidate_cmd) catch { e => return no_candidate(false, "the session reload failed: $e") }
         let lines = ["[${a.level.label()}] ${a.phase}: ${codemode.sanitize_untrusted_field("", a.detail, 1000)}" for a in tx.audit()]
         if tx.phase() != .Committed {
@@ -4994,16 +5202,16 @@ priv fn joined(a: [str], b: [str]) -> Vec<str> {
 
 /// Runs every configured check on the module, already written in `tree`, and then makes sure they left it
 /// alone: a check that rewrote or deleted the file did not check what would be committed.
-priv fn verify_module(st: EngineState, tree: str, edit: ModuleEdit) -> ReloadVerdict needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
+priv fn verify_module(st: EngineState, live_root: str, tree: str, edit: ModuleEdit) -> ReloadVerdict needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
     let check = std.sys.command(st.options.check_program)
     check.args = st.options.check_args.clone()
-    let verdict = run_step("check", command_in(st, check, tree) catch { e => fail path_error(e) })
+    let verdict = run_step("check", command_in(st, check, live_root, tree) catch { e => fail path_error(e) })
     if verdict.ok && st.options.reload_verify is .Some(verify) {
-        let v = run_step("verify", command_in(st, verify, tree) catch { e => fail path_error(e) })
+        let v = run_step("verify", command_in(st, verify, live_root, tree) catch { e => fail path_error(e) })
         verdict = ReloadVerdict { verified: v.ok, lines: joined(verdict.lines, v.lines), ..v }
     }
     if verdict.ok {
-        let session = run_dev_session(st, tree)?
+        let session = run_dev_session(st, live_root, tree)?
         verdict = ReloadVerdict {
             ok: session.ok, verified: verdict.verified || session.verified, smoke_hash: session.smoke_hash
             summary: if session.ok && !session.verified { verdict.summary.clone() } else { session.summary.clone() }
@@ -5110,7 +5318,7 @@ priv fn verify_staged(st: EngineState, root: str, stage: str, edit: ModuleEdit) 
         }
         write_anchored(staged.path, staged.code)?
     } catch { e => fail path_error(e) }
-    verify_module(st, stage, staged)?
+    verify_module(st, root, stage, staged)?
 }
 
 /// A reload that commits nothing. All its work happens in a copy, so a server without write access never
@@ -5128,7 +5336,7 @@ priv fn reload_dry(st: EngineState, root: str, edit: ModuleEdit) -> ReloadVerdic
 /// undoes the write on any failure or refusal.
 priv fn reload_in_place(st: EngineState, root: str, edit: ModuleEdit) -> (ReloadVerdict, u64) needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
     write_anchored(edit.path, edit.code) catch { e => fail path_error(e) }
-    let verdict = verify_module(st, root, edit)?
+    let verdict = verify_module(st, root, root, edit)?
     if verdict.ok && !verdict.verified {
         verdict = ReloadVerdict { ok: false, summary: "only a type check passed, which is not enough to commit", ..verdict }
     }
@@ -5136,29 +5344,69 @@ priv fn reload_in_place(st: EngineState, root: str, edit: ModuleEdit) -> (Reload
     (verdict, content_hash(st, edit.code))
 }
 
+/// Resolves a `language: "blood"` reload target workspace-relative first (when it falls
+/// inside `proj_root`, validating its project-relative path through `resolve_blood_module_path`),
+/// falling back to project-relative when `proj_root != ws_root`.
+/// Fails closed if both interpretations point to different existing files, and returns
+/// `(workspace_relative_display_path, canonical_abs_path)`.
+priv fn resolve_reload_target_path(ws_root: str, proj_root: str, raw_target: str) -> (str, str)
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let flavor = std.path.host_flavor()
+    if proj_root == ws_root {
+        let (rel, path) = resolve_blood_module_path(ws_root, raw_target) catch { e => fail path_error(e) }
+        return (rel.as_str().to_owned(), path)
+    }
+    let ws_canon_attempt = try canonicalize_within_root(ws_root, raw_target)
+    let proj_attempt = try resolve_blood_module_path(proj_root, raw_target)
+    if ws_canon_attempt is .Ok((ws_rel, ws_path)) && codemode.validate_realpath_within(proj_root, ws_path) {
+        let sub_rel = std.path.relative_in(flavor, proj_root, ws_path).replace("\\", "/")
+        let (_, validated_abs) = resolve_blood_module_path(proj_root, sub_rel) catch { e => fail path_error(e) }
+        if proj_attempt is .Ok((_, proj_path)) && proj_path != validated_abs && file_exists(proj_path) {
+            fail op_error("invalid_path", "ambiguous module target ${quoted(raw_target)}: matches both '$validated_abs' and '$proj_path'; pass the full workspace-relative path")
+        }
+        return (ws_rel.as_str().to_owned(), validated_abs)
+    }
+    if proj_attempt is .Ok((_, proj_path)) {
+        if ws_canon_attempt is .Ok((_, ws_path)) && ws_path != proj_path && file_exists(ws_path) {
+            fail op_error("invalid_path", "ambiguous module target ${quoted(raw_target)}: matches both workspace '$ws_path' and active project '$proj_path'; pass the full workspace-relative path")
+        }
+        let ws_rel = std.path.relative_in(flavor, ws_root, proj_path).replace("\\", "/")
+        return (ws_rel, proj_path.clone())
+    }
+    match ws_canon_attempt {
+        .Ok((_, ws_path)) => fail op_error("invalid_path", "module target ${quoted(raw_target)} ('$ws_path') lies outside active project '$proj_root'")
+        .Err(e) => fail path_error(e)
+    }
+}
+
 priv fn reload_module(mut st: EngineState, req: codemode.BloodReloadRequest) -> codemode.BloodReloadReply needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
-    let (rel, path) = resolve_blood_module_path(st.config.workspace_root, req.target) catch { e => fail path_error(e) }
+    let ws_root = canonical_root(st.config.workspace_root) catch { e => fail path_error(e) }
+    fail_if_session_pending_journal(st)?
+    let proj_root = resolve_reload_project_root(st, ws_root)?
+    let (display_rel, path) = resolve_reload_target_path(ws_root, proj_root, req.target)?
     if req.base_revision is .Some(expected) && expected != st.revision { fail op_error("revision_conflict", "expected revision $expected, found ${st.revision}") }
     if req.code.len() > MAX_MODULE_BYTES { fail op_error("invalid_path", "the module is ${req.code.len()} bytes, above the limit of $MAX_MODULE_BYTES") }
-    let wants_commit = req.commit && !req.dry_run
-    if wants_commit && !(req.allow_writes && st.config.allow_writes) { fail op_error("writes_disabled", "committing a module needs allow_writes, and a server started with write access") }
-    if !file_exists(parent_dir(path)) { fail op_error("invalid_path", "the directory of ${quoted(rel.as_str().to_owned())} does not exist") }
-    let root = canonical_root(st.config.workspace_root) catch { e => fail path_error(e) }
+    let policy = codemode.WritePolicy {
+        dry_run: req.dry_run, commit: req.commit, allow_writes: req.allow_writes && st.config.allow_writes
+    }
+    let wants_commit = policy.commit_requested()
+    if wants_commit && !policy.write_allowed() { fail op_error("writes_disabled", "committing a module needs allow_writes, and a server started with write access") }
+    if !file_exists(parent_dir(path)) { fail op_error("invalid_path", "the directory of ${quoted(display_rel)} does not exist") }
     let pre_hash = module_hash(st, path)?
     let edit = ModuleEdit { path: path.clone(), code: req.code.clone() }
 
     if !wants_commit {
-        let v = reload_dry(st, root, edit)?
+        let v = reload_dry(st, proj_root, edit)?
         let audit = v.lines.clone()
-        audit.push("[Structural] staging: the checks ran in a copy, and ${rel.as_str()} was not written")
+        audit.push("[Structural] staging: the checks ran in a copy, and $display_rel was not written")
         let note = if v.ok && !v.verified { ". Only a type check passed, so a commit would be refused" } else { "" }
         return codemode.BloodReloadReply {
             ok: v.ok, generation: st.generation, pre_hash, post_hash: module_hash(st, path)?, smoke_hash: v.smoke_hash, committed: false, rolled_back: true
-            summary: "${rel.as_str()} is unchanged; ${if req.dry_run { "dry run" } else { "not committed" }}: ${v.summary}$note", audit
+            summary: "$display_rel is unchanged; ${if req.dry_run { "dry run" } else { "not committed" }}: ${v.summary}$note", audit
         }
     }
 
-    let session_file = dev_session_file(root)?
+    let session_file = dev_session_file(proj_root)?
     let has_candidate = session_file.is_some() && st.options.reload_build.is_some() && st.options.reload_candidate.is_some()
     if st.options.reload_verify.is_none() && !has_candidate {
         fail hinted_error("verification_unavailable", "nothing here can prove the module beyond a type check, so it is not committed"
@@ -5169,7 +5417,7 @@ priv fn reload_module(mut st: EngineState, req: codemode.BloodReloadRequest) -> 
     if session_file is .Some(file) { backup.session = .Some((file.clone(), read_file(file, MAX_SCENE_BYTES) catch { e => fail path_error(e) })) }
 
     // From here every way out either commits or puts both files back.
-    let attempt = try reload_in_place(st, root, edit)
+    let attempt = try reload_in_place(st, proj_root, edit)
     let (verdict, post_hash) = match attempt {
         .Ok(r) => r.clone()
         .Err(e) => {
@@ -5180,20 +5428,20 @@ priv fn reload_module(mut st: EngineState, req: codemode.BloodReloadRequest) -> 
     let audit = verdict.lines.clone()
     if !verdict.ok {
         undo_reload(st, backup, verdict.summary)?
-        audit.push("[Observed] rollback: ${rel.as_str()} holds its original bytes again")
+        audit.push("[Observed] rollback: $display_rel holds its original bytes again")
         return codemode.BloodReloadReply {
             ok: false, generation: st.generation, pre_hash, post_hash: module_hash(st, path)?, smoke_hash: verdict.smoke_hash, committed: false, rolled_back: true
-            summary: "${rel.as_str()} is unchanged; ${verdict.summary}", audit
+            summary: "$display_rel is unchanged; ${verdict.summary}", audit
         }
     }
-    st.writes.push(DiskWrite { seq: st.next_write, path: path.clone(), previous: backup.module.clone(), written_hash: std.hash.fnv1a(req.code) })
+    st.writes.push(DiskWrite { seq: st.next_write, path: path.clone(), previous: backup.module.clone(), written_hash: std.hash.fnv1a(req.code), project_root: .Some(proj_root.clone()) })
     st.next_write += 1
     st.generation += 1
     st.revision += 1
-    audit.push("[Observed] commit: wrote ${req.code.len()} bytes to ${rel.as_str()}")
+    audit.push("[Observed] commit: wrote ${req.code.len()} bytes to $display_rel")
     codemode.BloodReloadReply {
         ok: true, generation: st.generation, pre_hash, post_hash, smoke_hash: verdict.smoke_hash, committed: true, rolled_back: false
-        summary: "${rel.as_str()} is replaced: ${verdict.summary}", audit
+        summary: "$display_rel is replaced: ${verdict.summary}", audit
     }
 }
 
@@ -5364,6 +5612,7 @@ priv fn op_allows_missing_default_scene(op: str) -> bool {
 priv fn engine_invoke(mut st: EngineState, op: str, args: codemode.CodeValue) -> codemode.BridgeReply
     needs { std.sys.Fs, RenderPort, ArtifactAccess, StudioPort, VfxGridPort, AudioBankPort, CliBridgePort, Anim2Port } fails { codemode.BridgeError } {
     let level = catalog_evidence(st, op)?
+    fail_if_session_pending_journal(st) catch { e => fail explained(st, op, e) }
     if op_allows_missing_default_scene(op) {
         try_default_scene(mut st)
     } else if op != "myaku.scene.load" {
@@ -5377,11 +5626,13 @@ priv fn engine_invoke(mut st: EngineState, op: str, args: codemode.CodeValue) ->
 /// The engine as `codemode` sees it. Bind it over one `EngineSession`; every call takes its lock. No
 /// Studio is attached, so operations on a model fail with `studio_unavailable`.
 pub layer MyakuEngineHost(session: view EngineSession): codemode.EngineBridge needs { std.sys.Fs, std.sys.Process, RenderPort, ArtifactAccess } {
+    fn catalog_policy() -> Option<codemode.CatalogPolicy> { .Some(session.catalog_policy()) }
     fn invoke(op: str, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
         let r = session.state.with_mutex { mut st =>
             provide { NoStudio, NoVfxGrid, PureAudioBankPort, UnavailableCliBridgePort, NoAnim2Port } {
                 try {
-                    match project_op_dispatch(mut st, op, args)? {
+                    check_host_op(session, st, op)?
+                    match project_op_dispatch(mut st, op, args, session.cooperative)? {
                         .Some(reply) => move reply
                         .None => engine_invoke(mut st, op, args)?
                     }
@@ -5420,11 +5671,13 @@ pub layer MyakuEngineHost(session: view EngineSession): codemode.EngineBridge ne
 
 /// The same engine with a Studio front end behind it.
 pub layer StudioEngineHost(session: view EngineSession): codemode.EngineBridge needs { std.sys.Fs, std.sys.Process, RenderPort, ArtifactAccess, StudioPort } {
+    fn catalog_policy() -> Option<codemode.CatalogPolicy> { .Some(session.catalog_policy()) }
     fn invoke(op: str, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
         let r = session.state.with_mutex { mut st =>
             provide { NoVfxGrid, PureAudioBankPort, UnavailableCliBridgePort, NoAnim2Port } {
                 try {
-                    match project_op_dispatch(mut st, op, args)? {
+                    check_host_op(session, st, op)?
+                    match project_op_dispatch(mut st, op, args, session.cooperative)? {
                         .Some(reply) => move reply
                         .None => engine_invoke(mut st, op, args)?
                     }

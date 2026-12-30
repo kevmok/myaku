@@ -1,0 +1,411 @@
+namespace myaku_mcp
+
+priv const LIVE_AUTH: str = "Authorization: Bearer $TEST_TOKEN\r\n"
+priv const ADD_SOURCE: str = "return myaku.project.apply({files={{path='src/cancelled.blood',content='namespace game_proj_test\\npub fn cancelled() -> u64 { 1 }\\n'}},scenario='smoke',dry_run=false})"
+
+priv fn legacy_headers(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let hello = socket_post(port, LIVE_AUTH, init_frame())?
+    let parts = hello.split("Mcp-Session-Id: ")
+    assert parts.len() == 2
+    let key = parts[1].split("\r\n")[0].clone()
+    let headers = "${LIVE_AUTH}Mcp-Session-Id: $key\r\n"
+    assert socket_post(port, headers, READY_FRAME)?.starts_with("HTTP/1.1 202 ")
+    headers
+}
+
+priv fn execute_frame(code: str) -> str {
+    tool_frame("execute", codemode.obj([
+        ("code", text(code)), ("commit", .Bool(true)), ("dry_run", .Bool(false))
+    ]).to_json(), false)
+}
+
+@timeout(ms: 90_000)
+test "[Causal] real HTTP cancellation, DELETE, eviction and caller timeout abort a compiling apply" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, StubRenderPort(false), MemArtifactStore } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-live-cancel")?
+        defer dir.close_quiet()
+        let base = std.sys.Fs.resolve(dir.path())?
+        let fixture = blocked_fixture(base)?
+        let bin = fixture.toolchain.compiler_path ?? fail NotFound {}
+        std.sys.Fs.symlink(bin, std.path.join("$base/tool", if std.os.windows() { "blood.exe" } else { "blood" }))?
+        let root = fixture.project_root
+        let config = test_config(root, true)
+        let owner = EngineSession.new(config)
+        defer owner.close()
+        let session = owner.for_mcp(true)
+        defer session.close()
+        for mode in ["integer", "string", "delete", "evict", "timeout"] {
+            let bridge = LiveMcpBridge.new(16, if mode == "timeout" { 1500 } else { 30000 })
+            defer bridge.release()
+            let live = LiveProjectHost.open(bridge, fixture.host_target, "$base/staging")?
+            project_set_env_entry(mut live.host.env, "PATH", "$base/tool")
+            let listener = bind_loopback_http(HttpServerConfig { server: config.clone(), token_override: .Some(TEST_TOKEN), max_sessions: 1 })?
+            defer listener.close()?
+            let port = listener.port
+            provide { MyakuProjectEngineHost(session) } {
+                scope {
+                    let server = fork { try serve_live_http_on_listener(listener, bridge) }
+                    defer { assert server.join_ok().is_ok() }
+                    defer bridge.close()
+                    let headers = legacy_headers(port)?
+                    let get = socket_post(port, headers, "", "GET")?
+                    assert get.starts_with("HTTP/1.1 405 ") && get.contains("Allow: POST, DELETE")
+                    let token = if mode == "string" { "\"an-id\"" } else { "2" }
+                    let frame = execute_frame(ADD_SOURCE).replace("\"id\":2", "\"id\":$token")
+                    scope {
+                        let caller = fork { try socket_post(port, headers, frame) }
+                        let control: Option<(u64, (u32, str))> = try {
+                            assert wait_pending(bridge)
+                            assert live.drain_one(session, bridge, config, { => assert false }, { _ => assert false }) == 1
+                            let id = bridge.project_work_id(0) ?? fail NotFound {}
+                            let child = wait_blocked_child(bridge, id)?
+                            if mode == "integer" || mode == "string" {
+                                let cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$token}}"
+                                assert socket_post(port, headers, cancel)?.starts_with("HTTP/1.1 202 ")
+                            } else if mode == "delete" {
+                                assert socket_post(port, headers, "", "DELETE")?.starts_with("HTTP/1.1 204 ")
+                            } else if mode == "evict" {
+                                assert legacy_headers(port)? != headers
+                            }
+                            (id, child)
+                        }
+                        if control.is_none() { bridge.close() }
+                        let response = caller.join_ok()?
+                        let .Some((id, child)) = control else { fail NotFound {} }
+                        if mode == "timeout" { assert response.contains("timed out") }
+                        else { assert response.contains("project_cancelled") && response.contains("rolled_back") }
+                        assert_rejected(bridge, id, .Cancelled)?
+                        assert_reaped(child)
+                        let _ = live.drain_one(session, bridge, config, { => () }, { _ => () })
+                        assert live.outstanding() == 0 && session.revision() == 0
+                        assert !file_exists("$root/src/cancelled.blood") && !file_exists(pending_journal_file(root))
+                        assert std.sys.Fs.read_text("$root/src/main.blood")? == "original" && std.sys.Fs.list("$base/staging")?.is_empty()
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn wait_compiling(bridge: LiveMcpBridge, work: u64) needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 30_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let compiling = bridge.queue.with_mutex { q =>
+            let .Some(w) = q.worker else { return false }
+            w.state.with_mutex { jobs => jobs.active == work && jobs.child_pid != 0 && !jobs.stage.is_empty() }
+        }
+        if compiling { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    assert std.sys.Clock.now() < deadline
+}
+
+@timeout(ms: 120_000)
+test "[Causal] concurrent edit to untouched main during live compilation blocks publication" {
+    provide { std.sys.Host, std.sys.Threads.Live, StubRenderPort(false), MemArtifactStore } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-untouched")?
+        defer dir.close_quiet()
+        let base = std.sys.Fs.resolve(dir.path())?
+        let root = "$base/game"
+        std.sys.Fs.make_dir_all("$base/work")?
+        seed_compiled_project(root)?
+        let config = test_config(root, true)
+        let owner = EngineSession.new(config)
+        defer owner.close()
+        let session = owner.for_mcp(true)
+        defer session.close()
+        let bridge = LiveMcpBridge.new()
+        defer bridge.release()
+        let live = LiveProjectHost.open(bridge, project_build.detect_host_target(), "$base/work")?
+        let reply = std.sync.Channel.new<LiveOutcome>(1)
+        defer reply.release()
+        provide { MyakuProjectEngineHost(session) } {
+            let id = enqueue(bridge, live_execute(ADD_SOURCE), std.sys.Clock.now(), reply)?
+            assert live.drain_one(session, bridge, config, { => () }, { _ => () }) == 1
+            let work = bridge.project_work_id(id) ?? fail NotFound {}
+            wait_compiling(bridge, work)
+            let edited = std.sys.Fs.read_text("$root/src/main.blood")?
+            edited.push("\npub fn cancelled() -> u64 { 9 }\n")
+            std.sys.Fs.write_atomic("$root/src/main.blood", edited)?
+            wait_for_work_phase(bridge, work, true)?
+            assert live.drain_one(session, bridge, config, { => () }, { _ => () }) == 1
+            let raw = live_text(reply)?
+            assert raw.contains("project_conflict") && raw.contains("\"committed\":false")
+            assert !file_exists("$root/src/cancelled.blood") && std.sys.Fs.read_text("$root/src/main.blood")? == edited
+        }
+    }
+}
+
+// Exercise the same worker lane and session headers used by dev --mcp-http.
+priv fn drive_socket(mut live: LiveProjectHost, session: EngineSession, bridge: LiveMcpBridge,
+    config: ServerConfig, port: u16, headers: str, frame: str) -> str
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, codemode.EngineBridge, ArtifactAccess }
+    fails { std.sys.IoError } {
+    let body = ""
+    scope {
+        let call = fork { try socket_post(port, headers, frame) }
+        assert wait_pending(bridge)
+        let end = std.sys.Clock.now() + 180_000_000_000
+        loop {
+            let _ = live.drain_one(session, bridge, config, { => () }, { _ => () })
+            if live.outstanding() == 0 { break }
+            assert std.sys.Clock.now() < end
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        let raw = call.join_ok()?
+        assert raw.starts_with("HTTP/1.1 200 ")
+        body = raw.split("\r\n\r\n")[1].clone()
+    }
+    body
+}
+
+@timeout(ms: 300_000)
+test "[Causal] creator HTTP run and apply accept custom scenes and keep captured frames session-private" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, UnavailableSceneGpu, MemArtifactStore } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-http-creator")?
+        defer dir.close_quiet()
+        let base = std.sys.Fs.resolve(dir.path())?
+        let cmd = std.sys.command("blood")
+        cmd.args = ["--db", "$base/db", "run", "--frozen", "tools/build_sdk", "--", "--out", "$base/sdk"]
+        cmd.env = .Some(read_host_project_env().env)
+        let _ = std.sys.Process.run(cmd)?
+        let sdk = project_build.install_sdk_immutable("$base/sdk", "$base/store")?
+        let root = "$base/game"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all("$base/work")?
+        stage_workspace(std.sys.Fs.resolve("tests/creator/arcade_aim2d")?, root, true)?
+        std.sys.Fs.write_atomic("$root/myaku.toolchain.json", project_build.encode_project_toolchain_pin(project_build.pin_from_manifest(sdk.manifest)))?
+        let config = ServerConfig { default_scene: .Some("scenes/main.json"), ..test_config(root, true) }
+        let owner = EngineSession.with_options(config, EngineOptions {
+            staging_dir: "$base/work", sdk_store_roots: ["$base/store"], command_timeout_ns: 120_000_000_000
+        })
+        defer owner.close()
+        owner.open_scene()?
+        let session = owner.for_mcp(true)
+        defer session.close()
+        let bridge = LiveMcpBridge.new()
+        defer bridge.release()
+        let live = LiveProjectHost.open(bridge, project_build.detect_host_target(), "$base/work")?
+        let listener = bind_loopback_http(HttpServerConfig { server: config.clone(), token_override: .Some(TEST_TOKEN) })?
+        defer listener.close()?
+        let port = listener.port
+        provide { MyakuProjectEngineHost(session) } {
+            scope {
+                let server = fork { try serve_live_http_on_listener(listener, bridge) }
+                defer { assert server.join_ok().is_ok() }
+                defer bridge.close()
+                let a = legacy_headers(port)?
+                let b = legacy_headers(port)?
+                let meta = wire_text(drive_socket(mut live, session, bridge, config, port, a, execute_frame("return myaku.sim.meta()"))?)?
+                assert meta.contains("\"creator\":true") && meta.contains("\"dimension\":\"2d\"")
+                let list = wire_request("resources/list", "", false)
+                if std.os.macos() {
+                    let run = "return myaku.project.run({scenario='proof',capture=true})"
+                    let raw = drive_socket(mut live, session, bridge, config, port, a, execute_frame(run))?
+                    if !raw.contains("creator-frame-") { std.sys.Stdio.eprintln(raw) }
+                    let uri = std.json.Cursor.new(raw).field("result")?.field("content")?.index(1)?.field("uri")?.as_str()?
+                    assert uri.contains("creator-frame-")
+                    let read = wire_request("resources/read", "\"uri\":\"$uri\"", false)
+                    assert drive_socket(mut live, session, bridge, config, port, a, list)?.contains(uri)
+                    assert drive_socket(mut live, session, bridge, config, port, a, read)?.contains("iVBOR")
+                    for deleted in [false, true] {
+                        if deleted {
+                            assert socket_post(port, a, "", "DELETE")?.starts_with("HTTP/1.1 204 ")
+                            assert (bridge.queue.with_mutex { q => q.frames.entries.is_empty() && q.frames.blobs.is_empty() })
+                        }
+                        assert !drive_socket(mut live, session, bridge, config, port, b, list)?.contains(uri)
+                        let denied = drive_socket(mut live, session, bridge, config, port, b, read)?
+                        assert denied.contains("\"error\"") && !denied.contains("iVBOR")
+                    }
+                }
+                let dump = "return myaku.project.run({scenario='proof',dump_snapshots=true})"
+                let dumped = wire_text(drive_socket(mut live, session, bridge, config, port, b, execute_frame(dump))?)?
+                if !dumped.contains("\"passed\":true") { std.sys.Stdio.eprintln(dumped) }
+                assert dumped.contains("\"passed\":true")
+                let apply = ADD_SOURCE.replace("game_proj_test", "arcade_aim2d").replace("smoke", "proof")
+                let result = wire_text(drive_socket(mut live, session, bridge, config, port, b, execute_frame(apply))?)?
+                if !result.contains("\"smoke_passed\":true") { std.sys.Stdio.eprintln(result) }
+                assert result.contains("\"committed\":true") && result.contains("\"smoke_passed\":true")
+                assert file_exists("$root/src/cancelled.blood")
+
+                // Stateless MCP 2026-07-28 requests cannot publish private session captures and
+                // must never leak frames into stateful sessions, while headless run still works.
+                let stateless_capture = tool_frame("execute", codemode.obj([
+                    ("code", text("return myaku.project.run({scenario='proof',capture=true})"))
+                    ("commit", .Bool(false)), ("dry_run", .Bool(true))
+                ]).to_json(), true)
+                let denied_cap = drive_socket(mut live, session, bridge, config, port, LIVE_AUTH, stateless_capture)?
+                assert denied_cap.contains("capture_requires_session") && !denied_cap.contains("creator-frame-")
+                assert (bridge.queue.with_mutex { q => q.frames.entries.is_empty() && q.frames.blobs.is_empty() })
+                assert !drive_socket(mut live, session, bridge, config, port, b, list)?.contains("creator-frame-")
+                let stateless_run = tool_frame("execute", codemode.obj([
+                    ("code", text("return myaku.project.run({scenario='proof'})"))
+                    ("commit", .Bool(false)), ("dry_run", .Bool(true))
+                ]).to_json(), true)
+                let ok_stateless = wire_text(drive_socket(mut live, session, bridge, config, port, LIVE_AUTH, stateless_run)?)?
+                assert ok_stateless.contains("\"passed\":true")
+            }
+        }
+    }
+}
+
+@timeout(ms: 120_000)
+test "[Causal] untouched input mutation mid-publication fails post-edit digest and rolls back authored files" {
+    provide { std.sys.Host, std.sys.Threads.Live, StubRenderPort(false), MemArtifactStore } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-midpub-conflict")?
+        defer dir.close_quiet()
+        let base = std.sys.Fs.resolve(dir.path())?
+        let root = "$base/game"
+        std.sys.Fs.make_dir_all("$base/work")?
+        seed_compiled_project(root)?
+        let config = test_config(root, true)
+        let owner = EngineSession.new(config)
+        defer owner.close()
+        let orig_main = std.sys.Fs.read_text("$root/src/main.blood")?
+        let edits = codemode.obj([("files", .Array([
+            codemode.obj([("path", text("src/part_a.blood")), ("content", text("namespace game_proj_test\npub fn part_a() -> u64 { 1 }\n"))])
+            codemode.obj([("path", text("src/part_b.blood")), ("content", text("namespace game_proj_test\npub fn part_b() -> u64 { 2 }\n"))])
+        ]))])
+        let files = parse_staged_project_files(root, edits)?
+        let expected_post = ""
+        let stage = project_build.make_private_temp_dir("$base/work", "stage")?
+        defer project_build.remove_tree_quiet(stage)
+        stage_workspace(root, stage, true)?
+        for f in files { write_staged_project_file(stage, f)? }
+        expected_post = project_input_digest(stage)?
+        let broken_main = "$orig_main\npub fn broken() -> u64 { absent }\n"
+        let outcome: Result<(), codemode.BridgeError> = owner.state.with_mutex { mut st =>
+            let snap = snapshot_project(st, root, files) catch { e => return .Err(e) }
+            snap.input_digest = project_input_digest(root) catch { e => return .Err(e) }
+            try publish_project(mut st, snap, files, { n =>
+                if n == 2 {
+                    // Mutate untouched src/main.blood AFTER first file was renamed into place.
+                    assert file_exists("$root/src/part_a.blood")
+                    std.sys.Fs.write_atomic("$root/src/main.blood", broken_main) catch { e => return .Err(artifact_io(e)) }
+                }
+                if n == 0 {
+                    let post = try project_input_digest(snap.journal.root)
+                    if !(post is .Ok(d) && d == expected_post) {
+                        return .Err(ArtifactError.Io { detail: "conflict: project inputs changed during publication" })
+                    }
+                }
+                .Ok(())
+            })
+        }
+        assert outcome is .Err(e) && e.code == "project_conflict"
+        assert !file_exists("$root/src/part_a.blood") && !file_exists("$root/src/part_b.blood")
+        assert !file_exists(pending_journal_file(root))
+        assert std.sys.Fs.read_text("$root/src/main.blood")? == broken_main
+    }
+}
+
+@timeout(ms: 300_000)
+test "[Causal] unpinned checkout creator fixtures run and dry-run apply cleanly over live HTTP" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, UnavailableSceneGpu, MemArtifactStore } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-unpinned-creator")?
+        defer dir.close_quiet()
+        let base = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.make_dir_all("$base/work")?
+        for (rel_root, pkg_ns, dim) in [
+            ("tests/creator/arcade_aim2d", "arcade_aim2d", "2d")
+            ("tests/creator/pingpong3d", "pingpong3d", "3d")
+        ] {
+            let root = std.sys.Fs.resolve(rel_root)?
+            let config = ServerConfig { default_scene: .Some("scenes/main.json"), ..test_config(root, true) }
+            let owner = EngineSession.with_options(config, EngineOptions {
+                staging_dir: "$base/work", command_timeout_ns: 120_000_000_000
+            })
+            defer owner.close()
+            owner.open_scene()?
+            let session = owner.for_mcp(true)
+            defer session.close()
+            let bridge = LiveMcpBridge.new()
+            defer bridge.release()
+            let live = LiveProjectHost.open(bridge, project_build.detect_host_target(), "$base/work")?
+            let listener = bind_loopback_http(HttpServerConfig { server: config.clone(), token_override: .Some(TEST_TOKEN) })?
+            defer listener.close()?
+            let port = listener.port
+            provide { MyakuProjectEngineHost(session) } {
+                scope {
+                    let server = fork { try serve_live_http_on_listener(listener, bridge) }
+                    defer { assert server.join_ok().is_ok() }
+                    defer bridge.close()
+                    let headers = legacy_headers(port)?
+                    let meta = wire_text(drive_socket(mut live, session, bridge, config, port, headers, execute_frame("return myaku.sim.meta()"))?)?
+                    assert meta.contains("\"creator\":true") && meta.contains("\"dimension\":\"$dim\"")
+                    let run = wire_text(drive_socket(mut live, session, bridge, config, port, headers, execute_frame("return myaku.project.run({scenario='proof'})"))?)?
+                    if !run.contains("\"passed\":true") { std.sys.Stdio.eprintln(run) }
+                    assert run.contains("\"passed\":true") && run.contains("\"checkpoint_matched\":true")
+                    let dry_apply = "return myaku.project.apply({files={{path='src/dry_check.blood',content='namespace $pkg_ns\\npub fn dry_check() -> u64 { 1 }\\n'}},scenario='proof',dry_run=true})"
+                    let applied = wire_text(drive_socket(mut live, session, bridge, config, port, headers, execute_frame(dry_apply))?)?
+                    if !applied.contains("\"smoke_passed\":true") { std.sys.Stdio.eprintln(applied) }
+                    assert applied.contains("\"build_ok\":true") && applied.contains("\"smoke_passed\":true") && applied.contains("\"committed\":false")
+                    assert !file_exists("$root/src/dry_check.blood")
+                }
+            }
+        }
+    }
+}
+
+@timeout(ms: 210_000)
+test "[Causal] stdio and live preserve a failed scenario report and the compiler error code" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, StubRenderPort(false), MemArtifactStore } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-live-parity")?
+        defer dir.close_quiet()
+        let base = std.sys.Fs.resolve(dir.path())?
+        let root = "$base/game"
+        std.sys.Fs.make_dir_all("$base/work")?
+        seed_compiled_project(root)?
+        std.sys.Fs.write_atomic("$root/src/main.blood", test_project_source("lost_pulse", -1))?
+        let config = test_config(root, true)
+        let owner = EngineSession.with_options(config, EngineOptions { staging_dir: "$base/work" })
+        defer { let _ = try owner.close_with_cleanup() }
+        let session = owner.for_mcp(true)
+        defer session.close()
+        let bridge = LiveMcpBridge.new()
+        defer bridge.release()
+        let live = LiveProjectHost.open(bridge, project_build.detect_host_target(), "$base/work")?
+        let listener = bind_loopback_http(HttpServerConfig { server: config.clone(), token_override: .Some(TEST_TOKEN) })?
+        defer listener.close()?
+        let port = listener.port
+        scope {
+            let server = fork { try serve_live_http_on_listener(listener, bridge) }
+            defer { assert server.join_ok().is_ok() }
+            defer bridge.close()
+            let headers = legacy_headers(port)?
+            let frame = execute_frame("return myaku.project.run({scenario='smoke'})")
+            let stdio = create_session(config)?
+            for broken in [false, true] {
+                if broken { std.sys.Fs.write_atomic("$root/src/main.blood", "namespace game_proj_test\npub fn main() -> u8 { absent }")? }
+                let direct = provide { MyakuProjectEngineHost(owner) } {
+                    if !broken {
+                        let _ = wire(mut stdio, init_frame(), config)
+                        let _ = wire(mut stdio, READY_FRAME, config)
+                    }
+                    wire_text(wire(mut stdio, frame, config))?
+                }
+                let remote = provide { MyakuProjectEngineHost(session) } {
+                    wire_text(drive_socket(mut live, session, bridge, config, port, headers, frame)?)?
+                }
+                if broken {
+                    for raw in [direct, remote] { assert raw.contains("\"code\":\"project_build_failed\"") }
+                } else {
+                    let a = codemode.CodeValue.parse_json(direct)?
+                    let b = codemode.CodeValue.parse_json(remote)?
+                    let .Some(av) = a.get_field("value") else { fail NotFound {} }
+                    let .Some(bv) = b.get_field("value") else { fail NotFound {} }
+                    assert av.get_bool("passed") == .Some(false) && bv.get_bool("passed") == .Some(false)
+                    assert av.get_str("build_hash").is_some() && bv.get_str("build_hash").is_some()
+                    for key in ["state_hash", "first_loss_tick", "event_names", "events_digest"] {
+                        assert av.get_field(key).is_some() && av.get_field(key) == bv.get_field(key)
+                    }
+                    let apply = provide { MyakuProjectEngineHost(session) } {
+                        wire_text(drive_socket(mut live, session, bridge, config, port, headers, execute_frame(ADD_SOURCE))?)?
+                    }
+                    assert apply.contains("\"build_ok\":true") && apply.contains("\"smoke_passed\":false")
+                    assert !apply.contains("\"committed\":true") && !file_exists("$root/src/cancelled.blood")
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,250 @@
+// Non-blocking persistent color target readback ring for offscreen editor/lab rendering.
+namespace draw_diag
+
+/// One finished offscreen frame, top row first.
+pub struct CompletedColorFrame {
+    pub frame_id: u64
+    pub width: u32
+    pub height: u32
+    pub rgba8: Vec<u8>
+}
+
+@derive(Copy)
+priv struct ColorSlot {
+    transfer: draw.TransferBufferHandle
+    fence: Option<draw.FenceHandle> = .None
+    frame_id: u64 = 0
+    seq: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct ColorRingTelemetry {
+    pub submitted: u64 = 0
+    pub completed: u64 = 0
+    pub dropped_busy: u64 = 0
+    pub superseded: u64 = 0
+    pub wait_failures: u64 = 0
+    pub gpu_allocations: u64 = 0
+}
+
+pub struct AsyncColorReadbackRing {
+    pub width: u32
+    pub height: u32
+    pub telemetry: ColorRingTelemetry = ColorRingTelemetry {}
+    priv dev: draw.DeviceHandle
+    priv format: draw.TextureFormat
+    priv target: draw.TextureHandle
+    priv slots: Vec<ColorSlot>
+    priv next_seq: u64 = 1
+    priv delivered: u64 = 0
+}
+
+priv fn color_target(dev: draw.DeviceHandle, format: draw.TextureFormat, width: u32, height: u32) -> draw.TextureHandle
+    needs { draw.Gpu } fails { draw.GpuError } {
+    draw.Gpu.create_texture(dev, draw.TextureDesc {
+        format, width, height, usage_sampler: false, usage_color_target: true, usage_depth_target: false
+    })?
+}
+
+priv fn release_color_slots(dev: draw.DeviceHandle, slots: [ColorSlot]) needs { draw.Gpu } {
+    for s in slots { draw.Gpu.release_transfer_buffer(dev, s.transfer) }
+}
+
+priv fn color_slots(dev: draw.DeviceHandle, size: u32) -> Vec<ColorSlot> needs { draw.Gpu } fails { draw.GpuError } {
+    let slots: Vec<ColorSlot> = []
+    errdefer release_color_slots(dev, slots)
+    for _ in 0..READBACK_RING_SLOTS {
+        slots.push(ColorSlot { transfer: draw.Gpu.create_transfer_buffer(dev, .Download, size)? })
+    }
+    slots
+}
+
+priv fn checked_color_size(width: u32, height: u32) -> u32 fails { draw.GpuError } {
+    if !draw.valid_viewport(width, height) || width.to_u64() * height.to_u64() > std.u32.MAX.to_u64() / 4 {
+        fail .TextureCreationFailed
+    }
+    width * height * 4
+}
+
+pub fn AsyncColorReadbackRing.create(dev: draw.DeviceHandle, format: draw.TextureFormat, width: u32, height: u32)
+    -> AsyncColorReadbackRing needs { draw.Gpu } fails { draw.GpuError } {
+    let _ = is_bgra(format)?
+    let size = checked_color_size(width, height)?
+    let target = color_target(dev, format, width, height)?
+    errdefer draw.Gpu.release_texture(dev, target)
+    let slots = color_slots(dev, size)?
+    AsyncColorReadbackRing {
+        width, height, dev, format, target, slots: move slots
+        telemetry: ColorRingTelemetry { gpu_allocations: 1 + READBACK_RING_SLOTS }
+    }
+}
+
+pub fn AsyncColorReadbackRing.resize(mut ring: AsyncColorReadbackRing, width: u32, height: u32)
+    needs { draw.Gpu } fails { draw.GpuError } {
+    if width == ring.width && height == ring.height { return }
+    let size = checked_color_size(width, height)?
+    let target = color_target(ring.dev, ring.format, width, height)?
+    errdefer draw.Gpu.release_texture(ring.dev, target)
+    let slots = color_slots(ring.dev, size)?
+    ring.abandon()
+    draw.Gpu.release_texture(ring.dev, ring.target)
+    release_color_slots(ring.dev, ring.slots)
+    ring.target = target
+    ring.slots = move slots
+    ring.width = width
+    ring.height = height
+    ring.telemetry.gpu_allocations += 1 + READBACK_RING_SLOTS
+}
+
+priv fn AsyncColorReadbackRing.abandon(mut ring: AsyncColorReadbackRing) needs { draw.Gpu } {
+    for i in 0..ring.slots.len() {
+        if ring.slots[i].fence is .Some(fence) {
+            let waited = try draw.Gpu.wait_for_fence(ring.dev, fence)
+            if waited.is_err() { ring.telemetry.wait_failures += 1 }
+            draw.Gpu.release_fence(ring.dev, fence)
+            ring.slots[i].fence = .None
+        }
+    }
+}
+
+pub fn AsyncColorReadbackRing.destroy(mut ring: AsyncColorReadbackRing) needs { draw.Gpu } {
+    ring.abandon()
+    release_color_slots(ring.dev, ring.slots)
+    ring.slots.clear()
+    draw.Gpu.release_texture(ring.dev, ring.target)
+}
+
+pub fn AsyncColorReadbackRing.in_flight(ring: AsyncColorReadbackRing) -> u64 {
+    let n: u64 = 0
+    for s in ring.slots { if s.fence.is_some() { n += 1 } }
+    n
+}
+
+priv fn AsyncColorReadbackRing.free_slot(ring: AsyncColorReadbackRing) -> Option<u64> {
+    for i in 0..ring.slots.len() { if ring.slots[i].fence.is_none() { return .Some(i) } }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn newest_finished(slots: [ColorSlot], finished: u64, delivered: u64) -> Option<u64> {
+    let newest: Option<u64> = .None
+    let best = delivered
+    for i in 0..slots.len() {
+        if finished & (1 << i) == 0 || slots[i].seq <= best { continue }
+        best = slots[i].seq
+        newest = .Some(i)
+    }
+    newest
+}
+
+pub fn AsyncColorReadbackRing.poll_latest(mut ring: AsyncColorReadbackRing) -> Option<CompletedColorFrame>
+    needs { draw.Gpu } fails { draw.GpuError } {
+    let finished: u64 = 0
+    for i in 0..ring.slots.len() {
+        if ring.slots[i].fence is .Some(fence) {
+            if draw.Gpu.query_fence(ring.dev, fence) { finished |= 1 << i }
+        }
+    }
+    let newest = newest_finished(ring.slots, finished, ring.delivered)
+    for i in 0..ring.slots.len() {
+        if finished & (1 << i) == 0 || newest == .Some(i) { continue }
+        ring.free(i)
+        ring.telemetry.superseded += 1
+    }
+    let .Some(i) = newest else { return .None }
+    ring.delivered = ring.slots[i].seq
+    .Some(ring.read(i)?)
+}
+
+pub fn AsyncColorReadbackRing.wait_latest(mut ring: AsyncColorReadbackRing) -> Option<CompletedColorFrame>
+    needs { draw.Gpu } fails { draw.GpuError } {
+    for s in ring.slots {
+        if s.fence is .Some(fence) { draw.Gpu.wait_for_fence(ring.dev, fence)? }
+    }
+    ring.poll_latest()?
+}
+
+priv fn AsyncColorReadbackRing.free(mut ring: AsyncColorReadbackRing, i: u64) needs { draw.Gpu } {
+    if ring.slots[i].fence is .Some(fence) { draw.Gpu.release_fence(ring.dev, fence) }
+    ring.slots[i].fence = .None
+}
+
+priv fn AsyncColorReadbackRing.read(mut ring: AsyncColorReadbackRing, i: u64) -> CompletedColorFrame
+    needs { draw.Gpu } fails { draw.GpuError } {
+    let slot = ring.slots[i]
+    let size = ring.width * ring.height * 4
+    ring.free(i)
+    let rgba8 = draw.Gpu.read_transfer_bytes(ring.dev, slot.transfer, 0, size)?
+    if rgba8.len() != size.to_u64() { fail .TransferFailed }
+    if is_bgra(ring.format)? { swap_red_blue(mut rgba8) }
+    ring.telemetry.completed += 1
+    CompletedColorFrame { frame_id: slot.frame_id, width: ring.width, height: ring.height, rgba8 }
+}
+
+priv fn queue_color_frame(mut ring: AsyncColorReadbackRing, frame_id: u64, format: draw.TextureFormat,
+    record: (draw.CmdHandle, draw.TextureHandle) -> Result<(), draw.GpuError>) -> bool needs { draw.Gpu } fails { draw.GpuError } {
+    if ring.format != format { fail .TextureCreationFailed }
+    let .Some(i) = ring.free_slot() else {
+        ring.telemetry.dropped_busy += 1
+        return false
+    }
+    let cmd = draw.Gpu.acquire_command_buffer(ring.dev)?
+    let copy = try {
+        record(cmd, ring.target)?
+        draw.Gpu.begin_copy_pass(cmd)?
+    } catch {
+        e => {
+            draw.Gpu.cancel_command_buffer(cmd)?
+            fail e
+        }
+    }
+    draw.Gpu.download_from_texture(copy, ring.target, 0, 0, ring.width, ring.height, ring.slots[i].transfer, 0)
+    draw.Gpu.end_copy_pass(copy)
+    let fence = draw.Gpu.submit_and_acquire_fence(cmd)?
+    ring.slots[i] = ColorSlot { transfer: ring.slots[i].transfer, fence: .Some(fence), frame_id, seq: ring.next_seq }
+    ring.next_seq += 1
+    ring.telemetry.submitted += 1
+    true
+}
+
+pub fn render_offscreen_pbr(mut r: draw.PbrRenderer3D, mut ring: AsyncColorReadbackRing, frame_id: u64,
+    desc: draw.PbrSceneDesc, items: [draw.PbrItem3D], skinned_items: [draw.PbrSkinnedItem3D],
+    joint_matrices: [math.Mat4], additive_particles: [draw.ParticleGpu], alpha_particles: [draw.ParticleGpu],
+    hud_batch: draw.Batch2D, quads: [draw.TextQuad]) -> bool needs { draw.Gpu } fails { draw.GpuError } {
+    render_offscreen_pbr_with(mut r, mut ring, frame_id, desc, items, skinned_items, joint_matrices,
+        additive_particles, alpha_particles, hud_batch, quads, no_diag_overlay)?
+}
+
+pub fn render_offscreen_pbr_with(mut r: draw.PbrRenderer3D, mut ring: AsyncColorReadbackRing, frame_id: u64,
+    desc: draw.PbrSceneDesc, items: [draw.PbrItem3D], skinned_items: [draw.PbrSkinnedItem3D],
+    joint_matrices: [math.Mat4], additive_particles: [draw.ParticleGpu], alpha_particles: [draw.ParticleGpu],
+    hud_batch: draw.Batch2D, quads: [draw.TextQuad],
+    before_hud: (mut draw.PbrRenderer3D, draw.CmdHandle, draw.TextureHandle) -> Result<(), draw.GpuError>)
+    -> bool needs { draw.Gpu } fails { draw.GpuError } {
+    let (w, h, format) = (ring.width, ring.height, r.format())
+    let queued = queue_color_frame(mut ring, frame_id, format) { cmd, target => try {
+        r.resize(w, h)?
+        r.record_pbr(cmd, target, desc, items, skinned_items, joint_matrices,
+            additive_particles, alpha_particles, hud_batch, quads, before_hud)?
+    } }?
+    if queued { r.note_presented() }
+    queued
+}
+
+pub fn render_offscreen_2d(mut r: draw.Renderer2D, mut ring: AsyncColorReadbackRing, frame_id: u64,
+    batch: draw.Batch2D, quads: [draw.TextQuad], clear: (f32, f32, f32, f32))
+    -> bool needs { draw.Gpu } fails { draw.GpuError } {
+    let (w, h, format) = (ring.width, ring.height, r.format())
+    let queued = queue_color_frame(mut ring, frame_id, format) { cmd, target => try {
+        r.resize(w, h)?
+        let _ = r.record_2d(cmd, target, w, h, batch, quads, clear)?
+    } }?
+    if queued { r.note_presented() }
+    queued
+}
+
+pub fn LabRenderer2D.render_offscreen(mut r: LabRenderer2D, mut ring: AsyncColorReadbackRing, frame_id: u64,
+    batch: draw.Batch2D, quads: [draw.TextQuad], clear: (f32, f32, f32, f32))
+    -> bool needs { draw.Gpu } fails { draw.GpuError } {
+    render_offscreen_2d(mut r.inner, mut ring, frame_id, batch, quads, clear)?
+}

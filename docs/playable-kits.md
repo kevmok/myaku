@@ -75,15 +75,31 @@ correspond to **Space**, **E** and **Shift** by default.
 - `schemas/` and `.vscode/settings.json` provide editor completion.
   `myaku schema all` refreshes the full schema set. Use `--out DIR` for
   a separate copy.
-- `package.blood` lives at the project root alongside `workspace.blood` (with
-  `"."` as the root workspace member) and `src/main.blood`. `src/main.blood`
-  implements `author.ProjectGame` over the local simulation in `engine/pkg/`,
-  exposes an editable `apply_custom_rules` hook (plus custom presentation
-  entity/light/trail/FX lists), and delegates `main()` to
-  `author.run_project_cli`. Run `blood run .` with Blood 0.0.25 from the game
-  directory to test rules directly (`--list-scenarios`, `--scenario NAME`,
-  `--scenario-file PATH`, `--json`, `--dump-snapshots PATH`,
-  `--verify-reload-checkpoint PATH`).
+- `package.blood` lives at the project root alongside `src/main.blood` and
+  `package.lock`. Projects scaffolded from an installed Myaku bundle (or with
+  `--sdk DIR`) write `myaku.toolchain.json` pinning an immutable, digest-verified
+  SDK under `$MYAKU_HOME/sdks/<version>-<digest12>/` (with no copied `engine/pkg/`
+  tree and no `dev/` member); `myaku play --headless`, `myaku play --capture`,
+  MCP `project.run`/`project.apply`, `myaku studio`, and
+  `tools/package_release.sh --project` resolve that pin before installed latest,
+  verify the active compiler version/commit/stdlib vintage, and materialize only
+  the allowlisted runtime+host closure into a private stage (using an ephemeral
+  private non-shipping capture runner for `--capture` / snapshot dumps). Run
+  `myaku sdk fetch .` once on a fresh machine if locked `.Blood` packages are not
+  cached yet (opt-in), `myaku sdk run .` for minimal `2d`/`3d` starters, and
+  `myaku sdk pin . --sdk DIR` to switch `myaku.toolchain.json` and `package.lock`
+  together.
+  Projects scaffolded from a source checkout (`--engine-path <checkout>`) and
+  preserved v1 vendored projects (`engine/pkg/` + `workspace.blood` without
+  `myaku.toolchain.json`) remain supported as pinned legacy inputs: `src/main.blood`
+  implements `project.ProjectGame` over the pure shipping simulation, exposes an
+  editable `apply_custom_rules` hook (plus custom presentation entity/light/trail/FX
+  lists), and delegates `main()` to `project_cli.run_project_cli` (zero `author`
+  dependency in the shipping root). Checkout vendored starters also include a
+  separate `dev/` workspace member for dev-only tooling flags (`--dump-snapshots`,
+  `--emit-reload-checkpoint`, `--verify-reload-checkpoint`); for `myaku dev
+  --reload-build`, target `dev` (`blood build --frozen dev -o .myaku/bin/runner`).
+  `dev/` is never included in standalone shipping bundles.
 
 ## Record and check a route
 
@@ -139,20 +155,68 @@ rules. Explicit paths are relative to your working directory.
 
 Build a custom project into a self-contained macOS bundle (executable,
 manifest-packed `assets.mpak`, `libSDL3.0.dylib`, and `README.txt`) with the
-exact `src/*.blood` compiled into the shipping `ProjectGame` host:
+exact `src/*.blood` compiled into the shipping `ProjectGame` / `ProjectGameV2` host:
 
 ```sh
-tools/package_release.sh --project path/to/game --out dist/my-game-macos
+tools/package_release.sh --project path/to/game --out dist/my-game-macos --verify
 ./dist/my-game-macos/my-game --pak ./dist/my-game-macos/assets.mpak --strict-pak
 ./dist/my-game-macos/my-game --pak ./dist/my-game-macos/assets.mpak --strict-pak --headless --json
 ```
 
+For custom projects whose packed assets differ from the standard starter lists
+(`tests/isolation/generated.assets.allow` or `tests/isolation/generated.topdown2d.assets.allow`),
+pass an independently reviewed, C-locale sorted allowlist with `--asset-allow PATH`.
+
 `--strict-pak` disables all loose-file disk fallback and requires every asset
 to be served from the verified `.mpak` archive. Both `myaku-player` and every
-standalone `--project` binary pass the full `otool -L`, `strings`, `nm`
-(stripped and `--symbols`), and `blood pkg why` isolation gate ensuring zero
-`lab`, `observe`, `plugin`, `myaku_mcp`, `codemode`, `lua`, `http`, `jsonrpc`,
-`studio`, or `baku` code ships.
+standalone `--project` binary pass `tools/shipping_audit` plus `otool -L`,
+`strings`, `nm` (stripped and `--symbols`), and `blood pkg why` ensuring zero
+`author`, `inspector`, `draw_diag`, `audio_cook`, `lab`, `observe`, `plugin`,
+`myaku_mcp`, `codemode`, `lua`, `http`, `jsonrpc`, `studio`, or `baku` code ships.
+
+## Migrating a v0.3.8 starter to v0.3.9
+
+Starting in `v0.3.9`, `pkg/author` is forbidden in the shipping package graph.
+Starters generated on `v0.3.8` (or earlier) still run locally against their
+vendored `engine/`, but `tools/package_release.sh --project` rejects them until
+migrated:
+
+1. **Root `package.blood`:** Remove `Dep { name: "author", ... }` and ensure
+   `project` (`caps: []`) and `project_cli` (`caps: [.Fs, .Stdio]`) are declared.
+2. **Game code (`src/*.blood`):** Replace `author.Project*`, `author.Present*`,
+   and `author.Error` (in `checkpoint`/`restore`) with `project.*`, delete
+   `StarterProjectAdapter` along with its `to_proj_*`/`from_proj_input` helpers
+   (simplifying `[to_proj_scenario(spec) for spec in starter_scenarios(...)]` to
+   `starter_scenarios(...)`), remove the `if project_cli.has_dev_flag(cli_args) { return author.run_project_dev_cli(...) }`
+   branch from `main()`, and pass `mut game` directly to
+   `project_cli.run_project_cli(mut game, cli_args, expected_map)`.
+3. **Optional `dev/` sidecar:** If you use `myaku dev --reload-build` or
+   `--dump-snapshots`, add `dev/package.blood` (depending on `..`, `author`,
+   `project`, `project_cli`) and `dev/main.blood` (delegating dev flags to
+   `author.run_project_v1_dev_cli` / `author.run_project_factory_dev_cli_with`),
+   add `"dev"` to `workspace.blood` `members`, and target `dev` in reload builds
+   (`blood build --frozen dev -o .myaku/bin/runner`).
+4. **Verify packaging:** Run `tools/package_release.sh --project <dir> --verify`.
+
+### v0.3.9 `author` API migration table (for tools and plugins)
+
+Blood `0.0.26` does not support bare type aliases (`pub type A = B`), so runtime
+schemas moved out of `pkg/author` into pure `pkg/content` (`caps: []`) and load-time
+VFX IO moved to `pkg/procgen`:
+
+| Old (`v0.3.8`) | New (`v0.3.9`) | Notes |
+| --- | --- | --- |
+| `author.Scene2D`, `EntityDef2D`, `SpringDef2D`, `TriggerLink2D` | `content.Scene2D`, `EntityDef2D`, `SpringDef2D`, `TriggerLink2D` | Pure `caps: []` |
+| `author.Scene3D`, `EntityInstance3D`, `ResolvedEntity3D`, `Presentation3D`, `ArtDirection` | `content.Scene3D`, `EntityInstance3D`, `ResolvedEntity3D`, `Presentation3D`, `ArtDirection` | Pure `caps: []`; `draw.ArtDirection` remains GPU-side |
+| `author.Prefab3D`, `PrefabLibrary`, `PrefabVariant3D`, `NodeOverride3D`, `BrushNode3D` | `content.Prefab3D`, `PrefabLibrary`, `PrefabVariant3D`, `NodeOverride3D`, `BrushNode3D` | Pure `caps: []` |
+| `author.ContentPackManifest` (`slots: Map<str, str>`) | `content.ContentPackManifest` (`slots: Vec<ContentPackSlot>`) | Deterministic sorted `Vec`; use `slot_path`, `sorted_slot_names`, `from_slot_pairs`, `content.resolve_slot_texts`, `content.content_hash` |
+| `author.VfxLibrary`, `VfxRecipe`, `VfxLook` (`slots: Map<str, Vec<f32>>`), `VfxSet`, `VfxPlay`, `VfxError` | `content.VfxLibrary`, `VfxRecipe`, `VfxLook` (`slots: Vec<VfxColorSlot>`), `VfxSet`, `VfxPlay`, `VfxError` | Use `slot_get`/`slot_set`/`slot_remove`/`slot_names` on `VfxLook`; JSON wire format & BLAKE3 hashes unchanged |
+| `author.VfxLibrary.load(dir)` / `author.vfx_glb_mesh` / `VfxStyleDef.gradient_lut()` | `procgen.load_vfx_library(dir)` / `procgen.vfx_glb_mesh` / `procgen.vfx_gradient_lut(style)` | Keeps `pkg/content` free of `Fs` and `draw` |
+| `author.ProjectGame`, `ProjectInput`, `ProjectEvents`, `ProjectCheckpoint`, `PresentSnapshot*` | `project.ProjectGame`, `ProjectInput`, `ProjectEvents`, `ProjectCheckpoint`, `PresentSnapshot*` | Pure simulation protocol (`pkg/project`, `caps: []`); use `project_cli` for runtime CLI |
+| `gameui.build_inspector*`, `build_net_inspector`, `StudioBench*` | `inspector.build_inspector*`, `build_net_inspector`, `StudioBench*` | Lab/Studio UI split into `pkg/inspector` |
+| `draw.DebugDraw`, `DebugRenderer`, `Lab*` capture/readback/picking/overdraw (`capture_scene_rgba`, `capture_frame_rgba`, `capture_visibility_128x72`, `capture_vfx_overdraw`, `AsyncVisibilityRing`, `AsyncColorReadbackRing`, `embedded_msl_shaders*`, `embedded_studio_msl_shaders`, `embedded_vfx_overdraw_msl_shaders`) | `draw_diag.DebugDraw`, `DebugRenderer`, `LabRenderer2D`, `LabRenderer3D`, `LabPbrRenderer3D`, `LabSpriteLit2DRenderer`, `capture_radiance*`, `AsyncVisibilityRing`, `AsyncColorReadbackRing`, `embedded_msl_shaders*`, `embedded_studio_msl_shaders`, `embedded_vfx_overdraw_msl_shaders` | Lab-only GPU diagnostics, picking, and readbacks split into `pkg/draw_diag` |
+| `myaku_audio.AudioEngine.{cook_clip, register_cooked_*, cook_impacts, attach_cooked_footsteps}` | `audio_cook.{cook_clip, register_cooked_*, cook_impacts, attach_cooked_footsteps}` | Lab-only PCM cooking split into `pkg/audio_cook` |
+| `author.from_content_error(e)` | Bridge helper in `pkg/author` | Converts `content.Error` to `author.Error` |
 
 ## Check the same game from an agent
 
@@ -180,7 +244,7 @@ independent loot sample uses its own seed.
 
 ## Build from a checkout
 
-With Blood 0.0.25 and SDL3 installed, run these commands at the repo root.
+With Blood 0.0.28 and SDL3 installed, run these commands at the repo root.
 Keep the three binaries together. Generate the project from the checkout
 so the CLI can copy its local SDK. The portable tarball also bundles that SDK.
 

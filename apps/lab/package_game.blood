@@ -1,0 +1,167 @@
+namespace lab_app
+
+pub struct PackageCommandOptions {
+    pub project_dir: str
+    pub out_dir: str
+    pub verify: bool = false
+    pub scenario: Option<str> = .None
+    pub sdk_dir: Option<str> = .None
+    pub asset_allow_path: Option<str> = .None
+    pub json: bool = false
+}
+
+priv fn check_package_allowlist(path: str, sorted: [str]) needs { std.sys.Fs } fails { project_build.BuildError } {
+    let text = project_build.read_text_nofollow(path)?
+    let lines = text.lines()
+    if lines.is_empty() || lines.len() != sorted.len() {
+        fail .InvalidManifest { path: path.clone(), detail: "asset allowlist does not match the project inventory" }
+    }
+    for i in 0..lines.len() {
+        if lines[i] != sorted[i] || lines[i].trim_view() != lines[i] || lines[i].is_empty() {
+            fail .InvalidManifest { path: path.clone(), detail: "expected sorted asset '${sorted[i]}' at line ${i + 1}" }
+        }
+    }
+}
+
+priv fn add_packed_asset(mut b: assets.MpakBuilder, path: str, kind: assets.AssetKind, bytes: [u8])
+    fails { project_build.BuildError } {
+    let id = b.add_asset_by_path(path, kind, 1, bytes) catch {
+        e => fail .ForbiddenContent { path: path.clone(), detail: "cannot add to assets.mpak: $e" }
+    }
+    if id.raw != author.packed_asset_id(path) {
+        fail .InvalidManifest { path: path.clone(), detail: "asset receipt ID differs from archive ID" }
+    }
+}
+
+priv fn package_shaders(mut b: assets.MpakBuilder, sdk: project_build.InstalledSdk)
+    -> u64 needs { std.sys.Fs } fails { project_build.BuildError } {
+    let path = std.path.join(sdk.sdk_dir, project_build.SDK_SHADER_MANIFEST_REL)
+    let json = project_build.read_text_nofollow(path)?
+    project_build.verify_bytes_sha256(json, project_build.ProvisioningChecksum {
+        label: path.clone(), expected_sha256: sdk.manifest.shader_manifest_sha256.clone()
+    })?
+    let main = std.json.decode<draw.ShaderManifest>(json) catch {
+        e => fail .InvalidManifest { path, detail: "shader manifest: $e" }
+    }
+    let index = draw.shipping_shader_index(main) catch {
+        e => fail .InvalidManifest { path, detail: "shipping shader index: $e" }
+    }
+    let rows = draw.resolve_cooked_index(index, .Shipping) catch {
+        e => fail .InvalidManifest { path, detail: "shipping stage contract: $e" }
+    }
+    let target = sdk.manifest.host_target
+    let format = if target.starts_with("macos") { draw.ShaderTargetFormat.Msl }
+        else if target.starts_with("windows") { draw.ShaderTargetFormat.Dxil } else { draw.ShaderTargetFormat.Spirv }
+    if rows.format() != format || rows.ids().len() != 81 {
+        fail .InvalidManifest { path, detail: "expected 81 shipping stages for $target" }
+    }
+    let files: Map<str, Vec<u8>> = Map.new()
+    let remaining: u64 = 32 * 1024 * 1024
+    for row in index.shaders {
+        if !core.is_project_relative_path(row.cooked) || (format == .Msl && !row.cooked.ends_with(".metal")) {
+            fail .InvalidPath { path: row.cooked.clone(), detail: "invalid target shader path" }
+        }
+        let bytes = project_build.read_regular_nofollow(std.path.join(sdk.sdk_dir, row.cooked), remaining)?
+        remaining -= bytes.len()
+        files.insert(row.cooked.clone(), move bytes)
+    }
+    let checked = draw.validate_shader_blobs_strict(rows, move files) catch {
+        e => fail .InvalidManifest { path, detail: "shipping shader payload: $e" }
+    }
+    for row in index.shaders {
+        let .Some(bytes) = checked.blob(row.id) else { fail .MissingFile { path: row.cooked.clone() } }
+        add_packed_asset(mut b, row.cooked, .RawBlob, bytes.view_of())?
+    }
+    add_packed_asset(mut b, project_build.SDK_SHADER_MANIFEST_REL, .RawBlob, std.json.encode(index))?
+    index.shaders.len()
+}
+
+priv fn cook_game_pack(root: str, sdk: project_build.InstalledSdk, allow: Option<str>, runner_data: Option<str>)
+    -> project_build.PackagePayload needs { std.sys.Fs } fails { project_build.BuildError } {
+    let inputs = author.load_shipping_assets(root) catch {
+        e => fail .InvalidManifest { path: root.clone(), detail: author_detail(move e) }
+    }
+    let paths = inputs.files.keys_view().to_vec()
+    paths.sort()
+    if allow is .Some(path) { check_package_allowlist(path, paths)? }
+    let b = assets.MpakBuilder.new()
+    for key in paths {
+        let .Some(bytes) = inputs.files.remove(key) else { fail .MissingFile { path: key.clone() } }
+        let kind = match author.classify_project_asset_path(key) {
+            .TexturePng => assets.AssetKind.Texture
+            .AudioWav => {
+                let _ = myaku_audio.decode_wav_clip(bytes, inputs.game.audio_sample_rate) catch {
+                    e => fail .InvalidManifest { path: key.clone(), detail: "invalid audio wav: $e" }
+                }
+                assets.AssetKind.AudioClip
+            }
+            .Font => assets.AssetKind.Font
+            _ => pack_kind(key)
+        }
+        add_packed_asset(mut b, key, kind, bytes)?
+        if runner_data is .Some(dir) {
+            let dest = std.path.join(dir, key)
+            let _ = project_build.ensure_dir_no_symlink(std.path.parent(dest) ?? dir)?
+            project_build.write_file_create_new(dest, bytes)?
+        }
+    }
+    let shader_count = package_shaders(mut b, sdk)?
+    let pak = b.build() catch { e => fail .InvalidManifest { path: "assets.mpak", detail: "$e" } }
+    let archive = assets.MpakArchive.open_verified(move pak) catch {
+        e => fail .InvalidManifest { path: "assets.mpak", detail: "integrity: $e" }
+    }
+    if archive.entry_count() != paths.len() + shader_count + 1 {
+        fail .InvalidManifest { path: "assets.mpak", detail: "incorrect archive inventory" }
+    }
+    for receipt in inputs.graph.receipts {
+        let chunk = archive.read_slice(core.AssetId { raw: receipt.asset_id }) catch {
+            _ => fail .MissingFile { path: receipt.path.clone() }
+        }
+        project_build.verify_bytes_sha256(chunk, project_build.ProvisioningChecksum {
+            label: receipt.path.clone(), expected_sha256: receipt.sha256.clone(), expected_bytes: .Some(receipt.bytes)
+        })?
+    }
+    project_build.PackagePayload {
+        bin_name: play_proj_bin_name(inputs.game.name), pak: assets.MpakArchive.into_bytes(move archive)
+        scenario: .None, asset_count: paths.len(), shader_count
+    }
+}
+
+pub layer CreatorGameCooker: project_build.GamePackCooker needs { std.sys.Fs } {
+    fn cook(root: str, sdk: project_build.InstalledSdk, allow: Option<str>, runner_data: Option<str>)
+        -> project_build.PackagePayload fails { project_build.BuildError } {
+        cook_game_pack(root, sdk, allow, runner_data)?
+    }
+}
+
+priv fn package_creator_game(opts: PackageCommandOptions) -> project_build.PackageGameResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { project_build.BuildError } {
+    let installed: Option<str> = .Some(own_program())
+    let host = sdk_env_from({ key => std.sys.Env.var(key) })
+    let env = strip_env_keys(play_env_from({ key => std.sys.Env.var(key) }), ["BLOOD_DB", "LIBRARY_PATH", "LD_LIBRARY_PATH"])
+    if host.myaku_sdl3_cache is .Some(dir) { env.push("MYAKU_SDL3_CACHE=$dir") }
+    let root = project_build.check_no_symlinks_to_dir(opts.project_dir)?
+    let temp = play_temp_base(root, env) catch { e => fail .InvalidPath { path: root, detail: e.detail } }
+    let request = project_build.PackageGameOptions {
+        project_root: root, out_dir: opts.out_dir.clone(), verify: opts.verify, scenario: opts.scenario.clone()
+        asset_allow_path: opts.asset_allow_path.clone(), installed_bin: installed.clone()
+        sdk_dir: opts.sdk_dir.clone(), default_sdk_dir: host.myaku_sdk_dir.clone()
+        store_roots: lab_sdk_store_roots(installed, host), host_env: env, temp_parent: temp
+    }
+    provide { CreatorGameCooker } { project_build.package_creator_game(request)? }
+}
+
+pub fn run_package_game(opts: PackageCommandOptions) -> (str, bool)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    match try package_creator_game(opts) {
+        .Ok(r) => {
+            if opts.json { return ("${std.json.encode(r)}\n", true) }
+            let evidence = if r.verified { "[Observed]" } else { "[Structural]" }
+            ("$evidence ${r.out_dir}/${r.bin_name} assets=${r.asset_count} shaders=${r.shader_count} verified=${r.verified}\n", true)
+        }
+        .Err(e) => {
+            if opts.json { return ("{\"ok\":false,\"error\":${std.json.encode(e.code())},\"detail\":${std.json.encode(e.detail())}}\n", false) }
+            ("myaku package: $e\n", false)
+        }
+    }
+}

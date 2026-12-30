@@ -1,4 +1,4 @@
-// Isolated build, smoke-verified atomic multi-file reload, and compiled execution
+// Isolated build, smoke-verified project edits, and compiled execution
 // for executable Blood `ProjectGame` workspaces (`myaku.project.apply`, `myaku.project.run`,
 // and compiled `myaku.gameplay.verify`).
 namespace myaku_mcp
@@ -10,18 +10,30 @@ priv const MAX_RUNNER_OUTPUT_BYTES: u64 = 4_000
 
 /// Strict allowlist passed to every `blood build` and compiled project subprocess.
 /// Everything else (AWS_*, OPENAI_*, ANTHROPIC_*, GITHUB_*, MYAKU_*, etc.) is stripped.
-priv const CLEAN_ENV_ALLOWLIST: [str; 7] = [
+priv const CLEAN_ENV_ALLOWLIST: [str; 11] = [
     "PATH"
     "HOME"
     "TMPDIR"
     "BLOOD_DB"
+    "BLOOD_PKG_CACHE"
+    "BLOOD_TOOLCHAIN"
     "BLOOD_CC"
     "BLOOD_CPU"
     "LC_ALL"
+    "LIBRARY_PATH"
+    "LD_LIBRARY_PATH"
 ]
 
-priv const READ_ALLOWLIST_ENV_SCRIPT: str =
-    r#"for k in PATH HOME TMPDIR BLOOD_DB BLOOD_CC BLOOD_CPU LC_ALL; do eval "set -- \"\${$k+x}\" \"\$$k\""; if [ "$1" = x ]; then printf '%s=%s\0' "$k" "$2"; fi; done"#
+priv struct HostProjectEnv {
+    env: Vec<str> = []
+    sdl_cache: Option<str> = .None
+    myaku_home: Option<str> = .None
+    myaku_sdk_dir: Option<str> = .None
+}
+
+priv const PINNED_SDL3_CACHE_REL: str = ".cache/myaku/sdl3-3.4.22"
+priv const SDL3_LINK_SETUP_HINT: str =
+    "SDL 3.4.22 link cache not found; run 'tools/sdl3_pin.sh --fetch' and 'eval \"$(tools/sdl3_pin.sh --env)\"' in a Myaku checkout"
 
 priv struct StagedProjectFile {
     rel: codemode.JailedPath
@@ -29,14 +41,8 @@ priv struct StagedProjectFile {
     content: str
 }
 
-priv struct ProjectFileBackup {
-    rel: str
-    abs: str
-    previous: Option<Vec<u8>>
-    new_bytes: Vec<u8>
-}
-
 priv struct ProjectBuildResult {
+    runtime_env: Option<Vec<str>> = .None
     ok: bool
     summary: str
     audit: Vec<str>
@@ -44,7 +50,7 @@ priv struct ProjectBuildResult {
 
 priv struct ProjectExecOutcome {
     ok: bool
-    report: Option<author.ProjectRunReport>
+    report: Option<project.ProjectRunReport>
     summary: str
     audit: Vec<str>
 }
@@ -65,73 +71,388 @@ priv fn clean_env_from_entries(entries: [str]) -> Vec<str> {
     out
 }
 
-/// Reads only `CLEAN_ENV_ALLOWLIST` from the host process without requiring `std.sys.Env`
-/// on the engine bridge layers. Fails closed to an empty environment on any error so ambient
-/// credentials can never leak into a build or compiled game binary.
-priv fn clean_project_env() -> Vec<str> needs { std.sys.Process } {
-    let cmd = std.sys.command("/bin/sh")
-    cmd.args = ["-c", READ_ALLOWLIST_ENV_SCRIPT.clone()]
-    cmd.timeout_ns = 5_000_000_000
-    cmd.stdout = .Capture
-    cmd.stderr = .Capture
-    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return [] }
-    if out.timed_out || !(out.status is .Code { code: 0 }) { return [] }
-    clean_env_from_entries(out.stdout.split("\x00"))
-}
-
-priv fn project_dir_for_rel(root_canon: str, rel_proj: str) -> Option<str> needs { std.sys.Fs } {
-    if rel_proj.is_empty() || rel_proj == "." { return .None }
-    let (rel, abs) = (try canonicalize_within_root(root_canon, rel_proj)).ok()?
-    let _ = (try refuse_links(root_canon, rel.segments())).ok()?
-    if file_exists(std.path.join(abs, "package.blood")) { .Some(abs) } else { .None }
-}
-
-priv fn active_project_dir(st: EngineState) -> str needs { std.sys.Fs } fails { codemode.BridgeError } {
-    let root_canon = canonical_root(st.config.workspace_root) catch { e => fail path_error(e) }
-    if file_exists(std.path.join(root_canon, "package.blood")) { return root_canon }
-    if !st.source.path.is_empty() {
-        if project_dir_for_rel(root_canon, project_root(st.source.path)) is .Some(dir) { return dir }
-    }
-    if st.config.default_scene is .Some(scene) {
-        if project_dir_for_rel(root_canon, project_root(scene)) is .Some(dir) { return dir }
-    }
-    fail op_error("project_invalid", "no Blood project (package.blood) found at workspace root or active scene project")
-}
-
-/// Returns the active project directory only when `game.json` declares `entry_module` and both
-/// `package.blood` and the resolved entry module exist without symlinks.
-priv fn active_compiled_project(st: EngineState) -> Option<(str, core.GameManifest)> needs { std.sys.Fs } {
-    let root_canon = (try canonical_root(st.config.workspace_root)).ok()?
-    let candidates: Vec<str> = []
-    if !st.source.path.is_empty() {
-        let rel = project_root(st.source.path)
-        if !rel.is_empty() && rel != "." {
-            if project_dir_for_rel(root_canon, rel) is .Some(dir) { candidates.push(dir) }
-        }
-    }
-    if file_exists(std.path.join(root_canon, "package.blood")) && !candidates.contains(root_canon) {
-        candidates.push(root_canon.clone())
-    }
-    for dir in candidates {
-        let manifest_path = std.path.join(dir, "game.json")
-        if !file_exists(manifest_path) { continue }
-        if (try refuse_links(dir, ["game.json"])).is_err() { continue }
-        let .Ok(raw) = try read_text_file(manifest_path, 262_144) else { continue }
-        let .Ok(manifest) = try core.GameManifest.parse(raw) else { continue }
-        if !manifest.has_entry_module() { continue }
-        let entry = manifest.entry_module.clone()
-        if !core.is_project_entry_module(entry) { continue }
-        if (try refuse_links(dir, ["package.blood"])).is_err() { continue }
-        if (try refuse_links(dir, entry.split("/"))).is_err() { continue }
-        if file_exists(std.path.join(dir, "package.blood")) && file_exists(std.path.join(dir, entry)) {
-            return .Some((dir.clone(), manifest))
-        }
+priv fn project_env_value(entries: [str], key: str) -> Option<str> {
+    let prefix = "$key="
+    for entry in entries {
+        if entry.starts_with(prefix) { return .Some(entry[prefix.len()..].clone()) }
     }
     .None
 }
 
+priv fn project_set_env_entry(mut entries: Vec<str>, key: str, value: str) {
+    let prefix = "$key="
+    for i in 0..entries.len() {
+        if entries[i].starts_with(prefix) {
+            entries[i] = "$key=$value"
+            return
+        }
+    }
+    entries.push("$key=$value")
+}
+
+priv fn forbidden_sdl_cache_dir(path: str) -> bool {
+    if !path.starts_with("/") || path.contains(":") || path.contains("\n") || path.contains("\x00") {
+        return true
+    }
+    for prefix in ["/opt/homebrew", "/usr/local", "/Library/Frameworks"] {
+        if path == prefix || path.starts_with("$prefix/") { return true }
+    }
+    false
+}
+
+/// Derives `LIBRARY_PATH` (and on Linux `LD_LIBRARY_PATH`) from the verified pinned SDL 3.4.22
+/// cache when `LIBRARY_PATH` is unset, without forwarding `MYAKU_SDL3_CACHE` to compiled games.
+priv fn apply_pinned_sdl_link_env(mut env: Vec<str>, cache_override: Option<str>) needs { std.sys.Fs } {
+    let has_lib = match project_env_value(env, "LIBRARY_PATH") {
+        .Some(v) if !v.is_empty() => true
+        _ => false
+    }
+    if has_lib { return }
+    let raw_cache = match cache_override {
+        .Some(c) if !c.is_empty() => c
+        _ => match project_env_value(env, "HOME") {
+            .Some(home) if !home.is_empty() => std.path.join(home, PINNED_SDL3_CACHE_REL)
+            _ => return
+        }
+    }
+    if forbidden_sdl_cache_dir(raw_cache) { return }
+    if !((try std.sys.Fs.lstat(raw_cache)) is .Ok(st) && st.kind == .Dir) { return }
+    let .Ok(cache_canon) = try std.sys.Fs.resolve(raw_cache) else { return }
+    if forbidden_sdl_cache_dir(cache_canon) { return }
+    let lib_dir = std.path.join(cache_canon, "lib")
+    if !((try std.sys.Fs.lstat(lib_dir)) is .Ok(st) && st.kind == .Dir) { return }
+    let link_dir = std.path.join(cache_canon, "link")
+    if (try std.sys.Fs.lstat(link_dir)) is .Ok(st) && st.kind == .Dir
+        && (try std.sys.Fs.lstat(std.path.join(link_dir, "libSDL3.dylib"))) is .Ok(ls) && ls.kind == .File
+        && (try std.sys.Fs.lstat(std.path.join(lib_dir, "libSDL3.0.dylib"))) is .Ok(ds) && ds.kind == .File {
+        project_set_env_entry(mut env, "LIBRARY_PATH", link_dir)
+        return
+    }
+    if (try std.sys.Fs.lstat(std.path.join(lib_dir, "libSDL3.so.0"))) is .Ok(so) && so.kind == .File
+        && (std.sys.Fs.exists(std.path.join(lib_dir, "libSDL3.so")) ?? false) {
+        project_set_env_entry(mut env, "LIBRARY_PATH", lib_dir)
+        let has_ld = match project_env_value(env, "LD_LIBRARY_PATH") {
+            .Some(v) if !v.is_empty() => true
+            _ => false
+        }
+        if !has_ld { project_set_env_entry(mut env, "LD_LIBRARY_PATH", lib_dir) }
+    }
+}
+
+priv fn non_empty_trimmed_opt(opt: Option<str>) -> Option<str> {
+    let .Some(v) = opt else { return .None }
+    let t = v.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+// The bridge grants Process but not Env. Read one named value at a time so
+// embedded newlines cannot inject entries and unrelated secrets are never captured.
+pub fn host_project_var(key: str) -> Option<str> needs { std.sys.Process } {
+    if !has_name(CLEAN_ENV_ALLOWLIST, key) && !has_name(["MYAKU_HOME", "MYAKU_SDK_DIR", "MYAKU_SDL3_CACHE"], key) {
+        return .None
+    }
+    let cmd = std.sys.command("/usr/bin/printenv")
+    cmd.args = [key.clone()]
+    cmd.timeout_ns = 2_000_000_000
+    let .Ok(out) = try std.sys.run_bytes(cmd, 65536) else { return .None }
+    if out.timed_out || out.truncated || !(out.status is .Code { code: 0 }) { return .None }
+    let .Ok(raw) = try std.bytes.to_str(out.stdout) else { return .None }
+    if !raw.ends_with("\n") { return .None }
+    .Some(raw[..raw.len() - 1].clone())
+}
+
+priv fn read_host_project_env() -> HostProjectEnv needs { std.sys.Fs, std.sys.Process } {
+    let env: Vec<str> = []
+    for key in CLEAN_ENV_ALLOWLIST {
+        if host_project_var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    let cache = host_project_var("MYAKU_SDL3_CACHE")
+    apply_pinned_sdl_link_env(mut env, cache)
+    HostProjectEnv {
+        env, sdl_cache: cache
+        myaku_home: non_empty_trimmed_opt(host_project_var("MYAKU_HOME"))
+        myaku_sdk_dir: non_empty_trimmed_opt(host_project_var("MYAKU_SDK_DIR"))
+    }
+}
+
+priv fn mcp_sdk_store_roots(st: EngineState, host: HostProjectEnv) -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    for raw in st.options.sdk_store_roots {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() && !out.contains(trimmed) {
+            out.push(trimmed)
+        }
+    }
+    if (try std.sys.Process.self_path()) is .Ok(exe_path) && !exe_path.trim().is_empty() {
+        let flavor = std.path.host_flavor()
+        if (try std.path.parent_in(flavor, exe_path)) is .Ok(bin_dir) && !bin_dir.is_empty() {
+            if (try std.path.parent_in(flavor, bin_dir)) is .Ok(prefix) && !prefix.is_empty() && !out.contains(prefix) {
+                out.push(prefix)
+            }
+        }
+    }
+    if non_empty_trimmed_opt(host.myaku_home) is .Some(mh) {
+        if !out.contains(mh) { out.push(mh) }
+    }
+    if non_empty_trimmed_opt(project_env_value(host.env, "HOME")) is .Some(home) {
+        let user_store = std.path.join_in(std.path.host_flavor(), home, ".myaku")
+        if !user_store.is_empty() && !out.contains(user_store) {
+            out.push(user_store)
+        }
+    }
+    out
+}
+
+priv fn mcp_default_sdk_dir(st: EngineState, host: HostProjectEnv) -> Option<str> {
+    match non_empty_trimmed_opt(st.options.default_sdk_dir) {
+        .Some(dir) => .Some(dir)
+        .None => non_empty_trimmed_opt(host.myaku_sdk_dir)
+    }
+}
+
+priv fn build_error_to_bridge(e: project_build.BuildError) -> codemode.BridgeError {
+    let code = match e {
+        .Process { .. } if e.code() == "compiler_not_found" => "compiler_not_found"
+        .Process { .. } => "project_build_failed"
+        .SymlinkRefused { .. } | .InvalidPath { .. } => "invalid_path"
+        _ => "project_invalid"
+    }
+    op_error(code, "${e.code()}: ${e.detail()}")
+}
+
+priv fn stage_has_toolchain_pin(stage: str) -> bool needs { std.sys.Fs } fails { codemode.BridgeError } {
+    refuse_links(stage, [project_build.TOOLCHAIN_PIN_FILENAME]) catch { e => fail path_error(e) }
+    let pin_path = std.path.join(stage, project_build.TOOLCHAIN_PIN_FILENAME)
+    match try std.sys.Fs.lstat(pin_path) {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail op_error("invalid_path", "symlink_refused: toolchain pin is a symbolic link")
+            }
+            if st.kind != .File {
+                fail op_error("project_invalid", "invalid_manifest: toolchain pin is not a regular file")
+            }
+            true
+        }
+        .Err(e) => {
+            if e.kind == .NotFound { false } else { fail path_error(artifact_io(e)) }
+        }
+    }
+}
+
+priv fn resolve_mcp_project_toolchain(st: EngineState, stage: str, host: HostProjectEnv)
+    -> Option<project_build.ResolvedToolchain> needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
+    let has_pin = stage_has_toolchain_pin(stage)?
+    if !has_pin { return .None }
+    let store_roots = mcp_sdk_store_roots(st, host)
+    let default_sdk = mcp_default_sdk_dir(st, host)
+    let resolved = project_build.resolve_project_sdk(stage, store_roots, default_sdk) catch {
+        e => fail build_error_to_bridge(e)
+    }
+    .Some(resolved)
+}
+
+priv fn project_root_bridge_error(e: author.ProjectRootError) -> codemode.BridgeError {
+    let code = match e {
+        .InvalidManifest { .. } => "project_invalid"
+        .MissingCompiledEntry { .. } => "missing_compiled_entry"
+        .ConflictingManifests { .. } => "conflicting_manifests"
+        .SymlinkEscape { .. } => "invalid_path"
+        .OutsideAuthorizedRoot { .. } => "invalid_path"
+        .MissingScene { .. } => "missing_scene"
+        .AncestorLimitExceeded { .. } => "project_invalid"
+        .ProjectNotFound { .. } => "project_invalid"
+        .InvalidInput { .. } => "project_invalid"
+        .IoFailed { .. } => "invalid_path"
+    }
+    let detail = match e {
+        .InvalidManifest { .. } => "invalid game.json: ${e.detail()}"
+        _ => "${e.code()}: ${e.detail()}"
+    }
+    op_error(code, detail)
+}
+
+priv fn resolve_workspace_project_raw(ws_canon: str, target_path: str, allow_loose_scene: bool, explicit_root: Option<str> = .None)
+    -> author.ResolvedProjectRoot needs { std.sys.Fs } fails { author.ProjectRootError } {
+    author.resolve_project_root(author.ProjectResolveRequest {
+        target_path: target_path.clone()
+        explicit_root: explicit_root.clone()
+        authorized_root: .Some(ws_canon.clone())
+        allow_loose_scene
+    })?
+}
+
+priv fn resolve_workspace_project(ws_root: str, target_path: str, allow_loose_scene: bool, explicit_root: Option<str> = .None)
+    -> author.ResolvedProjectRoot needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let ws_canon = canonical_root(ws_root) catch { e => fail path_error(e) }
+    resolve_workspace_project_raw(ws_canon, target_path, allow_loose_scene, explicit_root) catch {
+        e => fail project_root_bridge_error(e)
+    }
+}
+
+/// Validates a loaded scene path via `author.resolve_project_root`. When `canonicalize_within_root`
+/// followed a symlink, runs the resolver on the lexical path first whenever the path belongs to a
+/// project or crosses into a different directory, preserving same-directory loose-workspace aliases
+/// so `scene.save` can still test alias refusal.
+priv fn resolve_scene_for_load(ws_canon: str, lexical_abs: str, canonical_abs: str)
+    -> author.ResolvedProjectRoot needs { std.sys.Fs } fails { codemode.BridgeError } {
+    if lexical_abs == canonical_abs {
+        return resolve_workspace_project_raw(ws_canon, lexical_abs, true) catch {
+            e => fail project_root_bridge_error(e)
+        }
+    }
+    let resolved_canon = resolve_workspace_project_raw(ws_canon, canonical_abs, true) catch {
+        e => fail project_root_bridge_error(e)
+    }
+    let flavor = std.path.host_flavor()
+    let lex_parent = (try std.path.parent_in(flavor, lexical_abs)).ok() ?? ""
+    let can_parent = (try std.path.parent_in(flavor, canonical_abs)).ok() ?? ""
+    if resolved_canon.manifest.is_some() || lex_parent != can_parent {
+        return resolve_workspace_project_raw(ws_canon, lexical_abs, true) catch {
+            e => fail project_root_bridge_error(e)
+        }
+    }
+    resolved_canon
+}
+
+/// Returns `true` only for a manifest-less legacy Blood package (`package.blood` + `src/` dir,
+/// with zero `game.json` at `dir`). Refuses any symlinked component.
+priv fn is_manifestless_compiled_root(dir: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(std.path.join(dir, "game.json"))).is_ok() { return false }
+    if !file_exists(std.path.join(dir, "package.blood")) { return false }
+    if (try refuse_links(dir, ["package.blood"])).is_err() { return false }
+    if (try refuse_links(dir, ["src"])).is_err() { return false }
+    if (try std.sys.Fs.lstat(std.path.join(dir, "src"))) is .Ok(st) {
+        return st.kind == .Dir
+    }
+    false
+}
+
+priv fn active_target_scene(st: EngineState, ws_canon: str) -> Option<str> {
+    let flavor = std.path.host_flavor()
+    let raw = if !st.source.path.is_empty() {
+        st.source.path.clone()
+    } else if st.config.default_scene is .Some(scene) {
+        scene.clone()
+    } else {
+        return .None
+    }
+    if std.path.is_abs_in(flavor, raw) {
+        .Some(raw)
+    } else {
+        .Some(std.path.join_in(flavor, ws_canon, raw))
+    }
+}
+
+priv fn resolve_reload_project_root(st: EngineState, ws_canon: str) -> str needs { std.sys.Fs } fails { codemode.BridgeError } {
+    if active_target_scene(st, ws_canon) is .Some(scene_abs) {
+        let resolved = resolve_workspace_project_raw(ws_canon, scene_abs, true) catch {
+            e => fail project_root_bridge_error(e)
+        }
+        if resolved.entry_status.is_compiled_ready() {
+            return resolved.root_canon
+        }
+        if resolved.manifest.is_some() {
+            return ws_canon.clone()
+        }
+    }
+    match try resolve_workspace_project_raw(ws_canon, ws_canon, false) {
+        .Ok(resolved) => if resolved.entry_status.is_compiled_ready() { resolved.root_canon.clone() } else { ws_canon.clone() }
+        .Err(.ProjectNotFound { .. }) => ws_canon.clone()
+        .Err(e) => fail project_root_bridge_error(e)
+    }
+}
+
+priv fn root_manifest_has_entry_module(dir: str) -> bool needs { std.sys.Fs } {
+    let manifest_path = std.path.join(dir, "game.json")
+    if !((try std.sys.Fs.lstat(manifest_path)) is .Ok(st) && st.kind == .File) { return false }
+    let raw = (try read_text_file(manifest_path, author.MAX_PROJECT_MANIFEST_BYTES)).ok() ?? return false
+    match try core.GameManifest.parse(raw) {
+        .Ok(m) => m.has_entry_module()
+        .Err(_) => false
+    }
+}
+
+priv fn is_compiled_project_root(dir: str) -> bool needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let dir_canon = canonical_root(dir) catch { e => fail path_error(e) }
+    match try resolve_workspace_project_raw(dir_canon, dir_canon, false) {
+        .Ok(resolved) => resolved.entry_status.is_compiled_ready()
+        .Err(.ProjectNotFound { .. }) => is_manifestless_compiled_root(dir_canon)
+        .Err(.MissingScene { .. }) => {
+            if !root_manifest_has_entry_module(dir_canon) { return false }
+            fail project_root_bridge_error(.MissingScene { root: dir_canon.clone(), scene: "", detail: "entry_scene file does not exist" })
+        }
+        .Err(e) => fail project_root_bridge_error(e)
+    }
+}
+
+priv fn active_project_dir(st: EngineState) -> str needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let ws_canon = canonical_root(st.config.workspace_root) catch { e => fail path_error(e) }
+    if active_target_scene(st, ws_canon) is .Some(scene_abs) {
+        let resolved = resolve_workspace_project_raw(ws_canon, scene_abs, true) catch {
+            e => fail project_root_bridge_error(e)
+        }
+        if resolved.entry_status.is_compiled_ready() {
+            return resolved.root_canon
+        }
+        if resolved.manifest.is_some() {
+            fail op_error("project_invalid", "active project '${resolved.root_canon}' is not a compiled Blood project (missing game.json entry_module)")
+        }
+    }
+    match try resolve_workspace_project_raw(ws_canon, ws_canon, false) {
+        .Ok(resolved) => {
+            if resolved.entry_status.is_compiled_ready() {
+                return resolved.root_canon.clone()
+            }
+            fail op_error("project_invalid", "workspace root is not a compiled Blood project (missing package.blood or game.json entry_module)")
+        }
+        .Err(.ProjectNotFound { .. }) => {
+            if is_manifestless_compiled_root(ws_canon) {
+                return ws_canon
+            }
+            fail op_error("project_invalid", "no compiled Blood project (package.blood + game.json entry_module) found at workspace root or active scene project")
+        }
+        .Err(.MissingScene { scene, .. }) => {
+            if !root_manifest_has_entry_module(ws_canon) {
+                fail op_error("project_invalid", "workspace root is not a compiled Blood project (missing game.json entry_module)")
+            }
+            fail project_root_bridge_error(.MissingScene { root: ws_canon.clone(), scene, detail: "entry_scene file does not exist" })
+        }
+        .Err(e) => fail project_root_bridge_error(e)
+    }
+}
+
+/// Returns the active compiled project directory and manifest when `game.json` declares
+/// `entry_module` and both `package.blood` and the resolved entry module exist without symlinks.
+/// Fails closed on missing compiled entry, conflicting manifests, invalid manifests, or symlinks
+/// instead of falling back to prebuilt kit mode.
+priv fn active_compiled_project(st: EngineState) -> Option<(str, core.GameManifest)> needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let ws_canon = canonical_root(st.config.workspace_root) catch { e => fail path_error(e) }
+    if active_target_scene(st, ws_canon) is .Some(scene_abs) {
+        let resolved = resolve_workspace_project_raw(ws_canon, scene_abs, true) catch {
+            e => fail project_root_bridge_error(e)
+        }
+        if resolved.entry_status.is_compiled_ready() && resolved.manifest is .Some(manifest) {
+            return .Some((resolved.root_canon.clone(), manifest.clone()))
+        }
+        if resolved.manifest.is_some() {
+            return .None
+        }
+    }
+    match try resolve_workspace_project_raw(ws_canon, ws_canon, false) {
+        .Ok(resolved) => {
+            if resolved.entry_status.is_compiled_ready() && resolved.manifest is .Some(manifest) {
+                return .Some((resolved.root_canon.clone(), manifest.clone()))
+            }
+            .None
+        }
+        .Err(.ProjectNotFound { .. }) => .None
+        .Err(e) => fail project_root_bridge_error(e)
+    }
+}
+
 priv fn require_project_exec(st: EngineState) fails { codemode.BridgeError } {
-    if !st.config.allow_writes && !st.options.allow_project_exec {
+    let policy = codemode.WritePolicy { allow_project_exec: st.options.allow_project_exec, allow_writes: st.config.allow_writes }
+    if !policy.project_execution_allowed() {
         fail op_error("exec_disabled", "Native project execution requires allow_project_exec or allow_writes on a trusted workspace.")
     }
 }
@@ -184,9 +505,10 @@ priv struct ProjectBuildKey {
 
 /// Hash the isolated snapshot actually passed to Blood, including every
 /// vendored package. Keep the public decimal hash and a full cache digest.
-priv fn compute_project_build_hash(project_dir: str) -> ProjectBuildKey needs { std.sys.Fs } fails { codemode.BridgeError } {
+priv fn compute_project_build_hash(project_dir: str, use_dev: bool = false) -> ProjectBuildKey needs { std.sys.Fs } fails { codemode.BridgeError } {
     let paths: Set<str> = ["package.blood"]
     let pending: Vec<str> = ["src"]
+    let target = if use_dev && file_exists(std.path.join(project_dir, "dev/package.blood")) { "dev" } else { "." }
     let top = std.sys.Fs.list(project_dir) catch { e => fail path_error(artifact_io(e)) }
     for file in top {
         if file.name.ends_with(".blood") {
@@ -194,7 +516,7 @@ priv fn compute_project_build_hash(project_dir: str) -> ProjectBuildKey needs { 
             let _ = paths.insert(file.name.clone())
         }
     }
-    for name in ["package.blood", "package.lock", "workspace.blood"] {
+    for name in ["package.blood", "package.lock", "workspace.blood", project_build.TOOLCHAIN_PIN_FILENAME] {
         refuse_links(project_dir, [name.clone()]) catch { e => fail path_error(e) }
         let path = std.path.join(project_dir, name)
         if !file_exists(path) { continue }
@@ -223,6 +545,9 @@ priv fn compute_project_build_hash(project_dir: str) -> ProjectBuildKey needs { 
     let sorted = paths.items_view().to_vec()
     sorted.sort()
     let digest = std.hash.Blake3.new()
+    digest.update("target=")
+    digest.update(target)
+    digest.update(b"\x00")
     for rel in sorted {
         let bytes = read_file(std.path.join(project_dir, rel), MAX_MODULE_BYTES) catch { e => fail path_error(e) }
         digest.update(rel)
@@ -233,17 +558,25 @@ priv fn compute_project_build_hash(project_dir: str) -> ProjectBuildKey needs { 
     ProjectBuildKey { hash: std.hash.fnv1a(full), digest: std.enc.hex_32(full) }
 }
 
-priv fn build_project_runner(project_dir: str, out_bin: str, timeout_ns: u64, env: [str]) -> ProjectBuildResult
+/// Legacy builds use a private store outside the staged checkout.
+priv fn project_child_env(env: [str], binary: str) -> Vec<str> {
+    let child = [entry.clone() for entry in env if !entry.starts_with("BLOOD_DB=")]
+    child.push("BLOOD_DB=${parent_dir(binary)}/blood-db")
+    child
+}
+
+priv fn build_project_runner(project_dir: str, out_bin: str, timeout_ns: u64, env: [str], use_dev: bool = false) -> ProjectBuildResult
     needs { std.sys.Fs, std.sys.Process } {
     let locked = file_exists(std.path.join(project_dir, "package.lock"))
+    let target = if use_dev && file_exists(std.path.join(project_dir, "dev/package.blood")) { "dev" } else { "." }
     let cmd = std.sys.command("blood")
     cmd.args = if locked {
-        ["build", "--frozen", ".", "-o", out_bin.clone()]
+        ["build", "--frozen", target, "-o", out_bin.clone()]
     } else {
-        ["build", ".", "-o", out_bin.clone()]
+        ["build", target, "-o", out_bin.clone()]
     }
     cmd.cwd = project_dir.clone()
-    cmd.env = .Some(env.to_vec())
+    cmd.env = .Some(project_child_env(env, out_bin))
     cmd.stdout = .Capture
     cmd.stderr = .Capture
     cmd.timeout_ns = std.num.max(timeout_ns, MIN_PROJECT_BUILD_TIMEOUT_NS)
@@ -266,9 +599,15 @@ priv fn build_project_runner(project_dir: str, out_bin: str, timeout_ns: u64, en
     if !(out.status is .Code { code: 0 }) {
         let raw = if out.stderr.is_empty() { out.stdout } else { out.stderr }
         let detail = codemode.sanitize_untrusted_field("", raw, MAX_RUNNER_OUTPUT_BYTES)
+        let has_lib = match project_env_value(env, "LIBRARY_PATH") { .Some(v) if !v.is_empty() => true, _ => false }
+        let audit_line = if !has_lib && (detail.contains("SDL3") || detail.contains("-lSDL3")) {
+            "[Observed] build ($mode): exited ${out.status}: $detail (hint: $SDL3_LINK_SETUP_HINT)"
+        } else {
+            "[Observed] build ($mode): exited ${out.status}: $detail"
+        }
         return ProjectBuildResult {
             ok: false, summary: "blood build failed (${out.status})"
-            audit: ["[Observed] build ($mode): exited ${out.status}: $detail"]
+            audit: [audit_line]
         }
     }
     let built_ok = (try std.sys.Fs.lstat(out_bin)) is .Ok(st) && st.kind == .File
@@ -286,8 +625,7 @@ priv fn build_project_runner(project_dir: str, out_bin: str, timeout_ns: u64, en
 
 /// Use an exclusively created session directory, even when staging is a
 /// shared directory such as /tmp. Never adopt a cache another process planted.
-priv fn project_runner_path(mut st: EngineState, project_dir: str, key: ProjectBuildKey) -> str
-    needs { std.sys.Fs } fails { ArtifactError } {
+priv fn project_cache_dir(mut st: EngineState) -> str needs { std.sys.Fs } fails { ArtifactError } {
     if st.project_cache.is_empty() {
         let root = canonical_root(st.config.workspace_root)?
         let base = canonical_root(st.options.staging_dir)?
@@ -299,21 +637,54 @@ priv fn project_runner_path(mut st: EngineState, project_dir: str, key: ProjectB
     }
     let dir = st.project_cache.clone()
     let _ = real_dir_id(dir)?
+    dir
+}
+
+priv fn project_runner_path(mut st: EngineState, project_dir: str, key: ProjectBuildKey, use_dev: bool = false) -> str
+    needs { std.sys.Fs } fails { ArtifactError } {
+    let dir = project_cache_dir(mut st)?
     for component in [std.enc.hex_32(std.hash.blake3(project_dir)), "${key.hash}-${key.digest}"] {
         dir = std.path.join(dir, component)
         std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => if e.kind != .Exists { fail artifact_io(e) } }
         let _ = real_dir_id(dir)?
     }
-    refuse_links(dir, ["project-runner"])?
-    std.path.join(dir, "project-runner")
+    let bin_name = if use_dev { "project-runner-dev" } else { "project-runner" }
+    refuse_links(dir, [bin_name.clone()])?
+    std.path.join(dir, bin_name)
 }
 
 /// Publish only a complete binary. A different snapshot never overwrites this entry.
-priv fn ensure_project_binary(mut st: EngineState, project_dir: str, stage: str, env: [str]) -> (str, u64, ProjectBuildResult)
+priv fn ensure_project_binary(
+    mut st: EngineState
+    project_dir: str
+    stage: str
+    host: HostProjectEnv
+    use_dev: bool = false
+) -> (str, u64, ProjectBuildResult)
     needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
     require_project_exec(st)?
-    let key = compute_project_build_hash(stage)?
-    let bin = project_runner_path(mut st, project_dir, key) catch { e => fail path_error(e) }
+    let env = host.env
+    let resolved_opt = resolve_mcp_project_toolchain(st, stage, host)?
+    if resolved_opt is .Some(resolved) {
+        let cache_dir = project_cache_dir(mut st) catch { e => fail path_error(e) }
+        let entries = [e.clone() for e in env if !e.starts_with("LIBRARY_PATH=") && !e.starts_with("LD_LIBRARY_PATH=")]
+        if host.sdl_cache is .Some(path) { entries.push("MYAKU_SDL3_CACHE=$path") }
+        let req = project_build.InstalledBuildRequest {
+            project_root: stage.clone(), toolchain: resolved, cache_dir
+            host_env: entries, installed_bin: (try std.sys.Process.self_path()).ok()
+            capture: use_dev, timeout_ns: std.num.max(st.options.command_timeout_ns, MIN_PROJECT_BUILD_TIMEOUT_NS)
+        }
+        let artifact = project_build.build_installed_project_runner(req) catch { e => fail build_error_to_bridge(e) }
+        let hash = core.fnv1a_str(core.FNV1A_OFFSET_BASIS, artifact.exe_identity.digest)
+        let runtime = project_build.apply_player_runtime_env(env, artifact.bin_path, artifact.sdl_runtime_dir)
+        return (artifact.bin_path, hash, ProjectBuildResult {
+            ok: true, summary: "verified pinned SDK project", runtime_env: .Some(runtime)
+            audit: ["[Observed] build (pinned SDK): cache_hit=${artifact.cache_hit} build_elapsed_ms=${artifact.build_elapsed_ms} build_hash=$hash"]
+        })
+    }
+    let resolved_dev = use_dev && file_exists(std.path.join(stage, "dev/package.blood"))
+    let key = compute_project_build_hash(stage, resolved_dev)?
+    let bin = project_runner_path(mut st, project_dir, key, resolved_dev) catch { e => fail path_error(e) }
     if file_exists(bin) {
         let info = std.sys.Fs.lstat(bin) catch { e => fail path_error(artifact_io(e)) }
         if info.kind != .File { fail op_error("invalid_path", "invalid cached runner") }
@@ -324,7 +695,7 @@ priv fn ensure_project_binary(mut st: EngineState, project_dir: str, stage: str,
     }
     let tmp_bin = "$bin.tmp"
     defer { let _ = try std.sys.Fs.remove(tmp_bin) }
-    let build = build_project_runner(stage, tmp_bin, st.options.command_timeout_ns, env)
+    let build = build_project_runner(stage, tmp_bin, st.options.command_timeout_ns, env, resolved_dev)
     if build.ok {
         let _ = real_dir_id(parent_dir(bin)) catch { e => fail path_error(e) }
         std.sys.Fs.rename(tmp_bin, bin) catch { e => fail path_error(artifact_io(e)) }
@@ -334,24 +705,215 @@ priv fn ensure_project_binary(mut st: EngineState, project_dir: str, stage: str,
 
 priv fn stage_project(st: EngineState, project_dir: str) -> str needs { std.sys.Fs } fails { codemode.BridgeError } {
     require_project_exec(st)?
-    let root = canonical_root(st.config.workspace_root) catch { e => fail path_error(e) }
-    let stage = open_stage(st, root) catch { e => fail path_error(e) }
+    let ws_root = canonical_root(st.config.workspace_root) catch { e => fail path_error(e) }
+    let proj_root = canonical_root(project_dir) catch { e => fail path_error(e) }
+    check_project_within_workspace(ws_root, proj_root) catch { e => fail path_error(e) }
+    let stage = open_stage(st, ws_root) catch { e => fail path_error(e) }
     errdefer { let _ = try std.sys.Fs.remove_tree(stage) }
-    stage_workspace(project_dir, stage, true) catch { e => fail path_error(e) }
+    stage_workspace(proj_root, stage, true) catch { e => fail path_error(e) }
     stage
 }
 
-priv fn compiled_runner(mut st: EngineState, project_dir: str, stage: str, env: [str]) -> (str, u64)
+priv fn compiled_runner(mut st: EngineState, project_dir: str, stage: str, host: HostProjectEnv, use_dev: bool = false) -> (str, u64, Vec<str>)
     needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
-    let (bin, hash, build) = ensure_project_binary(mut st, project_dir, stage, env)?
+    let (bin, hash, build) = ensure_project_binary(mut st, project_dir, stage, host, use_dev)?
     if !build.ok { fail op_error("project_build_failed", "${build.summary}: ${std.text.join(build.audit, "; ")}") }
-    (bin, hash)
+    (bin, hash, build.runtime_env ?? project_child_env(host.env, bin))
 }
 
-priv fn list_project_scenarios(bin_path: str, project_dir: str, timeout_ns: u64, env: [str]) -> Vec<str>
+priv fn load_manifest_opt(dir: str) -> Option<core.GameManifest> needs { std.sys.Fs } {
+    let manifest_path = std.path.join(dir, "game.json")
+    if !((try std.sys.Fs.lstat(manifest_path)) is .Ok(st) && st.kind == .File) { return .None }
+    let raw = (try read_text_file(manifest_path, author.MAX_PROJECT_MANIFEST_BYTES)).ok() ?? return .None
+    (try core.GameManifest.parse(raw)).ok()
+}
+
+priv fn mcp_display_slug(name: str) -> str {
+    let out = ""
+    let prev_sep = true
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+            prev_sep = false
+        } else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+            prev_sep = false
+        } else if !prev_sep && (b == ' ' || b == '-' || b == '_') {
+            out.push_byte('_')
+            prev_sep = true
+        }
+    }
+    if out.ends_with("_") {
+        let trimmed = ""
+        for i in 0..(out.len() - 1) {
+            let b = out.byte(i)
+            if b < 128 { trimmed.push_byte(b) }
+        }
+        return trimmed
+    }
+    out
+}
+
+priv fn mcp_manifest_name_matches(manifest_name: str, report_name: str, is_v2: bool) -> bool {
+    if report_name == manifest_name { return true }
+    if (try author.validate_project_name(manifest_name)) is .Ok(pkg_name) && report_name == pkg_name {
+        return true
+    }
+    if !is_v2 {
+        let slug = mcp_display_slug(manifest_name)
+        if !slug.is_empty() && (report_name == slug || report_name == "game_$slug") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_mcp_project_report_selected(
+    report: project.ProjectRunReport
+    manifest: Option<core.GameManifest>
+    selected: Option<project.SelectedScenario>
+    requested_scenario: Option<str>
+    meta: Option<project.ProjectMeta> = .None
+) fails { project.Error } {
+    let expected = project.ProjectReportExpectation {}
+    let is_v2 = match meta {
+        .Some(pm) => {
+            expected.contract_version = .Some(pm.contract_version)
+            expected.project_name = .Some(pm.project_name.clone())
+            expected.dimension = .Some(pm.dimension)
+            if pm.contract_version == project.PROJECT_CONTRACT_V2 {
+                expected.revision = .Some(pm.revision)
+                true
+            } else {
+                false
+            }
+        }
+        .None => {
+            expected.contract_version = .Some(project.PROJECT_CONTRACT_VERSION)
+            false
+        }
+    }
+    if manifest is .Some(m) {
+        if !m.name.is_empty() && !mcp_manifest_name_matches(m.name, report.project_name, is_v2) {
+            fail .ReportMismatch { detail: "report project_name '${report.project_name}' != expected '${m.name}'" }
+        }
+        if !m.dimension.is_empty() {
+            let .Some(is_3d) = m.is_3d_dimension() else {
+                fail .ReportMismatch { detail: "manifest declares invalid dimension '${m.dimension}'" }
+            }
+            let mdim: project.ProjectDimension = if is_3d { .Dim3D } else { .Dim2D }
+            if expected.dimension is .Some(ed) && ed != mdim {
+                fail .ReportMismatch { detail: "runner metadata dimension '${ed.slug()}' disagrees with manifest dimension '${mdim.slug()}'" }
+            }
+            expected.dimension = .Some(mdim)
+        }
+    }
+    let ver = expected.contract_version ?? project.PROJECT_CONTRACT_VERSION
+    if selected is .Some(sel) {
+        match sel {
+            .Spec { spec } => expected.apply_scenario(spec, ver, is_v2)?
+            .TickTape { name, tape, declared_spec } => expected.apply_tick_tape(name, tape, ver, is_v2, declared_spec)?
+        }
+    } else {
+        if requested_scenario is .Some(name) {
+            expected.scenario = .Some(name.clone())
+        }
+        expected.require_checkpoint = .Some(true)
+    }
+    project.validate_project_report(report, expected)?
+}
+
+priv fn validate_mcp_project_report(
+    report: project.ProjectRunReport
+    manifest: Option<core.GameManifest>
+    spec: Option<project.ProjectScenarioSpec>
+    requested_scenario: Option<str>
+    meta: Option<project.ProjectMeta> = .None
+) fails { project.Error } {
+    let selected: Option<project.SelectedScenario> = match spec {
+        .Some(s) => .Some(.Spec { spec: s.clone() })
+        .None => .None
+    }
+    validate_mcp_project_report_selected(report, manifest, selected, requested_scenario, meta)?
+}
+
+priv fn select_mcp_project_scenario(
+    specs: [project.ProjectScenarioSpec]
+    name_opt: Option<str>
+) -> project.ProjectScenarioSpec fails { codemode.BridgeError } {
+    let chosen: Option<project.ProjectScenarioSpec> = .None
+    if name_opt is .Some(name) {
+        for s in specs {
+            if s.name == name {
+                chosen = .Some(s.clone())
+                break
+            }
+        }
+        if chosen.is_none() {
+            fail op_error("project_run_failed", "no declared scenario named '$name'")
+        }
+    } else {
+        if specs.is_empty() {
+            fail op_error("project_run_failed", "project declares no scenarios")
+        }
+        chosen = .Some(specs[0].clone())
+    }
+    let .Some(spec) = chosen else {
+        fail op_error("project_run_failed", "project declares no scenarios")
+    }
+    spec.validate() catch { e => fail op_error("project_run_failed", "invalid declared scenario '${spec.name}': $e") }
+    spec
+}
+
+priv fn probe_mcp_project_meta(
+    bin_path: str
+    project_dir: str
+    scene: Option<str>
+    timeout_ns: u64
+    env: [str]
+) -> Option<project.ProjectMeta> needs { std.sys.Process } fails { codemode.BridgeError } {
+    let cmd = std.sys.command(bin_path)
+    let args: Vec<str> = []
+    if scene is .Some(sc) {
+        args.push("--scene")
+        args.push(sc.clone())
+    }
+    args.push("--project-meta")
+    args.push("--json")
+    cmd.args = move args
+    cmd.cwd = project_dir.clone()
+    cmd.env = .Some(env.to_vec())
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = std.num.max(timeout_ns, MIN_PROJECT_RUN_TIMEOUT_NS)
+    let out = std.sys.Process.run_status(cmd) catch { e => fail op_error("project_run_failed", "cannot probe project metadata: ${io_detail(e)}") }
+    if out.timed_out { fail op_error("project_run_failed", "probing project metadata timed out") }
+    if out.status is .Code { code: 0 } {
+        let meta = std.json.decode<project.ProjectMeta>(out.stdout.trim()) catch {
+            e => fail op_error("project_run_failed", "invalid project metadata JSON: $e")
+        }
+        meta.validate() catch { e => fail op_error("project_run_failed", "invalid project metadata: $e") }
+        return .Some(meta)
+    }
+    let raw = "${out.stderr}\n${out.stdout}"
+    if raw.contains("unknown project option") {
+        return .None
+    }
+    fail op_error("project_run_failed", "probing project metadata failed: ${codemode.sanitize_untrusted_field("", raw, MAX_RUNNER_OUTPUT_BYTES)}")
+}
+
+priv fn list_project_scenarios(bin_path: str, project_dir: str, scene: Option<str>, timeout_ns: u64, env: [str]) -> Vec<project.ProjectScenarioSpec>
     needs { std.sys.Process } fails { codemode.BridgeError } {
     let cmd = std.sys.command(bin_path)
-    cmd.args = ["--list-scenarios", "--json"]
+    let args: Vec<str> = []
+    if scene is .Some(sc) {
+        args.push("--scene")
+        args.push(sc.clone())
+    }
+    args.push("--list-scenarios")
+    args.push("--json")
+    cmd.args = move args
     cmd.cwd = project_dir.clone()
     cmd.env = .Some(env.to_vec())
     cmd.stdout = .Capture
@@ -363,13 +925,12 @@ priv fn list_project_scenarios(bin_path: str, project_dir: str, timeout_ns: u64,
         let raw = if out.stderr.is_empty() { out.stdout } else { out.stderr }
         fail op_error("project_run_failed", "listing scenarios failed: ${codemode.sanitize_untrusted_field("", raw, MAX_RUNNER_OUTPUT_BYTES)}")
     }
-    let specs = std.json.decode<Vec<author.ProjectScenarioSpec>>(out.stdout.trim()) catch {
+    std.json.decode<Vec<project.ProjectScenarioSpec>>(out.stdout.trim()) catch {
         e => fail op_error("project_run_failed", "invalid scenario list JSON: $e")
     }
-    [s.name.clone() for s in specs]
 }
 
-priv fn execute_project_binary(
+priv fn execute_staged_project(
     bin_path: str
     project_dir: str
     scenario: Option<str>
@@ -378,6 +939,9 @@ priv fn execute_project_binary(
     scene: Option<str>
     timeout_ns: u64
     env: [str]
+    manifest: Option<core.GameManifest>
+    expected_selected: Option<project.SelectedScenario>
+    runner_meta: Option<project.ProjectMeta> = .None
 ) -> ProjectExecOutcome needs { std.sys.Process } {
     let cmd = std.sys.command(bin_path)
     let args: Vec<str> = []
@@ -418,7 +982,7 @@ priv fn execute_project_binary(
             audit: ["[Observed] run: timed out after ${cmd.timeout_ns / 1_000_000_000}s"]
         }
     }
-    let decoded = try std.json.decode<author.ProjectRunReport>(out.stdout.trim())
+    let decoded = try std.json.decode<project.ProjectRunReport>(out.stdout.trim())
     let .Ok(report) = decoded else {
         let raw = if out.stderr.is_empty() { out.stdout } else { out.stderr }
         let detail = codemode.sanitize_untrusted_field("", raw, MAX_RUNNER_OUTPUT_BYTES)
@@ -427,8 +991,19 @@ priv fn execute_project_binary(
             audit: ["[Observed] run: exit ${out.status}, invalid JSON: $detail"]
         }
     }
+    if (try validate_mcp_project_report_selected(report, manifest, expected_selected, scenario, runner_meta)) is .Err(verr) {
+        let detail = codemode.sanitize_untrusted_field("", "$verr", MAX_RUNNER_OUTPUT_BYTES)
+        return ProjectExecOutcome {
+            ok: false, report: .None, summary: "invalid project report: $detail"
+            audit: ["[Observed] run rejected: $detail"]
+        }
+    }
     let exited_ok = out.status is .Code { code: 0 }
-    let ok = exited_ok && report.passed && report.checkpoint_matched
+    let require_cp = match expected_selected {
+        .Some(sel) => sel.requires_checkpoint()
+        .None => true
+    }
+    let ok = exited_ok && report.passed && (!require_cp || report.checkpoint_matched)
     let audit: Vec<str> = [
         "[Observed] run: scenario=${report.scenario} exit=${out.status} passed=${report.passed} checkpoint_matched=${report.checkpoint_matched} state_hash=${report.state_hash} events=${report.events_count} elapsed=${out.elapsed_ms}ms"
     ]
@@ -439,7 +1014,7 @@ priv fn execute_project_binary(
         "scenario '${report.scenario}' passed at tick ${report.ticks} (state_hash=${report.state_hash})"
     } else if report.error is .Some(detail) {
         "scenario '${report.scenario}' failed: ${codemode.sanitize_untrusted_field("", detail, 300)}"
-    } else if !report.checkpoint_matched {
+    } else if require_cp && !report.checkpoint_matched {
         "scenario '${report.scenario}' failed checkpoint replay verification"
     } else {
         "scenario '${report.scenario}' exited ${out.status} with passed=${report.passed}"
@@ -447,7 +1022,30 @@ priv fn execute_project_binary(
     ProjectExecOutcome { ok, report: .Some(report), summary, audit }
 }
 
-priv fn scenario_kind_slug(kind: author.ProjectScenarioKind) -> str {
+priv fn execute_project_binary(
+    bin_path: str
+    project_dir: str
+    scenario: Option<str>
+    scenario_file: Option<str>
+    dump_path: Option<str>
+    scene: Option<str>
+    timeout_ns: u64
+    env: [str]
+    manifest: Option<core.GameManifest>
+    expected_spec: Option<project.ProjectScenarioSpec>
+    runner_meta: Option<project.ProjectMeta> = .None
+) -> ProjectExecOutcome needs { std.sys.Process } {
+    let selected: Option<project.SelectedScenario> = match expected_spec {
+        .Some(s) => .Some(.Spec { spec: s.clone() })
+        .None => .None
+    }
+    execute_staged_project(
+        bin_path, project_dir, scenario, scenario_file, dump_path, scene
+        timeout_ns, env, manifest, selected, runner_meta
+    )
+}
+
+priv fn scenario_kind_slug(kind: project.ProjectScenarioKind) -> str {
     match kind {
         .Win => "win"
         .ExpectedLoss => "expected_loss"
@@ -563,28 +1161,40 @@ priv fn write_staged_project_file(stage: str, file: StagedProjectFile) needs { s
     write_anchored(staged_abs, file.content) catch { e => fail path_error(e) }
 }
 
-priv fn undo_project_commit(st: EngineState, backups: [ProjectFileBackup], written: u64, cause: str)
+priv fn check_entry_ownership(ws_canon: str, proj_root: str, sm: core.GameManifest)
     needs { std.sys.Fs } fails { codemode.BridgeError } {
-    let problems: Vec<str> = []
-    let i = written
-    while i > 0 {
-        i -= 1
-        let b = backups[i]
-        if (try restore_file(st, b.abs, b.previous)) is .Err(e) {
-            problems.push("${b.rel}: ${path_error(e).message}")
+    if proj_root != ws_canon
+        && !sm.entry_scene.trim().is_empty() && core.is_project_relative_path(sm.entry_scene) {
+        let flavor = std.path.host_flavor()
+        let proposed_entry_abs = std.path.normalize_in(flavor, std.path.join_in(flavor, proj_root, sm.entry_scene))
+        let outer = (try std.path.parent_in(flavor, proj_root)).ok()
+        let depth: u64 = 0
+        while outer is .Some(od) && depth < author.MAX_PROJECT_ROOT_ANCESTORS {
+            let outer_manifest_path = std.path.join_in(flavor, od, "game.json")
+            if (try std.sys.Fs.lstat(outer_manifest_path)) is .Ok(mst) && mst.kind == .File {
+                let raw_opt: Option<str> = try std.sys.Fs.read_text(outer_manifest_path)
+                if raw_opt is .Some(raw_outer) {
+                    if (try core.GameManifest.parse(raw_outer)) is .Ok(om)
+                        && !om.entry_scene.trim().is_empty() && core.is_project_relative_path(om.entry_scene) {
+                        let outer_entry_abs = std.path.normalize_in(flavor, std.path.join_in(flavor, od, om.entry_scene))
+                        if outer_entry_abs == proposed_entry_abs {
+                            fail op_error("conflicting_manifests", "staged entry_scene '${sm.entry_scene}' conflicts with outer manifest at '$outer_manifest_path'")
+                        }
+                    }
+                }
+            }
+            if od == ws_canon { break }
+            outer = (try std.path.parent_in(flavor, od)).ok()
+            depth += 1
         }
     }
-    if problems.is_empty() { return }
-    let error = restore_failed("project commit rollback failed: ${std.text.join(problems, "; ")}")
-    error.causal_trace = .Some(codemode.obj([("cause", text(cause)), ("disk", text_list(problems))]).to_json())
-    fail error
 }
 
 priv fn project_apply(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply
     needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
     require_project_exec(st)?
     let opts = arg_opts(args, 0, ["files", "scenario", "dry_run", "base_revision"], "project_invalid")?
-    let dry_run = opt_bool(opts, "dry_run", false, "project_invalid")?
+    let dry_run = !codemode.project_will_write(opts)?
     if !dry_run { require_writes(st)? }
     if !is_missing(opts, "base_revision") {
         let expected = opt_u64(opts, "base_revision", st.revision, 0, 9_007_199_254_740_991, "project_invalid")?
@@ -596,19 +1206,52 @@ priv fn project_apply(mut st: EngineState, args: codemode.CodeValue) -> codemode
     if scenario_opt is .Some(name) && name.trim_view().is_empty() {
         fail op_error("project_invalid", "scenario must not be empty")
     }
-    let root_canon = canonical_root(st.config.workspace_root) catch { e => fail path_error(e) }
-    if !file_exists(std.path.join(root_canon, "package.blood")) {
-        fail op_error("project_invalid", "workspace root is missing package.blood")
+    let ws_canon = canonical_root(st.config.workspace_root) catch { e => fail path_error(e) }
+    let candidate_roots = session_candidate_roots(st)
+    let recovered_rels: Vec<str> = []
+    if dry_run {
+        fail_if_session_pending_journal(st)?
+    } else {
+        // Recover pending journals across nested active/default project roots and workspace root
+        // before root recognition, since a partially published game.json or entry can itself fail resolve.
+        for dir in candidate_roots {
+            let restored = recover_interrupted_journal(st, dir)?
+            for rel in restored { recovered_rels.push(rel.clone()) }
+        }
     }
-    let files = parse_staged_project_files(root_canon, opts)?
-    let stage = stage_project(st, root_canon)?
+    let proj_root = active_project_dir(st)?
+    check_project_within_workspace(ws_canon, proj_root) catch { e => fail path_error(e) }
+    let files = parse_staged_project_files(proj_root, opts)?
+    let snapshot = snapshot_project(st, proj_root, files)?
+    let stage = stage_project(st, proj_root)?
     defer { let _ = try std.sys.Fs.remove_tree(stage) }
     for file in files { write_staged_project_file(stage, file)? }
-    let env = clean_project_env()
-    let (staged_bin, build_hash, build) = ensure_project_binary(mut st, root_canon, stage, env)?
-    let audit: Vec<str> = [
-        "[Structural] stage: staged ${files.len()} file(s) outside workspace (build_hash=$build_hash)"
-    ]
+    let post_stage_digest = source_digest(stage, true)?
+    // Validate the complete staged project via `author.resolve_project_root` before building so
+    // an edit to `game.json` declaring a missing module/scene or dropping `entry_module` is rejected
+    // cleanly before compilation or publication.
+    if (try std.sys.Fs.lstat(std.path.join(stage, "game.json"))).is_ok()
+        || (try std.sys.Fs.lstat(std.path.join(proj_root, "game.json"))).is_ok() {
+        let staged_resolved = author.resolve_project_root(author.ProjectResolveRequest {
+            target_path: stage.clone()
+            authorized_root: .Some(stage.clone())
+            allow_loose_scene: false
+        }) catch { e => fail project_root_bridge_error(e) }
+        if !staged_resolved.entry_status.is_compiled_ready() {
+            fail op_error("project_invalid", "staged project must retain a valid compiled entry_module and package.blood")
+        }
+        // Also verify proposed ownership against live outer ancestors inside `ws_canon` so a
+        // staged `entry_scene` cannot conflict with an outer manifest after publication.
+        if staged_resolved.manifest is .Some(sm) { check_entry_ownership(ws_canon, proj_root, sm)? }
+    }
+    let host_env = read_host_project_env()
+    let (staged_bin, build_hash, build) = ensure_project_binary(mut st, proj_root, stage, host_env)?
+    let env = build.runtime_env ?? project_child_env(host_env.env, staged_bin)
+    let audit: Vec<str> = []
+    if !recovered_rels.is_empty() {
+        audit.push("[Observed] recovery: reverted interrupted project journal for ${std.text.join(recovered_rels, ", ")}")
+    }
+    audit.push("[Structural] stage: staged ${files.len()} file(s) outside workspace (build_hash=$build_hash)")
     for line in build.audit { audit.push(line.clone()) }
     if !build.ok {
         audit.push("[Observed] rollback: live workspace untouched after build failure")
@@ -618,7 +1261,41 @@ priv fn project_apply(mut st: EngineState, args: codemode.CodeValue) -> codemode
             build.summary, audit
         )
     }
-    let exec = execute_project_binary(staged_bin, stage, scenario_opt, .None, .None, .None, st.options.command_timeout_ns, env)
+    let manifest = load_manifest_opt(stage)
+    let meta_res = try probe_mcp_project_meta(staged_bin, stage, .None, st.options.command_timeout_ns, env)
+    let .Ok(runner_meta) = meta_res else {
+        let detail = match meta_res { .Err(e) => e.message, .Ok(_) => "metadata probe failed" }
+        audit.push("[Observed] rollback: live workspace untouched after metadata probe failure ($detail)")
+        return project_apply_reply(
+            false, false, true, st.generation, st.revision, []
+            true, false, scenario_opt ?? "", 0, build_hash, 0, false
+            detail, audit
+        )
+    }
+    let specs_res = try list_project_scenarios(staged_bin, stage, .None, st.options.command_timeout_ns, env)
+    let .Ok(specs) = specs_res else {
+        let detail = match specs_res { .Err(e) => e.message, .Ok(_) => "scenario listing failed" }
+        audit.push("[Observed] rollback: live workspace untouched after scenario listing failure ($detail)")
+        return project_apply_reply(
+            false, false, true, st.generation, st.revision, []
+            true, false, scenario_opt ?? "", 0, build_hash, 0, false
+            detail, audit
+        )
+    }
+    let spec_res = try select_declared_scenario(stage, specs, scenario_opt, runner_meta.clone())
+    let .Ok(expected_selected) = spec_res else {
+        let detail = match spec_res { .Err(e) => e.message, .Ok(_) => "scenario selection failed" }
+        audit.push("[Observed] rollback: live workspace untouched after scenario selection failure ($detail)")
+        return project_apply_reply(
+            false, false, true, st.generation, st.revision, []
+            true, false, scenario_opt ?? "", 0, build_hash, 0, false
+            detail, audit
+        )
+    }
+    let exec = execute_staged_project(
+        staged_bin, stage, scenario_opt, .None, .None, .None
+        st.options.command_timeout_ns, env, manifest, .Some(expected_selected.clone()), runner_meta.clone()
+    )
     for line in exec.audit { audit.push(line.clone()) }
     let scenario_name = if exec.report is .Some(r) { r.scenario.clone() } else { scenario_opt ?? "" }
     let state_hash = if exec.report is .Some(r) { r.state_hash } else { 0 }
@@ -641,45 +1318,17 @@ priv fn project_apply(mut st: EngineState, args: codemode.CodeValue) -> codemode
         )
     }
 
-    // Back up original bytes of every target before mutating the live workspace.
-    let backups: Vec<ProjectFileBackup> = []
-    for file in files {
-        refuse_links(root_canon, file.rel.segments()) catch { e => fail path_error(e) }
-        let prev: Option<Vec<u8>> = if file_exists(file.abs) {
-            .Some(read_file(file.abs, MAX_MODULE_BYTES) catch { e => fail path_error(e) })
-        } else {
-            .None
+    publish_project(mut st, snapshot, files, { n =>
+        if n == 0 {
+            let post = try source_digest(proj_root, true)
+            if !(post is .Ok(d) && d == post_stage_digest) {
+                return .Err(ArtifactError.Io { detail: "conflict: project inputs changed during publication" })
+            }
         }
-        backups.push(ProjectFileBackup {
-            rel: file.rel.as_str().to_owned(), abs: file.abs.clone()
-            previous: prev, new_bytes: std.bytes.of_str(file.content)
-        })
-    }
-    let written: u64 = 0
-    let write_res: Result<(), ArtifactError> = try {
-        for b in backups {
-            ensure_parent(st, b.abs)?
-            write_anchored(b.abs, b.new_bytes)?
-            written += 1
-        }
-    }
-    if write_res is .Err(e) {
-        let msg = path_error(e).message
-        undo_project_commit(st, backups, written, msg)?
-        fail path_error(e)
-    }
-    let files_written: Vec<str> = []
-    for b in backups {
-        st.writes.push(DiskWrite {
-            seq: st.next_write, path: b.abs.clone(), previous: b.previous.clone()
-            written_hash: std.hash.fnv1a(b.new_bytes)
-        })
-        st.next_write += 1
-        files_written.push(b.rel.clone())
-    }
-    st.generation += 1
-    st.revision += 1
-    audit.push("[Observed] commit: atomically wrote ${files_written.len()} file(s) (generation=${st.generation})")
+        .Ok(())
+    })?
+    let files_written = [file.rel.as_str().to_owned() for file in files]
+    audit.push("[Observed] commit: revalidated and published ${files_written.len()} file(s) by per-file atomic replacement with journaled rollback (generation=${st.generation})")
     project_apply_reply(
         true, true, false, st.generation, st.revision, files_written
         true, true, scenario_name, state_hash, build_hash, events_count, checkpoint_matched
@@ -687,10 +1336,163 @@ priv fn project_apply(mut st: EngineState, args: codemode.CodeValue) -> codemode
     )
 }
 
+priv fn try_load_stage_declared_v2_tape(
+    stage: str
+    spec: project.ProjectScenarioSpec
+    runner_meta: Option<project.ProjectMeta>
+) -> Option<project.SelectedScenario> needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let .Some(pm) = runner_meta else { return .None }
+    if pm.contract_version != project.PROJECT_CONTRACT_V2 { return .None }
+    if spec.name.is_empty() || spec.name == "." || spec.name == ".."
+        || spec.name.contains("/") || spec.name.contains("\\")
+    {
+        return .None
+    }
+    let rel_file = "${spec.name}.json"
+    let abs = std.path.join(std.path.join(stage, "scenarios"), rel_file)
+    if (try std.sys.Fs.lstat(abs)) is .Err(_) { return .None }
+    refuse_links(stage, ["scenarios", rel_file.clone()]) catch { e => fail path_error(e) }
+    if !file_exists(abs) { return .None }
+    let raw = read_text_file(abs, MAX_MODULE_BYTES) catch { e => fail path_error(e) }
+    if !project.is_v2_tick_tape_json(raw) { return .None }
+    let expected_map = load_stage_action_map_id(stage)?
+    let bound = project.SelectedScenario.bind_declared_v2_tape(spec, raw, expected_map) catch {
+        e => fail op_error("project_invalid", "invalid declared v2 scenario 'scenarios/$rel_file': $e")
+    }
+    .Some(bound)
+}
+
+priv fn select_declared_scenario(
+    stage: str
+    specs: [project.ProjectScenarioSpec]
+    scenario_opt: Option<str>
+    runner_meta: Option<project.ProjectMeta>
+) -> project.SelectedScenario needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let chosen = select_mcp_project_scenario(specs, scenario_opt)?
+    match try_load_stage_declared_v2_tape(stage, chosen, runner_meta)? {
+        .Some(tape_sel) => tape_sel
+        .None => .Spec { spec: chosen }
+    }
+}
+
+priv fn load_stage_action_map_id(stage: str) -> Option<core.ActionMapId>
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    refuse_links(stage, ["actions.json"]) catch { e => fail path_error(e) }
+    let path = std.path.join(stage, "actions.json")
+    if !file_exists(path) {
+        let def_id = core.ActionMap.defaults().identity() catch {
+            e => fail op_error("project_invalid", "invalid default action map identity: $e")
+        }
+        return .Some(def_id)
+    }
+    let raw = read_text_file(path, MAX_MODULE_BYTES) catch { e => fail path_error(e) }
+    let map = core.ActionMap.parse(raw) catch { e => fail op_error("project_invalid", "invalid actions.json: $e") }
+    let map_id = map.identity() catch { e => fail op_error("project_invalid", "invalid actions.json identity: $e") }
+    .Some(map_id)
+}
+
+// Track 14a transports one optional string to the selection callback. A
+// tagged envelope distinguishes live options from plain declared names.
+// Decode only inside the isolated stage. The tag never reaches the runner.
+@derive(std.Json)
+priv struct WorkerSelection {
+    scenario: Option<str>
+    scenario_file: Option<str>
+    list_only: bool
+    apply: bool
+    frames: Option<WorkerCapture> = .None
+}
+
+priv const LIVE_SELECTION: str = "\x00myaku-live/1:"
+
+priv fn encode_worker_selection(opts: WorkerSelection) -> str { "$LIVE_SELECTION${std.json.encode(opts)}" }
+
+priv struct WorkerScenario {
+    opts: WorkerSelection
+    names: Vec<str>
+    file: Option<str>
+    selected: Option<project.SelectedScenario>
+}
+
+priv fn select_mcp_selected_scenario(stage: str, specs: [project.ProjectScenarioSpec], raw: Option<str>, meta: Option<project.ProjectMeta>)
+    -> WorkerScenario needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let opts = if raw is .Some(value) && value.starts_with(LIVE_SELECTION) {
+        std.json.decode<WorkerSelection>(value[LIVE_SELECTION.len()..]) catch {
+            _ => fail op_error("project_invalid", "Invalid live scenario selection")
+        }
+    } else { WorkerSelection { scenario: raw.clone(), scenario_file: .None, list_only: false, apply: true } }
+    let (file, selected) = staged_scenario_file(stage, opts.scenario_file)?
+    if selected.is_none() && !opts.list_only { selected = .Some(select_declared_scenario(stage, specs, opts.scenario, meta)?) }
+    WorkerScenario { opts, names: [s.name.clone() for s in specs], file, selected }
+}
+
+priv fn staged_scenario_file(stage: str, scenario_file_opt: Option<str>) -> (Option<str>, Option<project.SelectedScenario>)
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let scenario_file_abs: Option<str> = .None
+    let file_selected: Option<project.SelectedScenario> = .None
+    let pending_v2_tape_json: Option<str> = .None
+    if scenario_file_opt is .Some(raw) {
+        let (_, abs) = canonicalize_within_root(stage, raw) catch { e => fail path_error(e) }
+        if !file_exists(abs) { fail op_error("project_invalid", "scenario_file ${quoted(raw)} does not exist") }
+        let spec_text = read_text_file(abs, MAX_MODULE_BYTES) catch { e => fail path_error(e) }
+        if project.is_v2_tick_tape_json(spec_text) {
+            let expected_map = load_stage_action_map_id(stage)?
+            let tape = project.ProjectTickInputTape.parse_json(spec_text) catch {
+                e => fail op_error("project_invalid", "invalid v2 scenario_file ${quoted(raw)}: $e")
+            }
+            tape.validate_for_map(expected_map) catch {
+                e => fail op_error("project_invalid", "invalid v2 scenario_file ${quoted(raw)}: $e")
+            }
+            // Deliver the raw canonical v2 tape JSON losslessly to the compiled runner (never pre-project to v1).
+            pending_v2_tape_json = .Some(tape.encode_pretty())
+            file_selected = .Some(.TickTape { name: "tape", tape })
+        } else {
+            let parsed = project.ProjectScenarioSpec.parse_json(spec_text) catch {
+                e => fail op_error("project_invalid", "invalid scenario_file ${quoted(raw)}: $e")
+            }
+            file_selected = .Some(.Spec { spec: parsed })
+            scenario_file_abs = .Some(abs)
+        }
+    }
+    if pending_v2_tape_json is .Some(raw_v2) {
+        let v2_abs = std.path.join(stage, ".myaku-scenario-v2.json")
+        write_anchored(v2_abs, raw_v2) catch { e => fail path_error(e) }
+        scenario_file_abs = .Some(v2_abs)
+    }
+    (scenario_file_abs, file_selected)
+}
+
+priv fn scenario_list_reply(scenarios: [str], build_hash: u64) -> codemode.BridgeReply {
+    reply_of(codemode.obj([
+        ("passed", .Bool(true))
+        ("project_name", text(""))
+        ("dimension", text(""))
+        ("scenario", text(""))
+        ("kind", text("list"))
+        ("ticks", codemode.unsigned_value(0))
+        ("first_win_tick", .Null)
+        ("first_loss_tick", .Null)
+        ("paused_ticks", codemode.unsigned_value(0))
+        ("menu_opened", .Bool(false))
+        ("checkpoint_tick", codemode.unsigned_value(0))
+        ("checkpoint_matched", .Bool(false))
+        ("state_hash", hash_string(0))
+        ("build_hash", hash_string(build_hash))
+        ("events_count", codemode.unsigned_value(0))
+        ("events_digest", text(project_build.sha256_hex("[]")))
+        ("matched_events", codemode.unsigned_value(0))
+        ("event_names", text_list([]))
+        ("scenarios", text_list(scenarios))
+        ("evidence_level", text("Observed"))
+    ]))
+}
+
 priv fn project_run(mut st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply
     needs { std.sys.Fs, std.sys.Process, ArtifactAccess } fails { codemode.BridgeError } {
     require_project_exec(st)?
-    let opts = arg_opts(args, 0, ["scenario", "scenario_file", "list", "dump_snapshots"], "project_invalid")?
+    if args is .Array(items) && items.len() > 1 { fail op_error("project_invalid", "project.run takes a single options table") }
+    let opts = arg_opts(args, 0, ["scenario", "scenario_file", "list", "dump_snapshots", "capture"], "project_invalid")?
+    let capture = capture_options(opts, std.num.min(st.config.max_gpu_renders, st.options.max_gpu_renders))?
     let list_only = opt_bool(opts, "list", false, "project_invalid")?
     let dump_snapshots = opt_bool(opts, "dump_snapshots", false, "project_invalid")?
     let scenario_opt = opt_str(opts, "scenario", "project_invalid")?
@@ -701,43 +1503,29 @@ priv fn project_run(mut st: EngineState, args: codemode.CodeValue) -> codemode.B
     if list_only && dump_snapshots {
         fail op_error("project_invalid", "dump_snapshots requires executing a scenario")
     }
+    fail_if_session_pending_journal(st)?
     let project_dir = active_project_dir(st)?
+    fail_if_pending_journal(project_dir)?
     let stage = stage_project(st, project_dir)?
     defer { let _ = try std.sys.Fs.remove_tree(stage) }
-    let scenario_file_abs: Option<str> = .None
-    if scenario_file_opt is .Some(raw) {
-        let (_, abs) = canonicalize_within_root(stage, raw) catch { e => fail path_error(e) }
-        if !file_exists(abs) { fail op_error("project_invalid", "scenario_file ${quoted(raw)} does not exist") }
-        scenario_file_abs = .Some(abs)
-    }
-    let env = clean_project_env()
-    let (bin_path, build_hash) = compiled_runner(mut st, project_dir, stage, env)?
-    let scenarios = list_project_scenarios(bin_path, stage, st.options.command_timeout_ns, env)?
-    if list_only {
-        return reply_of(codemode.obj([
-            ("passed", .Bool(true))
-            ("project_name", text(""))
-            ("dimension", text(""))
-            ("scenario", text(""))
-            ("kind", text("list"))
-            ("ticks", codemode.unsigned_value(0))
-            ("first_win_tick", .Null)
-            ("first_loss_tick", .Null)
-            ("paused_ticks", codemode.unsigned_value(0))
-            ("menu_opened", .Bool(false))
-            ("checkpoint_tick", codemode.unsigned_value(0))
-            ("checkpoint_matched", .Bool(false))
-            ("state_hash", hash_string(0))
-            ("build_hash", hash_string(build_hash))
-            ("events_count", codemode.unsigned_value(0))
-            ("matched_events", codemode.unsigned_value(0))
-            ("event_names", text_list([]))
-            ("scenarios", text_list(scenarios))
-            ("evidence_level", text("Observed"))
-        ]))
-    }
+    if capture.is_some() { check_capture_contract(stage)? }
+    let (scenario_file_abs, file_selected) = staged_scenario_file(stage, scenario_file_opt)?
+    let host_env = read_host_project_env()
+    let (bin_path, build_hash, env) = compiled_runner(mut st, project_dir, stage, host_env, dump_snapshots)?
+    let runner_meta = probe_mcp_project_meta(bin_path, stage, .None, st.options.command_timeout_ns, env)?
+    let specs = list_project_scenarios(bin_path, stage, .None, st.options.command_timeout_ns, env)?
+    let scenarios = [s.name.clone() for s in specs]
+    if list_only { return scenario_list_reply(scenarios, build_hash) }
     let dump_path: Option<str> = if dump_snapshots { .Some(std.path.join(stage, ".myaku-snapshots.json")) } else { .None }
-    let exec = execute_project_binary(bin_path, stage, scenario_opt, scenario_file_abs, dump_path, .None, st.options.command_timeout_ns, env)
+    let manifest = load_manifest_opt(stage)
+    let expected_selected: project.SelectedScenario = match file_selected {
+        .Some(fs) => fs
+        .None => select_declared_scenario(stage, specs, scenario_opt, runner_meta)?
+    }
+    let exec = execute_staged_project(
+        bin_path, stage, scenario_opt, scenario_file_abs, dump_path, .None
+        st.options.command_timeout_ns, env, manifest, .Some(expected_selected.clone()), runner_meta
+    )
     let .Some(report) = exec.report else {
         fail op_error("project_run_failed", "${exec.summary}: ${std.text.join(exec.audit, "; ")}")
     }
@@ -749,8 +1537,23 @@ priv fn project_run(mut st: EngineState, args: codemode.CodeValue) -> codemode.B
         }
         artifacts.push(artifact_ref(stored))
     }
-    let passed = exec.ok && report.passed && report.checkpoint_matched
+    let frames = if capture is .Some(cfg) {
+        if !exec.ok { fail op_error("project_run_failed", exec.summary) }
+        let sdk = project_build.resolve_project_sdk(project_dir, mcp_sdk_store_roots(st, host_env), mcp_default_sdk_dir(st, host_env)) catch {
+            e => fail build_error_to_bridge(e)
+        }
+        let job = WorkerCapture { cfg, sdk_dir: sdk.sdk_dir, sdl_cache: host_env.sdl_cache.clone(), installed_bin: (try std.sys.Process.self_path()).ok() }
+        run_creator_capture(stage, job, host_env.env, expected_selected, report, st.options.command_timeout_ns)?
+    } else { [] }
+    let metadata = publish_frames(frames, mut artifacts)?
+    project_report_reply(report, exec.ok, build_hash, scenarios, move artifacts, move metadata)
+}
+
+priv fn project_report_reply(report: project.ProjectRunReport, ok: bool, build_hash: u64, scenarios: [str],
+    move artifacts: Vec<codemode.ArtifactRef>, move frames: Vec<codemode.CodeValue> = []) -> codemode.BridgeReply {
+    let passed = ok && report.passed
     codemode.BridgeReply {
+        gpu_renders: frames.len()
         value: codemode.obj([
             ("passed", .Bool(passed))
             ("project_name", text(report.project_name))
@@ -769,6 +1572,8 @@ priv fn project_run(mut st: EngineState, args: codemode.CodeValue) -> codemode.B
             ("events_count", codemode.unsigned_value(report.events_count))
             ("matched_events", codemode.unsigned_value(report.matched_events))
             ("event_names", text_list(report.event_names))
+            ("events_digest", text(project_build.report_events_digest(report)))
+            ("frames", codemode.arr(move frames))
             ("scenarios", text_list(scenarios))
             ("evidence_level", text("Observed"))
         ])
@@ -778,23 +1583,50 @@ priv fn project_run(mut st: EngineState, args: codemode.CodeValue) -> codemode.B
 
 priv fn run_compiled_project_verify(mut st: EngineState, project_dir: str, scenario: Option<str>, scenario_json: Option<str>) -> codemode.BridgeReply
     needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
+    fail_if_pending_journal(project_dir)?
     let stage = stage_project(st, project_dir)?
     defer { let _ = try std.sys.Fs.remove_tree(stage) }
-    let env = clean_project_env()
-    let (bin_path, build_hash) = compiled_runner(mut st, project_dir, stage, env)?
+    let host_env = read_host_project_env()
+    let (bin_path, build_hash, env) = compiled_runner(mut st, project_dir, stage, host_env, false)?
     let scene = std.path.join(stage, ".myaku-active-scene.json")
     write_anchored(scene, world_json(st.world)) catch { e => fail path_error(e) }
     let scenario_file: Option<str> = .None
+    let expected_selected: Option<project.SelectedScenario> = .None
     if scenario_json is .Some(raw_json) {
         let file = std.path.join(stage, ".myaku-scenario.json")
-        write_anchored(file, raw_json) catch { e => fail path_error(e) }
+        if project.is_v2_tick_tape_json(raw_json) {
+            let expected_map = load_stage_action_map_id(stage)?
+            let tape = project.ProjectTickInputTape.parse_json(raw_json) catch {
+                e => fail op_error("project_invalid", "invalid v2 scenario JSON: $e")
+            }
+            tape.validate_for_map(expected_map) catch {
+                e => fail op_error("project_invalid", "invalid v2 scenario JSON: $e")
+            }
+            write_anchored(file, tape.encode_pretty()) catch { e => fail path_error(e) }
+            expected_selected = .Some(.TickTape { name: "tape", tape })
+        } else {
+            let parsed = project.ProjectScenarioSpec.parse_json(raw_json) catch {
+                e => fail op_error("project_invalid", "invalid scenario JSON: $e")
+            }
+            write_anchored(file, raw_json) catch { e => fail path_error(e) }
+            expected_selected = .Some(.Spec { spec: parsed })
+        }
         scenario_file = .Some(file)
     }
-    let exec = execute_project_binary(bin_path, stage, scenario, scenario_file, .None, .Some(scene), st.options.command_timeout_ns, env)
+    let runner_meta = probe_mcp_project_meta(bin_path, stage, .Some(scene.clone()), st.options.command_timeout_ns, env)?
+    if expected_selected.is_none() {
+        let specs = list_project_scenarios(bin_path, stage, .Some(scene.clone()), st.options.command_timeout_ns, env)?
+        expected_selected = .Some(select_declared_scenario(stage, specs, scenario, runner_meta)?)
+    }
+    let manifest = load_manifest_opt(stage)
+    let exec = execute_staged_project(
+        bin_path, stage, scenario, scenario_file, .None, .Some(scene)
+        st.options.command_timeout_ns, env, manifest, expected_selected, runner_meta
+    )
     let .Some(report) = exec.report else {
         fail op_error("project_run_failed", "${exec.summary}: ${std.text.join(exec.audit, "; ")}")
     }
-    if !exec.ok || !report.passed || !report.checkpoint_matched {
+    if !exec.ok || !report.passed {
         fail op_error("project_run_failed", exec.summary)
     }
     reply_of(codemode.obj([
@@ -809,7 +1641,7 @@ priv fn run_compiled_project_verify(mut st: EngineState, project_dir: str, scena
     ]))
 }
 
-priv fn project_op_dispatch(mut st: EngineState, op: str, args: codemode.CodeValue) -> Option<codemode.BridgeReply>
+priv fn project_op_dispatch(mut st: EngineState, op: str, args: codemode.CodeValue, cooperative: bool = false) -> Option<codemode.BridgeReply>
     needs { std.sys.Fs, std.sys.Process, ArtifactAccess } fails { codemode.BridgeError } {
     match op {
         "myaku.project.apply" => {
@@ -826,8 +1658,9 @@ priv fn project_op_dispatch(mut st: EngineState, op: str, args: codemode.CodeVal
         }
         "myaku.gameplay.verify" => {
             let level = catalog_evidence(st, op)?
+            fail_if_session_pending_journal(st) catch { e => fail explained(st, op, e) }
             ensure_default_scene(mut st) catch { e => fail explained(st, op, e) }
-            let reply = verify_kit_or_project(mut st, args) catch { e => fail explained(st, op, e) }
+            let reply = verify_kit_or_project(mut st, args, cooperative) catch { e => fail explained(st, op, e) }
             reply.evidence_level = cap_evidence(reply.evidence_level, level)
             .Some(move reply)
         }
@@ -839,11 +1672,13 @@ priv fn project_op_dispatch(mut st: EngineState, op: str, args: codemode.CodeVal
 /// and isolated compiled `ProjectGame` ops for live `myaku mcp` / `myaku dev --mcp-http` hosts.
 pub layer MyakuProjectVfxEngineHost(session: view EngineSession): codemode.EngineBridge
     needs { std.sys.Fs, std.sys.Process, RenderPort, ArtifactAccess, VfxGridPort, AudioBankPort, CliBridgePort, Anim2Port } {
+    fn catalog_policy() -> Option<codemode.CatalogPolicy> { .Some(session.catalog_policy()) }
     fn invoke(op: str, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
         let r = session.state.with_mutex { mut st =>
             provide { NoStudio } {
                 try {
-                    match project_op_dispatch(mut st, op, args)? {
+                    check_host_op(session, st, op)?
+                    match project_op_dispatch(mut st, op, args, session.cooperative)? {
                         .Some(reply) => move reply
                         .None => engine_invoke(mut st, op, args)?
                     }
@@ -879,10 +1714,12 @@ pub layer MyakuProjectVfxEngineHost(session: view EngineSession): codemode.Engin
 /// `CliBridgePort`, `Anim2Port`, and compiled `ProjectGame` ops through one bridge.
 pub layer StudioFullEngineHost(session: view EngineSession): codemode.EngineBridge
     needs { std.sys.Fs, std.sys.Process, RenderPort, ArtifactAccess, StudioPort, VfxGridPort, AudioBankPort, CliBridgePort, Anim2Port } {
+    fn catalog_policy() -> Option<codemode.CatalogPolicy> { .Some(session.catalog_policy()) }
     fn invoke(op: str, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
         let r = session.state.with_mutex { mut st =>
             try {
-                match project_op_dispatch(mut st, op, args)? {
+                check_host_op(session, st, op)?
+                match project_op_dispatch(mut st, op, args, session.cooperative)? {
                     .Some(reply) => move reply
                     .None => engine_invoke(mut st, op, args)?
                 }
@@ -916,11 +1753,13 @@ pub layer StudioFullEngineHost(session: view EngineSession): codemode.EngineBrid
 /// Headless engine host layer supporting isolated compiled `ProjectGame` ops with `NoStudio, NoVfxGrid`.
 pub layer MyakuProjectEngineHost(session: view EngineSession): codemode.EngineBridge
     needs { std.sys.Fs, std.sys.Process, RenderPort, ArtifactAccess } {
+    fn catalog_policy() -> Option<codemode.CatalogPolicy> { .Some(session.catalog_policy()) }
     fn invoke(op: str, args: codemode.CodeValue) -> codemode.BridgeReply fails { codemode.BridgeError } {
         let r = session.state.with_mutex { mut st =>
             provide { NoStudio, NoVfxGrid, PureAudioBankPort, UnavailableCliBridgePort, NoAnim2Port } {
                 try {
-                    match project_op_dispatch(mut st, op, args)? {
+                    check_host_op(session, st, op)?
+                    match project_op_dispatch(mut st, op, args, session.cooperative)? {
                         .Some(reply) => move reply
                         .None => engine_invoke(mut st, op, args)?
                     }
@@ -950,4 +1789,411 @@ pub layer MyakuProjectEngineHost(session: view EngineSession): codemode.EngineBr
         let r = session.state.with_mutex { mut st => try reload_module(mut st, req) }
         r?
     }
+}
+
+// Live project work owns no checkpoint, world, GPU handle or reply sink. The
+// host keeps the .5 file guards until the worker result is claimed on a tick.
+priv struct LiveGuard {
+    id: u64
+    files: Vec<StagedProjectFile>
+    snapshot: ProjectSnapshot
+    publish: bool
+    has_frames: bool
+    list_only: bool
+    commit: bool
+}
+
+@derive(Eq)
+priv struct LiveStamp {
+    path: str
+    revision: u64
+    generation: u64
+    writes: u64
+    saves: u64
+    vfx_saves: u64
+}
+
+pub struct LiveProjectHost {
+    priv target: str
+    priv installed_bin: Option<str> = .None
+    priv host: HostProjectEnv
+    priv guards: Vec<LiveGuard> = []
+    priv stamp: Option<LiveStamp> = .None
+}
+
+pub fn LiveProjectHost.open(bridge: LiveMcpBridge, target: str, staging_dir: str, installed_bin: Option<str> = .None) -> LiveProjectHost
+    needs { std.sys.Threads, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ProjectWorkError } {
+    let stage = std.sys.Fs.resolve(staging_dir) catch { _ => fail .Unavailable }
+    bridge.attach_project_worker(stage, 4)?
+    LiveProjectHost { target: target.clone(), installed_bin: installed_bin.clone(), host: read_host_project_env() }
+}
+
+pub fn LiveProjectHost.without_exec() -> LiveProjectHost {
+    LiveProjectHost { target: "", host: HostProjectEnv {} }
+}
+
+pub fn LiveProjectHost.outstanding(live: LiveProjectHost) -> u64 { live.guards.len() }
+
+/// Observe accepted edits, including human saves and level changes. Physics
+/// ticks alone change neither revision nor workspace ownership.
+pub fn LiveProjectHost.sync(mut live: LiveProjectHost, session: EngineSession, bridge: LiveMcpBridge) {
+    let now = session.state.with_mutex { st =>
+        LiveStamp {
+            path: st.source.path.clone(), revision: st.revision, generation: st.generation
+            writes: st.next_write, saves: st.human_saves, vfx_saves: st.vfx_save_seq
+        }
+    }
+    if live.stamp is .Some(old) && old != now {
+        if old.path != now.path { let _ = bridge.switch_workspace() }
+        let _ = bridge.bump_revision()
+    }
+    live.stamp = .Some(move now)
+}
+
+priv fn live_request(op: LiveOp, policy: codemode.CatalogPolicy, config: ServerConfig) -> Option<(codemode.LiveProjectCall, codemode.ExecuteRequest)>
+    fails { codemode.ExecuteErrorInfo } {
+    let .CallTool { name, arguments_raw } = op else { return .None }
+    if name != "execute" { return .None }
+    let .Ok(args) = try std.json.decode<ExecuteArgs>(arguments_raw) else { return .None }
+    if (args.language ?? "lua") != "lua" { return .None }
+    let steps = args.max_steps ?? codemode.DEFAULT_MAX_STEPS
+    if steps == 0 || steps > codemode.MAX_ALLOWED_STEPS { return .None }
+    let req = codemode.ExecuteRequest {
+        code: args.code, max_steps: steps, max_gpu_renders: render_budget(args, config), dry_run: args.dry_run, commit: args.commit
+        allow_writes: policy.allow_writes, policy: .Some(policy.clone()), base_revision: args.base_revision
+    }
+    let .Some(call) = codemode.live_project_call(req)? else { return .None }
+    if call.op == "myaku.project.run" {
+        let _ = codemode.project_capture_cost(req, arg_at(call.args, 0)) catch { e => fail live_error(e) }
+    }
+    .Some((move call, move req))
+}
+
+priv fn live_project_state(session: EngineSession) -> EngineState {
+    session.state.with_mutex { st =>
+        EngineState {
+            config: st.config.clone(), options: st.options.clone(), source: st.source.clone()
+            revision: st.revision, generation: st.generation, ops: [], seed: st.seed, rng: st.rng
+        }
+    }
+}
+
+priv fn prepare_live_project(
+    live: LiveProjectHost, session: EngineSession, state: LiveBridgeState, id: u64, owner: str
+    call: codemode.LiveProjectCall, req: codemode.ExecuteRequest
+) -> (ProjectWorkSnapshot, LiveGuard) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { codemode.BridgeError } {
+    let st = live_project_state(session)
+    require_project_exec(st)?
+    if req.base_revision is .Some(base) && base != st.revision {
+        fail op_error("revision_conflict", "expected revision $base, found ${st.revision}")
+    }
+    let apply = call.op == "myaku.project.apply"
+    let keys: Vec<str> = if apply { ["files", "scenario", "dry_run", "base_revision"] } else { ["scenario", "scenario_file", "list", "dump_snapshots", "capture"] }
+    if !apply && call.args is .Array(items) && items.len() > 1 { fail op_error("project_invalid", "project.run takes a single options table") }
+    let opts = arg_opts(call.args, 0, keys, "project_invalid")?
+    let scenario = opt_str(opts, "scenario", "project_invalid")?
+    if scenario is .Some(s) && s.trim_view().is_empty() { fail op_error("project_invalid", "scenario must not be empty") }
+    let publish = apply && codemode.project_will_write(opts)?
+    if apply {
+        if publish { require_writes(st)? }
+        let expected = opt_u64(opts, "base_revision", st.revision, 0, 9_007_199_254_740_991, "project_invalid")?
+        if expected != st.revision { fail op_error("revision_conflict", "expected revision $expected, found ${st.revision}") }
+    }
+    let list_only = !apply && opt_bool(opts, "list", false, "project_invalid")?
+    let capture = !apply && opt_bool(opts, "dump_snapshots", false, "project_invalid")?
+    let cfg = capture_options(opts, std.num.min(req.max_gpu_renders, std.num.min(st.config.max_gpu_renders, st.options.max_gpu_renders)))?
+    if cfg.is_some() && owner == STATELESS_HTTP_OWNER {
+        fail op_error("capture_requires_session", "HTTP frame capture requires an initialized MCP session (Mcp-Session-Id)")
+    }
+    let scenario_file = opt_str(opts, "scenario_file", "project_invalid")?
+    if scenario.is_some() && scenario_file.is_some() { fail op_error("project_invalid", "pass scenario or scenario_file, not both") }
+    if list_only && capture { fail op_error("project_invalid", "dump_snapshots requires executing a scenario") }
+    fail_if_session_pending_journal(st)?
+    let root = active_project_dir(st)?
+    let files = if apply { parse_staged_project_files(root, opts)? } else { [] }
+    let snapshot = snapshot_project(st, root, files)?
+    snapshot.input_digest = project_input_digest(root)?
+    let toolchain = project_build.resolve_project_sdk(root, mcp_sdk_store_roots(st, live.host), mcp_default_sdk_dir(st, live.host)) catch {
+        e => fail build_error_to_bridge(e)
+    }
+    let frames: Option<WorkerCapture> = if cfg is .Some(c) {
+        .Some(WorkerCapture { cfg: c, sdk_dir: toolchain.sdk_dir.clone(), sdl_cache: live.host.sdl_cache.clone(),
+            worker_target: .Some(live.target.clone()), installed_bin: live.installed_bin.clone() })
+    } else { .None }
+    let input = ProjectWorkSnapshot {
+        project_root: root, toolchain, input_digest: snapshot.input_digest.clone(), host_env: live.host.env.clone(), host_target: live.target.clone()
+        base_revision: state.revision, workspace_gen: state.workspace_gen
+        queue_deadline_ns: std.u64.saturating_add(std.sys.Clock.now(), std.num.max(st.options.command_timeout_ns, MIN_PROJECT_RUN_TIMEOUT_NS))
+        command_timeout_ns: st.options.command_timeout_ns, capture_frames: cfg.is_some()
+        edits: [ProjectWorkEdit { path: f.rel.as_str().to_owned(), content: f.content.clone() } for f in files]
+        scenario: .Some(encode_worker_selection(WorkerSelection { scenario, scenario_file, list_only, apply, frames })), capture
+        dry_run: !publish, commit: publish
+    }
+    (move input, LiveGuard { id, files, snapshot, publish, has_frames: cfg.is_some(), list_only, commit: req.commit && !req.dry_run })
+}
+
+priv fn live_error(e: codemode.BridgeError) -> codemode.ExecuteErrorInfo {
+    codemode.ExecuteErrorInfo { code: e.code.clone(), kind: "Bridge", message: e.message.clone(), hint: e.hint.clone() }
+}
+
+priv fn live_result(move r: codemode.ExecuteResult) -> Handled needs { ArtifactAccess } {
+    let out = finalize_text_or_spill("execute", execution_summary(r), codemode.MAX_SUMMARY_BYTES)
+    if !r.ok { out.status = .Error }
+    for a in r.artifacts { out.content.push(artifact_link(a)) }
+    Handled { outcome: .Tool(move out), execute: .Some(move r) }
+}
+
+priv fn check_live_guard(bridge: LiveMcpBridge, out: ProjectWorkOutcome) needs { std.sys.Clock } fails { codemode.BridgeError } {
+    let state = bridge.state()
+    if out.live_id is .Some(id) {
+        let allowed = bridge.queue.with_mutex { q =>
+            for r in q.requests {
+                if r.id == id && r.work_id == out.work_id && !q.revoked_sessions.contains(r.session_key) { return true }
+            }
+            false
+        }
+        if !allowed { fail op_error("project_cancelled", "Request revoked") }
+    }
+    if bridge.is_closed() { fail op_error("bridge_closed", "The live workspace closed") }
+    if state.revision != out.base_revision || state.workspace_gen != out.workspace_gen {
+        fail op_error("revision_conflict", "Project result belongs to a previous workspace or revision")
+    }
+    if std.sys.Clock.now() >= out.deadline_ns { fail op_error("project_expired", "Project deadline expired") }
+    if out.error is .Some(reason) {
+        let code = match reason {
+            .Cancelled => "project_cancelled"
+            .Stale => "revision_conflict"
+            .Expired => "project_expired"
+            .Failed if !out.error_code.is_empty() => out.error_code.clone()
+            _ => "project_run_failed"
+        }
+        fail op_error(code, out.detail)
+    }
+}
+
+priv fn finish_live_project(
+    mut st: EngineState, bridge: LiveMcpBridge, guard: LiveGuard, out: ProjectWorkOutcome
+) -> codemode.BridgeReply needs { std.sys.Fs, std.sys.Clock, ArtifactAccess } fails { codemode.BridgeError } {
+    check_live_guard(bridge, out)?
+    if guard.snapshot.input_digest != out.input_digest { fail op_error("project_conflict", "Staged inputs differ from request") }
+    let .Some(exe) = out.exe_identity else { fail op_error("project_run_failed", "Missing build identity") }
+    let build_hash = std.hash.fnv1a(exe.digest)
+    fail_if_session_pending_journal(st)?
+    if active_project_dir(st)? != guard.snapshot.journal.root { fail op_error("project_conflict", "Active project changed") }
+    revalidate_project(st, guard.snapshot, guard.files)?
+    check_live_guard(bridge, out)?
+    if guard.list_only { return scenario_list_reply(out.names, build_hash) }
+    let .Some(report) = out.report else { fail op_error("project_run_failed", "Missing worker report") }
+    if !report.passed {
+        if guard.files.is_empty() { return project_report_reply(report, false, build_hash, out.names, []) }
+        return project_apply_reply(false, false, true, st.generation, st.revision, [], true, false,
+            report.scenario, report.state_hash, build_hash, report.events_count, report.checkpoint_matched, out.detail,
+            ["[Observed] isolated build passed, smoke failed"])
+    }
+    if guard.has_frames && out.frames.is_empty() { fail op_error("capture_failed", "Missing worker capture") }
+    if guard.publish != out.commit { fail op_error("project_run_failed", "Unverified project result") }
+    if guard.files.is_empty() {
+        let artifacts: Vec<codemode.ArtifactRef> = []
+        if out.snapshots is .Some(data) {
+            let stored = ArtifactAccess.store_text("project-snapshots", "json", "application/json", "Presentation snapshots for ${report.scenario}", data) catch {
+                e => fail artifact_failed(e)
+            }
+            artifacts.push(artifact_ref(stored))
+        }
+        check_live_guard(bridge, out)?
+        let metadata = publish_frames(out.frames, mut artifacts)?
+        return project_report_reply(report, true, build_hash, out.names, move artifacts, move metadata)
+    }
+    let written: Vec<str> = []
+    let audit: Vec<str> = ["[Observed] isolated build and smoke passed in project worker (cache hit: ${out.exe_cache_hit})"]
+    if guard.publish {
+        for f in guard.files {
+            if f.rel.as_str() != "game.json" { continue }
+            let m = core.GameManifest.parse(f.content) catch { _ => fail op_error("project_invalid", "Invalid staged manifest") }
+            if !m.has_entry_module() { fail op_error("project_invalid", "Missing compiled entry module") }
+            refuse_links(guard.snapshot.journal.root, m.entry_module.split("/")) catch { e => fail path_error(e) }
+            let paths = [file.rel.as_str().to_owned() for file in guard.files]
+            if !paths.contains(m.entry_module) && !file_exists(std.path.join(guard.snapshot.journal.root, m.entry_module)) {
+                fail op_error("project_invalid", "Missing compiled entry module")
+            }
+            check_entry_ownership(st.config.workspace_root, guard.snapshot.journal.root, m)?
+        }
+        check_live_guard(bridge, out)?
+        publish_project(mut st, guard.snapshot, guard.files, { n =>
+            if n == 1 && (try validate_inputs(guard.snapshot)) is .Err(e) {
+                return .Err(ArtifactError.Io { detail: "conflict: ${e.message}" })
+            }
+            if (try check_live_guard(bridge, out)) is .Err(e) {
+                return .Err(ArtifactError.Io { detail: "conflict: ${e.message}" })
+            }
+            if n == 0 {
+                let post = try project_input_digest(guard.snapshot.journal.root)
+                if !(post is .Ok(d) && !out.post_input_digest.is_empty() && d == out.post_input_digest) {
+                    return .Err(ArtifactError.Io { detail: "conflict: project inputs changed during publication" })
+                }
+                let claimed = bridge.queue.with_mutex { mut q => remove_request(mut q, guard.id).is_some() }
+                if !claimed { return .Err(ArtifactError.Io { detail: "conflict: request revoked" }) }
+            }
+            .Ok(())
+        })?
+        written = [file.rel.as_str().to_owned() for file in guard.files]
+        st.note = "Published ${written.len()} project file(s)"
+        audit.push("[Observed] revalidated and published with journaled rollback")
+    }
+    project_apply_reply(guard.publish, guard.publish, !guard.publish, st.generation, st.revision, written,
+        true, true, report.scenario, report.state_hash, build_hash, report.events_count, report.checkpoint_matched, out.detail, audit)
+}
+
+priv fn complete_live_project(session: EngineSession, bridge: LiveMcpBridge, guard: LiveGuard, out: ProjectWorkOutcome)
+    -> Handled needs { std.sys.Fs, std.sys.Clock, ArtifactAccess } {
+    let r = session.state.with_mutex { mut st =>
+        let pre = editor_hash(st)
+        let result = codemode.ExecuteResult { language: "lua", pre_hash: pre, post_hash: pre, revision: st.revision, host_calls: 1 }
+        match try finish_live_project(mut st, bridge, guard, out) {
+            .Err(e) => {
+                result.error = .Some(live_error(e))
+                result.causal_trace = e.causal_trace
+            }
+            .Ok(reply) => {
+                result.ok = true
+                result.value_json = reply.value.to_json()
+                result.value = reply.value
+                result.artifacts = reply.artifacts
+                result.gpu_renders = reply.gpu_renders
+                result.committed = guard.commit && (guard.files.is_empty() || out.commit)
+                result.revision = st.revision
+                result.post_hash = editor_hash(st)
+            }
+        }
+        if !result.committed {
+            result.rolled_back = true
+            result.rollback_verified = result.pre_hash == result.post_hash && session_pending_journal_errors(st).is_empty()
+            result.rollback_reason = .Some(if result.error is .Some(e) { e.code.clone() } else { "dry_run" })
+        }
+        result
+    }
+    live_result(move r)
+}
+
+priv fn reject_live_request(e: codemode.ExecuteErrorInfo) -> LiveRoute {
+    .Reject(.Tool(mcp.Tool.Result.error(std.json.encode(e))))
+}
+
+/// At most one request or completion. The observation hooks bracket only
+/// synchronous dispatch or final publication, never the time in the queue.
+pub fn LiveProjectHost.drain_one(
+    mut live: LiveProjectHost, session: EngineSession, bridge: LiveMcpBridge, config: ServerConfig
+    before: () -> (), after: (DrainedOp) -> ()
+) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, codemode.EngineBridge, ArtifactAccess } {
+    live.sync(session, bridge)
+    let completed = bridge.poll_completed_work()
+    // A cancelled sink no longer owns a guard, including after a completion was claimed.
+    let i: u64 = 0
+    while i < live.guards.len() {
+        if bridge.project_work_id(live.guards[i].id).is_none() { let _ = live.guards.try_remove(i) }
+        else { i += 1 }
+    }
+    if completed.is_none() && bridge.pending() > 0 {
+        let policy = session.catalog_policy()
+        let pending: Option<LiveGuard> = .None
+        let drained = bridge.drain_cooperative(1, config, { id, op =>
+            let request = live_request(op, policy, config) catch { e => return reject_live_request(e) }
+            if request is .Some((call, req)) {
+                let owner = request_owner(bridge, id)
+                let (input, guard) = prepare_live_project(live, session, bridge.state(), id, owner, call, req) catch {
+                    e => return reject_live_request(live_error(e))
+                }
+                pending = .Some(move guard)
+                return .Project(move input)
+            }
+            .Inline
+        }, before, after)
+        if move pending is .Some(guard) && bridge.project_work_id(guard.id).is_some() {
+            live.guards.push(move guard)
+        }
+        live.sync(session, bridge)
+        return drained
+    }
+    let .Some(out) = move completed else { return 0 }
+    for i in 0..live.guards.len() {
+        if out.live_id != .Some(live.guards[i].id) { continue }
+        let .Some(guard) = live.guards.try_remove(i) else { break }
+        before()
+        let owner = request_owner(bridge, guard.id)
+        let handled = provide { LiveArtifacts(bridge, owner, guard.id) } {
+            complete_live_project(session, bridge, guard, out)
+        }
+        live.sync(session, bridge)
+        if bridge.finish_project_reply(out.work_id, move handled.outcome, move handled.execute) is .Some(done) {
+            after(done)
+        }
+        return 1
+    }
+    let _ = bridge.finish_project_reply(out.work_id, .Closed)
+    1
+}
+
+@derive(std.Json)
+priv struct WorkerCapture {
+    cfg: project_build.FrameCapture
+    worker_target: Option<str> = .None
+    installed_bin: Option<str> = .None
+    sdk_dir: str
+    sdl_cache: Option<str>
+}
+
+priv fn capture_options(opts: codemode.CodeValue, ceiling: u64) -> Option<project_build.FrameCapture> fails { codemode.BridgeError } {
+    let .Some(c) = codemode.project_capture_options(opts)? else { return .None }
+    if c.max_frames > ceiling { fail op_error("gpu_render_limit_exceeded", "GPU render limit exceeded") }
+    if opts.get_str("scenario") is .Some(name) && (name.contains("/") || name.contains("\\") || name.contains("..")) {
+        fail op_error("project_invalid", "capture scenario must be a declared name")
+    }
+    .Some(project_build.FrameCapture { frames: c.max_frames, width: c.width, height: c.height, stride: c.stride })
+}
+
+priv fn check_capture_contract(root: str) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let game = load_manifest_opt(root) ?? fail op_error("capture_unsupported", "Missing creator manifest")
+    let _ = project_build.require_creator_capture(root, game.dimension) catch {
+        e => fail op_error("capture_unsupported", e.detail())
+    }
+}
+
+priv fn run_creator_capture(stage: str, capture: WorkerCapture, env: [str], selected: project.SelectedScenario,
+    report: project.ProjectRunReport, timeout: u64) -> Vec<project_build.CreatorPng>
+    needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
+    let parent = std.path.parent(stage) catch { _ => fail op_error("project_invalid", "Missing private stage parent") }
+    let entries = env.to_vec()
+    if capture.sdl_cache is .Some(path) { entries.push("MYAKU_SDL3_CACHE=$path") }
+    let req = project_build.CaptureHost {
+        root: stage.clone(), scratch_parent: parent, sdk_dir: capture.sdk_dir.clone(), env: entries
+        installed_bin: capture.installed_bin.clone(), worker_target: capture.worker_target.clone()
+        timeout_ns: std.num.min(project_build.CAPTURE_TIMEOUT_NS, timeout)
+    }
+    let frames = project_build.capture_project_frames(req, capture.cfg, selected, report) catch {
+        e => fail op_error(if e.detail().contains("capture_unsupported") { "capture_unsupported" } else { "capture_failed" },
+            codemode.sanitize_untrusted_field("", e.detail(), MAX_RUNNER_OUTPUT_BYTES))
+    }
+    for frame in frames {
+        let img = decode_png(frame.png, "creator frame")?
+        if img.w.to_u64() != frame.width || img.h.to_u64() != frame.height { fail op_error("capture_failed", "Invalid creator frame extent") }
+    }
+    frames
+}
+
+priv fn publish_frames(frames: [project_build.CreatorPng], mut artifacts: Vec<codemode.ArtifactRef>)
+    -> Vec<codemode.CodeValue> needs { std.sys.Fs, ArtifactAccess } fails { codemode.BridgeError } {
+    let metadata: Vec<codemode.CodeValue> = []
+    if frames.is_empty() { return metadata }
+    let (pid, nonce) = std.sys.Fs.temp_seed("creator-frame")
+    for frame in frames {
+        let stored = store_png("creator-frame-$pid-$nonce", "Creator frame at tick ${frame.tick}", frame.png)?
+        artifacts.push(artifact_ref(stored))
+        metadata.push(codemode.obj([
+            ("uri", text(stored.uri)), ("tick", codemode.unsigned_value(frame.tick))
+            ("state_hash", hash_string(frame.state_hash)), ("events_digest", text(frame.events_digest))
+            ("width", codemode.unsigned_value(frame.width)), ("height", codemode.unsigned_value(frame.height))
+            ("bytes", codemode.unsigned_value(stored.size_bytes)), ("sha256", text(frame.sha256))
+        ]))
+    }
+    metadata
 }
