@@ -303,14 +303,15 @@ priv fn hash_file_nofollow(h_in: u64, root_canon: str, rel: str) -> u64 needs { 
 }
 
 /// Deterministic FNV-1a over `package.blood`, optional `workspace.blood`, optional `package.lock`,
-/// `src/**/*.blood`, and optional `engine/pkg/**/*.blood`, refusing symlinks and special files.
+/// optional `myaku.toolchain.json`, `src/**/*.blood`, and optional `engine/pkg/**/*.blood`,
+/// refusing symlinks and special files.
 priv fn compute_play_build_hash(root_canon: str) -> u64 needs { std.sys.Fs } fails { LabError } {
     play_refuse_links(root_canon, "package.blood")?
     if !(std.sys.Fs.exists(std.path.join(root_canon, "package.blood")) ?? false) {
         fail LabError { detail: "project is missing package.blood in $root_canon" }
     }
     let paths: Vec<str> = ["package.blood"]
-    for opt in ["workspace.blood", "package.lock"] {
+    for opt in ["workspace.blood", "package.lock", project_build.TOOLCHAIN_PIN_FILENAME] {
         play_refuse_links(root_canon, opt)?
         if std.sys.Fs.exists(std.path.join(root_canon, opt)) ?? false {
             paths.push(opt.clone())
@@ -328,6 +329,41 @@ priv fn compute_play_build_hash(root_canon: str) -> u64 needs { std.sys.Fs } fai
         h = hash_file_nofollow(h, root_canon, rel)?
     }
     h
+}
+
+priv fn compute_pinned_play_build_hash(root_canon: str, pin: project_build.ProjectToolchainPin)
+    -> u64 needs { std.sys.Fs } fails { LabError } {
+    let h = compute_play_build_hash(root_canon)?
+    h = core.fnv1a_str(h, "pinned-sdk-v1")
+    h = core.fnv1a_str(h, pin.sdk_version)
+    h = core.fnv1a_str(h, pin.sdk_digest)
+    h = core.fnv1a_str(h, pin.compiler_version)
+    h = core.fnv1a_u32(h, pin.host_abi_version)
+    let opts = pin.optional_packages.clone()
+    opts.sort()
+    h = core.fnv1a_u64(h, opts.len())
+    for name in opts {
+        h = core.fnv1a_str(h, name)
+    }
+    h
+}
+
+priv fn has_toolchain_pin_entry(root_canon: str) -> bool needs { std.sys.Fs } fails { LabError } {
+    let pin_path = std.path.join(root_canon, project_build.TOOLCHAIN_PIN_FILENAME)
+    match try std.sys.Fs.lstat(pin_path) {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail LabError { detail: "symlink_refused: toolchain pin '$pin_path' is a symbolic link" }
+            }
+            if st.kind != .File {
+                fail LabError { detail: "invalid_manifest: toolchain pin '$pin_path' is not a regular file" }
+            }
+            true
+        }
+        .Err(e) => {
+            if e.kind == .NotFound { false } else { fail LabError { detail: "io: cannot inspect '$pin_path'" } }
+        }
+    }
 }
 
 priv fn play_project_event_name(e: kits.Event) -> str {
@@ -1764,7 +1800,102 @@ priv fn try_stage_checkout_runner_ws(root_canon: str, build_dir: str) -> Option<
     .Some((ws, "project_pkg"))
 }
 
-priv fn compile_project_runner(root_canon: str, build_dir: str, env: [str], use_dev: bool = false) -> str needs { std.sys.Fs, std.sys.Process } fails { LabError } {
+priv fn compile_project_runner(
+    root_canon: str
+    build_dir: str
+    env: [str]
+    use_dev: bool = false
+    extra_store_roots: [str] = []
+    default_sdk_dir: Option<str> = .None
+    installed: Option<str> = .None
+) -> str needs { std.sys.Fs, std.sys.Process } fails { LabError } {
+    let host_env = read_lab_host_sdk_env()
+    let has_pin = has_toolchain_pin_entry(root_canon)?
+    let resolve_res = try resolve_lab_project_sdk(
+        root_canon, installed, host_env, extra_store_roots, default_sdk_dir
+    )
+    let resolved_opt: Option<project_build.ResolvedToolchain> = if resolve_res is .Ok(r) {
+        .Some(r.clone())
+    } else {
+        match resolve_res {
+            .Err(.PinNotFound { .. }) if !has_pin => .None
+            .Err(e) => fail build_err_lab(e)
+            .Ok(_) => .None
+        }
+    }
+    if has_pin {
+        let .Some(resolved) = resolved_opt else {
+            fail LabError { detail: "pin_not_found: project declares ${project_build.TOOLCHAIN_PIN_FILENAME} but no matching verified SDK was resolved" }
+        }
+        let .PinnedSdk { pin } = resolved.source else {
+            fail LabError { detail: "invalid_manifest: expected pinned SDK resolution for ${project_build.TOOLCHAIN_PIN_FILENAME}" }
+        }
+        let .Some(sdk_manifest) = resolved.manifest else {
+            fail LabError { detail: "invalid_manifest: resolved pinned SDK is missing manifest" }
+        }
+        let build_hash = compute_pinned_play_build_hash(root_canon, pin)?
+        let bin_path = std.path.join(build_dir, "project-runner-$build_hash")
+        let stage_parent = project_build.make_private_temp_dir(build_dir, "sdk-stage") catch {
+            e => fail build_err_lab(e)
+        }
+        defer project_build.remove_tree_quiet(stage_parent)
+        let stage_ws = std.path.join(stage_parent, "ws")
+        let _ = project_build.materialize_project_stage(
+            sdk_manifest
+            resolved.sdk_dir
+            root_canon
+            stage_ws
+            project_build.StageOptions { optional_packages: pin.optional_packages.clone() }
+        ) catch {
+            e => fail build_err_lab(e)
+        }
+        let build_env = [entry.clone() for entry in env if !entry.starts_with("BLOOD_DB=") && !entry.starts_with("BLOOD_TOOLCHAIN_ACTIVE=")]
+        build_env.push("BLOOD_DB=${std.path.join(stage_parent, "blood-db")}")
+        let compiler = resolved.compiler_path ?? "blood"
+
+        let fcmd = std.sys.command(compiler)
+        fcmd.cwd = stage_ws.clone()
+        fcmd.env = .Some(build_env.clone())
+        fcmd.stdout = .Capture
+        fcmd.stderr = .Capture
+        fcmd.timeout_ns = PLAY_BUILD_TIMEOUT_NS
+        fcmd.args = ["pkg", "fetch", "--offline"]
+        let fout = std.sys.Process.run_status(fcmd) catch {
+            e => fail LabError { detail: "failed to run $compiler pkg fetch in $stage_ws: ${e.kind}" }
+        }
+        if fout.timed_out || !(fout.status is .Code { code: 0 }) {
+            let diag = bounded_diag("${fout.stderr}\n${fout.stdout}")
+            fail LabError { detail: "pinned SDK pkg fetch failed (${fout.status}):\n$diag" }
+        }
+
+        let cmd = std.sys.command(compiler)
+        cmd.cwd = stage_ws
+        cmd.env = .Some(move build_env)
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        cmd.timeout_ns = PLAY_BUILD_TIMEOUT_NS
+        cmd.args = ["build", "--frozen", "project_pkg", "-o", bin_path.clone()]
+        let out = std.sys.Process.run_status(cmd) catch {
+            e => fail LabError { detail: "failed to run $compiler build for pinned SDK project in $root_canon: ${e.kind}" }
+        }
+        if out.timed_out {
+            fail LabError { detail: "project build timed out after ${PLAY_BUILD_TIMEOUT_NS / 1_000_000_000}s" }
+        }
+        if !(out.status is .Code { code: 0 }) {
+            let diag = bounded_diag("${out.stderr}\n${out.stdout}")
+            let has_lib = match env_value(env, "LIBRARY_PATH") { .Some(v) if !v.is_empty() => true, _ => false }
+            if !has_lib && (diag.contains("SDL3") || diag.contains("-lSDL3")) {
+                fail LabError { detail: "pinned SDK project build failed (${out.status}):\n$diag\nhint: $SDL3_SETUP_HINT" }
+            }
+            fail LabError { detail: "pinned SDK project build failed (${out.status}):\n$diag" }
+        }
+        let built = std.sys.Fs.lstat(bin_path) catch { _ => fail LabError { detail: "blood build exited 0 without creating runner binary" } }
+        if built.kind != .File {
+            fail LabError { detail: "built project runner is not a regular file" }
+        }
+        return bin_path
+    }
+
     let build_hash = compute_play_build_hash(root_canon)?
     let has_dev = use_dev && (std.sys.Fs.exists(std.path.join(root_canon, "dev/package.blood")) ?? false)
     let build_cwd = root_canon.clone()
@@ -2149,12 +2280,16 @@ priv fn run_compiled_project(
     scene_override: Option<str>
     manifest: core.GameManifest
     expected_map: Option<core.ActionMapId> = .None
+    extra_store_roots: [str] = []
+    default_sdk_dir: Option<str> = .None
 ) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, platform.Native, draw.Gpu } fails { LabError } {
     let env = play_clean_env()
     let tmp_dir = make_private_temp_dir(root_canon, "myaku-play-run", mut env)?
     defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
-    let runner = compile_project_runner(root_canon, tmp_dir, env, o.capture.is_some())?
+    let runner = compile_project_runner(
+        root_canon, tmp_dir, env, o.capture.is_some(), extra_store_roots, default_sdk_dir, .Some(own_program())
+    )?
     let tmp_scene_opt: Option<str> = if scene_override is .Some(sc) {
         let scene_text = play_text(sc)?
         let tmp_scene = std.path.join(tmp_dir, "scene-input.json")

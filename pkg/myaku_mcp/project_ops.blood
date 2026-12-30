@@ -25,7 +25,13 @@ priv const CLEAN_ENV_ALLOWLIST: [str; 11] = [
 ]
 
 priv const READ_ALLOWLIST_ENV_SCRIPT: str =
-    r#"for k in PATH HOME TMPDIR BLOOD_DB BLOOD_PKG_CACHE BLOOD_TOOLCHAIN BLOOD_CC BLOOD_CPU LC_ALL LIBRARY_PATH LD_LIBRARY_PATH MYAKU_SDL3_CACHE; do eval "set -- \"\${$k+x}\" \"\$$k\""; if [ "$1" = x ]; then printf '%s=%s\0' "$k" "$2"; fi; done"#
+    r#"for k in PATH HOME TMPDIR BLOOD_DB BLOOD_PKG_CACHE BLOOD_TOOLCHAIN BLOOD_CC BLOOD_CPU LC_ALL LIBRARY_PATH LD_LIBRARY_PATH MYAKU_SDL3_CACHE MYAKU_HOME MYAKU_SDK_DIR; do eval "set -- \"\${$k+x}\" \"\$$k\""; if [ "$1" = x ]; then printf '%s=%s\0' "$k" "$2"; fi; done"#
+
+priv struct HostProjectEnv {
+    env: Vec<str> = []
+    myaku_home: Option<str> = .None
+    myaku_sdk_dir: Option<str> = .None
+}
 
 priv const PINNED_SDL3_CACHE_REL: str = ".cache/myaku/sdl3-3.4.22"
 priv const SDL3_LINK_SETUP_HINT: str =
@@ -134,22 +140,106 @@ priv fn apply_pinned_sdl_link_env(mut env: Vec<str>, cache_override: Option<str>
     }
 }
 
-/// Reads only `CLEAN_ENV_ALLOWLIST` from the host process without requiring `std.sys.Env`
-/// on the engine bridge layers. Fails closed to an empty environment on any error so ambient
-/// credentials can never leak into a build or compiled game binary.
-priv fn clean_project_env() -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+priv fn non_empty_trimmed_opt(opt: Option<str>) -> Option<str> {
+    let .Some(v) = opt else { return .None }
+    let t = v.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// Reads `CLEAN_ENV_ALLOWLIST` plus host-only `MYAKU_SDL3_CACHE`, `MYAKU_HOME`, and `MYAKU_SDK_DIR`
+/// without requiring `std.sys.Env`. Host SDK paths are never forwarded in `HostProjectEnv.env`.
+priv fn read_host_project_env() -> HostProjectEnv needs { std.sys.Fs, std.sys.Process } {
     let cmd = std.sys.command("/bin/sh")
     cmd.args = ["-c", READ_ALLOWLIST_ENV_SCRIPT.clone()]
     cmd.timeout_ns = 5_000_000_000
     cmd.stdout = .Capture
     cmd.stderr = .Capture
-    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return [] }
-    if out.timed_out || !(out.status is .Code { code: 0 }) { return [] }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return HostProjectEnv {} }
+    if out.timed_out || !(out.status is .Code { code: 0 }) { return HostProjectEnv {} }
     let raw = out.stdout.split("\x00")
     let cache_override = project_env_value(raw, "MYAKU_SDL3_CACHE")
+    let myaku_home = non_empty_trimmed_opt(project_env_value(raw, "MYAKU_HOME"))
+    let myaku_sdk_dir = non_empty_trimmed_opt(project_env_value(raw, "MYAKU_SDK_DIR"))
     let env = clean_env_from_entries(raw)
     apply_pinned_sdl_link_env(mut env, cache_override)
-    env
+    HostProjectEnv { env, myaku_home, myaku_sdk_dir }
+}
+
+/// Reads only `CLEAN_ENV_ALLOWLIST` from the host process without requiring `std.sys.Env`
+/// on the engine bridge layers. Fails closed to an empty environment on any error so ambient
+/// credentials can never leak into a build or compiled game binary.
+priv fn clean_project_env() -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    read_host_project_env().env
+}
+
+priv fn mcp_sdk_store_roots(st: EngineState, host: HostProjectEnv) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in st.options.sdk_store_roots {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() && !out.contains(trimmed) {
+            out.push(trimmed)
+        }
+    }
+    if non_empty_trimmed_opt(host.myaku_home) is .Some(mh) {
+        if !out.contains(mh) { out.push(mh) }
+    }
+    if non_empty_trimmed_opt(project_env_value(host.env, "HOME")) is .Some(home) {
+        let user_store = std.path.join_in(std.path.host_flavor(), home, ".myaku")
+        if !user_store.is_empty() && !out.contains(user_store) {
+            out.push(user_store)
+        }
+    }
+    out
+}
+
+priv fn mcp_default_sdk_dir(st: EngineState, host: HostProjectEnv) -> Option<str> {
+    match non_empty_trimmed_opt(st.options.default_sdk_dir) {
+        .Some(dir) => .Some(dir)
+        .None => non_empty_trimmed_opt(host.myaku_sdk_dir)
+    }
+}
+
+priv fn build_error_to_bridge(e: project_build.BuildError) -> codemode.BridgeError {
+    let code = match e {
+        .SymlinkRefused { .. } | .InvalidPath { .. } => "invalid_path"
+        _ => "project_invalid"
+    }
+    op_error(code, "${e.code()}: ${e.detail()}")
+}
+
+priv fn stage_has_toolchain_pin(stage: str) -> bool needs { std.sys.Fs } fails { codemode.BridgeError } {
+    refuse_links(stage, [project_build.TOOLCHAIN_PIN_FILENAME]) catch { e => fail path_error(e) }
+    let pin_path = std.path.join(stage, project_build.TOOLCHAIN_PIN_FILENAME)
+    match try std.sys.Fs.lstat(pin_path) {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail op_error("invalid_path", "symlink_refused: toolchain pin is a symbolic link")
+            }
+            if st.kind != .File {
+                fail op_error("project_invalid", "invalid_manifest: toolchain pin is not a regular file")
+            }
+            true
+        }
+        .Err(e) => {
+            if e.kind == .NotFound { false } else { fail path_error(artifact_io(e)) }
+        }
+    }
+}
+
+priv fn resolve_mcp_project_toolchain(st: EngineState, stage: str, host: HostProjectEnv)
+    -> Option<project_build.ResolvedToolchain> needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let has_pin = stage_has_toolchain_pin(stage)?
+    let store_roots = mcp_sdk_store_roots(st, host)
+    let default_sdk = mcp_default_sdk_dir(st, host)
+    let res = try project_build.resolve_project_sdk(stage, store_roots, default_sdk)
+    if res is .Ok(resolved) {
+        return .Some(resolved.clone())
+    }
+    match res {
+        .Err(.PinNotFound { .. }) if !has_pin => .None
+        .Err(e) => fail build_error_to_bridge(e)
+        .Ok(_) => .None
+    }
 }
 
 priv fn project_root_bridge_error(e: author.ProjectRootError) -> codemode.BridgeError {
@@ -417,7 +507,7 @@ priv fn compute_project_build_hash(project_dir: str, use_dev: bool = false) -> P
             let _ = paths.insert(file.name.clone())
         }
     }
-    for name in ["package.blood", "package.lock", "workspace.blood"] {
+    for name in ["package.blood", "package.lock", "workspace.blood", project_build.TOOLCHAIN_PIN_FILENAME] {
         refuse_links(project_dir, [name.clone()]) catch { e => fail path_error(e) }
         let path = std.path.join(project_dir, name)
         if !file_exists(path) { continue }
@@ -457,6 +547,133 @@ priv fn compute_project_build_hash(project_dir: str, use_dev: bool = false) -> P
     }
     let full = digest.finish()
     ProjectBuildKey { hash: std.hash.fnv1a(full), digest: std.enc.hex_32(full) }
+}
+
+priv fn compute_pinned_project_build_key(project_dir: str, use_dev: bool, pin: project_build.ProjectToolchainPin)
+    -> ProjectBuildKey needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let base = compute_project_build_hash(project_dir, use_dev)?
+    let digest = std.hash.Blake3.new()
+    digest.update("pinned-sdk-v1\x00")
+    digest.update(base.digest)
+    digest.update(b"\x00")
+    digest.update(pin.sdk_version)
+    digest.update(b"\x00")
+    digest.update(pin.sdk_digest)
+    digest.update(b"\x00")
+    digest.update(pin.compiler_version)
+    digest.update(b"\x00")
+    digest.update("${pin.host_abi_version}")
+    digest.update(b"\x00")
+    let opts = pin.optional_packages.clone()
+    opts.sort()
+    for pkg in opts {
+        digest.update(pkg)
+        digest.update(b"\x00")
+    }
+    let full = digest.finish()
+    ProjectBuildKey { hash: std.hash.fnv1a(full), digest: std.enc.hex_32(full) }
+}
+
+priv fn build_pinned_project_runner(
+    stage: str
+    sdk_manifest: project_build.SdkManifest
+    sdk_root: str
+    pin: project_build.ProjectToolchainPin
+    out_bin: str
+    timeout_ns: u64
+    env: [str]
+) -> ProjectBuildResult needs { std.sys.Fs, std.sys.Process } {
+    let mat_root = project_build.make_private_temp_dir(parent_dir(out_bin), "sdk-stage") catch { e => {
+        return ProjectBuildResult {
+            ok: false, summary: "failed to create private SDK stage"
+            audit: ["[Observed] build (pinned-sdk): ${e.code()}: ${e.detail()}"]
+        }
+    } }
+    defer project_build.remove_tree_quiet(mat_root)
+    let mat_ws = std.path.join(mat_root, "ws")
+    let _ = project_build.materialize_project_stage(
+        sdk_manifest
+        sdk_root
+        stage
+        mat_ws
+        project_build.StageOptions { optional_packages: pin.optional_packages.clone() }
+    ) catch { e => {
+        return ProjectBuildResult {
+            ok: false, summary: "SDK stage materialization failed (${e.code()})"
+            audit: ["[Observed] build (pinned-sdk): ${e.code()}: ${e.detail()}"]
+        }
+    } }
+    let build_env = [entry.clone() for entry in env if !entry.starts_with("BLOOD_DB=") && !entry.starts_with("BLOOD_TOOLCHAIN_ACTIVE=")]
+    build_env.push("BLOOD_DB=${std.path.join(mat_root, "blood-db")}")
+
+    let fcmd = std.sys.command("blood")
+    fcmd.args = ["pkg", "fetch", "--offline"]
+    fcmd.cwd = mat_ws.clone()
+    fcmd.env = .Some(build_env.clone())
+    fcmd.stdout = .Capture
+    fcmd.stderr = .Capture
+    fcmd.timeout_ns = std.num.max(timeout_ns, MIN_PROJECT_BUILD_TIMEOUT_NS)
+    let fout = std.sys.Process.run_status(fcmd) catch { e => {
+        let msg = io_detail(e)
+        return ProjectBuildResult {
+            ok: false, summary: "blood pkg fetch --offline failed to launch: $msg"
+            audit: ["[Observed] build (pinned-sdk): fetch launch failed: $msg"]
+        }
+    } }
+    if fout.timed_out || !(fout.status is .Code { code: 0 }) {
+        let raw = if fout.stderr.is_empty() { fout.stdout } else { fout.stderr }
+        let detail = codemode.sanitize_untrusted_field("", raw, MAX_RUNNER_OUTPUT_BYTES)
+        return ProjectBuildResult {
+            ok: false, summary: "blood pkg fetch --offline failed (${fout.status})"
+            audit: ["[Observed] build (pinned-sdk): fetch exited ${fout.status}: $detail"]
+        }
+    }
+
+    let cmd = std.sys.command("blood")
+    cmd.args = ["build", "--frozen", "project_pkg", "-o", out_bin.clone()]
+    cmd.cwd = mat_ws
+    cmd.env = .Some(move build_env)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = std.num.max(timeout_ns, MIN_PROJECT_BUILD_TIMEOUT_NS)
+    let out = std.sys.Process.run_status(cmd) catch { e => {
+        let msg = io_detail(e)
+        return ProjectBuildResult {
+            ok: false, summary: "blood build failed to launch: $msg"
+            audit: ["[Observed] build (pinned-sdk): failed to launch: $msg"]
+        }
+    } }
+    if out.timed_out {
+        return ProjectBuildResult {
+            ok: false, summary: "blood build timed out"
+            audit: ["[Observed] build (pinned-sdk): timed out after ${cmd.timeout_ns / 1_000_000_000}s"]
+        }
+    }
+    if !(out.status is .Code { code: 0 }) {
+        let raw = if out.stderr.is_empty() { out.stdout } else { out.stderr }
+        let detail = codemode.sanitize_untrusted_field("", raw, MAX_RUNNER_OUTPUT_BYTES)
+        let has_lib = match project_env_value(env, "LIBRARY_PATH") { .Some(v) if !v.is_empty() => true, _ => false }
+        let audit_line = if !has_lib && (detail.contains("SDL3") || detail.contains("-lSDL3")) {
+            "[Observed] build (pinned-sdk): exited ${out.status}: $detail (hint: $SDL3_LINK_SETUP_HINT)"
+        } else {
+            "[Observed] build (pinned-sdk): exited ${out.status}: $detail"
+        }
+        return ProjectBuildResult {
+            ok: false, summary: "blood build failed (${out.status})"
+            audit: [audit_line]
+        }
+    }
+    let built_ok = (try std.sys.Fs.lstat(out_bin)) is .Ok(st) && st.kind == .File
+    if !built_ok {
+        return ProjectBuildResult {
+            ok: false, summary: "blood build exited 0 without creating output binary"
+            audit: ["[Observed] build (pinned-sdk): output binary missing at $out_bin"]
+        }
+    }
+    ProjectBuildResult {
+        ok: true, summary: "isolated pinned SDK build succeeded (${pin.sdk_version}, clean env: ${env.len()} vars)"
+        audit: ["[Observed] build (pinned-sdk ${pin.sdk_version}): exited 0 in ${out.elapsed_ms}ms with ${env.len()} allowlisted env vars"]
+    }
 }
 
 /// Builds, list and smoke all use the same private store outside the staged checkout.
@@ -550,9 +767,40 @@ priv fn project_runner_path(mut st: EngineState, project_dir: str, key: ProjectB
 }
 
 /// Publish only a complete binary. A different snapshot never overwrites this entry.
-priv fn ensure_project_binary(mut st: EngineState, project_dir: str, stage: str, env: [str], use_dev: bool = false) -> (str, u64, ProjectBuildResult)
+priv fn ensure_project_binary(
+    mut st: EngineState
+    project_dir: str
+    stage: str
+    host: HostProjectEnv
+    use_dev: bool = false
+) -> (str, u64, ProjectBuildResult)
     needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
     require_project_exec(st)?
+    let env = host.env
+    let resolved_opt = resolve_mcp_project_toolchain(st, stage, host)?
+    if resolved_opt is .Some(resolved) && resolved.source is .PinnedSdk { pin } {
+        let .Some(sdk_manifest) = resolved.manifest else {
+            fail op_error("project_invalid", "invalid_manifest: resolved pinned SDK is missing manifest")
+        }
+        let key = compute_pinned_project_build_key(stage, false, pin)?
+        let bin = project_runner_path(mut st, project_dir, key, false) catch { e => fail path_error(e) }
+        if file_exists(bin) {
+            let info = std.sys.Fs.lstat(bin) catch { e => fail path_error(artifact_io(e)) }
+            if info.kind != .File { fail op_error("invalid_path", "invalid cached runner") }
+            return (bin, key.hash, ProjectBuildResult {
+                ok: true, summary: "reused compiled pinned SDK project"
+                audit: ["[Structural] cache: reused compiled project-runner for build_hash ${key.hash} (sdk=${pin.sdk_version})"]
+            })
+        }
+        let tmp_bin = "$bin.tmp"
+        defer { let _ = try std.sys.Fs.remove(tmp_bin) }
+        let build = build_pinned_project_runner(stage, sdk_manifest, resolved.sdk_dir, pin, tmp_bin, st.options.command_timeout_ns, env)
+        if build.ok {
+            let _ = real_dir_id(parent_dir(bin)) catch { e => fail path_error(e) }
+            std.sys.Fs.rename(tmp_bin, bin) catch { e => fail path_error(artifact_io(e)) }
+        }
+        return (bin, key.hash, build)
+    }
     let resolved_dev = use_dev && file_exists(std.path.join(stage, "dev/package.blood"))
     let key = compute_project_build_hash(stage, resolved_dev)?
     let bin = project_runner_path(mut st, project_dir, key, resolved_dev) catch { e => fail path_error(e) }
@@ -585,9 +833,9 @@ priv fn stage_project(st: EngineState, project_dir: str) -> str needs { std.sys.
     stage
 }
 
-priv fn compiled_runner(mut st: EngineState, project_dir: str, stage: str, env: [str], use_dev: bool = false) -> (str, u64)
+priv fn compiled_runner(mut st: EngineState, project_dir: str, stage: str, host: HostProjectEnv, use_dev: bool = false) -> (str, u64)
     needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
-    let (bin, hash, build) = ensure_project_binary(mut st, project_dir, stage, env, use_dev)?
+    let (bin, hash, build) = ensure_project_binary(mut st, project_dir, stage, host, use_dev)?
     if !build.ok { fail op_error("project_build_failed", "${build.summary}: ${std.text.join(build.audit, "; ")}") }
     (bin, hash)
 }
@@ -1109,8 +1357,9 @@ priv fn project_apply(mut st: EngineState, args: codemode.CodeValue) -> codemode
             }
         }
     }
-    let env = clean_project_env()
-    let (staged_bin, build_hash, build) = ensure_project_binary(mut st, proj_root, stage, env)?
+    let host_env = read_host_project_env()
+    let env = host_env.env
+    let (staged_bin, build_hash, build) = ensure_project_binary(mut st, proj_root, stage, host_env)?
     let audit: Vec<str> = []
     if !recovered_rels.is_empty() {
         audit.push("[Observed] recovery: reverted interrupted project journal for ${std.text.join(recovered_rels, ", ")}")
@@ -1292,8 +1541,9 @@ priv fn project_run(mut st: EngineState, args: codemode.CodeValue) -> codemode.B
             scenario_file_abs = .Some(abs)
         }
     }
-    let env = clean_project_env()
-    let (bin_path, build_hash) = compiled_runner(mut st, project_dir, stage, env, dump_snapshots)?
+    let host_env = read_host_project_env()
+    let env = host_env.env
+    let (bin_path, build_hash) = compiled_runner(mut st, project_dir, stage, host_env, dump_snapshots)?
     if pending_v2_tape_json is .Some(raw_v2) {
         let v2_abs = std.path.join(stage, ".myaku-scenario-v2.json")
         write_anchored(v2_abs, raw_v2) catch { e => fail path_error(e) }
@@ -1378,8 +1628,9 @@ priv fn run_compiled_project_verify(mut st: EngineState, project_dir: str, scena
     fail_if_pending_journal(project_dir)?
     let stage = stage_project(st, project_dir)?
     defer { let _ = try std.sys.Fs.remove_tree(stage) }
-    let env = clean_project_env()
-    let (bin_path, build_hash) = compiled_runner(mut st, project_dir, stage, env, false)?
+    let host_env = read_host_project_env()
+    let env = host_env.env
+    let (bin_path, build_hash) = compiled_runner(mut st, project_dir, stage, host_env, false)?
     let scene = std.path.join(stage, ".myaku-active-scene.json")
     write_anchored(scene, world_json(st.world)) catch { e => fail path_error(e) }
     let scenario_file: Option<str> = .None

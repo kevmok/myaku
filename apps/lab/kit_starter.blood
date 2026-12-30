@@ -2,15 +2,249 @@ namespace lab_app
 
 priv fn kit_names() -> str { std.text.join([k.slug() for k in kits.ALL], ", ") }
 
+priv const LAB_HOST_SDK_ENV_SCRIPT: str =
+    r#"for k in MYAKU_SDK_DIR MYAKU_HOME HOME MYAKU_SDL3_CACHE; do eval "set -- \"\${$k+x}\" \"\$$k\""; if [ "$1" = x ]; then printf '%s=%s\0' "$k" "$2"; fi; done"#
+
+priv struct LabHostSdkEnv {
+    myaku_sdk_dir: Option<str> = .None
+    myaku_home: Option<str> = .None
+    home: Option<str> = .None
+    myaku_sdl3_cache: Option<str> = .None
+}
+
+priv fn non_empty_trimmed(opt: Option<str>) -> Option<str> {
+    let .Some(v) = opt else { return .None }
+    let t = v.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// Reads host SDK store hints (`MYAKU_SDK_DIR`, `MYAKU_HOME`, `HOME`, `MYAKU_SDL3_CACHE`)
+/// strictly on the host side. Never forwarded through `PLAY_CLEAN_ENV_ALLOWLIST`.
+priv fn read_lab_host_sdk_env() -> LabHostSdkEnv needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", LAB_HOST_SDK_ENV_SCRIPT.clone()]
+    cmd.timeout_ns = 5_000_000_000
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return LabHostSdkEnv {} }
+    if out.timed_out || !(out.status is .Code { code: 0 }) { return LabHostSdkEnv {} }
+    let env = LabHostSdkEnv {}
+    for entry in out.stdout.split("\x00") {
+        if entry.is_empty() || entry.contains("\x00") { continue }
+        let eq = entry.find("=") catch { NotFound => continue }
+        if eq == 0 { continue }
+        let key: view str = entry[..eq]
+        let val = entry[(eq + 1)..].trim()
+        if val.is_empty() { continue }
+        match key {
+            "MYAKU_SDK_DIR" => env.myaku_sdk_dir = .Some(val)
+            "MYAKU_HOME" => env.myaku_home = .Some(val)
+            "HOME" => env.home = .Some(val)
+            "MYAKU_SDL3_CACHE" => env.myaku_sdl3_cache = .Some(val)
+            _ => {}
+        }
+    }
+    env
+}
+
+priv fn lab_sdk_store_roots(
+    installed: Option<str>
+    host_env: LabHostSdkEnv
+    extra_store_roots: [str] = []
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in extra_store_roots {
+        let norm = platform.default_sdk_store_root(raw)
+        if !norm.is_empty() && !out.contains(norm) {
+            out.push(norm)
+        }
+    }
+    for cand in platform.sdk_store_candidates(installed, host_env.myaku_home, host_env.home) {
+        if !cand.is_empty() && !out.contains(cand) {
+            out.push(cand.clone())
+        }
+    }
+    out
+}
+
+priv fn build_err_lab(e: project_build.BuildError) -> LabError {
+    LabError { detail: "${e.code()}: ${e.detail()}" }
+}
+
+priv fn installed_prefix_has_sdk(installed: Option<str>) -> bool needs { std.sys.Fs } {
+    let .Some(bin_dir) = binary_dir(installed) else { return false }
+    let .Ok(prefix) = try std.path.parent(bin_dir) else { return false }
+    if prefix.is_empty() { return false }
+    if (try std.sys.Fs.lstat(std.path.join(prefix, "sdks"))).is_ok() { return true }
+    (try std.sys.Fs.lstat(std.path.join(prefix, "sdk/${project_build.SDK_MANIFEST_FILENAME}"))).is_ok()
+}
+
+/// Shared default SDK resolver for `myaku new` and `new_kit`.
+priv fn resolve_lab_default_sdk(
+    installed: Option<str>
+    host_env: LabHostSdkEnv
+    explicit_sdk_dir: Option<str> = .None
+    extra_store_roots: [str] = []
+) -> project_build.InstalledSdk needs { std.sys.Fs } fails { project_build.BuildError } {
+    let roots = lab_sdk_store_roots(installed, host_env, extra_store_roots)
+    let explicit: Option<str> = match non_empty_trimmed(explicit_sdk_dir) {
+        .Some(dir) => .Some(dir)
+        .None => non_empty_trimmed(host_env.myaku_sdk_dir)
+    }
+    project_build.resolve_default_sdk(roots, explicit)?
+}
+
+/// Shared project pin resolver for `myaku play`, `myaku new`, and `studio_startup`.
+/// Keeps compiler path, native SDK, SDL3 link inputs, and optional shader cooker separate.
+priv fn resolve_lab_project_sdk(
+    project_root: str
+    installed: Option<str>
+    host_env: LabHostSdkEnv
+    extra_store_roots: [str] = []
+    explicit_default_sdk_dir: Option<str> = .None
+    compiler_path: Option<str> = .None
+    shader_cooker_path: Option<str> = .None
+) -> project_build.ResolvedToolchain needs { std.sys.Fs } fails { project_build.BuildError } {
+    let roots = lab_sdk_store_roots(installed, host_env, extra_store_roots)
+    let default_sdk: Option<str> = match non_empty_trimmed(explicit_default_sdk_dir) {
+        .Some(dir) => .Some(dir)
+        .None => non_empty_trimmed(host_env.myaku_sdk_dir)
+    }
+    project_build.resolve_project_sdk(project_root, roots, default_sdk, compiler_path, shader_cooker_path)?
+}
+
+/// Decides whether `myaku new` emits a pinned SDK project (`.Some(sdk)`) or keeps
+/// checkout starter generation (`.None`). Fails closed whenever an explicit `--sdk`,
+/// `MYAKU_SDK_DIR`, explicit store root, or installed bundle SDK is present yet invalid.
+priv fn select_new_sdk(
+    installed: Option<str>
+    host_env: LabHostSdkEnv
+    explicit_sdk_dir: Option<str>
+    engine_path: str
+    engine_path_explicit: bool
+    extra_store_roots: [str] = []
+) -> Option<project_build.InstalledSdk> needs { std.sys.Fs } fails { LabError } {
+    let engine_override = engine_path_explicit || engine_path != DEFAULT_ENGINE_PATH
+    if explicit_sdk_dir is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || flag_shaped(trimmed) {
+            fail LabError { detail: "--sdk requires a non-empty directory path" }
+        }
+        if engine_override {
+            fail LabError { detail: "cannot specify both --sdk and --engine-path" }
+        }
+        let sdk = resolve_lab_default_sdk(installed, host_env, .Some(trimmed), extra_store_roots) catch {
+            e => fail build_err_lab(e)
+        }
+        return .Some(sdk)
+    }
+    if engine_override {
+        return .None
+    }
+    if non_empty_trimmed(host_env.myaku_sdk_dir) is .Some(env_sdk) {
+        let sdk = resolve_lab_default_sdk(installed, host_env, .Some(env_sdk), extra_store_roots) catch {
+            e => fail build_err_lab(e)
+        }
+        return .Some(sdk)
+    }
+    if !extra_store_roots.is_empty() || installed_prefix_has_sdk(installed) {
+        let sdk = resolve_lab_default_sdk(installed, host_env, .None, extra_store_roots) catch {
+            e => fail build_err_lab(e)
+        }
+        return .Some(sdk)
+    }
+    // Preserve checkout starter generation (Gate V and existing checkout tests) when inside a checkout.
+    if std.sys.Fs.exists("pkg/kits/package.blood") ?? false {
+        return .None
+    }
+    let res = try resolve_lab_default_sdk(installed, host_env, .None, extra_store_roots)
+    if res is .Ok(sdk) {
+        return .Some(sdk.clone())
+    }
+    match res {
+        .Err(.PinNotFound { .. }) => .None
+        .Err(e) => fail build_err_lab(e)
+        .Ok(_) => .None
+    }
+}
+
+priv fn find_starter_font_root(installed: Option<str>, sdk_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let candidates: Vec<str> = []
+    if bundled_starter_dir(installed) is .Some(dir) {
+        candidates.push(dir)
+    }
+    if (try std.path.parent(sdk_dir)) is .Ok(par) && !par.is_empty() {
+        candidates.push(std.path.join(par, "starter"))
+        if (try std.path.parent(par)) is .Ok(gp) && !gp.is_empty() {
+            candidates.push(std.path.join(gp, "starter"))
+        }
+    }
+    candidates.push(".")
+    for root in candidates {
+        let ttf = std.path.join(root, "assets/fonts/JetBrainsMono-Regular.ttf")
+        let ofl = std.path.join(root, "assets/fonts/OFL.txt")
+        if (try std.sys.Fs.lstat(ttf)) is .Ok(st1) && st1.kind == .File
+            && (try std.sys.Fs.lstat(ofl)) is .Ok(st2) && st2.kind == .File {
+            return .Some(root.clone())
+        }
+    }
+    .None
+}
+
+priv fn copy_pinned_kit_assets(
+    mut files: Vec<author.ScaffoldFile>
+    sdk: project_build.InstalledSdk
+    installed: Option<str>
+) needs { std.sys.Fs } fails { LabError } {
+    let verified = project_build.verify_sdk_directory(sdk.sdk_dir, .Some(sdk.manifest.sdk_digest.clone())) catch {
+        e => fail build_err_lab(e)
+    }
+    let lock_path = std.path.join(sdk.sdk_dir, project_build.SDK_LOCK_FILENAME)
+    let lock_text = project_build.read_text_nofollow(lock_path, project_build.MAX_LOCK_BYTES) catch {
+        e => fail build_err_lab(e)
+    }
+    let pin_json = project_build.encode_project_toolchain_pin(project_build.pin_from_manifest(verified))
+    starter_text(mut files, project_build.TOOLCHAIN_PIN_FILENAME, move pin_json)
+    starter_text(mut files, "package.lock", move lock_text)
+
+    let .Some(font_root) = find_starter_font_root(installed, sdk.sdk_dir) else {
+        fail LabError { detail: "missing starter font assets (assets/fonts/JetBrainsMono-Regular.ttf and OFL.txt)" }
+    }
+    let font_rel = "assets/fonts/JetBrainsMono-Regular.ttf"
+    let font_bytes = project_build.read_regular_nofollow(std.path.join(font_root, font_rel), project_build.MAX_SDK_FILE_BYTES) catch {
+        e => fail build_err_lab(e)
+    }
+    files.push(author.ScaffoldFile { path: font_rel, content: "", bytes: move font_bytes })
+    let terms_rel = "assets/fonts/OFL.txt"
+    let terms_text = project_build.read_text_nofollow(std.path.join(font_root, terms_rel), project_build.MAX_MANIFEST_BYTES) catch {
+        e => fail build_err_lab(e)
+    }
+    starter_text(mut files, terms_rel, move terms_text)
+}
+
 /// Build the same playable workspace from a Studio host as from the CLI.
-pub fn new_kit(name: str, slug: str, target: str, installed: Option<str> = .None, engine: str = DEFAULT_ENGINE_PATH)
-    -> (str, bool) needs { std.sys.Fs } fails { LabError } {
+pub fn new_kit(
+    name: str
+    slug: str
+    target: str
+    installed: Option<str> = .None
+    engine: str = DEFAULT_ENGINE_PATH
+    explicit_sdk_dir: Option<str> = .None
+    extra_store_roots: [str] = []
+    engine_path_explicit: bool = false
+) -> (str, bool) needs { std.sys.Fs, std.sys.Process } fails { LabError } {
     let k = kits.Kind.parse(slug) ?? fail LabError { detail: "Choose a playable template." }
+    let host_env = read_lab_host_sdk_env()
+    let pinned_sdk = select_new_sdk(installed, host_env, explicit_sdk_dir, engine, engine_path_explicit, extra_store_roots)?
     let config = author.ScaffoldConfig {
         name: name.clone(), template: if k.is_3d() { .Game3D } else { .Game2D }, engine_path: engine.clone()
     }
-    let files = kit_starter(config, k, target, installed)?
-    publish_project(config, target, files, .Some(k))?
+    let files = kit_starter(config, k, target, installed, pinned_sdk)?
+    let source_label: Option<str> = match pinned_sdk {
+        .Some(sdk) => .Some("sdk=${sdk.manifest.engine_version}")
+        .None => .None
+    }
+    publish_project(config, target, files, .Some(k), source_label)?
 }
 
 priv fn kit_goal(k: kits.Kind) -> str {
@@ -94,6 +328,18 @@ priv fn copy_kit_sdk(mut files: Vec<author.ScaffoldFile>, engine: str) needs { s
     sdk_members.push("dev")
     starter_text(mut files, "workspace.blood", author.starter_workspace_blood(sdk_members))
 }
+
+priv const KIT_PACKAGE_PINNED: str = r#"Package {
+    name: "__PROJECT_PKG__"
+    entry: "__PROJECT_PKG__.main"
+    deps: [
+        Dep { name: "core", source: .Path { path: "pkg/core" } }
+        Dep { name: "kits", source: .Path { path: "pkg/kits" } }
+        Dep { name: "project", source: .Path { path: "pkg/project" }, caps: [] }
+        Dep { name: "project_cli", source: .Path { path: "pkg/project_cli" }, caps: [.Fs, .Stdio] }
+    ]
+}
+"#
 
 priv const KIT_PACKAGE: str = r#"Package {
     name: "__PROJECT_PKG__"
@@ -949,10 +1195,16 @@ priv fn kit_assets_manifest(config: author.ScaffoldConfig, k: kits.Kind, m: core
     }
 }
 
-priv fn kit_starter(config: author.ScaffoldConfig, k: kits.Kind, target: str, installed: Option<str>) -> Vec<author.ScaffoldFile>
+priv fn kit_starter(
+    config: author.ScaffoldConfig
+    k: kits.Kind
+    target: str
+    installed: Option<str>
+    pinned_sdk: Option<project_build.InstalledSdk> = .None
+) -> Vec<author.ScaffoldFile>
     needs { std.sys.Fs } fails { LabError } {
     let pkg = author.validate_project_name(config.name) catch { e => fail LabError { detail: author_detail(move e) } }
-    let engine = kit_engine(config, target, installed)?
+    let engine = if pinned_sdk.is_none() { kit_engine(config, target, installed)? } else { "" }
     let (title, first, level, tape) = if k.is_3d() {
         let scene = kits.scene_3d(k)
         (scene.name.clone(), scene.entities[0].id.clone(), scene.encode_pretty(), kits.scenario_3d(k))
@@ -1007,11 +1259,34 @@ priv fn kit_starter(config: author.ScaffoldConfig, k: kits.Kind, target: str, in
     }
     let links = std.text.join(associations, ",\n    ")
     starter_text(mut files, ".vscode/settings.json", "{\n  \"json.schemas\": [\n    $links\n  ]\n}\n")
-    starter_text(mut files, "package.blood", KIT_PACKAGE.replace("__PROJECT_PKG__", pkg))
+    let pkg_template = if pinned_sdk.is_some() { KIT_PACKAGE_PINNED } else { KIT_PACKAGE }
+    starter_text(mut files, "package.blood", pkg_template.replace("__PROJECT_PKG__", pkg))
     starter_text(mut files, "src/main.blood", KIT_SOURCE.replace("__PROJECT_PKG__", pkg).replace("__KIT_SLUG__", k.slug()))
-    starter_text(mut files, "dev/package.blood", KIT_DEV_PACKAGE.replace("__PROJECT_PKG__", pkg))
-    starter_text(mut files, "dev/main.blood", KIT_DEV_SOURCE.replace("__PROJECT_PKG__", pkg).replace("__KIT_SLUG__", k.slug()))
-    let guide = r#"# TITLE
+    if pinned_sdk.is_none() {
+        starter_text(mut files, "dev/package.blood", KIT_DEV_PACKAGE.replace("__PROJECT_PKG__", pkg))
+        starter_text(mut files, "dev/main.blood", KIT_DEV_SOURCE.replace("__PROJECT_PKG__", pkg).replace("__KIT_SLUG__", k.slug()))
+    }
+    let guide = if pinned_sdk.is_some() {
+        r#"# TITLE
+
+GOAL
+
+Press P to pause and R to restart. Use the arrow keys, D-pad or left stick to move.
+The gamepad south, west and east buttons correspond to Space, E and Shift.
+Change the bindings in `actions.json` while keeping the action indices stable.
+
+## Run and change this game
+
+- Run `myaku play . --headless` (or `--headless --json`) to compile and verify `src/main.blood` against the immutable SDK pinned in `myaku.toolchain.json`.
+- Run `myaku play . --headless --scenario NAME` to run `play`, `smoke`, `expected_loss`, `interruption`, `menu`, or `save_restore`.
+- Run `myaku studio` to edit `scenes/main.json`. Keep named markers so the rules can find them.
+- Edit `src/main.blood` (`apply_custom_rules`) to add custom gameplay rules, events, or visual markers.
+- Edit `scenarios/play.json` to try another route. Runs last a whole number of 60 Hz ticks.
+
+Dependencies are resolved offline from `myaku.toolchain.json` and `package.lock` inside an isolated staging workspace; no `engine/pkg/` copy is stored in this project.
+"#.replace("TITLE", m.window_title).replace("GOAL", kit_goal(k))
+    } else {
+        r#"# TITLE
 
 GOAL
 
@@ -1035,6 +1310,7 @@ The source under `engine/pkg` is the local simulation SDK. Changes to `src/main.
 are executed by `blood run .`, `myaku play --headless`, `myaku play --capture`, and
 standalone shipping bundles built with `tools/package_release.sh --project .` (`dev/` is never packaged).
 "#.replace("TITLE", m.window_title).replace("GOAL", kit_goal(k))
+    }
     if k == .TopDown2D {
         guide.push("\n## Change a rule\n\nSet the reward amount in `content/quest/crypt.json` to 60 and play through the chest. The first two costs in `content/curve/levels.json` take you to level 3. The urn drops brass from `content/loot/urn.json`, then `content/recipe/key.json` turns it into a key. Each possible drop must cover the recipe.\n")
     } else if k == .Character3D {
@@ -1055,7 +1331,16 @@ To try the preset without changing the original scene, run
 and `myaku play --scene scenes/alternate.json`. Bake requires a fresh output name.
 "#.replace("ENTITY", mod_target))
     starter_text(mut files, "README.md", move guide)
-    starter_text(mut files, "AGENTS.md", "Read README.md. Edit rules in src/main.blood and scene data in scenes/main.json while keeping step pure. Keep assets.manifest.json in sync. Run myaku play --headless and blood run . after rule changes. For myaku dev --reload-build, target the dev workspace member (blood build --frozen dev -o .myaku/bin/runner), never the shipping root '.'. Keep checkpoints and captures out of source control.\n")
-    copy_kit_sdk(mut files, engine)?
+    let agents_text = if pinned_sdk.is_some() {
+        "Read README.md. Edit rules in src/main.blood and scene data in scenes/main.json while keeping step pure. Keep assets.manifest.json in sync. Dependencies resolve offline from myaku.toolchain.json and package.lock. Run myaku play . --headless after rule changes. Keep checkpoints and captures out of source control.\n"
+    } else {
+        "Read README.md. Edit rules in src/main.blood and scene data in scenes/main.json while keeping step pure. Keep assets.manifest.json in sync. Run myaku play --headless and blood run . after rule changes. For myaku dev --reload-build, target the dev workspace member (blood build --frozen dev -o .myaku/bin/runner), never the shipping root '.'. Keep checkpoints and captures out of source control.\n"
+    }
+    starter_text(mut files, "AGENTS.md", agents_text)
+    if pinned_sdk is .Some(sdk) {
+        copy_pinned_kit_assets(mut files, sdk, installed)?
+    } else {
+        copy_kit_sdk(mut files, engine)?
+    }
     files
 }
