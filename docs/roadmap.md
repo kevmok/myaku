@@ -8,7 +8,7 @@
 | `v0.3.4`–`v0.3.17` | Blood `0.0.26`, release/MCP/project safety, pure Option B creator contract & full input, shipping-only player isolation, creator-controlled live host, independently installable pinned SDK, strict target shader loading, and external creator game packaging on macOS. |
 | `v0.3.18`–`v0.3.35` | Cross-OS deterministic replay certification, native Linux/Vulkan & Windows/D3D12 players + durable Windows saves, custom offline creator HLSL materials & post passes, user glTF/morphs/2D/UI/audio/crash bundles, and signed Linux/Steam Deck/Windows/Universal macOS distribution. |
 | `v0.4.0` | Three-Desktop Public Launch (macOS Universal, Windows x64, Linux / Steam Deck) promoted from a soaked, attested single-commit candidate. |
-| `v0.4.1`–`v0.4.8+` | Sequential post-launch capabilities: first-class Web project export (`v0.4.1`–`v0.4.5`), authoritative multiplayer & optional native GNS (`v0.4.6`–`v0.4.8`), and demand-driven cooking, streaming, typography, and future ecosystem work. |
+| `v0.4.1`–`v0.4.20+` | Atomic post-launch capabilities using the same single-outcome patch cadence: first-class Web project export (`v0.4.1`–`v0.4.12`), authoritative multiplayer & optional native GNS (`v0.4.13`–`v0.4.20`), and demand-driven cooking, streaming, typography, and future ecosystem work. |
 
 ## Shipped in `v0.3.3`
 
@@ -93,7 +93,7 @@ Code Mode has **73 built-in operations**. MCP advertises exactly `search`, `desc
 Myaku is an early-stage game engine built for **creator freedom**, not a closed template box. From `v0.3.4` onward, releases follow five rules:
 
 1. **Core engine first; creators bring their own assets.** Prioritize the real external-game loop (Option B: pure deterministic simulation plugged into MCP/CLI/replay, while creators own rendering, custom HLSL shaders, styles, UI, and audio freely). Official Myaku asset packs and marketplace features are deferred until external creator demand justifies them.
-2. **Tight, non-skipping `0.3.x` increments.** Each tag ships **one clear, independently testable and revertible outcome** with mechanical exit evidence. Never skip version numbers, bundle unrelated mega-tags, or prematurely bump minor versions. The numbered rows below define the planned queue—if a lower-priority item misses its gate, slide it behind launch and assign the next number to the next ready outcome.
+2. **Tight, non-skipping `0.3.x` / `0.4.x` increments.** Each tag ships **one clear, independently testable and revertible outcome** with mechanical exit evidence—both before and after `v0.4.0`. Never skip version numbers, bundle unrelated mega-tags, or prematurely bump minor versions. The numbered rows below define the planned queue—if a lower-priority item misses its gate, slide it back and assign the next number to the next ready outcome.
 3. **Two clean install tiers.** Prebuilt Myaku installs remain compiler-free by default; compiling external Blood projects uses an explicit creator opt-in or an auto-detected verified `blood` toolchain (never silent background downloads during MCP runs or piped installs).
 4. **Promote exact soaked bytes.** Launch candidates are built via unpublished workflow-dispatch runs with final version metadata and soaked for ≥72 hours; `v0.4.0` promotes those exact attested bytes without rebuilding.
 5. **Bloat freeze through `v0.4.0`.** Zero net-new showcase worlds, starter kits, official asset packs, or redundant MCP ops outside Option B parity while closing core engine and cross-platform gaps.
@@ -167,20 +167,39 @@ Cross-platform feasibility probes (Blood `0.0.26` migration, multi-backend shade
 
 ---
 
-## Phase 5: Post-Launch Sequential Capabilities (`v0.4.1`–`v0.4.8+`)
+## Phase 5: Post-Launch Atomic Capabilities (`v0.4.1`–`v0.4.20+`)
 
-Existing browser snapshot exporters (`tools/export_web.sh` and `tools/export_web3d.sh`) stay maintained and isolated until first-class Web project export lands sequentially after desktop launch:
+Existing browser snapshot exporters (`tools/export_web.sh` and `tools/export_web3d.sh`) stay maintained and isolated until first-class Web project export lands sequentially after desktop launch. Post-`v0.4.0` work keeps the **same one-atomic-outcome-per-tag discipline** as `v0.3.x` (re-verified and re-pinned against `v0.4.0` probes before execution).
+
+### First-class Web target (`v0.4.1`–`v0.4.12`)
 
 | Release | Shippable outcome & exit evidence |
 | --- | --- |
-| **`v0.4.1`** | **Web project build:** export a pure v2 Blood game to WebAssembly and replay a non-default tape with declared compatibility tier; reject native-only deps at build time. |
-| **`v0.4.2`** | **Web 2D:** load a packed sprite game, map input, and render a fitted canvas through a minimal browser host with resize, device-loss, and readback checks. |
-| **`v0.4.3`** | **Web audio:** Blood mixer drives bounded browser audio after activation with jitter and suspend/resume checks (no mandatory `COOP`/`COEP` shared memory). |
-| **`v0.4.4`** | **Web 3D:** supported PBR scene and offline-translated HLSL material pass reflection, depth, and image comparisons; unsupported shader features fail explicitly. |
-| **`v0.4.5`** | **Browser persistence:** async save/reload, missing-storage, and quota-exhaustion tests plus published browser matrix and host-independent export check. |
-| **`v0.4.6`** | **Local authoritative project session:** two-seat `MemoryNet` session with versioned inputs, bounded state schema, deterministic replay, and a Tear fault-injection regression. |
-| **`v0.4.7`** | **Optional native GNS transport:** feature-gated Blood FFI binding to a prebuilt flat API inside `pkg/platform/` (no handwritten first-party C shim); explicit unavailable status, disconnect, and reliability checks with zero silent UDP downgrade. |
-| **`v0.4.8`** | **Narrow two-player WAN mode:** proven remote connection, link-cut recovery, and replay verification with explicit connectivity model (relay, general replication, rollback, and browser networking stay separate). |
+| **`v0.4.1`** | **Pure v2 WebAssembly build & dep guard:** compile a pure v2 Blood game to `wasm32` with declared compatibility tier; reject native-only dependencies at build time. |
+| **`v0.4.2`** | **Headless browser replay parity:** execute a non-default v2 input tape in headless Chromium and match native per-tick hashes, occurrence sequences, and restored suffixes. |
+| **`v0.4.3`** | **Minimal browser host boundary & `.mpak` fetch:** browser host ABI loads verified `.mpak` bundles over `fetch` with explicit fail-closed missing/corrupt-asset diagnostics. |
+| **`v0.4.4`** | **Web 2D fitted canvas & sprite rendering:** render a packed creator 2D sprite game onto an integer-fitted logical canvas with native-resolution UI. |
+| **`v0.4.5`** | **Browser input, resize & device-loss recovery:** accurate pointer/aim view transforms, keyboard/gamepad mapping, HiDPI resize, context-loss recovery, and readback checks. |
+| **`v0.4.6`** | **Web audio output:** activated Blood mixer drives bounded browser audio without requiring `COOP`/`COEP` shared memory. |
+| **`v0.4.7`** | **Web audio jitter & lifecycle resilience:** measured jitter within budget plus clean tab suspend/resume and audio-context interruption recovery. |
+| **`v0.4.8`** | **Offline HLSL → WGSL shipping shader cook & reflection:** translate the shipping 3D shader subset offline, validate bindings and 256-byte uniform alignment, and fail closed on unsupported features. |
+| **`v0.4.9`** | **Web 3D PBR scene & depth parity:** render a supported PBR scene in headless Chromium passing `[0, 1]` depth and image-comparison masks against native reference. |
+| **`v0.4.10`** | **Web 3D creator offline HLSL material pass:** load and verify an external creator offline material pack translated to WGSL with matching parameter/texture sensitivity. |
+| **`v0.4.11`** | **Browser persistence & quota handling:** async save/reload over OPFS/IndexedDB with missing-storage and quota-exhaustion fail-closed tests. |
+| **`v0.4.12`** | **Host-independent `myaku export web` CLI & browser matrix:** export external creator projects identically from macOS, Linux, and Windows; publish explicit browser support matrix. |
+
+### Authoritative multiplayer & optional native GNS (`v0.4.13`–`v0.4.20`)
+
+| Release | Shippable outcome & exit evidence |
+| --- | --- |
+| **`v0.4.13`** | **Two-seat local authoritative `MemoryNet` session:** versioned v2 inputs (including pointer/aim mapping), bounded state schema, and deterministic multi-seat replay. |
+| **`v0.4.14`** | **Protocol chunking, snapshot-ack & Tear regression:** 1,200 B fragmentation, independent ack channel, and Tear shrinking handshake/drop/reorder races over the real session. |
+| **`v0.4.15`** | **Multi-seat lobby & reconnect lifecycle:** join/leave/ready/disconnect grace recovery and adaptive jitter/lead estimation on `MemoryNet`. |
+| **`v0.4.16`** | **Honest transport capability boundary & secure dev UDP:** NAT port-rebind handling, epoch retry, join token, and explicit unavailable GNS status with zero silent UDP downgrade. |
+| **`v0.4.17`** | **Optional native GNS transport binding:** feature-gated direct Blood FFI to a prebuilt flat GNS API strictly inside `pkg/platform/` (zero handwritten first-party C shim). |
+| **`v0.4.18`** | **Native GNS reliability, disconnect & framing checks:** verified reliable/unreliable lanes, clean disconnect, and fault recovery on supported desktop builds. |
+| **`v0.4.19`** | **Narrow two-player WAN match & link-cut recovery:** proven remote connection, 5 s link-cut recovery, and matching replay with explicit connectivity model (relay, general replication, rollback, and browser networking stay separate). |
+| **`v0.4.20`** | **`myaku net host` / `join` CLI & external-game multiplayer proof:** run an external creator two-player match cleanly from installed binaries without a checkout. |
 
 ### Demand-driven later work (no premature version numbers)
 
