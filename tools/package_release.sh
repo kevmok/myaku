@@ -245,6 +245,12 @@ def verify_asset_bytes(rel, data):
     elif rel.endswith(".ttf"):
         if len(data) < 12 or data[:4] not in (b"\x00\x01\x00\x00", b"OTTO", b"true", b"ttcf"):
             raise SystemExit(f"invalid TTF/OTF header in {rel}")
+    elif rel.endswith(".png"):
+        if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
+            raise SystemExit(f"invalid PNG header in {rel}")
+    elif rel.endswith(".wav"):
+        if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+            raise SystemExit(f"invalid WAV header in {rel}")
     elif len(data) == 0:
         raise SystemExit(f"empty asset file {rel}")
 
@@ -397,7 +403,37 @@ if has_author_dep or legacy_src_hits:
 
 combined_src = "\n".join(txt for _, txt in staged_src_texts)
 has_content_paths = bool(re.search(r'\bpub\s+fn\s+project_content_paths\s*\(', combined_src))
-if re.search(r'\bpub\s+fn\s+load_project_game\s*\(', combined_src):
+creator_game_type = ""
+creator_presenter_type = ""
+m_c2 = re.search(
+    r'pub\s+fn\s+project_creator_bundle_2d\s*\([^)]*\)\s*->\s*Result<\s*project_host\.HostBundle<\s*([A-Za-z0-9_.]+)\s*,\s*([A-Za-z0-9_.]+)\s*>',
+    combined_src,
+    flags=re.DOTALL,
+)
+m_c3 = re.search(
+    r'pub\s+fn\s+project_creator_bundle_3d\s*\([^)]*\)\s*->\s*Result<\s*project_host\.HostBundle<\s*([A-Za-z0-9_.]+)\s*,\s*([A-Za-z0-9_.]+)\s*>',
+    combined_src,
+    flags=re.DOTALL,
+)
+if (
+    m_c2 is not None
+    and re.search(r'\bpub\s+fn\s+v2_meta\s*\(', combined_src)
+    and re.search(r'\bpub\s+fn\s+v2_scenarios\s*\(', combined_src)
+    and re.search(r'\bpub\s+fn\s+v2_create\s*\(', combined_src)
+):
+    contract_mode = "creator_2d"
+    creator_game_type = m_c2.group(1)
+    creator_presenter_type = m_c2.group(2)
+elif (
+    m_c3 is not None
+    and re.search(r'\bpub\s+fn\s+v2_meta\s*\(', combined_src)
+    and re.search(r'\bpub\s+fn\s+v2_scenarios\s*\(', combined_src)
+    and re.search(r'\bpub\s+fn\s+v2_create\s*\(', combined_src)
+):
+    contract_mode = "creator_3d"
+    creator_game_type = m_c3.group(1)
+    creator_presenter_type = m_c3.group(2)
+elif re.search(r'\bpub\s+fn\s+load_project_game\s*\(', combined_src):
     contract_mode = "v1"
 elif re.search(r'\bpub\s+fn\s+project_factory\s*\(', combined_src):
     contract_mode = "v2_factory"
@@ -411,8 +447,8 @@ elif (
     contract_mode = "v2_with"
 else:
     raise SystemExit(
-        "project src/ does not export a shipping entry point: expected `pub fn load_project_game(...)` (v1) "
-        "or `pub fn project_factory()` / `pub fn load_project_factory()` / `pub fn v2_meta()+v2_scenarios()+v2_create(...)` (v2)"
+        "project src/ does not export a shipping entry point: expected `pub fn project_creator_bundle_2d/3d(...)` (creator), "
+        "`pub fn load_project_game(...)` (v1), or `pub fn project_factory()` / `pub fn load_project_factory()` / `pub fn v2_meta()+v2_scenarios()+v2_create(...)` (v2)"
     )
 
 manifest_bytes = read_nofollow(manifest_path, assets_rel)
@@ -518,12 +554,14 @@ print(assets_rel)
 print(kit_slug)
 print(contract_mode)
 print("1" if has_content_paths else "0")
+print(creator_game_type)
+print(creator_presenter_type)
 for p in pack_paths:
     print("PACK:" + p)
 PY
 ) || die "failed to validate project $proj"
 
-    local bin_name proj_pkg assets_rel kit_slug contract_mode has_content_paths
+    local bin_name proj_pkg assets_rel kit_slug contract_mode has_content_paths creator_game_type creator_presenter_type
     proj=$(printf '%s\n' "$meta" | sed -n '1p')
     bin_name=$(printf '%s\n' "$meta" | sed -n '2p')
     proj_pkg=$(printf '%s\n' "$meta" | sed -n '3p')
@@ -531,6 +569,8 @@ PY
     kit_slug=$(printf '%s\n' "$meta" | sed -n '5p')
     contract_mode=$(printf '%s\n' "$meta" | sed -n '6p')
     has_content_paths=$(printf '%s\n' "$meta" | sed -n '7p')
+    creator_game_type=$(printf '%s\n' "$meta" | sed -n '8p')
+    creator_presenter_type=$(printf '%s\n' "$meta" | sed -n '9p')
     [[ -n "$proj" && -n "$bin_name" && -n "$proj_pkg" && -n "$assets_rel" && -n "$contract_mode" ]] || die "empty project metadata"
 
     local pack_paths=()
@@ -591,6 +631,7 @@ PY
     mkdir -p "$ws/project_pkg/src" "$ws/host_pkg" "$ws/pkg"
     cp "$root/package.lock" "$ws/package.lock"
     cp -R "$stage_dir/src/." "$ws/project_pkg/src/"
+    find "$ws/project_pkg/src" -name '*_tests.blood' -delete
 
     # Copy only the transitive shipping pkg/ dependency closure into the isolated temporary workspace.
     python3 "$root/tools/stage_shipping_ws.py" "$root" "$ws" "$stage_dir/package.blood" "$proj_pkg" "$proj"
@@ -610,6 +651,330 @@ PY
     fi
     local required_proj_re
     case "$contract_mode" in
+        creator_2d)
+            required_proj_re="_blood[\$]${proj_pkg}_${proj_pkg}\\."
+            cat > "$ws/host_pkg/shipping_main.blood" <<EOF
+namespace player
+
+priv struct GeneratedCreatorSession2D {
+    game: ${proj_pkg}.${creator_game_type}
+    presenter: ${proj_pkg}.${creator_presenter_type}
+    mode: project_host.PresenterMode<${proj_pkg}.${creator_game_type}, ${proj_pkg}.${creator_presenter_type}>
+    audio_start: project_host.AudioStartPolicy
+    action_map_id: core.ActionMapId
+}
+
+impl CreatorHostSession2D for GeneratedCreatorSession2D {
+    fn dimension(_s: GeneratedCreatorSession2D) -> project.ProjectDimension { .Dim2D }
+    fn audio_start(s: GeneratedCreatorSession2D) -> project_host.AudioStartPolicy { s.audio_start }
+    fn action_map_id(s: GeneratedCreatorSession2D) -> core.ActionMapId { s.action_map_id }
+    fn tick(s: GeneratedCreatorSession2D) -> u64 { s.game.tick() }
+    fn init_assets(mut s: GeneratedCreatorSession2D, mut store: project_host.HostAssetStore) -> Result<(), project_host.HostError> {
+        let cb = match s.mode {
+            .Creator2D { callbacks } => callbacks
+            _ => return .Err(.ModeMismatch { detail: "expected Creator2D mode" })
+        }
+        if cb.init_assets is .Some(f) {
+            let before = s.game.state_hash()
+            if f(mut s.presenter, s.game, mut store) is .Err(err) { return .Err(err.clone()) }
+            let after = s.game.state_hash()
+            if after != before { return .Err(.PresenterMutation { tick: s.game.tick(), before_hash: before, after_hash: after }) }
+        }
+        .Ok(())
+    }
+    fn resolve_input(s: GeneratedCreatorSession2D, frame: core.InputFrame, vm: project_host.ViewportMetrics, prior_held: u8) -> (project.ProjectTickInput, u8, core.ResolvedAim) {
+        let view: Option<core.ViewTransform2D> = match s.mode {
+            .Creator2D { callbacks } => {
+                let af = callbacks.aim_transform
+                af(s.presenter, s.game, move vm)
+            }
+            _ => .None
+        }
+        project_host.route_live_input_2d(frame, vm, view, s.action_map_id, prior_held)
+    }
+    fn step_and_present(mut s: GeneratedCreatorSession2D, input: project.ProjectTickInput, mut scratch: project.TypedEvents, alpha: f32, vm: project_host.ViewportMetrics) -> Result<project_host.CreatorFrame2D, project_host.HostError> {
+        try {
+            input.validate_with_map_id(s.action_map_id) catch { err => fail project_host.HostError.Project { err } }
+            let ev = project_host.step_checked(mut s.game, input, mut scratch)?
+            s.present_current(move ev, alpha, vm)?
+        }
+    }
+    fn present_current(mut s: GeneratedCreatorSession2D, move ev: project_host.ValidatedEvents, alpha: f32, vm: project_host.ViewportMetrics) -> Result<project_host.CreatorFrame2D, project_host.HostError> {
+        let cb = match s.mode {
+            .Creator2D { callbacks } => callbacks
+            _ => return .Err(.ModeMismatch { detail: "expected Creator2D mode" })
+        }
+        let tick = s.game.tick()
+        let before = s.game.state_hash()
+        let pv = project_host.PresentView.from_parts(tick, before, s.game.status(), alpha, vm)
+        let pf = cb.present
+        let frame = pf(mut s.presenter, s.game, move ev, move pv)
+        let after = s.game.state_hash()
+        if after != before { return .Err(.PresenterMutation { tick, before_hash: before, after_hash: after }) }
+        .Ok(frame.clone())
+    }
+}
+
+priv fn upload_and_bind_generated_2d(
+    mut s: GeneratedCreatorSession2D
+    mut store: project_host.HostAssetStore
+    mut surface: project_host.HostSurface2D
+    mut audio: myaku_audio.AudioEngine
+) -> Result<(), project_host.HostError> needs { draw.Gpu } {
+    let cb = match s.mode {
+        .Creator2D { callbacks } => callbacks
+        _ => return .Err(.ModeMismatch { detail: "expected Creator2D mode" })
+    }
+    let .Some(plan_fn) = cb.plan_assets else { return .Ok(()) }
+    let handles = project_host.CreatorAssetHandles2D {}
+    match plan_fn(s.presenter, s.game, mut store) {
+        .Ok(plan) => {
+            for tex in plan.textures {
+                let slot = match try surface.upload_cpu_texture(tex) {
+                    .Ok(sl) => sl
+                    .Err(err) => return .Err(err.clone())
+                }
+                let .Some(handle) = surface.texture_handle(slot) else {
+                    return .Err(.InvalidTexture { detail: "uploaded texture slot \$slot missing handle" })
+                }
+                handles.textures.push(handle)
+            }
+            for clip in plan.audio_clips {
+                handles.audio_clips.push(audio.register_clip(clip.clone()))
+            }
+        }
+        .Err(err) => return .Err(err.clone())
+    }
+    if cb.bind_assets is .Some(bind_fn) {
+        let before = s.game.state_hash()
+        if bind_fn(mut s.presenter, move handles) is .Err(err) { return .Err(err.clone()) }
+        let after = s.game.state_hash()
+        if after != before { return .Err(.PresenterMutation { tick: s.game.tick(), before_hash: before, after_hash: after }) }
+    }
+    .Ok(())
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let base = provide { platform.Native } { platform.base_path() }
+    let inputs = provide { platform.Native } {
+        load_creator_shipping_inputs(std.os.args(), base) catch {
+            ShippingStartError { detail, exit_code } => {
+                std.sys.Stdio.eprintln("${bin_name}: \$detail")
+                return exit_code
+            }
+        }
+    }
+    if inputs.exit_now {
+        return inputs.exit_code
+    }
+    let meta = ${proj_pkg}.v2_meta()
+    let scenarios = ${proj_pkg}.v2_scenarios()
+    if inputs.opts.headless {
+        return run_creator_host_headless_entry(meta, scenarios, ${proj_pkg}.v2_create, move inputs)
+    }
+    let fail_code: u8 = if inputs.opts.strict_pak { EXIT_VERIFY_FAIL } else { 1 }
+    let init = resolve_creator_live_init(meta, scenarios, inputs) catch {
+        LiveError { detail } => { std.sys.Stdio.eprintln("${bin_name}: \$detail"); return fail_code }
+    }
+    let bundle = ${proj_pkg}.project_creator_bundle_2d(init, build_creator_host_config(inputs)) catch {
+        e => { std.sys.Stdio.eprintln("${bin_name}: creator 2D bundle init failed: \$e"); return fail_code }
+    }
+    let session = GeneratedCreatorSession2D { game: move bundle.game, presenter: move bundle.presenter, mode: bundle.mode, audio_start: bundle.audio_start, action_map_id: bundle.action_map_id }
+    provide { platform.Native, platform.SdlGpu, platform.SdlAudio } {
+        let env = open_creator_host_2d(inputs.manifest, inputs.controls, inputs.opts.max_frames, session.action_map_id) catch {
+            LiveError { detail } => { std.sys.Stdio.eprintln("${bin_name}: \$detail"); return fail_code }
+        }
+        if session.init_assets(mut inputs.asset_store) is .Err(e) {
+            close_creator_host_2d(move env)
+            std.sys.Stdio.eprintln("${bin_name}: creator 2D asset init failed: \$e")
+            return fail_code
+        }
+        if upload_and_bind_generated_2d(mut session, mut inputs.asset_store, mut env.surface, mut env.audio) is .Err(e) {
+            close_creator_host_2d(move env)
+            std.sys.Stdio.eprintln("${bin_name}: creator 2D asset setup failed: \$e")
+            return fail_code
+        }
+        run_creator_host_entry_2d(mut session, move env, inputs.manifest, inputs.opts.max_frames)
+    }
+}
+EOF
+            ;;
+        creator_3d)
+            required_proj_re="_blood[\$]${proj_pkg}_${proj_pkg}\\."
+            cat > "$ws/host_pkg/shipping_main.blood" <<EOF
+namespace player
+
+priv struct GeneratedCreatorSession3D {
+    game: ${proj_pkg}.${creator_game_type}
+    presenter: ${proj_pkg}.${creator_presenter_type}
+    mode: project_host.PresenterMode<${proj_pkg}.${creator_game_type}, ${proj_pkg}.${creator_presenter_type}>
+    audio_start: project_host.AudioStartPolicy
+    action_map_id: core.ActionMapId
+}
+
+impl CreatorHostSession3D for GeneratedCreatorSession3D {
+    fn dimension(_s: GeneratedCreatorSession3D) -> project.ProjectDimension { .Dim3D }
+    fn audio_start(s: GeneratedCreatorSession3D) -> project_host.AudioStartPolicy { s.audio_start }
+    fn action_map_id(s: GeneratedCreatorSession3D) -> core.ActionMapId { s.action_map_id }
+    fn tick(s: GeneratedCreatorSession3D) -> u64 { s.game.tick() }
+    fn init_assets(mut s: GeneratedCreatorSession3D, mut store: project_host.HostAssetStore) -> Result<(), project_host.HostError> {
+        let cb = match s.mode {
+            .Creator3D { callbacks } => callbacks
+            _ => return .Err(.ModeMismatch { detail: "expected Creator3D mode" })
+        }
+        if cb.init_assets is .Some(f) {
+            let before = s.game.state_hash()
+            if f(mut s.presenter, s.game, mut store) is .Err(err) { return .Err(err.clone()) }
+            let after = s.game.state_hash()
+            if after != before { return .Err(.PresenterMutation { tick: s.game.tick(), before_hash: before, after_hash: after }) }
+        }
+        .Ok(())
+    }
+    fn resolve_input(s: GeneratedCreatorSession3D, frame: core.InputFrame, vm: project_host.ViewportMetrics, prior_held: u8) -> (project.ProjectTickInput, u8, core.ResolvedAim) {
+        let view: Option<core.ViewTransform3D> = match s.mode {
+            .Creator3D { callbacks } => {
+                let af = callbacks.aim_transform
+                af(s.presenter, s.game, move vm)
+            }
+            _ => .None
+        }
+        project_host.route_live_input_3d(frame, vm, view, s.action_map_id, prior_held)
+    }
+    fn step_and_present(mut s: GeneratedCreatorSession3D, input: project.ProjectTickInput, mut scratch: project.TypedEvents, alpha: f32, vm: project_host.ViewportMetrics) -> Result<project_host.CreatorFrame3D, project_host.HostError> {
+        try {
+            input.validate_with_map_id(s.action_map_id) catch { err => fail project_host.HostError.Project { err } }
+            let ev = project_host.step_checked(mut s.game, input, mut scratch)?
+            s.present_current(move ev, alpha, vm)?
+        }
+    }
+    fn present_current(mut s: GeneratedCreatorSession3D, move ev: project_host.ValidatedEvents, alpha: f32, vm: project_host.ViewportMetrics) -> Result<project_host.CreatorFrame3D, project_host.HostError> {
+        let cb = match s.mode {
+            .Creator3D { callbacks } => callbacks
+            _ => return .Err(.ModeMismatch { detail: "expected Creator3D mode" })
+        }
+        let tick = s.game.tick()
+        let before = s.game.state_hash()
+        let pv = project_host.PresentView.from_parts(tick, before, s.game.status(), alpha, vm)
+        let pf = cb.present
+        let frame = pf(mut s.presenter, s.game, move ev, move pv)
+        let after = s.game.state_hash()
+        if after != before { return .Err(.PresenterMutation { tick, before_hash: before, after_hash: after }) }
+        .Ok(frame.clone())
+    }
+}
+
+priv fn upload_and_bind_generated_3d(
+    mut s: GeneratedCreatorSession3D
+    mut store: project_host.HostAssetStore
+    mut surface: project_host.HostSurface3D
+    mut audio: myaku_audio.AudioEngine
+) -> Result<(), project_host.HostError> needs { draw.Gpu } {
+    let cb = match s.mode {
+        .Creator3D { callbacks } => callbacks
+        _ => return .Err(.ModeMismatch { detail: "expected Creator3D mode" })
+    }
+    let .Some(plan_fn) = cb.plan_assets else { return .Ok(()) }
+    let handles = project_host.CreatorAssetHandles3D {}
+    match plan_fn(s.presenter, s.game, mut store) {
+        .Ok(plan) => {
+            for tex in plan.textures {
+                match try surface.upload_texture(tex) {
+                    .Ok(t) => handles.textures.push(t)
+                    .Err(err) => return .Err(err.clone())
+                }
+            }
+            for mat_plan in plan.materials {
+                let mat = mat_plan.material
+                if mat_plan.albedo_slot is .Some(slot) {
+                    if slot >= handles.textures.len() { return .Err(.InvalidTexture { detail: "material albedo slot \$slot out of bounds" }) }
+                    mat.albedo = handles.textures[slot]
+                }
+                if mat_plan.normal_slot is .Some(slot) {
+                    if slot >= handles.textures.len() { return .Err(.InvalidTexture { detail: "material normal slot \$slot out of bounds" }) }
+                    mat.normal = handles.textures[slot]
+                }
+                if mat_plan.orm_slot is .Some(slot) {
+                    if slot >= handles.textures.len() { return .Err(.InvalidTexture { detail: "material orm slot \$slot out of bounds" }) }
+                    mat.orm = handles.textures[slot]
+                }
+                if mat_plan.emissive_slot is .Some(slot) {
+                    if slot >= handles.textures.len() { return .Err(.InvalidTexture { detail: "material emissive slot \$slot out of bounds" }) }
+                    mat.emissive = handles.textures[slot]
+                }
+                handles.materials.push(surface.upload_material(mat))
+            }
+            for mesh in plan.meshes {
+                match try surface.upload_mesh(mesh) {
+                    .Ok(m) => handles.meshes.push(m)
+                    .Err(err) => return .Err(err.clone())
+                }
+            }
+            for model in plan.models {
+                match try surface.upload_model(model) {
+                    .Ok(mdl) => handles.models.push(mdl)
+                    .Err(err) => return .Err(err.clone())
+                }
+            }
+            for clip in plan.audio_clips {
+                handles.audio_clips.push(audio.register_clip(clip.clone()))
+            }
+        }
+        .Err(err) => return .Err(err.clone())
+    }
+    if cb.bind_assets is .Some(bind_fn) {
+        let before = s.game.state_hash()
+        if bind_fn(mut s.presenter, move handles) is .Err(err) { return .Err(err.clone()) }
+        let after = s.game.state_hash()
+        if after != before { return .Err(.PresenterMutation { tick: s.game.tick(), before_hash: before, after_hash: after }) }
+    }
+    .Ok(())
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let base = provide { platform.Native } { platform.base_path() }
+    let inputs = provide { platform.Native } {
+        load_creator_shipping_inputs(std.os.args(), base) catch {
+            ShippingStartError { detail, exit_code } => {
+                std.sys.Stdio.eprintln("${bin_name}: \$detail")
+                return exit_code
+            }
+        }
+    }
+    if inputs.exit_now {
+        return inputs.exit_code
+    }
+    let meta = ${proj_pkg}.v2_meta()
+    let scenarios = ${proj_pkg}.v2_scenarios()
+    if inputs.opts.headless {
+        return run_creator_host_headless_entry(meta, scenarios, ${proj_pkg}.v2_create, move inputs)
+    }
+    let fail_code: u8 = if inputs.opts.strict_pak { EXIT_VERIFY_FAIL } else { 1 }
+    let init = resolve_creator_live_init(meta, scenarios, inputs) catch {
+        LiveError { detail } => { std.sys.Stdio.eprintln("${bin_name}: \$detail"); return fail_code }
+    }
+    let bundle = ${proj_pkg}.project_creator_bundle_3d(init, build_creator_host_config(inputs)) catch {
+        e => { std.sys.Stdio.eprintln("${bin_name}: creator 3D bundle init failed: \$e"); return fail_code }
+    }
+    let session = GeneratedCreatorSession3D { game: move bundle.game, presenter: move bundle.presenter, mode: bundle.mode, audio_start: bundle.audio_start, action_map_id: bundle.action_map_id }
+    provide { platform.Native, platform.SdlGpu, platform.SdlAudio } {
+        let env = open_creator_host_3d(inputs.manifest, inputs.controls, inputs.opts.max_frames, session.action_map_id) catch {
+            LiveError { detail } => { std.sys.Stdio.eprintln("${bin_name}: \$detail"); return fail_code }
+        }
+        if session.init_assets(mut inputs.asset_store) is .Err(e) {
+            close_creator_host_3d(move env)
+            std.sys.Stdio.eprintln("${bin_name}: creator 3D asset init failed: \$e")
+            return fail_code
+        }
+        if upload_and_bind_generated_3d(mut session, mut inputs.asset_store, mut env.surface, mut env.audio) is .Err(e) {
+            close_creator_host_3d(move env)
+            std.sys.Stdio.eprintln("${bin_name}: creator 3D asset setup failed: \$e")
+            return fail_code
+        }
+        run_creator_host_entry_3d(mut session, move env, inputs.manifest, inputs.opts.max_frames)
+    }
+}
+EOF
+            ;;
         v1)
             required_proj_re="_blood[\$]${proj_pkg}_${proj_pkg}\\."
             cat > "$ws/host_pkg/shipping_main.blood" <<EOF
