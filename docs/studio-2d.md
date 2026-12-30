@@ -28,9 +28,10 @@ run `myaku studio scenes/main.json` to choose a file. The scene starts paused.
   the current starting layout to the loaded file. Simulation alone never
   changes those starting positions. A changed or deleted file blocks saving.
 
-Studio prints a local MCP address on startup. To choose a port, run
-`myaku studio --mcp-http 127.0.0.1:7788`. The default token file is
-`.myaku/studio.token` inside the project.
+Studio prints a local MCP address and Bearer token on stderr on startup without
+writing to the project directory. To choose a port, run
+`myaku studio --mcp-http 127.0.0.1:7788`. Pass `--token-file PATH` only when you
+explicitly want the token written to a file inside the workspace.
 
 Studio follows committed edits from its connected agent. A new edit during a
 drag cancels that preview. Use **Before** and **After** in Agent Activity to

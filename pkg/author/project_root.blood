@@ -17,7 +17,6 @@ pub struct ProjectResolveRequest {
 @derive(Eq, Show)
 pub enum ProjectEntryStatus {
     CompiledReady { module_path: str }
-    CompiledMissing { module_path: str, missing_package: bool, missing_module: bool }
     PrebuiltKit { kit: str }
     ManifestOnly
     LooseScene
@@ -203,7 +202,7 @@ priv fn walk_no_symlink_from_root(
             fail .SymlinkEscape { path: cur, detail: "path component is a symbolic link" }
         }
         if !is_last && st.kind != .Dir {
-            return (cur, .Some(st.kind))
+            return (cur, .None)
         }
         if is_last {
             let resolved = std.sys.Fs.resolve(cur) catch { e => fail io_err(cur, e) }
@@ -219,10 +218,65 @@ priv fn walk_no_symlink_from_root(
     (cur, .Some(.Dir))
 }
 
-/// Canonicalizes `raw_dir` and, when `auth_canon` is set, verifies that `raw_dir`
-/// lies within `auth_canon` without traversing any symlink below `auth_canon`.
-/// Handles OS-level root aliases (for example `/var` -> `/private/var` on macOS)
-/// by matching ancestors against `auth_canon` before checking descendant segments.
+priv fn is_trusted_os_root_alias(seg: str, resolved: str) -> bool {
+    std.path.host_flavor() != .Windows && resolved == "/private/$seg"
+}
+
+/// Walks an absolute (or MemFs-relative) directory component-by-component using `lstat`,
+/// rejecting every symlink except trusted top-level OS root aliases (`/var` -> `/private/var`,
+/// `/tmp` -> `/private/tmp`, `/etc` -> `/private/etc`).
+priv fn walk_dir_no_symlink_unbounded(abs: str, raw_dir: str) -> str needs { std.sys.Fs } fails { ProjectRootError } {
+    let flavor = std.path.host_flavor()
+    if abs == "/" {
+        return std.sys.Fs.resolve(abs) catch { e => fail io_err(raw_dir, e) }
+    }
+    let is_posix_abs = flavor != .Windows && abs.starts_with("/")
+    let cur = if is_posix_abs { "/" } else { "" }
+    let segs = split_rel_segments(if is_posix_abs { abs[1..].clone() } else { abs.clone() })
+    if segs.is_empty() {
+        let st = std.sys.Fs.lstat(abs) catch { e => {
+            if e.kind == .NotFound {
+                fail .ProjectNotFound { target: raw_dir.clone(), detail: "directory does not exist" }
+            }
+            fail io_err(raw_dir, e)
+        } }
+        if st.kind == .Symlink {
+            fail .SymlinkEscape { path: abs.clone(), detail: "directory component is a symbolic link" }
+        }
+        if st.kind != .Dir {
+            fail .InvalidInput { detail: "'$raw_dir' is not a directory" }
+        }
+        return std.sys.Fs.resolve(abs) catch { e => fail io_err(raw_dir, e) }
+    }
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        cur = if cur.is_empty() { seg.clone() } else { std.path.join_in(flavor, cur, seg) }
+        let st = std.sys.Fs.lstat(cur) catch { e => {
+            if e.kind == .NotFound {
+                fail .ProjectNotFound { target: raw_dir.clone(), detail: "directory does not exist" }
+            }
+            fail io_err(cur, e)
+        } }
+        if st.kind == .Symlink {
+            if is_posix_abs && i == 0 {
+                let target = std.sys.Fs.resolve(cur) catch { e => fail io_err(cur, e) }
+                if is_trusted_os_root_alias(seg, target) {
+                    cur = target
+                    continue
+                }
+            }
+            fail .SymlinkEscape { path: cur, detail: "directory component is a symbolic link" }
+        }
+        if st.kind != .Dir {
+            fail .InvalidInput { detail: "'$cur' is not a directory" }
+        }
+    }
+    std.sys.Fs.resolve(cur) catch { e => fail io_err(cur, e) }
+}
+
+/// Canonicalizes `raw_dir` and verifies that no symlink component is traversed (allowing
+/// only trusted top-level OS root aliases like `/var` -> `/private/var`). When `auth_canon`
+/// is set, also enforces containment inside `auth_canon`.
 priv fn canonicalize_dir_checked(
     raw_dir: str,
     auth_canon: Option<str>
@@ -230,18 +284,7 @@ priv fn canonicalize_dir_checked(
     let flavor = std.path.host_flavor()
     let abs = normalize_abs(raw_dir)?
     match auth_canon {
-        .None => {
-            let st = std.sys.Fs.stat(abs) catch { e => {
-                if e.kind == .NotFound {
-                    fail .ProjectNotFound { target: raw_dir.clone(), detail: "directory does not exist" }
-                }
-                fail io_err(raw_dir, e)
-            } }
-            if st.kind != .Dir {
-                fail .InvalidInput { detail: "'$raw_dir' is not a directory" }
-            }
-            std.sys.Fs.resolve(abs) catch { e => fail io_err(raw_dir, e) }
-        }
+        .None => walk_dir_no_symlink_unbounded(abs, raw_dir)?
         .Some(auth) => {
             // Collect ancestor chain from `abs` upward so we can detect whether
             // `abs` originated under `auth` even across OS root symlinks like `/var`.
@@ -253,7 +296,7 @@ priv fn canonicalize_dir_checked(
                     matched = true
                     break
                 }
-                let probe_res = try std.sys.Fs.resolve(probe)
+                let probe_res = try walk_dir_no_symlink_unbounded(probe, raw_dir)
                 if probe_res is .Ok(pr) && pr == auth {
                     matched = true
                     break
@@ -591,6 +634,14 @@ priv fn finalize_project(
     }
 }
 
+priv fn effective_scene_abs_for_manifest(root_dir: str, manifest: core.GameManifest) -> str {
+    if manifest.entry_scene.trim().is_empty() || !core.is_project_relative_path(manifest.entry_scene) {
+        return ""
+    }
+    let flavor = std.path.host_flavor()
+    std.path.normalize_in(flavor, std.path.join_in(flavor, root_dir, manifest.entry_scene))
+}
+
 priv fn resolve_explicit_root(
     raw_explicit: str,
     auth_canon: Option<str>,
@@ -638,8 +689,14 @@ priv fn resolve_explicit_root(
     if depth > max_ancestors {
         fail .AncestorLimitExceeded { max_ancestors }
     }
-    // Check strictly outer ancestors up to `auth_canon` (if any) for manifests claiming the same scene.
-    if !target.target_is_dir {
+    // Check strictly outer ancestors up to `auth_canon` (if any) for manifests claiming the same scene,
+    // including directory opens via the explicit manifest's declared `entry_scene`.
+    let effective_scene_abs = if target.target_is_dir {
+        effective_scene_abs_for_manifest(exp_canon, manifest)
+    } else {
+        target.scene_abs_hint.clone()
+    }
+    if !effective_scene_abs.is_empty() {
         let outer_cur = if auth_canon is .Some(auth) && exp_canon == auth {
             Option<str>.None
         } else {
@@ -648,7 +705,7 @@ priv fn resolve_explicit_root(
         let outer_depth = depth + 1
         while outer_cur is .Some(od) && outer_depth <= max_ancestors {
             if read_manifest_if_present(od)? is .Some(om) {
-                if manifest_claims_scene(od, om, target.scene_abs_hint) {
+                if manifest_claims_scene(od, om, effective_scene_abs) {
                     fail .ConflictingManifests {
                         primary_root: exp_canon
                         conflicting_root: od
@@ -713,6 +770,17 @@ pub fn resolve_project_root(req: ProjectResolveRequest) -> ResolvedProjectRoot n
                 }
                 cur = par
                 depth += 1
+            }
+        }
+    }
+
+    if target.target_is_dir && !found.is_empty() {
+        let effective_scene_abs = effective_scene_abs_for_manifest(found[0].dir, found[0].manifest)
+        if !effective_scene_abs.is_empty() {
+            for idx in 0..found.len() {
+                if manifest_claims_scene(found[idx].dir, found[idx].manifest, effective_scene_abs) {
+                    found[idx].claims_scene = true
+                }
             }
         }
     }

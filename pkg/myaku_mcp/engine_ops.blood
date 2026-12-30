@@ -697,6 +697,9 @@ priv fn load_scene_file(root: str, raw_path: str, seed: u64) -> LoadedScene need
     let (rel, abs) = canonicalize_within_root(root, raw_path) catch { e => fail path_error(e) }
     if rel.extension() != .Some("json") { fail op_error("invalid_path", "${quoted(raw_path)} is not a .json scene") }
     let root_canon = canonical_root(root) catch { e => fail path_error(e) }
+    for dir in candidate_roots_for(root_canon, [rel.as_str().to_owned()]) {
+        fail_if_pending_journal(dir)?
+    }
     let lexical_abs = std.path.join_in(std.path.host_flavor(), root_canon, rel.as_str().to_owned())
     let resolved = resolve_scene_for_load(root_canon, lexical_abs, abs)?
     let json = read_text_file(abs, MAX_SCENE_BYTES) catch { e => fail path_error(e) }
@@ -718,27 +721,62 @@ priv fn load_scene_file(root: str, raw_path: str, seed: u64) -> LoadedScene need
     LoadedScene { auto_framed, world: World { solid: [move sb] }, source: SceneSource { path, prefab_paths, file_hash: std.hash.fnv1a(json) } }
 }
 
-/// Every prefab in the `prefabs/` directory of the resolved project root, or the workspace's.
+/// Lists `.json` prefab files inside `<root_canon>/<dir>`, refusing any symlink directory
+/// or symlink prefab component along the path.
+priv fn list_prefab_dir_checked(root_canon: str, dir: str) -> Vec<str> needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let segs = dir.split("/")
+    refuse_links(root_canon, segs) catch { e => fail path_error(e) }
+    let (_, abs) = canonicalize_within_root(root_canon, dir) catch { e => fail path_error(e) }
+    let st = std.sys.Fs.lstat(abs) catch {
+        e => {
+            if e.kind == .NotFound { return [] }
+            fail path_error(artifact_io(e))
+        }
+    }
+    if st.kind == .Symlink { fail path_error(path_violation(dir, "$abs is a link, and prefabs may not be read through one")) }
+    if st.kind != .Dir { fail op_error("invalid_path", "$dir is not a directory") }
+    let entries = std.sys.Fs.list(abs) catch { e => fail op_error("scene_invalid", io_detail(e)) }
+    let names: Vec<str> = []
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        let file_segs: Vec<str> = []
+        for s in segs { file_segs.push(s.clone()) }
+        file_segs.push(e.name.clone())
+        refuse_links(root_canon, file_segs) catch { err => fail path_error(err) }
+        names.push(e.name.clone())
+    }
+    names
+}
+
+/// Loads 3D prefabs consistently with CLI `load_prefabs`:
+/// - Declared projects (`resolved.manifest.is_some()`): strictly `<resolved.root_canon>/prefabs/`
+///   only (never crossing the declared project boundary into outer workspace prefabs).
+/// - Authorized loose scenes (`resolved.manifest.is_none()`): first sibling `prefabs/` beside
+///   the scene directory (when contained within `root_canon`), then workspace `prefabs/`.
 priv fn load_prefabs(root_canon: str, resolved: author.ResolvedProjectRoot, surfaces: surface.Registry) -> (author.PrefabLibrary, Vec<str>) needs { std.sys.Fs } fails { codemode.BridgeError } {
     let flavor = std.path.host_flavor()
-    let project_rel = if resolved.manifest.is_some() {
+    let dir = ""
+    let names: Vec<str> = []
+    if resolved.manifest.is_some() {
         let rel = std.path.relative_in(flavor, root_canon, resolved.root_canon).replace("\\", "/")
-        if rel == "." { "" } else { rel }
+        dir = if rel.is_empty() || rel == "." { "prefabs" } else { "$rel/prefabs" }
+        names = list_prefab_dir_checked(root_canon, dir)?
     } else {
-        ""
-    }
-    let dir = if project_rel.is_empty() { "prefabs" } else { std.path.join(project_rel, "prefabs") }
-    let (_, abs) = canonicalize_within_root(root_canon, dir) catch { e => fail path_error(e) }
-    let names: Vec<str> = if file_exists(abs) {
-        let entries = std.sys.Fs.list(abs) catch { e => fail op_error("scene_invalid", io_detail(e)) }
-        [e.name.clone() for e in entries if e.name.ends_with(".json")]
-    } else { [] }
-    if names.is_empty() && dir != "prefabs" {
-        dir = "prefabs"
-        let (_, shared) = canonicalize_within_root(root_canon, dir) catch { e => fail path_error(e) }
-        if !file_exists(shared) { return (author.PrefabLibrary.new(), []) }
-        let entries = std.sys.Fs.list(shared) catch { e => fail op_error("scene_invalid", io_detail(e)) }
-        names = [e.name.clone() for e in entries if e.name.ends_with(".json")]
+        if (try std.path.parent_in(flavor, resolved.root_canon)) is .Ok(par)
+            && !par.is_empty()
+            && (par == root_canon || std.path.is_under_in(flavor, par, root_canon)) {
+            let par_rel = std.path.relative_in(flavor, root_canon, par).replace("\\", "/")
+            let sibling_dir = if par_rel.is_empty() || par_rel == "." { "prefabs" } else { "$par_rel/prefabs" }
+            let sibling_names = list_prefab_dir_checked(root_canon, sibling_dir)?
+            if !sibling_names.is_empty() {
+                dir = sibling_dir
+                names = sibling_names
+            }
+        }
+        if names.is_empty() {
+            dir = "prefabs"
+            names = list_prefab_dir_checked(root_canon, dir)?
+        }
     }
     if names.is_empty() { return (author.PrefabLibrary.new(), []) }
     names.sort()
@@ -5180,11 +5218,46 @@ priv fn reload_in_place(st: EngineState, root: str, edit: ModuleEdit) -> (Reload
     (verdict, content_hash(st, edit.code))
 }
 
+/// Resolves a `language: "blood"` reload target workspace-relative first (when it falls
+/// inside `proj_root`, validating its project-relative path through `resolve_blood_module_path`),
+/// falling back to project-relative when `proj_root != ws_root`.
+/// Fails closed if both interpretations point to different existing files, and returns
+/// `(workspace_relative_display_path, canonical_abs_path)`.
+priv fn resolve_reload_target_path(ws_root: str, proj_root: str, raw_target: str) -> (str, str)
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let flavor = std.path.host_flavor()
+    if proj_root == ws_root {
+        let (rel, path) = resolve_blood_module_path(ws_root, raw_target) catch { e => fail path_error(e) }
+        return (rel.as_str().to_owned(), path)
+    }
+    let ws_canon_attempt = try canonicalize_within_root(ws_root, raw_target)
+    let proj_attempt = try resolve_blood_module_path(proj_root, raw_target)
+    if ws_canon_attempt is .Ok((ws_rel, ws_path)) && codemode.validate_realpath_within(proj_root, ws_path) {
+        let sub_rel = std.path.relative_in(flavor, proj_root, ws_path).replace("\\", "/")
+        let (_, validated_abs) = resolve_blood_module_path(proj_root, sub_rel) catch { e => fail path_error(e) }
+        if proj_attempt is .Ok((_, proj_path)) && proj_path != validated_abs && file_exists(proj_path) {
+            fail op_error("invalid_path", "ambiguous module target ${quoted(raw_target)}: matches both '$validated_abs' and '$proj_path'; pass the full workspace-relative path")
+        }
+        return (ws_rel.as_str().to_owned(), validated_abs)
+    }
+    if proj_attempt is .Ok((_, proj_path)) {
+        if ws_canon_attempt is .Ok((_, ws_path)) && ws_path != proj_path && file_exists(ws_path) {
+            fail op_error("invalid_path", "ambiguous module target ${quoted(raw_target)}: matches both workspace '$ws_path' and active project '$proj_path'; pass the full workspace-relative path")
+        }
+        let ws_rel = std.path.relative_in(flavor, ws_root, proj_path).replace("\\", "/")
+        return (ws_rel, proj_path.clone())
+    }
+    match ws_canon_attempt {
+        .Ok((_, ws_path)) => fail op_error("invalid_path", "module target ${quoted(raw_target)} ('$ws_path') lies outside active project '$proj_root'")
+        .Err(e) => fail path_error(e)
+    }
+}
+
 priv fn reload_module(mut st: EngineState, req: codemode.BloodReloadRequest) -> codemode.BloodReloadReply needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
     let ws_root = canonical_root(st.config.workspace_root) catch { e => fail path_error(e) }
     fail_if_session_pending_journal(st)?
     let proj_root = resolve_reload_project_root(st, ws_root)?
-    let (rel, path) = resolve_blood_module_path(proj_root, req.target) catch { e => fail path_error(e) }
+    let (display_rel, path) = resolve_reload_target_path(ws_root, proj_root, req.target)?
     if req.base_revision is .Some(expected) && expected != st.revision { fail op_error("revision_conflict", "expected revision $expected, found ${st.revision}") }
     if req.code.len() > MAX_MODULE_BYTES { fail op_error("invalid_path", "the module is ${req.code.len()} bytes, above the limit of $MAX_MODULE_BYTES") }
     let policy = codemode.WritePolicy {
@@ -5192,18 +5265,18 @@ priv fn reload_module(mut st: EngineState, req: codemode.BloodReloadRequest) -> 
     }
     let wants_commit = policy.commit_requested()
     if wants_commit && !policy.write_allowed() { fail op_error("writes_disabled", "committing a module needs allow_writes, and a server started with write access") }
-    if !file_exists(parent_dir(path)) { fail op_error("invalid_path", "the directory of ${quoted(rel.as_str().to_owned())} does not exist") }
+    if !file_exists(parent_dir(path)) { fail op_error("invalid_path", "the directory of ${quoted(display_rel)} does not exist") }
     let pre_hash = module_hash(st, path)?
     let edit = ModuleEdit { path: path.clone(), code: req.code.clone() }
 
     if !wants_commit {
         let v = reload_dry(st, proj_root, edit)?
         let audit = v.lines.clone()
-        audit.push("[Structural] staging: the checks ran in a copy, and ${rel.as_str()} was not written")
+        audit.push("[Structural] staging: the checks ran in a copy, and $display_rel was not written")
         let note = if v.ok && !v.verified { ". Only a type check passed, so a commit would be refused" } else { "" }
         return codemode.BloodReloadReply {
             ok: v.ok, generation: st.generation, pre_hash, post_hash: module_hash(st, path)?, smoke_hash: v.smoke_hash, committed: false, rolled_back: true
-            summary: "${rel.as_str()} is unchanged; ${if req.dry_run { "dry run" } else { "not committed" }}: ${v.summary}$note", audit
+            summary: "$display_rel is unchanged; ${if req.dry_run { "dry run" } else { "not committed" }}: ${v.summary}$note", audit
         }
     }
 
@@ -5229,20 +5302,20 @@ priv fn reload_module(mut st: EngineState, req: codemode.BloodReloadRequest) -> 
     let audit = verdict.lines.clone()
     if !verdict.ok {
         undo_reload(st, backup, verdict.summary)?
-        audit.push("[Observed] rollback: ${rel.as_str()} holds its original bytes again")
+        audit.push("[Observed] rollback: $display_rel holds its original bytes again")
         return codemode.BloodReloadReply {
             ok: false, generation: st.generation, pre_hash, post_hash: module_hash(st, path)?, smoke_hash: verdict.smoke_hash, committed: false, rolled_back: true
-            summary: "${rel.as_str()} is unchanged; ${verdict.summary}", audit
+            summary: "$display_rel is unchanged; ${verdict.summary}", audit
         }
     }
     st.writes.push(DiskWrite { seq: st.next_write, path: path.clone(), previous: backup.module.clone(), written_hash: std.hash.fnv1a(req.code), project_root: .Some(proj_root.clone()) })
     st.next_write += 1
     st.generation += 1
     st.revision += 1
-    audit.push("[Observed] commit: wrote ${req.code.len()} bytes to ${rel.as_str()}")
+    audit.push("[Observed] commit: wrote ${req.code.len()} bytes to $display_rel")
     codemode.BloodReloadReply {
         ok: true, generation: st.generation, pre_hash, post_hash, smoke_hash: verdict.smoke_hash, committed: true, rolled_back: false
-        summary: "${rel.as_str()} is replaced: ${verdict.summary}", audit
+        summary: "$display_rel is replaced: ${verdict.summary}", audit
     }
 }
 
@@ -5413,6 +5486,7 @@ priv fn op_allows_missing_default_scene(op: str) -> bool {
 priv fn engine_invoke(mut st: EngineState, op: str, args: codemode.CodeValue) -> codemode.BridgeReply
     needs { std.sys.Fs, RenderPort, ArtifactAccess, StudioPort, VfxGridPort, AudioBankPort, CliBridgePort, Anim2Port } fails { codemode.BridgeError } {
     let level = catalog_evidence(st, op)?
+    fail_if_session_pending_journal(st) catch { e => fail explained(st, op, e) }
     if op_allows_missing_default_scene(op) {
         try_default_scene(mut st)
     } else if op != "myaku.scene.load" {

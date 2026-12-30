@@ -24,6 +24,7 @@ priv struct McpOptions {
     reload_verify: Vec<str> = []
     client: Option<str> = .None
     scene: Option<str> = .None
+    project_root: Option<str> = .None
 }
 
 /// The words of a command line. Quotes group and a backslash escapes, and nothing else is special:
@@ -239,34 +240,96 @@ priv fn client_config(o: McpOptions, client: str, program: str) -> str fails { L
     myaku_mcp.format_client_config(client, program, o.allow_writes, o.scene, o.workspace, mods) catch { e => fail transport_fail("--print-client-config", e) }
 }
 
+/// Returns `true` only for a Myaku engine source checkout root (contains `apps/lab/package.blood`
+/// and a manifest-only `game.json` declaring `entry_scene == "slice0_smoke"` with no compiled entry
+/// or kit). Used so bare engine-checkout opens keep working while creator projects fail closed.
+priv fn is_engine_checkout_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let marker = std.path.join(dir, "apps/lab/package.blood")
+    let .Ok(st) = try std.sys.Fs.lstat(marker) else { return false }
+    if st.kind != .File { return false }
+    let manifest_path = std.path.join(dir, MANIFEST_PATH)
+    let .Ok(mst) = try std.sys.Fs.lstat(manifest_path) else { return false }
+    if mst.kind != .File { return false }
+    let text_opt: Option<str> = try std.sys.Fs.read_text(manifest_path)
+    let .Some(text) = text_opt else { return false }
+    let .Ok(m) = try core.GameManifest.parse(text) else { return false }
+    m.entry_scene == "slice0_smoke" && m.entry_module.trim().is_empty() && m.kit.trim().is_empty()
+}
+
+priv fn checked_recovery_scene_rel(ws_canon: str, path: str) -> str needs { std.sys.Fs } fails { LabError } {
+    let flavor = std.path.host_flavor()
+    let rel = if std.path.is_abs_in(flavor, path) {
+        let norm = std.path.normalize_in(flavor, path)
+        if !std.path.is_under_in(flavor, norm, ws_canon) {
+            fail LabError { detail: "outside_authorized_root: '$path' lies outside '$ws_canon'" }
+        }
+        std.path.relative_in(flavor, ws_canon, norm).replace("\\", "/")
+    } else {
+        path.replace("\\", "/")
+    }
+    let (jailed, _) = myaku_mcp.canonicalize_within_root(ws_canon, rel) catch {
+        e => fail LabError { detail: "invalid_path: '$path' ($e)" }
+    }
+    let rel_str = jailed.as_str().to_owned()
+    play_refuse_links(ws_canon, rel_str)?
+    rel_str
+}
+
 priv fn mcp_server_config(o: McpOptions, root: str) -> myaku_mcp.ServerConfig needs { std.sys.Fs } fails { LabError } {
     let ws_canon = std.sys.Fs.resolve(root) catch { _ => fail LabError { detail: "cannot resolve workspace $root" } }
     let default_scene = o.scene.clone()
+    let flavor = std.path.host_flavor()
+    let explicit_opt: Option<str> = match o.project_root {
+        .Some(pr) => .Some(if std.path.is_abs_in(flavor, pr) { pr.clone() } else { std.path.join_in(flavor, ws_canon, pr) })
+        .None => .None
+    }
     if o.scene is .Some(path) {
-        let flavor = std.path.host_flavor()
         let target = if std.path.is_abs_in(flavor, path) {
             path.clone()
         } else {
             std.path.join_in(flavor, ws_canon, path)
         }
-        let resolved = author.resolve_project_root(author.ProjectResolveRequest {
+        match try author.resolve_project_root(author.ProjectResolveRequest {
             target_path: target
+            explicit_root: explicit_opt.clone()
             authorized_root: .Some(ws_canon.clone())
             allow_loose_scene: true
-        }) catch {
-            e => fail LabError { detail: "${e.code()}: ${e.detail()}" }
+        }) {
+            .Ok(resolved) => {
+                // Keep `workspace_root` as the session's authorized root while storing the canonical
+                // scene path relative to `workspace_root`.
+                default_scene = .Some(std.path.relative_in(flavor, ws_canon, resolved.scene_abs).replace("\\", "/"))
+            }
+            .Err(e) => {
+                let recoverable = match e {
+                    .InvalidManifest { .. } | .MissingCompiledEntry { .. } | .MissingScene { .. } => true
+                    _ => false
+                }
+                if recoverable && myaku_mcp.has_pending_recovery_journal(ws_canon, .Some(path.clone())) {
+                    default_scene = .Some(checked_recovery_scene_rel(ws_canon, path)?)
+                } else {
+                    fail LabError { detail: "${e.code()}: ${e.detail()}" }
+                }
+            }
         }
-        // Keep `workspace_root` as the session's authorized root while storing the canonical
-        // scene path relative to `workspace_root`.
-        default_scene = .Some(std.path.relative_in(flavor, ws_canon, resolved.scene_abs).replace("\\", "/"))
     } else {
+        let dir_target = explicit_opt.clone() ?? ws_canon.clone()
         match try author.resolve_project_root(author.ProjectResolveRequest {
-            target_path: ws_canon.clone()
+            target_path: dir_target
+            explicit_root: explicit_opt
             authorized_root: .Some(ws_canon.clone())
             allow_loose_scene: false
         }) {
             .Ok(_) | .Err(.ProjectNotFound { .. }) | .Err(.MissingScene { .. }) => {}
-            .Err(e) => fail LabError { detail: "${e.code()}: ${e.detail()}" }
+            .Err(e) => {
+                let recoverable = match e {
+                    .InvalidManifest { .. } | .MissingCompiledEntry { .. } => true
+                    _ => false
+                }
+                if !(recoverable && myaku_mcp.has_pending_recovery_journal(ws_canon, .None)) {
+                    fail LabError { detail: "${e.code()}: ${e.detail()}" }
+                }
+            }
         }
     }
     let config = myaku_mcp.ServerConfig { workspace_root: ws_canon, default_scene, allow_writes: o.allow_writes }
@@ -867,9 +930,16 @@ priv fn run_live(job: LiveJob, listener: myaku_mcp.LoopbackHttp, keep: () -> boo
     platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.tasks.Tasks
 } fails { LabError } {
+    let live_config = job.config.clone()
+    let ext_artifacts_path = if live_config.artifacts_dir == ".myaku/mcp-artifacts" {
+        let dir = open_external_artifacts_dir(live_config.workspace_root, "myaku-dev-artifacts")?
+        live_config.artifacts_dir = dir.clone()
+        dir
+    } else { "" }
+    defer { if !ext_artifacts_path.is_empty() { let _ = try std.sys.Fs.remove_tree(ext_artifacts_path) } }
     let bridge = myaku_mcp.LiveMcpBridge.new()
     defer bridge.release()
-    let session = myaku_mcp.EngineSession.with_options(job.config, job.options)
+    let session = myaku_mcp.EngineSession.with_options(live_config, job.options)
     defer { let _ = try session.close_with_cleanup() }
     let signals = open_stop_signals()?
     defer close_stop_signals(move signals)
@@ -883,7 +953,7 @@ priv fn run_live(job: LiveJob, listener: myaku_mcp.LoopbackHttp, keep: () -> boo
         }
         let shown = try {
             defer bridge.close()
-            with_gpu_6(window, job.manifest) { g => tally = live_frames(job, g, session, bridge, signals, listener.port, keep)? }?
+            with_gpu_6(window, job.manifest) { g => tally = live_frames(job, live_config, g, session, bridge, signals, listener.port, keep)? }?
         }
         let served = server.join_ok()
         shown?
@@ -892,16 +962,9 @@ priv fn run_live(job: LiveJob, listener: myaku_mcp.LoopbackHttp, keep: () -> boo
     tally
 }
 
-priv fn live_frames(job: LiveJob, g: Gpu6, session: myaku_mcp.EngineSession, bridge: myaku_mcp.LiveMcpBridge, signals: std.sys.SignalWatcher, port: u16, keep: () -> bool) -> LiveTally needs {
+priv fn live_frames(job: LiveJob, live_config: myaku_mcp.ServerConfig, g: Gpu6, session: myaku_mcp.EngineSession, bridge: myaku_mcp.LiveMcpBridge, signals: std.sys.SignalWatcher, port: u16, keep: () -> bool) -> LiveTally needs {
     platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals
 } fails { LabError } {
-    let live_config = job.config.clone()
-    let ext_artifacts_path = if live_config.artifacts_dir == ".myaku/mcp-artifacts" {
-        let dir = open_external_artifacts_dir(live_config.workspace_root, "myaku-dev-artifacts")?
-        live_config.artifacts_dir = dir.clone()
-        dir
-    } else { "" }
-    defer { if !ext_artifacts_path.is_empty() { let _ = try std.sys.Fs.remove_tree(ext_artifacts_path) } }
     let host = BridgeHost { workspace_root: job.host.workspace_root.clone(), gpu: .Some(g) }
     let ran = provide { MetalRenderPort(host), MetalVfxGridPort(host), EngineAudioBankPort, LabCliBridgePort, LabAnim2Port, myaku_mcp.DiskArtifactStore(live_config) } {
         provide { myaku_mcp.MyakuProjectVfxEngineHost(session) } { try live_loop(job, live_config, host, g, session, bridge, signals, port, keep) }
@@ -989,13 +1052,33 @@ priv fn live_scene(root: str, asked: Option<str>, manifest: core.GameManifest) -
 
 priv fn live_job(o: CommandOptions, fallback_font: Option<str> = .None) -> LiveJob needs { std.sys.Fs } fails { LabError } {
     let raw_root = o.positional[0]
+    let explicit_scene: Option<str> = if o.mcp.scene is .Some(sc) {
+        .Some(sc.clone())
+    } else if dev_session(raw_root)? is .Some(s) {
+        .Some(s.checkpoint.scene_path.clone())
+    } else {
+        .None
+    }
+    let resolve_target = match explicit_scene {
+        .Some(sc) => {
+            let flavor = std.path.host_flavor()
+            if std.path.is_abs_in(flavor, sc) { sc.clone() } else { std.path.join_in(flavor, raw_root, sc) }
+        }
+        .None => raw_root.clone()
+    }
     let resolved_root = match try author.resolve_project_root(author.ProjectResolveRequest {
-        target_path: raw_root.clone()
-        allow_loose_scene: false
+        target_path: resolve_target
+        allow_loose_scene: explicit_scene.is_some()
     }) {
-        .Ok(r) => r.root_canon
+        .Ok(r) => if r.manifest.is_some() { r.root_canon } else { raw_root.clone() }
         .Err(.ProjectNotFound { .. }) => raw_root.clone()
-        .Err(.MissingScene { .. }) => raw_root.clone()
+        .Err(.MissingScene { root, scene, detail }) => {
+            if explicit_scene.is_none() && scene == "slice0_smoke" && is_engine_checkout_dir(root) {
+                root
+            } else {
+                fail LabError { detail: "missing_scene: $detail" }
+            }
+        }
         .Err(e) => fail LabError { detail: "${e.code()}: ${e.detail()}" }
     }
     let root = resolved_root
@@ -1016,6 +1099,12 @@ priv fn cmd_dev_live(o: CommandOptions) -> (str, bool) needs {
 } fails { LabError } {
     require_loopback(o.mcp.host)?
     let job = live_job(o, bundled_font_path((try std.sys.Process.self_path()).ok()))?
+    let ext_artifacts_path = if job.config.artifacts_dir == ".myaku/mcp-artifacts" {
+        let dir = open_external_artifacts_dir(job.config.workspace_root, "myaku-dev-artifacts")?
+        job.config.artifacts_dir = dir.clone()
+        dir
+    } else { "" }
+    defer { if !ext_artifacts_path.is_empty() { let _ = try std.sys.Fs.remove_tree(ext_artifacts_path) } }
     let listener = open_listener("dev", o.mcp, job.config)?
     defer close_listener(move listener)
     let tally = run_live(job, listener) { true }?

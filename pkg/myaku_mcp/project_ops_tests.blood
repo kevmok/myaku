@@ -849,3 +849,136 @@ test "[Causal] project.run, project.apply, and gameplay.verify never fall back t
         assert !file_exists("$ws/.myaku")
     }
 }
+
+@timeout(ms: 180_000)
+test "[Causal] project.apply rejects staged manifest breaking entry_module or entry_scene and revalidate catches live drift" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-staged-manifest-guard")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let staging = std.r#test.TempDir.with_prefix("myaku-staged-manifest-stage")?
+        defer std.r#test.TempDir.close_quiet(move staging)
+        let root = canonical_root(dir.path())?
+        seed_compiled_project(root)?
+        let orig_manifest = std.sys.Fs.read_text("$root/game.json")?
+        let config = test_config(root, true)
+        config.default_scene = .Some("scenes/main.json")
+        let session = EngineSession.with_options(config, EngineOptions { staging_dir: staging.path().clone(), command_timeout_ns: 60_000_000_000 })
+        defer { let _ = try session.close_with_cleanup() }
+
+        let bad_mod = core.GameManifest.parse(orig_manifest)?
+        bad_mod.entry_module = "src/does_not_exist.blood"
+        let bad_mod_json = std.json.encode(std.json.encode(bad_mod))
+        let r_mod = project_execute_in(session, config, script("return myaku.project.apply({dry_run=false,files={{path='game.json',content=$bad_mod_json}}})", true, true))?
+        assert !r_mod.ok && error_code(r_mod) == "missing_compiled_entry"
+        assert std.sys.Fs.read_text("$root/game.json")? == orig_manifest
+
+        let bad_scene = core.GameManifest.parse(orig_manifest)?
+        bad_scene.entry_scene = "scenes/does_not_exist.json"
+        let bad_scene_json = std.json.encode(std.json.encode(bad_scene))
+        let r_scene = project_execute_in(session, config, script("return myaku.project.apply({dry_run=false,files={{path='game.json',content=$bad_scene_json}}})", true, true))?
+        assert !r_scene.ok && error_code(r_scene) == "missing_scene"
+        assert std.sys.Fs.read_text("$root/game.json")? == orig_manifest
+
+        let no_entry = core.GameManifest.parse(orig_manifest)?
+        no_entry.entry_module = ""
+        let no_entry_json = std.json.encode(std.json.encode(no_entry))
+        let r_empty = project_execute_in(session, config, script("return myaku.project.apply({dry_run=false,files={{path='game.json',content=$no_entry_json}}})", true, true))?
+        assert !r_empty.ok && error_code(r_empty) == "project_invalid"
+        assert std.sys.Fs.read_text("$root/game.json")? == orig_manifest
+
+        // Concurrent manifest invalidation between snapshot and publish is refused by revalidate_project.
+        let st = EngineState { config: config.clone(), options: EngineOptions {}, ops: [], seed: 1, rng: 1 }
+        let files = parse_staged_project_files(root, codemode.obj([
+            ("files", codemode.arr([codemode.obj([("path", text("src/extra.blood")), ("content", text("namespace game_proj_test\n"))])]))
+        ]))?
+        let snap = snapshot_project(st, root, files)?
+        std.sys.write_text("$root/game.json", "{concurrently_corrupted")?
+        let pub_res = try publish_project(mut st, snap, files, { _ => .Ok(()) })
+        assert pub_res is .Err(e) && e.code == "project_conflict"
+        assert !file_exists("$root/src/extra.blood")
+        std.sys.write_text("$root/game.json", orig_manifest)?
+    }
+}
+
+@timeout(ms: 180_000)
+test "[Causal] fresh HTTP and session startup recovers interrupted torn game.json on both root and nested projects" {
+    provide { std.sys.Host } {
+        for nested in [false, true] {
+            let dir = std.r#test.TempDir.with_prefix("myaku-restart-recover")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let staging = std.r#test.TempDir.with_prefix("myaku-restart-stage")?
+            defer std.r#test.TempDir.close_quiet(move staging)
+            let ws = canonical_root(dir.path())?
+            let proj = if nested { "$ws/games/demo" } else { ws.clone() }
+            let scene_rel = if nested { "games/demo/scenes/main.json" } else { "scenes/main.json" }
+            seed_compiled_project(proj)?
+            let orig_manifest = std.sys.Fs.read_text("$proj/game.json")?
+            let orig_src = std.sys.Fs.read_text("$proj/src/main.blood")?
+            let upgraded_src = test_project_source("recovered_boost", 7)
+            let upgraded_json = std.json.encode(upgraded_src)
+
+            // Simulate an interrupted atomic publish: target 1 (`game.json`) switched `entry_module`
+            // to `src/next.blood` before crashing prior to writing target 2 (`src/next.blood`).
+            // On disk, `game.json` matches `planned_digest` and `src/next.blood` is missing (`missing_compiled_entry`).
+            let manifest_v2 = core.GameManifest.parse(orig_manifest)?
+            manifest_v2.entry_module = "src/next.blood"
+            let manifest_v2_text = std.json.encode(manifest_v2)
+            let config = test_config(ws, true)
+            config.default_scene = .Some(scene_rel.clone())
+            let pre_st = EngineState { config: config.clone(), options: EngineOptions {}, ops: [], seed: 1, rng: 1 }
+            let crash_files = parse_staged_project_files(proj, codemode.obj([
+                ("files", codemode.arr([
+                    codemode.obj([("path", text("game.json")), ("content", text(manifest_v2_text))])
+                    codemode.obj([("path", text("src/next.blood")), ("content", text(upgraded_src))])
+                ]))
+            ]))?
+            let snap = snapshot_project(pre_st, proj, crash_files)?
+            let ppath = journal_path(proj)?
+            write_project_journal(ppath, snap.journal)?
+            std.sys.write_text("$proj/game.json", manifest_v2_text)?
+
+            // 1. Fresh HttpMcpState.new succeeds ONLY because pending.json is present.
+            let http_cfg = HttpServerConfig { host: "127.0.0.1", port: 0, token_override: .Some("tok"), server: config.clone() }
+            let http_state = HttpMcpState.new(http_cfg)?
+            http_state.release()
+            let saved_journal = std.sys.Fs.read_text(ppath)?
+            std.sys.Fs.remove(ppath)?
+            let no_journal_http = try HttpMcpState.new(http_cfg)
+            match move no_journal_http {
+                .Ok(s) => {
+                    s.release()
+                    assert false
+                }
+                .Err(.Config) => {}
+                .Err(_) => assert false
+            }
+            std.sys.write_text(ppath, saved_journal)?
+
+            // 2. Fresh EngineSession blocks read/sim/stage/run/verify until authorized project.apply(dry_run=false).
+            let session = EngineSession.with_options(config, EngineOptions { staging_dir: staging.path().clone(), command_timeout_ns: 60_000_000_000 })
+            defer { let _ = try session.close_with_cleanup() }
+            for blocked_code in [
+                "return myaku.project.run({scenario='smoke'})"
+                "return myaku.project.apply({dry_run=true,files={{path='src/main.blood',content=$upgraded_json}}})"
+                "return myaku.gameplay.verify({scenario='smoke'})"
+                "return myaku.sim.meta()"
+            ] {
+                let br = project_execute_in(session, config, script(blocked_code, false))?
+                assert !br.ok && !br.rolled_back && !br.rollback_verified && error_code(br) == "rollback_failed"
+                assert br.causal_trace is .Some(t) && t.contains("restore_failed") && t.contains("pending.json")
+            }
+
+            // 3. Authorized project.apply({dry_run=false, ...}) recovers pending.json, restores game.json, and commits.
+            let recovered = project_run_ok(session, config, "return myaku.project.apply({dry_run=false,files={{path='src/main.blood',content=$upgraded_json}},scenario='smoke'})", true)?
+            assert recovered.get_bool("committed") == .Some(true)
+            assert !file_exists(ppath)
+            assert std.sys.Fs.read_text("$proj/game.json")? == orig_manifest
+            assert std.sys.Fs.read_text("$proj/src/main.blood")? == upgraded_src
+            let post = project_run_ok(session, config, "return myaku.project.run({scenario='smoke'})")?
+            assert post.get_bool("passed") == .Some(true)
+            let .Some(.Array(events)) = post.get_field("event_names") else { fail NotFound {} }
+            assert value_str_items(events).contains("recovered_boost")
+            assert orig_src != upgraded_src
+        }
+    }
+}
