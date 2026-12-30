@@ -226,7 +226,7 @@ package_custom_project() {
     # asset-manifest integrity checks before reading or copying anything into staging.
     local meta
     meta=$(python3 - "$proj" "$stage_dir" "$pack_root" <<'PY'
-import json, os, pathlib, re, stat, struct, sys
+import hashlib, json, os, pathlib, re, stat, struct, sys
 
 proj_raw = sys.argv[1]
 stage_dir = sys.argv[2]
@@ -707,10 +707,22 @@ if m_entry_mod:
 entries = manifest.get("entries")
 if not isinstance(entries, list) or not entries:
     raise SystemExit(f"asset manifest {assets_rel} must declare non-empty entries")
+if manifest.get("receipts"):
+    raise SystemExit(f"asset manifest {assets_rel} must not contain precomputed receipts")
+
+def packed_asset_id(rel_path):
+    h = 0xCBF29CE484222325
+    for b in rel_path.encode("utf-8"):
+        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return 1 if h == 0 else h
+
+def canonical_receipt_kind(raw_kind):
+    return {"scene2d": "scene2_d", "scene3d": "scene3_d", "data": "raw_data"}.get(raw_kind, raw_kind)
 
 index = {}
 pack_paths = []
 seen = set()
+receipts = []
 for idx, entry in enumerate(entries):
     if not isinstance(entry, dict):
         raise SystemExit(f"asset manifest entry {idx} must be an object")
@@ -729,12 +741,24 @@ for idx, entry in enumerate(entries):
     if p in index:
         raise SystemExit(f"duplicate asset path in manifest: {p}")
     index[p] = (idx, required, deps)
+    if p == assets_rel:
+        if p not in seen:
+            seen.add(p)
+            pack_paths.append(p)
+        continue
     full = check_path(p, require_file=True, allow_missing=(not required), label=f"manifest asset '{p}'")
     if full is None:
         continue
     data = read_nofollow(full, p)
     verify_asset_bytes(p, data)
     write_staged(pack_root, p, data)
+    receipts.append({
+        "path": p,
+        "asset_id": packed_asset_id(p),
+        "kind": canonical_receipt_kind(kind),
+        "bytes": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+    })
     if p not in seen:
         seen.add(p)
         pack_paths.append(p)
@@ -765,8 +789,12 @@ while ready:
 if visited_cnt != len(index):
     raise SystemExit(f"asset dependency cycle in {assets_rel}")
 
+receipts.sort(key=lambda r: r["path"])
+manifest["receipts"] = receipts
+cooked_manifest_bytes = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
+write_staged(pack_root, assets_rel, cooked_manifest_bytes)
 if assets_rel not in seen:
-    write_staged(pack_root, assets_rel, manifest_bytes)
+    seen.add(assets_rel)
     pack_paths.append(assets_rel)
 
 raw_name = game.get("name", "custom-game")
