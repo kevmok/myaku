@@ -125,6 +125,13 @@ pub fn validate_project_events(tick: u64, events: ProjectEvents) fails { Error }
                 detail: "empty or control-char event kind"
             }
         }
+        if has_control_chars(e.subject) {
+            fail .InvalidEvent {
+                tick
+                seq: i
+                detail: "control-char event subject"
+            }
+        }
     }
 }
 
@@ -168,18 +175,100 @@ pub fn checked_step<G: ProjectGame>(mut game: G, input: ProjectInput) -> Project
     events
 }
 
-/// Single shared v2 checked step wrapper writing into a caller-owned reserved `TypedEvents` buffer.
-/// Never allocates on the heap on the success path.
-pub fn checked_step_typed<G: ProjectGameV2>(mut game: G, input: ProjectInput, mut out_events: TypedEvents) fails { Error } {
+/// Allocation-free step-guard error classification returned by the budgeted hot-path guard.
+@derive(Copy, Eq, Show)
+pub enum StepGuardFailure {
+    ClockExhausted { before: u64 }
+    ClockMismatch { before: u64, after_tick: u64, events_tick: u64 }
+    GameFault { tick: u64 }
+    EventOverflow { tick: u64, count: u64 }
+    InvalidEventId { tick: u64, seq: u64, actual_tick: u64, actual_seq: u32 }
+}
+
+/// Allocation-free budgeted v2 step-postcondition guard (clock, fault, overflow, count, occurrence IDs).
+/// Invoked on every v2 step; allocates zero bytes on both success and failure paths.
+@budget(max_heap_allocs: 0)
+pub fn validate_typed_step_raw(
+    before: u64
+    after_tick: u64
+    events: TypedEvents
+) -> Option<StepGuardFailure> {
+    if before == std.u64.MAX {
+        return .Some(.ClockExhausted { before })
+    }
+    let expected = before + 1
+    if after_tick != expected || events.tick != after_tick {
+        return .Some(.ClockMismatch { before, after_tick, events_tick: events.tick })
+    }
+    if events.fault.is_some() {
+        return .Some(.GameFault { tick: after_tick })
+    }
+    let count = events.count.to_u64()
+    if events.overflow || count > PROJECT_MAX_EVENTS_PER_TICK {
+        return .Some(.EventOverflow { tick: after_tick, count })
+    }
+    for i in 0..count {
+        let e = events.items[i]
+        if e.id.tick != after_tick || e.id.seq != i.to_u32() {
+            return .Some(.InvalidEventId {
+                tick: after_tick
+                seq: i
+                actual_tick: e.id.tick
+                actual_seq: e.id.seq
+            })
+        }
+    }
+    .None
+}
+
+/// Strictly zero-allocation budgeted v2 step + guard for warmed v2 hot loops (never use with allocating v1 adapters).
+@budget(max_heap_allocs: 0)
+pub fn checked_step_typed_budgeted<G: ProjectGameV2>(
+    mut game: G
+    input: ProjectInput
+    mut out_events: TypedEvents
+) -> Option<StepGuardFailure> {
     let before = game.tick()
     if before == std.u64.MAX {
-        fail .ClockViolation { tick: before, detail: "project clock exhausted" }
+        return .Some(.ClockExhausted { before })
     }
     out_events.reset(before + 1)
     game.step(input, mut out_events)
     let after_tick = game.tick()
-    check_step_header(before, after_tick, out_events.tick, out_events.overflow, out_events.fault, out_events.count.to_u64())?
-    validate_typed_events(after_tick, out_events)?
+    validate_typed_step_raw(before, after_tick, out_events)
+}
+
+priv fn format_step_guard_failure(failure: StepGuardFailure, fault: Option<str>) -> Error {
+    match failure {
+        .ClockExhausted { before } => .ClockViolation { tick: before, detail: "project clock exhausted" }
+        .ClockMismatch { before, after_tick, events_tick } => .ClockViolation {
+            tick: after_tick
+            detail: "inconsistent project clock after tick $before (expected ${before + 1}, game=$after_tick, events=$events_tick)"
+        }
+        .GameFault { tick } => .GameFault { tick, detail: match fault { .Some(d) => d.clone(), .None => "game fault" } }
+        .EventOverflow { tick, count } => .EventOverflow { tick, count }
+        .InvalidEventId { tick, seq, actual_tick, actual_seq } => .InvalidEvent {
+            tick
+            seq
+            detail: "occurrence id ($actual_tick, $actual_seq) disagrees with expected ($tick, $seq)"
+        }
+    }
+}
+
+/// Single shared v2 checked step wrapper writing into a caller-owned reserved `TypedEvents` buffer.
+/// Executes the `@budget(max_heap_allocs: 0)` guard `validate_typed_step_raw` and only formats diagnostics
+/// on the cold error path. Works cleanly with both zero-alloc v2 games and `V1GameAdapter`.
+pub fn checked_step_typed<G: ProjectGameV2>(mut game: G, input: ProjectInput, mut out_events: TypedEvents) fails { Error } {
+    let before = game.tick()
+    if before == std.u64.MAX {
+        fail format_step_guard_failure(.ClockExhausted { before }, .None)
+    }
+    out_events.reset(before + 1)
+    game.step(input, mut out_events)
+    let after_tick = game.tick()
+    if validate_typed_step_raw(before, after_tick, out_events) is .Some(failure) {
+        fail format_step_guard_failure(failure, out_events.fault)
+    }
 }
 
 /// Off-tick name serialization using the game's read-only `event_name` and `event_subject` tables.
@@ -203,22 +292,48 @@ pub fn materialize_game_events<G: ProjectGameV2>(game: G, events: TypedEvents) -
                 detail: "empty or control-char event name for kind_id ${ev.kind_id}"
             }
         }
+        let subject = game.event_subject(ev.subject_id)
+        if has_control_chars(subject) {
+            fail .InvalidEvent {
+                tick: events.tick
+                seq: i
+                detail: "control-char event subject for subject_id ${ev.subject_id}"
+            }
+        }
         items.push(ProjectEvent {
             id: ev.id
             kind: name
-            subject: game.event_subject(ev.subject_id)
+            subject
             value: ev.value
         })
     }
     ProjectEvents { tick: events.tick, items }
 }
 
+/// Deterministic content-derived event kind ID (non-zero 32-bit folded FNV-1a).
+/// Independent of encounter order so same-instance and fresh-instance restores agree on all event IDs.
+@budget(max_heap_allocs: 0)
+pub fn stable_event_kind_id(kind: str) -> u32 {
+    let h = core.fnv1a_str(core.FNV1A_OFFSET_BASIS, kind)
+    let folded = ((h ^ (h >> 32)) & 0xFFFF_FFFF).to_u32()
+    if folded == 0 { 1 } else { folded }
+}
+
+/// Deterministic content-derived event subject ID (0 for empty, else non-zero 64-bit FNV-1a).
+@budget(max_heap_allocs: 0)
+pub fn stable_event_subject_id(subject: str) -> u64 {
+    if subject.is_empty() { return 0 }
+    let h = core.fnv1a_str(core.FNV1A_OFFSET_BASIS, subject)
+    if h == 0 { 1 } else { h }
+}
+
 /// Adapter exposing any v1 `ProjectGame` through the v2 `ProjectGameV2` boundary.
-/// Interns string event kinds and subjects off the inner game without clearing on restore.
+/// Uses deterministic content-derived FNV-1a IDs with O(1) map lookup so fresh-instance restores
+/// assign identical typed IDs without mutating frozen v1 checkpoint bytes.
 pub struct V1GameAdapter<G: ProjectGame> {
     pub game: G
-    priv kind_names: Vec<str> = []
-    priv subject_names: Vec<str> = []
+    priv kind_names: Map<u32, str> = Map.new()
+    priv subject_names: Map<u64, str> = Map.new()
 }
 
 pub fn V1GameAdapter.new<G: ProjectGame>(move game: G) -> V1GameAdapter<G> {
@@ -229,14 +344,25 @@ pub fn V1GameAdapter.into_inner<G: ProjectGame>(move adapter: V1GameAdapter<G>) 
     move adapter.game
 }
 
-priv fn intern_string(mut table: Vec<str>, text: str) -> u64 {
-    for i in 0..table.len() {
-        if table[i] == text {
-            return i + 1
-        }
+priv fn register_kind_name(mut table: Map<u32, str>, kind: str) -> (u32, bool) {
+    let id = stable_event_kind_id(kind)
+    if (try table.get(id)) is .Ok(existing) {
+        if existing != kind { return (id, false) }
+        return (id, true)
     }
-    table.push(text.clone())
-    table.len()
+    let _ = table.insert(id, kind.clone())
+    (id, true)
+}
+
+priv fn register_subject_name(mut table: Map<u64, str>, subject: str) -> (u64, bool) {
+    if subject.is_empty() { return (0, true) }
+    let id = stable_event_subject_id(subject)
+    if (try table.get(id)) is .Ok(existing) {
+        if existing != subject { return (id, false) }
+        return (id, true)
+    }
+    let _ = table.insert(id, subject.clone())
+    (id, true)
 }
 
 impl<G: ProjectGame> ProjectGameV2 for V1GameAdapter<G> {
@@ -271,8 +397,14 @@ impl<G: ProjectGame> ProjectGameV2 for V1GameAdapter<G> {
         out_events.count = copy_count.to_u32()
         for i in 0..copy_count {
             let ev = events.items[i]
-            let kind_id = intern_string(mut a.kind_names, ev.kind).to_u32()
-            let subject_id = if ev.subject.is_empty() { 0 } else { intern_string(mut a.subject_names, ev.subject) }
+            let (kind_id, kind_ok) = register_kind_name(mut a.kind_names, ev.kind)
+            if !kind_ok && out_events.fault.is_none() {
+                out_events.fault = .Some("v1 adapter event kind hash collision for '${ev.kind}'")
+            }
+            let (subject_id, subj_ok) = register_subject_name(mut a.subject_names, ev.subject)
+            if !subj_ok && out_events.fault.is_none() {
+                out_events.fault = .Some("v1 adapter event subject hash collision for '${ev.subject}'")
+            }
             out_events.items[i] = TypedEvent {
                 id: ev.id
                 kind_id
@@ -292,15 +424,17 @@ impl<G: ProjectGame> ProjectGameV2 for V1GameAdapter<G> {
     }
     fn event_name(a: V1GameAdapter<G>, kind_id: u32) -> Option<str> {
         if kind_id == 0 { return .None }
-        let idx = (kind_id - 1).to_u64()
-        if idx >= a.kind_names.len() { return .None }
-        .Some(a.kind_names[idx].clone())
+        if (try a.kind_names.get(kind_id)) is .Ok(name) {
+            return .Some(name.clone())
+        }
+        .None
     }
     fn event_subject(a: V1GameAdapter<G>, subject_id: u64) -> str {
         if subject_id == 0 { return "" }
-        let idx = subject_id - 1
-        if idx >= a.subject_names.len() { return "" }
-        a.subject_names[idx].clone()
+        if (try a.subject_names.get(subject_id)) is .Ok(subj) {
+            return subj.clone()
+        }
+        ""
     }
 }
 
@@ -453,9 +587,10 @@ pub fn check_project_outcome(
     }
 }
 
-/// Records that an optional checkpoint was intentionally skipped.
+/// Records that an optional checkpoint was intentionally skipped (or failed).
 pub fn finalize_skipped_checkpoint(mut report: ProjectRunReport) {
     report.checkpoint_matched = false
+    report.restore_isolated = .None
     if report.contract_version == PROJECT_CONTRACT_V2 {
         report.checkpoint_verified = .Some(false)
     }
@@ -600,11 +735,17 @@ priv fn finalize_v2_report(
         finalize_skipped_checkpoint(mut report)
     }
     report.passed = true
-    validate_project_report(report, ProjectReportExpectation.from_scenario(expected_meta, spec))?
+    validate_project_report(report, ProjectReportExpectation.from_scenario(expected_meta, spec, isolated))?
 }
 
-/// Runs a v1 `ProjectGame` through the shared v2 verification pipeline via `V1GameAdapter`,
-/// mutating `game` in place (same-instance restore).
+priv struct ReplayTickV1 {
+    input: ProjectInput
+    events: ProjectEvents
+    state_hash: u64
+}
+
+/// Runs a v1 `ProjectGame` directly through the shared step guard, observation, checkpoint,
+/// and report validator (same-instance restore).
 pub fn verify_project_v1_with_snapshots<G: ProjectGame>(
     mut game: G
     spec: ProjectScenarioSpec
@@ -622,10 +763,8 @@ pub fn verify_project_v1_with_snapshots<G: ProjectGame>(
     let report = new_run_report(meta, spec)
     let verify = spec.requires_checkpoint()
     let mid: Option<ProjectCheckpoint> = .None
-    let suffix: Vec<ReplayTickV2> = []
+    let suffix: Vec<ReplayTickV1> = []
     let saw_menu_state = false
-    let intern_kinds: Vec<str> = []
-    let intern_subjects: Vec<str> = []
     if game.tick() != 0 {
         report.error = .Some("${Error.ClockViolation { tick: game.tick(), detail: "scenario requires a fresh game at tick 0" }}")
         return report
@@ -657,15 +796,8 @@ pub fn verify_project_v1_with_snapshots<G: ProjectGame>(
                     snapshots.push(snap)
                 }
                 if mid.is_some() {
-                    let typed_items = Vec.with_capacity<TypedEvent>(events.items.len())
-                    for ev in events.items {
-                        let kind_id = intern_string(mut intern_kinds, ev.kind).to_u32()
-                        let subject_id = if ev.subject.is_empty() { 0 } else { intern_string(mut intern_subjects, ev.subject) }
-                        typed_items.push(TypedEvent { id: ev.id, kind_id, subject_id, value: ev.value })
-                    }
-                    suffix.push(ReplayTickV2 {
+                    suffix.push(ReplayTickV1 {
                         input: run.input
-                        typed_events: move typed_items
                         events: move events
                         state_hash: hash
                     })
@@ -706,7 +838,7 @@ pub fn verify_project_v1_with_snapshots<G: ProjectGame>(
             finalize_skipped_checkpoint(mut report)
         }
         report.passed = true
-        validate_project_report(report, ProjectReportExpectation.from_scenario(meta, spec))?
+        validate_project_report(report, ProjectReportExpectation.from_scenario(meta, spec, false))?
     }
     if result is .Err(e) {
         report.passed = false
@@ -723,8 +855,87 @@ pub fn verify_project_scenario<G: ProjectGame>(mut game: G, spec: ProjectScenari
     verify_project_v1_with_snapshots(mut game, spec, false, mut snapshots)?
 }
 
-/// Verifies an already-constructed v2 `ProjectGameV2` instance (same-instance restore).
-/// For full v2 seed-first creation and independent D3 fresh-instance restore, use `verify_project_factory`.
+/// Provenance-bound v2 game instance created through a validated `ProjectInit`.
+/// Prevents verifying a seed-X v2 instance under a seed-Y scenario report.
+pub struct SeededInstance<G: ProjectGameV2> {
+    priv game: G
+    priv meta: ProjectMeta
+    priv init: ProjectInit
+}
+
+pub fn SeededInstance.create<G: ProjectGameV2 + std.Storable>(
+    meta: ProjectMeta
+    init: ProjectInit
+    create: ProjectInit -> Result<G, Error> from {}
+) -> SeededInstance<G> fails { Error } {
+    meta.validate()?
+    if meta.contract_version != PROJECT_CONTRACT_V2 {
+        fail .Validation { detail: "SeededInstance requires contract_version=$PROJECT_CONTRACT_V2" }
+    }
+    init.validate()?
+    if init.revision != meta.revision {
+        fail .Validation { detail: "ProjectInit revision (${init.revision}) disagrees with meta.revision (${meta.revision})" }
+    }
+    let game = create_checked_fresh(meta, init, create)?
+    SeededInstance { game, meta: meta.clone(), init: init.clone() }
+}
+
+pub fn SeededInstance.init<G: ProjectGameV2>(inst: SeededInstance<G>) -> ProjectInit {
+    inst.init.clone()
+}
+
+pub fn SeededInstance.meta<G: ProjectGameV2>(inst: SeededInstance<G>) -> ProjectMeta {
+    inst.meta.clone()
+}
+
+pub fn SeededInstance.into_inner<G: ProjectGameV2>(move inst: SeededInstance<G>) -> G {
+    move inst.game
+}
+
+/// Verifies a provenance-bound `SeededInstance` (same-instance restore) strictly asserting that
+/// `inst.init` matches `spec.seed`, `spec.name`, and `meta.revision`.
+pub fn verify_seeded_instance_with_snapshots<G: ProjectGameV2>(
+    mut inst: SeededInstance<G>
+    spec: ProjectScenarioSpec
+    capture: bool
+    mut snapshots: Vec<PresentSnapshot>
+) -> ProjectRunReport fails { Error } {
+    spec.validate()?
+    if inst.init.seed != spec.seed || inst.init.scenario != spec.name || inst.init.revision != inst.meta.revision {
+        fail .Validation {
+            detail: "SeededInstance provenance (seed=${inst.init.seed}, scenario='${inst.init.scenario}', revision=${inst.init.revision}) disagrees with spec (seed=${spec.seed}, scenario='${spec.name}', revision=${inst.meta.revision})"
+        }
+    }
+    let meta = inst.meta.clone()
+    let report = new_run_report(meta, spec)
+    let outcome = try {
+        let fwd = run_v2_forward(mut inst.game, meta, spec, mut report, capture, mut snapshots, false)?
+        if fwd.checkpoint is .Some(cp) {
+            replay_suffix_v2(mut inst.game, cp, fwd.suffix)?
+            finalize_v2_report(mut report, meta, spec, true, false)?
+        } else {
+            finalize_v2_report(mut report, meta, spec, false, false)?
+        }
+    }
+    if outcome is .Err(e) {
+        report.passed = false
+        finalize_skipped_checkpoint(mut report)
+        report.error = .Some("$e")
+    }
+    report
+}
+
+pub fn verify_seeded_instance<G: ProjectGameV2>(
+    mut inst: SeededInstance<G>
+    spec: ProjectScenarioSpec
+) -> ProjectRunReport fails { Error } {
+    let snapshots: Vec<PresentSnapshot> = []
+    verify_seeded_instance_with_snapshots(mut inst, spec, false, mut snapshots)?
+}
+
+/// Verifies an already-constructed v1-adapted `ProjectGameV2` instance (same-instance restore).
+/// Rejects preconstructed v2 instances whose initialization seed cannot be proven; use
+/// `verify_project_factory`, `verify_project_factory_with`, or `SeededInstance` for v2.
 pub fn verify_seeded_project_with_snapshots<G: ProjectGameV2>(
     mut game: G
     spec: ProjectScenarioSpec
@@ -734,6 +945,11 @@ pub fn verify_seeded_project_with_snapshots<G: ProjectGameV2>(
     spec.validate()?
     let meta = game.project_meta()
     meta.validate()?
+    if meta.contract_version == PROJECT_CONTRACT_V2 {
+        fail .Validation {
+            detail: "v2 seeded verification requires verify_project_factory, verify_project_factory_with, or SeededInstance so seed provenance is guaranteed"
+        }
+    }
     let report = new_run_report(meta, spec)
     let outcome = try {
         let fwd = run_v2_forward(mut game, meta, spec, mut report, capture, mut snapshots, false)?
@@ -848,8 +1064,18 @@ pub fn verify_project_d1_with<G: ProjectGameV2 + std.Storable>(
     let init = ProjectInit { seed: spec.seed, scenario: spec.name.clone(), revision: meta.revision }
     init.validate()?
 
-    let game_a = create(init)?
-    let game_b = create(init)?
+    let game_a = create_checked_fresh(meta, init, create)?
+    let game_b = create_checked_fresh(meta, init, create)?
+    if game_a.state_hash() != game_b.state_hash() {
+        fail .ReportMismatch {
+            detail: "D1 tick-0 state_hash diverged (${game_a.state_hash()} vs ${game_b.state_hash()})"
+        }
+    }
+    if game_a.status() != game_b.status() {
+        fail .ReportMismatch {
+            detail: "D1 tick-0 status diverged (${game_a.status()} vs ${game_b.status()})"
+        }
+    }
     let report_a = new_run_report(meta, spec)
     let report_b = new_run_report(meta, spec)
     let snaps_a: Vec<PresentSnapshot> = []

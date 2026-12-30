@@ -486,7 +486,7 @@ host_pkg_src = (root / "apps/player/package.blood").read_text()
 host_pkg_src = host_pkg_src.replace("../../pkg/", "../pkg/")
 host_pkg_src = host_pkg_src.replace(
     "    deps: [\n",
-    f'    deps: [\n        Dep {{ name: "{proj_pkg}", source: .Path {{ path: "../project_pkg" }} }}\n',
+    f'    deps: [\n        Dep {{ name: "{proj_pkg}", source: .Path {{ path: "../project_pkg" }}, caps: [.Fs, .Stdio] }}\n',
     1,
 )
 (ws / "host_pkg" / "package.blood").write_text(host_pkg_src)
