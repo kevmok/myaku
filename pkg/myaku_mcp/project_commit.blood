@@ -1,0 +1,245 @@
+// Project publication is a sequence of guarded per-file replacements. The
+// durable undo record survives the disposable build stage and engine session.
+namespace myaku_mcp
+
+priv struct ProjectFileState {
+    stat: Option<std.sys.Stat>
+    bytes: Option<Vec<u8>>
+    digest: str
+}
+
+priv struct ProjectSnapshot {
+    root_id: Option<std.sys.FileId>
+    before: Vec<ProjectFileState>
+    journal: ProjectJournal
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct JournalTarget {
+    rel: str
+    abs: str
+    previous_b64: Option<str>
+    previous_digest: str
+    planned_digest: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ProjectJournal {
+    phase: str
+    root: str
+    generation: u64
+    revision: u64
+    targets: Vec<JournalTarget>
+}
+
+priv fn project_digest(bytes: [u8]) -> str { std.enc.hex_32(std.hash.blake3(bytes)) }
+
+priv fn project_file_state(path: str) -> ProjectFileState needs { std.sys.Fs } fails { ArtifactError } {
+    let stat = guarded_stat(path)?
+    if stat.is_none() { return ProjectFileState { stat, bytes: .None, digest: "" } }
+    let bytes = read_anchored(path, MAX_MODULE_BYTES)?
+    if guarded_stat(path)? != stat { fail .Io { detail: "$path changed while reading" } }
+    ProjectFileState { stat, digest: project_digest(bytes), bytes: .Some(move bytes) }
+}
+
+priv fn check_project_path(root: str, rel: str, abs: str) needs { std.sys.Fs } fails { ArtifactError } {
+    let path = codemode.JailedPath.parse_project_edit_target(rel) catch { e => fail path_violation(rel, "$e") }
+    refuse_links(root, path.segments())?
+    if walk_within(root, path.segments(), rel)? != abs { fail path_violation(rel, "project path changed") }
+    let _ = codemode.validate_canonical_project_edit(root, abs) catch { e => fail path_violation(rel, "$e") }
+}
+
+priv fn snapshot_project(st: EngineState, root: str, files: [StagedProjectFile]) -> ProjectSnapshot
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let root_id = real_dir_id(root) catch { e => fail path_error(e) }
+    let before: Vec<ProjectFileState> = []
+    let targets: Vec<JournalTarget> = []
+    for file in files {
+        let rel = file.rel.as_str().to_owned()
+        check_project_path(root, rel, file.abs) catch { e => fail path_error(e) }
+        let state = project_file_state(file.abs) catch { e => fail path_error(e) }
+        for other in targets {
+            if check_disk_collision(file.abs, other.abs) { fail op_error("project_invalid", "colliding edit targets at $rel") }
+        }
+        targets.push(JournalTarget {
+            rel, abs: file.abs.clone(), previous_digest: state.digest.clone()
+            previous_b64: if state.bytes is .Some(raw) { .Some(encode_base64(raw)) } else { .None }
+            planned_digest: project_digest(file.content)
+        })
+        before.push(move state)
+    }
+    let journal = ProjectJournal {
+        phase: "publishing", root: root.clone(), generation: st.generation, revision: st.revision, targets
+    }
+    ProjectSnapshot { root_id, before, journal }
+}
+
+priv fn revalidate_project(st: EngineState, snap: ProjectSnapshot, files: [StagedProjectFile])
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    if st.generation != snap.journal.generation || st.revision != snap.journal.revision {
+        fail op_error("revision_conflict", "project moved from generation ${snap.journal.generation}, revision ${snap.journal.revision} to ${st.generation}, ${st.revision}")
+    }
+    let root = canonical_root(st.config.workspace_root) catch { e => fail path_error(e) }
+    let id = real_dir_id(root) catch { e => fail path_error(e) }
+    if root != snap.journal.root || id != snap.root_id || files.len() != snap.before.len() {
+        fail op_error("project_conflict", "project root or target set changed during verification")
+    }
+    for i in 0..files.len() {
+        let target = snap.journal.targets[i]
+        check_project_path(root, target.rel, target.abs) catch { e => fail path_error(e) }
+        let current = project_file_state(target.abs) catch { e => fail path_error(e) }
+        let prior = snap.before[i]
+        if files[i].abs != target.abs || project_digest(files[i].content) != target.planned_digest
+            || prior.stat != current.stat || prior.digest != current.digest || prior.bytes != current.bytes {
+            fail op_error("project_conflict", "${target.rel} changed during verification")
+        }
+    }
+}
+
+// Keep the lock and journal in the trusted workspace's private metadata.
+// A shared temporary directory must never be a source of recovery instructions.
+priv fn journal_path(root: str) -> str needs { std.sys.Fs } fails { ArtifactError } {
+    let _ = real_dir_id(root)?
+    let base = make_real_dirs(root, [".myaku"])?
+    let dir = std.path.join(base, "project-commit")
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => if e.kind != .Exists { fail artifact_io(e) } }
+    let _ = real_dir_id(dir)?
+    let stat = std.sys.Fs.lstat(dir) catch { e => fail artifact_io(e) }
+    if stat.mode & 0o077 != 0 { fail .PathViolation { detail: "$dir must be private" } }
+    sync_parent_dir(base)?
+    sync_parent_dir(dir)?
+    std.path.join(dir, "pending.json")
+}
+
+priv fn write_project_journal(path: str, journal: ProjectJournal) needs { std.sys.Fs } fails { ArtifactError } {
+    if guarded_stat(path)?.is_some() { fail .Io { detail: "pending project recovery at $path" } }
+    let _ = real_dir_id(parent_dir(path))?
+    std.sys.Fs.write_durable(path, std.json.encode(journal), .Stable) catch { e => fail artifact_io(e) }
+}
+
+priv fn finish_journal(path: str) needs { std.sys.Fs } fails { ArtifactError } {
+    remove_anchored(path)?
+    sync_parent_dir(path)?
+}
+
+/// Idempotent for incomplete recovery. An external edit, including removal
+/// of a previously present file, must survive both crash and script rollback.
+priv fn restore_project_target(path: str, previous: Option<Vec<u8>>, planned_digest: str)
+    needs { std.sys.Fs } fails { ArtifactError } {
+    let now = project_file_state(path)?
+    if now.bytes == previous { return }
+    if now.bytes.is_none() || now.digest != planned_digest { fail .Io { detail: "$path changed externally, preserving the intervening edit" } }
+    let guard = FileGuard { expected: now.stat }
+    match previous {
+        .Some(bytes) => write_anchored(path, bytes, false, .Some(guard))?
+        .None => remove_anchored(path, false, .Some(guard))?
+    }
+    if project_file_state(path)?.bytes != previous { fail .Io { detail: "$path changed during rollback" } }
+}
+
+priv fn undo_project_commit(journal: ProjectJournal, path: str, count: u64, cause: str)
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let problems: Vec<str> = []
+    let i = count
+    while i > 0 {
+        i -= 1
+        let target = journal.targets[i]
+        let restored: Result<(), ArtifactError> = try {
+            check_project_path(journal.root, target.rel, target.abs)?
+            let previous: Option<Vec<u8>> = .None
+            if target.previous_b64 is .Some(encoded) {
+                let raw = std.enc.base64_decode_vec(encoded, .Standard) catch { _ => fail ArtifactError.Io { detail: "invalid recovery bytes" } }
+                if raw.len() > MAX_MODULE_BYTES || project_digest(raw) != target.previous_digest {
+                    fail ArtifactError.Io { detail: "invalid prior digest" }
+                }
+                previous = .Some(move raw)
+            } else if !target.previous_digest.is_empty() {
+                fail ArtifactError.Io { detail: "missing recovery bytes" }
+            }
+            restore_project_target(target.abs, previous, target.planned_digest)?
+        }
+        if restored is .Err(e) { problems.push("${target.rel}: ${path_error(e).message}") }
+    }
+    if problems.is_empty() {
+        if (try finish_journal(path)) is .Err(e) { problems.push(path_error(e).message.clone()) }
+    }
+    if problems.is_empty() { return }
+    let error = restore_failed("project recovery failed: ${std.text.join(problems, "; ")}")
+    error.causal_trace = .Some(codemode.obj([("cause", text(cause)), ("disk", text_list(problems))]).to_json())
+    fail error
+}
+
+/// Called only for authorized writes, before taking a fresh build snapshot.
+priv fn recover_interrupted_journal(st: EngineState, root: str) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    require_writes(st)?
+    // No metadata is created for a clean workspace until verified publication.
+    let exists = std.sys.Fs.exists("$root/.myaku/project-commit/pending.json") catch { e => fail path_error(artifact_io(e)) }
+    if !exists { return }
+    let path = journal_path(root) catch { e => fail path_error(e) }
+    let lock = std.sys.Fs.lock_path(path) catch { e => fail path_error(artifact_io(e)) }
+    defer std.sys.Fs.Lock.release(move lock)
+    let pending = guarded_stat(path) catch { e => fail path_error(e) }
+    if pending.is_none() { return }
+    let raw = read_text_file(path, MAX_PROJECT_EDIT_FILES * (MAX_MODULE_BYTES * 2 + 16384)) catch { e => fail path_error(e) }
+    let journal = std.json.decode<ProjectJournal>(raw) catch { _ => fail restore_failed("invalid project journal at $path") }
+    if journal.root != root || journal.phase != "publishing" || journal.targets.is_empty() || journal.targets.len() > MAX_PROJECT_EDIT_FILES {
+        fail restore_failed("unexpected project journal at $path")
+    }
+    for i in 0..journal.targets.len() {
+        let target = journal.targets[i]
+        if target.planned_digest.len() != 64 || target.previous_b64.is_some() != (target.previous_digest.len() == 64) {
+            fail restore_failed("invalid target digest in project journal at $path")
+        }
+        for j in 0..i {
+            if codemode.paths_collide_lexical(target.abs, journal.targets[j].abs) {
+                fail restore_failed("duplicate target in project journal at $path")
+            }
+        }
+    }
+    undo_project_commit(journal, path, journal.targets.len(), "interrupted project publish")?
+}
+
+priv fn publish_project(mut st: EngineState, snap: ProjectSnapshot, files: [StagedProjectFile],
+    before_write: (u64) -> Result<(), ArtifactError>) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    require_writes(st)?
+    let path = journal_path(snap.journal.root) catch { e => fail path_error(e) }
+    let lock = std.sys.Fs.lock_path(path) catch { e => fail path_error(artifact_io(e)) }
+    defer std.sys.Fs.Lock.release(move lock)
+    revalidate_project(st, snap, files)?
+    write_project_journal(path, snap.journal) catch { e => fail path_error(e) }
+    let attempted: u64 = 0
+    let published: Result<(), ArtifactError> = try {
+        for i in 0..files.len() {
+            let target = snap.journal.targets[i]
+            before_write(i + 1)?
+            check_project_path(snap.journal.root, target.rel, target.abs)?
+            ensure_parent(st, target.abs)?
+            // A failure can occur after rename, including a failed directory sync.
+            attempted = i + 1
+            write_anchored(target.abs, files[i].content, false, .Some(FileGuard { expected: snap.before[i].stat }))?
+        }
+        for target in snap.journal.targets {
+            if project_file_state(target.abs)?.digest != target.planned_digest {
+                fail ArtifactError.Io { detail: "${target.rel} changed during publication" }
+            }
+        }
+        finish_journal(path)?
+    }
+    if published is .Err(e) {
+        let cause = path_error(e)
+        undo_project_commit(snap.journal, path, attempted, cause.message)?
+        fail cause
+    }
+    for i in 0..files.len() {
+        let target = snap.journal.targets[i]
+        st.writes.push(DiskWrite {
+            seq: st.next_write, path: target.abs.clone(), previous: snap.before[i].bytes.clone()
+            written_hash: std.hash.fnv1a(files[i].content), project_digest: .Some(target.planned_digest.clone())
+        })
+        st.next_write += 1
+    }
+    st.generation += 1
+    st.revision += 1
+}
