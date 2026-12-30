@@ -179,6 +179,7 @@ Quickstart:
   ./bin/myaku play first --headless --json
   ./bin/myaku play first --frames 3
   ./bin/myaku play first
+  ./bin/myaku package first --out first-release --verify
   ./bin/myaku new second --template 3d
   ./bin/myaku play second --headless --json
   ./bin/myaku play second --frames 3
@@ -425,6 +426,8 @@ PYEOF
             verify_installed_live "min_$tmpl"
         done
 
+        env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
+            MYAKU_HOME="$test_home" "$cli" package min_2d --out "$scratch/min-release" --verify
         # Opus M10: cold BLOOD_PKG_CACHE on a pinned kit fails closed offline with actionable `myaku sdk fetch` hint.
         set +e
         env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
