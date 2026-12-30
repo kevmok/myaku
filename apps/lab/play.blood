@@ -1365,11 +1365,60 @@ priv fn extract_manifest_path_deps(text: str) -> Vec<str> {
     move out
 }
 
-priv fn rewrite_runner_path_deps(text: str, proj_dir: str, repo_root: str) -> (str, Vec<str>) needs { std.sys.Fs } {
+priv fn resolve_path_dep_nofollow(base_dir: str, raw_rel: str) -> str needs { std.sys.Fs } fails { LabError } {
+    if raw_rel.is_empty() || raw_rel.contains("\\") || raw_rel.contains(":") {
+        fail LabError { detail: "unsafe path dependency '$raw_rel'" }
+    }
+    let flavor = std.path.host_flavor()
+    let cur = if std.path.is_abs_in(flavor, raw_rel) {
+        "/"
+    } else {
+        std.sys.Fs.resolve(base_dir) catch {
+            _ => fail LabError { detail: "cannot resolve base directory '$base_dir'" }
+        }
+    }
+    for part in raw_rel.split("/") {
+        if part.is_empty() {
+            if std.path.is_abs_in(flavor, raw_rel) && cur == "/" { continue }
+            fail LabError { detail: "unsafe empty segment in path dependency '$raw_rel'" }
+        }
+        if part == "." { continue }
+        if part == ".." {
+            cur = std.path.parent_in(flavor, cur) catch {
+                _ => fail LabError { detail: "path dependency '$raw_rel' escapes filesystem root" }
+            }
+            continue
+        }
+        cur = std.path.join_in(flavor, cur, part)
+        let st = std.sys.Fs.lstat(cur) catch {
+            _ => fail LabError { detail: "missing path dependency component '$cur' for '$raw_rel'" }
+        }
+        if st.kind == .Symlink || st.kind == .Other {
+            fail LabError { detail: "refusing symlink or special file in path dependency '$raw_rel' (at '$cur')" }
+        }
+        let rp = std.sys.Fs.resolve(cur) catch {
+            _ => fail LabError { detail: "cannot resolve path dependency '$raw_rel' (at '$cur')" }
+        }
+        if rp != cur {
+            fail LabError { detail: "refusing symlink redirect in path dependency '$raw_rel' (at '$cur')" }
+        }
+    }
+    let final_st = std.sys.Fs.lstat(cur) catch {
+        _ => fail LabError { detail: "missing path dependency '$raw_rel'" }
+    }
+    if final_st.kind != .Dir {
+        fail LabError { detail: "path dependency '$raw_rel' must be a directory" }
+    }
+    cur
+}
+
+priv fn rewrite_runner_path_deps(text: str, proj_dir: str, repo_root: str) -> (str, Vec<str>, Vec<str>)
+    needs { std.sys.Fs } fails { LabError } {
     let stripped = strip_manifest_test_deps(text)
     let marker = ".Path { path: \""
     let out = ""
-    let deps: Vec<str> = []
+    let checkout_deps: Vec<str> = []
+    let outside_deps: Vec<str> = []
     let pos: u64 = 0
     while pos < stripped.len() {
         let .Ok(idx) = (try stripped.find_from(marker, pos)) else {
@@ -1382,20 +1431,22 @@ priv fn rewrite_runner_path_deps(text: str, proj_dir: str, repo_root: str) -> (s
             break
         }
         let raw = stripped[start..end].clone()
-        let resolved_opt = (try std.sys.Fs.resolve(std.path.join(proj_dir, raw))).ok()
+        let canon = resolve_path_dep_nofollow(proj_dir, raw)?
         let prefix = "$repo_root/pkg/"
-        if resolved_opt is .Some(canon) && canon.starts_with(prefix) {
+        out.push(stripped[pos..start])
+        if canon.starts_with(prefix) {
             let pkg_rel = "pkg/${canon[prefix.len()..canon.len()]}"
-            out.push(stripped[pos..start])
             out.push("../$pkg_rel")
             out.push("\"")
-            deps.push(pkg_rel)
+            checkout_deps.push(pkg_rel)
         } else {
-            out.push(stripped[pos..end + 1])
+            out.push(canon)
+            out.push("\"")
+            outside_deps.push(canon)
         }
         pos = end + 1
     }
-    (out, move deps)
+    (out, move checkout_deps, move outside_deps)
 }
 
 priv fn copy_runner_pkg_tree(src_root: str, dst_root: str, is_root: bool) needs { std.sys.Fs } fails { LabError } {
@@ -1447,7 +1498,7 @@ priv fn extract_manifest_blood_deps(text: str) -> Vec<str> {
     move out
 }
 
-priv fn filter_runner_package_lock(lock_text: str, seed_deps: [str]) -> str {
+priv fn parse_lock_blocks(lock_text: str) -> Map<str, (str, Vec<str>)> {
     let blocks: Map<str, (str, Vec<str>)> = []
     let pos: u64 = 0
     while pos < lock_text.len() {
@@ -1476,17 +1527,55 @@ priv fn filter_runner_package_lock(lock_text: str, seed_deps: [str]) -> str {
         }
         blocks.insert(name, (blk, move sub))
     }
+    move blocks
+}
+
+priv fn merge_and_filter_runner_package_lock(
+    repo_lock_text: str
+    proj_lock_opt: Option<str>
+    seed_deps: [str]
+) -> str fails { LabError } {
+    let blocks = parse_lock_blocks(repo_lock_text)
+    if proj_lock_opt is .Some(proj_lock) {
+        let proj_blocks = parse_lock_blocks(proj_lock)
+        let conflicts: Vec<str> = []
+        proj_blocks.for_each { name, pair =>
+            if (try blocks.get(name)) is .Ok((existing_blk, _)) {
+                if existing_blk != pair.0 {
+                    conflicts.push(name.clone())
+                }
+            } else {
+                blocks.insert(name.clone(), (pair.0.clone(), pair.1.clone()))
+            }
+        }
+        if !conflicts.is_empty() {
+            conflicts.sort_by { a, b => a.cmp(b) }
+            fail LabError {
+                detail: "project package.lock conflicts with checkout package.lock for: ${std.text.join(conflicts, ", ")}"
+            }
+        }
+    }
     let needed: Set<str> = []
+    let missing: Vec<str> = []
     let q: Vec<str> = seed_deps.to_vec()
     let qi: u64 = 0
     while qi < q.len() {
         let name = q[qi].clone()
         qi += 1
         if !needed.insert(name.clone()) { continue }
-        if (try blocks.get(name)) is .Ok((_, subs)) {
-            for s in subs {
-                if !needed.contains(s) { q.push(s.clone()) }
+        match try blocks.get(name) {
+            .Ok((_, subs)) => {
+                for s in subs {
+                    if !needed.contains(s) { q.push(s.clone()) }
+                }
             }
+            .Err(_) => missing.push(name.clone())
+        }
+    }
+    if !missing.is_empty() {
+        missing.sort_by { a, b => a.cmp(b) }
+        fail LabError {
+            detail: "unresolved Blood dependencies missing from merged package.lock: ${std.text.join(missing, ", ")}"
         }
     }
     let names: Vec<str> = []
@@ -1502,6 +1591,23 @@ priv fn filter_runner_package_lock(lock_text: str, seed_deps: [str]) -> str {
     out
 }
 
+priv fn read_repo_toolchain_version(repo_root: str) -> str needs { std.sys.Fs } fails { LabError } {
+    let ws_path = std.path.join(repo_root, "workspace.blood")
+    if (try std.sys.Fs.lstat(ws_path)) is .Ok(st) && st.kind == .File {
+        play_refuse_links(repo_root, "workspace.blood")?
+        let raw = play_text(ws_path)?
+        if (try raw.find("toolchain:")) is .Ok(ti) {
+            if (try raw.find_from("\"", ti)) is .Ok(q1) {
+                if (try raw.find_from("\"", q1 + 1)) is .Ok(q2) {
+                    let ver = raw[q1 + 1..q2].trim().clone()
+                    if !ver.is_empty() { return ver }
+                }
+            }
+        }
+    }
+    "0.0.26"
+}
+
 /// Stages a temporary Blood workspace when a project inside a Myaku checkout has no
 /// `workspace.blood` and declares relative `pkg/` path dependencies into the checkout.
 priv fn try_stage_checkout_runner_ws(root_canon: str, build_dir: str) -> Option<(str, str)>
@@ -1510,13 +1616,39 @@ priv fn try_stage_checkout_runner_ws(root_canon: str, build_dir: str) -> Option<
         return .None
     }
     let .Some(repo_root) = find_myaku_checkout_root() else { return .None }
+    play_refuse_links(root_canon, "package.blood")?
     let pkg_path = std.path.join(root_canon, "package.blood")
     let pkg_text = play_text(pkg_path)?
-    let (rewritten_pkg, seed_deps) = rewrite_runner_path_deps(pkg_text, root_canon, repo_root)
+    let (rewritten_pkg, seed_deps, outside_dirs) = rewrite_runner_path_deps(pkg_text, root_canon, repo_root)?
     if seed_deps.is_empty() {
         return .None
     }
+    // Fail closed if checkout package.lock is missing or symlinked (staged builds must stay offline + frozen).
+    play_refuse_links(repo_root, "package.lock")?
+    let repo_lock = std.path.join(repo_root, "package.lock")
+    let repo_lock_st = std.sys.Fs.lstat(repo_lock) catch {
+        _ => fail LabError { detail: "staged checkout build requires $repo_lock for offline frozen builds" }
+    }
+    if repo_lock_st.kind != .File {
+        fail LabError { detail: "checkout lockfile $repo_lock must be a regular file" }
+    }
+    let repo_lock_text = play_text(repo_lock)?
+    let proj_lock_opt: Option<str> = .None
+    let proj_lock = std.path.join(root_canon, "package.lock")
+    if (try std.sys.Fs.lstat(proj_lock)) is .Ok(pst) {
+        play_refuse_links(root_canon, "package.lock")?
+        if pst.kind != .File {
+            fail LabError { detail: "project lockfile $proj_lock must be a regular file" }
+        }
+        proj_lock_opt = .Some(play_text(proj_lock)?)
+    }
+
     let ws = std.path.join(build_dir, "runner-ws")
+    if (try std.sys.Fs.lstat(ws)).is_ok() {
+        std.sys.Fs.remove_tree(ws) catch {
+            e => fail LabError { detail: "cannot clean stale runner workspace $ws: $e" }
+        }
+    }
     let proj_dst = std.path.join(ws, "project_pkg")
     let src_dst = std.path.join(proj_dst, "src")
     std.sys.Fs.make_dir_all(src_dst) catch { _ => fail LabError { detail: "cannot create $src_dst" } }
@@ -1525,14 +1657,35 @@ priv fn try_stage_checkout_runner_ws(root_canon: str, build_dir: str) -> Option<
     }
     copy_runner_pkg_tree(std.path.join(root_canon, "src"), src_dst, true)?
     let visited: Set<str> = []
+    let visited_outside: Set<str> = []
     let blood_deps: Vec<str> = extract_manifest_blood_deps(rewritten_pkg)
     let members: Vec<str> = ["project_pkg"]
     let queue: Vec<str> = move seed_deps
+    let out_queue: Vec<str> = move outside_dirs
+    let oqi: u64 = 0
+    while oqi < out_queue.len() {
+        let odir = out_queue[oqi].clone()
+        oqi += 1
+        if !visited_outside.insert(odir.clone()) { continue }
+        let om_path = std.path.join(odir, "package.blood")
+        let om = play_text(om_path)?
+        for bn in extract_manifest_blood_deps(om) { blood_deps.push(bn.clone()) }
+        for rel in extract_manifest_path_deps(om) {
+            let canon = resolve_path_dep_nofollow(odir, rel)?
+            let prefix = "$repo_root/pkg/"
+            if canon.starts_with(prefix) {
+                queue.push("pkg/${canon[prefix.len()..canon.len()]}")
+            } else {
+                out_queue.push(canon)
+            }
+        }
+    }
     let qi: u64 = 0
     while qi < queue.len() {
         let pkg_rel = queue[qi].clone()
         qi += 1
         if !visited.insert(pkg_rel.clone()) { continue }
+        play_refuse_links(repo_root, pkg_rel)?
         let pkg_src = std.path.join(repo_root, pkg_rel)
         let pkg_dst = std.path.join(ws, pkg_rel)
         if !(std.sys.Fs.exists(std.path.join(pkg_src, "package.blood")) ?? false) {
@@ -1543,47 +1696,39 @@ priv fn try_stage_checkout_runner_ws(root_canon: str, build_dir: str) -> Option<
         let dep_manifest = play_text(std.path.join(pkg_src, "package.blood"))?
         for bn in extract_manifest_blood_deps(dep_manifest) { blood_deps.push(bn.clone()) }
         for rel in extract_manifest_path_deps(dep_manifest) {
-            let .Ok(canon) = (try std.sys.Fs.resolve(std.path.join(pkg_src, rel))) else { continue }
+            let canon = resolve_path_dep_nofollow(pkg_src, rel)?
             let prefix = "$repo_root/pkg/"
             if canon.starts_with(prefix) {
                 queue.push("pkg/${canon[prefix.len()..canon.len()]}")
             }
         }
     }
+    let toolchain = read_repo_toolchain_version(repo_root)?
+    let filtered_lock = merge_and_filter_runner_package_lock(repo_lock_text, proj_lock_opt, blood_deps)?
+    // Blood 0.0.26 lock checker requires transitive `noise` (via `surface -> materials`) to also have a direct edge.
+    let has_direct_noise = false
+    for bn in blood_deps {
+        if bn == "noise" { has_direct_noise = true }
+    }
+    if !has_direct_noise && filtered_lock.contains("name: \"noise\"") {
+        let anchor_dir = std.path.join(ws, "_lock_anchor")
+        std.sys.Fs.make_dir_all(anchor_dir) catch { _ => fail LabError { detail: "cannot create $anchor_dir" } }
+        std.sys.write_text(
+            std.path.join(anchor_dir, "package.blood")
+            "Package { name: \"lock_anchor\", deps: [Dep { name: \"noise\", source: .Blood }] }\n"
+        ) catch { _ => fail LabError { detail: "cannot write lock_anchor package.blood" } }
+        std.sys.write_text(std.path.join(anchor_dir, "lib.blood"), "namespace lock_anchor\n") catch {
+            _ => fail LabError { detail: "cannot write lock_anchor lib.blood" }
+        }
+        members.push("_lock_anchor")
+    }
     members.sort_by { a, b => a.cmp(b) }
     let members_json = std.json.encode(members)
-    std.sys.write_text(std.path.join(ws, "workspace.blood"), "Workspace {\n    toolchain: \"0.0.26\"\n    members: $members_json\n}\n") catch {
+    std.sys.write_text(std.path.join(ws, "workspace.blood"), "Workspace {\n    toolchain: \"$toolchain\"\n    members: $members_json\n}\n") catch {
         _ => fail LabError { detail: "cannot write staged workspace.blood" }
     }
-    let repo_lock = std.path.join(repo_root, "package.lock")
-    if std.sys.Fs.exists(repo_lock) ?? false {
-        let lock_text = play_text(repo_lock)?
-        let filtered_lock = filter_runner_package_lock(lock_text, blood_deps)
-        // Blood 0.0.26 lock checker requires transitive `noise` (via `surface -> materials`) to also have a direct edge.
-        let has_direct_noise = false
-        for bn in blood_deps {
-            if bn == "noise" { has_direct_noise = true }
-        }
-        if !has_direct_noise && filtered_lock.contains("name: \"noise\"") {
-            let anchor_dir = std.path.join(ws, "_lock_anchor")
-            std.sys.Fs.make_dir_all(anchor_dir) catch { _ => fail LabError { detail: "cannot create $anchor_dir" } }
-            std.sys.write_text(
-                std.path.join(anchor_dir, "package.blood")
-                "Package { name: \"lock_anchor\", deps: [Dep { name: \"noise\", source: .Blood }] }\n"
-            ) catch { _ => fail LabError { detail: "cannot write lock_anchor package.blood" } }
-            std.sys.write_text(std.path.join(anchor_dir, "lib.blood"), "namespace lock_anchor\n") catch {
-                _ => fail LabError { detail: "cannot write lock_anchor lib.blood" }
-            }
-            members.push("_lock_anchor")
-            members.sort_by { a, b => a.cmp(b) }
-            let updated_json = std.json.encode(members)
-            std.sys.write_text(std.path.join(ws, "workspace.blood"), "Workspace {\n    toolchain: \"0.0.26\"\n    members: $updated_json\n}\n") catch {
-                _ => fail LabError { detail: "cannot update staged workspace.blood" }
-            }
-        }
-        std.sys.write_text(std.path.join(ws, "package.lock"), filtered_lock) catch {
-            _ => fail LabError { detail: "cannot write staged package.lock" }
-        }
+    std.sys.write_text(std.path.join(ws, "package.lock"), filtered_lock) catch {
+        _ => fail LabError { detail: "cannot write staged package.lock" }
     }
     .Some((ws, "project_pkg"))
 }
@@ -1607,7 +1752,10 @@ priv fn compile_project_runner(root_canon: str, build_dir: str, env: [str], use_
     }
     let bin_path = std.path.join(build_dir, "project-runner$suffix-$build_hash")
     let has_lock = std.sys.Fs.exists(std.path.join(build_cwd, "package.lock")) ?? false
-    if staged_ws && has_lock {
+    if staged_ws {
+        if !has_lock {
+            fail LabError { detail: "staged runner workspace $build_cwd is missing required package.lock" }
+        }
         let fcmd = std.sys.command("blood")
         fcmd.cwd = build_cwd.clone()
         fcmd.env = .Some(build_env.clone())
@@ -1629,7 +1777,7 @@ priv fn compile_project_runner(root_canon: str, build_dir: str, env: [str], use_
     cmd.stdout = .Capture
     cmd.stderr = .Capture
     cmd.timeout_ns = PLAY_BUILD_TIMEOUT_NS
-    cmd.args = if has_lock { ["build", "--frozen", target, "-o", bin_path.clone()] } else { ["build", target, "-o", bin_path.clone()] }
+    cmd.args = if staged_ws || has_lock { ["build", "--frozen", target, "-o", bin_path.clone()] } else { ["build", target, "-o", bin_path.clone()] }
     let out = std.sys.Process.run_status(cmd) catch {
         e => fail LabError { detail: "failed to run blood build in $root_canon: ${e.kind}" }
     }
@@ -1935,6 +2083,41 @@ priv fn resolve_play_target(o: PlayOptions) -> (author.ResolvedProjectRoot, core
     (resolved, manifest, scene_override)
 }
 
+priv fn try_load_play_declared_v2_tape(
+    root_canon: str
+    spec: project.ProjectScenarioSpec
+    runner_meta: Option<project.ProjectMeta>
+    expected_map: Option<core.ActionMapId>
+) -> Option<project.SelectedScenario> needs { std.sys.Fs } fails { LabError } {
+    let .Some(pm) = runner_meta else { return .None }
+    if pm.contract_version != project.PROJECT_CONTRACT_V2 { return .None }
+    if spec.name.is_empty() || spec.name == "." || spec.name == ".."
+        || spec.name.contains("/") || spec.name.contains("\\")
+    {
+        return .None
+    }
+    let rel = "scenarios/${spec.name}.json"
+    let abs = std.path.join(root_canon, rel)
+    let st = match try std.sys.Fs.lstat(abs) {
+        .Ok(info) => info
+        .Err(_) => return .None
+    }
+    play_refuse_links(root_canon, rel)?
+    if st.kind != .File { return .None }
+    let raw = play_text(abs)?
+    if !project.is_v2_tick_tape_json(raw) { return .None }
+    let tape = project.ProjectTickInputTape.parse_json(raw) catch {
+        e => fail LabError { detail: "invalid declared v2 tick input tape '$rel': $e" }
+    }
+    if tape.checkpoint_tick.is_none() && spec.checkpoint_tick.is_some() {
+        tape.checkpoint_tick = spec.checkpoint_tick
+    }
+    tape.validate_for_map(expected_map) catch {
+        e => fail LabError { detail: "invalid declared v2 tick input tape '$rel': $e" }
+    }
+    .Some(.TickTape { name: spec.name.clone(), tape })
+}
+
 priv fn run_compiled_project(
     o: PlayOptions
     root_canon: str
@@ -1989,12 +2172,18 @@ priv fn run_compiled_project(
             if requested_scenario is .Some(name) {
                 if s.name == name {
                     s.validate() catch { e => fail LabError { detail: "invalid declared scenario '$name': $e" } }
-                    expected_selected = .Some(.Spec { spec: s.clone() })
+                    expected_selected = match try_load_play_declared_v2_tape(root_canon, s, runner_meta, expected_map)? {
+                        .Some(tape_sel) => .Some(tape_sel)
+                        .None => .Some(.Spec { spec: s.clone() })
+                    }
                     break
                 }
             } else {
                 s.validate() catch { e => fail LabError { detail: "invalid default scenario '${s.name}': $e" } }
-                expected_selected = .Some(.Spec { spec: s.clone() })
+                expected_selected = match try_load_play_declared_v2_tape(root_canon, s, runner_meta, expected_map)? {
+                    .Some(tape_sel) => .Some(tape_sel)
+                    .None => .Some(.Spec { spec: s.clone() })
+                }
                 break
             }
         }
@@ -2147,7 +2336,15 @@ priv fn run_interactive_project(o: PlayOptions, root_canon: str, scene_override:
     build_cmd.env = .Some(move build_env)
     let build_args: Vec<str> = [script, "--project", root_canon.clone(), "--out", bundle_dir.clone()]
     let allow_path = std.path.join(root_canon, "assets.allow")
-    if manifest.kit.is_empty() && (std.sys.Fs.exists(allow_path) ?? false) {
+    if manifest.kit.is_empty() && (try std.sys.Fs.lstat(allow_path)).is_ok() {
+        play_refuse_links(root_canon, "assets.allow")?
+        let ast = std.sys.Fs.lstat(allow_path) catch {
+            _ => fail LabError { detail: "cannot inspect $allow_path" }
+        }
+        if ast.kind != .File {
+            fail LabError { detail: "assets.allow must be a regular non-symlink file" }
+        }
+        let _ = play_text(allow_path)?
         build_args.push("--asset-allow")
         build_args.push(allow_path)
     }
