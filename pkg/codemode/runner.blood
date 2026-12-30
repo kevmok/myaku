@@ -19,6 +19,8 @@ pub struct ExecuteRequest {
     pub language: ExecuteLanguage = .Lua
     pub code: str
     pub extensions: Vec<ExtensionName> = []
+    pub extension_ops: Vec<ExtensionOp> = []
+    pub policy: Option<CatalogPolicy> = .None
     pub target: Option<str> = .None
     pub dry_run: bool = DEFAULT_DRY_RUN
     pub commit: bool = DEFAULT_COMMIT
@@ -33,10 +35,81 @@ pub struct ExecuteRequest {
 }
 
 priv fn request_policy(req: ExecuteRequest, op: str = "") -> WritePolicy {
+    let (pol_writes, pol_vfx, pol_exec) = match req.policy {
+        .Some(p) => (p.allow_writes, p.allow_vfx_writes, p.allow_project_exec)
+        .None => (true, true, true)
+    }
     WritePolicy {
         dry_run: req.dry_run, commit: req.commit
-        allow_writes: req.allow_writes || (op == "myaku.vfx.save" && req.allow_vfx_writes)
+        allow_writes: (req.allow_writes && pol_writes) || (op == "myaku.vfx.save" && req.allow_vfx_writes && pol_vfx)
+        allow_project_exec: pol_exec
     }
+}
+
+priv fn synthetic_plugin_spec(op: str) -> OpSpec {
+    let split = std.text.rfind(op, ".") ?? 0
+    OpSpec {
+        path: op.clone(), ns: op[..split].clone(), name: op[split + 1..].clone(), summary: ""
+        params: [], return_shape: spec_returns("object", "", [])
+        mutates_world: true, requires_write: false, gpu_render_cost: 0
+        evidence_level: "structural", tags: [], error_hints: [], examples: []
+    }
+}
+
+/// Validates an operation path against `req`'s active `CatalogPolicy`.
+/// Returns `.None` when allowed (or when `req.policy` is `.None` for legacy callers).
+pub fn check_dispatch_policy(req: ExecuteRequest, op: str) -> Option<ExecuteErrorInfo> {
+    let .Some(policy) = req.policy else { return .None }
+    if !policy.allow_execute {
+        return .Some(ExecuteErrorInfo {
+            code: "execute_disabled", kind: "Policy"
+            message: "$op cannot be executed because execute is disabled by catalog policy"
+            hint: "Enable allow_execute on the catalog policy."
+        })
+    }
+    if find_op_spec(op, req.extension_ops) is .Some(spec) {
+        return policy_denial_reason(policy, spec)
+    }
+    if op.starts_with("myaku.ext.") {
+        return policy_denial_reason(policy, synthetic_plugin_spec(op))
+    }
+    .Some(ExecuteErrorInfo {
+        code: "op_denied", kind: "Policy"
+        message: "$op is not in the allowed catalog"
+        hint: "Choose an allowed operation from search or myaku://catalog."
+    })
+}
+
+/// Direct dispatch helper enforcing the exact same `CatalogPolicy` and `WritePolicy`
+/// checks as the Lua sandbox, preventing bypasses via cached or direct calls.
+pub fn dispatch_op_checked(op: str, items: [CodeValue], req: ExecuteRequest) -> BridgeReply
+    needs { EngineBridge } fails { BridgeError } {
+    if check_dispatch_policy(req, op) is .Some(denied) {
+        fail BridgeError { code: denied.code, message: denied.message, hint: denied.hint }
+    }
+    let will_write = op_will_write(op, items)?
+    if will_write && !request_policy(req, op).write_allowed() {
+        fail BridgeError { code: "writes_disabled", message: "$op requires write authority, commit and dry_run=false" }
+    }
+    EngineBridge.invoke(op, arr([item.clone() for item in items]))?
+}
+
+/// Cached Lua script compiled once and executable against any policy.
+/// Enforcement always happens at dispatch time under the executing request's `CatalogPolicy`.
+pub struct CachedScript {
+    pub code: str
+    pub compiled_under: CatalogPolicy
+    pub chunk: lua.Chunk
+}
+
+pub fn prepare_cached_script(code: str, compiled_under: CatalogPolicy = CatalogPolicy.unfiltered()) -> CachedScript fails { lua.Error } {
+    let chunk = lua.compile(std.bytes.of_str(code))?
+    CachedScript { code: code.clone(), compiled_under: compiled_under.clone(), chunk }
+}
+
+/// Executes a cached script in a fresh transaction enforcing `req.policy` (ignoring `script.compiled_under`).
+pub fn execute_cached_script(script: CachedScript, req: ExecuteRequest) -> ExecuteResult needs { EngineBridge } {
+    execute_tx(ExecuteRequest { code: script.code.clone(), ..req.clone() })
 }
 
 // Bind each operation name before untrusted code runs. Keep the sweep primitives
@@ -328,6 +401,9 @@ priv fn op_will_write(op: str, items: [CodeValue]) -> bool fails { BridgeError }
 priv fn dispatch(mut run: LuaRun, req: ExecuteRequest, args: [lua.Value]) -> Vec<lua.Value> needs { EngineBridge } fails { lua.Error } {
     let .Some(op) = args[0].to_str() else { fail lua.Error.host("missing operation") }
     if op == "__myaku.sweep.enter" {
+        if check_dispatch_policy(req, "myaku.sim.sweep") is .Some(denied) {
+            fail abort_run(mut run, denied.code, denied.message)
+        }
         run.in_sweep += 1
         return [.Nil]
     }
@@ -342,6 +418,10 @@ priv fn dispatch(mut run: LuaRun, req: ExecuteRequest, args: [lua.Value]) -> Vec
         fail abort_run(mut run, "host_call_limit_exceeded", "host call limit exceeded")
     }
     run.host_calls += 1
+    // Mandatory dispatch-time policy enforcement (cannot be bypassed by skipping search/describe).
+    if check_dispatch_policy(req, op) is .Some(denied) {
+        fail abort_run(mut run, denied.code, denied.message)
+    }
     let items: Vec<CodeValue> = []
     for i in 1..args.len() {
         let item = lua_to_code_value(args[i]) catch { ValueError { message } => fail lua.Error.host(message) }
@@ -429,7 +509,13 @@ priv fn sandbox_vm(req: ExecuteRequest) -> lua.Vm fails { lua.Error } {
     setup.max_steps = DEFAULT_MAX_STEPS
     vm.set_limits(setup)
     vm.register_fn("__myaku_dispatch")?
-    if !req.extensions.is_empty() { vm.set_global("__myaku_extensions", extension_bindings(req.extensions))? }
+    let plugins_allowed = match req.policy {
+        .Some(p) => p.allow_plugins
+        .None => true
+    }
+    if plugins_allowed && !req.extensions.is_empty() {
+        vm.set_global("__myaku_extensions", extension_bindings(req.extensions))?
+    }
     let _ = vm.eval(BOOTSTRAP)?
     vm.set_limits(limits)
     move vm
@@ -453,6 +539,15 @@ priv fn lua_failure(e: lua.Error) -> ExecuteErrorInfo {
 }
 
 priv fn run_lua(req: ExecuteRequest) -> LuaRun needs { EngineBridge } {
+    if req.policy is .Some(policy) && !policy.allow_execute {
+        return LuaRun {
+            error: .Some(ExecuteErrorInfo {
+                code: "execute_disabled", kind: "Policy"
+                message: "execute is disabled by catalog policy"
+                hint: "Enable allow_execute on the catalog policy."
+            })
+        }
+    }
     let vm = sandbox_vm(req) catch { e => return LuaRun { error: .Some(lua_failure(e)) } }
     let state = std.sync.Mutex.new(LuaRun {})
     let outcome = provide { Sandbox(req, state) } { try vm.eval_with_host(req.code) }

@@ -21,13 +21,18 @@ priv linear struct PendingOp {
     op: LiveOp
     received_ns: u64
     reply: std.sync.Sink<LiveOutcome>
+    work_id: u64 = 0
+    drained_ns: u64 = 0
 }
 
 priv linear struct LiveQueue {
     pending: Vec<PendingOp>
+    deferred: Vec<PendingOp>
     limit: u64
     next_id: u64 = 0
     closed: bool = false
+    live: LiveBridgeState = LiveBridgeState {}
+    worker: Option<ProjectWorker> = .None
 }
 
 /// The HTTP worker shares this handle. Only the tick thread needs engine or artifact services.
@@ -39,7 +44,8 @@ pub struct LiveMcpBridge {
 pub fn LiveMcpBridge.new(max_pending: u64 = 16, timeout_ms: u64 = DEFAULT_LIVE_TIMEOUT_MS) -> LiveMcpBridge {
     LiveMcpBridge {
         queue: std.sync.Shared.new_mutex(LiveQueue {
-            pending: Vec.new_linear<PendingOp>(), limit: std.num.max(max_pending, 1)
+            pending: Vec.new_linear<PendingOp>(), deferred: Vec.new_linear<PendingOp>()
+            limit: std.num.max(max_pending, 1)
         })
         timeout_ns: std.u64.saturating_mul(timeout_ms, 1_000_000)
     }
@@ -127,10 +133,37 @@ priv fn LiveOp.label(op: LiveOp) -> str {
 pub fn LiveMcpBridge.drain_observed(
     bridge: LiveMcpBridge, max_ops: u64, config: ServerConfig, before: () -> (), after: (DrainedOp) -> (),
 ) -> u64 needs { codemode.EngineBridge, ArtifactAccess, std.sys.Clock } {
+    bridge.drain_cooperative(max_ops, config, { _, _ => .Inline }, before, after)
+}
+
+/// The host classifies authorized calls before opening a world transaction.
+/// Mixed scripts can be rejected here without running or replaying Lua.
+pub enum LiveRoute {
+    Inline
+    Project { snapshot: ProjectWorkSnapshot }
+    Reject { outcome: LiveOutcome }
+}
+
+pub fn LiveMcpBridge.drain_cooperative(
+    bridge: LiveMcpBridge, max_ops: u64, config: ServerConfig, route: (u64, LiveOp) -> LiveRoute
+    before: () -> (), after: (DrainedOp) -> ()
+) -> u64 needs { codemode.EngineBridge, ArtifactAccess, std.sys.Clock } {
     for i in 0..max_ops {
         let next = bridge.queue.with_mutex { mut q => q.pending.try_remove(0) }
         let .Some(item) = move next else { return i }
         let drained_ns = std.sys.Clock.now()
+        match route(item.id, item.op) {
+            .Inline => ()
+            .Reject(outcome) => {
+                item.finish(move outcome)
+                continue
+            }
+            .Project(snapshot) => {
+                item.drained_ns = drained_ns
+                defer_project_reply(bridge, move item, move snapshot)
+                continue
+            }
+        }
         before()
         let handled = dispatch_op(item.op, config)
         after(DrainedOp {
@@ -151,10 +184,14 @@ pub fn LiveMcpBridge.drain_tick_boundary(bridge: LiveMcpBridge, max_ops: u64, co
 pub fn LiveMcpBridge.pending(bridge: LiveMcpBridge) -> u64 { bridge.queue.with_mutex { q => q.pending.len_linear() } }
 
 pub fn LiveMcpBridge.close(bridge: LiveMcpBridge) {
-    bridge.queue.with_mutex { mut q =>
+    let worker = bridge.queue.with_mutex { mut q =>
         q.closed = true
         while q.pending.try_remove(0) is .Some(item) { item.finish(.Closed) }
+        while q.deferred.try_remove(0) is .Some(item) { item.finish(.Closed) }
+        if q.worker is .Some(w) { w.state.with_mutex { mut jobs => jobs.closed = true } }
+        std.mem.replace(mut q.worker, .None)
     }
+    if move worker is .Some(w) { shutdown_project_worker(move w) }
 }
 
 pub fn LiveMcpBridge.is_closed(bridge: LiveMcpBridge) -> bool {
@@ -164,7 +201,9 @@ pub fn LiveMcpBridge.is_closed(bridge: LiveMcpBridge) -> bool {
 pub fn LiveMcpBridge.release(move bridge: LiveMcpBridge) {
     let LiveMcpBridge { queue } = move bridge
     queue.release_mutex_with { move q =>
-        let LiveQueue { pending, .. } = move q
+        let LiveQueue { pending, deferred, worker, .. } = move q
+        if move worker is .Some(w) { shutdown_project_worker(move w) }
+        deferred.drain_with { move item => item.finish(.Closed) }
         pending.drain_with { move item => item.finish(.Closed) }
     }
 }
@@ -178,6 +217,172 @@ priv layer TickDispatch(bridge: LiveMcpBridge): McpDispatch needs { std.sys.Cloc
                 McpTransportError.InvalidClient | McpTransportError.NonLoopbackHost => {
                 .RpcError(jsonrpc.RpcError.internal_error("Live bridge unavailable"))
             }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LiveBridgeState {
+    pub revision: u64 = 0
+    pub workspace_gen: u64 = 0
+    pub ticks: u64 = 0
+    pub heartbeat_ns: u64 = 0
+    pub max_tick_gap_ns: u64 = 0
+}
+
+pub fn LiveMcpBridge.state(bridge: LiveMcpBridge) -> LiveBridgeState {
+    bridge.queue.with_mutex { q => q.live }
+}
+
+pub fn LiveMcpBridge.note_tick(bridge: LiveMcpBridge, now_ns: u64) {
+    bridge.queue.with_mutex { mut q =>
+        if q.closed { return }
+        if q.live.ticks > 0 {
+            let gap = std.u64.saturating_sub(now_ns, q.live.heartbeat_ns)
+            q.live.max_tick_gap_ns = std.num.max(gap, q.live.max_tick_gap_ns)
+        }
+        q.live.heartbeat_ns = now_ns
+        q.live.ticks += 1
+    }
+}
+
+pub fn LiveMcpBridge.bump_revision(bridge: LiveMcpBridge) -> u64 {
+    bridge.queue.with_mutex { mut q =>
+        q.live.revision += 1
+        q.live.revision
+    }
+}
+
+pub fn LiveMcpBridge.switch_workspace(bridge: LiveMcpBridge) -> u64 {
+    bridge.queue.with_mutex { mut q =>
+        q.live.workspace_gen += 1
+        if q.worker is .Some(w) {
+            let _ = w.state.with_mutex { mut jobs => cancel_work(mut jobs, 0, .Stale) }
+        }
+        q.live.workspace_gen
+    }
+}
+
+/// Attach once at session startup. Existing synchronous users allocate no thread.
+pub fn LiveMcpBridge.attach_project_worker(bridge: LiveMcpBridge, staging_dir: str, max_queued: u64 = 4)
+    needs { std.sys.Threads, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ProjectWorkError } {
+    let worker: Option<ProjectWorker> = .Some(start_project_worker(staging_dir, max_queued)?)
+    let status: Option<ProjectWorkError> = bridge.queue.with_mutex { mut q =>
+        if q.closed { return .Some(.BridgeClosed) }
+        if q.worker.is_some() { return .Some(.Busy) }
+        std.mem.swap(mut worker, mut q.worker)
+        .None
+    }
+    if move worker is .Some(w) { shutdown_project_worker(move w) }
+    if status is .Some(e) { fail e }
+}
+
+pub fn LiveMcpBridge.submit_project_work(bridge: LiveMcpBridge, move input: ProjectWorkSnapshot) -> u64
+    needs { std.sys.Clock } fails { ProjectWorkError } {
+    let slot: Option<ProjectWorkSnapshot> = .Some(move input)
+    let submitted: Result<u64, ProjectWorkError> = bridge.queue.with_mutex { q =>
+        let .Some(s) = std.mem.replace(mut slot, .None) else { return .Err(.Unavailable) }
+        try queue_snapshot(q, move s)
+    }
+    submitted?
+}
+
+priv fn queue_snapshot(q: LiveQueue, move s: ProjectWorkSnapshot) -> u64 needs { std.sys.Clock } fails { ProjectWorkError } {
+    if q.closed { fail .BridgeClosed }
+    let .Some(w) = q.worker else { fail .Unavailable }
+    if s.base_revision != q.live.revision || s.workspace_gen != q.live.workspace_gen { fail .Stale }
+    if s.deadline_ns <= std.sys.Clock.now() { fail .Expired }
+    enqueue_project_work(w, move s)?
+}
+
+priv fn defer_project_reply(bridge: LiveMcpBridge, move request: PendingOp, move snapshot: ProjectWorkSnapshot)
+    needs { std.sys.Clock } {
+    let waiting: Option<PendingOp> = .Some(move request)
+    let slot: Option<ProjectWorkSnapshot> = .Some(move snapshot)
+    bridge.queue.with_mutex { mut q =>
+        let .Some(item) = std.mem.replace(mut waiting, .None) else { return }
+        let .Some(s) = std.mem.replace(mut slot, .None) else {
+            item.finish(.Closed)
+            return
+        }
+        let submitted: Result<u64, ProjectWorkError> = if q.deferred.len_linear() >= q.limit {
+            .Err(.Busy)
+        } else { try queue_snapshot(q, move s) }
+        match submitted {
+            .Ok(id) => {
+                item.work_id = id
+                q.deferred.push_linear(move item)
+            }
+            .Err(.BridgeClosed) => item.finish(.Closed)
+            .Err(e) => item.finish(.RpcError(jsonrpc.RpcError.internal_error("Project work rejected: $e")))
+        }
+    }
+    if move waiting is .Some(item) { item.finish(.Closed) }
+}
+
+/// Resolve the original HTTP caller exactly once after the tick's guarded
+/// publish or rejection. close() owns any unclaimed sinks.
+pub fn LiveMcpBridge.finish_project_reply(
+    bridge: LiveMcpBridge, work_id: u64, move reply: LiveOutcome, move execute: Option<codemode.ExecuteResult> = .None
+) -> Option<DrainedOp> needs { std.sys.Clock } {
+    let pending: Option<PendingOp> = bridge.queue.with_mutex { mut q =>
+        for i in 0..q.deferred.len_linear() {
+            if q.deferred.view_linear()[i].work_id == work_id { return q.deferred.try_remove(i) }
+        }
+        .None
+    }
+    let .Some(item) = move pending else { return .None }
+    let op = DrainedOp {
+        id: item.id, tool: item.op.label(), received_ns: item.received_ns
+        drained_ns: item.drained_ns, done_ns: std.sys.Clock.now(), execute: move execute
+    }
+    item.finish(move reply)
+    .Some(move op)
+}
+
+/// Map the live request back to its worker slot for transport cancellation.
+pub fn LiveMcpBridge.project_work_id(bridge: LiveMcpBridge, live_id: u64) -> Option<u64> {
+    bridge.queue.with_mutex { q =>
+        for item in q.deferred.view_linear() {
+            if item.id == live_id { return .Some(item.work_id) }
+        }
+        .None
+    }
+}
+
+pub fn LiveMcpBridge.cancel_project_work(bridge: LiveMcpBridge, work_id: u64) -> bool {
+    if work_id == 0 { return false }
+    bridge.queue.with_mutex { q =>
+        let .Some(w) = q.worker else { return false }
+        w.state.with_mutex { mut jobs => cancel_work(mut jobs, work_id, .Cancelled) }
+    }
+}
+
+/// Claim at the tick boundary immediately before .5 publication. A successful
+/// cancellation and a successful claim are mutually exclusive. Never wait for
+/// a subprocess or perform any filesystem work while holding either mutex.
+pub fn LiveMcpBridge.poll_completed_work(bridge: LiveMcpBridge) -> Option<ProjectWorkOutcome> needs { std.sys.Clock } {
+    bridge.queue.with_mutex { q =>
+        let .Some(w) = q.worker else { return .None }
+        w.state.with_mutex { mut jobs =>
+            let now = std.sys.Clock.now()
+            for i in 0..jobs.pending.len() {
+                if jobs.pending[i].input.deadline_ns <= now {
+                    let id = jobs.pending[i].id
+                    let _ = cancel_work(mut jobs, id, .Expired)
+                    break
+                }
+            }
+            let .Some(out) = jobs.completed.try_remove(0) else { return .None }
+            for i in 0..q.deferred.len_linear() {
+                let item = q.deferred.view_linear()[i]
+                if item.work_id == out.work_id { out.live_id = .Some(item.id) }
+            }
+            if out.error != .Some(.Cancelled) {
+                if q.live.revision != out.base_revision || q.live.workspace_gen != out.workspace_gen { reject_work(mut out, .Stale) }
+                else if std.sys.Clock.now() >= out.deadline_ns { reject_work(mut out, .Expired) }
+            }
+            .Some(move out)
         }
     }
 }
