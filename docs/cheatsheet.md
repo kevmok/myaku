@@ -34,6 +34,22 @@ myaku mcp --print-client-config vscode --allow-writes
      ```
      (If you also run `blood lint --frozen` on a `v0.3.3` `src/main.blood`, Blood `0.0.26` warns on `silent_catch` in `handle_emit_reload_checkpoint`; change `_ => return .Some(1)` to report `e.kind` before returning `.Some(1)`.)
   3. **Installed compiled live play:** Outside a Myaku source checkout, `myaku play <dir>` on a compiled `src/main.blood` project returns `installed_host_unavailable` until `v0.3.13` — use `myaku play <dir> --headless` (or `--headless --json`), `blood run .`, or `cd <myaku-checkout> && myaku play /path/to/game`.
+- **Canonical v2 Tick Input Tapes & Action-Map Identity (`v0.3.8`):**
+  - **Wire format (`ProjectTickInputTape`, `schema_version: 2`):** Carries `seed`, `action_map_version` (`1`), fixed-width 16-char lowercase hex `action_map_hash` (must match the project's `actions.json` or default `ActionMap` identity; `"0000000000000000"` is accepted only in explicitly unbound contexts without an expected map), `total_ticks`, and `runs` of `{ ticks, input }` with continuous `tick`, strictly increasing `sequence`, continuous `prev_action_bits`, 32-slot `action_bits`/`action_tap_bits`, `pointer_*`, `wheel_*`, `look_*`, `trigger_*`, `ui_consumed_pointer`, and resolved `aim` (`"none"`, `"world2d"`, or `"ray3d"`).
+    ```json
+    {
+      "schema_version": 2,
+      "seed": 42,
+      "action_map_version": 1,
+      "action_map_hash": "0000000000000000",
+      "total_ticks": 4,
+      "runs": [
+        { "ticks": 4, "input": { "tick": 0, "sequence": 0, "move_x": 1.0, "action_bits": 1, "action_map_hash": "0000000000000000", "aim": { "kind": "world2d", "valid": true, "x": 0.8, "y": -1.6 } } }
+      ]
+    }
+    ```
+  - **Lossless v2 vs v1 projection:** `ProjectGameV2` runners (`myaku play`, `myaku-player`, MCP `project.run`/`gameplay.verify`) and 2D/3D sandbox replay (`myaku replay`/`why`/`inspect`/`compare`, MCP `sim.replay`) consume canonical v2 tapes losslessly (including resolved `World2D`/`Ray3D` aim, slot 31, wheel, look, triggers, and `ui_consumed_pointer`). Legacy v1 `ProjectGame` / kit runners project v2 tapes to discrete `ProjectInput` (dropping aim/pointer/wheel/look/triggers, rejecting `seat != 0`, and verifying as `Smoke` with checkpoint replay).
+  - **Action-map migration (`actions.json`):** `ActionMap.parse` now rejects duplicate bindings on the same action (`DuplicateAlias`) and case-insensitive duplicate action names, and computes `action_map_hash` from all 32 slots' indices and canonical names (renaming an action changes its digest; rebinding keys/buttons alone keeps the same digest). When `actions.json` is omitted, tools validate bound v2 tapes against `ActionMap.defaults().identity()`.
 
 ---
 
