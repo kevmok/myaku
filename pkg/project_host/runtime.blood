@@ -1,0 +1,716 @@
+// Fixed clock, shared step guard, input/aim routing, occurrence-gated audio fan-out,
+// quiet startup, checkpoint/resimulation guard, and static `HostBundle<G, P>` runtime loop.
+namespace project_host
+
+/// Fixed-tick host clock delegating directly to `core.TickClock` (zero duplicate math).
+@derive(Copy, Eq)
+pub struct HostClock {
+    pub inner: core.TickClock
+}
+
+pub fn HostClock.new(tick_rate_hz: u32 = HOST_DEFAULT_TICK_RATE_HZ) -> HostClock fails { HostError } {
+    let inner = core.TickClock.new(tick_rate_hz) catch {
+        err => fail .Clock { err }
+    }
+    HostClock { inner }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HostClock.advance_live(mut clock: HostClock, raw_frame_dt_ns: u64) -> u32 {
+    clock.inner.advance_live(raw_frame_dt_ns)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HostClock.advance_fixed(mut clock: HostClock, frame_dt_ns: u64) -> u32 {
+    clock.inner.advance(frame_dt_ns)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HostClock.alpha(clock: HostClock) -> f32 {
+    clock.inner.alpha()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HostClock.tick(clock: HostClock) -> u64 {
+    clock.inner.tick
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HostClock.fixed_dt_secs(clock: HostClock) -> f32 {
+    clock.inner.fixed_dt_secs()
+}
+
+/// Explicit host configuration preserving strict accessibility settings and custom bindings.
+/// Does not silently replace caller-supplied settings or action maps.
+pub struct HostConfig {
+    pub tick_rate_hz: u32 = HOST_DEFAULT_TICK_RATE_HZ
+    pub audio_start: AudioStartPolicy = .Quiet
+    pub session_id: u32 = 1
+    pub action_map: core.ActionMap
+    pub settings: core.AccessibilitySettings = core.AccessibilitySettings {}
+}
+
+pub fn HostConfig.default_with_defaults() -> HostConfig {
+    HostConfig { action_map: core.ActionMap.defaults() }
+}
+
+pub fn HostConfig.validated_map_id(config: HostConfig) -> core.ActionMapId fails { HostError } {
+    config.action_map.identity() catch {
+        err => fail .ActionMap { detail: "invalid action map: $err" }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HostConfig.strict_settings(config: HostConfig) -> core.AccessibilitySettings {
+    config.settings.normalized()
+}
+
+/// Input source driving the exact same step + validate + present loop for live play
+/// and deterministic recorded v2 tape playback.
+pub enum HostInputSource {
+    Live
+    RecordedTape {
+        tape: project.ProjectTickInputTape
+        run_index: u64 = 0
+        run_offset: u64 = 0
+        ticks_consumed: u64 = 0
+    }
+}
+
+pub fn HostInputSource.from_tape(
+    move tape: project.ProjectTickInputTape
+    expected_map: Option<core.ActionMapId> = .None
+) -> HostInputSource fails { HostError } {
+    tape.validate_for_map(expected_map) catch {
+        err => fail .Project { err }
+    }
+    .RecordedTape { tape }
+}
+
+pub fn HostInputSource.is_live(src: HostInputSource) -> bool {
+    match src {
+        .Live => true
+        .RecordedTape { .. } => false
+    }
+}
+
+pub fn HostInputSource.remaining_ticks(src: HostInputSource) -> u64 {
+    match src {
+        .Live => 0
+        .RecordedTape { tape, ticks_consumed, .. } => {
+            if ticks_consumed >= tape.total_ticks { 0 } else { tape.total_ticks - ticks_consumed }
+        }
+    }
+}
+
+/// Expands the next canonical tick input from a recorded v2 tape using the exact same
+/// offset-0 / `advance_held` rule as `pkg/project/verify.blood`.
+/// Uses `match move` because Blood `match` bindings cannot be marked `mut`.
+pub fn HostInputSource.next_tape_input(mut src: HostInputSource) -> Option<project.ProjectTickInput> {
+    let result: Option<project.ProjectTickInput> = .None
+    src = match move src {
+        .Live => .Live
+        .RecordedTape { tape, run_index, run_offset, ticks_consumed } => {
+            if ticks_consumed >= tape.total_ticks || run_index >= tape.runs.len() {
+                .RecordedTape { tape, run_index, run_offset, ticks_consumed }
+            } else {
+                let run = tape.runs[run_index]
+                let tick_input = if run_offset == 0 {
+                    run.input
+                } else {
+                    run.input.advance_held(ticks_consumed, (run.input.sequence.to_u64() + run_offset).to_u32())
+                }
+                result = .Some(tick_input)
+                let next_offset = run_offset + 1
+                let next_run_index = run_index
+                if next_offset >= run.ticks.to_u64() {
+                    next_run_index += 1
+                    next_offset = 0
+                }
+                .RecordedTape {
+                    tape
+                    run_index: next_run_index
+                    run_offset: next_offset
+                    ticks_consumed: ticks_consumed + 1
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Routes a live `core.InputFrame` through an optional creator 2D view transform,
+/// enforcing `ViewportMetrics.has_drawable`, letterbox rejection, and UI pointer consumption.
+@budget(max_heap_allocs: 0)
+pub fn route_live_input_2d(
+    frame: core.InputFrame
+    metrics: ViewportMetrics
+    view: Option<core.ViewTransform2D>
+    map_id: core.ActionMapId
+    prior_gameplay_held: u8
+) -> (project.ProjectTickInput, u8, core.ResolvedAim) {
+    let (routed, aim) = match view {
+        .Some(v) => core.resolve_tick_aim_2d(
+            frame
+            metrics.space
+            metrics.viewport
+            v
+            metrics.ui_consumed
+            prior_gameplay_held
+        )
+        .None => {
+            let blocked = metrics.ui_consumed || !metrics.has_drawable()
+            (frame.consume_ui_pointer(blocked, prior_gameplay_held), core.ResolvedAim {})
+        }
+    }
+    let next_held = routed.pointer_held & core.MOUSE_BUTTON_MASK
+    let input = project.ProjectTickInput.from_input_frame(routed, aim, map_id, metrics.ui_consumed)
+    (input, next_held, aim)
+}
+
+/// Routes a live `core.InputFrame` through an optional creator 3D view ray transform,
+/// enforcing `ViewportMetrics.has_drawable`, letterbox rejection, and UI pointer consumption.
+@budget(max_heap_allocs: 0)
+pub fn route_live_input_3d(
+    frame: core.InputFrame
+    metrics: ViewportMetrics
+    view: Option<core.ViewTransform3D>
+    map_id: core.ActionMapId
+    prior_gameplay_held: u8
+) -> (project.ProjectTickInput, u8, core.ResolvedAim) {
+    let (routed, aim) = match view {
+        .Some(v) => core.resolve_tick_aim_3d(
+            frame
+            metrics.space
+            metrics.viewport
+            v
+            metrics.ui_consumed
+            prior_gameplay_held
+        )
+        .None => {
+            let blocked = metrics.ui_consumed || !metrics.has_drawable()
+            (frame.consume_ui_pointer(blocked, prior_gameplay_held), core.ResolvedAim {})
+        }
+    }
+    let next_held = routed.pointer_held & core.MOUSE_BUTTON_MASK
+    let input = project.ProjectTickInput.from_input_frame(routed, aim, map_id, metrics.ui_consumed)
+    (input, next_held, aim)
+}
+
+/// Counters tracking occurrence-gated audio fan-out and resimulation suppression.
+@derive(Copy, Eq, Show)
+pub struct HostAudioStats {
+    pub cues_received: u64 = 0
+    pub cues_fired: u64 = 0
+    pub cues_suppressed_resim: u64 = 0
+    pub cues_deduped: u64 = 0
+    pub cues_dropped_overflow: u64 = 0
+    pub cues_rejected: u64 = 0
+}
+
+/// Occurrence-gated audio router defaulting strictly to quiet startup (`AudioStartPolicy.Quiet`).
+/// Suppresses all cue fan-out while `resimulating` is true (checkpoint restore and catch-up)
+/// and relies on `AudioEngine.reconcile_ledger` so each live occurrence fires at most once.
+pub struct HostAudioRouter {
+    pub session_id: u32 = 1
+    pub start_policy: AudioStartPolicy = .Quiet
+    pub resimulating: bool = false
+    priv bank: Option<myaku_audio.AudioBankRuntime> = .None
+    pub stats: HostAudioStats = HostAudioStats {}
+}
+
+pub fn HostAudioRouter.new(
+    session_id: u32 = 1
+    start_policy: AudioStartPolicy = .Quiet
+) -> HostAudioRouter {
+    HostAudioRouter { session_id, start_policy }
+}
+
+pub fn HostAudioRouter.attach_bank(mut router: HostAudioRouter, move bank: myaku_audio.AudioBankRuntime) {
+    router.bank = .Some(move bank)
+}
+
+pub fn HostAudioRouter.has_bank(router: HostAudioRouter) -> bool {
+    router.bank.is_some()
+}
+
+pub fn HostAudioRouter.set_resimulating(mut router: HostAudioRouter, active: bool) {
+    router.resimulating = active
+}
+
+pub fn HostAudioRouter.begin_resim(mut router: HostAudioRouter) {
+    router.resimulating = true
+}
+
+pub fn HostAudioRouter.end_resim(mut router: HostAudioRouter) {
+    router.resimulating = false
+}
+
+pub fn HostAudioRouter.start(router: HostAudioRouter, mut eng: myaku_audio.AudioEngine)
+    needs { myaku_audio.AudioSink } fails { HostError } {
+    eng.start_with(router.start_policy.to_audio_mode()) catch {
+        err => fail .Audio { detail: "audio stream start failed: $err" }
+    }
+}
+
+priv fn dispatch_bank_cue(
+    mut router: HostAudioRouter
+    mut eng: myaku_audio.AudioEngine
+    key: myaku_audio.OccurrenceKey
+    cue_id: str
+    gain: f32
+    pan: f32
+    distance: f32
+) -> bool {
+    if !std.f32.is_finite(gain) || gain <= 0.0 || !std.f32.is_finite(distance) || distance < 0.0 {
+        router.stats.cues_rejected += 1
+        return false
+    }
+    let fired = false
+    let had_bank = false
+    let unknown_cue = false
+    router.bank = match move router.bank {
+        .None => .None
+        .Some(bank) => {
+            had_bank = true
+            match bank.find_cue_slot(cue_id) {
+                .None => {
+                    unknown_cue = true
+                }
+                .Some(slot) => {
+                    let already_confirmed = eng.reconcile_ledger.status_of(key) == .Confirmed
+                    let count = bank.trigger_cue_slot(mut eng, slot, key, gain, pan, false, distance)
+                    if count > 0 {
+                        fired = true
+                        router.stats.cues_fired += 1
+                    } else if already_confirmed {
+                        router.stats.cues_deduped += 1
+                    } else {
+                        router.stats.cues_rejected += 1
+                    }
+                }
+            }
+            .Some(move bank)
+        }
+    }
+    if !had_bank || unknown_cue {
+        router.stats.cues_rejected += 1
+    }
+    fired
+}
+
+/// Fans out occurrence-tagged cues onto `eng`, enforcing `HOST_MAX_AUDIO_CUES_PER_TICK`,
+/// quiet resimulation suppression, and occurrence-ID deduplication.
+pub fn HostAudioRouter.dispatch_cues(
+    mut router: HostAudioRouter
+    mut eng: myaku_audio.AudioEngine
+    cues: [CreatorAudioCue]
+) -> u64 {
+    let total = cues.len()
+    let limit = std.num.min(total, HOST_MAX_AUDIO_CUES_PER_TICK)
+    if total > HOST_MAX_AUDIO_CUES_PER_TICK {
+        router.stats.cues_dropped_overflow += total - HOST_MAX_AUDIO_CUES_PER_TICK
+    }
+    let fired_count: u64 = 0
+    for i in 0..limit {
+        let cue = cues[i]
+        router.stats.cues_received += 1
+        if router.resimulating {
+            router.stats.cues_suppressed_resim += 1
+            continue
+        }
+        match cue.command {
+            .OccurrenceCue { id, clip_index, gain, pan, pitch, bus, priority } => {
+                if !std.f32.is_finite(gain) || gain <= 0.0
+                    || !std.f32.is_finite(pitch) || pitch <= 0.0
+                    || clip_index >= eng.clip_count()
+                {
+                    router.stats.cues_rejected += 1
+                    continue
+                }
+                let key = myaku_audio.OccurrenceKey {
+                    session_id: router.session_id
+                    producer: cue.producer
+                    id
+                }
+                let already_confirmed = eng.reconcile_ledger.status_of(key) == .Confirmed
+                let seq: u64 = if pitch == 1.0 {
+                    eng.trigger_clip_event(key, clip_index, gain, pan, bus, priority)
+                } else {
+                    eng.trigger_clip_delayed(key, clip_index, 0, gain, pan, bus, pitch, 0.0)
+                }
+                if seq != 0 {
+                    router.stats.cues_fired += 1
+                    fired_count += 1
+                } else if already_confirmed {
+                    router.stats.cues_deduped += 1
+                } else {
+                    router.stats.cues_rejected += 1
+                }
+            }
+            .BankCue { id, cue_id, gain, pan, distance } => {
+                let key = myaku_audio.OccurrenceKey {
+                    session_id: router.session_id
+                    producer: cue.producer
+                    id
+                }
+                if dispatch_bank_cue(mut router, mut eng, key, cue_id, gain, pan, distance) {
+                    fired_count += 1
+                }
+            }
+        }
+    }
+    fired_count
+}
+
+pub fn HostAudioRouter.dispatch_batch(
+    mut router: HostAudioRouter
+    mut eng: myaku_audio.AudioEngine
+    batch: CreatorAudioBatch
+) -> u64 {
+    if batch.overflow {
+        router.stats.cues_dropped_overflow += 1
+    }
+    router.dispatch_cues(mut eng, batch.cues.view_of())
+}
+
+/// Strictly zero-allocation simulation step + shared `project.checked_step_typed_budgeted`
+/// guard returning a sealed `Copy` `ValidatedEvents` value on success.
+@budget(max_heap_allocs: 0)
+pub fn step_and_validate_budgeted<G: project.ProjectGameV2>(
+    mut game: G
+    input: project.ProjectTickInput
+    mut scratch: project.TypedEvents
+) -> Result<ValidatedEvents, project.StepGuardFailure> {
+    if project.checked_step_typed_budgeted(mut game, input, mut scratch) is .Some(failure) {
+        return .Err(failure)
+    }
+    .Ok(copy_validated_typed_events(scratch))
+}
+
+/// Shared checked step executing the allocation-free step guard plus `project.check_step_header`
+/// on cold error formatting. Returns `ValidatedEvents` only when every invariant holds.
+pub fn step_checked<G: project.ProjectGameV2>(
+    mut game: G
+    input: project.ProjectTickInput
+    mut scratch: project.TypedEvents
+) -> ValidatedEvents fails { HostError } {
+    input.validate() catch {
+        err => fail .Project { err }
+    }
+    let before = game.tick()
+    if before == std.u64.MAX {
+        fail .Project { err: .ClockViolation { tick: before, detail: "project clock exhausted" } }
+    }
+    scratch.reset(before + 1)
+    game.step(input, mut scratch)
+    let after_tick = game.tick()
+    ValidatedEvents.from_checked(before, after_tick, scratch)?
+}
+
+priv fn validate_input_for_bundle_map(
+    input: project.ProjectTickInput
+    expected: core.ActionMapId
+) fails { HostError } {
+    if expected.digest != 0 {
+        input.validate_with_map_id(expected) catch {
+            err => fail .Project { err }
+        }
+        return
+    }
+    input.validate() catch {
+        err => fail .Project { err }
+    }
+    if input.action_map_version != expected.schema_version || input.action_map_hash != 0 {
+        fail .ActionMap {
+            detail: "unbound host rejected tick input with map identity (v${input.action_map_version}, ${std.text.fmt_hex_u64(input.action_map_hash, 16)})"
+        }
+    }
+}
+
+/// Constructs a validated `HostBundle<G, P>` enforcing matching game/mode dimensions
+/// and strict `ActionMap` identity derivation. Defaults to quiet audio startup.
+pub fn HostBundle.new<G: project.ProjectGameV2, P>(
+    move game: G
+    move presenter: P
+    move mode: PresenterMode<G, P>
+    config: HostConfig
+) -> HostBundle<G, P> fails { HostError } {
+    let meta = game.project_meta()
+    meta.validate() catch {
+        err => fail .Project { err }
+    }
+    let mode_dim = mode.dimension()
+    if meta.dimension != mode_dim {
+        fail .DimensionMismatch { expected: meta.dimension, actual: mode_dim }
+    }
+    let action_map_id = config.validated_map_id()?
+    HostBundle {
+        meta
+        game
+        presenter
+        mode
+        audio_start: config.audio_start
+        action_map: config.action_map.clone()
+        action_map_id
+        settings: config.strict_settings()
+    }
+}
+
+/// Runs the creator's optional `init_assets` hook against the read-only `HostAssetStore`,
+/// asserting that authoritative `state_hash` is unchanged before and after asset setup.
+pub fn HostBundle.init_creator_assets<G: project.ProjectGameV2, P>(
+    mut bundle: HostBundle<G, P>
+    mut store: HostAssetStore
+) fails { HostError } {
+    let before_hash = bundle.game.state_hash()
+    let tick = bundle.game.tick()
+    let init_err: Option<HostError> = .None
+    bundle.mode = match move bundle.mode {
+        .Creator2D { callbacks } => {
+            if callbacks.init_assets is .Some(init_fn) {
+                if init_fn(mut bundle.presenter, bundle.game, mut store) is .Err(err) {
+                    init_err = .Some(err.clone())
+                }
+            }
+            .Creator2D { callbacks }
+        }
+        .Creator3D { callbacks } => {
+            if callbacks.init_assets is .Some(init_fn) {
+                if init_fn(mut bundle.presenter, bundle.game, mut store) is .Err(err) {
+                    init_err = .Some(err.clone())
+                }
+            }
+            .Creator3D { callbacks }
+        }
+        .Legacy2D { callbacks } => .Legacy2D { callbacks }
+        .Legacy3D { callbacks } => .Legacy3D { callbacks }
+    }
+    if init_err is .Some(err) {
+        fail err.clone()
+    }
+    let after_hash = bundle.game.state_hash()
+    if after_hash != before_hash {
+        fail .PresenterMutation { tick, before_hash, after_hash }
+    }
+}
+
+/// Resolves a live `core.InputFrame` using the active creator presenter's aim transform
+/// (or neutral `.None` transform for legacy snapshot modes).
+pub fn HostBundle.resolve_live_input<G: project.ProjectGameV2, P>(
+    bundle: HostBundle<G, P>
+    frame: core.InputFrame
+    metrics: ViewportMetrics
+    prior_gameplay_held: u8
+) -> (project.ProjectTickInput, u8, core.ResolvedAim) {
+    match bundle.mode {
+        .Creator2D { callbacks } => {
+            let aim_fn = callbacks.aim_transform
+            let view = aim_fn(bundle.presenter, bundle.game, move metrics)
+            route_live_input_2d(frame, metrics, view, bundle.action_map_id, prior_gameplay_held)
+        }
+        .Creator3D { callbacks } => {
+            let aim_fn = callbacks.aim_transform
+            let view = aim_fn(bundle.presenter, bundle.game, move metrics)
+            route_live_input_3d(frame, metrics, view, bundle.action_map_id, prior_gameplay_held)
+        }
+        .Legacy2D { .. } => {
+            route_live_input_2d(frame, metrics, .None, bundle.action_map_id, prior_gameplay_held)
+        }
+        .Legacy3D { .. } => {
+            route_live_input_3d(frame, metrics, .None, bundle.action_map_id, prior_gameplay_held)
+        }
+    }
+}
+
+/// Presents the current immutable read view without stepping the simulation.
+/// Enforces `state_hash` immutability across presentation and fails closed if a
+/// legacy mode is wired to a snapshot-free game or wrong snapshot dimension.
+pub fn HostBundle.present_current<G: project.ProjectGameV2, P>(
+    mut bundle: HostBundle<G, P>
+    move events: ValidatedEvents
+    alpha: f32
+    metrics: ViewportMetrics
+) -> CreatorFrameOutput fails { HostError } {
+    let tick = bundle.game.tick()
+    let before_hash = bundle.game.state_hash()
+    let status = bundle.game.status()
+    let view = PresentView.from_parts(tick, before_hash, status, alpha, metrics)
+    let output: Result<CreatorFrameOutput, HostError> = .Err(.ModeMismatch { detail: "uninitialized presenter mode" })
+    bundle.mode = match move bundle.mode {
+        .Creator2D { callbacks } => {
+            let present_fn = callbacks.present
+            let frame = present_fn(mut bundle.presenter, bundle.game, move events, move view)
+            output = .Ok(.Frame2D { frame: frame.clone() })
+            .Creator2D { callbacks }
+        }
+        .Creator3D { callbacks } => {
+            let present_fn = callbacks.present
+            let frame = present_fn(mut bundle.presenter, bundle.game, move events, move view)
+            output = .Ok(.Frame3D { frame: frame.clone() })
+            .Creator3D { callbacks }
+        }
+        .Legacy2D { callbacks } => {
+            match move bundle.game.present_snapshot() {
+                .Some(.Dim2D { snapshot }) => {
+                    let present_fn = callbacks.present_snapshot
+                    let frame = present_fn(mut bundle.presenter, move snapshot, move view)
+                    output = .Ok(.Frame2D { frame: frame.clone() })
+                }
+                .Some(.Dim3D { .. }) => {
+                    output = .Err(.DimensionMismatch { expected: .Dim2D, actual: .Dim3D })
+                }
+                .None => {
+                    output = .Err(.ModeMismatch { detail: "legacy 2D presenter requires present_snapshot() == .Some(.Dim2D)" })
+                }
+            }
+            .Legacy2D { callbacks }
+        }
+        .Legacy3D { callbacks } => {
+            match move bundle.game.present_snapshot() {
+                .Some(.Dim3D { snapshot }) => {
+                    let present_fn = callbacks.present_snapshot
+                    let frame = present_fn(mut bundle.presenter, move snapshot, move view)
+                    output = .Ok(.Frame3D { frame: frame.clone() })
+                }
+                .Some(.Dim2D { .. }) => {
+                    output = .Err(.DimensionMismatch { expected: .Dim3D, actual: .Dim2D })
+                }
+                .None => {
+                    output = .Err(.ModeMismatch { detail: "legacy 3D presenter requires present_snapshot() == .Some(.Dim3D)" })
+                }
+            }
+            .Legacy3D { callbacks }
+        }
+    }
+    let after_hash = bundle.game.state_hash()
+    if after_hash != before_hash {
+        fail .PresenterMutation { tick, before_hash, after_hash }
+    }
+    output?
+}
+
+/// Zero-clone 2D creator presentation helper using a `from {}` closure parameter.
+pub fn HostBundle.present_with_2d<G: project.ProjectGameV2, P>(
+    mut bundle: HostBundle<G, P>
+    move events: ValidatedEvents
+    alpha: f32
+    metrics: ViewportMetrics
+    present_fn: (mut P, G, move ValidatedEvents, move PresentView) -> CreatorFrame2D from {}
+) -> CreatorFrame2D fails { HostError } {
+    if bundle.meta.dimension != .Dim2D {
+        fail .DimensionMismatch { expected: bundle.meta.dimension, actual: .Dim2D }
+    }
+    let tick = bundle.game.tick()
+    let before_hash = bundle.game.state_hash()
+    let status = bundle.game.status()
+    let view = PresentView.from_parts(tick, before_hash, status, alpha, metrics)
+    let frame = present_fn(mut bundle.presenter, bundle.game, move events, move view)
+    let after_hash = bundle.game.state_hash()
+    if after_hash != before_hash {
+        fail .PresenterMutation { tick, before_hash, after_hash }
+    }
+    move frame
+}
+
+/// Zero-clone 3D creator presentation helper using a `from {}` closure parameter.
+pub fn HostBundle.present_with_3d<G: project.ProjectGameV2, P>(
+    mut bundle: HostBundle<G, P>
+    move events: ValidatedEvents
+    alpha: f32
+    metrics: ViewportMetrics
+    present_fn: (mut P, G, move ValidatedEvents, move PresentView) -> CreatorFrame3D from {}
+) -> CreatorFrame3D fails { HostError } {
+    if bundle.meta.dimension != .Dim3D {
+        fail .DimensionMismatch { expected: bundle.meta.dimension, actual: .Dim3D }
+    }
+    let tick = bundle.game.tick()
+    let before_hash = bundle.game.state_hash()
+    let status = bundle.game.status()
+    let view = PresentView.from_parts(tick, before_hash, status, alpha, metrics)
+    let frame = present_fn(mut bundle.presenter, bundle.game, move events, move view)
+    let after_hash = bundle.game.state_hash()
+    if after_hash != before_hash {
+        fail .PresenterMutation { tick, before_hash, after_hash }
+    }
+    move frame
+}
+
+/// Executes one canonical validated tick, verifies immutable presentation, and fans out
+/// occurrence-tagged audio cues (suppressed automatically when `audio_router.resimulating`).
+pub fn HostBundle.step_and_present<G: project.ProjectGameV2, P>(
+    mut bundle: HostBundle<G, P>
+    input: project.ProjectTickInput
+    mut scratch: project.TypedEvents
+    alpha: f32
+    metrics: ViewportMetrics
+    mut audio_router: HostAudioRouter
+    mut audio_eng: myaku_audio.AudioEngine
+) -> (ValidatedEvents, CreatorFrameOutput) fails { HostError } {
+    validate_input_for_bundle_map(input, bundle.action_map_id)?
+    let events = step_checked(mut bundle.game, input, mut scratch)?
+    let output = bundle.present_current(move events, alpha, metrics)?
+    let _ = audio_router.dispatch_cues(mut audio_eng, output.audio_cues_view())
+    (events, output)
+}
+
+/// Restores a checkpoint and replays `catchup_inputs` under the strict resimulation guard
+/// so zero audio cues fire during restore or catch-up, restoring the prior guard flag on exit.
+/// Steps intermediate catch-up ticks authoritatively via `step_checked` and presents the final
+/// catch-up tick while `resimulating` remains active so any emitted cue is verified suppressed.
+pub fn HostBundle.restore_and_resimulate<G: project.ProjectGameV2, P>(
+    mut bundle: HostBundle<G, P>
+    cp: project.ProjectCheckpoint
+    catchup_inputs: [project.ProjectTickInput]
+    mut scratch: project.TypedEvents
+    metrics: ViewportMetrics
+    mut audio_router: HostAudioRouter
+    mut audio_eng: myaku_audio.AudioEngine
+) fails { HostError } {
+    let was_resim = audio_router.resimulating
+    audio_router.begin_resim()
+    let outcome = try {
+        project.restore_game(mut bundle.game, cp) catch {
+            err => fail HostError.Project { err }
+        }
+        let n = catchup_inputs.len()
+        let last_events = ValidatedEvents.empty(bundle.game.tick())
+        for i in 0..n {
+            let tick_input = catchup_inputs[i]
+            validate_input_for_bundle_map(tick_input, bundle.action_map_id)?
+            last_events = step_checked(mut bundle.game, tick_input, mut scratch)?
+        }
+        if n > 0 {
+            let output = HostBundle.present_current(mut bundle, move last_events, 1.0, metrics)?
+            let _ = audio_router.dispatch_cues(mut audio_eng, output.audio_cues_view())
+        }
+    }
+    audio_router.set_resimulating(was_resim)
+    match move outcome {
+        .Ok(()) => {}
+        .Err(err) => fail err
+    }
+}
+
+/// Advances one tick from `HostInputSource.RecordedTape` through the exact same
+/// step + validate + present + audio fan-out loop used for live play.
+pub fn HostBundle.step_from_tape_and_present<G: project.ProjectGameV2, P>(
+    mut bundle: HostBundle<G, P>
+    mut source: HostInputSource
+    mut scratch: project.TypedEvents
+    metrics: ViewportMetrics
+    mut audio_router: HostAudioRouter
+    mut audio_eng: myaku_audio.AudioEngine
+) -> (ValidatedEvents, CreatorFrameOutput) fails { HostError } {
+    let .Some(tick_input) = source.next_tape_input() else {
+        fail .TapeExhausted { tick: bundle.game.tick() }
+    }
+    bundle.step_and_present(
+        tick_input
+        mut scratch
+        1.0
+        metrics
+        mut audio_router
+        mut audio_eng
+    )?
+}
