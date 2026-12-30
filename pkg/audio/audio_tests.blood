@@ -17,8 +17,13 @@ struct MockAudioState {
     last_channels: u32
     last_push_samples: u64
     total_samples_pushed: u64
+    measured_samples: u64
+    nonzero_samples: u64
+    sum_sq: f64
     max_abs_sample: f32
     all_finite: bool
+    capture: bool
+    recorded: Vec<f32>
     fail_open: bool
     fail_queued: bool
     fail_push: bool
@@ -28,7 +33,7 @@ struct MockAudioState {
     freeze_queue: bool
 }
 
-priv fn MockAudioState.new() -> MockAudioState {
+fn MockAudioState.new() -> MockAudioState {
     MockAudioState {
         opened: 0
         closed: 0
@@ -42,8 +47,13 @@ priv fn MockAudioState.new() -> MockAudioState {
         last_channels: 0
         last_push_samples: 0
         total_samples_pushed: 0
+        measured_samples: 0
+        nonzero_samples: 0
+        sum_sq: 0.0
         max_abs_sample: 0.0
         all_finite: true
+        capture: false
+        recorded: []
         fail_open: false
         fail_queued: false
         fail_push: false
@@ -54,7 +64,23 @@ priv fn MockAudioState.new() -> MockAudioState {
     }
 }
 
-priv fn MockAudioState.drain_bytes(mut st: MockAudioState, bytes: u32) {
+fn MockAudioState.reset_metrics(mut st: MockAudioState) {
+    st.measured_samples = 0
+    st.nonzero_samples = 0
+    st.sum_sq = 0.0
+    st.max_abs_sample = 0.0
+    st.all_finite = true
+    st.recorded.clear()
+}
+
+fn MockAudioState.rms(st: MockAudioState) -> f64 {
+    if st.measured_samples == 0 {
+        return 0.0
+    }
+    std.f64.sqrt(st.sum_sq / st.measured_samples.to_f64())
+}
+
+fn MockAudioState.drain_bytes(mut st: MockAudioState, bytes: u32) {
     if bytes >= st.queued_bytes {
         st.queued_bytes = 0
     } else {
@@ -89,9 +115,18 @@ layer MockAudioSink(state: std.sync.Shared<std.sync.Mutex<MockAudioState>>): Aud
             }
             for i in 0..samples.len() {
                 let s = samples[i]
+                st.measured_samples += 1
+                if st.capture {
+                    st.recorded.push(s)
+                }
                 if !std.f32.is_finite(s) {
                     st.all_finite = false
                 } else {
+                    if s != 0.0 {
+                        st.nonzero_samples += 1
+                    }
+                    let d = s.to_f64()
+                    st.sum_sq += d * d
                     let a = std.f32.abs(s)
                     if a > st.max_abs_sample {
                         st.max_abs_sample = a
@@ -544,4 +579,271 @@ test "silence drops the startup chime so later pushes hold only new sounds" {
     }
     assert run_res is .Ok(_)
     std.sync.Shared.release_mutex(move state)
+}
+
+test "AudioEngine start_quiet pumps exact silence with zero voices and zero chime" {
+    let state = std.sync.Shared.new_mutex(MockAudioState.new())
+    std.sync.Shared.with_mutex(state) { mut st => st.capture = true }
+    let eng = AudioEngine.new(48_000)
+
+    let run_res = provide { MockAudioSink(state) } {
+        try {
+            eng.start_quiet()?
+            assert eng.stream is .Some(_)
+            assert eng.active_voice_count() == 0
+            assert eng.voices_triggered == 0
+            assert eng.total_frames_pushed == (DEFAULT_TARGET_QUEUED_BLOCKS * BLOCK_FRAMES).to_u64()
+
+            std.sync.Shared.with_mutex(state) { mut st =>
+                assert st.opened == 1
+                assert st.resumed == 1
+                assert st.pushes == DEFAULT_TARGET_QUEUED_BLOCKS.to_u64()
+                assert st.queued_bytes == eng.target_queued_bytes()
+                assert st.all_finite
+                assert st.max_abs_sample == 0.0
+                assert st.rms() == 0.0
+                assert st.nonzero_samples == 0
+                assert st.recorded.len() == DEFAULT_TARGET_QUEUED_BLOCKS.to_u64() * BLOCK_SAMPLES
+                for s in st.recorded { assert s == 0.0 }
+                st.drain_bytes(BLOCK_BYTES * 2)
+            }
+            assert eng.pump()? == 2
+            std.sync.Shared.with_mutex(state) { mut st =>
+                assert st.max_abs_sample == 0.0
+                assert st.rms() == 0.0
+                assert st.nonzero_samples == 0
+            }
+
+            // Explicit start_with(.Quiet) stays strictly silent; start_with(.Chime) emits the chime.
+            std.sync.Shared.with_mutex(state) { mut st => st.reset_metrics() }
+            eng.start_with(.Quiet)?
+            assert eng.active_voice_count() == 0
+            std.sync.Shared.with_mutex(state) { mut st =>
+                assert st.max_abs_sample == 0.0 && st.rms() == 0.0 && st.nonzero_samples == 0
+                st.reset_metrics()
+            }
+            eng.start_with(.Chime)?
+            assert eng.active_voice_count() == 1
+            std.sync.Shared.with_mutex(state) { mut st =>
+                assert st.all_finite && st.max_abs_sample > 0.01 && st.rms() > 0.001
+            }
+
+            eng.stop()
+            assert eng.stream is .None
+            assert eng.active_voice_count() == 0
+        }
+    }
+
+    let final_st = std.sync.Shared.try_unwrap_mutex(move state)
+    match final_st {
+        .Ok(st) => {
+            assert run_res is .Ok(())
+            assert st.opened == 3 && st.closed == 3
+            assert st.resumed == 3
+            assert st.queued_bytes == 0
+            assert eng.last_stop_error is .None
+        }
+        .Err(s) => {
+            std.sync.Shared.release_mutex(move s)
+            assert false
+        }
+    }
+}
+
+test "AudioEngine start_quiet cleans up all start failure modes and retries cleanly" {
+    let state = std.sync.Shared.new_mutex(MockAudioState.new())
+    let eng = AudioEngine.new(48_000)
+
+    provide { MockAudioSink(state) } {
+        std.sync.Shared.with_mutex(state) { mut st => st.fail_open = true }
+        assert (try { eng.start_quiet()? }) is .Err(.OpenFailed)
+        assert eng.stream is .None && eng.active_voice_count() == 0
+
+        std.sync.Shared.with_mutex(state) { mut st =>
+            st.fail_open = false
+            st.fail_push = true
+        }
+        assert (try { eng.start_quiet()? }) is .Err(.WriteFailed)
+        assert eng.stream is .None && eng.active_voice_count() == 0
+
+        std.sync.Shared.with_mutex(state) { mut st =>
+            st.fail_push = false
+            st.fail_queued = true
+        }
+        assert (try { eng.start_quiet()? }) is .Err(.DeviceControlFailed)
+        assert eng.stream is .None && eng.active_voice_count() == 0
+
+        std.sync.Shared.with_mutex(state) { mut st =>
+            st.fail_queued = false
+            st.fail_resume = true
+        }
+        assert (try { eng.start_quiet()? }) is .Err(.DeviceControlFailed)
+        assert eng.stream is .None && eng.active_voice_count() == 0
+
+        std.sync.Shared.with_mutex(state) { mut st =>
+            st.fail_resume = false
+            st.reset_metrics()
+        }
+        assert (try { eng.start_quiet()? }) is .Ok(())
+        assert eng.stream is .Some(_) && eng.active_voice_count() == 0
+        std.sync.Shared.with_mutex(state) { mut st =>
+            assert st.max_abs_sample == 0.0 && st.rms() == 0.0 && st.nonzero_samples == 0
+        }
+
+        // Calling start_quiet() while already open cleanly replaces the stream without voices.
+        assert (try { eng.start_quiet()? }) is .Ok(())
+        assert eng.stream is .Some(_) && eng.active_voice_count() == 0
+        eng.stop()
+        assert eng.stream is .None && eng.last_stop_error is .None
+    }
+
+    let final_st = std.sync.Shared.try_unwrap_mutex(move state)
+    match final_st {
+        .Ok(st) => {
+            // Failures #2-#4 (3) + retry (1) + restart (1) = 5 opened/closed.
+            assert st.opened == 5 && st.closed == 5
+        }
+        .Err(s) => {
+            std.sync.Shared.release_mutex(move s)
+            assert false
+        }
+    }
+}
+
+priv fn capture_quiet_cue_pcm(ids: [core.EventOccurrenceId], muted: bool) -> (Vec<f32>, u64, u64, f32, f64) fails { AudioError } {
+    let state = std.sync.Shared.new_mutex(MockAudioState.new())
+    std.sync.Shared.with_mutex(state) { mut st => st.capture = true }
+    let eng = AudioEngine.new(48_000)
+    eng.muted = muted
+    let triggered: u64 = 0
+    let active: u64 = 0
+    let run_res = provide { MockAudioSink(state) } {
+        try {
+            eng.start_quiet()?
+            for id in ids {
+                let key = OccurrenceKey { session_id: 1, producer: .Gameplay, id }
+                if eng.trigger_clip_event(key, 1, 0.8, 0.0, .Sfx) != 0 {
+                    triggered += 1
+                }
+            }
+            active = eng.active_voice_count()
+            std.sync.Shared.with_mutex(state) { mut st =>
+                st.reset_metrics()
+                st.drain_bytes(BLOCK_BYTES * DEFAULT_TARGET_QUEUED_BLOCKS)
+            }
+            let pushed = eng.pump()?
+            assert pushed == DEFAULT_TARGET_QUEUED_BLOCKS
+            eng.stop()
+        }
+    }
+    let final_st = std.sync.Shared.try_unwrap_mutex(move state)
+    match final_st {
+        .Ok(st) => {
+            run_res?
+            let rms = st.rms()
+            let peak = st.max_abs_sample
+            assert st.all_finite
+            (move st.recorded, triggered, active, peak, rms)
+        }
+        .Err(s) => {
+            std.sync.Shared.release_mutex(move s)
+            assert false
+            ([], 0, 0, 0.0, 0.0)
+        }
+    }
+}
+
+test "quiet startup fires one cue onset per occurrence and mutes to exact silence" {
+    let occ_a = core.EventOccurrenceId { tick: 12, seq: 0 }
+    let occ_b = core.EventOccurrenceId { tick: 12, seq: 1 }
+
+    let (pcm_once, trig_once, act_once, peak_once, rms_once) = capture_quiet_cue_pcm([occ_a], false)?
+    let (pcm_dup, trig_dup, act_dup, peak_dup, rms_dup) = capture_quiet_cue_pcm([occ_a, occ_a], false)?
+    let (pcm_two, trig_two, act_two, _, _) = capture_quiet_cue_pcm([occ_a, occ_b], false)?
+    let (pcm_muted, _, _, peak_muted, rms_muted) = capture_quiet_cue_pcm([occ_a], true)?
+
+    assert trig_once == 1 && act_once == 1
+    assert trig_dup == 1 && act_dup == 1
+    assert peak_once > 0.01 && rms_once > 0.001
+    assert peak_dup == peak_once && rms_dup == rms_once
+    assert pcm_dup == pcm_once
+
+    assert trig_two == 2 && act_two == 2
+    assert pcm_two != pcm_once
+
+    assert peak_muted == 0.0 && rms_muted == 0.0
+    for s in pcm_muted { assert s == 0.0 }
+}
+
+test "silent restore and resimulation emit zero audio energy and zero pre-restore tails" {
+    let state = std.sync.Shared.new_mutex(MockAudioState.new())
+    let eng = AudioEngine.new(48_000)
+    let cue_id = core.EventOccurrenceId { tick: 120, seq: 0 }
+    let key = OccurrenceKey { session_id: 1, producer: .Gameplay, id: cue_id }
+
+    let run_res = provide { MockAudioSink(state) } {
+        try {
+            eng.start_quiet()?
+            assert eng.active_voice_count() == 0
+            std.sync.Shared.with_mutex(state) { mut st =>
+                assert st.max_abs_sample == 0.0 && st.rms() == 0.0
+            }
+
+            // Fire a scripted cue and start a second voice so a stolen/cancelled fade tail exists.
+            let seq1 = eng.trigger_clip_event(key, 1, 0.85, 0.0, .Sfx)
+            assert seq1 != 0
+            std.sync.Shared.with_mutex(state) { mut st =>
+                st.reset_metrics()
+                st.drain_bytes(BLOCK_BYTES * DEFAULT_TARGET_QUEUED_BLOCKS)
+            }
+            assert eng.pump()? == DEFAULT_TARGET_QUEUED_BLOCKS
+            eng.fade_out_voice_by_seq(seq1)
+            std.sync.Shared.with_mutex(state) { mut st =>
+                assert st.max_abs_sample > 0.01 && st.rms() > 0.001
+            }
+
+            // Simulate checkpoint restore + resimulation ticks with no forwarded audio events.
+            eng.silence()?
+            assert eng.active_voice_count() == 0
+            std.sync.Shared.with_mutex(state) { mut st =>
+                assert st.queued_bytes == 0
+                st.reset_metrics()
+            }
+            for _ in 0..8 {
+                let pushed = eng.pump()?
+                assert pushed == DEFAULT_TARGET_QUEUED_BLOCKS
+                std.sync.Shared.with_mutex(state) { mut st =>
+                    assert st.max_abs_sample == 0.0
+                    assert st.rms() == 0.0
+                    assert st.nonzero_samples == 0
+                    st.drain_bytes(BLOCK_BYTES * DEFAULT_TARGET_QUEUED_BLOCKS)
+                }
+            }
+
+            // Resume live playback: replay (120, 0) twice -> exactly 1 onset, no leaked tails.
+            let triggered_before = eng.voices_triggered
+            let seq_after = eng.trigger_clip_event(key, 1, 0.85, 0.0, .Sfx)
+            let seq_after_dup = eng.trigger_clip_event(key, 1, 0.85, 0.0, .Sfx)
+            assert seq_after != 0 && seq_after_dup == 0
+            assert eng.voices_triggered == triggered_before + 1
+            assert eng.active_voice_count() == 1
+            assert eng.pump()? == DEFAULT_TARGET_QUEUED_BLOCKS
+            std.sync.Shared.with_mutex(state) { mut st =>
+                assert st.all_finite && st.max_abs_sample > 0.01 && st.rms() > 0.001
+            }
+            eng.stop()
+        }
+    }
+
+    let final_st = std.sync.Shared.try_unwrap_mutex(move state)
+    match final_st {
+        .Ok(st) => {
+            assert run_res is .Ok(())
+            assert st.opened == 1 && st.closed == 1
+        }
+        .Err(s) => {
+            std.sync.Shared.release_mutex(move s)
+            assert false
+        }
+    }
 }
