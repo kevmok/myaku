@@ -302,7 +302,7 @@ def validate_shipping_asset_path(p):
     }
     if parts[0] in banned_top:
         raise SystemExit(f"forbidden non-shipping asset root in manifest: {p}")
-    if parts[-1] in {"package.lock", "myaku.lock", "blood-lint.json"}:
+    if parts[-1] in {"package.lock", "myaku.lock", "blood-lint.json", "myaku.toolchain.json", "sdk-manifest.json", "sdk.lock"}:
         raise SystemExit(f"forbidden project metadata file in manifest: {p}")
     for part in parts:
         if part.startswith(".") or part in {"showcase", "fixture", "fixtures"}:

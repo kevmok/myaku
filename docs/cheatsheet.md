@@ -54,6 +54,9 @@ myaku mcp --print-client-config vscode --allow-writes
   - Shipping builds (`myaku-player` and `tools/package_release.sh --project`) strictly exclude `author`, `inspector`, `draw_diag`, `audio_cook`, `lab`, `observe`, `plugin`, `codemode`, `myaku_mcp`, `studio`, and `lua`.
   - Generated starters implement `project.ProjectGame` + `project_cli.run_project_cli` at the shipping root (`.`) and keep dev-only flags (`--dump-snapshots`, `--emit-reload-checkpoint`, `--verify-reload-checkpoint`) in a separate `dev/` member. For `myaku dev --reload-build`, target `dev` (`blood build --frozen dev -o .myaku/bin/runner`).
   - Migrating a `v0.3.8` starter or `author.*` tool code? See [Migrating a v0.3.8 starter to v0.3.9](playable-kits.md#migrating-a-v038-starter-to-v039) and the `author` → `content`/`procgen`/`project` symbol table.
+- **Content-Addressed Immutable SDKs & `myaku.toolchain.json` Pins (`v0.3.12`):**
+  - `install.sh` installs each release's verified shipping SDK side-by-side into `$MYAKU_HOME/sdks/<version>-<digest12>/` and atomically updates `$MYAKU_HOME/sdks/current.json` without deleting or mutating prior SDK versions.
+  - Installed `myaku new <name> --template <kit|2d|3d>` (or `--sdk DIR`) verifies the SDK and writes `myaku.toolchain.json` + `package.lock` (zero copied `engine/pkg/` tree). `myaku play`, MCP `project.run`/`project.apply`, and `myaku studio` share one pin resolver: `myaku.toolchain.json` always outranks `current.json` / installed latest, verifies the SDK outside the writable stage, materializes only the allowlisted closure into a fresh private stage, and fails closed on corruption, missing notices, or symlinks. Existing vendored v1 projects (`engine/pkg/` + `workspace.blood`) remain readable as pinned inputs.
 
 ---
 

@@ -24,6 +24,7 @@ FORBIDDEN_ENGINE_PKGS = {
     "pkg/myaku_mcp",
     "pkg/observe",
     "pkg/plugin",
+    "pkg/project_build",
     "pkg/studio",
 }
 
@@ -161,6 +162,9 @@ def stage_workspace(
         raw = match.group(1)
         if raw.startswith("engine/pkg/"):
             return f'.Path {{ path: "../pkg/{raw[len("engine/pkg/"):]}" }}'
+        if raw.startswith("pkg/") and ".." not in pathlib.PurePosixPath(raw).parts:
+            if (ws_root / raw).is_dir():
+                return f'.Path {{ path: "../{raw}" }}'
         cand = (proj_dir / raw).resolve()
         try:
             rel_to_root = cand.relative_to(ws_root).as_posix()

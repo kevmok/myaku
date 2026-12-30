@@ -26,7 +26,7 @@ legacy_install() {
 INSTALL_DIR="${MYAKU_HOME-$HOME/.myaku}"
 [ -n "$INSTALL_DIR" ] && [ ! "$INSTALL_DIR" -ef / ] || die "MYAKU_HOME must not be empty or /"
 if ! real_file "$INSTALL_DIR/.myaku-install" && ! legacy_install; then
-  for sub in starter skills sdk; do
+  for sub in starter skills sdk sdks; do
     if [ -e "$INSTALL_DIR/$sub" ] || [ -L "$INSTALL_DIR/$sub" ]; then
       die "refusing to replace $INSTALL_DIR/$sub outside an existing Myaku installation"
     fi
@@ -90,17 +90,93 @@ VER_OUT=$("$STAGING/bin/myaku" --version) || die "staged myaku --version failed"
 # Release tags include a leading v, while the CLI prints the bare version.
 [ "$VER_OUT" = "myaku ${VERSION#v}" ] || die "unexpected myaku --version output: $VER_OUT"
 
+read_manifest_field() {
+  awk -v key="\"$2\"" '
+    {
+      pos = index($0, key)
+      if (pos > 0) {
+        s = substr($0, pos + length(key))
+        if (s ~ /^[[:space:]]*:[[:space:]]*"/) {
+          sub(/^[[:space:]]*:[[:space:]]*"/, "", s)
+          sub(/".*$/, "", s)
+          print s
+          exit
+        }
+      }
+    }
+  ' "$1"
+}
+
+validate_sdk_slot_fields() {
+  _manifest="$1"
+  real_file "$_manifest" || die "missing SDK manifest $_manifest"
+  _ver=$(read_manifest_field "$_manifest" "engine_version")
+  _dig=$(read_manifest_field "$_manifest" "sdk_digest")
+  case "$_ver" in
+    ""|*[^0-9A-Za-z._+-]*|.*|*..*) die "invalid engine_version '$_ver' in $_manifest" ;;
+  esac
+  case "$_dig" in
+    *[!0-9a-f]*) die "invalid sdk_digest in $_manifest" ;;
+  esac
+  [ "${#_dig}" -eq 64 ] || die "sdk_digest must be 64 lowercase hex characters in $_manifest"
+  printf '%s %s\n' "$_ver" "$_dig"
+}
+
+SDK_SLOT=""
+SDK_VER=""
+SDK_DIGEST=""
+if [ -d "$STAGING/sdk" ]; then
+  [ ! -L "$STAGING/sdk" ] || die "unexpected symlink in staged sdk"
+  set -- $(validate_sdk_slot_fields "$STAGING/sdk/sdk-manifest.json")
+  SDK_VER="$1"
+  SDK_DIGEST="$2"
+  SDK_PREFIX=$(printf '%s' "$SDK_DIGEST" | cut -c1-12)
+  SDK_SLOT="${SDK_VER}-${SDK_PREFIX}"
+  if [ -L "$INSTALL_DIR/sdks" ] || { [ -e "$INSTALL_DIR/sdks" ] && [ ! -d "$INSTALL_DIR/sdks" ]; }; then
+    die "refusing to use non-directory or symlink $INSTALL_DIR/sdks"
+  fi
+  if [ -L "$INSTALL_DIR/sdks/$SDK_SLOT" ]; then
+    die "existing immutable SDK slot $INSTALL_DIR/sdks/$SDK_SLOT is a symlink"
+  fi
+  if [ -e "$INSTALL_DIR/sdks/$SDK_SLOT" ]; then
+    [ -d "$INSTALL_DIR/sdks/$SDK_SLOT" ] || die "existing immutable SDK slot $INSTALL_DIR/sdks/$SDK_SLOT is not a directory"
+    set -- $(validate_sdk_slot_fields "$INSTALL_DIR/sdks/$SDK_SLOT/sdk-manifest.json")
+    [ "$1" = "$SDK_VER" ] && [ "$2" = "$SDK_DIGEST" ] || die "existing immutable SDK slot $INSTALL_DIR/sdks/$SDK_SLOT failed manifest verification; refusing to overwrite"
+  fi
+  if [ -L "$INSTALL_DIR/sdks/current.json" ]; then
+    die "existing $INSTALL_DIR/sdks/current.json is a symlink"
+  fi
+fi
+
 mkdir -p "$INSTALL_DIR/bin"
 for file in "$STAGING/bin"/*; do
   mv -f "$file" "$INSTALL_DIR/bin/"
 done
 
-for sub in starter skills sdk; do
+for sub in starter skills; do
   if [ -d "$STAGING/$sub" ]; then
     rm -rf "${INSTALL_DIR:?}/$sub"
     mv "$STAGING/$sub" "$INSTALL_DIR/$sub"
   fi
 done
+if [ -n "$SDK_SLOT" ]; then
+  mkdir -p "$INSTALL_DIR/sdks"
+  if [ -d "$INSTALL_DIR/sdks/$SDK_SLOT" ]; then
+    rm -rf "$STAGING/sdk"
+  else
+    mv "$STAGING/sdk" "$INSTALL_DIR/sdks/$SDK_SLOT"
+  fi
+  CUR_TMP=$(mktemp "$INSTALL_DIR/sdks/.current.XXXXXX")
+  cat > "$CUR_TMP" <<CURJSON
+{
+  "schema_version": 1,
+  "sdk_version": "$SDK_VER",
+  "sdk_digest": "$SDK_DIGEST",
+  "slot": "$SDK_SLOT"
+}
+CURJSON
+  mv -f "$CUR_TMP" "$INSTALL_DIR/sdks/current.json"
+fi
 for doc in LICENSE THIRD_PARTY_NOTICES.md README.txt; do
   if [ -f "$STAGING/$doc" ]; then
     mv "$STAGING/$doc" "$INSTALL_DIR/$doc"

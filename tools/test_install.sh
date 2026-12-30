@@ -9,7 +9,27 @@ export MYAKU_HOME="$HOME/.local"
 mkdir -p "$tmp/myaku/bin" "$tmp/myaku/starter" "$tmp/myaku/skills" "$tmp/myaku/sdk"
 printf 'stub SDL3\n' > "$tmp/myaku/bin/libSDL3.0.dylib"
 
+DIGEST_123="1111111111111111111111111111111111111111111111111111111111111111"
+DIGEST_124="2222222222222222222222222222222222222222222222222222222222222222"
+SLOT_123="1.2.3-111111111111"
+SLOT_124="1.2.4-222222222222"
+
 fail() { echo "test_install: $*" >&2; exit 1; }
+
+write_sdk_manifest() {
+  ver="$1"
+  dig="$2"
+  marker="$3"
+  cat > "$tmp/myaku/sdk/sdk-manifest.json" <<EOF
+{
+  "schema_version": 1,
+  "engine_version": "$ver",
+  "sdk_id": "myaku-sdk-$ver-macos-arm64",
+  "sdk_digest": "$dig"
+}
+EOF
+  printf '%s\n' "$marker" > "$tmp/myaku/sdk/data"
+}
 
 make_archive() (
   cd "$tmp"
@@ -36,6 +56,7 @@ expect_failure() {
 expect_failure '' 'MYAKU_HOME must not be empty or /'
 expect_failure / 'MYAKU_HOME must not be empty or /'
 
+write_sdk_manifest "1.2.3" "$DIGEST_123" "sdk-123-immutable"
 make_archive <<'STUB'
 #!/bin/sh
 [ "$1" = --version ] || exit 1
@@ -54,6 +75,9 @@ for attempt in 1 2; do
   [ "$(cat "$MYAKU_HOME/bin/uv")" = 'unrelated binary' ] || fail "lost bin/uv"
   [ "$(cat "$MYAKU_HOME/.staging/data")" = 'unrelated data' ] || fail "lost .staging"
   [ ! -e "$HOME/.zshrc" ] || fail "MYAKU_NO_PATH changed shell configuration"
+  [ -d "$MYAKU_HOME/sdks/$SLOT_123" ] || fail "missing immutable SDK slot $SLOT_123"
+  [ "$(cat "$MYAKU_HOME/sdks/$SLOT_123/data")" = 'sdk-123-immutable' ] || fail "corrupted SDK slot $SLOT_123"
+  grep -Fq "\"slot\": \"$SLOT_123\"" "$MYAKU_HOME/sdks/current.json" || fail "current.json did not point to $SLOT_123"
 done
 
 # Both a legacy install and a marked install missing its CLI can be upgraded.
@@ -64,7 +88,7 @@ rm "$MYAKU_HOME/bin/myaku"
 sh install.sh > "$tmp/log"
 [ -x "$MYAKU_HOME/bin/myaku" ] || fail "marked install did not restore the CLI"
 
-for sub in starter skills sdk; do
+for sub in starter skills sdk sdks; do
   prefix="$tmp/foreign-$sub"
   mkdir -p "$prefix/$sub"
   echo 'keep me' > "$prefix/$sub/data"
@@ -89,13 +113,14 @@ ln -s "$MYAKU_HOME/bin/libSDL3.0.dylib" "$prefix/bin/libSDL3.0.dylib"
 expect_failure "$prefix" "refusing to replace $prefix/skills"
 
 # Neither an unsuccessful version probe nor a mismatched version may publish any files.
-for sub in starter skills sdk; do
+for sub in starter skills; do
   echo 'working' > "$MYAKU_HOME/$sub/data"
   echo 'replacement' > "$tmp/myaku/$sub/data"
 done
 cp -R "$MYAKU_HOME" "$tmp/working"
 echo 'replacement SDL3' > "$tmp/myaku/bin/libSDL3.0.dylib"
 MYAKU_VERSION=v1.2.4
+write_sdk_manifest "1.2.4" "$DIGEST_124" "sdk-124-immutable"
 expect_failed_upgrade() {
   expect_failure "$MYAKU_HOME" "$1"
   diff -r "$tmp/working" "$MYAKU_HOME"
@@ -123,4 +148,25 @@ echo 'other 1.2.3'
 STUB
 expect_failure "$tmp/invalid" 'unexpected myaku --version output'
 [ ! -e "$tmp/invalid/.myaku-install" ] || fail "marked an invalid install"
-echo '[install] PASS: shared prefix, upgrades, foreign directories, unsafe paths and version checks'
+
+# Successful upgrade to v1.2.4 installs side-by-side WITHOUT deleting or mutating v1.2.3!
+cp -R "$MYAKU_HOME/sdks/$SLOT_123" "$tmp/slot123-before"
+make_archive <<'STUB'
+#!/bin/sh
+[ "$1" = --version ] || exit 1
+echo 'myaku 1.2.4'
+STUB
+sh install.sh > "$tmp/log"
+grep -q '^Installed myaku 1\.2\.4 ' "$tmp/log" || fail "side-by-side upgrade failed"
+diff -r "$tmp/slot123-before" "$MYAKU_HOME/sdks/$SLOT_123"
+[ -d "$MYAKU_HOME/sdks/$SLOT_124" ] || fail "missing new immutable SDK slot $SLOT_124"
+[ "$(cat "$MYAKU_HOME/sdks/$SLOT_124/data")" = 'sdk-124-immutable' ] || fail "corrupted SDK slot $SLOT_124"
+grep -Fq "\"slot\": \"$SLOT_124\"" "$MYAKU_HOME/sdks/current.json" || fail "current.json did not advance to $SLOT_124"
+
+# Tampered existing immutable slot fails closed on re-install (never silently overwritten).
+cp "$MYAKU_HOME/sdks/$SLOT_124/sdk-manifest.json" "$tmp/orig-124-manifest.json"
+printf '{"schema_version":1,"engine_version":"1.2.4","sdk_digest":"%s"}\n' "$DIGEST_123" > "$MYAKU_HOME/sdks/$SLOT_124/sdk-manifest.json"
+expect_failure "$MYAKU_HOME" 'failed manifest verification; refusing to overwrite'
+cp "$tmp/orig-124-manifest.json" "$MYAKU_HOME/sdks/$SLOT_124/sdk-manifest.json"
+
+echo '[install] PASS: shared prefix, side-by-side immutable SDKs, upgrades, tamper refusal, foreign directories, unsafe paths and version checks'

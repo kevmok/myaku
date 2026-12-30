@@ -75,21 +75,24 @@ correspond to **Space**, **E** and **Shift** by default.
 - `schemas/` and `.vscode/settings.json` provide editor completion.
   `myaku schema all` refreshes the full schema set. Use `--out DIR` for
   a separate copy.
-- `package.blood` lives at the project root alongside `workspace.blood` (with
-  `"."` and `"dev"` as workspace members) and `src/main.blood`. `src/main.blood`
-  implements `project.ProjectGame` over the pure shipping simulation in
-  `engine/pkg/`, exposes an editable `apply_custom_rules` hook (plus custom
-  presentation entity/light/trail/FX lists), and delegates `main()` to
-  `project_cli.run_project_cli` (zero `author` dependency in the shipping root).
-  Run `blood run .` with Blood 0.0.26 from the game directory to test shipping
-  rules directly (`--project-meta`, `--list-scenarios`, `--scenario NAME`,
-  `--scenario-file PATH`, `--json`).
-- `dev/package.blood` and `dev/main.blood` form the separate development runner
-  member for dev-only tooling flags (`--dump-snapshots PATH`,
-  `--emit-reload-checkpoint PATH`, `--verify-reload-checkpoint PATH`). For live
-  reload builds with `myaku dev`, build the `dev` member rather than `.`:
-  `blood build --frozen dev -o .myaku/bin/runner`. `dev/` is never included in
-  standalone shipping bundles.
+- `package.blood` lives at the project root alongside `src/main.blood` and
+  `package.lock`. Projects scaffolded from an installed Myaku bundle (or with
+  `--sdk DIR`) write `myaku.toolchain.json` pinning an immutable, digest-verified
+  SDK under `$MYAKU_HOME/sdks/<version>-<digest12>/` (with no copied `engine/pkg/`
+  tree and no `dev/` member); `myaku play --headless`, MCP `project.run`/
+  `project.apply`, and `myaku studio` resolve that pin before installed latest
+  and materialize only the allowlisted runtime+host closure into a private stage.
+  Projects scaffolded from a source checkout (`--engine-path <checkout>`) and
+  preserved v1 vendored projects (`engine/pkg/` + `workspace.blood` without
+  `myaku.toolchain.json`) remain supported as pinned legacy inputs: `src/main.blood`
+  implements `project.ProjectGame` over the pure shipping simulation, exposes an
+  editable `apply_custom_rules` hook (plus custom presentation entity/light/trail/FX
+  lists), and delegates `main()` to `project_cli.run_project_cli` (zero `author`
+  dependency in the shipping root). Checkout vendored starters also include a
+  separate `dev/` workspace member for dev-only tooling flags (`--dump-snapshots`,
+  `--emit-reload-checkpoint`, `--verify-reload-checkpoint`); for `myaku dev
+  --reload-build`, target `dev` (`blood build --frozen dev -o .myaku/bin/runner`).
+  `dev/` is never included in standalone shipping bundles.
 
 ## Record and check a route
 

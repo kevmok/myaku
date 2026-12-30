@@ -71,7 +71,7 @@ cd lantern
 myaku studio
 ```
 
-> Note: Running `myaku play lantern` (compiled live window) requires running from a Myaku source checkout until `v0.3.13`; from an installed bundle outside a checkout, it returns `installed_host_unavailable` (use `myaku play lantern --headless` or `blood run .` inside `lantern`).
+> Note: Installed bundles store each release's verified shipping SDK side-by-side under `~/.myaku/sdks/<version>-<digest12>/` and pin new projects via `myaku.toolchain.json` (no copied `engine/pkg/` tree; legacy vendored projects remain readable). Running `myaku play lantern` (compiled live window) requires running from a Myaku source checkout until `v0.3.13`; from an installed bundle outside a checkout, it returns `installed_host_unavailable` (use `myaku play lantern --headless` or `blood run .` inside a checkout-vendored project).
 
 In Lantern Crypt, walk north and then east, pick up the lantern with **E**
 and brave the embers. **Space** swings your sword and **Shift** dashes.
