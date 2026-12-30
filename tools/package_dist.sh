@@ -417,6 +417,7 @@ PYEOF
             env -u MYAKU_SDK_DIR MYAKU_HOME="$test_home" "$cli" new "min_$tmpl" --template "$tmpl"
             test -f "min_$tmpl/myaku.toolchain.json"
             test -f "min_$tmpl/package.lock"
+            test -s "min_$tmpl/assets.manifest.json"
             if grep -Fq "../myaku" "min_$tmpl/package.blood"; then die "min_$tmpl/package.blood leaked ../myaku"; fi
             grep -Fq "myaku sdk run" "min_$tmpl/AGENTS.md" || die "min_$tmpl/AGENTS.md missing pinned instructions"
             env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
@@ -426,17 +427,59 @@ PYEOF
             verify_installed_live "min_$tmpl"
         done
 
-        env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
-            MYAKU_HOME="$test_home" "$cli" package min_2d --out "$scratch/min-release" --verify
-        # Opus M10: cold BLOOD_PKG_CACHE on a pinned kit fails closed offline with actionable `myaku sdk fetch` hint.
-        set +e
-        env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
-            HOME="$cold_home" BLOOD_PKG_CACHE="$cold_pkg_cache" MYAKU_HOME="$test_home" \
-            "$cli" play toy2d --headless --json > "$scratch/cold-cache-toy2d.log" 2>&1
-        cold_rc=$?
-        set -e
-        test "$cold_rc" -ne 0
+        # A declared asset can sort ahead of smoke without being a runnable checkpoint.
+        cp min_2d/scenarios/{smoke,boss}.json
+        python3 - min_2d/assets.manifest.json <<'PYEOF'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+graph = json.loads(path.read_text())
+graph["entries"].append({"path": "scenarios/boss.json", "kind": "scenario", "required": True})
+graph["entries"].sort(key=lambda e: e["path"])
+path.write_text(json.dumps(graph))
+PYEOF
+        for game in min_2d toy2d; do
+            env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
+                MYAKU_HOME="$test_home" "$cli" package "$game" --out "$scratch/$game-release" --verify --json > "$scratch/$game-package.json"
+            python3 - "$scratch/$game-package.json" <<'PYEOF'
+import json, sys
+receipt = json.load(open(sys.argv[1]))
+assert receipt["verified"] and receipt["scenario"] == "play", receipt
+PYEOF
+        done
+
+        # Empty HOME cannot resolve a workspace pin via the user's default toolchain.
+        compiler_version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["compiler_version"])' "$installed_sdk_dir/sdk-manifest.json")
+        cold_path="$HOME/.blood/toolchains/v$compiler_version:$PATH"
+        cold_cli() {
+            env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
+                HOME="$cold_home" PATH="$cold_path" BLOOD_TOOLCHAIN=local BLOOD_PKG_CACHE="$cold_pkg_cache" MYAKU_HOME="$test_home" "$cli" "$@"
+        }
+        if cold_cli play toy2d --headless --json > "$scratch/cold-cache-toy2d.log" 2>&1; then
+            die "pinned play succeeded with an empty package cache"
+        fi
         grep -Fq "myaku sdk fetch" "$scratch/cold-cache-toy2d.log"
+
+        # Seed only the local Git mirror, leaving all extracted packages absent.
+        # A cache restored without Git metadata can still exercise fetch from its verified packages.
+        warm_cache=${BLOOD_PKG_CACHE:-$HOME/.cache/blood/v1/pkgs}
+        if [[ -d "$warm_cache/git" ]]; then
+            mkdir -p "$cold_pkg_cache/git"
+            cp -R "$warm_cache/git/." "$cold_pkg_cache/git/"
+        else
+            cp -R "$warm_cache/." "$cold_pkg_cache/"
+        fi
+        cold_cli sdk fetch toy2d > "$scratch/cold-fetch.log"
+        grep -Fq "sdk fetch ok" "$scratch/cold-fetch.log"
+        # Offline play can extract from a mirror itself. Remove it before checking recovery.
+        if [[ -d "$cold_pkg_cache/git" ]]; then mv "$cold_pkg_cache/git" "$scratch/fetch-mirror"; fi
+        python3 - "$installed_sdk_dir/sdk.lock" "$cold_pkg_cache" <<'PYEOF'
+import pathlib, re, sys
+lock, cache = map(pathlib.Path, sys.argv[1:])
+hashes = re.findall(r'hash:\s*"blake3:([0-9a-f]{64})"', lock.read_text())
+assert hashes and all((cache / digest / "package.blood").is_file() for digest in hashes), "incomplete SDK fetch"
+PYEOF
+        cold_cli play toy2d --headless --json > "$scratch/cold-recovered.json"
+        cmp "$scratch/toy2d-cli.json" "$scratch/cold-recovered.json"
 
         # Astra M6 / Opus M9: pinned kit --capture works via private non-shipping dev runner.
         env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
@@ -452,18 +495,18 @@ PYEOF
         env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u MYAKU_HOME -u BLOOD_DB \
             HOME="$cold_home" "$portable_cli" new toy2d --template toy2d --out "$scratch/games/portable_toy"
         env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u MYAKU_HOME -u BLOOD_DB \
-            HOME="$cold_home" BLOOD_PKG_CACHE="${BLOOD_PKG_CACHE:-$HOME/.cache/blood/v1/pkgs}" \
+            HOME="$cold_home" PATH="$cold_path" BLOOD_TOOLCHAIN=local BLOOD_PKG_CACHE="$warm_cache" \
             "$portable_cli" play "$scratch/games/portable_toy" --headless --json > "$scratch/portable-toy.json"
         cmp "$scratch/toy2d-cli.json" "$scratch/portable-toy.json"
         (cd "$scratch/games/portable_toy" && env -u MYAKU_HOME -u MYAKU_SDK_DIR HOME="$cold_home" \
             "$portable_cli" studio --hidden --auto-exit-frames 3 --screenshot-out "$scratch/portable-toy.png")
         test -s "$scratch/portable-toy.png"
 
-        # Wave 5 Final: two side-by-side immutable SDKs (0.3.11-prev + current), older pin outranks newer default,
+        # Wave 5 Final: two side-by-side immutable SDKs (0.3.3-prev + current), older pin outranks newer default,
         # relocation to path with spaces + non-ASCII, offline rebuild twice from fresh stages, preserved v1 vendored project,
         # and causal tamper/missing-notice/switch-pin controls.
-        prev_sdk_export="$scratch/sdk-0.3.11-prev"
-        "$build_sdk_bin" --root "$root" --out "$prev_sdk_export" --version "0.3.11-prev"
+        prev_sdk_export="$scratch/sdk-0.3.3-prev"
+        "$build_sdk_bin" --root "$root" --out "$prev_sdk_export" --version "0.3.3-prev"
         (cd "$root" && "$shipping_audit_bin" --sdk "$prev_sdk_export")
         prev_slot_name=$(python3 - "$prev_sdk_export/sdk-manifest.json" <<'PYEOF'
 import json, sys
