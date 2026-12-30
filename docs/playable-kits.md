@@ -244,7 +244,7 @@ independent loot sample uses its own seed.
 
 ## Build from a checkout
 
-With Blood 0.0.26 and SDL3 installed, run these commands at the repo root.
+With Blood 0.0.28 and SDL3 installed, run these commands at the repo root.
 Keep the three binaries together. Generate the project from the checkout
 so the CLI can copy its local SDK. The portable tarball also bundles that SDK.
 

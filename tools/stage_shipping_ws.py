@@ -333,7 +333,7 @@ def stage_workspace(
     shipping_members.sort()
     all_members = ["project_pkg", "host_pkg"] + shipping_members
     (ws / "workspace.blood").write_text(
-        f'Workspace {{ toolchain: "0.0.26", members: {json.dumps(all_members)} }}\n'
+        f'Workspace {{ toolchain: "0.0.28", members: {json.dumps(all_members)} }}\n'
     )
 
 

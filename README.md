@@ -257,7 +257,7 @@ Prebuilt macOS arm64 users do **not** need Blood unless they want to compile cus
 
 ### Prerequisites
 
-- [**Blood `0.0.26`**](https://github.com/anomalyco/blood/releases) (`blood --version`)
+- [**Blood `0.0.28`**](https://github.com/anomalyco/blood/releases) (`blood --version`)
 - **SDL 3.4.22** from the verified release archive below (`python3` is required by `tools/sdl3_pin.sh`; Linux builds also need `cmake`, `ninja-build`, `pkg-config`, `binutils` (`readelf`), and X11/Wayland/audio/Vulkan development headers: `libasound2-dev libdbus-1-dev libudev-dev libx11-dev libxext-dev libxrandr-dev libxi-dev libxfixes-dev libxcursor-dev libxss-dev libxtst-dev libwayland-dev libxkbcommon-dev libvulkan-dev`)
 - **Clang 16+** (Xcode Command Line Tools on macOS)
 
@@ -320,7 +320,7 @@ tools/export_web3d.sh --scene scenes/sandbox3d.json --out /tmp/box3d   # one Sce
 - **Production scale.** Myaku targets indie 2D and 3D games. AAA open-world streaming and console certification are outside the current scope.
 - **API stability.** Pre-1.0 Blood APIs can change between releases. Check the release notes before upgrading a custom game.
 - **Native platforms.** The `v0.3.3` prebuilt bundle targets macOS on Apple Silicon with Metal. The browser demos use WebAssembly. Universal macOS, Linux, Steam Deck and Windows distribution are planned for `v0.4.0`.
-- **Toolchain.** Blood is a young language. Compiling custom engine or gameplay code requires Blood `0.0.26`. The prebuilt tools can run declarative scenes and sandboxed Lua without the compiler.
+- **Toolchain.** Blood is a young language. Compiling custom engine or gameplay code requires Blood `0.0.28`. The prebuilt tools can run declarative scenes and sandboxed Lua without the compiler.
 
 ---
 
