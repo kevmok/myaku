@@ -29,6 +29,10 @@
 
 ---
 
+## In development for `v0.3.4`
+
+Prebuilt binaries on [GitHub Releases](https://github.com/kevmok/myaku/releases) and the `install.sh` default remain at **`v0.3.3`** until `v0.3.4` is published. This checkout targets Blood `0.0.28`. The new installed SDK supports pinned projects, offline play and standalone packaging. See the [upgrade guide](docs/cheatsheet.md#upgrading-existing-v033-projects-to-v034) before migrating an existing game.
+
 ## What shipped in `v0.3.3`
 
 `v0.3.3` builds on `v0.3.2` with AI-first end-to-end game authoring across **116 built-in Code Mode MCP operations** (23 namespaces), unified VFX Studio + `v0.3.2` HDR mesh effects, one executable game contract from MCP to standalone `--strict-pak` player, and declarative audio, UI and 2D authoring loops.
@@ -65,13 +69,15 @@ See the [release roadmap](docs/roadmap.md) for the engineering details, stabiliz
 
 ```sh
 myaku new lantern --template topdown2d
+# For v0.3.4 pinned projects on a fresh machine. Skip once cached.
+if [ -f lantern/myaku.toolchain.json ]; then myaku sdk fetch lantern; fi
 myaku play lantern --headless
 myaku play lantern --headless --json
 cd lantern
 myaku studio
 ```
 
-> Note: Installed bundles store each release's verified shipping SDK side-by-side under `~/.myaku/sdks/<version>-<digest12>/` and pin new projects via `myaku.toolchain.json` (no copied `engine/pkg/` tree; legacy vendored projects remain readable). Installed `myaku play <dir>` compiles and launches live 2D/3D projects shell-free against the pinned SDK with no Myaku source checkout required (requires Blood on `PATH`; prebuilt scene/kit play works without Blood).
+The `v0.3.4` installer keeps verified SDKs side by side under `~/.myaku/sdks/<version>-<digest12>/`. New games record the SDK in `myaku.toolchain.json` and dependencies in `package.lock`. With Blood `0.0.28` on `PATH`, one explicit fetch populates `BLOOD_PKG_CACHE` for headless play, live play, capture and packaging. You can then work offline without a Myaku checkout. Legacy vendored projects skip the SDK fetch step.
 
 In Lantern Crypt, walk north and then east, pick up the lantern with **E**
 and brave the embers. **Space** swings your sword and **Shift** dashes.

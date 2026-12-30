@@ -244,8 +244,14 @@ say "  Claude Code:  claude mcp add myaku -- \"$INSTALL_DIR/bin/myaku\" mcp --al
 say "  Codex:        codex mcp add myaku -- \"$INSTALL_DIR/bin/myaku\" mcp --allow-writes"
 say "  Cursor:       \"$INSTALL_DIR/bin/myaku\" mcp --print-client-config cursor --allow-writes"
 say "  VS Code:      \"$INSTALL_DIR/bin/myaku\" mcp --print-client-config vscode --allow-writes"
-say "  Starter game: myaku new first --template 2d && myaku play first --headless --json && myaku play first --frames 3"
-say "  Playable kit: myaku new lantern --template topdown2d && myaku play lantern"
+if [ -n "$SDK_SLOT" ]; then
+  say "  Starter game: myaku new first --template 2d && myaku sdk fetch first && myaku play first --headless --json && myaku play first --frames 3"
+  say "  Playable kit: myaku new lantern --template topdown2d && myaku sdk fetch lantern && myaku play lantern"
+  say "  Skip 'myaku sdk fetch' once the locked packages are cached."
+else
+  say "  Starter game: myaku new first --template 2d && myaku play first --headless --json && myaku play first --frames 3"
+  say "  Playable kit: myaku new lantern --template topdown2d && myaku play lantern"
+fi
 say "  Live window:  \"$INSTALL_DIR/bin/myaku\" dev \"$INSTALL_DIR/starter\" --mcp-http --allow-writes"
 if [ -x "$INSTALL_DIR/bin/myaku-studio" ]; then
   say "  Myaku Studio: myaku studio"

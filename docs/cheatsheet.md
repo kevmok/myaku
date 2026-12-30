@@ -1,13 +1,13 @@
-# Myaku (脈) Developer Cheatsheet — v0.3.3
+# Myaku (脈) Developer Cheatsheet — v0.3.4
 
-> **100% Pure Blood (`0.0.25`) · SDL3 GPU (Metal on Apple Silicon) · MIT License · 0% Royalties · Zero Telemetry**
+> **100% Pure Blood (`0.0.28`) · SDL3 GPU (Metal on Apple Silicon) · MIT License · 0% Royalties · Zero Telemetry**
 > Seven playable starters · 11 showcase scenes · 13 interactive lab worlds · 116 built-in Code Mode operations · bit-exact rollback (`post_hash == pre_hash`) · isolated `myaku-player`
 
 ---
 
 ## 1. 60-Second Install
 
-The installer pins v0.3.3. For local development, follow [Build from a checkout](playable-kits.md#build-from-a-checkout).
+GitHub Releases and the installer default remain at `v0.3.3` until `v0.3.4` is published. For local development, follow [Build from a checkout](playable-kits.md#build-from-a-checkout).
 
 ```sh
 # macOS Apple Silicon (installs the CLI, Studio, player, SDK and starter scenes in ~/.myaku)
@@ -22,19 +22,71 @@ myaku mcp --print-client-config vscode --allow-writes
 
 - **Claude Desktop (zero terminal):** Download `myaku-v0.3.3-macos-arm64.mcpb` → drag into **Settings → Extensions** → accept `~/MyakuGames`.
 - **From source (custom `.blood` gameplay / Linux / contributors):** Use Blood `0.0.28` on `v0.3.4` (`0.0.25` on `v0.3.3`), SDL3 `3.4.22`, and Clang 16+. The [source build](../README.md#build-test--verify) runs native and VM-only tests separately.
-- **Upgrading existing `v0.3.3` projects to `v0.3.4`:**
-  1. **Local plugins (`myaku.lock`):** Because `LOCAL_TOOLCHAIN` moved from `blood-0.0.25` to `blood-0.0.28`, existing `myaku.lock` hashes go stale even when plugin manifests are unchanged. Review your plugins and run `myaku plugins lock <id> [...]` to refresh `myaku.lock`.
-  2. **Generated `v0.3.3` source projects:** Untouched `v0.3.3` projects remain pinned to Blood `0.0.25` and keep building on `0.0.25` without changes. To upgrade a `v0.3.3` project to `v0.3.4` / Blood `0.0.28`, refresh its vendored `engine/`, `workspace.blood`, and `package.lock` from a fresh `v0.3.4` starter of the same template (**warning:** this replaces local edits under `engine/`):
-     ```sh
-     myaku new upgrade_ref --template <same-template> --out /tmp/myaku-upgrade-ref
-     rm -rf engine && cp -R /tmp/myaku-upgrade-ref/engine ./engine
-     cp /tmp/myaku-upgrade-ref/workspace.blood /tmp/myaku-upgrade-ref/package.lock /tmp/myaku-upgrade-ref/blood-lint.json .
-     rm -rf /tmp/myaku-upgrade-ref
-     blood pkg fetch && blood check --frozen && blood build --frozen . && myaku play . --headless --json
-     ```
-     (If you also run `blood lint --frozen` on a `v0.3.3` `src/main.blood`, Blood `0.0.26` warns on `silent_catch` in `handle_emit_reload_checkpoint`; change `_ => return .Some(1)` to report `e.kind` before returning `.Some(1)`.)
-  3. **Installed compiled live play:** `myaku play <dir>` (and `myaku play <dir> --frames N`) compiles and launches pinned `myaku.toolchain.json` projects (`2d`, `3d`, all 7 playable kits, and custom creator presenters) shell-free directly from an installed bundle with no Myaku source checkout required.
-- **Canonical v2 Tick Input Tapes & Action-Map Identity (`v0.3.8`):**
+
+### Upgrading existing `v0.3.3` projects to `v0.3.4`
+
+Untouched vendored projects can stay on Blood `0.0.25`. To migrate, install the `v0.3.4` tools and Blood `0.0.28`. **Back up the whole game first**, including untracked assets, local engine edits and lockfiles. Verify that the backup opens, then work in a separate copy of the project.
+
+#### Installed SDK (recommended)
+
+1. Find the installed SDK directory in `$MYAKU_HOME/sdks/current.json` (default home `~/.myaku`). Set `MYAKU_SDK_DIR` to the full directory named by its `slot` field. Check that it contains `sdk-manifest.json` and `sdk.lock`. Keep the project outside the SDK store.
+2. For older templates that use `impl author.ProjectGame`, change it to `impl project.ProjectGame`. Move runtime types to `project.*`, remove the adapter and dev-only entry points from the shipping package, and call `project_cli.run_project_cli` directly. See the [starter migration and API table](playable-kits.md#migrating-a-v038-starter-to-v039).
+3. In the root `package.blood`, remove the `author` dependency and change engine paths from `engine/pkg/...` to `pkg/...`. Include `project` with `caps: []` and `project_cli` with `caps: [.Fs, .Stdio]`. Keep your own local dependency paths. Compare with a fresh pinned starter of the same template if needed.
+4. Once the backup is verified, move `engine/` and `workspace.blood` out of the working copy. Keep `package.lock` for reconciliation. From the game directory containing `game.json` and `package.blood`, run the following commands.
+
+```sh
+myaku sdk pin . --sdk "${MYAKU_SDK_DIR:?Set this to the installed SDK directory}" &&
+myaku sdk fetch . &&
+myaku play . --headless --json
+```
+
+Pinning replaces `package.lock` first and `myaku.toolchain.json` second. Each replacement is atomic. An interruption between them can leave the pair out of sync. Rerun the pin command before fetching, or restore both files from the backup. Review the changes and check the headless report before adopting the migrated copy.
+
+#### Legacy vendored engine (checkout-only)
+
+Use a `v0.3.4` source checkout for this path. Set `MYAKU_CHECKOUT` to its absolute path, `GAME_NAME` to the original starter name and `TEMPLATE` to your original template. Using the same name keeps a kit’s `dev/` package references valid. Apply the runtime API migration above, but keep `engine/pkg/...` paths. Installed pinned starters omit `engine/` entirely.
+
+Run this in the backed-up working copy. The commands stop if the reference already exists or lacks a vendored engine. They keep the old engine alongside the working copy for review.
+
+```sh
+(
+  set -eu
+  ref=/tmp/myaku-upgrade-ref
+  test -f game.json && test -f package.blood || exit 1
+  test ! -e "$ref" && test ! -L "$ref" || exit 1
+  test -d "$MYAKU_CHECKOUT/pkg/core"
+  myaku new "$GAME_NAME" --template "$TEMPLATE" \
+    --engine-path "$MYAKU_CHECKOUT" --out "$ref"
+  test -d "$ref/engine/pkg"
+  test -f "$ref/workspace.blood"
+  test -f "$ref/package.lock"
+  previous=$(mktemp -d ../myaku-previous.XXXXXX)
+  mv ./engine "$previous/engine"
+  cp -R "$ref/engine" ./engine
+  cp "$ref/workspace.blood" "$ref/package.lock" .
+  if [ -f "$ref/blood-lint.json" ]; then cp "$ref/blood-lint.json" .; fi
+  for member in _lock_anchor dev; do
+    if [ -d "$ref/$member" ] && [ ! -e "./$member" ]; then
+      cp -R "$ref/$member" .
+    fi
+  done
+)
+```
+
+Merge any custom workspace members, locks and local engine edits from the backup. Check that any `dev/` sidecar imports your game package. Then verify the vendored project.
+
+```sh
+blood pkg fetch &&
+blood check --frozen &&
+blood build --frozen . &&
+myaku play . --headless --json
+```
+
+For either upgrade path, review local plugins and refresh `myaku.lock` with `myaku plugins lock <id> [...]` because the Blood toolchain version changed.
+
+### Project contracts in `v0.3.4`
+
+- **Canonical v2 Tick Input Tapes & Action-Map Identity:**
   - **Wire format (`ProjectTickInputTape`, `schema_version: 2`):** Carries `seed`, `action_map_version` (`1`), fixed-width 16-char lowercase hex `action_map_hash` (must match the project's `actions.json` or `ActionMap.defaults().identity()` when `actions.json` is absent; `"0000000000000000"` is accepted only in explicitly unbound library calls with `expected_map = .None`), `total_ticks`, and `runs` of `{ ticks, input }` with continuous `tick`, strictly increasing `sequence`, per-seat continuous `prev_action_bits`, 32-slot `action_bits`/`action_tap_bits`, `pointer_*`, `wheel_*`, `look_*`, `trigger_*`, `ui_consumed_pointer`, and resolved `aim` (`"none"`, `"world2d"`, or `"ray3d"`).
     ```json
     {
@@ -50,14 +102,15 @@ myaku mcp --print-client-config vscode --allow-writes
     ```
   - **Lossless v2 vs v1 projection & `ProjectGameV2` migration:** `ProjectGameV2.step` now accepts canonical `project.ProjectTickInput` directly (`fn step(mut g: Self, input: project.ProjectTickInput, mut out_events: project.TypedEvents)` — call `input.to_v1()` inside `step` to preserve legacy discrete controls). `ProjectGameV2` runners (`myaku play`, `myaku-player`, MCP `project.run`/`gameplay.verify`) and 2D/3D sandbox replay (`myaku replay`/`why`/`inspect`/`compare`, MCP `sim.replay`) consume canonical v2 tapes losslessly (including resolved `World2D`/`Ray3D` aim, slot 31, wheel, look, triggers, and `ui_consumed_pointer`). Legacy v1 `ProjectGame` / kit runners project v2 tapes to discrete `ProjectInput` (dropping aim/pointer/wheel/look/triggers, rejecting `seat != 0`, and verifying as `Smoke` with checkpoint replay).
   - **Action-map migration (`actions.json`):** `ActionMap.parse` now rejects duplicate bindings on the same action (`DuplicateAlias`) and case-insensitive duplicate action names, and computes `action_map_hash` from all 32 slots' indices and canonical names (renaming an action changes its digest; rebinding keys/buttons alone keeps the same digest). When `actions.json` is omitted, project CLIs and tools validate bound v2 tapes against `ActionMap.defaults().identity()`.
-- **Strict Shipping Isolation & `dev/` Reload Target (`v0.3.9`):**
+- **Strict Shipping Isolation & `dev/` Reload Target:**
   - Shipping builds (`myaku-player` and `tools/package_release.sh --project`) strictly exclude `author`, `inspector`, `draw_diag`, `audio_cook`, `lab`, `observe`, `plugin`, `codemode`, `myaku_mcp`, `studio`, and `lua`.
-  - Generated starters implement `project.ProjectGame` + `project_cli.run_project_cli` at the shipping root (`.`) and keep dev-only flags (`--dump-snapshots`, `--emit-reload-checkpoint`, `--verify-reload-checkpoint`) in a separate `dev/` member. For `myaku dev --reload-build`, target `dev` (`blood build --frozen dev -o .myaku/bin/runner`).
-  - Migrating a `v0.3.8` starter or `author.*` tool code? See [Migrating a v0.3.8 starter to v0.3.9](playable-kits.md#migrating-a-v038-starter-to-v039) and the `author` → `content`/`procgen`/`project` symbol table.
-- **Content-Addressed Immutable SDKs & `myaku.toolchain.json` Pins (`v0.3.12`):**
-  - `install.sh` installs each release's verified shipping SDK side-by-side into `$MYAKU_HOME/sdks/<version>-<digest12>/` and atomically updates `$MYAKU_HOME/sdks/current.json` without deleting or mutating prior SDK versions (pre-`0.3.12` manifest-less archives still install into `$MYAKU_HOME/sdk/`).
+  - Vendored kits keep dev-only flags (`--dump-snapshots`, `--emit-reload-checkpoint`, `--verify-reload-checkpoint`) in a separate `dev/` member. For `myaku dev --reload-build`, target `dev` (`blood build --frozen dev -o .myaku/bin/runner`).
+  - For older starters and `author.*` tool code, see the [migration guide](playable-kits.md#migrating-a-v038-starter-to-v039) and the `author` → `content`/`procgen`/`project` symbol table.
+- **Content-Addressed Immutable SDKs & `myaku.toolchain.json` Pins:**
+  - `install.sh` installs each release's verified shipping SDK side-by-side into `$MYAKU_HOME/sdks/<version>-<digest12>/` and atomically updates `$MYAKU_HOME/sdks/current.json` without deleting or mutating prior SDK versions (legacy archives without a manifest still install into `$MYAKU_HOME/sdk/`).
   - Installed `myaku new <name> --template <kit|2d|3d>` (or `--sdk DIR`) verifies the SDK and writes `myaku.toolchain.json` + `package.lock` (zero copied `engine/pkg/` tree). `myaku play` (including `--capture`), MCP `project.run`/`project.apply`, `myaku studio`, and `tools/package_release.sh --project` share one pin resolver: `myaku.toolchain.json` always outranks `current.json` / installed latest, verifies the SDK outside the writable stage, verifies active Blood compiler version/commit/stdlib vintage before compiling, materializes only the allowlisted closure into a fresh private stage, and fails closed on corruption, missing notices, or symlinks.
-  - Explicit opt-in SDK commands: `myaku sdk fetch [DIR]` downloads locked `.Blood` packages into `BLOOD_PKG_CACHE` when requested by the user (zero silent downloads in `play`, MCP, or installer); `myaku sdk run [DIR]` compiles & runs minimal pinned `2d`/`3d` starters offline; `myaku sdk pin [DIR] [--sdk DIR]` atomically updates `myaku.toolchain.json` and `package.lock` together when switching SDK versions. Note: schema v1 digests are per-host-target (`host_target`). Existing vendored v1 projects (`engine/pkg/` + `workspace.blood`) remain readable as pinned inputs.
+  - On a clean machine, run `myaku sdk fetch [DIR]` once to download all locked SDK and project packages for headless play, live play, capture and packaging into `BLOOD_PKG_CACHE`. Skip this step once cached. `myaku sdk run [DIR]` runs a minimal pinned starter offline.
+  - `myaku sdk pin [DIR] [--sdk DIR]` switches SDKs with two separate file replacements, preserving supported optional packages and the shader cooker version. SDK digests are specific to the host target. Existing vendored projects can still run without a pin.
 
 ---
 

@@ -3,7 +3,7 @@ set -euo pipefail
 command -v blood >/dev/null 2>&1 || export PATH="$PATH:$HOME/.blood/bin"
 export LC_ALL=C
 
-usage() { echo "usage: tools/package_release.sh [--project DIR] [--sdk DIR] [--out DIR] [--lab-bin PATH] [--asset-allow PATH] [--verify]"; }
+usage() { echo "usage: tools/package_release.sh [--project DIR [--sdk DIR]] [--out DIR] [--lab-bin PATH] [--asset-allow PATH] [--verify]"; }
 die() { echo "package_release: $*" >&2; exit 1; }
 out=
 project_dir=
@@ -41,6 +41,11 @@ while (($#)); do
         *) usage >&2; exit 2 ;;
     esac
 done
+if [[ -n "$sdk_dir_arg" && -z "$project_dir" ]]; then
+    echo "package_release: --sdk requires --project DIR" >&2
+    usage >&2
+    exit 2
+fi
 
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 expected_version=$(sed -n 's/^pub const ENGINE_VERSION: str = "\([^"]*\)".*/\1/p' "$root/pkg/core/manifest.blood")
@@ -65,14 +70,11 @@ check_contents() {
     done
 }
 
-verify_shipping_binary() {
+scan_shipping_binary() {
     local bin=$1
     local symbols_bin=$2
     local expected_entry_re=$3
     local extra_required_re=${4:-}
-    local why_cwd=${5:-$root}
-    local why_db=${6:-}
-    local dep
 
     strings "$bin" > "$scratch/strings"
     if grep -E 'ObjectIdFragUniform|ObjectId3DFragUniform|capture_scene_rgba|capture_object_id_rgba|capture_frame_rgba|capture_visibility_|capture_vfx_overdraw|read_object_ids|run_object_id_readback|init_with_diagnostics|record_picking_draws|record_object_id_draws|terrain_id_draws|cook_clip|register_cooked_|cook_impacts|attach_cooked_footsteps|bloodshot_export|TearHost|SandboxInspector|Showcase10|feature_clips_10|sizzle_audio|smoke_10|ArcaneLibrary|showcase/media' "$scratch/strings"; then
@@ -92,7 +94,7 @@ verify_shipping_binary() {
     fi
     nm "$symbols_bin" > "$scratch/symbols"
     grep -Eq "$expected_entry_re" "$scratch/symbols" ||
-        die "missing expected entry symbol '$expected_entry_re' in --symbols build (nm gate would be vacuous)"
+        die "missing expected entry symbol '$expected_entry_re' (nm gate would be vacuous)"
     if [[ -n "$extra_required_re" ]]; then
         grep -Eq "$extra_required_re" "$scratch/symbols" ||
             die "missing expected project symbol '$extra_required_re' in --symbols build"
@@ -108,6 +110,13 @@ verify_shipping_binary() {
     if grep -E '_blood[$](studio_studio|studio_app_studio_app|studio_bloodui_studio_bloodui|studio_sdl_gameui_studio_sdl_gameui|ui_ui|ui\.(app|engine|desktop|handoff|inbox|render_plan|terminal|web|smoke|kit|motion|canvas)_ui\.(app|engine|desktop|handoff|inbox|render_plan|terminal|web|smoke|kit|motion|canvas))[.$]|VfxFloor|VfxAudition|AuditionTake|VfxOverdrawUniform|vfx_overdraw|vfx_sheet|vfx_bundle|studio_vfx' "$scratch/symbols"; then
         die "Studio or Blood UI symbols in shipping executable"
     fi
+}
+
+verify_shipping_binary() {
+    local why_cwd=${5:-$root}
+    local why_db=${6:-}
+    local dep
+    scan_shipping_binary "$1" "$2" "$3" "${4:-}"
     # Catches a dependency even when dead code removal hides its symbols.
     if [[ "$why_cwd" != "$root" && -z "$why_db" ]]; then
         why_db=$(mktemp -d "$scratch/why-db.XXXXXX")/db
@@ -128,6 +137,57 @@ verify_shipping_binary() {
     done
 }
 
+# The installed packager removes its private workspace and only publishes a
+# stripped executable. Bind the SDK audit to the receipt, then check the actual
+# archive and binary. The checkout-only --generated audit needs a symbols twin.
+audit_installed_bundle() {
+    local dst=$1 lab_bin=$2 receipt=$3 sdk bin_name
+    sdk=$(python3 - "$receipt" "$sdk_dir_arg" "$(dirname "$lab_bin")/.." <<'PYSDK'
+import json, os, pathlib, sys
+
+receipt, explicit, prefix = sys.argv[1:]
+with open(receipt) as f:
+    result = json.load(f)
+if not result.get("verified"):
+    sys.exit("missing verified package receipt")
+roots = [os.getenv("MYAKU_HOME"), pathlib.Path(prefix).resolve(), pathlib.Path.home() / ".myaku"]
+
+def candidates():
+    if explicit:
+        yield pathlib.Path(explicit)
+        return
+    for root in filter(None, roots):
+        slots = pathlib.Path(root) / "sdks"
+        if slots.is_dir() and not slots.is_symlink():
+            yield from sorted(slots.glob("[!.]*"))
+        yield pathlib.Path(root) / "sdk"
+    if os.getenv("MYAKU_SDK_DIR"):
+        yield pathlib.Path(os.environ["MYAKU_SDK_DIR"])
+
+for sdk in candidates():
+    manifest = sdk / "sdk-manifest.json"
+    if sdk.is_symlink() or manifest.is_symlink() or not manifest.is_file():
+        continue
+    try:
+        if json.loads(manifest.read_bytes()).get("sdk_digest") == result["sdk_digest"]:
+            print(sdk)
+            break
+    except (OSError, ValueError, AttributeError):
+        continue
+else:
+    sys.exit("cannot locate the verified package SDK for shipping_audit")
+PYSDK
+    ) || die "SDK lookup failed"
+    "$audit_bin" --sdk "$sdk" || die "shipping_audit --sdk failed"
+    bin_name=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["bin_name"])' < "$receipt")
+    [[ -n "$bin_name" && "$bin_name" != */* && -x "$dst/$bin_name" ]] || die "missing packaged player"
+    "$lab_bin" asset verify "$dst/assets.mpak" > "$scratch/asset-verify.log" ||
+        { cat "$scratch/asset-verify.log" >&2; die "packaged asset verification failed"; }
+    verify_macos_image "$dst/$bin_name"
+    scan_shipping_binary "$dst/$bin_name" "$dst/$bin_name" ' T _main$' ' U _SDL_AcquireGPUCommandBuffer$'
+    echo "[Observed] packaged assets, executable strings and visible symbols passed"
+}
+
 package_custom_project() {
     local proj=$1
     local dst=$2
@@ -138,7 +198,7 @@ package_custom_project() {
 
     # Dispatch before any legacy preflight, source rewriting or lock staging.
     # The installed builder owns SDK lookup, including explicit override checks.
-    if [[ -e "$proj/myaku.toolchain.json" || -L "$proj/myaku.toolchain.json" ]]; then
+    if [[ -e "$proj/myaku.toolchain.json" || -L "$proj/myaku.toolchain.json" || -n "$sdk_dir_arg" ]]; then
         if [[ -z "$dst" ]]; then
             mkdir -p "$root/dist"
             dst="$root/dist/$(basename "$proj")-macos"
@@ -146,8 +206,13 @@ package_custom_project() {
         local args=(package "$proj" --out "$dst")
         if [[ -n "$sdk_dir_arg" ]]; then args+=(--sdk "$sdk_dir_arg"); fi
         if [[ -n "$explicit_asset_allow" ]]; then args+=(--asset-allow "$explicit_asset_allow"); fi
-        if $verify; then args+=(--verify); fi
-        "$lab_bin" "${args[@]}"
+        if $verify; then
+            local receipt="$scratch/package.json"
+            "$lab_bin" "${args[@]}" --verify --json | tee "$receipt"
+            audit_installed_bundle "$dst" "$lab_bin" "$receipt"
+        else
+            "$lab_bin" "${args[@]}"
+        fi
         return
     fi
 
