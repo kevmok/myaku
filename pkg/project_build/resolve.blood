@@ -304,6 +304,149 @@ pub fn resolve_project_sdk(
     }
 }
 
+/// Atomically updates `<store_root>/sdks/current.json` to point at an already-verified
+/// immutable SDK slot without mutating any installed SDK directory or creating symlinks.
+pub fn write_current_sdk_pointer(store_root: str, manifest: SdkManifest)
+    needs { std.sys.Fs } fails { BuildError } {
+    validate_sdk_manifest(manifest, SDK_MANIFEST_FILENAME)?
+    let canon_store = ensure_dir_no_symlink(store_root)?
+    let layout = SdkStoreLayout.new(canon_store)
+    let sdks_dir = ensure_dir_no_symlink(layout.sdks_dir())?
+    let slot_dir = layout.install_path(manifest.engine_version, manifest.sdk_digest)?
+    let _ = verify_sdk_directory(slot_dir, .Some(manifest.sdk_digest.clone()))?
+
+    let prefix = manifest.sdk_digest[0..12].clone()
+    let ptr = SdkCurrentPointer {
+        schema_version: SDK_MANIFEST_SCHEMA_VERSION
+        sdk_version: manifest.engine_version.clone()
+        sdk_digest: manifest.sdk_digest.clone()
+        slot: "${manifest.engine_version}-$prefix"
+    }
+    let compact = std.json.encode(ptr)
+    let pretty = std.json.format_pretty(compact) ?? compact
+    pretty.push("\n")
+
+    let flavor = std.path.host_flavor()
+    let dst = std.path.join_in(flavor, sdks_dir, SDK_CURRENT_POINTER_FILENAME)
+    if (try std.sys.Fs.lstat(dst)) is .Ok(st) && st.kind == .Symlink {
+        fail .SymlinkRefused { path: dst, detail: "current SDK pointer is a symbolic link" }
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(".current")
+    let tmp = std.path.join_in(flavor, sdks_dir, ".current-$pid-$nonce.tmp")
+    let cleanup_tmp = true
+    errdefer {
+        if cleanup_tmp {
+            let _ = try std.sys.Fs.remove(tmp)
+        }
+    }
+    write_file_create_new(tmp, std.bytes.of_str(pretty))?
+    std.sys.Fs.rename(tmp, dst) catch { e =>
+        fail .Io { path: dst, detail: "atomic current.json replace failed: $e" }
+    }
+    cleanup_tmp = false
+}
+
+priv fn validate_current_pointer(ptr: SdkCurrentPointer, path: str) fails { BuildError } {
+    if ptr.schema_version != SDK_MANIFEST_SCHEMA_VERSION {
+        fail .InvalidManifest { path: path.clone(), detail: "unsupported current.json schema_version ${ptr.schema_version}" }
+    }
+    if !is_safe_version_tag(ptr.sdk_version) || !is_lower_hex_64(ptr.sdk_digest) {
+        fail .InvalidManifest { path: path.clone(), detail: "invalid sdk_version or sdk_digest in current.json" }
+    }
+    if ptr.slot.is_empty() || ptr.slot.starts_with(".") || ptr.slot.contains("/") || ptr.slot.contains("\\") || ptr.slot.contains("..") {
+        fail .InvalidPath { path: ptr.slot.clone(), detail: "invalid slot name in current.json" }
+    }
+    let expected_slot = "${ptr.sdk_version}-${ptr.sdk_digest[0..12]}"
+    if ptr.slot != expected_slot {
+        fail .InvalidManifest { path: path.clone(), detail: "current.json slot '${ptr.slot}' does not match '$expected_slot'" }
+    }
+}
+
+/// Resolves the default verified SDK for scaffolding new projects (`myaku new`).
+/// Checks `explicit_sdk_dir` first (failing closed if invalid), then each store root's
+/// `sdks/current.json`, direct `sdk/` closure, or latest verified slot under `sdks/`.
+pub fn resolve_default_sdk(store_roots: [str], explicit_sdk_dir: Option<str> = .None) -> InstalledSdk
+    needs { std.sys.Fs } fails { BuildError } {
+    if explicit_sdk_dir is .Some(raw_dir) {
+        let canon = check_no_symlinks_to_dir(raw_dir)?
+        let verified = verify_sdk_directory(canon, .None)?
+        return InstalledSdk { sdk_dir: canon, manifest: verified, already_existed: true }
+    }
+    let flavor = std.path.host_flavor()
+    for store_root in store_roots {
+        let canon_store = match try check_no_symlinks_to_dir(store_root) {
+            .Ok(s) => s
+            .Err(.SymlinkRefused { path, detail }) => fail .SymlinkRefused { path, detail }
+            .Err(_) => continue
+        }
+        let layout = SdkStoreLayout.new(canon_store)
+        let sdks_dir = layout.sdks_dir()
+        if (try std.sys.Fs.lstat(sdks_dir)) is .Ok(sdks_st) {
+            if sdks_st.kind == .Symlink {
+                fail .SymlinkRefused { path: sdks_dir, detail: "SDK store directory is a symbolic link" }
+            }
+            if sdks_st.kind == .Dir {
+                let ptr_path = std.path.join_in(flavor, sdks_dir, SDK_CURRENT_POINTER_FILENAME)
+                if (try std.sys.Fs.lstat(ptr_path)) is .Ok(pst) {
+                    if pst.kind == .Symlink {
+                        fail .SymlinkRefused { path: ptr_path, detail: "current SDK pointer is a symbolic link" }
+                    }
+                    if pst.kind != .File {
+                        fail .InvalidManifest { path: ptr_path, detail: "current.json is not a regular file" }
+                    }
+                    let raw = read_text_nofollow(ptr_path, MAX_MANIFEST_BYTES)?
+                    let ptr = std.json.decode<SdkCurrentPointer>(raw) catch { e =>
+                        fail .InvalidManifest { path: ptr_path, detail: "$e" }
+                    }
+                    validate_current_pointer(ptr, ptr_path)?
+                    let slot_dir = std.path.join_in(flavor, sdks_dir, ptr.slot)
+                    let canon_slot = check_no_symlinks_to_dir(slot_dir)?
+                    let verified = verify_sdk_directory(canon_slot, .Some(ptr.sdk_digest.clone()))?
+                    if verified.engine_version != ptr.sdk_version {
+                        fail .InvalidManifest {
+                            path: ptr_path
+                            detail: "current.json sdk_version '${ptr.sdk_version}' disagrees with manifest '${verified.engine_version}'"
+                        }
+                    }
+                    return InstalledSdk { sdk_dir: canon_slot, manifest: verified, already_existed: true }
+                }
+
+                let entries = std.sys.Fs.list(sdks_dir) catch { e =>
+                    fail .Io { path: sdks_dir, detail: "$e" }
+                }
+                entries.sort_by { a, b => b.name.cmp(a.name) }
+                for entry in entries {
+                    if entry.name.starts_with(".") { continue }
+                    let cand = std.path.join_in(flavor, sdks_dir, entry.name)
+                    let .Ok(cst) = (try std.sys.Fs.lstat(cand)) else { continue }
+                    if cst.kind == .Symlink || cst.kind != .Dir { continue }
+                    let verified = verify_sdk_directory(cand, .None)?
+                    return InstalledSdk { sdk_dir: cand, manifest: verified, already_existed: true }
+                }
+            }
+        }
+
+        let direct_sdk = std.path.join_in(flavor, canon_store, "sdk")
+        if (try std.sys.Fs.lstat(direct_sdk)) is .Ok(dst) {
+            if dst.kind == .Symlink {
+                fail .SymlinkRefused { path: direct_sdk, detail: "SDK directory is a symbolic link" }
+            }
+            if dst.kind == .Dir {
+                let mpath = std.path.join_in(flavor, direct_sdk, SDK_MANIFEST_FILENAME)
+                if (try std.sys.Fs.lstat(mpath)) is .Ok(_) {
+                    let verified = verify_sdk_directory(direct_sdk, .None)?
+                    return InstalledSdk { sdk_dir: direct_sdk, manifest: verified, already_existed: true }
+                }
+            }
+        }
+    }
+    fail .PinNotFound {
+        sdk_version: ""
+        sdk_digest: ""
+        detail: "no verified SDK found in store_roots"
+    }
+}
+
 /// Queries `blood --version` and parses `(compiler_version, compiler_commit, stdlib_vintage)`.
 pub fn query_blood_version(compiler_path: str = "blood") -> (str, str, str)
     needs { std.sys.Process } fails { BuildError } {
