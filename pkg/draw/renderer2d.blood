@@ -6,6 +6,8 @@ pub struct Renderer2D {
     batch_pipe: PipelineHandle
     text_pipe: PipelineHandle
     compiled: CompiledBatch2D = CompiledBatch2D {}
+    overlay_runs: Vec<OverlayRun> = []
+    glyph_offsets: Vec<u32> = []
     geometry: StreamBuffers
     text: StreamBuffers
     white: TextureHandle
@@ -263,38 +265,161 @@ priv fn scissor_2d(r: Renderer2D, clip: ClipRect, w: u32, h: u32) -> ClipRect {
     ClipRect { x, y, w: scaled_edge(c.x + c.w, r.width, w) - x, h: scaled_edge(c.y + c.h, r.height, h) - y }
 }
 
-priv fn prepare_overlay(mut r: Renderer2D, cmd: CmdHandle, batch: Batch2D, quads: [TextQuad], ids: bool)
-    -> u32 needs { Gpu } fails { GpuError } {
-    reserve_stream(mut r.geometry, r.dev, stream_units(batch), 24)?
-    compile_into(batch, ids, mut r.compiled)
-    if !r.compiled.runs.is_empty() {
-        upload_stream(r.geometry, r.dev, cmd, r.compiled.vertices, r.compiled.indices)?
-    }
-    upload_glyphs(mut r.text, r.dev, cmd, quads)?
+/// Schedule the next glyphs in the companion TextQuad slice at this layer and clip.
+/// Empty indexed meshes are never emitted by the geometry API. They make zero-index
+/// boundaries in the existing painter sort, including when batches are appended.
+/// The otherwise unused object ID on a boundary is its length in glyphs.
+pub fn Batch2D.push_text_run(mut b: Batch2D, glyphs: u64) {
+    if glyphs == 0 { return }
+    b.primitives.push(Primitive2D {
+        layer: b.layer, state: RunState { texture: .None, clip: current_clip(b), nearest_filter: false, ink: SpriteInk2D {} }
+        geometry: .Indexed { vertex: 0, vertices: 0, index: 0, indices: 0 }
+        color: Color2D { r: 0.0, g: 0.0, b: 0.0 }, object_id: std.num.min(glyphs, std.u32.MAX.to_u64()).to_u32()
+    })
+    b.mesh_count += 1
 }
 
-// Leaves the scissor at the last run's clip.
+@derive(Copy)
+priv struct OverlayRun {
+    // Geometry indexes the compiled material table. Text uses the shared glyph atlas.
+    material: Option<u64>
+    rebind: bool = false
+    clip: ClipRect
+    first: u32
+    count: u32
+}
+
+@derive(Copy)
+priv struct OverlayPlan {
+    ordered: bool = false
+    text: PassCount = PassCount {}
+    geometry_binds: u32 = 0
+    text_binds: u32 = 0
+}
+
+priv fn append_glyph_run(mut runs: Vec<OverlayRun>, clip: ClipRect, first: u32, count: u32) {
+    if count == 0 || clip.w == 0 || clip.h == 0 { return }
+    let n = runs.len()
+    if n > 0 && runs[n - 1].material.is_none() && runs[n - 1].clip == clip
+        && runs[n - 1].first + runs[n - 1].count == first {
+        runs[n - 1].count += count
+    } else {
+        runs.push(OverlayRun { material: .None, clip, first, count })
+    }
+}
+
+// Geometry may have coalesced across a text boundary. Walk the same stable painter
+// keys as compile_into and split the index ranges there, without repacking vertices.
+priv fn order_overlay(mut r: Renderer2D, b: Batch2D, text_indices: u32) -> bool fails { GpuError } {
+    r.overlay_runs.clear()
+    r.glyph_offsets.clear()
+    let marked: u32 = 0
+    if b.mesh_count > 0 && text_indices > 0 {
+        for p in b.primitives {
+            r.glyph_offsets.push(marked)
+            if p.geometry is .Indexed { indices: 0, .. } {
+                if p.object_id > (text_indices - marked) / 6 { fail .BufferCreationFailed }
+                marked += p.object_id * 6
+            }
+        }
+    }
+    if marked == 0 { return false }
+    let first: u32 = 0
+    let material: u64 = 0
+    for k in 0..b.primitives.len() {
+        let i = if r.compiled.keys.is_empty() { k } else { r.compiled.keys[k].insertion_order.to_u64() }
+        let p = b.primitives[i]
+        let count = match p.geometry {
+            .Indexed { indices, .. } => indices.to_u32()
+            .Quad { triangle, .. } => if triangle { 3u32 } else { 6u32 }
+        }
+        if count == 0 {
+            append_glyph_run(mut r.overlay_runs, p.state.clip, r.glyph_offsets[i], p.object_id * 6)
+            continue
+        }
+        while first >= r.compiled.runs[material].first_index + r.compiled.runs[material].index_count {
+            material += 1
+        }
+        let n = r.overlay_runs.len()
+        if n > 0 && r.overlay_runs[n - 1].material == .Some(material) {
+            r.overlay_runs[n - 1].count += count
+        } else {
+            r.overlay_runs.push(OverlayRun { material: .Some(material), clip: p.state.clip, first, count })
+        }
+        first += count
+    }
+    // Legacy callers provide unmarked text as a final, full-viewport overlay.
+    append_glyph_run(mut r.overlay_runs, UNCLIPPED, marked, text_indices - marked)
+    true
+}
+
+// Each TEXT_BATCH starts a new local u16 index space, even in the middle of a run.
+priv const GLYPH_PAGE: u32 = TEXT_BATCH.to_u32() * 6
+
+priv fn prepare_overlay(mut r: Renderer2D, cmd: CmdHandle, batch: Batch2D, quads: [TextQuad], ids: bool,
+    target_w: u32 = 0, target_h: u32 = 0) -> OverlayPlan needs { Gpu } fails { GpuError } {
+    reserve_stream(mut r.geometry, r.dev, stream_units(batch), 24)?
+    compile_into(batch, ids, mut r.compiled)
+    if !r.compiled.indices.is_empty() {
+        upload_stream(r.geometry, r.dev, cmd, r.compiled.vertices, r.compiled.indices)?
+    }
+    let count = if ids { 0 } else { upload_glyphs(mut r.text, r.dev, cmd, quads)? }
+    if !order_overlay(mut r, batch, count)? {
+        return OverlayPlan { text: PassCount { vertices: count, draws: (count + GLYPH_PAGE - 1) / GLYPH_PAGE } }
+    }
+    let plan = OverlayPlan { ordered: true }
+    let w = if target_w == 0 { r.width } else { target_w }
+    let h = if target_h == 0 { r.height } else { target_h }
+    let active: Option<bool> = .None
+    for i in 0..r.overlay_runs.len() {
+        let run = r.overlay_runs[i]
+        let c = scissor_2d(r, run.clip, w, h)
+        r.overlay_runs[i].clip = c
+        if c.w == 0 || c.h == 0 { continue }
+        let text = run.material.is_none()
+        if active != .Some(text) {
+            r.overlay_runs[i].rebind = true
+            if text { plan.text_binds += 1 } else { plan.geometry_binds += 1 }
+            active = .Some(text)
+        }
+        if text {
+            plan.text.vertices += run.count
+            plan.text.draws += 1 + (run.first + run.count - 1) / GLYPH_PAGE - run.first / GLYPH_PAGE
+        }
+    }
+    plan
+}
+
+priv fn bind_geometry(r: Renderer2D, mesh: Mesh, cmd: CmdHandle, pass: RenderPassHandle, pipe: PipelineHandle) needs { Gpu } {
+    Gpu.bind_pipeline(pass, pipe)
+    let viewport = Batch2DVertUniform { viewport_size: [r.width.to_f32(), r.height.to_f32(), 0.0, 0.0] }
+    Gpu.push_vertex_uniform(cmd, 0, viewport.to_bytes())
+    Gpu.bind_vertex_buffer(pass, 0, mesh.vertices, 0)
+    Gpu.bind_index_buffer(pass, mesh.indices, 0, .U32)
+}
+
+priv fn issue_geometry(r: Renderer2D, cmd: CmdHandle, pass: RenderPassHandle, run: BatchRun2D,
+    transfer: [f32; 4], ids: bool, mut ink: Option<SpriteInk2D>) needs { Gpu } {
+    if !ids && ink != .Some(run.ink) {
+        Gpu.push_fragment_uniform(cmd, 0, sprite_ink_uniform(run.ink, transfer).to_bytes())
+        ink = .Some(run.ink)
+    }
+    let filter = if run.nearest_filter { r.nearest } else { r.linear }
+    Gpu.bind_fragment_sampler(pass, 0, run.texture ?? r.white, filter)
+    Gpu.draw_indexed_primitives(pass, run.index_count, 1, run.first_index, 0, 0)
+}
+
 priv fn draw_batch(r: Renderer2D, compiled: CompiledBatch2D, mesh: Mesh, cmd: CmdHandle, pass: RenderPassHandle,
     pipe: PipelineHandle, w: u32, h: u32, transfer: [f32; 4], ids: bool) -> PassCount needs { Gpu } {
     let drawn = PassCount {}
     if !compiled.runs.is_empty() {
-        Gpu.bind_pipeline(pass, pipe)
-        let viewport = Batch2DVertUniform { viewport_size: [r.width.to_f32(), r.height.to_f32(), 0.0, 0.0] }
-        Gpu.push_vertex_uniform(cmd, 0, viewport.to_bytes())
-        let active: Option<SpriteInk2D> = .None
-        Gpu.bind_vertex_buffer(pass, 0, mesh.vertices, 0)
-        Gpu.bind_index_buffer(pass, mesh.indices, 0, .U32)
+        bind_geometry(r, mesh, cmd, pass, pipe)
+        let ink: Option<SpriteInk2D> = .None
         for run in compiled.runs {
             let c = scissor_2d(r, run.clip, w, h)
-            if c.w == 0 || c.h == 0 { continue }
-            if !ids && active != .Some(run.ink) {
-                Gpu.push_fragment_uniform(cmd, 0, sprite_ink_uniform(run.ink, transfer).to_bytes())
-                active = .Some(run.ink)
-            }
+            if c.w == 0 || c.h == 0 || run.index_count == 0 { continue }
             Gpu.set_scissor(pass, c.x, c.y, c.w, c.h)
-            let filter = if run.nearest_filter { r.nearest } else { r.linear }
-            Gpu.bind_fragment_sampler(pass, 0, run.texture ?? r.white, filter)
-            Gpu.draw_indexed_primitives(pass, run.index_count, 1, run.first_index, 0, 0)
+            issue_geometry(r, cmd, pass, run, transfer, ids, mut ink)
             count_draw(mut drawn, run.index_count)
         }
     }
@@ -302,48 +427,87 @@ priv fn draw_batch(r: Renderer2D, compiled: CompiledBatch2D, mesh: Mesh, cmd: Cm
 }
 
 priv fn draw_overlay(r: Renderer2D, cmd: CmdHandle, pass: RenderPassHandle, pipe: PipelineHandle,
-    w: u32, h: u32, count: u32, ids: bool) -> PassCount needs { Gpu } {
+    w: u32, h: u32, plan: OverlayPlan, ids: bool) -> PassCount needs { Gpu } {
     let transfer: [f32; 4] = [encode_srgb_flag(r.format), 0.0, 0.0, 0.0]
-    let drawn = draw_batch(r, r.compiled, r.geometry.mesh, cmd, pass, pipe, w, h, transfer, ids)
-    if count > 0 {
-        Gpu.set_scissor(pass, 0, 0, w.to_i32(), h.to_i32())
-        draw_text(cmd, pass, r.text_pipe, r.text.mesh, r.atlas, r.linear, w, h, transfer, count)
+    if !plan.ordered {
+        let drawn = draw_batch(r, r.compiled, r.geometry.mesh, cmd, pass, pipe, w, h, transfer, ids)
+        if plan.text.vertices > 0 {
+            Gpu.set_scissor(pass, 0, 0, w.to_i32(), h.to_i32())
+            draw_text(cmd, pass, r.text_pipe, r.text.mesh, r.atlas, r.linear, w, h, transfer, plan.text.vertices)
+        }
+        return drawn
+    }
+    let drawn = PassCount {}
+    let ink: Option<SpriteInk2D> = .None
+    for run in r.overlay_runs {
+        let c = run.clip
+        if c.w == 0 || c.h == 0 { continue }
+        Gpu.set_scissor(pass, c.x, c.y, c.w, c.h)
+        if run.material is .Some(i) {
+            if run.rebind {
+                bind_geometry(r, r.geometry.mesh, cmd, pass, pipe)
+                ink = .None
+            }
+            let part = BatchRun2D { first_index: run.first, index_count: run.count, ..r.compiled.runs[i] }
+            issue_geometry(r, cmd, pass, part, transfer, ids, mut ink)
+            count_draw(mut drawn, run.count)
+        } else {
+            if run.rebind {
+                Gpu.bind_pipeline(pass, r.text_pipe)
+                let viewport = TextVertUniform { viewport_size: [w.to_f32(), h.to_f32(), 0.0, 0.0] }
+                Gpu.push_vertex_uniform(cmd, 0, viewport.to_bytes())
+                Gpu.push_fragment_uniform(cmd, 0, TextFragUniform { encode_srgb: transfer }.to_bytes())
+                Gpu.bind_fragment_sampler(pass, 0, r.atlas, r.linear)
+                Gpu.bind_vertex_buffer(pass, 0, r.text.mesh.vertices, 0)
+                Gpu.bind_index_buffer(pass, r.text.mesh.indices, 0, .U16)
+            }
+            let first = run.first
+            let end = first + run.count
+            while first < end {
+                let base = first - first % GLYPH_PAGE
+                let count = std.num.min(end - first, GLYPH_PAGE - (first - base))
+                Gpu.draw_indexed_primitives(pass, count, 1, first, (base / 6 * 4).to_i32(), 0)
+                first += count
+            }
+        }
     }
     drawn
 }
 
-/// Mirrors the batching in `draw_text`.
-priv fn text_pass(count: u32) -> PassCount {
-    let per_draw = TEXT_BATCH * 6
-    PassCount { draws: ((count.to_u64() + per_draw - 1) / per_draw).to_u32(), vertices: count }
-}
+priv fn text_pass(plan: OverlayPlan) -> PassCount { plan.text }
 
 /// Vertices copied by `prepare_overlay`: the batch stream when it has runs, plus four per glyph.
 priv fn overlay_upload_vertices(r: Renderer2D, quads: [TextQuad], ids: bool) -> u32 {
     let pitch: u64 = if ids { 28 } else { 32 }
     let batch = if r.compiled.runs.is_empty() { 0 } else { r.compiled.vertices.len() / pitch }
-    std.num.min(batch + quads.len() * 4, std.u32.MAX.to_u64()).to_u32()
+    let glyphs = if ids { 0 } else { quads.len() * 4 }
+    std.num.min(batch + glyphs, std.u32.MAX.to_u64()).to_u32()
 }
 
 /// Every bind of a prewarmed pipeline is a cache lookup.
 priv fn record_overlay_binds(mut t: PsoCacheTracker, has_runs: bool, pipe: PipelineHandle,
-    text_pipe: PipelineHandle, count: u32) {
-    if has_runs { let _ = t.record_bind(pipe) }
-    if count > 0 { let _ = t.record_bind(text_pipe) }
+    text_pipe: PipelineHandle, plan: OverlayPlan) {
+    if !plan.ordered {
+        if has_runs { let _ = t.record_bind(pipe) }
+        if plan.text.vertices > 0 { let _ = t.record_bind(text_pipe) }
+        return
+    }
+    for _ in 0..plan.geometry_binds { let _ = t.record_bind(pipe) }
+    for _ in 0..plan.text_binds { let _ = t.record_bind(text_pipe) }
 }
 
 pub fn Renderer2D.record_2d_with_pipe(mut r: Renderer2D, cmd: CmdHandle, target: TextureHandle, w: u32, h: u32,
     batch: Batch2D, quads: [TextQuad], clear: (f32, f32, f32, f32), pipe: PipelineHandle, ids: bool)
     -> OverlayCounts needs { Gpu } fails { GpuError } {
-    let count = prepare_overlay(mut r, cmd, batch, quads, ids)?
+    let plan = prepare_overlay(mut r, cmd, batch, quads, ids, w, h)?
     let encode = encode_srgb_flag(r.format)
     let (red, green, blue, alpha) = clear
     let bg = display_rgb(color.Rgb { r: red, g: green, b: blue }, encode)
     let pass = Gpu.begin_render_pass(cmd, clear_color(target, bg, alpha), .None)?
-    let overlay = draw_overlay(r, cmd, pass, pipe, w, h, count, ids)
+    let overlay = draw_overlay(r, cmd, pass, pipe, w, h, plan, ids)
     Gpu.end_render_pass(pass)
-    record_overlay_binds(mut r.pso_tracker, !r.compiled.runs.is_empty(), pipe, r.text_pipe, count)
-    OverlayCounts { upload_vertices: overlay_upload_vertices(r, quads, ids), overlay, text: text_pass(count) }
+    record_overlay_binds(mut r.pso_tracker, !r.compiled.runs.is_empty(), pipe, r.text_pipe, plan)
+    OverlayCounts { upload_vertices: overlay_upload_vertices(r, quads, ids), overlay, text: plan.text }
 }
 
 pub fn Renderer2D.record_2d(mut r: Renderer2D, cmd: CmdHandle, target: TextureHandle, w: u32, h: u32,
@@ -404,7 +568,7 @@ pub fn Renderer2D.record_hdr_2d(mut r: Renderer2D, cmd: CmdHandle, target: Textu
     if world_drawn {
         upload_stream(stream, r.dev, cmd, r.hdr_compiled.vertices, r.hdr_compiled.indices)?
     }
-    let text_count = prepare_overlay(mut r, cmd, hud, quads, false)?
+    let overlay_plan = prepare_overlay(mut r, cmd, hud, quads, false)?
     let .Some(sparks) = r.hdr_particles else { fail .PipelineCreationFailed }
     let spark_count = upload_hdr_particles(sparks, cmd, particles)?
     let .Some(post) = r.hdr_post else { fail .PipelineCreationFailed }
@@ -430,16 +594,16 @@ pub fn Renderer2D.record_hdr_2d(mut r: Renderer2D, cmd: CmdHandle, target: Textu
         texture: target, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 0.0, load_op: .Load, store_op: .Store
     }
     let pass = Gpu.begin_render_pass(cmd, keep, .None)?
-    let overlay = draw_overlay(r, cmd, pass, r.batch_pipe, w, h, text_count, false)
+    let overlay = draw_overlay(r, cmd, pass, r.batch_pipe, w, h, overlay_plan, false)
     Gpu.end_render_pass(pass)
-    let text = text_pass(text_count)
+    let text = overlay_plan.text
     r.hdr_frame.record_pass(.Overlay2D, overlay.draws, overlay.vertices, 0)
     r.hdr_frame.record_pass(.Text, text.draws, text.vertices, 0)
 
     if world_drawn { let _ = r.pso_tracker.record_bind(world_pipe) }
     if spark_count > 0 { let _ = r.pso_tracker.record_bind(sparks.pipeline(true)) }
     post.record_binds(mut r.pso_tracker, settings)
-    record_overlay_binds(mut r.pso_tracker, !r.compiled.runs.is_empty(), r.batch_pipe, r.text_pipe, text_count)
+    record_overlay_binds(mut r.pso_tracker, !r.compiled.runs.is_empty(), r.batch_pipe, r.text_pipe, overlay_plan)
     r.hdr_frame.pso_stats = r.pso_tracker.stats()
 }
 
