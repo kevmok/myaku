@@ -3,11 +3,12 @@ set -euo pipefail
 command -v blood >/dev/null 2>&1 || export PATH="$PATH:$HOME/.blood/bin"
 export LC_ALL=C
 
-usage() { echo "usage: tools/package_release.sh [--project DIR] [--out DIR] [--lab-bin PATH] [--verify]"; }
+usage() { echo "usage: tools/package_release.sh [--project DIR] [--out DIR] [--lab-bin PATH] [--asset-allow PATH] [--verify]"; }
 die() { echo "package_release: $*" >&2; exit 1; }
 out=
 project_dir=
 lab_bin_arg=
+asset_allow_arg=
 verify=false
 while (($#)); do
     case "$1" in
@@ -22,6 +23,10 @@ while (($#)); do
         --lab-bin)
             [[ -z "$lab_bin_arg" && -n "${2:-}" && "$2" != -* ]] || { usage >&2; exit 2; }
             lab_bin_arg=$2
+            shift 2 ;;
+        --asset-allow)
+            [[ -z "$asset_allow_arg" && -n "${2:-}" && "$2" != -* ]] || { usage >&2; exit 2; }
+            asset_allow_arg=$2
             shift 2 ;;
         --verify)
             if $verify; then usage >&2; exit 2; fi
@@ -95,7 +100,7 @@ verify_shipping_binary() {
     grep -Fq "$link " "$scratch/links" || die "missing bundled SDL3 link"
     if grep -E '/opt/homebrew|/usr/local' "$scratch/links"; then die "nonportable dependency"; fi
     strings "$bin" > "$scratch/strings"
-    if grep -E 'ObjectIdFragUniform|ObjectId3DFragUniform|bloodshot_export|TearHost|SandboxInspector|Showcase10|feature_clips_10|sizzle_audio|smoke_10|ArcaneLibrary|showcase/media' "$scratch/strings"; then
+    if grep -E 'ObjectIdFragUniform|ObjectId3DFragUniform|capture_scene_rgba|capture_object_id_rgba|capture_frame_rgba|capture_visibility_|capture_vfx_overdraw|read_object_ids|run_object_id_readback|init_with_diagnostics|cook_clip|register_cooked_|cook_impacts|attach_cooked_footsteps|bloodshot_export|TearHost|SandboxInspector|Showcase10|feature_clips_10|sizzle_audio|smoke_10|ArcaneLibrary|showcase/media' "$scratch/strings"; then
         die "lab diagnostics in shipping executable"
     fi
     if grep -E 'recipes/bloodshot|cook_bloodshot_glb|Bloodshot|Baku' "$scratch/strings"; then
@@ -120,8 +125,8 @@ verify_shipping_binary() {
         grep -Eq "$extra_required_re" "$scratch/symbols" ||
             die "missing expected project symbol '$extra_required_re' in --symbols build"
     fi
-    if grep -E '_blood[$](author|inspector|lab|lab_app|observe|plugin|codemode|myaku_mcp|mcp([._]stdio)?|lua|jsonrpc|http|baku)_' "$scratch/symbols"; then
-        die "Author/inspector/lab/observe/plugin/MCP/CodeMode/Lua/HTTP/Baku symbols in shipping executable"
+    if grep -E '_blood[$](audio_cook|author|draw_diag|inspector|lab|lab_app|observe|plugin|codemode|myaku_mcp|mcp([._]stdio)?|lua|jsonrpc|http|baku)_|capture_scene_rgba|capture_object_id_rgba|capture_frame_rgba|capture_visibility_|capture_vfx_overdraw|read_object_ids|run_object_id_readback|init_with_diagnostics|cook_clip|register_cooked_|cook_impacts|attach_cooked_footsteps' "$scratch/symbols"; then
+        die "Author/inspector/draw_diag/audio_cook/lab/observe/plugin/MCP/CodeMode/Lua/HTTP/Baku symbols in shipping executable"
     fi
     nm "$bin" > "$scratch/shipped-symbols"
     if grep -E '_blood_(ui|mac)_' "$scratch/shipped-symbols" "$scratch/symbols"; then
@@ -141,13 +146,13 @@ verify_shipping_binary() {
         blood pkg why ui.authority
     ) > "$scratch/why" 2>&1 || die "dependency query failed: $(cat "$scratch/why")"
     grep -Eq '^ *player -> gameui -> ui\.authority$' "$scratch/why" || die "dependency gate would be vacuous"
-    for dep in author inspector lab lab_app observe plugin myaku_mcp codemode mcp lua jsonrpc http studio studio_app studio_bloodui studio_sdl_gameui baku ui ui.app compat_tool; do
+    for dep in audio_cook author draw_diag inspector lab lab_app observe plugin myaku_mcp codemode mcp lua jsonrpc http studio studio_app studio_bloodui studio_sdl_gameui baku ui ui.app compat_tool; do
         (
             cd "$why_cwd"
             if [[ -n "$why_db" ]]; then export BLOOD_DB="$why_db"; fi
             blood pkg why "$dep"
         ) > "$scratch/why" 2>&1 || true
-        if grep -E '^ *player -> ' "$scratch/why"; then die "player depends on $dep"; fi
+        if grep -E '^ *player -> ' "$scratch/why" | grep -Fv -- '-[test]->'; then die "player depends on $dep"; fi
     done
 }
 
@@ -156,6 +161,7 @@ package_custom_project() {
     local dst=$2
     local lab_bin=$3
     local run_smoke=${4:-true}
+    local explicit_asset_allow=${5:-$asset_allow_arg}
     [[ -d "$proj" ]] || die "project directory not found: $proj"
 
     local stage_dir="$scratch/project-stage"
@@ -348,6 +354,64 @@ if ws_path is not None:
 if lock_path is not None:
     _ = read_nofollow(lock_path, "package.lock")
 
+# Preflight: detect pre-v0.3.9 starters that still depend on pkg/author in the shipping root.
+staged_src_texts = []
+for src_file in sorted(pathlib.Path(stage_dir, "src").rglob("*.blood")):
+    staged_src_texts.append((src_file.relative_to(stage_dir).as_posix(), src_file.read_text()))
+has_author_dep = bool(re.search(r'Dep\s*\{[^}]*name:\s*"author"', pkg_text))
+legacy_src_hits = [
+    rel for rel, txt in staged_src_texts
+    if re.search(r'\bimpl\s+author\.ProjectGame\b|\bauthor\.(run_project_cli|ProjectScenarioSpec|ProjectInput|ProjectCheckpoint|PresentSnapshot)\b', txt)
+]
+if has_author_dep or legacy_src_hits:
+    where = "package.blood" if has_author_dep else ", ".join(legacy_src_hits)
+    raise SystemExit(
+        f"legacy pre-v0.3.9 starter detected ({where} references pkg/author, which is forbidden in v0.3.9 shipping builds).\n"
+        "Migrate the project before packaging (see docs/playable-kits.md#migrating-a-v038-starter-to-v039):\n"
+        "  1. In package.blood, remove Dep { name: \"author\", ... } and ensure project (caps: []) + project_cli (caps: [.Fs, .Stdio]) are listed.\n"
+        "  2. In src/*.blood, replace author.Project*/Present*/Error with project.*, delete StarterProjectAdapter (and its to_proj_*/from_proj_input helpers), remove the `if project_cli.has_dev_flag(...) { return author.run_project_dev_cli(...) }` branch from main(), and call project_cli.run_project_cli(mut game, ...).\n"
+        "  3. For dev-only reload/snapshot flags (--dump-snapshots, --emit-reload-checkpoint, --verify-reload-checkpoint), keep author only in a separate dev/ workspace member (`blood build --frozen dev`).\n"
+        "  4. Re-run tools/package_release.sh --project <dir> --verify."
+    )
+
+combined_src = "\n".join(txt for _, txt in staged_src_texts)
+has_content_paths = bool(re.search(r'\bpub\s+fn\s+project_content_paths\s*\(', combined_src))
+if re.search(r'\bpub\s+fn\s+load_project_game\s*\(', combined_src):
+    contract_mode = "v1"
+elif re.search(r'\bpub\s+fn\s+project_factory\s*\(', combined_src):
+    contract_mode = "v2_factory"
+elif re.search(r'\bpub\s+fn\s+load_project_factory\s*\(', combined_src):
+    contract_mode = "v2_load_factory"
+elif (
+    re.search(r'\bpub\s+fn\s+v2_meta\s*\(', combined_src)
+    and re.search(r'\bpub\s+fn\s+v2_scenarios\s*\(', combined_src)
+    and re.search(r'\bpub\s+fn\s+v2_create\s*\(', combined_src)
+):
+    contract_mode = "v2_with"
+else:
+    raise SystemExit(
+        "project src/ does not export a shipping entry point: expected `pub fn load_project_game(...)` (v1) "
+        "or `pub fn project_factory()` / `pub fn load_project_factory()` / `pub fn v2_meta()+v2_scenarios()+v2_create(...)` (v2)"
+    )
+
+def validate_shipping_asset_path(p):
+    lower = p.lower()
+    for ext in (".blood", ".o", ".a", ".dylib", ".so", ".dll"):
+        if lower.endswith(ext):
+            raise SystemExit(f"forbidden source or binary asset path in manifest: {p}")
+    parts = lower.split("/")
+    banned_top = {
+        "engine", "src", "dev", "tools", "tests", "showcase", "fixtures", "fixture",
+        "plugins", "dist", "target", "build", "starters",
+    }
+    if parts[0] in banned_top:
+        raise SystemExit(f"forbidden non-shipping asset root in manifest: {p}")
+    if parts[-1] in {"package.lock", "myaku.lock", "blood-lint.json"}:
+        raise SystemExit(f"forbidden project metadata file in manifest: {p}")
+    for part in parts:
+        if part.startswith(".") or part in {"showcase", "fixture", "fixtures"}:
+            raise SystemExit(f"forbidden asset path component in manifest: {p}")
+
 manifest_bytes = read_nofollow(manifest_path, assets_rel)
 try:
     manifest = json.loads(manifest_bytes.decode("utf-8"))
@@ -392,8 +456,7 @@ for idx, entry in enumerate(entries):
     if not isinstance(deps, list) or not all(isinstance(d, str) for d in deps):
         raise SystemExit(f"asset manifest entry {p!r} depends_on must be a string list")
     validate_safe_rel(p, label=f"manifest entry {idx}")
-    if p.startswith("showcase/"):
-        raise SystemExit(f"forbidden showcase asset path in manifest: {p}")
+    validate_shipping_asset_path(p)
     if p in index:
         raise SystemExit(f"duplicate asset path in manifest: {p}")
     index[p] = (idx, required, deps)
@@ -441,21 +504,30 @@ raw_name = game.get("name", "custom-game")
 if not isinstance(raw_name, str):
     raise SystemExit("game.json name must be a string")
 bin_name = re.sub(r'[^a-z0-9_-]+', '-', raw_name.lower()).strip('-_') or "custom-game"
+kit_slug = game.get("kit", "")
+if not isinstance(kit_slug, str):
+    kit_slug = ""
 print(proj_canon)
 print(bin_name)
 print(m.group(1))
 print(assets_rel)
+print(kit_slug)
+print(contract_mode)
+print("1" if has_content_paths else "0")
 for p in pack_paths:
     print("PACK:" + p)
 PY
 ) || die "failed to validate project $proj"
 
-    local bin_name proj_pkg assets_rel
+    local bin_name proj_pkg assets_rel kit_slug contract_mode has_content_paths
     proj=$(printf '%s\n' "$meta" | sed -n '1p')
     bin_name=$(printf '%s\n' "$meta" | sed -n '2p')
     proj_pkg=$(printf '%s\n' "$meta" | sed -n '3p')
     assets_rel=$(printf '%s\n' "$meta" | sed -n '4p')
-    [[ -n "$proj" && -n "$bin_name" && -n "$proj_pkg" && -n "$assets_rel" ]] || die "empty project metadata"
+    kit_slug=$(printf '%s\n' "$meta" | sed -n '5p')
+    contract_mode=$(printf '%s\n' "$meta" | sed -n '6p')
+    has_content_paths=$(printf '%s\n' "$meta" | sed -n '7p')
+    [[ -n "$proj" && -n "$bin_name" && -n "$proj_pkg" && -n "$assets_rel" && -n "$contract_mode" ]] || die "empty project metadata"
 
     local pack_paths=()
     while IFS= read -r line; do
@@ -475,115 +547,7 @@ PY
     cp -R "$stage_dir/src/." "$ws/project_pkg/src/"
 
     # Copy only the transitive shipping pkg/ dependency closure into the isolated temporary workspace.
-    python3 - "$root" "$ws" "$stage_dir/package.blood" "$proj_pkg" <<'PY'
-import json, pathlib, re, shutil, sys
-root = pathlib.Path(sys.argv[1])
-ws = pathlib.Path(sys.argv[2])
-proj_pkg_file = pathlib.Path(sys.argv[3])
-proj_pkg = sys.argv[4]
-
-forbidden = {"pkg/author", "pkg/inspector", "pkg/lab", "pkg/observe", "pkg/plugin", "pkg/codemode", "pkg/myaku_mcp", "pkg/studio"}
-
-# Rewrite project package.blood to resolve engine deps against ../pkg and drop entry.
-pkg_src = proj_pkg_file.read_text()
-pkg_src = pkg_src.replace("engine/pkg/", "../pkg/")
-pkg_src = re.sub(r'^\s*entry:\s*"[^"]*"\s*\n?', '', pkg_src, flags=re.MULTILINE)
-(ws / "project_pkg" / "package.blood").write_text(pkg_src)
-
-# Rewrite apps/player/package.blood to add the exact project package and shipping_main entry.
-host_pkg_src = (root / "apps/player/package.blood").read_text()
-host_pkg_src = host_pkg_src.replace("../../pkg/", "../pkg/")
-host_pkg_src = host_pkg_src.replace(
-    "    deps: [\n",
-    f'    deps: [\n        Dep {{ name: "{proj_pkg}", source: .Path {{ path: "../project_pkg" }}, caps: [.Fs, .Stdio] }}\n',
-    1,
-)
-(ws / "host_pkg" / "package.blood").write_text(host_pkg_src)
-
-ws_root = (root).resolve()
-visited = set()
-blood_deps = set()
-queue = [
-    (ws / "host_pkg" / "package.blood", root / "apps/player"),
-    (ws / "project_pkg" / "package.blood", ws / "project_pkg"),
-]
-shipping_members = []
-while queue:
-    mpath, orig_dir = queue.pop(0)
-    text = mpath.read_text()
-    for bname in re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)",\s*source:\s*\.Blood', text):
-        blood_deps.add(bname)
-    for rel in re.findall(r'\.Path\s*\{\s*path:\s*"([^"]+)"\s*\}', text):
-        if rel == "../project_pkg":
-            continue
-        if rel.startswith("../pkg/"):
-            target = (root / rel[3:]).resolve()
-        else:
-            target = (orig_dir / rel).resolve()
-        try:
-            rel_to_root = target.relative_to(ws_root).as_posix()
-        except ValueError:
-            raise SystemExit(f"unsupported external path dep: {rel}")
-        if rel_to_root in visited:
-            continue
-        if rel_to_root in forbidden or not rel_to_root.startswith("pkg/"):
-            raise SystemExit(f"forbidden or unexpected dependency in shipping closure: {rel_to_root}")
-        visited.add(rel_to_root)
-        shipping_members.append(rel_to_root)
-        dst = ws / rel_to_root
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        def skip_nested_and_dev(dirpath, names):
-            cur = pathlib.Path(dirpath).resolve()
-            ignored = []
-            for n in names:
-                if n.endswith("_tests.blood") or n.endswith(".o") or n.endswith(".a"):
-                    ignored.append(n)
-                    continue
-                child = cur / n
-                if child.is_dir() and child != target and (child / "package.blood").is_file():
-                    ignored.append(n)
-            return ignored
-
-        shutil.copytree(target, dst, dirs_exist_ok=True, ignore=skip_nested_and_dev)
-        queue.append((target / "package.blood", target))
-
-# Filter package.lock to the transitive closure of shipping .Blood deps so zero
-# non-shipping packages (http, tls, lua, mcp, jsonrpc) appear in the temp workspace lock.
-lock_text = (root / "package.lock").read_text()
-blocks = {}
-for m in re.finditer(r'    LockedDep\s*\{.*?\n    \}', lock_text, flags=re.DOTALL):
-    blk = m.group(0)
-    nm = re.search(r'name:\s*"([^"]+)"', blk)
-    if not nm:
-        continue
-    deps_m = re.search(r'deps:\s*\[([^\]]*)\]', blk)
-    sub = re.findall(r'"([^"]+)"', deps_m.group(1)) if deps_m else []
-    blocks[nm.group(1)] = (blk, sub)
-
-needed_blood = set()
-bq = list(blood_deps)
-while bq:
-    name = bq.pop(0)
-    if name in needed_blood:
-        continue
-    needed_blood.add(name)
-    if name in blocks:
-        for sub in blocks[name][1]:
-            if sub not in needed_blood:
-                bq.append(sub)
-
-forbidden_blood = {"http", "tls", "tls.io", "lua", "mcp", "mcp.stdio", "jsonrpc", "html", "schedule"}
-bad_blood = needed_blood & forbidden_blood
-if bad_blood:
-    raise SystemExit(f"forbidden .Blood dependency in shipping closure: {sorted(bad_blood)}")
-
-filtered_blocks = [blocks[n][0] for n in sorted(needed_blood) if n in blocks]
-(ws / "package.lock").write_text("Lock {\n  deps: [\n" + "\n".join(filtered_blocks) + "\n  ]\n}\n")
-
-shipping_members.sort()
-all_members = ["project_pkg", "host_pkg"] + shipping_members
-(ws / "workspace.blood").write_text(f'Workspace {{ toolchain: "0.0.26", members: {json.dumps(all_members)} }}\n')
-PY
+    python3 "$root/tools/stage_shipping_ws.py" "$root" "$ws" "$stage_dir/package.blood" "$proj_pkg"
 
     local file
     for file in "$root"/apps/player/*.blood; do
@@ -594,12 +558,20 @@ PY
             *) cp "$file" "$ws/host_pkg/" ;;
         esac
     done
-    cat > "$ws/host_pkg/shipping_main.blood" <<EOF
+    local content_paths_expr="[]"
+    if [[ "$has_content_paths" == "1" ]]; then
+        content_paths_expr="${proj_pkg}.project_content_paths()"
+    fi
+    local required_proj_re
+    case "$contract_mode" in
+        v1)
+            required_proj_re="_blood[\$]${proj_pkg}_${proj_pkg}\\."
+            cat > "$ws/host_pkg/shipping_main.blood" <<EOF
 namespace player
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let base = provide { platform.Native } { platform.base_path() }
-    let inputs = load_shipping_project_inputs(std.os.args(), base, ${proj_pkg}.project_content_paths()) catch {
+    let inputs = load_shipping_project_inputs(std.os.args(), base, ${content_paths_expr}) catch {
         ShippingStartError { detail, exit_code } => {
             std.sys.Stdio.eprintln("${bin_name}: \$detail")
             return exit_code
@@ -619,6 +591,81 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     }
 }
 EOF
+            ;;
+        v2_factory)
+            required_proj_re="_blood[\$]${proj_pkg}_${proj_pkg}\\."
+            cat > "$ws/host_pkg/shipping_main.blood" <<EOF
+namespace player
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let base = provide { platform.Native } { platform.base_path() }
+    let inputs = load_shipping_project_inputs(std.os.args(), base, ${content_paths_expr}) catch {
+        ShippingStartError { detail, exit_code } => {
+            std.sys.Stdio.eprintln("${bin_name}: \$detail")
+            return exit_code
+        }
+    }
+    if inputs.exit_now {
+        return inputs.exit_code
+    }
+    provide { platform.Native, platform.SdlGpu, platform.SdlAudio } {
+        run_project_host_entry_factory(${proj_pkg}.project_factory(), move inputs)
+    }
+}
+EOF
+            ;;
+        v2_load_factory)
+            required_proj_re="_blood[\$]${proj_pkg}_${proj_pkg}\\."
+            cat > "$ws/host_pkg/shipping_main.blood" <<EOF
+namespace player
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let base = provide { platform.Native } { platform.base_path() }
+    let inputs = load_shipping_project_inputs(std.os.args(), base, ${content_paths_expr}) catch {
+        ShippingStartError { detail, exit_code } => {
+            std.sys.Stdio.eprintln("${bin_name}: \$detail")
+            return exit_code
+        }
+    }
+    if inputs.exit_now {
+        return inputs.exit_code
+    }
+    let factory = ${proj_pkg}.load_project_factory(inputs.scene_json, inputs.content, inputs.play_json) catch {
+        e => {
+            std.sys.Stdio.eprintln("${bin_name}: project load failed: \$e")
+            return 1
+        }
+    }
+    provide { platform.Native, platform.SdlGpu, platform.SdlAudio } {
+        run_project_host_entry_factory(factory, move inputs)
+    }
+}
+EOF
+            ;;
+        v2_with)
+            required_proj_re="_blood[\$]${proj_pkg}_${proj_pkg}\\."
+            cat > "$ws/host_pkg/shipping_main.blood" <<EOF
+namespace player
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let base = provide { platform.Native } { platform.base_path() }
+    let inputs = load_shipping_project_inputs(std.os.args(), base, ${content_paths_expr}) catch {
+        ShippingStartError { detail, exit_code } => {
+            std.sys.Stdio.eprintln("${bin_name}: \$detail")
+            return exit_code
+        }
+    }
+    if inputs.exit_now {
+        return inputs.exit_code
+    }
+    provide { platform.Native, platform.SdlGpu, platform.SdlAudio } {
+        run_project_host_entry_factory_with(${proj_pkg}.v2_meta(), ${proj_pkg}.v2_scenarios(), ${proj_pkg}.v2_create, move inputs)
+    }
+}
+EOF
+            ;;
+        *) die "unsupported contract mode: $contract_mode" ;;
+    esac
 
     local bin="$dst/$bin_name"
     local symbols_bin="$scratch/${bin_name}-symbols"
@@ -637,16 +684,24 @@ EOF
         "$bin" \
         "$symbols_bin" \
         '_blood[$]player_player\.main[$]' \
-        "_blood[\$]${proj_pkg}_${proj_pkg}\\.load_project_game[\$]" \
+        "$required_proj_re" \
         "$ws" \
         "$ws_db"
     if $verify; then
-        # Expected paths come from the declared input manifest, not the packed archive.
-        local asset_allow="$scratch/project.assets.allow"
-        printf '%s\n' "${pack_paths[@]}" | LC_ALL=C sort -u > "$asset_allow"
-        local std_allow="$root/tests/isolation/generated.assets.allow"
-        if cmp -s "$asset_allow" "$std_allow"; then
-            asset_allow="$std_allow"
+        # Never auto-generate the expected asset policy from pack_paths. Require either
+        # an independently reviewed starter allowlist or an explicit --asset-allow file.
+        local asset_allow=""
+        if [[ -n "$explicit_asset_allow" ]]; then
+            [[ -f "$explicit_asset_allow" ]] || die "--asset-allow file not found: $explicit_asset_allow"
+            asset_allow=$(cd "$(dirname "$explicit_asset_allow")" && pwd -P)/$(basename "$explicit_asset_allow")
+        else
+            case "$kit_slug" in
+                topdown2d) asset_allow="$root/tests/isolation/generated.topdown2d.assets.allow" ;;
+                toy2d|arcade2d|platformer2d|sandbox3d|cozy3d|character3d)
+                    asset_allow="$root/tests/isolation/generated.assets.allow" ;;
+                *)
+                    die "custom project verification requires an independently reviewed asset allowlist; pass --asset-allow PATH" ;;
+            esac
         fi
         (cd "$root" && "$audit_bin" --generated macos "$bin" "$symbols_bin" "$pak" "$ws" "$proj_pkg" "$asset_allow") ||
             die "shipping_audit --generated failed"
@@ -840,21 +895,95 @@ PY
         die "package_release.sh --project failed without reporting the symlink violation"
     }
 
-    # Verify custom assets_manifest path in game.json and skipping absent required=false entries.
+    # Verify custom assets_manifest path, multi-file src/ module, legitimate game prose,
+    # creator recipes/ asset folder, and explicit --asset-allow policy.
     alt_proj="$scratch/custom-alt-manifest"
     alt_out="$scratch/custom-alt-out"
     cp -R "$custom_proj" "$alt_proj"
-    python3 - "$alt_proj" <<'PY'
+    cat > "$alt_proj/src/score.blood" <<'BLOOD'
+namespace game_custom_game
+
+pub fn custom_flavor_credit() -> str {
+    "Secret Lab — Author: Kim"
+}
+BLOOD
+    mkdir -p "$alt_proj/recipes"
+    printf '{"id":"iron_sword","damage":12}\n' > "$alt_proj/recipes/sword.json"
+    python3 - "$alt_proj" "$scratch/alt.assets.allow" <<'PY'
 import json, pathlib, sys
 proj = pathlib.Path(sys.argv[1])
+allow_out = pathlib.Path(sys.argv[2])
 game = json.loads((proj / "game.json").read_text())
 game["assets_manifest"] = "custom.assets.json"
 (proj / "game.json").write_text(json.dumps(game, indent=2) + "\n")
 manifest = json.loads((proj / "assets.manifest.json").read_text())
 (proj / "assets.manifest.json").unlink()
+manifest["entries"].append({"path": "recipes/sword.json", "kind": "data", "required": True})
 manifest["entries"].append({"path": "optional/missing.json", "kind": "raw_data", "required": False})
 (proj / "custom.assets.json").write_text(json.dumps(manifest, indent=2) + "\n")
+main_p = proj / "src" / "main.blood"
+main_src = main_p.read_text()
+assert "g.custom_bonus += 7" in main_src
+main_p.write_text(main_src.replace(
+    'events.emit("custom_spark", "hero", g.custom_bonus)',
+    'events.emit("custom_spark", custom_flavor_credit(), g.custom_bonus)',
+    1,
+))
+expected = sorted([
+    "actions.json",
+    "assets/fonts/JetBrainsMono-Regular.ttf",
+    "custom.assets.json",
+    "game.json",
+    "recipes/sword.json",
+    "scenarios/play.json",
+    "scenarios/smoke.json",
+    "scenes/main.json",
+])
+allow_out.write_text("\n".join(expected) + "\n")
 PY
-    package_custom_project "$alt_proj" "$alt_out" "$lab" true
+    package_custom_project "$alt_proj" "$alt_out" "$lab" true "$scratch/alt.assets.allow"
+
+    # Negative control (Astra B2): adding engine/pkg/author/reload.blood to assets.manifest.json MUST fail.
+    leak_proj="$scratch/custom-leak-asset"
+    leak_out="$scratch/custom-leak-out"
+    cp -R "$custom_proj" "$leak_proj"
+    python3 - "$leak_proj/assets.manifest.json" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+m = json.loads(p.read_text())
+m["entries"].append({"path": "engine/pkg/author/reload.blood", "kind": "data", "required": True})
+p.write_text(json.dumps(m, indent=2) + "\n")
+PY
+    if bash "$root/tools/package_release.sh" --project "$leak_proj" --out "$leak_out" --lab-bin "$lab" --verify > "$scratch/leak-asset.log" 2>&1; then
+        die "package_release.sh unexpectedly accepted engine/pkg/author/reload.blood in assets.manifest.json"
+    fi
+    grep -Eqi 'forbidden|reload\.blood' "$scratch/leak-asset.log" || {
+        cat "$scratch/leak-asset.log" >&2
+        die "package_release.sh failed without reporting forbidden authoring source asset"
+    }
+
+    # Negative control (Opus B1): pre-v0.3.9 starter depending on author MUST fail with actionable migration guidance.
+    legacy_proj="$scratch/custom-legacy-v038"
+    legacy_out="$scratch/custom-legacy-out"
+    cp -R "$custom_proj" "$legacy_proj"
+    python3 - "$legacy_proj" <<'PY'
+import pathlib, sys
+proj = pathlib.Path(sys.argv[1])
+pkg = (proj / "package.blood").read_text()
+(proj / "package.blood").write_text(pkg.replace(
+    '    deps: [\n',
+    '    deps: [\n        Dep { name: "author", source: .Path { path: "engine/pkg/author" } }\n',
+    1,
+))
+src = (proj / "src/main.blood").read_text()
+(proj / "src/main.blood").write_text(src.replace("impl project.ProjectGame for StarterGame", "impl author.ProjectGame for StarterGame", 1))
+PY
+    if bash "$root/tools/package_release.sh" --project "$legacy_proj" --out "$legacy_out" --lab-bin "$lab" --verify > "$scratch/legacy-v038.log" 2>&1; then
+        die "package_release.sh unexpectedly accepted a pre-v0.3.9 author-dependent starter"
+    fi
+    grep -Eq 'migrating-a-v038-starter-to-v039|legacy pre-v0\.3\.9 starter' "$scratch/legacy-v038.log" || {
+        cat "$scratch/legacy-v038.log" >&2
+        die "package_release.sh failed without actionable v0.3.8 -> v0.3.9 migration instructions"
+    }
 fi
 echo "Release verified at $out"
