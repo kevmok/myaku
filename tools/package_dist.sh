@@ -174,6 +174,14 @@ and build pinned playable projects (`myaku.toolchain.json`).
 
 Quickstart:
   ./bin/myaku doctor
+  ./bin/myaku new first --template 2d
+  ./bin/myaku sdk fetch first
+  ./bin/myaku play first --headless --json
+  ./bin/myaku play first --frames 3
+  ./bin/myaku play first
+  ./bin/myaku new second --template 3d
+  ./bin/myaku play second --headless --json
+  ./bin/myaku play second --frames 3
   ./bin/myaku new lantern --template topdown2d
   ./bin/myaku play lantern --headless
   ./bin/myaku play lantern --headless --json
@@ -186,10 +194,9 @@ Quickstart:
   ./bin/myaku-studio --mode workbench --model ./starter/assets/models/hero_explorer.glb
   ./bin/myaku mcp --print-client-config claude --allow-writes
 
-Note: Installed compiled live play (`myaku play <dir>` without `--headless`) outside
-a Myaku source checkout returns `installed_host_unavailable` until v0.3.13. Use
-`cd <myaku-checkout> && myaku play /path/to/game`, `myaku play <dir> --headless`,
-or `blood run --frozen .` inside the generated project.
+Install the pinned Blood compiler on PATH for compiled projects. The fetch
+step can be skipped when the locked dependencies are already cached.
+Change STEP_SCORE in first/src/main.blood to 2 and replay to see a faster bounce.
 
 Full guide: https://github.com/kevmok/myaku
 README
@@ -351,6 +358,12 @@ PYEOF
         cli="$test_home/bin/myaku"
         cd "$scratch/games"
         "$cli" metrics audit
+        verify_installed_live() {
+            local game="$1" log="$scratch/$1-inst-live.log"
+            env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
+                MYAKU_HOME="$test_home" "$cli" play "$game" --frames 3 > "$log" 2>&1
+            grep -Eq '^myaku-player: presented=[1-3] \(frames=3\); exiting cleanly$' "$log"
+        }
         for kit in toy2d arcade2d topdown2d platformer2d cozy3d sandbox3d character3d; do
             env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR \
                 MYAKU_HOME="$test_home" "$cli" new "$kit" --template "$kit"
@@ -389,19 +402,13 @@ assert re.search(rf'(?:^|\s)state_hash={ref["state_hash"]}(?:\s|$)', human), (
     f"{kit} human output missing exact token state_hash={ref['state_hash']}: {human!r}"
 )
 PYEOF
-            # Until v0.3.13, installed compiled live play outside a checkout must fail with installed_host_unavailable and zero fallback.
-            set +e
-            MYAKU_HOME="$test_home" "$cli" play "$kit" --frames 3 > "$scratch/$kit-inst-live.log" 2>&1
-            inst_live_rc=$?
-            set -e
-            test "$inst_live_rc" -ne 0
-            grep -Fq "installed_host_unavailable" "$scratch/$kit-inst-live.log"
+            verify_installed_live "$kit"
             (cd "$kit" && MYAKU_HOME="$test_home" "$cli" studio --hidden --auto-exit-frames 3 --screenshot-out "$scratch/$kit.png")
             test -s "$scratch/$kit.png"
         done
 
         # Verify minimal 2d/3d templates emit pinned SDK projects without checkout paths,
-        # carry pinned-specific AGENTS.md, and compile & run offline even with an empty BLOOD_PKG_CACHE.
+        # carry pinned instructions and run through the installed headless and interactive hosts.
         cold_home="$scratch/cold-home"
         cold_pkg_cache="$scratch/cold-pkg-cache"
         mkdir -p "$cold_home" "$cold_pkg_cache"
@@ -412,8 +419,10 @@ PYEOF
             if grep -Fq "../myaku" "min_$tmpl/package.blood"; then die "min_$tmpl/package.blood leaked ../myaku"; fi
             grep -Fq "myaku sdk run" "min_$tmpl/AGENTS.md" || die "min_$tmpl/AGENTS.md missing pinned instructions"
             env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
-                HOME="$cold_home" BLOOD_PKG_CACHE="$cold_pkg_cache" MYAKU_HOME="$test_home" \
-                "$cli" sdk run "min_$tmpl"
+                MYAKU_HOME="$test_home" "$cli" play "min_$tmpl" --headless --json > "$scratch/min_$tmpl-cli.json"
+            grep -Fq '"passed":true' "$scratch/min_$tmpl-cli.json"
+            grep -Fq '"checkpoint_verified":true' "$scratch/min_$tmpl-cli.json"
+            verify_installed_live "min_$tmpl"
         done
 
         # Opus M10: cold BLOOD_PKG_CACHE on a pinned kit fails closed offline with actionable `myaku sdk fetch` hint.
@@ -435,10 +444,10 @@ PYEOF
         # Opus B1 / Astra M3: unpacked portable tarball (bin/, sdk/, starter/ — no install.sh!) with empty HOME.
         portable_dir="$scratch/portable-unpack"
         mkdir -p "$portable_dir"
-        tar -xzf "$tarball" -C "$portable_dir"
+        tar -xzf "$out/$tar_name" -C "$portable_dir"
         portable_cli="$portable_dir/myaku/bin/myaku"
         env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u MYAKU_HOME -u BLOOD_DB \
-            HOME="$cold_home" "$portable_cli" new portable_toy --template toy2d --out "$scratch/games/portable_toy"
+            HOME="$cold_home" "$portable_cli" new toy2d --template toy2d --out "$scratch/games/portable_toy"
         env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u MYAKU_HOME -u BLOOD_DB \
             HOME="$cold_home" BLOOD_PKG_CACHE="${BLOOD_PKG_CACHE:-$HOME/.cache/blood/v1/pkgs}" \
             "$portable_cli" play "$scratch/games/portable_toy" --headless --json > "$scratch/portable-toy.json"
@@ -496,7 +505,8 @@ PYEOF
         # Opus M5: package_release.sh --project refuses a pinned project when its pinned SDK is absent.
         set +e
         env -u MYAKU_HOME -u MYAKU_SDK_DIR HOME="$cold_home" \
-            bash "$root/tools/package_release.sh" --project "$reloc_proj" --out "$scratch/pkg-pin-fail" > "$scratch/pkg-pin-fail.log" 2>&1
+            BLOOD_PKG_CACHE="${BLOOD_PKG_CACHE:-$HOME/.cache/blood/v1/pkgs}" \
+            bash "$root/tools/package_release.sh" --lab-bin "$myaku_bin" --project "$reloc_proj" --out "$scratch/pkg-pin-fail" > "$scratch/pkg-pin-fail.log" 2>&1
         pkg_pin_fail_rc=$?
         set -e
         test "$pkg_pin_fail_rc" -ne 0

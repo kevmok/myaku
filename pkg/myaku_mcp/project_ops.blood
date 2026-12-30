@@ -24,11 +24,9 @@ priv const CLEAN_ENV_ALLOWLIST: [str; 11] = [
     "LD_LIBRARY_PATH"
 ]
 
-priv const READ_ALLOWLIST_ENV_SCRIPT: str =
-    r#"for k in PATH HOME TMPDIR BLOOD_DB BLOOD_PKG_CACHE BLOOD_TOOLCHAIN BLOOD_CC BLOOD_CPU LC_ALL LIBRARY_PATH LD_LIBRARY_PATH MYAKU_SDL3_CACHE MYAKU_HOME MYAKU_SDK_DIR; do eval "set -- \"\${$k+x}\" \"\$$k\""; if [ "$1" = x ]; then printf '%s=%s\0' "$k" "$2"; fi; done"#
-
 priv struct HostProjectEnv {
     env: Vec<str> = []
+    sdl_cache: Option<str> = .None
     myaku_home: Option<str> = .None
     myaku_sdk_dir: Option<str> = .None
 }
@@ -44,6 +42,7 @@ priv struct StagedProjectFile {
 }
 
 priv struct ProjectBuildResult {
+    runtime_env: Option<Vec<str>> = .None
     ok: bool
     summary: str
     audit: Vec<str>
@@ -146,30 +145,34 @@ priv fn non_empty_trimmed_opt(opt: Option<str>) -> Option<str> {
     if t.is_empty() { .None } else { .Some(t) }
 }
 
-/// Reads `CLEAN_ENV_ALLOWLIST` plus host-only `MYAKU_SDL3_CACHE`, `MYAKU_HOME`, and `MYAKU_SDK_DIR`
-/// without requiring `std.sys.Env`. Host SDK paths are never forwarded in `HostProjectEnv.env`.
-priv fn read_host_project_env() -> HostProjectEnv needs { std.sys.Fs, std.sys.Process } {
-    let cmd = std.sys.command("/bin/sh")
-    cmd.args = ["-c", READ_ALLOWLIST_ENV_SCRIPT.clone()]
-    cmd.timeout_ns = 5_000_000_000
-    cmd.stdout = .Capture
-    cmd.stderr = .Capture
-    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return HostProjectEnv {} }
-    if out.timed_out || !(out.status is .Code { code: 0 }) { return HostProjectEnv {} }
-    let raw = out.stdout.split("\x00")
-    let cache_override = project_env_value(raw, "MYAKU_SDL3_CACHE")
-    let myaku_home = non_empty_trimmed_opt(project_env_value(raw, "MYAKU_HOME"))
-    let myaku_sdk_dir = non_empty_trimmed_opt(project_env_value(raw, "MYAKU_SDK_DIR"))
-    let env = clean_env_from_entries(raw)
-    apply_pinned_sdl_link_env(mut env, cache_override)
-    HostProjectEnv { env, myaku_home, myaku_sdk_dir }
+// The bridge grants Process but not Env. Read one named value at a time so
+// embedded newlines cannot inject entries and unrelated secrets are never captured.
+pub fn host_project_var(key: str) -> Option<str> needs { std.sys.Process } {
+    if !has_name(CLEAN_ENV_ALLOWLIST, key) && !has_name(["MYAKU_HOME", "MYAKU_SDK_DIR", "MYAKU_SDL3_CACHE"], key) {
+        return .None
+    }
+    let cmd = std.sys.command("/usr/bin/printenv")
+    cmd.args = [key.clone()]
+    cmd.timeout_ns = 2_000_000_000
+    let .Ok(out) = try std.sys.run_bytes(cmd, 65536) else { return .None }
+    if out.timed_out || out.truncated || !(out.status is .Code { code: 0 }) { return .None }
+    let .Ok(raw) = try std.bytes.to_str(out.stdout) else { return .None }
+    if !raw.ends_with("\n") { return .None }
+    .Some(raw[..raw.len() - 1].clone())
 }
 
-/// Reads only `CLEAN_ENV_ALLOWLIST` from the host process without requiring `std.sys.Env`
-/// on the engine bridge layers. Fails closed to an empty environment on any error so ambient
-/// credentials can never leak into a build or compiled game binary.
-priv fn clean_project_env() -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
-    read_host_project_env().env
+priv fn read_host_project_env() -> HostProjectEnv needs { std.sys.Fs, std.sys.Process } {
+    let env: Vec<str> = []
+    for key in CLEAN_ENV_ALLOWLIST {
+        if host_project_var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    let cache = host_project_var("MYAKU_SDL3_CACHE")
+    apply_pinned_sdl_link_env(mut env, cache)
+    HostProjectEnv {
+        env, sdl_cache: cache
+        myaku_home: non_empty_trimmed_opt(host_project_var("MYAKU_HOME"))
+        myaku_sdk_dir: non_empty_trimmed_opt(host_project_var("MYAKU_SDK_DIR"))
+    }
 }
 
 priv fn mcp_sdk_store_roots(st: EngineState, host: HostProjectEnv) -> Vec<str> needs { std.sys.Process } {
@@ -209,6 +212,8 @@ priv fn mcp_default_sdk_dir(st: EngineState, host: HostProjectEnv) -> Option<str
 
 priv fn build_error_to_bridge(e: project_build.BuildError) -> codemode.BridgeError {
     let code = match e {
+        .Process { .. } if e.code() == "compiler_not_found" => "compiler_not_found"
+        .Process { .. } => "project_build_failed"
         .SymlinkRefused { .. } | .InvalidPath { .. } => "invalid_path"
         _ => "project_invalid"
     }
@@ -553,131 +558,7 @@ priv fn compute_project_build_hash(project_dir: str, use_dev: bool = false) -> P
     ProjectBuildKey { hash: std.hash.fnv1a(full), digest: std.enc.hex_32(full) }
 }
 
-priv struct VerifiedCompilerId {
-    version: str
-    commit: str
-    vintage: str
-}
-
-priv fn compute_staged_pinned_build_key(
-    stage_digest: str
-    compiler: VerifiedCompilerId
-    use_dev: bool
-    pin: project_build.ProjectToolchainPin
-) -> ProjectBuildKey {
-    let digest = std.hash.Blake3.new()
-    digest.update("pinned-sdk-stage-v2\x00")
-    digest.update(stage_digest)
-    digest.update(b"\x00")
-    digest.update(if use_dev { "dev" } else { "ship" })
-    digest.update(b"\x00")
-    digest.update(compiler.version)
-    digest.update(b"\x00")
-    digest.update(compiler.commit)
-    digest.update(b"\x00")
-    digest.update(compiler.vintage)
-    digest.update(b"\x00")
-    digest.update(pin.sdk_version)
-    digest.update(b"\x00")
-    digest.update(pin.sdk_digest)
-    digest.update(b"\x00")
-    digest.update("${pin.host_abi_version}")
-    digest.update(b"\x00")
-    let full = digest.finish()
-    ProjectBuildKey { hash: std.hash.fnv1a(full), digest: std.enc.hex_32(full) }
-}
-
-priv fn build_pinned_staged_runner(
-    mat_root: str
-    staged: project_build.StagedWorkspace
-    out_bin: str
-    timeout_ns: u64
-    env: [str]
-) -> ProjectBuildResult needs { std.sys.Fs, std.sys.Process } {
-    let mat_ws = staged.stage_dir.clone()
-    let build_target = match staged.dev_runner_member {
-        .Some(dm) => dm.clone()
-        .None => "project_pkg"
-    }
-    let build_env = [entry.clone() for entry in env if !entry.starts_with("BLOOD_DB=") && !entry.starts_with("BLOOD_TOOLCHAIN_ACTIVE=")]
-    build_env.push("BLOOD_DB=${std.path.join(mat_root, "blood-db")}")
-
-    let fcmd = std.sys.command("blood")
-    fcmd.args = ["pkg", "fetch", "--offline"]
-    fcmd.cwd = mat_ws.clone()
-    fcmd.env = .Some(build_env.clone())
-    fcmd.stdout = .Capture
-    fcmd.stderr = .Capture
-    fcmd.timeout_ns = std.num.max(timeout_ns, MIN_PROJECT_BUILD_TIMEOUT_NS)
-    let fout = std.sys.Process.run_status(fcmd) catch { e => {
-        let msg = io_detail(e)
-        return ProjectBuildResult {
-            ok: false, summary: "blood pkg fetch --offline failed to launch: $msg"
-            audit: ["[Observed] build (pinned-sdk): fetch launch failed: $msg"]
-        }
-    } }
-    if fout.timed_out || !(fout.status is .Code { code: 0 }) {
-        let raw = if fout.stderr.is_empty() { fout.stdout } else { fout.stderr }
-        let detail = codemode.sanitize_untrusted_field("", raw, MAX_RUNNER_OUTPUT_BYTES)
-        let hint = if raw.contains("unavailable offline") || raw.contains("not cached") || raw.contains("mirror absent") {
-            " (Blood packages are not cached offline; run 'myaku sdk fetch <project>' to opt in to downloading locked dependencies)"
-        } else {
-            ""
-        }
-        return ProjectBuildResult {
-            ok: false, summary: "blood pkg fetch --offline failed (${fout.status})$hint"
-            audit: ["[Observed] build (pinned-sdk): fetch exited ${fout.status}: $detail$hint"]
-        }
-    }
-
-    let cmd = std.sys.command("blood")
-    cmd.args = ["build", "--frozen", build_target, "-o", out_bin.clone()]
-    cmd.cwd = mat_ws
-    cmd.env = .Some(move build_env)
-    cmd.stdout = .Capture
-    cmd.stderr = .Capture
-    cmd.timeout_ns = std.num.max(timeout_ns, MIN_PROJECT_BUILD_TIMEOUT_NS)
-    let out = std.sys.Process.run_status(cmd) catch { e => {
-        let msg = io_detail(e)
-        return ProjectBuildResult {
-            ok: false, summary: "blood build failed to launch: $msg"
-            audit: ["[Observed] build (pinned-sdk): failed to launch: $msg"]
-        }
-    } }
-    if out.timed_out {
-        return ProjectBuildResult {
-            ok: false, summary: "blood build timed out"
-            audit: ["[Observed] build (pinned-sdk): timed out after ${cmd.timeout_ns / 1_000_000_000}s"]
-        }
-    }
-    if !(out.status is .Code { code: 0 }) {
-        let raw = if out.stderr.is_empty() { out.stdout } else { out.stderr }
-        let detail = codemode.sanitize_untrusted_field("", raw, MAX_RUNNER_OUTPUT_BYTES)
-        let has_lib = match project_env_value(env, "LIBRARY_PATH") { .Some(v) if !v.is_empty() => true, _ => false }
-        let audit_line = if !has_lib && (detail.contains("SDL3") || detail.contains("-lSDL3")) {
-            "[Observed] build (pinned-sdk): exited ${out.status}: $detail (hint: $SDL3_LINK_SETUP_HINT)"
-        } else {
-            "[Observed] build (pinned-sdk): exited ${out.status}: $detail"
-        }
-        return ProjectBuildResult {
-            ok: false, summary: "blood build failed (${out.status})"
-            audit: [audit_line]
-        }
-    }
-    let built_ok = (try std.sys.Fs.lstat(out_bin)) is .Ok(st) && st.kind == .File
-    if !built_ok {
-        return ProjectBuildResult {
-            ok: false, summary: "blood build exited 0 without creating output binary"
-            audit: ["[Observed] build (pinned-sdk): output binary missing at $out_bin"]
-        }
-    }
-    ProjectBuildResult {
-        ok: true, summary: "isolated pinned SDK build succeeded (${staged.sdk_version}, clean env: ${env.len()} vars)"
-        audit: ["[Observed] build (pinned-sdk ${staged.sdk_version}): exited 0 in ${out.elapsed_ms}ms with ${env.len()} allowlisted env vars"]
-    }
-}
-
-/// Builds, list and smoke all use the same private store outside the staged checkout.
+/// Legacy builds use a private store outside the staged checkout.
 priv fn project_child_env(env: [str], binary: str) -> Vec<str> {
     let child = [entry.clone() for entry in env if !entry.starts_with("BLOOD_DB=")]
     child.push("BLOOD_DB=${parent_dir(binary)}/blood-db")
@@ -744,8 +625,7 @@ priv fn build_project_runner(project_dir: str, out_bin: str, timeout_ns: u64, en
 
 /// Use an exclusively created session directory, even when staging is a
 /// shared directory such as /tmp. Never adopt a cache another process planted.
-priv fn project_runner_path(mut st: EngineState, project_dir: str, key: ProjectBuildKey, use_dev: bool = false) -> str
-    needs { std.sys.Fs } fails { ArtifactError } {
+priv fn project_cache_dir(mut st: EngineState) -> str needs { std.sys.Fs } fails { ArtifactError } {
     if st.project_cache.is_empty() {
         let root = canonical_root(st.config.workspace_root)?
         let base = canonical_root(st.options.staging_dir)?
@@ -757,6 +637,12 @@ priv fn project_runner_path(mut st: EngineState, project_dir: str, key: ProjectB
     }
     let dir = st.project_cache.clone()
     let _ = real_dir_id(dir)?
+    dir
+}
+
+priv fn project_runner_path(mut st: EngineState, project_dir: str, key: ProjectBuildKey, use_dev: bool = false) -> str
+    needs { std.sys.Fs } fails { ArtifactError } {
+    let dir = project_cache_dir(mut st)?
     for component in [std.enc.hex_32(std.hash.blake3(project_dir)), "${key.hash}-${key.digest}"] {
         dir = std.path.join(dir, component)
         std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => if e.kind != .Exists { fail artifact_io(e) } }
@@ -779,58 +665,22 @@ priv fn ensure_project_binary(
     require_project_exec(st)?
     let env = host.env
     let resolved_opt = resolve_mcp_project_toolchain(st, stage, host)?
-    if resolved_opt is .Some(resolved) && resolved.source is .PinnedSdk { pin } {
-        let .Some(sdk_manifest) = resolved.manifest else {
-            fail op_error("project_invalid", "invalid_manifest: resolved pinned SDK is missing manifest")
+    if resolved_opt is .Some(resolved) {
+        let cache_dir = project_cache_dir(mut st) catch { e => fail path_error(e) }
+        let entries = [e.clone() for e in env if !e.starts_with("LIBRARY_PATH=") && !e.starts_with("LD_LIBRARY_PATH=")]
+        if host.sdl_cache is .Some(path) { entries.push("MYAKU_SDL3_CACHE=$path") }
+        let req = project_build.InstalledBuildRequest {
+            project_root: stage.clone(), toolchain: resolved, cache_dir
+            host_env: entries, installed_bin: (try std.sys.Process.self_path()).ok()
+            capture: use_dev, timeout_ns: std.num.max(st.options.command_timeout_ns, MIN_PROJECT_BUILD_TIMEOUT_NS)
         }
-        // Materialize the complete dependency closure FIRST so external path deps, SDK sources,
-        // and optional dev runner are hashed into the cache key (never serving stale binaries).
-        let stage_base = canonical_root(st.options.staging_dir) catch { e => fail path_error(e) }
-        let mat_root = project_build.make_private_temp_dir(stage_base, "sdk-stage") catch {
-            e => fail build_error_to_bridge(e)
-        }
-        defer project_build.remove_tree_quiet(mat_root)
-        let mat_ws = std.path.join(mat_root, "ws")
-        let staged = project_build.materialize_project_stage(
-            sdk_manifest
-            resolved.sdk_dir
-            stage
-            mat_ws
-            project_build.StageOptions {
-                include_dev_runner: use_dev
-                optional_packages: pin.optional_packages.clone()
-            }
-        ) catch { e => fail build_error_to_bridge(e) }
-        let (comp_ver, comp_commit, comp_vintage) = project_build.verify_compiler_for_pin(
-            "blood"
-            .Some(env.clone())
-            pin
-            sdk_manifest
-            .Some(mat_ws.clone())
-        ) catch { e => fail build_error_to_bridge(e) }
-        let key = compute_staged_pinned_build_key(
-            staged.stage_digest
-            VerifiedCompilerId { version: comp_ver, commit: comp_commit, vintage: comp_vintage }
-            use_dev
-            pin
-        )
-        let bin = project_runner_path(mut st, project_dir, key, use_dev) catch { e => fail path_error(e) }
-        if file_exists(bin) {
-            let info = std.sys.Fs.lstat(bin) catch { e => fail path_error(artifact_io(e)) }
-            if info.kind != .File { fail op_error("invalid_path", "invalid cached runner") }
-            return (bin, key.hash, ProjectBuildResult {
-                ok: true, summary: "reused compiled pinned SDK project"
-                audit: ["[Structural] cache: reused compiled project-runner for build_hash ${key.hash} (sdk=${pin.sdk_version})"]
-            })
-        }
-        let tmp_bin = "$bin.tmp"
-        defer { let _ = try std.sys.Fs.remove(tmp_bin) }
-        let build = build_pinned_staged_runner(mat_root, staged, tmp_bin, st.options.command_timeout_ns, env)
-        if build.ok {
-            let _ = real_dir_id(parent_dir(bin)) catch { e => fail path_error(e) }
-            std.sys.Fs.rename(tmp_bin, bin) catch { e => fail path_error(artifact_io(e)) }
-        }
-        return (bin, key.hash, build)
+        let artifact = project_build.build_installed_project_runner(req) catch { e => fail build_error_to_bridge(e) }
+        let hash = core.fnv1a_str(core.FNV1A_OFFSET_BASIS, artifact.exe_identity.digest)
+        let runtime = project_build.apply_player_runtime_env(env, artifact.bin_path, artifact.sdl_runtime_dir)
+        return (artifact.bin_path, hash, ProjectBuildResult {
+            ok: true, summary: "verified pinned SDK project", runtime_env: .Some(runtime)
+            audit: ["[Observed] build (pinned SDK): cache_hit=${artifact.cache_hit} build_elapsed_ms=${artifact.build_elapsed_ms} build_hash=$hash"]
+        })
     }
     let resolved_dev = use_dev && file_exists(std.path.join(stage, "dev/package.blood"))
     let key = compute_project_build_hash(stage, resolved_dev)?
@@ -864,11 +714,11 @@ priv fn stage_project(st: EngineState, project_dir: str) -> str needs { std.sys.
     stage
 }
 
-priv fn compiled_runner(mut st: EngineState, project_dir: str, stage: str, host: HostProjectEnv, use_dev: bool = false) -> (str, u64)
+priv fn compiled_runner(mut st: EngineState, project_dir: str, stage: str, host: HostProjectEnv, use_dev: bool = false) -> (str, u64, Vec<str>)
     needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
     let (bin, hash, build) = ensure_project_binary(mut st, project_dir, stage, host, use_dev)?
     if !build.ok { fail op_error("project_build_failed", "${build.summary}: ${std.text.join(build.audit, "; ")}") }
-    (bin, hash)
+    (bin, hash, build.runtime_env ?? project_child_env(host.env, bin))
 }
 
 priv fn load_manifest_opt(dir: str) -> Option<core.GameManifest> needs { std.sys.Fs } {
@@ -1033,7 +883,7 @@ priv fn probe_mcp_project_meta(
     args.push("--json")
     cmd.args = move args
     cmd.cwd = project_dir.clone()
-    cmd.env = .Some(project_child_env(env, bin_path))
+    cmd.env = .Some(env.to_vec())
     cmd.stdout = .Capture
     cmd.stderr = .Capture
     cmd.timeout_ns = std.num.max(timeout_ns, MIN_PROJECT_RUN_TIMEOUT_NS)
@@ -1065,7 +915,7 @@ priv fn list_project_scenarios(bin_path: str, project_dir: str, scene: Option<st
     args.push("--json")
     cmd.args = move args
     cmd.cwd = project_dir.clone()
-    cmd.env = .Some(project_child_env(env, bin_path))
+    cmd.env = .Some(env.to_vec())
     cmd.stdout = .Capture
     cmd.stderr = .Capture
     cmd.timeout_ns = std.num.max(timeout_ns, MIN_PROJECT_RUN_TIMEOUT_NS)
@@ -1113,7 +963,7 @@ priv fn execute_project_binary_selected(
     args.push("--json")
     cmd.args = args
     cmd.cwd = project_dir.clone()
-    cmd.env = .Some(project_child_env(env, bin_path))
+    cmd.env = .Some(env.to_vec())
     cmd.stdout = .Capture
     cmd.stderr = .Capture
     cmd.timeout_ns = std.num.max(timeout_ns, MIN_PROJECT_RUN_TIMEOUT_NS)
@@ -1389,8 +1239,8 @@ priv fn project_apply(mut st: EngineState, args: codemode.CodeValue) -> codemode
         }
     }
     let host_env = read_host_project_env()
-    let env = host_env.env
     let (staged_bin, build_hash, build) = ensure_project_binary(mut st, proj_root, stage, host_env)?
+    let env = build.runtime_env ?? project_child_env(host_env.env, staged_bin)
     let audit: Vec<str> = []
     if !recovered_rels.is_empty() {
         audit.push("[Observed] recovery: reverted interrupted project journal for ${std.text.join(recovered_rels, ", ")}")
@@ -1573,8 +1423,7 @@ priv fn project_run(mut st: EngineState, args: codemode.CodeValue) -> codemode.B
         }
     }
     let host_env = read_host_project_env()
-    let env = host_env.env
-    let (bin_path, build_hash) = compiled_runner(mut st, project_dir, stage, host_env, dump_snapshots)?
+    let (bin_path, build_hash, env) = compiled_runner(mut st, project_dir, stage, host_env, dump_snapshots)?
     if pending_v2_tape_json is .Some(raw_v2) {
         let v2_abs = std.path.join(stage, ".myaku-scenario-v2.json")
         write_anchored(v2_abs, raw_v2) catch { e => fail path_error(e) }
@@ -1660,8 +1509,7 @@ priv fn run_compiled_project_verify(mut st: EngineState, project_dir: str, scena
     let stage = stage_project(st, project_dir)?
     defer { let _ = try std.sys.Fs.remove_tree(stage) }
     let host_env = read_host_project_env()
-    let env = host_env.env
-    let (bin_path, build_hash) = compiled_runner(mut st, project_dir, stage, host_env, false)?
+    let (bin_path, build_hash, env) = compiled_runner(mut st, project_dir, stage, host_env, false)?
     let scene = std.path.join(stage, ".myaku-active-scene.json")
     write_anchored(scene, world_json(st.world)) catch { e => fail path_error(e) }
     let scenario_file: Option<str> = .None
