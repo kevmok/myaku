@@ -121,7 +121,8 @@ if [[ $os == Darwin ]]; then
 else
     dylib="$lib/libSDL3.so.0"
     stamp="$cache/.built-$digest"
-    [[ ! -L "$dylib" && ! -L "$stamp" ]] || die "refusing linked Linux SDL cache entries"
+    [[ ! -L "$dylib" && ! -L "$stamp" ]] ||
+        die "refusing linked Linux SDL cache entry ($dylib or $stamp); remove it and rerun 'tools/sdl3_pin.sh'"
     verify_linux_soname() {
         command -v readelf >/dev/null 2>&1 || die "missing readelf to verify Linux SDL3 SONAME"
         readelf -d "$1" | awk '/\(SONAME\)/ && /\[libSDL3\.so\.0\]/ { found = 1 } END { exit !found }' ||
@@ -131,7 +132,7 @@ else
         [[ ! -L "$dylib" && -f "$dylib" && ! -L "$stamp" && -f "$stamp" ]] || return 1
         [[ -L "$lib/libSDL3.so" && "$(readlink "$lib/libSDL3.so")" == "libSDL3.so.0" ]] || return 1
         (cd "$lib" && sha256sum -c "$stamp" >/dev/null 2>&1) || return 1
-        verify_linux_soname "$dylib" >/dev/null 2>&1 || return 1
+        (verify_linux_soname "$dylib") >/dev/null 2>&1 || return 1
     }
     if ! linux_cache_ok; then
         cp "$cache/$archive" "$tmp/$archive"
