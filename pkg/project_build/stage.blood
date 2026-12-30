@@ -1,0 +1,585 @@
+// Private workspace stage materializer. Verifies `sdk_root` outside `stage_dir`,
+// never writes to `sdk_root` or `project_root`, skips hidden dot-trees, refuses symlinks
+// and path collisions, merges locks fail-closed, and handles Blood 0.0.26's `_lock_anchor`
+// quirk when transitive `.Blood` deps (such as `noise`) have no direct member edge.
+namespace project_build
+
+@derive(Eq, Show)
+pub struct StageOptions {
+    pub include_host: bool = false
+    pub optional_packages: Vec<str> = []
+    pub allow_external_path_deps: bool = true
+}
+
+@derive(Eq, Show)
+pub struct StagedWorkspace {
+    pub stage_dir: str
+    pub workspace_path: str
+    pub lock_path: str
+    pub project_pkg_dir: str
+    pub project_pkg_name: str
+    pub host_pkg_dir: Option<str>
+    pub sdk_version: str
+    pub sdk_digest: str
+    pub compiler_version: str
+    pub staged_sdk_packages: Vec<str>
+    pub staged_external_deps: Vec<str>
+    pub blood_deps: Vec<str>
+    pub used_lock_anchor: bool
+}
+
+priv fn ensure_parent_dir(root_dir: str, rel_file: str) needs { std.sys.Fs } fails { BuildError } {
+    let flavor = std.path.host_flavor()
+    let parts = rel_file.split("/")
+    if parts.len() <= 1 { return }
+    let cur = root_dir.clone()
+    for i in 0..(parts.len() - 1) {
+        cur = std.path.join_in(flavor, cur, parts[i])
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if st.kind == .Symlink {
+                    fail .SymlinkRefused { path: cur, detail: "symlink inside stage directory" }
+                }
+                if st.kind != .Dir {
+                    fail .InvalidPath { path: cur, detail: "expected directory inside stage" }
+                }
+            }
+            .Err(e) => {
+                if e.kind != .NotFound { fail .Io { path: cur, detail: "$e" } }
+                std.sys.Fs.create_dir(cur) catch { ce => fail .Io { path: cur, detail: "$ce" } }
+            }
+        }
+    }
+}
+
+priv struct DirLabel {
+    path: str
+    label: str
+}
+
+priv fn check_no_collision(a: DirLabel, b: DirLabel) fails { BuildError } {
+    if path_is_same_or_under(a.path, b.path) || path_is_same_or_under(b.path, a.path) {
+        fail .InvalidPath {
+            path: a.path.clone()
+            detail: "${a.label} ('${a.path}') collides with ${b.label} ('${b.path}')"
+        }
+    }
+}
+
+priv fn copy_project_tree_nofollow(src_dir: str, dst_dir: str, is_root: bool)
+    needs { std.sys.Fs } fails { BuildError } {
+    let _ = ensure_dir_no_symlink(dst_dir)?
+    let flavor = std.path.host_flavor()
+    let entries = std.sys.Fs.list(src_dir) catch { e =>
+        fail .Io { path: src_dir.clone(), detail: "cannot list project directory: $e" }
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        let name = entry.name
+        let src_path = std.path.join_in(flavor, src_dir, name)
+        let st = std.sys.Fs.lstat(src_path) catch { e =>
+            fail .Io { path: src_path, detail: "cannot lstat project entry: $e" }
+        }
+        // Refuse symlinks everywhere inside project_root, including dot-entries.
+        if st.kind == .Symlink {
+            fail .SymlinkRefused { path: src_path, detail: "symbolic link refused while staging project" }
+        }
+        // Skip hidden dot-trees (.git, .myaku, .DS_Store, etc.) and build artifacts.
+        if name.starts_with(".") || name.ends_with(".o") || name.ends_with(".a") || name.ends_with("_tests.blood") {
+            continue
+        }
+        if is_root && (name == "workspace.blood" || name == "package.lock" || name == TOOLCHAIN_PIN_FILENAME || name == "engine" || name == "package.blood") {
+            continue
+        }
+        if st.kind == .Dir {
+            if name == "dev" || name == "target" { continue }
+            if !is_root && (try std.sys.Fs.lstat(std.path.join_in(flavor, src_path, "package.blood"))).is_ok() {
+                continue
+            }
+            copy_project_tree_nofollow(src_path, std.path.join_in(flavor, dst_dir, name), false)?
+        } else if st.kind == .File {
+            let bytes = read_regular_nofollow(src_path, MAX_SDK_FILE_BYTES)?
+            write_file_create_new(std.path.join_in(flavor, dst_dir, name), bytes.view_of())?
+        } else {
+            fail .ForbiddenContent { path: src_path, detail: "non-regular entry refused while staging project" }
+        }
+    }
+}
+
+priv fn match_sdk_pkg_for_dep(
+    dep: ParsedDep
+    origin_dir: str
+    sdk_root: str
+    pkg_by_name: Map<str, SdkPackageEntry>
+    pkg_by_rel: Map<str, SdkPackageEntry>
+) -> Option<SdkPackageEntry> {
+    if dep.path.starts_with("engine/pkg/") {
+        let rel = "pkg/${dep.path["engine/pkg/".len()..]}"
+        if pkg_by_rel.get_view(rel) is .Some(entry) {
+            return .Some(entry.to_owned())
+        }
+    }
+    if dep.path.starts_with("pkg/") {
+        if pkg_by_rel.get_view(dep.path) is .Some(entry) {
+            return .Some(entry.to_owned())
+        }
+    }
+    // Check if the relative path resolves directly inside sdk_root.
+    let flavor = std.path.host_flavor()
+    let joined = std.path.normalize_in(flavor, std.path.join_in(flavor, origin_dir, dep.path))
+    let prefix = "$sdk_root/"
+    if joined.starts_with(prefix) {
+        let rel = joined[prefix.len()..].clone()
+        if pkg_by_rel.get_view(rel) is .Some(entry) {
+            return .Some(entry.to_owned())
+        }
+    }
+    // Fallback: if dep path points to a conventional checkout engine `../pkg/<subpath>` or matches a declared SDK package name.
+    if (try dep.path.find("/pkg/")) is .Ok(idx) {
+        let rel = dep.path[(idx + 1)..].clone()
+        if pkg_by_rel.get_view(rel) is .Some(entry) {
+            return .Some(entry.to_owned())
+        }
+    }
+    if pkg_by_name.get_view(dep.name) is .Some(entry) {
+        return .Some(entry.to_owned())
+    }
+    .None
+}
+
+pub fn merge_lock_deps(sdk_lock: [ParsedLockedDep], project_lock: [ParsedLockedDep]) -> Vec<ParsedLockedDep> fails { BuildError } {
+    let by_name: Map<str, ParsedLockedDep> = Map.new()
+    for dep in sdk_lock {
+        if is_forbidden_blood_dep(dep.name) {
+            fail .ForbiddenContent { path: SDK_LOCK_FILENAME, detail: "forbidden dependency '${dep.name}'" }
+        }
+        if by_name.contains(dep.name) {
+            fail .LockConflict { dep: dep.name.clone(), detail: "duplicate dependency in $SDK_LOCK_FILENAME" }
+        }
+        by_name.insert(dep.name.clone(), dep.clone())
+    }
+    for dep in project_lock {
+        if is_forbidden_blood_dep(dep.name) {
+            fail .ForbiddenContent { path: "package.lock", detail: "forbidden dependency '${dep.name}'" }
+        }
+        if by_name.get_view(dep.name) is .Some(existing) {
+            if !locked_dep_matches(existing, dep) {
+                fail .LockConflict {
+                    dep: dep.name.clone()
+                    detail: "project package.lock disagrees with $SDK_LOCK_FILENAME"
+                }
+            }
+        } else {
+            by_name.insert(dep.name.clone(), dep.clone())
+        }
+    }
+    let out: Vec<ParsedLockedDep> = []
+    for k in by_name.keys_view() {
+        if by_name.get_view(k) is .Some(d) {
+            out.push(d.to_owned())
+        }
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    move out
+}
+
+priv struct ExtDepTarget {
+    dep_dir: str
+    origin_label: str
+}
+
+priv struct ExtDepStageCtx {
+    sdk_root: str
+    stage_dir: str
+    allow_external: bool
+}
+
+priv fn stage_external_dep_recursive(
+    target: ExtDepTarget
+    ctx: ExtDepStageCtx
+    pkg_by_name: Map<str, SdkPackageEntry>
+    pkg_by_rel: Map<str, SdkPackageEntry>
+    mut ext_by_canon: Map<str, str>
+    mut ext_names: Vec<str>
+    mut sdk_queue: Vec<str>
+    mut direct_blood_deps: Set<str>
+) -> str needs { std.sys.Fs } fails { BuildError } {
+    let dep_dir = target.dep_dir
+    let origin_label = target.origin_label
+    let sdk_root = ctx.sdk_root
+    let stage_dir = ctx.stage_dir
+    if !ctx.allow_external {
+        fail .InvalidPath { path: dep_dir.clone(), detail: "external path dep '$origin_label' disallowed" }
+    }
+    let canon_dep = check_no_symlinks_to_dir(dep_dir)?
+    if ext_by_canon.get_view(canon_dep) is .Some(existing_slot) {
+        return existing_slot.to_owned()
+    }
+    let flavor = std.path.host_flavor()
+    let pkg_file = std.path.join_in(flavor, canon_dep, "package.blood")
+    let raw_manifest = read_text_nofollow(pkg_file, MAX_MANIFEST_BYTES)?
+    let parsed = parse_package_manifest(raw_manifest, pkg_file)?
+    if is_forbidden_sdk_package_name(parsed.name) {
+        fail .ForbiddenContent { path: pkg_file, detail: "forbidden external package '${parsed.name}'" }
+    }
+    let slot = "ext_dep_${ext_names.len()}"
+    ext_by_canon.insert(canon_dep.clone(), slot.clone())
+    ext_names.push(slot.clone())
+
+    let dst_dir = std.path.join_in(flavor, stage_dir, slot)
+    copy_project_tree_nofollow(canon_dep, dst_dir, true)?
+
+    let rewrites: Vec<(str, str)> = []
+    for dep in parsed.deps {
+        if is_forbidden_sdk_package_name(dep.name) || (dep.is_blood && is_forbidden_blood_dep(dep.name)) {
+            fail .ForbiddenContent { path: pkg_file, detail: "forbidden dependency '${dep.name}'" }
+        }
+        if dep.allow_ffi && dep.name != "platform" {
+            fail .ForbiddenContent { path: pkg_file, detail: "disallowed allow_ffi grant on '${dep.name}'" }
+        }
+        if dep.is_blood {
+            let _ = direct_blood_deps.insert(dep.name.clone())
+            continue
+        }
+        if match_sdk_pkg_for_dep(dep, canon_dep, sdk_root, pkg_by_name, pkg_by_rel) is .Some(sdk_pkg) {
+            sdk_queue.push(sdk_pkg.rel_path.clone())
+            rewrites.push((dep.name.clone(), "../${sdk_pkg.rel_path}"))
+        } else {
+            let sub_dir = std.path.normalize_in(flavor, std.path.join_in(flavor, canon_dep, dep.path))
+            let sub_slot = stage_external_dep_recursive(
+                ExtDepTarget { dep_dir: sub_dir, origin_label: dep.name.clone() }
+                ctx
+                pkg_by_name, pkg_by_rel,
+                mut ext_by_canon, mut ext_names, mut sdk_queue, mut direct_blood_deps
+            )?
+            rewrites.push((dep.name.clone(), "../$sub_slot"))
+        }
+    }
+    let cleaned = strip_entry_manifest(strip_test_deps_manifest(raw_manifest, pkg_file)?, pkg_file)?
+    let rewritten = rewrite_path_deps_manifest(cleaned, rewrites, pkg_file)?
+    write_file_create_new(std.path.join_in(flavor, dst_dir, "package.blood"), std.bytes.of_str(rewritten))?
+    slot
+}
+
+/// Materializes a private, self-contained workspace under `stage_dir` from a verified SDK
+/// and a creator project root. Verifies `sdk_root` outside `stage_dir` first, never writes
+/// to `sdk_root` or `project_root`, skips dot-trees, refuses symlinks and collisions,
+/// merges lock files fail-closed, and emits `_lock_anchor` when transitive `.Blood` deps
+/// (like `noise` via `materials`) have no direct workspace member edge.
+pub fn materialize_project_stage(
+    sdk: SdkManifest
+    sdk_root: str
+    project_root: str
+    stage_dir: str
+    options: StageOptions = StageOptions {}
+) -> StagedWorkspace needs { std.sys.Fs } fails { BuildError } {
+    // 1. Verify sdk_root FIRST, completely outside stage_dir (zero writes into sdk_root).
+    let canon_sdk = check_no_symlinks_to_dir(sdk_root)?
+    let verified_sdk = verify_sdk_directory(canon_sdk, .Some(sdk.sdk_digest.clone()))?
+
+    // 2. Verify project_root has no symlinks.
+    let canon_proj = check_no_symlinks_to_dir(project_root)?
+
+    // 3. Validate stage_dir does not collide with sdk_root or project_root and is fresh/empty.
+    let flavor = std.path.host_flavor()
+    let stage_checked = check_parents_no_symlinks(stage_dir)?
+    check_no_collision(
+        DirLabel { path: stage_checked.clone(), label: "stage_dir" }
+        DirLabel { path: canon_sdk.clone(), label: "sdk_root" }
+    )?
+    check_no_collision(
+        DirLabel { path: stage_checked.clone(), label: "stage_dir" }
+        DirLabel { path: canon_proj.clone(), label: "project_root" }
+    )?
+
+    let created_stage = false
+    match try std.sys.Fs.lstat(stage_checked) {
+        .Ok(st) => {
+            if st.kind == .Symlink {
+                fail .SymlinkRefused { path: stage_checked, detail: "stage_dir is a symbolic link" }
+            }
+            if st.kind != .Dir {
+                fail .InvalidPath { path: stage_checked, detail: "stage_dir exists and is not a directory" }
+            }
+            let existing = std.sys.Fs.list(stage_checked) catch { e =>
+                fail .Io { path: stage_checked, detail: "$e" }
+            }
+            if !existing.is_empty() {
+                fail .InvalidPath { path: stage_checked, detail: "stage_dir must be empty" }
+            }
+        }
+        .Err(e) => {
+            if e.kind != .NotFound {
+                fail .Io { path: stage_checked, detail: "$e" }
+            }
+            std.sys.Fs.create_dir(stage_checked) catch { ce =>
+                fail .Io { path: stage_checked, detail: "$ce" }
+            }
+            created_stage = true
+        }
+    }
+    let stage_canon = check_no_symlinks_to_dir(stage_checked)?
+    let cleanup_stage = created_stage
+    errdefer {
+        if cleanup_stage { remove_tree_quiet(stage_canon) }
+    }
+
+    let pkg_by_name: Map<str, SdkPackageEntry> = Map.new()
+    let pkg_by_rel: Map<str, SdkPackageEntry> = Map.new()
+    for p in verified_sdk.packages {
+        pkg_by_name.insert(p.name.clone(), p.clone())
+        pkg_by_rel.insert(p.rel_path.clone(), p.clone())
+    }
+    let files_by_path: Map<str, SdkFileEntry> = Map.new()
+    for f in verified_sdk.files {
+        files_by_path.insert(f.path.clone(), f.clone())
+    }
+    let files_by_pkg: Map<str, Vec<str>> = Map.new()
+    for p in verified_sdk.packages {
+        let prefix = "${p.rel_path}/"
+        let pkg_files: Vec<str> = []
+        for f in verified_sdk.files {
+            if f.path.starts_with(prefix) {
+                pkg_files.push(f.path.clone())
+            }
+        }
+        files_by_pkg.insert(p.rel_path.clone(), move pkg_files)
+    }
+
+    // 4. Copy project_root into stage_dir/project_pkg (nofollow, dot-trees skipped).
+    let proj_pkg_dir = std.path.join_in(flavor, stage_canon, "project_pkg")
+    copy_project_tree_nofollow(canon_proj, proj_pkg_dir, true)?
+
+    // 5. Parse project_root/package.blood and rewrite deps into staged paths.
+    let proj_manifest_path = std.path.join_in(flavor, canon_proj, "package.blood")
+    let raw_proj_manifest = read_text_nofollow(proj_manifest_path, MAX_MANIFEST_BYTES)?
+    let parsed_proj = parse_package_manifest(raw_proj_manifest, proj_manifest_path)?
+    if is_forbidden_sdk_package_name(parsed_proj.name) {
+        fail .ForbiddenContent { path: proj_manifest_path, detail: "forbidden project package name '${parsed_proj.name}'" }
+    }
+
+    let sdk_queue: Vec<str> = []
+    let direct_blood_deps: Set<str> = []
+    let ext_by_canon: Map<str, str> = Map.new()
+    let ext_names: Vec<str> = []
+    let rewrites: Vec<(str, str)> = []
+
+    for dep in parsed_proj.deps {
+        if is_forbidden_sdk_package_name(dep.name) || (dep.is_blood && is_forbidden_blood_dep(dep.name)) {
+            fail .ForbiddenContent { path: proj_manifest_path, detail: "forbidden dependency '${dep.name}'" }
+        }
+        if dep.allow_ffi && dep.name != "platform" {
+            fail .ForbiddenContent { path: proj_manifest_path, detail: "disallowed allow_ffi grant on '${dep.name}'" }
+        }
+        if dep.is_blood {
+            let _ = direct_blood_deps.insert(dep.name.clone())
+            continue
+        }
+        if match_sdk_pkg_for_dep(dep, canon_proj, canon_sdk, pkg_by_name, pkg_by_rel) is .Some(sdk_pkg) {
+            sdk_queue.push(sdk_pkg.rel_path.clone())
+            rewrites.push((dep.name.clone(), "../${sdk_pkg.rel_path}"))
+        } else {
+            let ext_dir = std.path.normalize_in(flavor, std.path.join_in(flavor, canon_proj, dep.path))
+            if path_is_same_or_under(ext_dir, canon_sdk) {
+                fail .ForbiddenContent { path: proj_manifest_path, detail: "dependency '${dep.name}' points to undeclared SDK path '${dep.path}'" }
+            }
+            let slot = stage_external_dep_recursive(
+                ExtDepTarget { dep_dir: ext_dir, origin_label: dep.name.clone() }
+                ExtDepStageCtx { sdk_root: canon_sdk.clone(), stage_dir: stage_canon.clone(), allow_external: options.allow_external_path_deps }
+                pkg_by_name, pkg_by_rel,
+                mut ext_by_canon, mut ext_names, mut sdk_queue, mut direct_blood_deps
+            )?
+            rewrites.push((dep.name.clone(), "../$slot"))
+        }
+    }
+
+    for opt_name in options.optional_packages {
+        if is_forbidden_sdk_package_name(opt_name) {
+            fail .ForbiddenContent { path: TOOLCHAIN_PIN_FILENAME, detail: "forbidden optional package '$opt_name'" }
+        }
+        let .Some(pkg_entry) = pkg_by_name.get_view(opt_name) else {
+            fail .MissingFile { path: "sdk-package:$opt_name" }
+        }
+        sdk_queue.push(pkg_entry.rel_path.clone())
+    }
+
+    let host_pkg_dir: Option<str> = .None
+    if options.include_host {
+        let .Some(player_entry) = pkg_by_name.get_view("player") else {
+            fail .MissingFile { path: "sdk-package:player" }
+        }
+        sdk_queue.push(player_entry.rel_path.clone())
+        host_pkg_dir = .Some(std.path.join_in(flavor, stage_canon, player_entry.rel_path))
+    }
+
+    let proj_cleaned = strip_test_deps_manifest(raw_proj_manifest, proj_manifest_path)?
+    if options.include_host {
+        proj_cleaned = strip_entry_manifest(proj_cleaned, proj_manifest_path)?
+    }
+    let proj_rewritten = rewrite_path_deps_manifest(proj_cleaned, rewrites, proj_manifest_path)?
+    write_file_create_new(std.path.join_in(flavor, proj_pkg_dir, "package.blood"), std.bytes.of_str(proj_rewritten))?
+
+    // 6. Expand transitive SDK package closure and copy ONLY needed allowlisted packages from canon_sdk.
+    let staged_sdk_set: Set<str> = []
+    let staged_sdk_packages: Vec<str> = []
+    let qi: u64 = 0
+    while qi < sdk_queue.len() {
+        let rel = sdk_queue[qi].clone()
+        qi += 1
+        if !staged_sdk_set.insert(rel.clone()) { continue }
+        let .Some(pkg_entry) = pkg_by_rel.get_view(rel) else {
+            fail .MissingFile { path: "sdk-package:$rel" }
+        }
+        if is_forbidden_sdk_package_name(pkg_entry.name) || !is_allowed_sdk_package_rel_path(rel) {
+            fail .ForbiddenContent { path: rel, detail: "forbidden SDK package '${pkg_entry.name}'" }
+        }
+        let .Some(pkg_files) = files_by_pkg.get_view(rel) else {
+            fail .MissingFile { path: "$rel/package.blood" }
+        }
+        let manifest_text = ""
+        for file_rel in pkg_files {
+            let rel_owned = file_rel.clone()
+            let .Some(fentry) = files_by_path.get_view(rel_owned) else {
+                fail .MissingFile { path: rel_owned }
+            }
+            let src_abs = std.path.join_in(flavor, canon_sdk, rel_owned)
+            let dst_abs = std.path.join_in(flavor, stage_canon, rel_owned)
+            let bytes = read_regular_nofollow(src_abs, MAX_SDK_FILE_BYTES)?
+            if bytes.len() != fentry.bytes || sha256_hex(bytes.view_of()) != fentry.sha256 {
+                fail .DigestMismatch {
+                    path: rel_owned
+                    expected: fentry.sha256.clone()
+                    actual: sha256_hex(bytes.view_of())
+                }
+            }
+            ensure_parent_dir(stage_canon, rel_owned)?
+            write_file_create_new(dst_abs, bytes.view_of())?
+            if rel_owned == "$rel/package.blood" {
+                manifest_text = std.text.from_utf8(bytes) catch {
+                    _ => fail .InvalidManifest { path: rel_owned, detail: "invalid UTF-8" }
+                }
+            }
+        }
+        staged_sdk_packages.push(rel.clone())
+        let pm = parse_package_manifest(manifest_text, "$rel/package.blood")?
+        for dep in pm.deps {
+            if dep.is_blood {
+                if is_forbidden_blood_dep(dep.name) {
+                    fail .ForbiddenContent { path: "$rel/package.blood", detail: "forbidden .Blood dep '${dep.name}'" }
+                }
+                let _ = direct_blood_deps.insert(dep.name.clone())
+            } else {
+                let .Some(target_rel) = resolve_rel_posix_within(rel, dep.path) else {
+                    fail .ForbiddenContent { path: "$rel/package.blood", detail: "path dep '${dep.path}' escapes stage" }
+                }
+                if !staged_sdk_set.contains(target_rel) {
+                    sdk_queue.push(target_rel)
+                }
+            }
+        }
+    }
+    staged_sdk_packages.sort()
+
+    // 7. Merge sdk.lock and optional project_root/package.lock fail-closed.
+    let sdk_lock_text = read_text_nofollow(std.path.join_in(flavor, canon_sdk, SDK_LOCK_FILENAME), MAX_LOCK_BYTES)?
+    let sdk_locked = verify_sdk_lock_text(sdk_lock_text, SDK_LOCK_FILENAME)?
+    let proj_locked: Vec<ParsedLockedDep> = []
+    let proj_lock_path = std.path.join_in(flavor, canon_proj, "package.lock")
+    if (try std.sys.Fs.lstat(proj_lock_path)) is .Ok(lst) {
+        if lst.kind == .Symlink {
+            fail .SymlinkRefused { path: proj_lock_path, detail: "project package.lock is a symbolic link" }
+        }
+        if lst.kind != .File {
+            fail .InvalidManifest { path: proj_lock_path, detail: "project package.lock is not a regular file" }
+        }
+        let proj_lock_text = read_text_nofollow(proj_lock_path, MAX_LOCK_BYTES)?
+        proj_locked = parse_lock_file(proj_lock_text, proj_lock_path)?
+    }
+    let merged_all = merge_lock_deps(sdk_locked, proj_locked)?
+    let merged_by_name: Map<str, ParsedLockedDep> = Map.new()
+    for d in merged_all {
+        merged_by_name.insert(d.name.clone(), d.clone())
+    }
+
+    // Transitive closure of needed .Blood deps.
+    let needed_blood_set: Set<str> = []
+    let bq: Vec<str> = []
+    for bn in direct_blood_deps.items_view() {
+        bq.push(bn.clone())
+    }
+    let bi: u64 = 0
+    while bi < bq.len() {
+        let name = bq[bi].clone()
+        bi += 1
+        if !needed_blood_set.insert(name.clone()) { continue }
+        if is_forbidden_blood_dep(name) {
+            fail .ForbiddenContent { path: "package.lock", detail: "forbidden .Blood dep '$name'" }
+        }
+        let .Some(ldep) = merged_by_name.get_view(name) else {
+            fail .LockConflict { dep: name, detail: "missing from merged sdk.lock + project package.lock" }
+        }
+        for sub in ldep.deps {
+            if !needed_blood_set.contains(sub) {
+                bq.push(sub.clone())
+            }
+        }
+    }
+    let blood_deps: Vec<str> = []
+    let filtered_lock: Vec<ParsedLockedDep> = []
+    let transitive_only: Vec<str> = []
+    for n in needed_blood_set.items_view() {
+        blood_deps.push(n.clone())
+        if merged_by_name.get_view(n) is .Some(ldep) {
+            filtered_lock.push(ldep.to_owned())
+        }
+        if !direct_blood_deps.contains(n) {
+            transitive_only.push(n.clone())
+        }
+    }
+    blood_deps.sort()
+    transitive_only.sort()
+
+    // 8. Emit `_lock_anchor` member when a transitive-only `.Blood` dep (e.g. `noise`) has no direct edge.
+    let used_lock_anchor = !transitive_only.is_empty()
+    let members: Vec<str> = ["project_pkg"]
+    for en in ext_names { members.push(en.clone()) }
+    for sp in staged_sdk_packages { members.push(sp.clone()) }
+    if used_lock_anchor {
+        let anchor_dir = std.path.join_in(flavor, stage_canon, "_lock_anchor")
+        let _ = ensure_dir_no_symlink(anchor_dir)?
+        let anchor_deps = ""
+        for tn in transitive_only {
+            anchor_deps.push("        Dep { name: ${std.json.encode(tn)}, source: .Blood }\n")
+        }
+        let anchor_pkg = "Package {\n    name: \"_lock_anchor\"\n    caps: []\n    deps: [\n$anchor_deps    ]\n}\n"
+        write_file_create_new(std.path.join_in(flavor, anchor_dir, "package.blood"), std.bytes.of_str(anchor_pkg))?
+        write_file_create_new(std.path.join_in(flavor, anchor_dir, "lib.blood"), std.bytes.of_str("namespace _lock_anchor\n"))?
+        members.push("_lock_anchor")
+    }
+    members.sort()
+    ext_names.sort()
+
+    let lock_path = std.path.join_in(flavor, stage_canon, "package.lock")
+    write_file_create_new(lock_path, std.bytes.of_str(encode_lock_file(filtered_lock)))?
+
+    let workspace_path = std.path.join_in(flavor, stage_canon, "workspace.blood")
+    let ws_text = "Workspace {\n    toolchain: ${std.json.encode(verified_sdk.compiler_version)}\n    members: ${std.json.encode(members)}\n}\n"
+    write_file_create_new(workspace_path, std.bytes.of_str(ws_text))?
+
+    cleanup_stage = false
+    StagedWorkspace {
+        stage_dir: stage_canon
+        workspace_path
+        lock_path
+        project_pkg_dir: proj_pkg_dir
+        project_pkg_name: parsed_proj.name
+        host_pkg_dir
+        sdk_version: verified_sdk.engine_version
+        sdk_digest: verified_sdk.sdk_digest
+        compiler_version: verified_sdk.compiler_version
+        staged_sdk_packages
+        staged_external_deps: ext_names
+        blood_deps
+        used_lock_anchor
+    }
+}

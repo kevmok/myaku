@@ -5,6 +5,7 @@ Run the compiled tool from the engine checkout. Blood 0.0.26 must be on PATH. Bu
 ```sh
 "$audit" --baseline-report
 "$audit" --run-negative-controls
+"$audit" --sdk "$sdk_dir"
 "$audit" --generic macos "$player" "$player_symbols" "$pak"
 "$audit" --generated macos "$bin" "$symbols_bin" "$pak" "$ws" "$proj_pkg" tests/isolation/generated.assets.allow
 ```

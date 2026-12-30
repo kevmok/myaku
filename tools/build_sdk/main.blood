@@ -1,0 +1,490 @@
+// SDK closure producer CLI (`build_sdk`).
+// Reads `tests/isolation/{packages,sources,shippable.packages,shippable.sources,forbidden.txt,ffi.allow}`
+// as the single source of truth, exports the strictly allowlisted runtime + host + optional
+// shippable closure (zero tests, zero forbidden packages, zero checkout escapes, zero Studio shaders),
+// writes deterministic `sdk-manifest.json` with SHA-256 digests, self-verifies via
+// `project_build.verify_sdk_directory`, and atomically publishes to `--out DIR`.
+namespace build_sdk
+
+@derive(Eq, Show, std.Json)
+priv struct CliOutput {
+    ok: bool
+    mode: str
+    sdk_dir: str
+    sdk_id: str
+    engine_version: str
+    sdk_digest: str
+    compiler_version: str
+    compiler_commit: str
+    stdlib_vintage: str
+    host_target: str
+    package_count: u64
+    file_count: u64
+}
+
+priv struct BuildOptions {
+    out_dir: str = ""
+    verify_dir: str = ""
+    root_dir: str = "."
+    engine_version: str = core.ENGINE_VERSION
+    target: str = ""
+    compiler_version: Option<str> = .None
+    compiler_commit: Option<str> = .None
+    stdlib_vintage: Option<str> = .None
+    json_output: bool = false
+}
+
+priv fn read_sorted_policy(path: str) -> Vec<str> needs { std.sys.Fs } fails { project_build.BuildError } {
+    let text = project_build.read_text_nofollow(path, project_build.MAX_MANIFEST_BYTES)?
+    let lines = text.lines()
+    if lines.is_empty() {
+        fail .InvalidManifest { path: path.clone(), detail: "empty policy file" }
+    }
+    for i in 0..lines.len() {
+        if lines[i].trim().is_empty() || lines[i] != lines[i].trim() || (i > 0 && lines[i - 1].cmp(lines[i]) != .Less) {
+            fail .InvalidManifest { path: path.clone(), detail: "policy must be sorted and unique at line ${i + 1}" }
+        }
+    }
+    move lines
+}
+
+priv fn parse_policy_caps(col: str) -> Vec<str> {
+    if col == "implicit" || col == "[]" { return [] }
+    let trimmed = col.trim()
+    if !trimmed.starts_with("[") || !trimmed.ends_with("]") { return [] }
+    let inner = trimmed[1..trimmed.len() - 1].clone()
+    let out: Vec<str> = []
+    for part in inner.split(",") {
+        let p = part.trim()
+        if !p.is_empty() { out.push(p) }
+    }
+    out.sort()
+    move out
+}
+
+priv fn parse_workspace_package_rows(
+    rows: [str]
+    optional: bool
+    deny: [str]
+    policy_path: str
+) -> Vec<project_build.SdkPackageEntry> fails { project_build.BuildError } {
+    let out: Vec<project_build.SdkPackageEntry> = []
+    for row in rows {
+        let cols = row.split(" ")
+        if cols.len() != 3 {
+            fail .InvalidManifest { path: policy_path.clone(), detail: "expected 3 columns in row '$row'" }
+        }
+        let name = cols[0]
+        let loc = cols[1]
+        let caps_col = cols[2]
+        if loc.starts_with("blake3:") {
+            continue
+        }
+        for d in deny {
+            if name != "ui.authority" && name != "ui.doc" && name != "ui.tokens" && (name == d || name.starts_with("$d.")) {
+                fail .ForbiddenContent { path: loc.clone(), detail: "forbidden package '$name' in policy" }
+            }
+        }
+        if project_build.is_forbidden_sdk_package_name(name) {
+            fail .ForbiddenContent { path: loc.clone(), detail: "forbidden SDK package '$name'" }
+        }
+        if !project_build.is_allowed_sdk_package_rel_path(loc) {
+            fail .ForbiddenContent { path: loc.clone(), detail: "disallowed SDK package path '$loc'" }
+        }
+        let allow_ffi = name == "platform" && loc == "pkg/platform"
+        out.push(project_build.SdkPackageEntry {
+            name: name.clone()
+            rel_path: loc.clone()
+            optional
+            caps: parse_policy_caps(caps_col)
+            allow_ffi
+        })
+    }
+    move out
+}
+
+priv fn filter_sdk_lock(
+    checkout_lock_text: str
+    seed_blood_deps: [str]
+) -> Vec<project_build.ParsedLockedDep> fails { project_build.BuildError } {
+    let all_locked = project_build.parse_lock_file(checkout_lock_text, "package.lock")?
+    let by_name: Map<str, project_build.ParsedLockedDep> = Map.new()
+    for dep in all_locked {
+        if by_name.contains(dep.name) {
+            fail .LockConflict { dep: dep.name.clone(), detail: "duplicate LockedDep in checkout package.lock" }
+        }
+        by_name.insert(dep.name.clone(), dep.clone())
+    }
+    let needed: Set<str> = []
+    let queue: Vec<str> = seed_blood_deps.to_vec()
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let name = queue[qi].clone()
+        qi += 1
+        if !needed.insert(name.clone()) { continue }
+        if project_build.is_forbidden_blood_dep(name) {
+            fail .ForbiddenContent { path: "sdk.lock", detail: "forbidden .Blood dependency '$name' in SDK closure" }
+        }
+        let .Some(ldep) = by_name.get_view(name) else {
+            fail .LockConflict { dep: name, detail: "missing from checkout package.lock" }
+        }
+        for sub in ldep.deps {
+            if !needed.contains(sub) {
+                queue.push(sub.clone())
+            }
+        }
+    }
+    let out: Vec<project_build.ParsedLockedDep> = []
+    for n in needed.items_view() {
+        if by_name.get_view(n) is .Some(ldep) {
+            out.push(ldep.to_owned())
+        }
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    move out
+}
+
+priv fn ensure_parent_dirs(root_dir: str, rel_file: str) needs { std.sys.Fs } fails { project_build.BuildError } {
+    let flavor = std.path.host_flavor()
+    let parts = rel_file.split("/")
+    if parts.len() <= 1 { return }
+    let cur = root_dir.clone()
+    for i in 0..(parts.len() - 1) {
+        cur = std.path.join_in(flavor, cur, parts[i])
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if st.kind == .Symlink {
+                    fail .SymlinkRefused { path: cur, detail: "symlink inside SDK staging directory" }
+                }
+                if st.kind != .Dir {
+                    fail .InvalidPath { path: cur, detail: "expected directory inside SDK staging directory" }
+                }
+            }
+            .Err(e) => {
+                if e.kind != .NotFound { fail .Io { path: cur, detail: "$e" } }
+                std.sys.Fs.create_dir(cur) catch { ce => fail .Io { path: cur, detail: "$ce" } }
+            }
+        }
+    }
+}
+
+priv fn write_indexed_file(
+    stage_dir: str
+    rel: str
+    bytes: [u8]
+    mut files: Vec<project_build.SdkFileEntry>
+    mut seen: Set<str>
+) -> project_build.SdkFileEntry needs { std.sys.Fs } fails { project_build.BuildError } {
+    if !project_build.is_safe_rel_posix_path(rel) || project_build.is_forbidden_sdk_rel_path(rel) {
+        fail .ForbiddenContent { path: rel.clone(), detail: "unsafe or forbidden file path in SDK export" }
+    }
+    if !seen.insert(rel.clone()) {
+        fail .InvalidManifest { path: rel.clone(), detail: "duplicate exported SDK file" }
+    }
+    let dst = std.path.join_in(std.path.host_flavor(), stage_dir, rel)
+    ensure_parent_dirs(stage_dir, rel)?
+    project_build.write_file_create_new(dst, bytes)?
+    let entry = project_build.SdkFileEntry {
+        path: rel.clone()
+        bytes: bytes.len()
+        sha256: project_build.sha256_hex(bytes)
+    }
+    files.push(entry.clone())
+    entry
+}
+
+priv fn resolve_compiler_meta(opts: BuildOptions) -> (str, str, str)
+    needs { std.sys.Process } fails { project_build.BuildError } {
+    match (opts.compiler_version, opts.compiler_commit, opts.stdlib_vintage) {
+        (.Some(cv), .Some(cc), .Some(sv)) => (cv.clone(), cc.clone(), sv.clone())
+        _ => {
+            let (qv, qc, qs) = project_build.query_blood_version("blood")?
+            let cv = match opts.compiler_version { .Some(v) => v.clone(), .None => qv }
+            let cc = match opts.compiler_commit { .Some(v) => v.clone(), .None => qc }
+            let sv = match opts.stdlib_vintage { .Some(v) => v.clone(), .None => qs }
+            (cv, cc, sv)
+        }
+    }
+}
+
+priv fn build_sdk_closure(opts: BuildOptions) -> project_build.SdkManifest
+    needs { std.sys.Fs, std.sys.Process } fails { project_build.BuildError } {
+    if !project_build.is_safe_version_tag(opts.engine_version) {
+        fail .InvalidPath { path: opts.engine_version.clone(), detail: "invalid --version tag" }
+    }
+    let host_target = if opts.target.is_empty() { project_build.detect_host_target() } else { opts.target.clone() }
+    if !project_build.is_safe_version_tag(host_target) {
+        fail .InvalidPath { path: host_target, detail: "invalid --target tag" }
+    }
+    let root = project_build.check_no_symlinks_to_dir(opts.root_dir)?
+    let out_checked = project_build.check_parents_no_symlinks(opts.out_dir)?
+    if (try std.sys.Fs.lstat(out_checked)).is_ok() {
+        fail .InvalidPath { path: out_checked, detail: "output directory already exists; refusing to overwrite" }
+    }
+
+    let flavor = std.path.host_flavor()
+    let iso_dir = std.path.join_in(flavor, root, "tests/isolation")
+    let core_pkg_rows = read_sorted_policy(std.path.join_in(flavor, iso_dir, "packages.allow"))?
+    let ship_pkg_rows = read_sorted_policy(std.path.join_in(flavor, iso_dir, "shippable.packages.allow"))?
+    let core_sources = read_sorted_policy(std.path.join_in(flavor, iso_dir, "sources.allow"))?
+    let ship_sources = read_sorted_policy(std.path.join_in(flavor, iso_dir, "shippable.sources.allow"))?
+    let deny = read_sorted_policy(std.path.join_in(flavor, iso_dir, "forbidden.txt"))?
+    let allowed_ffi = read_sorted_policy(std.path.join_in(flavor, iso_dir, "ffi.allow"))?
+
+    let packages = parse_workspace_package_rows(core_pkg_rows, false, deny, "tests/isolation/packages.allow")?
+    for sp in parse_workspace_package_rows(ship_pkg_rows, true, deny, "tests/isolation/shippable.packages.allow")? {
+        packages.push(sp.clone())
+    }
+    packages.sort_by { a, b => a.name.cmp(b.name) }
+
+    let pkg_by_rel: Map<str, project_build.SdkPackageEntry> = Map.new()
+    for p in packages {
+        if pkg_by_rel.contains(p.rel_path) {
+            fail .InvalidManifest { path: p.rel_path.clone(), detail: "duplicate package rel_path in policy" }
+        }
+        pkg_by_rel.insert(p.rel_path.clone(), p.clone())
+    }
+
+    let all_sources: Vec<str> = []
+    for s in core_sources { all_sources.push(s.clone()) }
+    for s in ship_sources { all_sources.push(s.clone()) }
+    all_sources.sort()
+
+    let (compiler_version, compiler_commit, stdlib_vintage) = resolve_compiler_meta(opts)?
+
+    let out_parent = std.path.parent_in(flavor, out_checked) catch {
+        _ => fail .InvalidPath { path: out_checked.clone(), detail: "output directory has no parent" }
+    }
+    let stage_dir = project_build.make_private_temp_dir(out_parent, ".build-sdk")?
+    let cleanup_stage = true
+    errdefer {
+        if cleanup_stage { project_build.remove_tree_quiet(stage_dir) }
+    }
+
+    let files: Vec<project_build.SdkFileEntry> = []
+    let seen_files: Set<str> = []
+    let seed_blood_deps: Vec<str> = []
+    let seen_pkg_manifests: Set<str> = []
+
+    for rel in all_sources {
+        if !project_build.is_safe_rel_posix_path(rel) || project_build.is_forbidden_sdk_rel_path(rel) {
+            fail .ForbiddenContent { path: rel.clone(), detail: "forbidden or unsafe source in allowlist" }
+        }
+        let src_abs = std.path.join_in(flavor, root, rel)
+        let bytes = project_build.read_regular_nofollow(src_abs, project_build.MAX_SDK_FILE_BYTES)?
+        if rel.ends_with("/package.blood") {
+            let pkg_dir = rel[0..rel.len() - "/package.blood".len()].clone()
+            let .Some(pkg_entry) = pkg_by_rel.get_view(pkg_dir) else {
+                fail .ForbiddenContent { path: rel.clone(), detail: "package.blood not declared in packages allowlists" }
+            }
+            let _ = seen_pkg_manifests.insert(pkg_dir.clone())
+            let raw_text = std.text.from_utf8(bytes) catch {
+                _ => fail .InvalidManifest { path: rel.clone(), detail: "invalid UTF-8" }
+            }
+            let stripped = project_build.strip_test_deps_manifest(raw_text, rel)?
+            let parsed = project_build.parse_package_manifest(stripped, rel)?
+            if parsed.name != pkg_entry.name {
+                fail .InvalidManifest { path: rel.clone(), detail: "package name '${parsed.name}' disagrees with policy '${pkg_entry.name}'" }
+            }
+            if parsed.has_ffi_section {
+                if !(pkg_entry.name == "platform" && pkg_entry.rel_path == "pkg/platform") {
+                    fail .ForbiddenContent { path: rel.clone(), detail: "unexpected ffi section" }
+                }
+                let syms = parsed.ffi_symbols.clone()
+                syms.sort()
+                if syms != allowed_ffi {
+                    fail .ForbiddenContent { path: rel.clone(), detail: "platform ffi symbols disagree with tests/isolation/ffi.allow" }
+                }
+            } else if pkg_entry.name == "platform" {
+                fail .InvalidManifest { path: rel.clone(), detail: "platform package missing ffi section" }
+            }
+            for dep in parsed.deps {
+                if project_build.is_forbidden_sdk_package_name(dep.name) || (dep.is_blood && project_build.is_forbidden_blood_dep(dep.name)) {
+                    fail .ForbiddenContent { path: rel.clone(), detail: "forbidden dependency '${dep.name}'" }
+                }
+                if dep.allow_ffi && dep.name != "platform" {
+                    fail .ForbiddenContent { path: rel.clone(), detail: "unexpected allow_ffi grant on '${dep.name}'" }
+                }
+                if dep.allow_callbacks {
+                    fail .ForbiddenContent { path: rel.clone(), detail: "unexpected allow_callbacks grant on '${dep.name}'" }
+                }
+                if dep.is_blood {
+                    seed_blood_deps.push(dep.name.clone())
+                } else {
+                    if dep.path.starts_with("/") || dep.path.starts_with("\\") || dep.path.starts_with("engine/") || project_build.is_windows_drive_abs(dep.path) {
+                        fail .ForbiddenContent { path: rel.clone(), detail: "checkout or absolute path dep '${dep.path}'" }
+                    }
+                    let .Some(target_rel) = project_build.resolve_rel_posix_within(pkg_dir, dep.path) else {
+                        fail .ForbiddenContent { path: rel.clone(), detail: "path dep '${dep.path}' escapes SDK root" }
+                    }
+                    if !pkg_by_rel.contains(target_rel) {
+                        fail .ForbiddenContent { path: rel.clone(), detail: "path dep '${dep.path}' targets undeclared package '$target_rel'" }
+                    }
+                }
+            }
+            let _ = write_indexed_file(stage_dir, rel, std.bytes.of_str(stripped), mut files, mut seen_files)?
+        } else {
+            let _ = write_indexed_file(stage_dir, rel, bytes.view_of(), mut files, mut seen_files)?
+        }
+    }
+
+    for p in packages {
+        if !seen_pkg_manifests.contains(p.rel_path) {
+            fail .MissingFile { path: "${p.rel_path}/package.blood" }
+        }
+    }
+
+    // Export required notices (LICENSE + THIRD_PARTY_NOTICES.md).
+    let notices: Vec<project_build.SdkNoticeEntry> = []
+    for notice_rel in [project_build.SDK_LICENSE_REL, project_build.SDK_NOTICES_REL] {
+        let notice_abs = std.path.join_in(flavor, root, notice_rel)
+        let bytes = project_build.read_regular_nofollow(notice_abs, project_build.MAX_MANIFEST_BYTES) catch {
+            _ => fail .MissingNotice { name: notice_rel.clone() }
+        }
+        let fe = write_indexed_file(stage_dir, notice_rel, bytes.view_of(), mut files, mut seen_files)?
+        notices.push(project_build.SdkNoticeEntry {
+            path: fe.path
+            bytes: fe.bytes
+            sha256: fe.sha256
+        })
+    }
+    notices.sort_by { a, b => a.path.cmp(b.path) }
+
+    // Export shipping shader manifest + referenced cooked blobs only (exclude studio.json & Studio shaders).
+    let shader_manifest_abs = std.path.join_in(flavor, root, project_build.SDK_SHADER_MANIFEST_REL)
+    let shader_manifest_bytes = project_build.read_regular_nofollow(shader_manifest_abs, project_build.MAX_MANIFEST_BYTES)?
+    let shader_manifest_text = std.text.from_utf8(shader_manifest_bytes) catch {
+        _ => fail .InvalidManifest { path: project_build.SDK_SHADER_MANIFEST_REL, detail: "invalid UTF-8" }
+    }
+    let cooked_paths = project_build.extract_shader_cooked_paths(shader_manifest_text)?
+    let shader_entry = write_indexed_file(
+        stage_dir, project_build.SDK_SHADER_MANIFEST_REL, shader_manifest_bytes.view_of(), mut files, mut seen_files
+    )?
+    for cooked_rel in cooked_paths {
+        let cooked_bytes = project_build.read_regular_nofollow(std.path.join_in(flavor, root, cooked_rel), project_build.MAX_SDK_FILE_BYTES)?
+        let _ = write_indexed_file(stage_dir, cooked_rel, cooked_bytes.view_of(), mut files, mut seen_files)?
+    }
+
+    // Export filtered sdk.lock from checkout package.lock.
+    let checkout_lock_text = project_build.read_text_nofollow(std.path.join_in(flavor, root, "package.lock"), project_build.MAX_LOCK_BYTES)?
+    let filtered_lock = filter_sdk_lock(checkout_lock_text, seed_blood_deps)?
+    let sdk_lock_text = project_build.encode_lock_file(filtered_lock)
+    let lock_entry = write_indexed_file(
+        stage_dir, project_build.SDK_LOCK_FILENAME, std.bytes.of_str(sdk_lock_text), mut files, mut seen_files
+    )?
+
+    files.sort_by { a, b => a.path.cmp(b.path) }
+
+    let manifest = project_build.SdkManifest {
+        engine_version: opts.engine_version.clone()
+        sdk_id: "myaku-sdk-${opts.engine_version}-$host_target"
+        compiler_version
+        compiler_commit
+        stdlib_vintage
+        host_target
+        shader_manifest_sha256: shader_entry.sha256
+        lock_sha256: lock_entry.sha256
+        packages
+        target_links: project_build.default_sdl_target_links()
+        notices
+        files
+    }
+    manifest.sdk_digest = project_build.compute_sdk_digest(manifest)
+    let manifest_text = project_build.encode_sdk_manifest(manifest)
+    project_build.write_file_create_new(
+        std.path.join_in(flavor, stage_dir, project_build.SDK_MANIFEST_FILENAME)
+        std.bytes.of_str(manifest_text)
+    )?
+
+    // Self-verify the staged SDK completely before publishing atomically to --out.
+    let verified = project_build.verify_sdk_directory(stage_dir, .Some(manifest.sdk_digest))?
+    std.sys.Fs.rename(stage_dir, out_checked) catch { e =>
+        fail .Io { path: out_checked, detail: "failed to publish SDK directory: $e" }
+    }
+    cleanup_stage = false
+    verified
+}
+
+priv fn parse_args(args: [str]) -> BuildOptions fails { project_build.BuildError } {
+    let opts = BuildOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--json" {
+            opts.json_output = true
+            i += 1
+            continue
+        }
+        if i + 1 >= args.len() {
+            fail .InvalidPath { path: flag.clone(), detail: "missing value for option '$flag'" }
+        }
+        let val = args[i + 1].clone()
+        match flag {
+            "--out" => opts.out_dir = val
+            "--verify" => opts.verify_dir = val
+            "--root" => opts.root_dir = val
+            "--version" => opts.engine_version = val
+            "--target" => opts.target = val
+            "--compiler-version" => opts.compiler_version = .Some(val)
+            "--compiler-commit" => opts.compiler_commit = .Some(val)
+            "--stdlib-vintage" => opts.stdlib_vintage = .Some(val)
+            _ => fail .InvalidPath {
+                path: flag.clone()
+                detail: "usage: build_sdk (--out DIR | --verify DIR) [--root DIR] [--version VER] [--target TARGET] [--compiler-version VER] [--compiler-commit HASH] [--stdlib-vintage HASH] [--json]"
+            }
+        }
+        i += 2
+    }
+    if opts.out_dir.is_empty() == opts.verify_dir.is_empty() {
+        fail .InvalidPath {
+            path: ""
+            detail: "specify exactly one of --out DIR or --verify DIR"
+        }
+    }
+    opts
+}
+
+priv fn format_output(mode: str, sdk_dir: str, m: project_build.SdkManifest, json_out: bool) -> str {
+    if json_out {
+        let out = CliOutput {
+            ok: true
+            mode: mode.clone()
+            sdk_dir: sdk_dir.clone()
+            sdk_id: m.sdk_id.clone()
+            engine_version: m.engine_version.clone()
+            sdk_digest: m.sdk_digest.clone()
+            compiler_version: m.compiler_version.clone()
+            compiler_commit: m.compiler_commit.clone()
+            stdlib_vintage: m.stdlib_vintage.clone()
+            host_target: m.host_target.clone()
+            package_count: m.packages.len()
+            file_count: m.files.len()
+        }
+        let compact = std.json.encode(out)
+        return std.json.format_pretty(compact) ?? compact
+    }
+    "[Structural] $mode ok: ${m.sdk_id} digest=${m.sdk_digest} packages=${m.packages.len()} files=${m.files.len()} dir=$sdk_dir"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let opts = parse_args(std.os.args()) catch { e => {
+        std.sys.Stdio.eprintln("[Structural] build_sdk: $e")
+        return 2
+    } }
+    if !opts.verify_dir.is_empty() {
+        let verified = project_build.verify_sdk_directory(opts.verify_dir, .None) catch { e => {
+            std.sys.Stdio.eprintln("[Structural] build_sdk verify failed: $e")
+            return 1
+        } }
+        let line = format_output("verify", opts.verify_dir, verified, opts.json_output)
+        std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => return 2 }
+        return 0
+    }
+    let built = build_sdk_closure(opts) catch { e => {
+        std.sys.Stdio.eprintln("[Structural] build_sdk failed: $e")
+        return 1
+    } }
+    let line = format_output("build", opts.out_dir, built, opts.json_output)
+    std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => return 2 }
+    0
+}
