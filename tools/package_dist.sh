@@ -413,7 +413,7 @@ PYEOF
         # and causal tamper/missing-notice/switch-pin controls.
         prev_sdk_export="$scratch/sdk-0.3.11-prev"
         "$build_sdk_bin" --root "$root" --out "$prev_sdk_export" --version "0.3.11-prev"
-        "$shipping_audit_bin" --sdk "$prev_sdk_export"
+        (cd "$root" && "$shipping_audit_bin" --sdk "$prev_sdk_export")
         prev_slot_name=$(python3 - "$prev_sdk_export/sdk-manifest.json" <<'PYEOF'
 import json, sys
 m = json.load(open(sys.argv[1]))
