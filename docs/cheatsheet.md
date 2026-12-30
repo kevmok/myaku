@@ -26,12 +26,13 @@ myaku mcp --print-client-config vscode --allow-writes
   1. **Local plugins (`myaku.lock`):** Because `LOCAL_TOOLCHAIN` moved from `blood-0.0.25` to `blood-0.0.26`, existing `myaku.lock` hashes go stale even when plugin manifests are unchanged. Review your plugins and run `myaku plugins lock <id> [...]` to refresh `myaku.lock`.
   2. **Generated `v0.3.3` source projects:** Untouched `v0.3.3` projects remain pinned to Blood `0.0.25` and keep building on `0.0.25` without changes. To upgrade a `v0.3.3` project to `v0.3.4` / Blood `0.0.26`, refresh its vendored `engine/`, `workspace.blood`, and `package.lock` from a fresh `v0.3.4` starter of the same template (**warning:** this replaces local edits under `engine/`):
      ```sh
-     myaku new _upgrade_ref --template <same-template> --out /tmp/myaku-upgrade-ref
+     myaku new upgrade_ref --template <same-template> --out /tmp/myaku-upgrade-ref
      rm -rf engine && cp -R /tmp/myaku-upgrade-ref/engine ./engine
-     cp /tmp/myaku-upgrade-ref/workspace.blood /tmp/myaku-upgrade-ref/package.lock .
+     cp /tmp/myaku-upgrade-ref/workspace.blood /tmp/myaku-upgrade-ref/package.lock /tmp/myaku-upgrade-ref/blood-lint.json .
      rm -rf /tmp/myaku-upgrade-ref
-     blood pkg fetch && blood build --frozen . && myaku play . --headless --json
+     blood pkg fetch && blood check --frozen && blood build --frozen . && myaku play . --headless --json
      ```
+     (If you also run `blood lint --frozen` on a `v0.3.3` `src/main.blood`, Blood `0.0.26` warns on `silent_catch` in `handle_emit_reload_checkpoint`; change `_ => return .Some(1)` to report `e.kind` before returning `.Some(1)`.)
   3. **Installed compiled live play:** Outside a Myaku source checkout, `myaku play <dir>` on a compiled `src/main.blood` project returns `installed_host_unavailable` until `v0.3.13` — use `myaku play <dir> --headless` (or `--headless --json`), `blood run .`, or `cd <myaku-checkout> && myaku play /path/to/game`.
 
 ---
