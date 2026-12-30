@@ -1891,3 +1891,218 @@ test "MCP pinned SDK project.run and project.apply enforce pin precedence, strip
         assert !sym_res.ok && error_code(sym_res) == "invalid_path"
     }
 }
+
+priv fn live_execute(code: str) -> LiveOp {
+    .CallTool { name: "execute", arguments_raw: codemode.obj([
+        ("code", text(code)), ("commit", .Bool(true)), ("dry_run", .Bool(false))
+    ]).to_json() }
+}
+
+priv fn live_text(reply: std.sync.Channel<LiveOutcome>) -> str fails { NotFound } {
+    let .Ok(.Tool(r)) = reply.try_recv() else { fail NotFound {} }
+    let .Text(raw) = r.content[0] else { fail NotFound {} }
+    raw.clone()
+}
+
+test "JA14 rejects mixed scripts before a save, a world edit or a project handoff" {
+    provide { std.sys.Host, StubRenderPort(false), WireArtifacts } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-mixed")?
+        defer dir.close_quiet()
+        fill_workspace(dir.path())?
+        let config = ServerConfig { default_scene: .Some("scenes/sandbox2d.json"), ..test_config(dir.path(), true) }
+        let owner = EngineSession.new(config)
+        defer owner.close()
+        owner.open_scene()?
+        let session = owner.for_mcp(true)
+        defer session.close()
+        let bridge = LiveMcpBridge.new()
+        defer bridge.release()
+        let live = LiveProjectHost.without_exec()
+        let rev = session.revision()
+        provide { MyakuProjectEngineHost(session) } {
+            let hash = codemode.EngineBridge.state_hash()?
+            for code in [
+                "myaku.scene.save('scenes/no.json'); return myaku.project.run()"
+                "myaku.sim.step(2); return myaku.project.apply({dry_run=false})"
+                "local p=myaku['pro'..'ject']; myaku.sim.step(1); return p.run()"
+                "local a=myaku; a.sim.step(1); return a.project.run()"
+                "return myaku.project.run(myaku.sim.step(2))"
+                "return myaku.project.run({}) or myaku.scene.save('scenes/no.json')"
+                "return myaku.project.run({list=true or myaku.sim.step(2)})"
+            ] {
+                let reply = std.sync.Channel.new<LiveOutcome>(1)
+                defer reply.release()
+                let _ = enqueue(bridge, live_execute(code), 0, reply)?
+                assert live.drain_one(session, bridge, config, { => assert false }, { _ => assert false }) == 1
+                let e = std.json.decode<codemode.ExecuteErrorInfo>(live_text(reply)?)?
+                assert e.code == "mixed_project_script" && e.kind == "Transaction"
+            }
+            assert codemode.EngineBridge.state_hash()? == hash && session.revision() == rev
+            assert live.outstanding() == 0 && bridge.state().revision == 0
+            assert !std.sys.Fs.exists(dir.join("scenes/no.json")?)?
+            assert (session.state.with_mutex { st => st.next_write == 1 && st.next_checkpoint == 1 })
+        }
+    }
+}
+
+@timeout(ms: 240_000)
+test "JA14 live apply guards the original file, revision and workspace through smoke and publishes once" {
+    let target = project_build.detect_host_target()
+    provide { std.sys.Host, std.sys.Threads.Live, StubRenderPort(false), WireArtifacts } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-live-apply")?
+        defer dir.close_quiet()
+        let base = std.sys.Fs.resolve(dir.path())?
+        let root = "$base/game"
+        std.sys.Fs.make_dir_all("$base/work")?
+        seed_compiled_project(root)?
+        std.sys.Fs.write_atomic("$root/replay", "prior suffix")?
+        std.sys.Fs.write_atomic("$root/test.json", std.json.encode(project.ProjectScenarioSpec {
+            name: "custom", kind: .Smoke, runs: [project.ProjectInputRun { ticks: 2 }]
+        }))?
+        let config = test_config(root, true)
+        let owner = EngineSession.with_options(config, EngineOptions { command_timeout_ns: 180_000_000_000 })
+        defer owner.close()
+        let session = owner.for_mcp(true)
+        defer session.close()
+        let bridge = LiveMcpBridge.new()
+        defer bridge.release()
+        let live = LiveProjectHost.open(bridge, target, "$base/work")?
+        let original = std.sys.Fs.read_text("$root/scenes/main.json")?
+        let changed = std.json.encode("$original\n")
+        let code = "return myaku.project.apply({files={{path='scenes/main.json',content=$changed}},scenario='smoke',dry_run=false})"
+        provide { MyakuProjectEngineHost(session) } {
+            for race in ["save", "switch", "external", "cancel", "commit"] {
+                let reply = std.sync.Channel.new<LiveOutcome>(1)
+                defer reply.release()
+                let id = enqueue(bridge, live_execute(code), std.sys.Clock.now(), reply)?
+                assert live.drain_one(session, bridge, config, { => assert false }, { _ => assert false }) == 1
+                let .Some(work) = bridge.project_work_id(id) else {
+                    std.sys.Stdio.eprintln(live_text(reply)?)
+                    fail NotFound {}
+                }
+                assert live.outstanding() > 0 && reply.try_recv() is .Err(.Empty)
+                let deadline = std.sys.Clock.now() + 180_000_000_000
+                while std.sys.Clock.now() < deadline {
+                    bridge.note_tick(std.sys.Clock.now())
+                    let ready = bridge.queue.with_mutex { q =>
+                        let .Some(w) = q.worker else { return false }
+                        w.state.with_mutex { jobs => !jobs.completed.is_empty() }
+                    }
+                    if ready { break }
+                    assert reply.recv_timeout(5_000_000) is .Err(.Timeout)
+                }
+                if race == "save" { let _ = bridge.bump_revision() }
+                if race == "switch" { let _ = bridge.switch_workspace() }
+                if race == "external" { std.sys.Fs.write_atomic("$root/scenes/main.json", "$original  ")? }
+                if race == "cancel" { assert bridge.cancel_project_work(work) }
+                let began: u64 = 0
+                let ended: u64 = 0
+                assert live.drain_one(session, bridge, config, { => began += 1 }, { op =>
+                    assert op.id == id && op.execute.is_some()
+                    ended += 1
+                }) == 1
+                assert began == 1 && ended == 1 && live.outstanding() == 0
+                let raw = live_text(reply)?
+                let expected = match race {
+                    "external" => "project_conflict"
+                    "cancel" => "project_cancelled"
+                    "commit" => "\"committed\":true"
+                    _ => "revision_conflict"
+                }
+                if !raw.contains(expected) { std.sys.Stdio.eprintln(raw) }
+                assert raw.contains(expected)
+                assert session.revision() == if race == "commit" { 1 } else { 0 }
+                let disk = std.sys.Fs.read_text("$root/scenes/main.json")?
+                assert if race == "commit" { disk == "$original\n" } else if race == "external" { disk == "$original  " } else { disk == original }
+                if race == "external" { std.sys.Fs.write_atomic("$root/scenes/main.json", original)? }
+                assert std.sys.Fs.read_text("$root/replay")? == "prior suffix"
+                assert bridge.project_work_id(id).is_none() && reply.try_recv().is_err()
+            }
+            for run in ["list=true", "scenario='smoke'", "scenario_file='test.json'"] {
+                let reply = std.sync.Channel.new<LiveOutcome>(1)
+                defer reply.release()
+                let _ = enqueue(bridge, live_execute("return myaku.project.run({$run})"), std.sys.Clock.now(), reply)?
+                assert live.drain_one(session, bridge, config, { => assert false }, { _ => assert false }) == 1
+                let deadline = std.sys.Clock.now() + 180_000_000_000
+                while live.outstanding() > 0 && std.sys.Clock.now() < deadline {
+                    bridge.note_tick(std.sys.Clock.now())
+                    let _ = live.drain_one(session, bridge, config, { => () }, { _ => () })
+                    if live.outstanding() > 0 { assert reply.recv_timeout(2_000_000) is .Err(.Timeout) }
+                }
+                let raw = live_text(reply)?
+                if !raw.contains("\"ok\":true") { std.sys.Stdio.eprintln(raw) }
+                assert raw.contains("\"ok\":true") && raw.contains("env_check") && raw.contains("smoke")
+                if run.contains("file") { assert raw.contains("custom") }
+                assert session.revision() == 1
+            }
+        }
+        bridge.close()
+        assert std.sys.Fs.list("$base/work")?.is_empty()
+    }
+}
+
+@timeout(ms: 60_000)
+test "JA14 real HTTP stays responsive while a compiled run stalls and shutdown reaps the worker" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, StubRenderPort(false), WireArtifacts } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-real-live")?
+        defer dir.close_quiet()
+        let base = std.sys.Fs.resolve(dir.path())?
+        let fixture = blocked_fixture(base)?
+        let bin = fixture.toolchain.compiler_path ?? fail NotFound {}
+        let compiler = if std.os.windows() { "blood.exe" } else { "blood" }
+        std.sys.Fs.symlink(bin, "$base/tool/$compiler")?
+        let config = test_config(fixture.project_root, false)
+        let owner = EngineSession.with_options(config, EngineOptions { allow_project_exec: true })
+        defer owner.close()
+        let session = owner.for_mcp(true)
+        defer session.close()
+        let bridge = LiveMcpBridge.new()
+        defer bridge.release()
+        let live = LiveProjectHost.open(bridge, fixture.host_target, "$base/staging")?
+        project_set_env_entry(mut live.host.env, "PATH", "$base/tool")
+        let listener = bind_loopback_http(HttpServerConfig { server: config.clone(), token_override: .Some(TEST_TOKEN) })?
+        defer listener.close()?
+        let port = listener.port
+        let auth = "Authorization: Bearer $TEST_TOKEN\r\n"
+        provide { MyakuProjectEngineHost(session) } {
+            scope {
+                let server = fork { try serve_live_http_on_listener(listener, bridge) }
+                let stopped = std.sync.Channel.new<bool>(1)
+                defer stopped.release()
+                let slow = fork {
+                    let result = try socket_post(port, auth, tool_frame("execute", r#"{"code":"return myaku.project.run()"}"#))
+                    let _ = stopped.try_send(true)
+                    move result
+                }
+                let work: Result<(u32, str), NotFound> = try {
+                    assert wait_pending(bridge)
+                    assert live.drain_one(session, bridge, config, { => assert false }, { _ => assert false }) == 1
+                    let id = bridge.project_work_id(0) ?? fail NotFound {}
+                    let child = wait_blocked_child(bridge, id)?
+                    let fast = fork { try socket_post(port, auth, tool_frame("describe", r#"{"paths":["project.run","project.apply"]}"#)) }
+                    assert wait_pending(bridge)
+                    assert live.drain_one(session, bridge, config, { => () }, { _ => () }) == 1
+                    assert fast.join_ok() is .Ok(body) && body.contains("myaku.project.run") && !body.contains("myaku.project.apply")
+                    let start = std.sys.Clock.now()
+                    let ticks: u64 = 0
+                    while std.sys.Clock.now() - start < 2_000_000_000 {
+                        bridge.note_tick(std.sys.Clock.now())
+                        assert live.drain_one(session, bridge, config, { => assert false }, { _ => assert false }) == 0
+                        ticks += 1
+                        let next = start + ticks * 1_000_000_000 / 60
+                        let now = std.sys.Clock.now()
+                        if next > now { assert stopped.recv_timeout(next - now) is .Err(.Timeout) }
+                    }
+                    assert bridge.state().ticks >= 110 && bridge.state().max_tick_gap_ns <= 100_000_000
+                    assert live.outstanding() > 0 && bridge.project_work_id(0) == .Some(id)
+                    child
+                }
+                bridge.close()
+                let _ = slow.join_ok()
+                assert server.join_ok().is_ok()
+                assert_reaped(work?)
+                assert std.sys.Fs.list("$base/staging")?.is_empty()
+            }
+        }
+    }
+}
