@@ -1,8 +1,23 @@
 #!/usr/bin/env bash
-# Checkout: eval "$(tools/sdl3_pin.sh --env)" before running Blood.
+# First-time setup: tools/sdl3_pin.sh --fetch
+# Checkout shell:   eval "$(tools/sdl3_pin.sh --env)"
 set -euo pipefail
 export LC_ALL=C
 die() { echo "sdl3_pin: $*" >&2; exit 1; }
+usage() { die "usage: $0 [--fetch] [--print-lib-dir|--print-dylib|--env|--github-env]"; }
+
+fetch=false
+mode=""
+while (($#)); do
+    case "$1" in
+        --fetch) fetch=true ;;
+        --print-lib-dir|--print-dylib|--env|--github-env)
+            [[ -z "$mode" ]] || usage
+            mode=$1 ;;
+        *) usage ;;
+    esac
+    shift
+done
 
 version=3.4.22
 os=$(uname -s)
@@ -23,11 +38,15 @@ esac
 lib="$cache/lib"
 link_dir="$lib"
 [[ ! -L "$lib" && ! -L "$cache/$archive" ]] || die "refusing linked cache entries"
+if [[ ! -f "$cache/$archive" && "$fetch" != true ]]; then
+    die "missing cached SDL3 $version archive at $cache/$archive; run 'tools/sdl3_pin.sh --fetch' to download and verify it"
+fi
 mkdir -p "$lib"
 tmp=$(mktemp -d "$cache/.stage.XXXXXX")
+mounted=false
 cleanup() {
-    if [[ -d "$tmp/mount" ]]; then
-        hdiutil detach "$tmp/mount" -quiet || return
+    if [[ "$mounted" == true ]]; then
+        hdiutil detach "$tmp/mount" -quiet || true
     fi
     rm -rf "$tmp"
 }
@@ -43,26 +62,37 @@ verify_archive() {
 if [[ ! -f "$cache/$archive" ]]; then
     echo "Downloading official $archive to $cache" >&2
     curl -fsSL --retry 3 "https://github.com/libsdl-org/SDL/releases/download/release-$version/$archive" -o "$tmp/$archive"
-    (cd "$tmp" && verify_archive)
+    (cd "$tmp" && verify_archive) || die "downloaded archive SHA-256 mismatch for $archive"
     mv "$tmp/$archive" "$cache/$archive"
 else
-    (cd "$cache" && verify_archive)
+    (cd "$cache" && verify_archive) ||
+        die "SHA-256 mismatch for $cache/$archive; remove it and rerun 'tools/sdl3_pin.sh --fetch'"
 fi
 
 if [[ $os == Darwin ]]; then
     source "$root/tools/sdl3_macos.sh"
-    # Keep the original slice for cheap, authenticated cache hits. Never
-    # trust a locally signed library just because its signature is valid.
-    original="$cache/SDL3"
+    # Keep the original slice versioned for cheap, authenticated cache hits.
+    # Never trust a locally signed library just because its signature is valid.
+    slice_name="SDL3-$version"
+    original="$cache/$slice_name"
     [[ ! -L "$original" ]] || die "refusing linked framework binary"
     if [[ ! -f "$original" ]]; then
+        cp "$cache/$archive" "$tmp/$archive"
+        (cd "$tmp" && verify_archive) ||
+            die "SHA-256 mismatch for $cache/$archive; remove it and rerun 'tools/sdl3_pin.sh --fetch'"
         mkdir "$tmp/mount"
-        hdiutil attach "$cache/$archive" -nobrowse -readonly -mountpoint "$tmp/mount" -quiet
-        cp "$tmp/mount/SDL3.xcframework/macos-arm64_x86_64/SDL3.framework/Versions/A/SDL3" "$tmp/SDL3"
-        mv "$tmp/SDL3" "$original"
+        hdiutil attach "$tmp/$archive" -nobrowse -readonly -mountpoint "$tmp/mount" -quiet
+        mounted=true
+        cp "$tmp/mount/SDL3.xcframework/macos-arm64_x86_64/SDL3.framework/Versions/A/SDL3" "$tmp/$slice_name"
+        hdiutil detach "$tmp/mount" -quiet
+        mounted=false
+        (cd "$tmp" && echo "e044f364e4ad7b607fdbf8c020fbdc086ad5208e195f34b9c0c5cf6cc2795385  $slice_name" | shasum -a 256 -c - >&2) ||
+            die "extracted framework binary SHA-256 mismatch from $cache/$archive"
+        mv "$tmp/$slice_name" "$original"
     fi
-    (cd "$cache" && echo "e044f364e4ad7b607fdbf8c020fbdc086ad5208e195f34b9c0c5cf6cc2795385  SDL3" | shasum -a 256 -c - >&2)
     cp "$original" "$tmp/$sdl"
+    (cd "$tmp" && echo "e044f364e4ad7b607fdbf8c020fbdc086ad5208e195f34b9c0c5cf6cc2795385  $sdl" | shasum -a 256 -c - >&2) ||
+        die "SHA-256 mismatch for $original; remove it and rerun 'tools/sdl3_pin.sh'"
     chmod u+w "$tmp/$sdl"
     codesign --remove-signature "$tmp/$sdl"
     install_name_tool -id "$link" "$tmp/$sdl"
@@ -90,28 +120,56 @@ if [[ $os == Darwin ]]; then
     loader=DYLD_LIBRARY_PATH
 else
     dylib="$lib/libSDL3.so.0"
-    if [[ ! -f "$dylib" || ! -f "$cache/.built-$digest" ]]; then
-        tar -xzf "$cache/$archive" -C "$tmp"
+    stamp="$cache/.built-$digest"
+    [[ ! -L "$dylib" && ! -L "$stamp" ]] || die "refusing linked Linux SDL cache entries"
+    verify_linux_soname() {
+        command -v readelf >/dev/null 2>&1 || die "missing readelf to verify Linux SDL3 SONAME"
+        readelf -d "$1" | awk '/\(SONAME\)/ && /\[libSDL3\.so\.0\]/ { found = 1 } END { exit !found }' ||
+            die "unexpected SONAME in $1 (expected [libSDL3.so.0])"
+    }
+    linux_cache_ok() {
+        [[ ! -L "$dylib" && -f "$dylib" && ! -L "$stamp" && -f "$stamp" ]] || return 1
+        [[ -L "$lib/libSDL3.so" && "$(readlink "$lib/libSDL3.so")" == "libSDL3.so.0" ]] || return 1
+        (cd "$lib" && sha256sum -c "$stamp" >/dev/null 2>&1) || return 1
+        verify_linux_soname "$dylib" >/dev/null 2>&1 || return 1
+    }
+    if ! linux_cache_ok; then
+        cp "$cache/$archive" "$tmp/$archive"
+        (cd "$tmp" && verify_archive) ||
+            die "SHA-256 mismatch for $cache/$archive; remove it and rerun 'tools/sdl3_pin.sh --fetch'"
+        tar -xzf "$tmp/$archive" -C "$tmp"
         cmake -S "$tmp/SDL3-$version" -B "$tmp/build" -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$cache" -DCMAKE_INSTALL_LIBDIR=lib \
-            -DSDL_TEST_LIBRARY=OFF -DSDL_EXAMPLES=OFF >&2
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$tmp/install" -DCMAKE_INSTALL_LIBDIR=lib \
+            -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_EXAMPLES=OFF >&2
         cmake --build "$tmp/build" >&2
         cmake --install "$tmp/build" >&2
-        touch "$cache/.built-$digest"
+        built_so=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$tmp/install/lib/libSDL3.so.0")
+        [[ -f "$built_so" ]] || die "missing built SDL shared library at $tmp/install/lib/libSDL3.so.0"
+        verify_linux_soname "$built_so"
+        cp "$built_so" "$tmp/libSDL3.so.0"
+        [[ ! -L "$dylib" && ! -L "$stamp" ]] || die "refusing linked Linux SDL cache entries"
+        mv -f "$tmp/libSDL3.so.0" "$dylib"
+        ln -sfn "libSDL3.so.0" "$lib/libSDL3.so"
+        (cd "$lib" && sha256sum "libSDL3.so.0" > "$tmp/.built")
+        mv -f "$tmp/.built" "$stamp"
     fi
-    [[ -f "$dylib" && -f "$lib/libSDL3.so" ]] || die "missing SDL shared library"
+    [[ ! -L "$dylib" && -f "$dylib" && -L "$lib/libSDL3.so" && "$(readlink "$lib/libSDL3.so")" == "libSDL3.so.0" ]] ||
+        die "missing SDL shared library"
+    verify_linux_soname "$dylib"
     loader=LD_LIBRARY_PATH
 fi
 
-case "${1:-}" in
+case "$mode" in
     --print-lib-dir) echo "$link_dir" ;;
     --print-dylib) echo "$dylib" ;;
     --github-env)
-        printf 'MYAKU_SDL3_CACHE=%s\nLIBRARY_PATH=%s\n%s=%s\n' "$cache" "$link_dir" "$loader" "$lib"
+        printf 'MYAKU_SDL3_CACHE=%s\nLIBRARY_PATH=%s%s\n%s=%s%s\n' \
+            "$cache" "$link_dir" "${LIBRARY_PATH:+:$LIBRARY_PATH}" \
+            "$loader" "$lib" "${!loader:+:${!loader}}"
         ;;
     --env)
-        printf 'export MYAKU_SDL3_CACHE=%q\nexport LIBRARY_PATH=%q\nexport %s=%q\n' "$cache" "$link_dir" "$loader" "$lib"
+        printf 'export MYAKU_SDL3_CACHE=%q\nexport LIBRARY_PATH=%q"${LIBRARY_PATH:+:$LIBRARY_PATH}"\nexport %s=%q"${%s:+:$%s}"\n' \
+            "$cache" "$link_dir" "$loader" "$lib" "$loader" "$loader"
         ;;
     '') echo "[Structural] SDL $version SHA-256 $digest, $dylib" ;;
-    *) die "usage: $0 [--print-lib-dir|--print-dylib|--env|--github-env]" ;;
 esac

@@ -333,9 +333,11 @@ if $verify; then
         cd "$scratch/games"
         "$cli" metrics audit
         for kit in toy2d arcade2d topdown2d platformer2d cozy3d sandbox3d character3d; do
-            "$cli" new "$kit" --template "$kit"
+            env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE \
+                "$cli" new "$kit" --template "$kit"
             (
                 cd "$kit"
+                unset LIBRARY_PATH DYLD_LIBRARY_PATH LD_LIBRARY_PATH MYAKU_SDL3_CACHE
                 export BLOOD_DB="$scratch/db-$kit"
                 blood pkg fetch
                 blood check --frozen
@@ -344,8 +346,10 @@ if $verify; then
                 blood run --frozen . -- --scenario play --json > "$scratch/$kit-source.json"
                 "$scratch/$kit.exe" --scenario play --json > "$scratch/$kit-built.json"
             )
-            "$cli" play "$kit" --headless --json > "$scratch/$kit-cli.json"
-            "$cli" play "$kit" --headless > "$scratch/$kit-headless.log"
+            env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE \
+                "$cli" play "$kit" --headless --json > "$scratch/$kit-cli.json"
+            env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE \
+                "$cli" play "$kit" --headless > "$scratch/$kit-headless.log"
             python3 - "$kit" "$scratch/$kit-cli.json" "$scratch/$kit-source.json" "$scratch/$kit-built.json" "$scratch/$kit-headless.log" <<'PYEOF'
 import json, re, sys
 kit, cli_path, src_path, built_path, human_path = sys.argv[1:]

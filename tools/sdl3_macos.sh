@@ -11,19 +11,36 @@ verify_macos_image() {
     local file=$1
     codesign --verify --strict "$file"
     xcrun vtool -show-build "$file" | awk '
-        $1 == "cmd" { legacy = ($2 == "LC_VERSION_MIN_MACOSX") }
+        /^[^ ]/ && /:$/ {
+            if (slices > 0 && (!mac || !found)) exit 1
+            slices++
+            mac = 0
+            found = 0
+            legacy = 0
+            next
+        }
+        $1 == "cmd" {
+            legacy = ($2 == "LC_VERSION_MIN_MACOSX")
+            if (legacy) mac = 1
+        }
         $1 == "platform" && $2 == "MACOS" { mac = 1 }
         $1 == "minos" || (legacy && $1 == "version") {
             split($2, v, ".")
             if (v[1] > 15 || (v[1] == 15 && (v[2]+0 || v[3]+0))) exit 1
-            if ($1 == "minos") found = 1
+            found = 1
         }
-        END { if (!mac || !found) exit 1 }
+        END { if (slices == 0 || !mac || !found) exit 1 }
     ' || die "missing or unsupported macOS deployment target (requires minos <= 15.0): $file"
     otool -arch all -L "$file" | awk -v link="$link" '
+        !/^\t/ && /:$/ {
+            if (slices > 0 && !found) exit 1
+            slices++
+            found = 0
+            next
+        }
         /^\t/ && /\/opt\/homebrew|\/usr\/local/ { exit 1 }
-        $1 == link { found = 1 }
-        END { if (!found) exit 1 }
+        /^\t/ && $1 == link { found = 1 }
+        END { if (slices == 0 || !found) exit 1 }
     ' || die "nonportable dependency or missing $link in $file"
 }
 
@@ -50,7 +67,7 @@ bundle_sdl_and_sign() {
             NR == FNR { if ($1 == "macos") allowed[$2] = 1; next }
             FNR > 1 && !($1 in allowed) { print; exit 1 }
         ' "$root/tests/isolation/libraries.allow" - || die "unexpected linked library in $binary"
-        actual=$(cd "$scratch/foreign" && "$binary" --backend-version)
+        actual=$(cd "$scratch/foreign" && "$binary" --backend-version) || die "$binary failed --backend-version"
         [[ "$actual" == 3004022 ]] || die "$binary loaded backend $actual"
         echo "[Observed] ${binary##*/} foreign-CWD backend_version() == $actual"
     done

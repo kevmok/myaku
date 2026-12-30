@@ -258,10 +258,10 @@ Prebuilt macOS arm64 users do **not** need Blood unless they want to compile cus
 ### Prerequisites
 
 - [**Blood `0.0.26`**](https://github.com/anomalyco/blood/releases) (`blood --version`)
-- **SDL 3.4.22** from the verified release archive below (Linux builds also need CMake and Ninja)
+- **SDL 3.4.22** from the verified release archive below (`python3` is required by `tools/sdl3_pin.sh`; Linux builds also need `cmake`, `ninja-build`, `pkg-config`, `binutils` (`readelf`), and X11/Wayland/audio/Vulkan development headers: `libasound2-dev libdbus-1-dev libudev-dev libx11-dev libxext-dev libxrandr-dev libxi-dev libxfixes-dev libxcursor-dev libxss-dev libxtst-dev libwayland-dev libxkbcommon-dev libvulkan-dev`)
 - **Clang 16+** (Xcode Command Line Tools on macOS)
 
-On macOS, checkout binaries load the verified library from the cache. Set `MYAKU_SDL3_CACHE` to an external directory before setup to override its location. The packaging scripts copy the library beside each executable and remove the cache path from its load commands. Use `--backend-version` on the CLI, Studio, or a player to check the loaded version.
+On macOS, checkout binaries load the verified library from the cache. Set `MYAKU_SDL3_CACHE` to an external directory before setup to override its location. Play and packaging scripts never silently download SDL3—run `tools/sdl3_pin.sh --fetch` once to populate and verify the cache, then `eval "$(tools/sdl3_pin.sh --env)"` per shell. The packaging scripts copy the library beside each executable and remove the cache path from its load commands. Use `--backend-version` on the CLI, Studio, or a player to check the loaded version.
 
 ### Build, Test &amp; Verify
 
@@ -269,7 +269,10 @@ On macOS, checkout binaries load the verified library from the cache. Set `MYAKU
 git clone https://github.com/kevmok/myaku.git
 cd myaku
 
-# Run once per shell. The helper verifies the archive in ~/.cache/myaku.
+# First-time setup: download and SHA-256 verify SDL 3.4.22 into ~/.cache/myaku.
+tools/sdl3_pin.sh --fetch
+
+# Run once per shell (offline once cached).
 native_env=$(tools/sdl3_pin.sh --env) && eval "$native_env"
 blood run --frozen apps/player -- --backend-version  # 3004022
 
@@ -317,7 +320,7 @@ tools/export_web3d.sh --scene scenes/sandbox3d.json --out /tmp/box3d   # one Sce
 - **Production scale.** Myaku targets indie 2D and 3D games. AAA open-world streaming and console certification are outside the current scope.
 - **API stability.** Pre-1.0 Blood APIs can change between releases. Check the release notes before upgrading a custom game.
 - **Native platforms.** The `v0.3.3` prebuilt bundle targets macOS on Apple Silicon with Metal. The browser demos use WebAssembly. Universal macOS, Linux, Steam Deck and Windows distribution are planned for `v0.4.0`.
-- **Toolchain.** Blood is a young language. Compiling custom engine or gameplay code requires Blood `0.0.25`. The prebuilt tools can run declarative scenes and sandboxed Lua without the compiler.
+- **Toolchain.** Blood is a young language. Compiling custom engine or gameplay code requires Blood `0.0.26`. The prebuilt tools can run declarative scenes and sandboxed Lua without the compiler.
 
 ---
 
