@@ -384,8 +384,18 @@ BLOOD
 manifests=("$tmp/manifest.json" "$tmp/studio.json")
 separators=("" "")
 for manifest in "${manifests[@]}"; do printf '{"shaders": [\n' > "$manifest"; done
-# Append only: shader indices are positions in this order. Skinned programs link with the
-# fragment stage of their static counterpart, so they have no fragment stage of their own.
+# Keep the generated compact runtime adapters stable. Disk order is immaterial.
+for bundle in shipping studio; do
+    printf '{"shaders": [\n' > "$tmp/$bundle.index"
+    : > "$tmp/$bundle.files"
+done
+# Archive entries retain asset IDs, not paths. Reject unindexed developer
+# assets without linking the Studio registry or its payloads into the player.
+printf '%s\n' shaders/cooked/studio.json > "$tmp/dev_paths"
+storage_count=0
+studio_count=0
+shipping_count=0
+# Skinned programs link the fragment stage of their static counterpart.
 contact_stages=(contact_shadow:frag contact_filter:frag)
 index=0
 for program in quad cube text object_id uniform_pattern batch2d batch2d_id shadow mesh3d mesh3d_id \
@@ -406,13 +416,43 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
     name=${program%%:*}
     # The player reads the main manifest and its binding table. Keep even the
     # names and paths of Studio's optional shaders out of both.
-    group=0
-    case "$name" in debug_draw|greybox_grid|vfx_overdraw) group=1 ;; esac
-    target_fb="$fallback"
     case "$name" in
-        object_id|uniform_pattern|batch2d_id|mesh3d_id|skinned3d_id|id_cutout|skinned_id_cutout|layer_probe|debug_draw|greybox_grid|vfx_overdraw)
-            target_fb="$diag_fallback" ;;
+        quad|cube|text) family=Slice0Core ;;
+        object_id|uniform_pattern) family=Slice0Diagnostics ;;
+        batch2d) family=Draw2D ;;
+        batch2d_id) family=Draw2DIds ;;
+        shadow|mesh3d) family=Draw3D ;;
+        mesh3d_id) family=Draw3DIds ;;
+        skinned3d|skinned3d_shadow) family=Skinned3D ;;
+        skinned3d_id) family=Skinned3DIds ;;
+        sprite_lit2d) family=SpriteLit2D ;;
+        pbr3d|skinned_pbr3d|depth_cutout|skinned_depth_cutout|fullscreen|sky|post_bright|post_downsample|post_upsample|post_tonemap|ssao|ssao_blur|particle) family=GraphicsPbr ;;
+        id_cutout|skinned_id_cutout) family=GraphicsLabIds ;;
+        sky_view|pbr3d_instanced|morphology|outline|depth_instanced) family=Sota3D ;;
+        layer_probe) family=LayerProbe ;;
+        jfa_sdf2d|radiance_cascade2d|radiance_resolve2d|lighting2d|bloom_extract2d|composite2d) family=Radiance2D ;;
+        skinned_pbr3d_dqs|skinned3d_dqs_shadow|skinned_dqs_depth_cutout|outline_dqs) family=Dqs3D ;;
+        particle_soft) family=SoftParticles ;;
+        terrain3d|water3d|sky_hdr|pbr3d_wind_instanced|depth_wind_instanced|depth_cutout_instanced|depth_cutout_wind_instanced) family=Outdoor3D ;;
+        contact_shadow|contact_filter) family=ContactShadows ;;
+        style_lit|style_terrain|style_retro|style_retro_lbs|style_retro_dqs|style_retro_instanced|style_retro_wind|style_retro_depth|style_retro_terrain|style_resolve|style_point|style_tensor|style_tensor_blur|style_oil) family=StylePrograms ;;
+        vfx) family=Vfx ;;
+        particle_analytic) family=AnalyticParticles ;;
+        debug_draw|greybox_grid|vfx_overdraw) family=StudioDev ;;
+        *) echo "Unknown shader family: $name" >&2; exit 1 ;;
     esac
+    group=0
+    bundle=shipping
+    target_fb="$fallback"
+    case "$family" in
+        StudioDev) group=1 bundle=studio target_fb="$diag_fallback" ;;
+        Slice0Diagnostics|Draw2DIds|Draw3DIds|Skinned3DIds|GraphicsLabIds|LayerProbe)
+            bundle='' target_fb="$diag_fallback" ;;
+    esac
+    if [[ -n $bundle ]]; then
+        printf '    %s_msl(mut blobs)\n' "$name" >> "$tmp/$bundle.files"
+    fi
+    local_slot=0
     exts="vert frag"
     if [[ $program == *:* ]]; then exts=${program#*:}; fi
     printf '\npriv fn %s_msl(mut blobs: Vec<Vec<u8>>) {\n' "$name" >> "$target_fb"
@@ -593,8 +633,26 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
         index=$((index + 1))
         storage_field=''
         if [[ $storage == 1 ]]; then storage_field='"num_storage_buffers":1,'; fi
-        printf '%s    {"name":"%s","stage":"%s","entrypoint":"%s","format":"msl","num_samplers":%d,"num_uniform_buffers":%d,%s"source":"%s","cooked":"%s","fnv1a":"%s"}' \
-            "${separators[group]}" "$name" "$stage" "$entry" "$samplers" "$uniforms" "$storage_field" "$src" "$dst" "$(fnv1a "$file")" >> "${manifests[group]}"
+        storage_count=$((storage_count + storage))
+        sha=$(shasum -a 256 "$file" | awk '{print $1}')
+        digest=$(fnv1a "$file")
+        row=$(printf '    {"name":"%s","stage":"%s","entrypoint":"%s","format":"msl","num_samplers":%d,"num_uniform_buffers":%d,%s"source":"%s","cooked":"%s","fnv1a":"%s","id":"%s.%s","layout_version":1,"sha256":"%s","group":"%s"}' \
+            "$name" "$stage" "$entry" "$samplers" "$uniforms" "$storage_field" "$src" "$dst" "$digest" "$name" "$stage" "$sha" "$family")
+        printf '%s%s' "${separators[group]}" "$row" >> "${manifests[group]}"
+        if [[ $bundle != shipping ]]; then printf '%s\n' "$dst" >> "$tmp/dev_paths"; fi
+        if [[ -n $bundle ]]; then
+            if [[ $bundle == shipping ]]; then
+                shipping_count=$((shipping_count + 1))
+                count=$shipping_count
+            else
+                studio_count=$((studio_count + 1))
+                count=$studio_count
+            fi
+            if (( count > 1 )); then printf ',\n' >> "$tmp/$bundle.index"; fi
+            printf '%s' "$row" >> "$tmp/$bundle.index"
+            printf '    files.insert("%s", std.mem.take(mut blobs[%d]))\n' "$dst" "$local_slot" >> "$tmp/$bundle.files"
+            local_slot=$((local_slot + 1))
+        fi
         separators[group]=$',\n'
         # Multiline literals strip common indentation and the final newline.
         echo '    blobs.push(std.bytes.of_str("""' >> "$target_fb"
@@ -602,9 +660,36 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
         echo >> "$target_fb"
         echo '        """))' >> "$target_fb"
     done
+    if [[ -n $bundle ]]; then echo '    blobs.clear()' >> "$tmp/$bundle.files"; fi
     printf '}\n' >> "$target_fb"
 done
 for manifest in "${manifests[@]}"; do printf '\n]}\n' >> "$manifest"; done
+if (( index != 98 || studio_count != 4 || shipping_count != 81 || storage_count != 25 )); then
+    echo "Unexpected stage counts: total=$index studio=$studio_count shipping=$shipping_count storage=$storage_count" >&2
+    exit 1
+fi
+for bundle in shipping studio; do
+    target_fb="$fallback"
+    if [[ $bundle == studio ]]; then target_fb="$diag_fallback"; fi
+    {
+        printf '\npub fn embedded_%s_index() -> str {\n    r#"' "$bundle"
+        cat "$tmp/$bundle.index"
+        printf '\n]}"#\n}\n'
+        printf '\npub fn embedded_%s_files() -> Map<str, Vec<u8>> {\n' "$bundle"
+        echo '    let files: Map<str, Vec<u8>> = Map.new()'
+        echo '    let blobs: Vec<Vec<u8>> = []'
+        cat "$tmp/$bundle.files"
+        printf '    files\n}\n'
+    } >> "$target_fb"
+done
+{
+    printf '\npub const DEV_SHADER_ASSET_IDS: [u64; %d] = [\n' "$((index - shipping_count + 1))"
+    while IFS= read -r path; do
+        printf '%s' "$path" > "$tmp/path"
+        printf '    0x%s\n' "$(fnv1a "$tmp/path")"
+    done < "$tmp/dev_paths"
+    printf ']\n'
+} >> "$fallback"
 echo >> "$fallback"
 cat "$tmp/style_indices" >> "$fallback"
 # Name the new stages at cook time. Other groups may be appended independently.
