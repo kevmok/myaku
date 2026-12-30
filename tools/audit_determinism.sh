@@ -180,7 +180,7 @@ BLOOD
 fi
 
 # Verify no Map/Set imports, explicit fma calls, or wall-clock calls slipped into sim packages.
-packages=(phys2 phys3 destruct toys char feel motion anim2 cam gameplay kits world surface ai nav)
+packages=(phys2 phys3 destruct toys char feel motion anim2 cam gameplay kits world surface ai nav project)
 echo "[audit] scanning ${packages[*]} for wall-clock/Map/Set/explicit fma"
 for package in "${packages[@]}"; do
     if grep -rnHE --include='*.blood' --exclude='*_tests.blood' \
