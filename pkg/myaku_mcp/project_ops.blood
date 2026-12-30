@@ -1417,31 +1417,6 @@ priv fn select_mcp_selected_scenario(stage: str, specs: [project.ProjectScenario
     WorkerScenario { opts, names: [s.name.clone() for s in specs], file, selected }
 }
 
-// The worker forwards summary as outcome.detail. Successful run/list replies
-// carry the runner's declared names there. Failed runs retain the diagnostic.
-priv fn execute_project_binary_selected(
-    bin: str, stage: str, _raw: Option<str>, _file: Option<str>, dump: Option<str>, scene: Option<str>,
-    timeout: u64, env: [str], manifest: Option<core.GameManifest>, selection: Option<WorkerScenario>, meta: Option<project.ProjectMeta>
-) -> ProjectExecOutcome needs { std.sys.Fs, std.sys.Process } {
-    let .Some(plan) = selection else {
-        return ProjectExecOutcome { ok: false, report: .None, summary: "Missing scenario selection", audit: [] }
-    }
-    if plan.opts.list_only {
-        return ProjectExecOutcome { ok: true, report: .None, summary: std.json.encode(plan.names), audit: [] }
-    }
-    let result = execute_staged_project(bin, stage, plan.opts.scenario, plan.file, dump, scene, timeout, env, manifest, plan.selected, meta)
-    if result.ok && !plan.opts.apply {
-        result.summary = std.json.encode(plan.names)
-        if plan.opts.frames is .Some(job) && plan.selected is .Some(selected) && result.report is .Some(report) {
-            let frames = run_creator_capture(stage, job, env, selected, report, project_build.CAPTURE_TIMEOUT_NS) catch {
-                e => return ProjectExecOutcome { ok: false, report: .None, summary: "${e.code}: ${e.message}", audit: [] }
-            }
-            result.summary = encode_live_capture(plan.names, frames)
-        }
-    }
-    result
-}
-
 priv fn staged_scenario_file(stage: str, scenario_file_opt: Option<str>) -> (Option<str>, Option<project.SelectedScenario>)
     needs { std.sys.Fs } fails { codemode.BridgeError } {
     let scenario_file_abs: Option<str> = .None
@@ -1495,6 +1470,7 @@ priv fn scenario_list_reply(scenarios: [str], build_hash: u64) -> codemode.Bridg
         ("state_hash", hash_string(0))
         ("build_hash", hash_string(build_hash))
         ("events_count", codemode.unsigned_value(0))
+        ("events_digest", text(project_build.sha256_hex("[]")))
         ("matched_events", codemode.unsigned_value(0))
         ("event_names", text_list([]))
         ("scenarios", text_list(scenarios))
@@ -1839,7 +1815,7 @@ pub struct LiveProjectHost {
 pub fn LiveProjectHost.open(bridge: LiveMcpBridge, target: str, staging_dir: str, installed_bin: Option<str> = .None) -> LiveProjectHost
     needs { std.sys.Threads, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ProjectWorkError } {
     let stage = std.sys.Fs.resolve(staging_dir) catch { _ => fail .Unavailable }
-    bridge.attach_project_worker(stage, 4, true)?
+    bridge.attach_project_worker(stage, 4)?
     LiveProjectHost { target: target.clone(), installed_bin: installed_bin.clone(), host: read_host_project_env() }
 }
 
@@ -1924,6 +1900,7 @@ priv fn prepare_live_project(
     let root = active_project_dir(st)?
     let files = if apply { parse_staged_project_files(root, opts)? } else { [] }
     let snapshot = snapshot_project(st, root, files)?
+    snapshot.input_digest = project_input_digest(root)?
     let toolchain = project_build.resolve_project_sdk(root, mcp_sdk_store_roots(st, live.host), mcp_default_sdk_dir(st, live.host)) catch {
         e => fail build_error_to_bridge(e)
     }
@@ -1932,9 +1909,10 @@ priv fn prepare_live_project(
             worker_target: .Some(live.target.clone()), installed_bin: live.installed_bin.clone() })
     } else { .None }
     let input = ProjectWorkSnapshot {
-        project_root: root, toolchain, host_env: live.host.env.clone(), host_target: live.target.clone()
+        project_root: root, toolchain, input_digest: snapshot.input_digest.clone(), host_env: live.host.env.clone(), host_target: live.target.clone()
         base_revision: state.revision, workspace_gen: state.workspace_gen
-        deadline_ns: std.u64.saturating_add(std.sys.Clock.now(), st.options.command_timeout_ns)
+        queue_deadline_ns: std.u64.saturating_add(std.sys.Clock.now(), std.num.max(st.options.command_timeout_ns, MIN_PROJECT_RUN_TIMEOUT_NS))
+        command_timeout_ns: st.options.command_timeout_ns, capture_frames: cfg.is_some()
         edits: [ProjectWorkEdit { path: f.rel.as_str().to_owned(), content: f.content.clone() } for f in files]
         scenario: .Some(encode_worker_selection(WorkerSelection { scenario, scenario_file, list_only, apply, frames })), capture
         dry_run: !publish, commit: publish
@@ -1955,6 +1933,15 @@ priv fn live_result(move r: codemode.ExecuteResult) -> Handled needs { ArtifactA
 
 priv fn check_live_guard(bridge: LiveMcpBridge, out: ProjectWorkOutcome) needs { std.sys.Clock } fails { codemode.BridgeError } {
     let state = bridge.state()
+    if out.live_id is .Some(id) {
+        let allowed = bridge.queue.with_mutex { q =>
+            for r in q.requests {
+                if r.id == id && r.work_id == out.work_id && !q.revoked_sessions.contains(r.session_key) { return true }
+            }
+            false
+        }
+        if !allowed { fail op_error("project_cancelled", "Request revoked") }
+    }
     if bridge.is_closed() { fail op_error("bridge_closed", "The live workspace closed") }
     if state.revision != out.base_revision || state.workspace_gen != out.workspace_gen {
         fail op_error("revision_conflict", "Project result belongs to a previous workspace or revision")
@@ -1965,8 +1952,7 @@ priv fn check_live_guard(bridge: LiveMcpBridge, out: ProjectWorkOutcome) needs {
             .Cancelled => "project_cancelled"
             .Stale => "revision_conflict"
             .Expired => "project_expired"
-            .Failed if out.detail.starts_with("capture_unsupported:") => "capture_unsupported"
-            .Failed if out.detail.starts_with("capture_failed:") => "capture_failed"
+            .Failed if !out.error_code.is_empty() => out.error_code.clone()
             _ => "project_run_failed"
         }
         fail op_error(code, out.detail)
@@ -1977,20 +1963,23 @@ priv fn finish_live_project(
     mut st: EngineState, bridge: LiveMcpBridge, guard: LiveGuard, out: ProjectWorkOutcome
 ) -> codemode.BridgeReply needs { std.sys.Fs, std.sys.Clock, ArtifactAccess } fails { codemode.BridgeError } {
     check_live_guard(bridge, out)?
+    if guard.snapshot.input_digest != out.input_digest { fail op_error("project_conflict", "Staged inputs differ from request") }
     let .Some(exe) = out.exe_identity else { fail op_error("project_run_failed", "Missing build identity") }
     let build_hash = std.hash.fnv1a(exe.digest)
     fail_if_session_pending_journal(st)?
     if active_project_dir(st)? != guard.snapshot.journal.root { fail op_error("project_conflict", "Active project changed") }
     revalidate_project(st, guard.snapshot, guard.files)?
-    let (names, frames) = if guard.has_frames { decode_live_capture(out.detail)? }
-    else if guard.files.is_empty() {
-        let names = std.json.decode<Vec<str>>(out.detail) catch { _ => fail op_error("project_run_failed", "Missing scenario list") }
-        (names, Vec.new<project_build.CreatorPng>())
-    } else { (Vec.new<str>(), Vec.new<project_build.CreatorPng>()) }
     check_live_guard(bridge, out)?
-    if guard.list_only { return scenario_list_reply(names, build_hash) }
+    if guard.list_only { return scenario_list_reply(out.names, build_hash) }
     let .Some(report) = out.report else { fail op_error("project_run_failed", "Missing worker report") }
-    if !report.passed || guard.publish != out.commit { fail op_error("project_run_failed", "Unverified project result") }
+    if !report.passed {
+        if guard.files.is_empty() { return project_report_reply(report, false, build_hash, out.names, []) }
+        return project_apply_reply(false, false, true, st.generation, st.revision, [], true, false,
+            report.scenario, report.state_hash, build_hash, report.events_count, report.checkpoint_matched, out.detail,
+            ["[Observed] isolated build passed, smoke failed"])
+    }
+    if guard.has_frames && out.frames.is_empty() { fail op_error("capture_failed", "Missing worker capture") }
+    if guard.publish != out.commit { fail op_error("project_run_failed", "Unverified project result") }
     if guard.files.is_empty() {
         let artifacts: Vec<codemode.ArtifactRef> = []
         if out.snapshots is .Some(data) {
@@ -2000,8 +1989,8 @@ priv fn finish_live_project(
             artifacts.push(artifact_ref(stored))
         }
         check_live_guard(bridge, out)?
-        let metadata = publish_frames(frames, mut artifacts)?
-        return project_report_reply(report, true, build_hash, names, move artifacts, move metadata)
+        let metadata = publish_frames(out.frames, mut artifacts)?
+        return project_report_reply(report, true, build_hash, out.names, move artifacts, move metadata)
     }
     let written: Vec<str> = []
     let audit: Vec<str> = ["[Observed] isolated build and smoke passed in project worker (cache hit: ${out.exe_cache_hit})"]
@@ -2018,9 +2007,16 @@ priv fn finish_live_project(
             check_entry_ownership(st.config.workspace_root, guard.snapshot.journal.root, m)?
         }
         check_live_guard(bridge, out)?
-        publish_project(mut st, guard.snapshot, guard.files, { _ =>
+        publish_project(mut st, guard.snapshot, guard.files, { n =>
+            if n == 1 && (try validate_inputs(guard.snapshot)) is .Err(e) {
+                return .Err(ArtifactError.Io { detail: "conflict: ${e.message}" })
+            }
             if (try check_live_guard(bridge, out)) is .Err(e) {
                 return .Err(ArtifactError.Io { detail: "conflict: ${e.message}" })
+            }
+            if n == 0 {
+                let claimed = bridge.queue.with_mutex { mut q => remove_request(mut q, guard.id).is_some() }
+                if !claimed { return .Err(ArtifactError.Io { detail: "conflict: request revoked" }) }
             }
             .Ok(())
         })?
@@ -2048,7 +2044,7 @@ priv fn complete_live_project(session: EngineSession, bridge: LiveMcpBridge, gua
                 result.value = reply.value
                 result.artifacts = reply.artifacts
                 result.gpu_renders = reply.gpu_renders
-                result.committed = guard.commit
+                result.committed = guard.commit && (guard.files.is_empty() || out.commit)
                 result.revision = st.revision
                 result.post_hash = editor_hash(st)
             }
@@ -2075,16 +2071,16 @@ pub fn LiveProjectHost.drain_one(
 ) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, codemode.EngineBridge, ArtifactAccess } {
     live.sync(session, bridge)
     let completed = bridge.poll_completed_work()
-    let first: Option<(u64, u64)> = bridge.queue.with_mutex { q =>
-        if q.pending.is_empty_linear() { return .None }
-        let item = q.pending.view_linear()[0]
-        .Some((item.id, item.received_ns))
+    // A cancelled sink no longer owns a guard, including after a completion was claimed.
+    let i: u64 = 0
+    while i < live.guards.len() {
+        if bridge.project_work_id(live.guards[i].id).is_none() { let _ = live.guards.try_remove(i) }
+        else { i += 1 }
     }
-    if completed.is_none() && first is .Some((next_id, received)) {
+    if completed.is_none() && bridge.pending() > 0 {
         let policy = session.catalog_policy()
         let pending: Option<LiveGuard> = .None
         let drained = bridge.drain_cooperative(1, config, { id, op =>
-            let start = std.sys.Clock.now()
             let request = live_request(op, policy, config) catch { e => return reject_live_request(e) }
             if request is .Some((call, req)) {
                 let (input, guard) = prepare_live_project(live, session, bridge.state(), id, call, req) catch {
@@ -2093,20 +2089,8 @@ pub fn LiveProjectHost.drain_one(
                 pending = .Some(move guard)
                 return .Project(move input)
             }
-            // The compatibility Inline route uses the full catalog. Supply
-            // an already handled outcome to the sink instead.
-            before()
-            let handled = dispatch_op_with_policy(op, config, policy)
-            after(DrainedOp {
-                id, tool: match op {
-                    .CallTool { name, .. } => name.clone()
-                    .ListResources => "resources/list"
-                    .ReadResource { .. } => "resources/read"
-                }, received_ns: if id == next_id { received } else { 0 }
-                drained_ns: start, done_ns: std.sys.Clock.now(), execute: move handled.execute
-            })
-            .Reject(move handled.outcome)
-        }, { => () }, { _ => () })
+            .Inline
+        }, before, after)
         if move pending is .Some(guard) && bridge.project_work_id(guard.id).is_some() {
             live.guards.push(move guard)
         }
@@ -2118,7 +2102,10 @@ pub fn LiveProjectHost.drain_one(
         if out.live_id != .Some(live.guards[i].id) { continue }
         let .Some(guard) = live.guards.try_remove(i) else { break }
         before()
-        let handled = complete_live_project(session, bridge, guard, out)
+        let owner = request_owner(bridge, guard.id)
+        let handled = provide { LiveArtifacts(bridge, owner, guard.id) } {
+            complete_live_project(session, bridge, guard, out)
+        }
         live.sync(session, bridge)
         if bridge.finish_project_reply(out.work_id, move handled.outcome, move handled.execute) is .Some(done) {
             after(done)

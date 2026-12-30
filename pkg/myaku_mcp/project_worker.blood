@@ -13,7 +13,13 @@ pub struct ProjectWorkSnapshot {
     pub expected_cook: Option<project_build.CookedDataIdentity> = .None
     pub base_revision: u64
     pub workspace_gen: u64
-    pub deadline_ns: u64
+    /// Direct submissions may supply a fixed deadline. Live requests instead
+    /// have separate admission and execution budgets.
+    pub deadline_ns: u64 = 0
+    pub queue_deadline_ns: u64 = 0
+    pub command_timeout_ns: u64 = 0
+    pub input_digest: str = ""
+    pub capture_frames: bool = false
     pub edits: Vec<ProjectWorkEdit> = []
     pub scenario: Option<str> = .None
     pub capture: bool = false
@@ -21,6 +27,23 @@ pub struct ProjectWorkSnapshot {
     pub commit: bool = false
     pub build_flags: Vec<str> = []
     pub cooker_version: str = "myaku-scene-v1"
+}
+
+priv fn queue_limit(input: ProjectWorkSnapshot) -> u64 {
+    if input.queue_deadline_ns == 0 { input.deadline_ns } else { input.queue_deadline_ns }
+}
+
+priv fn execution_budget(input: ProjectWorkSnapshot) -> u64 {
+    let build = std.num.max(input.command_timeout_ns, MIN_PROJECT_BUILD_TIMEOUT_NS)
+    let run = std.num.max(input.command_timeout_ns, MIN_PROJECT_RUN_TIMEOUT_NS)
+    let capture = if input.capture || input.capture_frames { project_build.CAPTURE_TIMEOUT_NS } else { 0 }
+    std.u64.saturating_add(std.u64.saturating_add(build, run), capture)
+}
+
+priv fn start_execution(mut input: ProjectWorkSnapshot, now: u64) {
+    if input.queue_deadline_ns == 0 { return }
+    input.deadline_ns = if now >= input.queue_deadline_ns { input.queue_deadline_ns }
+        else { std.u64.saturating_add(now, execution_budget(input)) }
 }
 
 pub struct ProjectWorkEdit {
@@ -49,6 +72,10 @@ pub struct ProjectWorkOutcome {
     pub scene_pack: Vec<u8> = []
     pub error: Option<ProjectWorkError> = .None
     pub detail: str = ""
+    pub error_code: str = ""
+    pub input_digest: str = ""
+    pub names: Vec<str> = []
+    pub frames: Vec<project_build.CreatorPng> = []
     pub commit: bool = false
 }
 
@@ -58,6 +85,8 @@ priv fn reject_work(mut out: ProjectWorkOutcome, reason: ProjectWorkError) {
     out.report = .None
     out.snapshots = .None
     out.scene_pack = []
+    out.frames = []
+    out.error_code = ""
     out.detail = "$reason"
 }
 
@@ -69,7 +98,7 @@ priv struct WorkItem {
 priv fn WorkItem.outcome(item: WorkItem) -> ProjectWorkOutcome {
     ProjectWorkOutcome {
         work_id: item.id, base_revision: item.input.base_revision, workspace_gen: item.input.workspace_gen
-        deadline_ns: item.input.deadline_ns
+        deadline_ns: queue_limit(item.input)
     }
 }
 
@@ -195,6 +224,7 @@ priv fn worker_main(move port: WorkerPort) needs { std.sys.Fs, std.sys.Process, 
         let next: Option<WorkItem> = port.control.state.with_mutex { mut q =>
             if q.closed { return .None }
             let .Some(item) = q.pending.try_remove(0) else { return .None }
+            start_execution(mut item.input, std.sys.Clock.now())
             q.active = item.id
             q.stop = .None
             .Some(move item)
@@ -204,9 +234,11 @@ priv fn worker_main(move port: WorkerPort) needs { std.sys.Fs, std.sys.Process, 
             continue
         }
         let out = item.outcome()
+        out.deadline_ns = item.input.deadline_ns
         if port.control.stopped(out.deadline_ns).is_none() {
             if (try run_isolated(port, item.input, mut cache, mut out)) is .Err(e) {
                 reject_work(mut out, .Failed)
+                out.error_code = e.code.clone()
                 out.detail = e.message.clone()
             }
         }
@@ -276,7 +308,9 @@ priv fn worker_process(port: WorkerControl, deadline: u64, cmd: std.sys.Command)
 // project_ops. Its three run_status calls use the same cancellable pipe pump.
 priv layer WorkerProcess(port: WorkerControl, deadline: u64): std.sys.Process needs { std.sys.Clock, std.sys.Process } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
-        worker_process(port, deadline, cmd)?
+        let limit = if cmd.timeout_ns == 0 { deadline }
+            else { std.num.min(deadline, std.u64.saturating_add(std.sys.Clock.now(), cmd.timeout_ns)) }
+        worker_process(port, limit, cmd)?
     }
     ..
 }
@@ -299,10 +333,10 @@ priv fn checked_tool(port: WorkerControl, deadline: u64, compiler: str, cwd: str
     cmd.args = move args
     cmd.cwd = cwd.clone()
     cmd.env = .Some(env.to_vec())
-    let result = worker_process(port, deadline, cmd) catch { e => fail worker_error(io_detail(e)) }
+    let result = worker_process(port, deadline, cmd) catch { e => fail op_error("project_build_failed", io_detail(e)) }
     if !(result.status is .Code { code: 0 }) {
         let diag = codemode.sanitize_untrusted_field("", "${result.stderr}\n${result.stdout}", MAX_RUNNER_OUTPUT_BYTES)
-        fail worker_error("compiler exited ${result.status}: $diag")
+        fail op_error("project_build_failed", "compiler exited ${result.status}: $diag")
     }
     result.stdout
 }
@@ -313,25 +347,103 @@ priv fn hash_parts(parts: [str]) -> str {
 
 // The legacy workspace can contain path dependencies outside src/ and outside
 // the explicit members list. Hash every staged source and lock by relative path.
-priv fn source_digest(root: str) -> str needs { std.sys.Fs } fails { codemode.BridgeError } {
+priv fn source_digest(root: str, full: bool = false) -> str needs { std.sys.Fs } fails { codemode.BridgeError } {
     let dirs: Vec<str> = [""]
     let paths: Vec<str> = []
     while (try dirs.pop()) is .Ok(dir) {
         let entries = std.sys.Fs.list("$root/$dir") catch { e => fail worker_error(io_detail(e)) }
         for entry in entries {
             let rel = "$dir${entry.name}"
-            if entry.kind == .Dir { dirs.push("$rel/") }
-            else if rel.ends_with(".blood") || entry.name == "package.lock" { paths.push(rel) }
+            if entry.kind == .Dir {
+                if entry.name.starts_with(".") || (dir.is_empty() && has_name(UNSTAGED_DIRS, entry.name)) { continue }
+                dirs.push("$rel/")
+            } else if entry.kind != .File { fail op_error("invalid_path", "Refused non-file input $rel") }
+            else if full || rel.ends_with(".blood") || entry.name == "package.lock" { paths.push(rel) }
         }
     }
     paths.sort()
     let parts: Vec<str> = []
+    let remaining = MAX_STAGED_BYTES
+    if paths.len() > MAX_STAGED_FILES { fail op_error("project_invalid", "Too many project inputs") }
     for path in paths {
-        let bytes = project_build.read_regular_nofollow("$root/$path") catch { e => fail build_error_to_bridge(e) }
+        let bytes = project_build.read_regular_nofollow("$root/$path", remaining) catch { e => fail build_error_to_bridge(e) }
+        remaining -= bytes.len()
         parts.push(path.clone())
         parts.push(project_build.sha256_hex(bytes))
     }
     hash_parts(parts)
+}
+
+// Follow real .Path packages, including dependencies of local packages.
+// Missing virtual SDK paths are resolved by the pinned materializer.
+priv fn input_roots(root: str) -> Vec<str> needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let roots: Vec<str> = [root.clone()]
+    let todo: Vec<str> = [root.clone()]
+    let seen: Set<str> = []
+    while (try todo.pop()) is .Ok(dir) {
+        if !seen.insert(dir.clone()) { continue }
+        if seen.len() > MAX_STAGED_FILES { fail op_error("project_invalid", "Too many path dependencies") }
+        let path = std.path.join(dir, "package.blood")
+        if !file_exists(path) { continue }
+        let raw = project_build.read_text_nofollow(path) catch { e => fail build_error_to_bridge(e) }
+        let pkg = project_build.parse_package_manifest(raw, path) catch { e => fail build_error_to_bridge(e) }
+        for dep in pkg.deps {
+            if dep.is_blood || dep.path.is_empty() { continue }
+            if std.path.is_abs_in(std.path.host_flavor(), dep.path) {
+                fail op_error("invalid_path", "Absolute path dependency cannot be isolated")
+            }
+            let child = std.path.normalize(std.path.join(dir, dep.path))
+            if !file_exists(std.path.join(child, "package.blood")) { continue }
+            let canon = project_build.check_no_symlinks_to_dir(child) catch { e => fail build_error_to_bridge(e) }
+            if !project_build.path_is_same_or_under(canon, root) && !roots.contains(canon) {
+                if project_build.path_is_same_or_under(root, canon) { fail op_error("invalid_path", "Dependency contains project") }
+                roots.push(canon.clone())
+            }
+            todo.push(canon)
+        }
+    }
+    roots.sort()
+    [dir.clone() for dir in roots if !covered_input_root(roots, dir)]
+}
+
+priv fn covered_input_root(roots: [str], dir: str) -> bool {
+    for other in roots { if dir != other && project_build.path_is_same_or_under(dir, other) { return true } }
+    false
+}
+
+// Include loose scenario files and assets outside conventional data directories.
+// The executable cache uses the same traversal with only sources and locks.
+priv fn project_input_digest(root: str, full: bool = true) -> str needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let parts: Vec<str> = []
+    for dir in input_roots(root)? {
+        parts.push(std.path.relative(root, dir))
+        parts.push(source_digest(dir, full)?)
+    }
+    hash_parts(parts)
+}
+
+// Mirror the path hierarchy privately so sibling path packages, including
+// their own dependencies, resolve to the bytes hashed before applying edits.
+priv fn stage_worker_inputs(root: str, scratch: str) -> str needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let roots = input_roots(root)?
+    let mirror = project_build.make_private_temp_dir(scratch, "project") catch { e => fail build_error_to_bridge(e) }
+    if roots.len() == 1 {
+        stage_workspace(root, mirror, true) catch { e => fail path_error(e) }
+        return mirror
+    }
+    let stage = ""
+    for dir in roots {
+        if project_build.path_is_same_or_under(scratch, dir) { fail op_error("invalid_path", "Dependency contains stage") }
+        let rel = if std.os.windows() { dir.replace("\\", "/").replace(":", "") } else { dir.clone() }
+        let dst = std.path.normalize("$mirror/$rel")
+        if dst == mirror || !project_build.path_is_same_or_under(dst, mirror) {
+            fail op_error("invalid_path", "Dependency escapes private staging directory")
+        }
+        std.sys.Fs.make_dir_all(dst) catch { e => fail path_error(artifact_io(e)) }
+        stage_workspace(dir, dst, true) catch { e => fail path_error(e) }
+        if dir == root { stage = dst }
+    }
+    stage
 }
 
 priv struct WorkerBuild {
@@ -348,10 +460,6 @@ priv fn prepare_worker_build(port: WorkerControl, input: ProjectWorkSnapshot, st
     -> WorkerBuild needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
     let env = clean_env_from_entries(input.host_env)
     project_set_env_entry(mut env, "BLOOD_DB", "$scratch/blood-db")
-    let version_line = checked_tool(port, input.deadline_ns, compiler, stage, env, ["--version"])?
-    let (version, commit, vintage) = project_build.parse_compiler_version_line(version_line.trim()) catch {
-        e => fail build_error_to_bridge(e)
-    }
     let mode: project_build.BuildTargetMode = if input.capture { .CaptureRunner } else { .ProjectRunner }
     let frozen = file_exists("$stage/package.lock")
     let host = input.host_target.clone()
@@ -360,8 +468,8 @@ priv fn prepare_worker_build(port: WorkerControl, input: ProjectWorkSnapshot, st
         cwd: stage.clone(), target: if input.capture && file_exists("$stage/dev/package.blood") { "dev" } else { "." }
         env, frozen, fetch: false
         identity: project_build.ExecutableIdentity {
-            digest: project_build.sha256_hex(compiler_bytes), compiler_version: version.clone(), compiler_commit: commit.clone()
-            stdlib_vintage: vintage.clone(), sdk_digest: "", stage_digest: ""
+            digest: project_build.sha256_hex(compiler_bytes), compiler_version: "", compiler_commit: ""
+            stdlib_vintage: "", sdk_digest: "", stage_digest: ""
             host_abi_version: project_build.SDK_HOST_ABI_VERSION, host_target: host.clone(), mode
         }
     }
@@ -371,8 +479,7 @@ priv fn prepare_worker_build(port: WorkerControl, input: ProjectWorkSnapshot, st
         }
         let .Some(sdk) = resolved.manifest else { fail worker_error("missing pinned SDK") }
         if resolved.source != input.toolchain.source || input.toolchain.manifest != .Some(sdk.clone())
-            || sdk.host_target != host || sdk.compiler_version != version || sdk.compiler_commit != commit
-            || sdk.stdlib_vintage != vintage { fail worker_error("SDK or compiler changed since resolution") }
+            || sdk.host_target != host { fail worker_error("SDK or compiler changed since resolution") }
         let ws = project_build.materialize_project_stage(sdk, resolved.sdk_dir, stage, "$scratch/ws", project_build.StageOptions {
             include_dev_runner: input.capture, optional_packages: pin.optional_packages.clone()
         }) catch { e => fail build_error_to_bridge(e) }
@@ -398,8 +505,18 @@ priv fn prepare_worker_build(port: WorkerControl, input: ProjectWorkSnapshot, st
     } else if file_exists("$stage/${project_build.TOOLCHAIN_PIN_FILENAME}") {
         fail worker_error("unexpected toolchain pin in snapshot")
     } else {
-        plan.identity.stage_digest = source_digest(stage)?
+        plan.identity.stage_digest = project_input_digest(stage, false)?
     }
+    // The shim resolves the compiler from workspace.blood in this exact cwd.
+    let version_line = checked_tool(port, input.deadline_ns, compiler, plan.cwd, plan.env, ["--version"])?
+    let (version, commit, vintage) = project_build.parse_compiler_version_line(version_line.trim()) catch {
+        e => fail build_error_to_bridge(e)
+    }
+    if input.toolchain.manifest is .Some(sdk) && (sdk.compiler_version != version || sdk.compiler_commit != commit
+        || sdk.stdlib_vintage != vintage) { fail op_error("project_build_failed", "SDK or compiler changed since resolution") }
+    plan.identity.compiler_version = version
+    plan.identity.compiler_commit = commit
+    plan.identity.stdlib_vintage = vintage
     // Include the original lock bytes even when the materializer normalizes
     // them. Do not hash randomized scratch/DB paths into the reusable key.
     let lock = if frozen {
@@ -465,8 +582,10 @@ priv fn compile_worker_runner(
 
 priv fn cook_worker_data(input: ProjectWorkSnapshot, stage: str, mut cache: WorkerCache, mut out: ProjectWorkOutcome)
     needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let .Some(game) = load_manifest_opt(stage) else { fail op_error("project_invalid", "Invalid game.json") }
+    let creator = is_creator_project(stage, game.dimension)
     let key = project_build.compute_cooked_data_identity(stage) catch { e => fail build_error_to_bridge(e) }
-    key.digest = hash_parts([key.digest.clone(), input.cooker_version.clone(), "mpak-${assets.MPAK_VERSION}", input.host_target.clone()])
+    key.digest = hash_parts([key.digest.clone(), "$creator", input.cooker_version.clone(), "mpak-${assets.MPAK_VERSION}", input.host_target.clone()])
     out.cooked_identity = .Some(key.clone())
     if input.expected_cook.is_some() && input.expected_cook != out.cooked_identity {
         reject_work(mut out, .Stale)
@@ -477,11 +596,17 @@ priv fn cook_worker_data(input: ProjectWorkSnapshot, stage: str, mut cache: Work
         out.cook_cache_hit = true
         return
     }
-    let .Some(game) = load_manifest_opt(stage) else { fail worker_error("invalid game.json") }
     let scene = read_text_file("$stage/${game.entry_scene}", MAX_SCENE_BYTES) catch { e => fail path_error(e) }
+    if creator {
+        let _ = std.json.Doc.parse(scene) catch { _ => fail op_error("project_invalid", "Invalid creator scene JSON") }
+        cache.cooked = .Some(key)
+        cache.manifest = .Some(game)
+        cache.scene_pack = []
+        return
+    }
     let (_, checks) = author.validate_project_json_asset(game.entry_scene, scene)
     for check in checks {
-        if check.status == .Fail { fail worker_error(check.detail) }
+        if check.status == .Fail { fail op_error("project_invalid", check.detail) }
     }
     let pack = assets.cook_mpak_from_paths([
         assets.MpakPathEntry {
@@ -504,15 +629,18 @@ priv fn run_isolated(port: WorkerPort, input: ProjectWorkSnapshot, mut cache: Wo
     fail_if_pending_journal(root)?
     let scratch = project_build.make_private_temp_dir(base, "myaku-work") catch { e => fail build_error_to_bridge(e) }
     defer project_build.remove_tree_quiet(scratch)
-    let stage = project_build.make_private_temp_dir(scratch, "project") catch { e => fail build_error_to_bridge(e) }
-    stage_workspace(root, stage, true) catch { e => fail path_error(e) }
+    let stage = stage_worker_inputs(root, scratch)?
+    out.input_digest = project_input_digest(stage)?
+    if !input.input_digest.is_empty() && input.input_digest != out.input_digest {
+        fail op_error("project_conflict", "Project inputs changed during staging")
+    }
     if !input.edits.is_empty() {
         let files = [codemode.obj([("path", text(edit.path)), ("content", text(edit.content))]) for edit in input.edits]
         for file in parse_staged_project_files(stage, codemode.obj([("files", .Array(files))]))? {
             write_staged_project_file(stage, file)?
         }
     }
-    port.control.state.with_mutex { mut q => q.stage = scratch.clone() }
+    if input.capture_frames { check_capture_contract(stage)? }
     cook_worker_data(input, stage, mut cache, mut out)?
     if out.error.is_some() { return }
     let compiler = project_build.resolve_executable_path("blood", project_env_value(input.host_env, "PATH"), input.toolchain.compiler_path, input.host_target) catch {
@@ -525,24 +653,32 @@ priv fn run_isolated(port: WorkerPort, input: ProjectWorkSnapshot, mut cache: Wo
         return
     }
     let bin = std.path.join(scratch, if std.os.windows() { "runner.exe" } else { "runner" })
+    // Expose the prepared stage only after the version probe has exited.
+    port.control.state.with_mutex { mut q => q.stage = scratch.clone() }
     let start = std.sys.Clock.now()
     let built = try compile_worker_runner(port.control, input, plan, compiler, bin, mut cache)
     out.build_ms = (std.sys.Clock.now() - start) / 1_000_000
     out.exe_cache_hit = built?
-    let env = if plan.runtime.is_some() {
+    let env = if plan.fetch || plan.runtime.is_some() {
         project_build.apply_player_runtime_env(plan.env, bin, plan.runtime)
     } else { plan.env.clone() }
     let dump: Option<str> = if input.capture { .Some("$scratch/snapshots.json") } else { .None }
     provide { WorkerProcess(port.control, input.deadline_ns) } {
-        let meta = probe_mcp_project_meta(bin, stage, .None, 0, env)?
-        let specs = list_project_scenarios(bin, stage, .None, 0, env)?
-        let selected = select_mcp_selected_scenario(stage, specs, input.scenario, meta)?
-        let result = execute_project_binary_selected(
-            bin, stage, input.scenario, .None, dump, .None, 0, env, cache.manifest, .Some(selected), meta
-        )
-        if !result.ok { fail worker_error(result.summary) }
-        out.report = result.report
+        let meta = probe_mcp_project_meta(bin, stage, .None, input.command_timeout_ns, env)?
+        let specs = list_project_scenarios(bin, stage, .None, input.command_timeout_ns, env)?
+        let plan = select_mcp_selected_scenario(stage, specs, input.scenario, meta)?
+        out.names = plan.names
+        if plan.opts.list_only { return }
+        let result = execute_staged_project(bin, stage, plan.opts.scenario, plan.file, dump, .None,
+            input.command_timeout_ns, env, cache.manifest, plan.selected, meta)
+        let .Some(report) = result.report else { fail worker_error(result.summary) }
+        if !result.ok && report.passed { fail worker_error(result.summary) }
+        if result.ok && plan.opts.frames is .Some(job) && plan.selected is .Some(selected) {
+            out.frames = run_creator_capture(stage, job, env, selected, report, project_build.CAPTURE_TIMEOUT_NS)?
+        }
+        out.report = .Some(report)
         out.detail = result.summary
+        if !result.ok { return }
     }
     if dump is .Some(path) && file_exists(path) {
         out.snapshots = .Some(read_text_file(path, MAX_ARTIFACT_BYTES) catch { e => fail path_error(e) })

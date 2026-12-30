@@ -25,7 +25,21 @@ priv linear struct PendingOp {
     drained_ns: u64 = 0
 }
 
+priv struct LiveRequest {
+    id: u64
+    session_key: str
+    rpc_id: str
+    work_id: u64 = 0
+    wait_ns: u64 = 0
+}
+
 priv linear struct LiveQueue {
+    requests: Vec<LiveRequest> = []
+    // An unlinked session only needs a tombstone while an HTTP handler
+    // which acquired it before deletion could still enqueue a request.
+    holders: Map<str, u64> = Map.new()
+    revoked_sessions: Set<str> = []
+    frames: ArtifactStoreState = ArtifactStoreState {}
     pending: Vec<PendingOp>
     deferred: Vec<PendingOp>
     limit: u64
@@ -61,47 +75,97 @@ priv fn PendingOp.finish(move item: PendingOp, move outcome: LiveOutcome) {
     reply.release()
 }
 
-priv fn enqueue(bridge: LiveMcpBridge, op: LiveOp, received_ns: u64, reply: std.sync.Channel<LiveOutcome>) -> u64
+priv fn enqueue(bridge: LiveMcpBridge, op: LiveOp, received_ns: u64, reply: std.sync.Channel<LiveOutcome>, session_key: str = "", rpc_id: str = "") -> u64
     fails { McpTransportError } {
     let queued: Result<u64, McpTransportError> = bridge.queue.with_mutex { mut q =>
-        if q.closed { return .Err(.BridgeClosed) }
+        if q.closed || q.revoked_sessions.contains(session_key) { return .Err(.BridgeClosed) }
         if q.pending.len_linear() >= q.limit { return .Err(.Timeout) }
         let id = q.next_id
         q.next_id += 1
+        q.requests.push(LiveRequest { id, session_key: session_key.clone(), rpc_id: rpc_id.clone() })
         q.pending.push_linear(PendingOp { id, op: op.clone(), received_ns, reply: reply.sink() })
         .Ok(id)
     }
     queued?
 }
 
-// Only a successful removal guarantees that the operation cannot commit.
-priv fn cancel_pending(bridge: LiveMcpBridge, id: u64) -> bool {
-    bridge.queue.with_mutex { mut q =>
-        for i in 0..q.pending.len_linear() {
-            if q.pending.view_linear()[i].id != id { continue }
-            if q.pending.try_remove(i) is .Some(item) {
-                let PendingOp { reply, .. } = move item
-                reply.release()
-                return true
-            }
-            break
+priv fn remove_request(mut q: LiveQueue, id: u64) -> Option<LiveRequest> {
+    for i in 0..q.requests.len() {
+        if q.requests[i].id == id { return q.requests.try_remove(i) }
+    }
+    .None
+}
+
+priv fn cancelled_reply() -> LiveOutcome {
+    .Tool(mcp.Tool.Result.error(r#"{"ok":false,"committed":false,"rolled_back":true,"error":{"code":"project_cancelled","message":"Request cancelled"}}"#))
+}
+
+// Forgetting the grant also revokes a completion already claimed by the tick.
+// The worker observes stop in the pipe pump and aborts its owned child group.
+priv fn cancel_live(mut q: LiveQueue, id: u64) -> bool {
+    let .Some(request) = remove_request(mut q, id) else { return false }
+    if request.work_id != 0 && q.worker is .Some(w) {
+        let _ = w.state.with_mutex { mut jobs => cancel_work(mut jobs, request.work_id, .Cancelled) }
+    }
+    for i in 0..q.pending.len_linear() {
+        if q.pending.view_linear()[i].id == id && q.pending.try_remove(i) is .Some(item) {
+            item.finish(cancelled_reply())
+            return true
         }
-        false
+    }
+    for i in 0..q.deferred.len_linear() {
+        if q.deferred.view_linear()[i].id == id && q.deferred.try_remove(i) is .Some(item) {
+            item.finish(cancelled_reply())
+            return true
+        }
+    }
+    true
+}
+
+priv fn cancel_rpc(bridge: LiveMcpBridge, key: str, rpc_id: str) {
+    bridge.queue.with_mutex { mut q =>
+        let ids = [r.id for r in q.requests if r.session_key == key && r.rpc_id == rpc_id]
+        for id in ids { let _ = cancel_live(mut q, id) }
     }
 }
 
-/// The timeout covers time in the queue. Once the tick owns the operation, wait for its outcome.
-/// `received_ns` is when the request came in by `std.sys.Clock`, or 0 if nobody measured it.
-pub fn LiveMcpBridge.submit(bridge: LiveMcpBridge, op: LiveOp, received_ns: u64 = 0) -> LiveOutcome fails { McpTransportError } {
+priv fn cancel_session(bridge: LiveMcpBridge, key: str) {
+    bridge.queue.with_mutex { mut q =>
+        if q.holders.contains(key) { let _ = q.revoked_sessions.insert(key.clone()) }
+        let ids = [r.id for r in q.requests if r.session_key == key]
+        for id in ids { let _ = cancel_live(mut q, id) }
+        purge_frames(mut q.frames, key)
+    }
+}
+
+priv fn request_owner(bridge: LiveMcpBridge, id: u64) -> str {
+    bridge.queue.with_mutex { q =>
+        for r in q.requests { if r.id == id { return r.session_key.clone() } }
+        ""
+    }
+}
+
+pub fn LiveMcpBridge.submit(bridge: LiveMcpBridge, op: LiveOp, received_ns: u64 = 0, session_key: str = "", rpc_id: str = "") -> LiveOutcome fails { McpTransportError } {
     let reply = std.sync.Channel.new<LiveOutcome>(1)
     defer reply.release()
-    let id = enqueue(bridge, op, received_ns, reply)?
+    let id = enqueue(bridge, op, received_ns, reply, session_key, rpc_id)?
     let received = reply.recv_timeout(bridge.timeout_ns)
     if received is .Err(.Timeout) {
-        if cancel_pending(bridge, id) { fail .Timeout }
-        // The tick or close already took the item and will finish it.
-        let late: Option<LiveOutcome> = try reply.recv()
-        return late ?? fail .BridgeClosed
+        // A normal live host reserves queue + execution time once routed.
+        // A shorter explicit caller deadline is a hard cancellation limit.
+        let extension = bridge.queue.with_mutex { q =>
+            if bridge.timeout_ns >= DEFAULT_LIVE_TIMEOUT_MS * 1_000_000 {
+                for r in q.requests { if r.id == id { return r.wait_ns } }
+            }
+            0
+        }
+        if extension > 0 { received = reply.recv_timeout(extension) }
+        if received is .Err(.Timeout) {
+            if (bridge.queue.with_mutex { mut q => cancel_live(mut q, id) }) { fail .Timeout }
+            // Already claimed for synchronous dispatch or durable commit.
+            let late: Option<LiveOutcome> = try reply.recv()
+            return late ?? fail .BridgeClosed
+        }
     }
     received.ok() ?? fail .BridgeClosed
 }
@@ -152,9 +216,17 @@ pub fn LiveMcpBridge.drain_cooperative(
         let next = bridge.queue.with_mutex { mut q => q.pending.try_remove(0) }
         let .Some(item) = move next else { return i }
         let drained_ns = std.sys.Clock.now()
+        let owner = request_owner(bridge, item.id)
         match route(item.id, item.op) {
-            .Inline => ()
+            .Inline => {
+                let grant = bridge.queue.with_mutex { mut q => remove_request(mut q, item.id) }
+                if grant.is_none() {
+                    item.finish(cancelled_reply())
+                    continue
+                }
+            }
             .Reject(outcome) => {
+                let _ = bridge.queue.with_mutex { mut q => remove_request(mut q, item.id) }
                 item.finish(move outcome)
                 continue
             }
@@ -165,7 +237,9 @@ pub fn LiveMcpBridge.drain_cooperative(
             }
         }
         before()
-        let handled = dispatch_op(item.op, config)
+        let handled = provide { LiveArtifacts(bridge, owner, item.id) } {
+            dispatch_op_with_policy(item.op, config, transport_policy(config), owner)
+        }
         after(DrainedOp {
             id: item.id, tool: item.op.label(), received_ns: item.received_ns, drained_ns, done_ns: std.sys.Clock.now()
             execute: move handled.execute
@@ -186,6 +260,8 @@ pub fn LiveMcpBridge.pending(bridge: LiveMcpBridge) -> u64 { bridge.queue.with_m
 pub fn LiveMcpBridge.close(bridge: LiveMcpBridge) {
     let worker = bridge.queue.with_mutex { mut q =>
         q.closed = true
+        q.requests.clear()
+        q.frames = ArtifactStoreState {}
         while q.pending.try_remove(0) is .Some(item) { item.finish(.Closed) }
         while q.deferred.try_remove(0) is .Some(item) { item.finish(.Closed) }
         if q.worker is .Some(w) { w.state.with_mutex { mut jobs => jobs.closed = true } }
@@ -208,9 +284,10 @@ pub fn LiveMcpBridge.release(move bridge: LiveMcpBridge) {
     }
 }
 
-priv layer TickDispatch(bridge: LiveMcpBridge): McpDispatch needs { std.sys.Clock } {
-    fn run(op: LiveOp) -> LiveOutcome {
-        bridge.submit(op, std.sys.Clock.now()) catch {
+priv layer TickDispatch(bridge: LiveMcpBridge, key: str): McpDispatch needs { std.sys.Clock } {
+    fn cancel(id: str) { cancel_rpc(bridge, key, id) }
+    fn run(op: LiveOp, id: str) -> LiveOutcome {
+        bridge.submit(op, std.sys.Clock.now(), key, id) catch {
             McpTransportError.BridgeClosed => .Closed
             McpTransportError.Timeout => .RpcError(jsonrpc.RpcError.internal_error("Live bridge queue full or request timed out"))
             McpTransportError.Config | McpTransportError.Io | McpTransportError.Protocol |
@@ -264,10 +341,9 @@ pub fn LiveMcpBridge.switch_workspace(bridge: LiveMcpBridge) -> u64 {
 }
 
 /// Attach once at session startup. Existing synchronous users allocate no thread.
-pub fn LiveMcpBridge.attach_project_worker(bridge: LiveMcpBridge, staging_dir: str, max_queued: u64 = 4, live_projects: bool = false)
+pub fn LiveMcpBridge.attach_project_worker(bridge: LiveMcpBridge, staging_dir: str, max_queued: u64 = 4)
     needs { std.sys.Threads, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ProjectWorkError } {
-    let worker: Option<ProjectWorker> = if live_projects { .Some(start_live_worker(staging_dir, max_queued)?) }
-        else { .Some(start_project_worker(staging_dir, max_queued)?) }
+    let worker: Option<ProjectWorker> = .Some(start_project_worker(staging_dir, max_queued)?)
     let status: Option<ProjectWorkError> = bridge.queue.with_mutex { mut q =>
         if q.closed { return .Some(.BridgeClosed) }
         if q.worker.is_some() { return .Some(.Busy) }
@@ -292,7 +368,7 @@ priv fn queue_snapshot(q: LiveQueue, move s: ProjectWorkSnapshot) -> u64 needs {
     if q.closed { fail .BridgeClosed }
     let .Some(w) = q.worker else { fail .Unavailable }
     if s.base_revision != q.live.revision || s.workspace_gen != q.live.workspace_gen { fail .Stale }
-    if s.deadline_ns <= std.sys.Clock.now() { fail .Expired }
+    if queue_limit(s) <= std.sys.Clock.now() { fail .Expired }
     enqueue_project_work(w, move s)?
 }
 
@@ -306,11 +382,19 @@ priv fn defer_project_reply(bridge: LiveMcpBridge, move request: PendingOp, move
             item.finish(.Closed)
             return
         }
+        let .Some(grant) = remove_request(mut q, item.id) else {
+            item.finish(cancelled_reply())
+            return
+        }
+        let remaining = std.u64.saturating_sub(queue_limit(s), std.sys.Clock.now())
+        grant.wait_ns = std.u64.saturating_add(remaining, execution_budget(s))
         let submitted: Result<u64, ProjectWorkError> = if q.deferred.len_linear() >= q.limit {
             .Err(.Busy)
         } else { try queue_snapshot(q, move s) }
         match submitted {
             .Ok(id) => {
+                grant.work_id = id
+                q.requests.push(move grant)
                 item.work_id = id
                 q.deferred.push_linear(move item)
             }
@@ -328,7 +412,11 @@ pub fn LiveMcpBridge.finish_project_reply(
 ) -> Option<DrainedOp> needs { std.sys.Clock } {
     let pending: Option<PendingOp> = bridge.queue.with_mutex { mut q =>
         for i in 0..q.deferred.len_linear() {
-            if q.deferred.view_linear()[i].work_id == work_id { return q.deferred.try_remove(i) }
+            if q.deferred.view_linear()[i].work_id == work_id {
+                let id = q.deferred.view_linear()[i].id
+                let _ = remove_request(mut q, id)
+                return q.deferred.try_remove(i)
+            }
         }
         .None
     }
@@ -359,16 +447,15 @@ pub fn LiveMcpBridge.cancel_project_work(bridge: LiveMcpBridge, work_id: u64) ->
     }
 }
 
-/// Claim at the tick boundary immediately before .5 publication. A successful
-/// cancellation and a successful claim are mutually exclusive. Never wait for
-/// a subprocess or perform any filesystem work while holding either mutex.
+/// Claim the worker data only. Publication still needs the live request grant,
+/// which remains revocable through the journal's final validation.
 pub fn LiveMcpBridge.poll_completed_work(bridge: LiveMcpBridge) -> Option<ProjectWorkOutcome> needs { std.sys.Clock } {
     bridge.queue.with_mutex { q =>
         let .Some(w) = q.worker else { return .None }
         w.state.with_mutex { mut jobs =>
             let now = std.sys.Clock.now()
             for i in 0..jobs.pending.len() {
-                if jobs.pending[i].input.deadline_ns <= now {
+                if queue_limit(jobs.pending[i].input) <= now {
                     let id = jobs.pending[i].id
                     let _ = cancel_work(mut jobs, id, .Expired)
                     break
@@ -385,190 +472,5 @@ pub fn LiveMcpBridge.poll_completed_work(bridge: LiveMcpBridge) -> Option<Projec
             }
             .Some(move out)
         }
-    }
-}
-
-// The worker owns all private build paths and reaps the GPU process. Only
-// bounded values cross the queue. Cancellation can discard the entire reply
-// without leaving files behind or publishing any session handles.
-@derive(std.Json)
-priv struct LivePng {
-    tick: u64
-    state_hash: u64
-    events_digest: str
-    width: u64
-    height: u64
-    sha256: str
-    data: str
-}
-
-@derive(std.Json)
-priv struct LiveCaptureResult {
-    names: Vec<str>
-    frames: Vec<LivePng>
-}
-
-priv fn encode_live_capture(names: [str], frames: [project_build.CreatorPng]) -> str {
-    std.json.encode(LiveCaptureResult {
-        names: names.to_vec()
-        frames: [LivePng {
-            tick: f.tick, state_hash: f.state_hash, events_digest: f.events_digest.clone()
-            width: f.width, height: f.height, sha256: f.sha256.clone(), data: encode_base64(f.png)
-        } for f in frames]
-    })
-}
-
-priv fn decode_live_capture(raw: str) -> (Vec<str>, Vec<project_build.CreatorPng>) fails { codemode.BridgeError } {
-    let reply = std.json.decode<LiveCaptureResult>(raw) catch { _ => fail op_error("capture_failed", "Missing capture result") }
-    if reply.frames.is_empty() || reply.frames.len() > 8 { fail op_error("capture_failed", "Invalid frame count") }
-    let remaining = project_build.MAX_CAPTURE_BYTES
-    let frames: Vec<project_build.CreatorPng> = []
-    for f in reply.frames {
-        let png = std.enc.base64_decode_vec(f.data, .Standard) catch { _ => fail op_error("capture_failed", "Invalid frame encoding") }
-        if png.len() > remaining { fail op_error("capture_failed", "Capture exceeds 16 MiB") }
-        remaining -= png.len()
-        frames.push(project_build.CreatorPng {
-            tick: f.tick, state_hash: f.state_hash, events_digest: f.events_digest.clone()
-            width: f.width, height: f.height, sha256: f.sha256.clone(), png: move png
-        })
-    }
-    (reply.names, frames)
-}
-
-// Live projects use the same bounded queue, cancellation controls, compiler
-// cache and process pump. The live entry dispatches read-only creator jobs
-// before the sandbox-specific scene partition cook in run_isolated.
-priv fn start_live_worker(staging_dir: str, max_queued: u64) -> ProjectWorker needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } fails { ProjectWorkError } {
-    let state = std.sync.Shared.new_mutex(WorkQueue { limit: std.u64.saturating_add(max_queued, 1) })
-    let ch = std.sync.Channel.new<bool>(1)
-    let wake = ch.sink()
-    let port = WorkerPort { control: WorkerControl { state: state.share() }, wake: move ch, staging_dir: staging_dir.clone() }
-    match std.sys.Thread.spawn(move port, std.sys.Thread.Options { name: .Some("myaku-project") }, live_worker_main) {
-        .Ok(thread) => ProjectWorker { state: move state, wake: move wake, thread: move thread }
-        .Err(err) => {
-            let std.sys.Thread.SpawnError { arg, .. } = move err
-            release_live_port(move arg)
-            state.release_mutex()
-            wake.release()
-            fail .Unavailable
-        }
-    }
-}
-
-priv fn release_live_port(move port: WorkerPort) {
-    let WorkerPort { control, wake, .. } = move port
-    let WorkerControl { state } = move control
-    state.release_mutex()
-    wake.release()
-}
-
-priv fn live_worker_main(move port: WorkerPort) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    defer release_live_port(move port)
-    let cache = WorkerCache {}
-    loop {
-        let next: Option<WorkItem> = port.control.state.with_mutex { mut q =>
-            if q.closed { return .None }
-            let .Some(item) = q.pending.try_remove(0) else { return .None }
-            q.active = item.id
-            q.stop = .None
-            .Some(move item)
-        }
-        let .Some(item) = move next else {
-            if (try port.wake.recv()).is_err() { break }
-            continue
-        }
-        let out = ProjectWorkOutcome {
-            work_id: item.id, base_revision: item.input.base_revision
-            workspace_gen: item.input.workspace_gen, deadline_ns: item.input.deadline_ns
-        }
-        if std.sys.Clock.now() < out.deadline_ns {
-            if (try run_live_job(port, item.input, mut cache, mut out)) is .Err(e) {
-                reject_work(mut out, .Failed)
-                out.detail = e.message.clone()
-            }
-        }
-        let slot: Option<ProjectWorkOutcome> = .Some(move out)
-        port.control.state.with_mutex { mut q =>
-            q.active = 0
-            q.stage = ""
-            if q.closed { return }
-            let .Some(result) = std.mem.replace(mut slot, .None) else { return }
-            if q.stop is .Some(reason) { reject_work(mut result, reason) }
-            else if std.sys.Clock.now() >= result.deadline_ns { reject_work(mut result, .Expired) }
-            q.completed.push(move result)
-        }
-    }
-}
-
-priv fn run_live_job(port: WorkerPort, input: ProjectWorkSnapshot, mut cache: WorkerCache, mut out: ProjectWorkOutcome)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { codemode.BridgeError } {
-    let raw = input.scenario ?? ""
-    if !input.edits.is_empty() || input.commit || input.capture || !raw.starts_with(LIVE_SELECTION) {
-        return run_isolated(port, input, mut cache, mut out)?
-    }
-    let root = project_build.check_no_symlinks_to_dir(input.project_root) catch { e => fail build_error_to_bridge(e) }
-    if load_manifest_opt(root) is .Some(game) && (try project_build.require_creator_capture(root, game.dimension)).is_ok() {
-        run_live_creator(port, input, root, mut cache, mut out)?
-    } else {
-        let opts = std.json.decode<WorkerSelection>(raw[LIVE_SELECTION.len()..]) catch {
-            _ => fail worker_error("Invalid live scenario selection")
-        }
-        if opts.frames.is_some() { fail worker_error("capture_unsupported: project has no creator presenter") }
-        run_isolated(port, input, mut cache, mut out)?
-    }
-}
-
-// The session deadline includes staging and build. The capture subprocess
-// additionally has its own 60-second deadline starting at launch.
-priv layer CreatorProcess(port: WorkerControl, deadline: u64): std.sys.Process needs { std.sys.Clock, std.sys.Process } {
-    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
-        let limit = if cmd.timeout_ns == 0 { deadline }
-            else { std.num.min(deadline, std.u64.saturating_add(std.sys.Clock.now(), cmd.timeout_ns)) }
-        worker_process(port, limit, cmd)?
-    }
-    ..
-}
-
-// Creator entry_scene is project-owned data. It need not be a sandbox Scene2D
-// or Scene3D. Keep the cooked identity, but let the host load the real assets.
-priv fn run_live_creator(port: WorkerPort, input: ProjectWorkSnapshot, root: str, mut cache: WorkerCache, mut out: ProjectWorkOutcome)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { codemode.BridgeError } {
-    let base = project_build.check_no_symlinks_to_dir(port.staging_dir) catch { e => fail build_error_to_bridge(e) }
-    if project_build.path_is_same_or_under(base, root) || project_build.path_is_same_or_under(base, input.toolchain.sdk_dir) {
-        fail worker_error("stage must be outside project and SDK")
-    }
-    fail_if_pending_journal(root)?
-    let scratch = project_build.make_private_temp_dir(base, "myaku-creator") catch { e => fail build_error_to_bridge(e) }
-    defer project_build.remove_tree_quiet(scratch)
-    port.control.state.with_mutex { mut q => q.stage = scratch.clone() }
-    let stage = project_build.make_private_temp_dir(scratch, "project") catch { e => fail build_error_to_bridge(e) }
-    stage_workspace(root, stage, true) catch { e => fail path_error(e) }
-    check_capture_contract(stage)?
-    out.cooked_identity = .Some(project_build.compute_cooked_data_identity(stage) catch { e => fail build_error_to_bridge(e) })
-    let compiler = project_build.resolve_executable_path("blood", project_env_value(input.host_env, "PATH"), input.toolchain.compiler_path, input.host_target) catch {
-        e => fail build_error_to_bridge(e)
-    }
-    let plan = prepare_worker_build(port.control, input, stage, scratch, compiler)?
-    out.exe_identity = .Some(plan.identity.clone())
-    if (input.expected_exe.is_some() && input.expected_exe != out.exe_identity)
-        || (input.expected_cook.is_some() && input.expected_cook != out.cooked_identity) {
-        reject_work(mut out, .Stale)
-        return
-    }
-    let bin = std.path.join(scratch, if std.os.windows() { "runner.exe" } else { "runner" })
-    let start = std.sys.Clock.now()
-    out.exe_cache_hit = compile_worker_runner(port.control, input, plan, compiler, bin, mut cache)?
-    out.build_ms = (std.sys.Clock.now() - start) / 1_000_000
-    let env = project_build.apply_player_runtime_env(plan.env, bin, plan.runtime)
-    provide { CreatorProcess(port.control, input.deadline_ns) } {
-        let meta = probe_mcp_project_meta(bin, stage, .None, 0, env)?
-        let specs = list_project_scenarios(bin, stage, .None, 0, env)?
-        let selected = select_mcp_selected_scenario(stage, specs, input.scenario, meta)?
-        let result = execute_project_binary_selected(
-            bin, stage, input.scenario, .None, .None, .None, 0, env, load_manifest_opt(stage), .Some(selected), meta
-        )
-        if !result.ok { fail worker_error(result.summary) }
-        out.report = result.report
-        out.detail = result.summary
     }
 }
