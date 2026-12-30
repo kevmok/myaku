@@ -7,11 +7,9 @@
 
 ## 1. 60-Second Install
 
-GitHub Releases and the installer default remain at `v0.3.3` until `v0.3.4` is published. For local development, follow [Build from a checkout](playable-kits.md#build-from-a-checkout).
-
 ```sh
 # macOS Apple Silicon (installs the CLI, Studio, player, SDK and starter scenes in ~/.myaku)
-curl -fsSL https://github.com/kevmok/myaku/releases/download/v0.3.3/install.sh | sh
+curl -fsSL https://github.com/kevmok/myaku/releases/download/v0.3.4/install.sh | sh
 
 # Wire into your coding agent (3-tool Code Mode MCP)
 claude mcp add myaku -- "$HOME/.myaku/bin/myaku" mcp --allow-writes
@@ -20,7 +18,7 @@ myaku mcp --print-client-config cursor --allow-writes
 myaku mcp --print-client-config vscode --allow-writes
 ```
 
-- **Claude Desktop (zero terminal):** Download `myaku-v0.3.3-macos-arm64.mcpb` → drag into **Settings → Extensions** → accept `~/MyakuGames`.
+- **Claude Desktop (zero terminal):** Download `myaku-v0.3.4-macos-arm64.mcpb` → drag into **Settings → Extensions** → accept `~/MyakuGames`.
 - **From source (custom `.blood` gameplay / Linux / contributors):** Use Blood `0.0.28` on `v0.3.4` (`0.0.25` on `v0.3.3`), SDL3 `3.4.22`, and Clang 16+. The [source build](../README.md#build-test--verify) runs native and VM-only tests separately.
 
 ### Upgrading existing `v0.3.3` projects to `v0.3.4`
@@ -266,12 +264,12 @@ All gameplay and engine modules are 100% pure Blood (`0.0.25`), using `@derive(s
 
 ---
 
-## 6. Honest Non-Goals & Current Limitations (v0.3.3)
+## 6. Honest Non-Goals & Current Limitations (v0.3.4)
 
 Myaku is **pre-1.0** and intentionally narrow. It is probably **not** the right engine if you need:
 
 - **A mature GUI-first editor with an asset store today:** Use Godot, Unity, or Unreal. (`myaku-studio` is an early live scene/model workbench.)
 - **AAA photoreal open-world streaming or console certification:** Out of scope. Myaku targets crisp, deterministic indie 2D/3D worlds.
 - **Guaranteed API stability across minor versions:** Pre-1.0 APIs will break as we learn from real games; every release includes migration notes.
-- **Prebuilt Windows / Linux binaries on day one:** `v0.3.3` prebuilt bundles are macOS Apple Silicon (Metal) only. Non-Mac users can run the zero-import WebAssembly demos in the browser immediately; Vulkan (SPIR-V) and D3D12 (DXIL) cross-platform binaries are next on the roadmap.
+- **Prebuilt Windows / Linux binaries on day one:** `v0.3.4` prebuilt bundles are macOS Apple Silicon (Metal) only. Non-Mac users can run the zero-import WebAssembly demos in the browser immediately; Vulkan (SPIR-V) and D3D12 (DXIL) cross-platform binaries are next on the roadmap (`v0.3.5`–`v0.3.6`).
 - **A bet that hides the language:** The engine is 100% pure Blood (`0.0.25`), which is a young language. You do **not** need Blood to build games with the Lua 5.1 sandbox or declarative JSON scenes, and the entire repo is MIT-licensed.
