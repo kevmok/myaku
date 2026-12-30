@@ -5,8 +5,10 @@
 | `v0.3.1` | Shipped together on macOS Apple Silicon. Engine fixes, gameplay, animation, Studio, rendering, audio, networking and player parity share one release. |
 | `v0.3.2` | Smooth Baku character bodies & rigs, first-class bone sockets, `HumanoidMap` gait wiring, hardened drop-in glTF import, controller motion signals, charge/guard timing primitives, mesh-first HDR VFX and standalone Studio VFX Test Floor. |
 | `v0.3.3` | AI-first end-to-end game authoring (116 Code Mode MCP ops across 23 namespaces), One Executable Game contract (`myaku.project.{apply,run}` + `--strict-pak` player), unified VFX Studio × `v0.3.2` HDR shells/flipbooks/`AuditionTake`, declarative audio/UI/2D authoring, and gameplay-core + game-feel primitives. |
-| `v0.3.4+` | GPU vertex-delta skinning for morph targets, stabilization, polish, performance work and showcase games. |
-| `v0.4.0` | Cross-Platform Public Launch with native macOS, Linux, Steam Deck and Windows distribution. |
+| `v0.3.4`–`v0.3.17` | Blood `0.0.26`, release/MCP/project safety, pure Option B creator contract & full input, shipping-only player isolation, creator-controlled live host, independently installable pinned SDK, strict target shader loading, and external creator game packaging on macOS. |
+| `v0.3.18`–`v0.3.35` | Cross-OS deterministic replay certification, native Linux/Vulkan & Windows/D3D12 players + durable Windows saves, custom offline creator HLSL materials & post passes, user glTF/morphs/2D/UI/audio/crash bundles, and signed Linux/Steam Deck/Windows/Universal macOS distribution. |
+| `v0.4.0` | Three-Desktop Public Launch (macOS Universal, Windows x64, Linux / Steam Deck) promoted from a soaked, attested single-commit candidate. |
+| `v0.4.1`–`v0.4.8+` | Sequential post-launch capabilities: first-class Web project export (`v0.4.1`–`v0.4.5`), authoritative multiplayer & optional native GNS (`v0.4.6`–`v0.4.8`), and demand-driven cooking, streaming, typography, and future ecosystem work. |
 
 ## Shipped in `v0.3.3`
 
@@ -86,22 +88,107 @@ Code Mode has **73 built-in operations**. MCP advertises exactly `search`, `desc
 
 `bash tools/package_release.sh --verify` loads a packed procedural scene in `myaku-player` and checks dependencies, symbols and strings for authoring code. `bash tools/package_dist.sh --verify` checks the macOS installer, all seven generated projects, Studio and the MCP extension.
 
-## `v0.3.3+` — Stabilization, polish and showcase games
+## Roadmap principles & release policy
 
-Use complete showcase games to find problems that small fixtures miss. Prioritize reproducible failures, replay compatibility, frame pacing, controller navigation, save recovery, network resilience and clearer authoring feedback. Keep a failing input tape or scene with each fix.
+Myaku is an early-stage game engine built for **creator freedom**, not a closed template box. From `v0.3.4` onward, releases follow five rules:
 
-### Character course
+1. **Core engine first; creators bring their own assets.** Prioritize the real external-game loop (Option B: pure deterministic simulation plugged into MCP/CLI/replay, while creators own rendering, custom HLSL shaders, styles, UI, and audio freely). Official Myaku asset packs and marketplace features are deferred until external creator demand justifies them.
+2. **Tight, non-skipping `0.3.x` increments.** Each tag ships **one clear, independently testable and revertible outcome** with mechanical exit evidence. Never skip version numbers, bundle unrelated mega-tags, or prematurely bump minor versions. The numbered rows below define the planned queue—if a lower-priority item misses its gate, slide it behind launch and assign the next number to the next ready outcome.
+3. **Two clean install tiers.** Prebuilt Myaku installs remain compiler-free by default; compiling external Blood projects uses an explicit creator opt-in or an auto-detected verified `blood` toolchain (never silent background downloads during MCP runs or piped installs).
+4. **Promote exact soaked bytes.** Launch candidates are built via unpublished workflow-dispatch runs with final version metadata and soaked for ≥72 hours; `v0.4.0` promotes those exact attested bytes without rebuilding.
+5. **Bloat freeze through `v0.4.0`.** Zero net-new showcase worlds, starter kits, official asset packs, or redundant MCP ops outside Option B parity while closing core engine and cross-platform gaps.
 
-Use one 3D course to compare heavier acceleration and braking, cinematic camera inertia and an inexpensive knockdown or death response. Keep the character, inputs and tick rate fixed. Test each option independently against the default. Record stopping distance, foot slip, wall clearance, camera recovery, ragdoll cost and replay hashes.
+### First creator proof (Phase 1–3 bar)
 
-## `v0.4.0` — Cross-Platform Public Launch
+Before moving past `v0.3.17`, an external Blood game outside the Myaku checkout must prove the full creator loop: edit a gameplay rule, aim with the mouse, play custom event-driven audio, and change only the visual style. Running the same non-default seed and recorded inputs across MCP, CLI, and a packaged standalone executable (from a clean install with no checkout) must match every authoritative tick and event while rendering the creator's own frames and sound.
 
-Native distribution beyond Apple Silicon remains planned. Browser exports are available now through `tools/export_web.sh` and `tools/export_web3d.sh`.
+---
 
-1. **macOS.** Build Universal arm64 and x86_64 binaries against a pinned SDL3 framework. Sign, notarize and staple the app and disk image.
-2. **Linux and Steam Deck.** Cook Vulkan SPIR-V offline, validate Mesa and Steam Runtime compatibility, check the shared-library allowlist and package a Steam depot and AppImage. Run the handheld checks on hardware.
-3. **Windows.** Cook D3D12 DXIL offline, ship with SDL3.dll and a static CRT, and sign the executables.
-4. **Assets and delivery.** Optimize mesh LODs and vertex ordering at cook time. Prioritize small mip levels during streaming, budget transfer memory, capture reproducible crash bundles and check compressed WebAssembly sizes and artifact provenance.
+## Phase 1–3: Creator Path & Early Portability (`v0.3.4`–`v0.3.17`)
+
+Cross-platform feasibility probes (Blood `0.0.26` migration, multi-backend shader reflection across MSL/SPIR-V/DXIL, Windows/Linux/Intel macOS toolchains, and signing credentials) start immediately alongside `v0.3.4` so desktop portability is de-risked without blocking the Mac creator path.
+
+| Release | Shippable outcome | Exit evidence |
+| --- | --- | --- |
+| **`v0.3.4`** | Blood **`0.0.26`** upgrade & repeatable macOS release | Replace removed `std.bytes.Writer` sites, clean fetch/frozen rebuild of workspace and generated kits; check/lint, native, VM, real Metal suites (`MTL_DEBUG_LAYER=1`), binary fixtures, existing Web snapshot exports, and repaired `package_dist.sh` / `package_release.sh` verifiers pass; single-source `ENGINE_VERSION` wiring. |
+| **`v0.3.5`** | Predictable MCP project edits | Consistent inner/outer `dry_run` and commit-intent enforcement across schema, runner, and server; snapshot base file digests before build and preserve prior files on stale edits or failed multi-file commits. |
+| **`v0.3.6`** | Safe external project opening | CLI, MCP, and Studio share bounded upward project-root resolution for nested scenes; missing/ambiguous paths fail cleanly with zero starter hijacks and zero open-time file writes; kit preview labeled honestly. |
+| **`v0.3.7`** | Portable pure project protocol | Split pure `ProjectGame` simulation protocol + v1 compatibility adapter from CLI/file tool code; require selected scenario seed before game init; preserve `v0.3.3` scenario and checkpoint bytes. |
+| **`v0.3.8`** | Full-fidelity Option B input | Single canonical tick adapter from `core.InputFrame` feeding v2 scenarios/MCP (mouse, resolved/view-mapped aim, look, wheel, triggers, custom action bits, same-tick taps); v1 kit inputs projected before coalescing so all `v0.3.3` kit saves and hashes stay bit-exact. |
+| **`v0.3.9`** | Shipping-only runtime boundary | Separate player-facing content readers from authoring/scaffold/edit modules in `pkg/author`; both `myaku-player` and generated custom games pass dependency-allowlist, symbol, and negative forbidden-fixture isolation gates (repeated on every target). |
+| **`v0.3.10`** | Safe Metal upload cleanup & pinned SDL | Pin actual SDL3 (`3.4.22`) link/runtime inputs; inject partial GPU upload failure under Metal validation, retire safely without global warmed-path waits, and render subsequent frames cleanly. |
+| **`v0.3.11`** | Creator-controlled live host (macOS) | Checkout dev runner executes the creator's actual presenter, custom UI, and event-driven audio (no forced engine HUD or startup chime) wired to the same pure headless simulation and checked step guard. |
+| **`v0.3.12`** | Independently installable, pinned SDK | Build SDK artifact directly from the runtime/host dependency closure (with notices, platform links, locks, and shader data); support side-by-side versioned SDKs, offline rebuilds from project pins in a private stage, and existing vendored projects. |
+| **`v0.3.13`** | Installed creator play without a checkout | Blood-native build/launch using portable paths (zero `/bin/sh` or checkout assumptions); from an empty directory with only declared tools on `PATH`, create a minimal project, run headless, and present live changed gameplay. |
+| **`v0.3.14`** | Responsive compiled MCP runner | Run resolved project builds off-tick with cancellation, conflict checks, capability-filtered discovery, and verified build-cache invalidation so builds never freeze live ticks or publish stale results. |
+| **`v0.3.15`** | Creator-frame inspection | Opt-in lab capture returns bounded PNG artifact links and tick/event digests from the creator's actual presenter; unsupported capture fails explicitly; ordinary headless runs require zero GPU. |
+| **`v0.3.16`** | Strict target shader loading (macOS) | Resolve logical stages (94 main + 4 Studio) from `.mpak` using target metadata across 2D, PBR, and custom project paths; missing, corrupt, and wrong-backend negative tests fail without silent fallback. |
+| **`v0.3.17`** | Package external creator games | Installed `myaku package --verify` builds against the project lock and reviewed closure; moving the output binary and `.mpak` to an empty directory runs custom code, user PNG/GLB/WAV assets, frames, events, and matching hashes with no compiler or checkout. |
+
+---
+
+## Phase 4: Native Desktop Targets, Creator Capabilities & Launch (`v0.3.18`–`v0.3.35` → `v0.4.0`)
+
+### 3-OS core runtime (`v0.3.18`–`v0.3.21`)
+
+| Release | Shippable outcome | Exit evidence |
+| --- | --- | --- |
+| **`v0.3.18`** | Cross-OS replay certification (D2) | Promote macOS, Linux, and Windows headless native jobs to required checks; identical inputs, content, tick rate, and FP modes produce matching per-tick hashes, occurrence sequences, and restored suffixes across `phys2`, `phys3`, `f64` combat, and external fixtures. |
+| **`v0.3.19`** | Linux x64 Vulkan player | Validated unshifted SPIR-V (safe for all 25 storage-buffer stages), `linux: Link`, real bindings, minimize/resume/display-loss handling, and Vulkan validation-layer readback from a strict `.mpak` packaged as a dev tarball. |
+| **`v0.3.20`** | Windows x64 D3D12 player | Validated DXIL cook, `windows: Link` + `SDL3.dll` resolution, WARP + hardware smoke, no-audio-device startup, controller, and DPI checks with explicit hardware floor. |
+| **`v0.3.21`** | Durable Windows save slots | Portable atomic commit primitive (`FlushFileBuffers` + write-through replace in `pkg/platform/durable` and `pkg/save/atomic_io`) verified against interrupted write, replacement, backup, and recovery tests. |
+
+### Creator rendering, assets, 2D, UI, audio & fault capture (`v0.3.22`–`v0.3.29`)
+
+| Release | Shippable outcome | Exit evidence |
+| --- | --- | --- |
+| **`v0.3.22`** | Creator offline HLSL materials | Reflected, versioned offline material pack budgeted against actual PBR slots (10 samplers / 3 UBOs) running on Metal, Vulkan, and D3D12; bad ABI fails at cook; declared pipelines prewarm without gameplay hitch. |
+| **`v0.3.23`** | Creator post-processing | Opt-in custom post pass at an explicit pre-HUD color/size boundary with distinct source/destination targets; creators can bypass built-in styles; default, styled, scaled, and capture views agree across all 3 OSes. |
+| **`v0.3.24`** | User `.gltf` import with external resources | Contained `.gltf` + external `.bin`/image resolution, size limits, deterministic path/case rules, named extension diagnostics, strict-pak dependency closure, and preserved authored vertex colors. |
+| **`v0.3.25`** | GPU morph targets (defined skinned profile) | Imported default weights and animated vertex deltas across lit, shadow, depth, and `128×72` ID passes checked at weights `0 / 0.5 / 1.0` after tangent splits; unsupported permutations fail explicitly. |
+| **`v0.3.26`** | Pixel-perfect 2D presenter | Creator atlas and existing animation data render on a fitted integer-scaled logical canvas with accurate pointer transforms and native-resolution UI (no v1 kit schema break; keeps flat `Batch2D` default and existing `SpriteLit2DRenderer` intact). |
+| **`v0.3.27`** | Correct `gameui` Z-ordered compositing | Single Z-ordered GPU UI stream so covered modal text never bleeds through front panels; hit order matches draw order and modal dismissal restores focus. |
+| **`v0.3.28`** | Hitch-resistant Blood audio output | Dedicated Blood producer + bounded sample-timed queue + safe shutdown and `@budget(max_heap_allocs: 0)` warmed mixing; verified output continuity and event latency under render stalls plus safe device removal/degradation. |
+| **`v0.3.29`** | Reproducible player fault reports | Opt-in bounded gameplay-input ring with build/content IDs, seed, and checkpoint reference in `apps/player` (zero authoring code, secrets, or full traces); injected faults replay in lab. |
+
+### Cross-platform distribution & launch (`v0.3.30`–`v0.3.35` → `v0.4.0`)
+
+| Release | Shippable outcome | Exit evidence |
+| --- | --- | --- |
+| **`v0.3.30`** | Linux creator distribution | AppImage installs, builds, plays, and packages an external game outside the source tree with verified library allowlist. |
+| **`v0.3.31`** | Steam Deck depot & hardware verification | Verified Steam Linux Runtime loader & SDL link policy, plus hardware checks at `1280×800` for readability, controls, suspend/resume, save paths, and frame pacing. |
+| **`v0.3.32`** | Signed Windows creator distribution | Signed ZIP/installer shipping CLI (`/SUBSYSTEM:CONSOLE`, MCP stdio intact), Studio, and player (`/SUBSYSTEM:WINDOWS`) on a clean Windows 10/11 VM; verified PE imports and Authenticode signatures. Ships against built-in Windows 10/11 OS UCRT (zero MSVC redistributable DLLs) unless Blood `0.0.26+` adds native static `/MT` linking. |
+| **`v0.3.33`** | Universal macOS distribution | Verified `arm64` + `x86_64` slices across all executables and pinned `SDL3.xcframework`, deployment floor, native vs Rosetta replay parity, and declared Intel support matrix. |
+| **`v0.3.34`** | Trusted macOS installation | Inside-out Developer ID signing, notarized and stapled Universal `.app`/`.dmg` verified under synthetic `com.apple.quarantine` + `spctl --assess`, bundled framework resolution, and foreign-CWD launch. |
+| **`v0.3.35`** | Repeatable launch-candidate pipeline | One workflow-dispatch commit produces, signs, and attests all three desktop distributions; rehearsed blocked-promotion, upgrade/rollback, `v0.3.3` migration, and external-game verification gates. |
+| **`v0.4.0`** | **Three-Desktop Public Launch** | Fresh final-version candidate passes the full 3-OS matrix and ≥72 h soak (soak resets on changed bytes); exact attested artifacts promoted with published support limits, hardware performance metrics, migration chain, and `0.4.x` compatibility policy. |
+
+*Launch cut policy:* If launch timing tightens, optional features (extended `.gltf`, morphs, richer stock UI, or dedicated audio worker) may slide past `v0.4.0` before compromising the real creator presenter path, player isolation, durable saves, or real-hardware checks.
+
+---
+
+## Phase 5: Post-Launch Sequential Capabilities (`v0.4.1`–`v0.4.8+`)
+
+Existing browser snapshot exporters (`tools/export_web.sh` and `tools/export_web3d.sh`) stay maintained and isolated until first-class Web project export lands sequentially after desktop launch:
+
+| Release | Shippable outcome & exit evidence |
+| --- | --- |
+| **`v0.4.1`** | **Web project build:** export a pure v2 Blood game to WebAssembly and replay a non-default tape with declared compatibility tier; reject native-only deps at build time. |
+| **`v0.4.2`** | **Web 2D:** load a packed sprite game, map input, and render a fitted canvas through a minimal browser host with resize, device-loss, and readback checks. |
+| **`v0.4.3`** | **Web audio:** Blood mixer drives bounded browser audio after activation with jitter and suspend/resume checks (no mandatory `COOP`/`COEP` shared memory). |
+| **`v0.4.4`** | **Web 3D:** supported PBR scene and offline-translated HLSL material pass reflection, depth, and image comparisons; unsupported shader features fail explicitly. |
+| **`v0.4.5`** | **Browser persistence:** async save/reload, missing-storage, and quota-exhaustion tests plus published browser matrix and host-independent export check. |
+| **`v0.4.6`** | **Local authoritative project session:** two-seat `MemoryNet` session with versioned inputs, bounded state schema, deterministic replay, and a Tear fault-injection regression. |
+| **`v0.4.7`** | **Optional native GNS transport:** feature-gated Blood FFI binding to a prebuilt flat API inside `pkg/platform/` (no handwritten first-party C shim); explicit unavailable status, disconnect, and reliability checks with zero silent UDP downgrade. |
+| **`v0.4.8`** | **Narrow two-player WAN mode:** proven remote connection, link-cut recovery, and replay verification with explicit connectivity model (relay, general replication, rollback, and browser networking stay separate). |
+
+### Demand-driven later work (no premature version numbers)
+
+Scheduled only as real external games hit measured triggers:
+- Cook-time mesh LODs, vertex-cache reordering, GPU compressed textures (BC5/BC7), mip residency streaming, and transfer memory budgets (gated on real VRAM/bandwidth measurements).
+- Physics scaling upgrades (`MeshBVH` static `.glb` colliders, persistent broadphase, pruned CCD, compound shapes) validated against brute-force deterministic references.
+- Pure-Blood compressed streaming audio codecs, tiled polygon navmesh + additive sub-scene streaming, full Unicode/CJK/RTL shaping & IME, and Studio Live Project runner / 2D editor parity.
+- Official Myaku asset packs and community pack registry/marketplace (deferred until external creators pull for them).
 
 ## Engineering constraints
 
