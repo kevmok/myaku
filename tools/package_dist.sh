@@ -436,14 +436,14 @@ PYEOF
             MYAKU_HOME="$test_home" "$cli" play "$reloc_proj" --headless --json > "$scratch/reloc-run2.json"
         cmp "$scratch/reloc-run1.json" "$scratch/reloc-run2.json"
         # Causal 1: corrupt 1 byte in older SDK -> fail closed (zero fallback to newer current.json).
-        cp "$prev_sdk_slot/pkg/core/lib.blood" "$scratch/core-lib.orig"
-        printf 'X' >> "$prev_sdk_slot/pkg/core/lib.blood"
+        cp "$prev_sdk_slot/pkg/core/ids.blood" "$scratch/core-ids.orig"
+        printf 'X' >> "$prev_sdk_slot/pkg/core/ids.blood"
         set +e
         MYAKU_HOME="$test_home" "$cli" play "$reloc_proj" --headless --json > "$scratch/corrupt-sdk.log" 2>&1
         corrupt_rc=$?
         set -e
         test "$corrupt_rc" -ne 0
-        mv "$scratch/core-lib.orig" "$prev_sdk_slot/pkg/core/lib.blood"
+        mv "$scratch/core-ids.orig" "$prev_sdk_slot/pkg/core/ids.blood"
         # Causal 2: remove THIRD_PARTY_NOTICES.md -> fail closed.
         mv "$prev_sdk_slot/THIRD_PARTY_NOTICES.md" "$scratch/notices.orig"
         set +e
