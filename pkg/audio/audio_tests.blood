@@ -913,3 +913,172 @@ test "trigger_clip_event_layer supports distinct layers on one occurrence and pr
     }
     assert saw_impact && saw_warning
 }
+
+// A 48 kHz device clock independent of producer polling. Charge elapsed
+// frames before every write as well as every query, including at shutdown.
+priv struct TimedDevice {
+    start_ns: u64 = 0
+    consumed: u64 = 0
+    queued: u64 = 0
+    peak_bytes: u64 = 0
+    underruns: u64 = 0
+    closes: u64 = 0
+    after_close: u64 = 0
+    unplug: Option<AudioError> = .None
+    pcm: Vec<f32> = Vec.with_capacity(200_000)
+}
+
+priv fn hardware_frame(d: TimedDevice) -> u64 needs { std.sys.Clock } {
+    if d.start_ns == 0 { return 0 }
+    (std.sys.Clock.now() - d.start_ns) * 48_000 / 1_000_000_000
+}
+
+priv fn charge_device(mut d: TimedDevice) needs { std.sys.Clock } {
+    if d.closes != 0 { d.after_close += 1 }
+    let frame = hardware_frame(d)
+    let delta = frame - d.consumed
+    d.consumed = frame
+    if delta > d.queued {
+        d.underruns += 1
+        d.queued = 0
+    } else {
+        d.queued -= delta
+    }
+}
+
+priv layer TimedSink(device: std.sync.Shared<std.sync.Mutex<TimedDevice>>): AudioSink needs { std.sys.Clock } {
+    fn open_playback(spec: AudioSpec) -> StreamHandle fails { AudioError } {
+        assert spec.sample_rate == 48_000 && spec.channels == 2
+        device.with_mutex { mut d => charge_device(mut d) }
+        StreamHandle { raw: 1 }
+    }
+    fn push_f32(_stream: StreamHandle, samples: [f32]) fails { AudioError } {
+        device.with_mutex { mut d =>
+            charge_device(mut d)
+            if d.unplug is .Some(.WriteFailed) { fail .WriteFailed }
+            assert samples.len() == BLOCK_SAMPLES
+            for s in samples { d.pcm.push(s) }
+            d.queued += samples.len() / 2
+            d.peak_bytes = std.num.max(d.peak_bytes, d.queued * 8)
+        }
+    }
+    fn queued_bytes(_stream: StreamHandle) -> u32 fails { AudioError } {
+        device.with_mutex { mut d =>
+            charge_device(mut d)
+            if d.unplug is .Some(.DeviceControlFailed) { fail .DeviceControlFailed }
+            (d.queued * 8).to_u32()
+        }
+    }
+    fn device_buffer_frames(_stream: StreamHandle) -> u32 fails { AudioError } {
+        device.with_mutex { mut d => charge_device(mut d) }
+        0
+    }
+    fn resume(_stream: StreamHandle) fails { AudioError } {
+        device.with_mutex { mut d =>
+            charge_device(mut d)
+            d.start_ns = std.sys.Clock.now()
+        }
+    }
+    fn pause(_stream: StreamHandle) fails { AudioError } {
+        device.with_mutex { mut d =>
+            charge_device(mut d)
+            d.start_ns = 0
+            d.consumed = 0
+        }
+    }
+    fn clear(_stream: StreamHandle) fails { AudioError } {
+        device.with_mutex { mut d =>
+            charge_device(mut d)
+            d.queued = 0
+        }
+    }
+    fn flush(_stream: StreamHandle) fails { AudioError } {
+        device.with_mutex { mut d => charge_device(mut d) }
+    }
+    fn close(_stream: StreamHandle) {
+        device.with_mutex { mut d =>
+            charge_device(mut d)
+            d.closes += 1
+        }
+    }
+}
+
+priv fn timed_entry(move input: (AudioWorker, std.sync.Shared<std.sync.Mutex<TimedDevice>>)) -> AudioEngine
+    needs { std.sys.Clock } {
+    let (job, device) = move input
+    defer device.release_mutex()
+    provide { TimedSink(device) } {
+        let before = std.perf.heap_allocs()
+        let engine = job.run_with_sink()
+        assert std.perf.heap_allocs() == before
+        move engine
+    }
+}
+
+priv fn timed_start(move eng: AudioEngine, device: std.sync.Shared<std.sync.Mutex<TimedDevice>>) -> AudioProducer
+    needs { AudioSink, std.sys.Clock, std.sys.Threads } fails { AudioError } {
+    eng.target_queued_blocks = 4
+    AudioProducer.start(move eng, .Quiet, .None, device.share(), timed_entry, { move s => s.release_mutex() })?
+}
+
+priv fn wait_for_audio(p: AudioProducer, frame: u64) needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    while p.stats().mixed_frames < frame && p.stats().error.is_none() && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+test "producer survives ten alternating query and write unplugs and joins before close" {
+    provide { std.sys.Clock.Live, std.sys.Threads.Live } {
+        for i in 0..10u64 {
+            let device = std.sync.Shared.new_mutex(TimedDevice {})
+            defer device.release_mutex()
+            provide { TimedSink(device) } {
+                let p = timed_start(AudioEngine.new(48_000), device)?
+                wait_for_audio(p, 1280)
+                assert p.stats().mixed_frames >= 1280
+                let fault: AudioError = if i % 2 == 0 { .WriteFailed } else { .DeviceControlFailed }
+                device.with_mutex { mut d => d.unplug = .Some(fault) }
+                wait_for_audio(p, std.u64.MAX)
+                assert p.stats().error == .Some(fault)
+                assert p.submit(AudioCommand {
+                    frame: 0, key: step_key(i), source: .Clip { index: 0 }
+                }) == .Disconnected
+                let stats = p.stop()
+                assert stats.error == .Some(fault)
+                device.with_mutex { mut d => assert d.closes == 1 && d.after_close == 0 }
+            }
+        }
+    }
+}
+
+test "producer thread denial returns the primed stream to its owner for close" {
+    let device = std.sync.Shared.new_mutex(TimedDevice {})
+    defer device.release_mutex()
+    provide { std.sys.Clock.Live, std.sys.Threads.Denied, TimedSink(device) } {
+        match try timed_start(AudioEngine.new(48_000), device) {
+            .Ok(p) => {
+                let _ = p.stop()
+                assert false
+            }
+            .Err(err) => assert err == .OpenFailed
+        }
+        device.with_mutex { mut d => assert d.closes == 1 && d.after_close == 0 }
+    }
+}
+
+test "producer detects a disconnected stream that stops draining without an error" {
+    let device = std.sync.Shared.new_mutex(TimedDevice {})
+    defer device.release_mutex()
+    provide { std.sys.Clock.Live, std.sys.Threads.Live, TimedSink(device) } {
+        let p = timed_start(AudioEngine.new(48_000), device)?
+        device.with_mutex { mut d =>
+            d.start_ns = 0
+            d.consumed = 0
+        }
+        wait_for_audio(p, std.u64.MAX)
+        let stats = p.stop()
+        assert stats.error == .Some(.DeviceControlFailed)
+        device.with_mutex { mut d => assert d.closes == 1 && d.after_close == 0 }
+    }
+}
