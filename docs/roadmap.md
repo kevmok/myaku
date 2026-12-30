@@ -8,7 +8,7 @@
 | `v0.3.4`–`v0.3.17` | Blood `0.0.26`, release/MCP/project safety, pure Option B creator contract & full input, shipping-only player isolation, creator-controlled live host, independently installable pinned SDK, strict target shader loading, and external creator game packaging on macOS. |
 | `v0.3.18`–`v0.3.35` | Cross-OS deterministic replay certification, native Linux/Vulkan & Windows/D3D12 players + durable Windows saves, custom offline creator HLSL materials & post passes, user glTF/morphs/2D/UI/audio/crash bundles, and signed Linux/Steam Deck/Windows/Universal macOS distribution. |
 | `v0.4.0` | Three-Desktop Public Launch (macOS Universal, Windows x64, Linux / Steam Deck) promoted from a soaked, attested single-commit candidate. |
-| `v0.4.1`–`v0.4.20+` | Atomic post-launch capabilities using the same single-outcome patch cadence: first-class Web project export (`v0.4.1`–`v0.4.12`), authoritative multiplayer & optional native GNS (`v0.4.13`–`v0.4.20`), and demand-driven cooking, streaming, typography, and future ecosystem work. |
+| `v0.4.1`–`v0.4.36+` | The post-launch queue covers first-class Web project export (`v0.4.1`–`v0.4.12`), authoritative multiplayer & optional native GNS (`v0.4.13`–`v0.4.20`), and [AI-assisted Studio authoring](studio-authoring-plan.md) (`v0.4.21`–`v0.4.36`, provisional). Cooking, streaming, typography and ecosystem work remain demand-driven. |
 
 ## Shipped in `v0.3.3`
 
@@ -167,7 +167,7 @@ Cross-platform feasibility probes (Blood `0.0.26` migration, multi-backend shade
 
 ---
 
-## Phase 5: Post-Launch Atomic Capabilities (`v0.4.1`–`v0.4.20+`)
+## Phase 5: Post-Launch Atomic Capabilities (`v0.4.1`–`v0.4.36+`)
 
 Existing browser snapshot exporters (`tools/export_web.sh` and `tools/export_web3d.sh`) stay maintained and isolated until first-class Web project export lands sequentially after desktop launch. Post-`v0.4.0` work keeps the **same one-atomic-outcome-per-tag discipline** as `v0.3.x` (re-verified and re-pinned against `v0.4.0` probes before execution).
 
@@ -200,6 +200,31 @@ Existing browser snapshot exporters (`tools/export_web.sh` and `tools/export_web
 | **`v0.4.18`** | **Native GNS reliability, disconnect & framing checks:** verified reliable/unreliable lanes, clean disconnect, and fault recovery on supported desktop builds. |
 | **`v0.4.19`** | **Narrow two-player WAN match & link-cut recovery:** proven remote connection, 5 s link-cut recovery, and matching replay with explicit connectivity model (relay, general replication, rollback, and browser networking stay separate). |
 | **`v0.4.20`** | **`myaku net host` / `join` CLI & external-game multiplayer proof:** run an external creator two-player match cleanly from installed binaries without a checkout. |
+
+### AI-assisted Studio authoring (`v0.4.21`–`v0.4.36`, provisional)
+
+**Creator trial after desktop launch.** Revise one dodge on a developer’s own character, keep the sword raised, then move only the dust cue. Replay identical inputs and ship the chosen take offline. Run this experiment independently of Web and multiplayer. Neither release queue depends on it.
+
+Use the [implementation plan](studio-authoring-plan.md) and [research and trial protocol](studio-authoring-research.md) before scheduling. Start with the first five outcomes. Promote later candidates only for measured creator needs. If one slips, renumber the next ready outcome under the release policy above. Tool names identify optional workflows. No generator, worker or model ships in the player or default install.
+
+| Proposed release | One shippable outcome | Exit evidence |
+| --- | --- | --- |
+| **`v0.4.21`** | Rig compatibility diagnostics | A missing index chain blocks a required skeletal point before baking. A run on the same rig remains valid. |
+| **`v0.4.22`** | Persistent retargeted clips | Reload a saved bake offline with matching markers and bounded pose error. Reject an incompatible rig. |
+| **`v0.4.23`** | Motion Workbench comparison | Scrub two takes at matched times on the same character and camera without changing the selected asset. |
+| **`v0.4.24`** | Motion quality diagnostics | Locate planted drift, a jump and a missing gesture in separate failing fixtures. Pass the clean control. |
+| **`v0.4.25`** | Protected reimport | Preserve a hand-edited cue offset across regeneration. A missing binding leaves the prior take intact. |
+| **`v0.4.26`** | Optional local tool connections | Connect and remove a user-selected tool. Opening a project launches nothing. |
+| **`v0.4.27`** | Baku rig round trip | Reimport a Blender edit with verified scale, facing and socket alignment. Reopen without Blender. |
+| **`v0.4.28`** | Ajian Motion import | Convert an editable gesture recipe into a reviewable candidate. Reject a dropped required gesture. |
+| **`v0.4.29`** | Blood gesture scheduling | Detect a same-arm conflict while allowing the other arm to move independently. |
+| **`v0.4.30`** | Synchronized action preview | Replay a contact with one sound and one effect. Seeking creates no gameplay hit. |
+| **`v0.4.31`** | Audio Workbench | Audition, adjust and undo one cue mix in context while preserving unrelated bindings. |
+| **`v0.4.32`** | Optional remote authoring job | Cancel a request and retry at the same revision. A late result cannot replace the retry. |
+| **`v0.4.33`** | Kimodo motion generation | Review a constrained turn on the target rig and package the result on a machine without inference tools. |
+| **`v0.4.34`** | Secondary motion authoring | Tune and replay a scarf through a sharp turn within declared intersection and frame budgets. |
+| **`v0.4.35`** | Hybrid animation handoff | Match a moving 3D shot to sprite combat and back with stable facing, foot placement and one contact event. |
+| **`v0.4.36`** | AI creator verification | Reproduce a requested action, one protected revision and offline delivery from an installed external project. Publish failures, timing and quality evidence. |
 
 ### Demand-driven later work (no premature version numbers)
 
