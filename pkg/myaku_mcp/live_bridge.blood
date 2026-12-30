@@ -264,9 +264,10 @@ pub fn LiveMcpBridge.switch_workspace(bridge: LiveMcpBridge) -> u64 {
 }
 
 /// Attach once at session startup. Existing synchronous users allocate no thread.
-pub fn LiveMcpBridge.attach_project_worker(bridge: LiveMcpBridge, staging_dir: str, max_queued: u64 = 4)
+pub fn LiveMcpBridge.attach_project_worker(bridge: LiveMcpBridge, staging_dir: str, max_queued: u64 = 4, live_projects: bool = false)
     needs { std.sys.Threads, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { ProjectWorkError } {
-    let worker: Option<ProjectWorker> = .Some(start_project_worker(staging_dir, max_queued)?)
+    let worker: Option<ProjectWorker> = if live_projects { .Some(start_live_worker(staging_dir, max_queued)?) }
+        else { .Some(start_project_worker(staging_dir, max_queued)?) }
     let status: Option<ProjectWorkError> = bridge.queue.with_mutex { mut q =>
         if q.closed { return .Some(.BridgeClosed) }
         if q.worker.is_some() { return .Some(.Busy) }
@@ -384,5 +385,190 @@ pub fn LiveMcpBridge.poll_completed_work(bridge: LiveMcpBridge) -> Option<Projec
             }
             .Some(move out)
         }
+    }
+}
+
+// The worker owns all private build paths and reaps the GPU process. Only
+// bounded values cross the queue. Cancellation can discard the entire reply
+// without leaving files behind or publishing any session handles.
+@derive(std.Json)
+priv struct LivePng {
+    tick: u64
+    state_hash: u64
+    events_digest: str
+    width: u64
+    height: u64
+    sha256: str
+    data: str
+}
+
+@derive(std.Json)
+priv struct LiveCaptureResult {
+    names: Vec<str>
+    frames: Vec<LivePng>
+}
+
+priv fn encode_live_capture(names: [str], frames: [project_build.CreatorPng]) -> str {
+    std.json.encode(LiveCaptureResult {
+        names: names.to_vec()
+        frames: [LivePng {
+            tick: f.tick, state_hash: f.state_hash, events_digest: f.events_digest.clone()
+            width: f.width, height: f.height, sha256: f.sha256.clone(), data: encode_base64(f.png)
+        } for f in frames]
+    })
+}
+
+priv fn decode_live_capture(raw: str) -> (Vec<str>, Vec<project_build.CreatorPng>) fails { codemode.BridgeError } {
+    let reply = std.json.decode<LiveCaptureResult>(raw) catch { _ => fail op_error("capture_failed", "Missing capture result") }
+    if reply.frames.is_empty() || reply.frames.len() > 8 { fail op_error("capture_failed", "Invalid frame count") }
+    let remaining = project_build.MAX_CAPTURE_BYTES
+    let frames: Vec<project_build.CreatorPng> = []
+    for f in reply.frames {
+        let png = std.enc.base64_decode_vec(f.data, .Standard) catch { _ => fail op_error("capture_failed", "Invalid frame encoding") }
+        if png.len() > remaining { fail op_error("capture_failed", "Capture exceeds 16 MiB") }
+        remaining -= png.len()
+        frames.push(project_build.CreatorPng {
+            tick: f.tick, state_hash: f.state_hash, events_digest: f.events_digest.clone()
+            width: f.width, height: f.height, sha256: f.sha256.clone(), png: move png
+        })
+    }
+    (reply.names, frames)
+}
+
+// Live projects use the same bounded queue, cancellation controls, compiler
+// cache and process pump. The live entry dispatches read-only creator jobs
+// before the sandbox-specific scene partition cook in run_isolated.
+priv fn start_live_worker(staging_dir: str, max_queued: u64) -> ProjectWorker needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads } fails { ProjectWorkError } {
+    let state = std.sync.Shared.new_mutex(WorkQueue { limit: std.u64.saturating_add(max_queued, 1) })
+    let ch = std.sync.Channel.new<bool>(1)
+    let wake = ch.sink()
+    let port = WorkerPort { control: WorkerControl { state: state.share() }, wake: move ch, staging_dir: staging_dir.clone() }
+    match std.sys.Thread.spawn(move port, std.sys.Thread.Options { name: .Some("myaku-project") }, live_worker_main) {
+        .Ok(thread) => ProjectWorker { state: move state, wake: move wake, thread: move thread }
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move err
+            release_live_port(move arg)
+            state.release_mutex()
+            wake.release()
+            fail .Unavailable
+        }
+    }
+}
+
+priv fn release_live_port(move port: WorkerPort) {
+    let WorkerPort { control, wake, .. } = move port
+    let WorkerControl { state } = move control
+    state.release_mutex()
+    wake.release()
+}
+
+priv fn live_worker_main(move port: WorkerPort) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    defer release_live_port(move port)
+    let cache = WorkerCache {}
+    loop {
+        let next: Option<WorkItem> = port.control.state.with_mutex { mut q =>
+            if q.closed { return .None }
+            let .Some(item) = q.pending.try_remove(0) else { return .None }
+            q.active = item.id
+            q.stop = .None
+            .Some(move item)
+        }
+        let .Some(item) = move next else {
+            if (try port.wake.recv()).is_err() { break }
+            continue
+        }
+        let out = ProjectWorkOutcome {
+            work_id: item.id, base_revision: item.input.base_revision
+            workspace_gen: item.input.workspace_gen, deadline_ns: item.input.deadline_ns
+        }
+        if std.sys.Clock.now() < out.deadline_ns {
+            if (try run_live_job(port, item.input, mut cache, mut out)) is .Err(e) {
+                reject_work(mut out, .Failed)
+                out.detail = e.message.clone()
+            }
+        }
+        let slot: Option<ProjectWorkOutcome> = .Some(move out)
+        port.control.state.with_mutex { mut q =>
+            q.active = 0
+            q.stage = ""
+            if q.closed { return }
+            let .Some(result) = std.mem.replace(mut slot, .None) else { return }
+            if q.stop is .Some(reason) { reject_work(mut result, reason) }
+            else if std.sys.Clock.now() >= result.deadline_ns { reject_work(mut result, .Expired) }
+            q.completed.push(move result)
+        }
+    }
+}
+
+priv fn run_live_job(port: WorkerPort, input: ProjectWorkSnapshot, mut cache: WorkerCache, mut out: ProjectWorkOutcome)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { codemode.BridgeError } {
+    let raw = input.scenario ?? ""
+    if !input.edits.is_empty() || input.commit || input.capture || !raw.starts_with(LIVE_SELECTION) {
+        return run_isolated(port, input, mut cache, mut out)?
+    }
+    let root = project_build.check_no_symlinks_to_dir(input.project_root) catch { e => fail build_error_to_bridge(e) }
+    if load_manifest_opt(root) is .Some(game) && (try project_build.require_creator_capture(root, game.dimension)).is_ok() {
+        run_live_creator(port, input, root, mut cache, mut out)?
+    } else {
+        let opts = std.json.decode<WorkerSelection>(raw[LIVE_SELECTION.len()..]) catch {
+            _ => fail worker_error("Invalid live scenario selection")
+        }
+        if opts.frames.is_some() { fail worker_error("capture_unsupported: project has no creator presenter") }
+        run_isolated(port, input, mut cache, mut out)?
+    }
+}
+
+// The session deadline includes staging and build. The capture subprocess
+// additionally has its own 60-second deadline starting at launch.
+priv layer CreatorProcess(port: WorkerControl, deadline: u64): std.sys.Process needs { std.sys.Clock, std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let limit = if cmd.timeout_ns == 0 { deadline }
+            else { std.num.min(deadline, std.u64.saturating_add(std.sys.Clock.now(), cmd.timeout_ns)) }
+        worker_process(port, limit, cmd)?
+    }
+    ..
+}
+
+// Creator entry_scene is project-owned data. It need not be a sandbox Scene2D
+// or Scene3D. Keep the cooked identity, but let the host load the real assets.
+priv fn run_live_creator(port: WorkerPort, input: ProjectWorkSnapshot, root: str, mut cache: WorkerCache, mut out: ProjectWorkOutcome)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { codemode.BridgeError } {
+    let base = project_build.check_no_symlinks_to_dir(port.staging_dir) catch { e => fail build_error_to_bridge(e) }
+    if project_build.path_is_same_or_under(base, root) || project_build.path_is_same_or_under(base, input.toolchain.sdk_dir) {
+        fail worker_error("stage must be outside project and SDK")
+    }
+    fail_if_pending_journal(root)?
+    let scratch = project_build.make_private_temp_dir(base, "myaku-creator") catch { e => fail build_error_to_bridge(e) }
+    defer project_build.remove_tree_quiet(scratch)
+    port.control.state.with_mutex { mut q => q.stage = scratch.clone() }
+    let stage = project_build.make_private_temp_dir(scratch, "project") catch { e => fail build_error_to_bridge(e) }
+    stage_workspace(root, stage, true) catch { e => fail path_error(e) }
+    check_capture_contract(stage)?
+    out.cooked_identity = .Some(project_build.compute_cooked_data_identity(stage) catch { e => fail build_error_to_bridge(e) })
+    let compiler = project_build.resolve_executable_path("blood", project_env_value(input.host_env, "PATH"), input.toolchain.compiler_path, input.host_target) catch {
+        e => fail build_error_to_bridge(e)
+    }
+    let plan = prepare_worker_build(port.control, input, stage, scratch, compiler)?
+    out.exe_identity = .Some(plan.identity.clone())
+    if (input.expected_exe.is_some() && input.expected_exe != out.exe_identity)
+        || (input.expected_cook.is_some() && input.expected_cook != out.cooked_identity) {
+        reject_work(mut out, .Stale)
+        return
+    }
+    let bin = std.path.join(scratch, if std.os.windows() { "runner.exe" } else { "runner" })
+    let start = std.sys.Clock.now()
+    out.exe_cache_hit = compile_worker_runner(port.control, input, plan, compiler, bin, mut cache)?
+    out.build_ms = (std.sys.Clock.now() - start) / 1_000_000
+    let env = project_build.apply_player_runtime_env(plan.env, bin, plan.runtime)
+    provide { CreatorProcess(port.control, input.deadline_ns) } {
+        let meta = probe_mcp_project_meta(bin, stage, .None, 0, env)?
+        let specs = list_project_scenarios(bin, stage, .None, 0, env)?
+        let selected = select_mcp_selected_scenario(stage, specs, input.scenario, meta)?
+        let result = execute_project_binary_selected(
+            bin, stage, input.scenario, .None, .None, .None, 0, env, load_manifest_opt(stage), .Some(selected), meta
+        )
+        if !result.ok { fail worker_error(result.summary) }
+        out.report = result.report
+        out.detail = result.summary
     }
 }

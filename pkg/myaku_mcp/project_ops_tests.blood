@@ -2106,3 +2106,118 @@ test "JA14 real HTTP stays responsive while a compiled run stalls and shutdown r
         }
     }
 }
+
+// A project run cannot depend on the generic scene renderer, even with
+// capture enabled. Only the private creator presenter may draw these frames.
+priv layer UnavailableSceneGpu: RenderPort {
+    fn render_shot(_req: RenderShotRequest) -> RenderShotResult fails { RenderError } { fail unavailable_gpu() }
+    fn render_contact_sheet(_req: ContactSheetRequest) -> ContactSheetResult fails { RenderError } { fail unavailable_gpu() }
+    fn compare_lighting(_req: CompareLightingRequest) -> CompareLightingResult fails { RenderError } { fail unavailable_gpu() }
+    fn record_clip(_req: RecordClipRequest) -> RecordClipResult fails { RenderError } { fail unavailable_gpu() }
+    fn render_visibility(_req: VisibilityRequest) -> VisibilityResult fails { RenderError } { fail unavailable_gpu() }
+}
+
+priv fn unavailable_gpu() -> RenderError { RenderError { code: "gpu_unavailable", message: "Scene GPU unavailable" } }
+
+@timeout(ms: 240_000)
+test "J15 Metal installed creator frames round-trip through project.run and the live worker" {
+    let target = project_build.detect_host_target()
+    provide { std.sys.Host, std.sys.Threads.Live, UnavailableSceneGpu } {
+        let tmp = std.r#test.TempDir.with_prefix("myaku-mcp-creator")?
+        defer tmp.close_quiet()
+        let base = std.sys.Fs.resolve(tmp.path())?
+        let repo = std.sys.Fs.resolve(".")?
+        let cmd = std.sys.command("blood")
+        cmd.args = ["--db", "$base/db", "run", "--frozen", "tools/build_sdk", "--", "--out", "$base/sdk"]
+        cmd.env = .Some(read_host_project_env().env)
+        let _ = std.sys.Process.run(cmd)?
+        let sdk = project_build.install_sdk_immutable("$base/sdk", "$base/store")?
+        std.sys.Fs.make_dir_all("$base/work")?
+        for fixture in ["arcade_aim2d", "pingpong3d"] {
+            let root = "$base/$fixture"
+            std.sys.Fs.make_dir_all(root)?
+            stage_workspace("$repo/tests/creator/$fixture", root, true)?
+            std.sys.Fs.write_atomic("$root/myaku.toolchain.json", project_build.encode_project_toolchain_pin(project_build.pin_from_manifest(sdk.manifest)))?
+            let config = test_config(root, false)
+            let owner = EngineSession.with_options(config, EngineOptions {
+                allow_project_exec: true, staging_dir: "$base/work", sdk_store_roots: ["$base/store"], command_timeout_ns: 120_000_000_000
+            })
+            defer owner.close()
+            let session = owner.for_mcp()
+            defer session.close()
+            let bridge = LiveMcpBridge.new()
+            defer bridge.release()
+            let live = LiveProjectHost.open(bridge, target, "$base/work")?
+            provide { MemArtifactStore, MyakuProjectEngineHost(session) } {
+                let on = "return myaku.project.run({ scenario='proof', capture={max_frames=2,stride=120,width=640,height=360} })"
+                let policy = codemode.CatalogPolicy.exec_only()
+                let blocked = dispatch_op_with_policy(live_execute(on), config, codemode.CatalogPolicy { denied_ops: ["render.shot"], ..policy.clone() })
+                assert blocked.execute is .Some(denied) && !denied.ok && denied.gpu_renders == 0
+                let limited = dispatch_op_with_policy(live_execute(on), ServerConfig { max_gpu_renders: 1, ..config.clone() }, policy)
+                assert limited.execute is .Some(short) && !short.ok && short.gpu_renders == 0
+                assert ArtifactAccess.list_artifacts()?.is_empty()
+                for bad in ["capture=true, out_dir='/tmp'", "capture=true, output_path='x'", "capture=true, scenario='../proof'"] {
+                    let refused = codemode.execute_tx(script("return myaku.project.run({$bad})", true))
+                    assert !refused.ok && error_code(refused) == "project_invalid" && refused.artifacts.is_empty()
+                }
+                let denied_reply = std.sync.Channel.new<LiveOutcome>(1)
+                defer denied_reply.release()
+                let _ = enqueue(bridge, live_execute(on), std.sys.Clock.now(), denied_reply)?
+                let low = ServerConfig { max_gpu_renders: 1, ..config.clone() }
+                assert live.drain_one(session, bridge, low, { => () }, { _ => () }) == 1
+                assert live_text(denied_reply)?.contains("gpu_render_limit_exceeded")
+                assert live.outstanding() == 0 && ArtifactAccess.list_artifacts()?.is_empty()
+                let off = codemode.execute_tx(script("return myaku.project.run({scenario='proof', capture=false})", true))
+                assert_ran(off)
+                assert off.gpu_renders == 0 && off.artifacts.is_empty()
+                let handled = dispatch_op_with_policy(live_execute(on), config, policy)
+                let .Some(r) = handled.execute else { fail NotFound {} }
+                assert_ran(r)
+                assert r.gpu_renders == 2 && r.artifacts.len() == 2
+                assert off.value.get_u64("ticks") == r.value.get_u64("ticks")
+                assert off.value.get_str("state_hash") == r.value.get_str("state_hash")
+                assert off.value.get_str("events_digest") == r.value.get_str("events_digest")
+                let .Some(.Array(frames)) = r.value.get_field("frames") else { fail NotFound {} }
+                assert frames.len() == 2 && frames[0].get_u64("tick") == .Some(120) && frames[1].get_u64("tick") == .Some(240)
+                assert frames[1].get_str("state_hash") == off.value.get_str("state_hash")
+                assert frames[1].get_str("events_digest") == off.value.get_str("events_digest")
+                let .Tool(result) = handled.outcome else { fail NotFound {} }
+                for i in 0..2 {
+                    let .ResourceLink { uri, .. } = result.content[i + 1] else { fail NotFound {} }
+                    assert uri.starts_with(ARTIFACT_URI_PREFIX) && frames[i].get_str("uri") == .Some(uri.clone())
+                    let .ResourceContents(contents) = read_resource(uri, config, policy) else { fail NotFound {} }
+                    let .Blob { blob_base64, .. } = contents[0] else { fail NotFound {} }
+                    let png = std.enc.base64_decode_vec(blob_base64, .Standard)?
+                    assert frames[i].get_str("sha256") == .Some(project_build.sha256_hex(png))
+                    assert frames[i].get_u64("bytes") == .Some(png.len())
+                    let img = image.decode(png, image.Caps {})?
+                    assert img.w == 640 && img.h == 360
+                    let at: u64 = (40 * 640 + 40) * 4
+                    let marker: Vec<u8> = if fixture == "arcade_aim2d" { [41, 182, 168] } else { [30, 90, 168] }
+                    assert img.pixels.slice(at, at + 3) == marker
+                }
+                let reply = std.sync.Channel.new<LiveOutcome>(1)
+                defer reply.release()
+                let _ = enqueue(bridge, live_execute(on), std.sys.Clock.now(), reply)?
+                assert live.drain_one(session, bridge, config, { => () }, { _ => () }) == 1
+                let deadline = std.sys.Clock.now() + 125_000_000_000
+                while live.outstanding() != 0 && std.sys.Clock.now() < deadline {
+                    bridge.note_tick(std.sys.Clock.now())
+                    if live.drain_one(session, bridge, config, { => () }, { _ => () }) == 0 {
+                        assert reply.recv_timeout(5_000_000) is .Err(.Timeout)
+                    }
+                }
+                let raw = live_text(reply)?
+                if !raw.contains("\"ok\":true") { std.sys.Stdio.eprintln(raw) }
+                assert raw.contains("\"ok\":true") && raw.contains("\"gpu_renders\":2") && raw.contains(ARTIFACT_URI_PREFIX)
+                assert bridge.state().ticks > 1 && live.outstanding() == 0
+                let source = "$root/src/presenter.blood"
+                let original = std.sys.Fs.read_text(source)?
+                std.sys.Fs.write_atomic(source, original.replace("pub fn project_creator_bundle_", "pub fn removed_bundle_"))?
+                let unsupported = codemode.execute_tx(script(on, true))
+                assert !unsupported.ok && error_code(unsupported) == "capture_unsupported"
+                assert unsupported.artifacts.is_empty() && ArtifactAccess.list_artifacts()?.len() == 4
+            }
+        }
+    }
+}
