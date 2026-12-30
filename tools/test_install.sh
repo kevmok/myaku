@@ -169,4 +169,33 @@ printf '{"schema_version":1,"engine_version":"1.2.4","sdk_digest":"%s"}\n' "$DIG
 expect_failure "$MYAKU_HOME" 'failed manifest verification; refusing to overwrite'
 cp "$tmp/orig-124-manifest.json" "$MYAKU_HOME/sdks/$SLOT_124/sdk-manifest.json"
 
-echo '[install] PASS: shared prefix, side-by-side immutable SDKs, upgrades, tamper refusal, foreign directories, unsafe paths and version checks'
+# Astra M1 / Opus M3: deleted or corrupted file inside existing immutable slot fails closed BEFORE publishing.
+cp "$MYAKU_HOME/sdks/$SLOT_124/data" "$tmp/orig-124-data"
+rm "$MYAKU_HOME/sdks/$SLOT_124/data"
+expect_failure "$MYAKU_HOME" 'failed full integrity check; refusing to overwrite'
+cp "$tmp/orig-124-data" "$MYAKU_HOME/sdks/$SLOT_124/data"
+
+# Astra M2: non-regular current.json (e.g. a directory) fails closed BEFORE publishing and leaves no temp file inside.
+mv "$MYAKU_HOME/sdks/current.json" "$tmp/orig-current.json"
+mkdir "$MYAKU_HOME/sdks/current.json"
+expect_failure "$MYAKU_HOME" 'is not a regular file'
+[ -z "$(ls -A "$MYAKU_HOME/sdks/current.json")" ] || fail "left temp file inside current.json directory"
+rmdir "$MYAKU_HOME/sdks/current.json"
+mv "$tmp/orig-current.json" "$MYAKU_HOME/sdks/current.json"
+
+# Opus M2: pre-0.3.12 manifest-less sdk/ tarball still installs cleanly.
+rm -rf "$tmp/myaku/sdk"
+mkdir -p "$tmp/myaku/sdk"
+printf 'legacy-sdk-tree\n' > "$tmp/myaku/sdk/data"
+MYAKU_VERSION=v0.3.11
+make_archive <<'STUB'
+#!/bin/sh
+[ "$1" = --version ] || exit 1
+echo 'myaku 0.3.11'
+STUB
+LEGACY_HOME="$tmp/legacy-home"
+MYAKU_HOME="$LEGACY_HOME" sh install.sh > "$tmp/log"
+grep -q '^Installed myaku 0\.3\.11 ' "$tmp/log" || fail "legacy pre-0.3.12 install failed"
+[ "$(cat "$LEGACY_HOME/sdk/data")" = 'legacy-sdk-tree' ] || fail "legacy sdk/ was not installed"
+
+echo '[install] PASS: shared prefix, side-by-side immutable SDKs, upgrades, tamper refusal, pointer checks, legacy rollback, foreign directories, unsafe paths and version checks'

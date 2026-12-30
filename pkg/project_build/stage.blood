@@ -7,6 +7,7 @@ namespace project_build
 @derive(Eq, Show)
 pub struct StageOptions {
     pub include_host: bool = false
+    pub include_dev_runner: bool = false
     pub optional_packages: Vec<str> = []
     pub allow_external_path_deps: bool = true
 }
@@ -19,6 +20,8 @@ pub struct StagedWorkspace {
     pub project_pkg_dir: str
     pub project_pkg_name: str
     pub host_pkg_dir: Option<str>
+    pub dev_runner_member: Option<str>
+    pub stage_digest: str
     pub sdk_version: str
     pub sdk_digest: str
     pub compiler_version: str
@@ -92,12 +95,17 @@ priv fn copy_project_tree_nofollow(src_dir: str, dst_dir: str, is_root: bool)
             continue
         }
         if st.kind == .Dir {
-            if name == "dev" || name == "target" { continue }
+            // Only skip root-level `dev` / `target` / `dist` / `build` directories so nested source
+            // directories like `src/target/` remain intact.
+            if is_root && (name == "dev" || name == "target" || name == "dist" || name == "build") { continue }
             if !is_root && (try std.sys.Fs.lstat(std.path.join_in(flavor, src_path, "package.blood"))).is_ok() {
                 continue
             }
             copy_project_tree_nofollow(src_path, std.path.join_in(flavor, dst_dir, name), false)?
         } else if st.kind == .File {
+            // Stage only Blood source files (assets/captures/media are loaded from project_root at runtime,
+            // never compiled into the temporary Blood workspace).
+            if !name.ends_with(".blood") { continue }
             let bytes = read_regular_nofollow(src_path, MAX_SDK_FILE_BYTES)?
             write_file_create_new(std.path.join_in(flavor, dst_dir, name), bytes.view_of())?
         } else {
@@ -106,35 +114,72 @@ priv fn copy_project_tree_nofollow(src_dir: str, dst_dir: str, is_root: bool)
     }
 }
 
+priv fn has_hidden_dep_segment(raw_path: str) -> bool {
+    for part in to_posix_path(raw_path).split("/") {
+        if part.is_empty() || part == "." || part == ".." { continue }
+        if part.starts_with(".") { return true }
+    }
+    false
+}
+
+priv fn has_hidden_segment_under(base_canon: str, target_canon: str) -> bool {
+    if target_canon == base_canon { return false }
+    let prefix = if base_canon.ends_with("/") { base_canon.clone() } else { "$base_canon/" }
+    if !target_canon.starts_with(prefix) { return false }
+    let rel = target_canon[prefix.len()..].clone()
+    has_hidden_dep_segment(rel)
+}
+
+priv fn local_package_exists(dir: str) -> bool needs { std.sys.Fs } {
+    let manifest = std.path.join_in(std.path.host_flavor(), dir, "package.blood")
+    (try std.sys.Fs.lstat(manifest)) is .Ok(st) && st.kind == .File
+}
+
 priv fn match_sdk_pkg_for_dep(
     dep: ParsedDep
     origin_dir: str
     sdk_root: str
     pkg_by_name: Map<str, SdkPackageEntry>
     pkg_by_rel: Map<str, SdkPackageEntry>
-) -> Option<SdkPackageEntry> {
+) -> Option<SdkPackageEntry> needs { std.sys.Fs } {
     if dep.path.starts_with("engine/pkg/") {
         let rel = "pkg/${dep.path["engine/pkg/".len()..]}"
         if pkg_by_rel.get_view(rel) is .Some(entry) {
             return .Some(entry.to_owned())
         }
     }
-    if dep.path.starts_with("pkg/") {
-        if pkg_by_rel.get_view(dep.path) is .Some(entry) {
-            return .Some(entry.to_owned())
-        }
-    }
-    // Check if the relative path resolves directly inside sdk_root.
     let flavor = std.path.host_flavor()
     let joined = std.path.normalize_in(flavor, std.path.join_in(flavor, origin_dir, dep.path))
-    let prefix = "$sdk_root/"
-    if joined.starts_with(prefix) {
-        let rel = joined[prefix.len()..].clone()
+    let sdk_prefix = "$sdk_root/"
+    if joined.starts_with(sdk_prefix) {
+        let rel = joined[sdk_prefix.len()..].clone()
         if pkg_by_rel.get_view(rel) is .Some(entry) {
             return .Some(entry.to_owned())
         }
     }
-    // Fallback: if dep path points to a conventional checkout engine `../pkg/<subpath>` or matches a declared SDK package name.
+    // Check if the declared path is an existing local package outside sdk_root; never silently
+    // replace a creator's real local package with an SDK package of the same name.
+    let is_real_local_pkg = !joined.starts_with(sdk_prefix) && local_package_exists(joined)
+    if dep.path.starts_with("pkg/") && !is_real_local_pkg {
+        if pkg_by_rel.get_view(dep.path) is .Some(entry) {
+            return .Some(entry.to_owned())
+        }
+    }
+    if is_real_local_pkg {
+        // Still allow explicit checkout engine path deps (`../.../pkg/<subpath>` inside a Myaku checkout
+        // whose root has `workspace.blood` and `pkg/core/package.blood`).
+        if (try dep.path.find("/pkg/")) is .Ok(idx) {
+            let rel = dep.path[(idx + 1)..].clone()
+            let checkout_root = joined[0..joined.len() - rel.len()].trim()
+            if (try std.sys.Fs.lstat(std.path.join_in(flavor, checkout_root, "workspace.blood"))).is_ok()
+                && (try std.sys.Fs.lstat(std.path.join_in(flavor, checkout_root, "pkg/core/package.blood"))).is_ok() {
+                if pkg_by_rel.get_view(rel) is .Some(entry) {
+                    return .Some(entry.to_owned())
+                }
+            }
+        }
+        return .None
+    }
     if (try dep.path.find("/pkg/")) is .Ok(idx) {
         let rel = dep.path[(idx + 1)..].clone()
         if pkg_by_rel.get_view(rel) is .Some(entry) {
@@ -185,12 +230,14 @@ pub fn merge_lock_deps(sdk_lock: [ParsedLockedDep], project_lock: [ParsedLockedD
 
 priv struct ExtDepTarget {
     dep_dir: str
+    raw_dep_path: str
     origin_label: str
 }
 
 priv struct ExtDepStageCtx {
     sdk_root: str
     stage_dir: str
+    project_root: str
     allow_external: bool
 }
 
@@ -201,6 +248,7 @@ priv fn stage_external_dep_recursive(
     pkg_by_rel: Map<str, SdkPackageEntry>
     mut ext_by_canon: Map<str, str>
     mut ext_names: Vec<str>
+    mut ext_pkg_names: Vec<str>
     mut sdk_queue: Vec<str>
     mut direct_blood_deps: Set<str>
 ) -> str needs { std.sys.Fs } fails { BuildError } {
@@ -211,7 +259,30 @@ priv fn stage_external_dep_recursive(
     if !ctx.allow_external {
         fail .InvalidPath { path: dep_dir.clone(), detail: "external path dep '$origin_label' disallowed" }
     }
+    if has_hidden_dep_segment(target.raw_dep_path) {
+        fail .ForbiddenContent {
+            path: target.raw_dep_path.clone()
+            detail: "hidden dot-directory path dependency '$origin_label' refused during staging"
+        }
+    }
     let canon_dep = check_no_symlinks_to_dir(dep_dir)?
+    if has_hidden_segment_under(ctx.project_root, canon_dep) {
+        fail .ForbiddenContent {
+            path: canon_dep.clone()
+            detail: "external path dependency '$origin_label' resolves inside a hidden project directory"
+        }
+    }
+    if canon_dep == ctx.project_root {
+        fail .InvalidPath { path: canon_dep.clone(), detail: "external path dep '$origin_label' collides with project_root" }
+    }
+    check_no_collision(
+        DirLabel { path: canon_dep.clone(), label: "external dep '$origin_label'" }
+        DirLabel { path: stage_dir.clone(), label: "stage_dir" }
+    )?
+    check_no_collision(
+        DirLabel { path: canon_dep.clone(), label: "external dep '$origin_label'" }
+        DirLabel { path: sdk_root.clone(), label: "sdk_root" }
+    )?
     if ext_by_canon.get_view(canon_dep) is .Some(existing_slot) {
         return existing_slot.to_owned()
     }
@@ -225,6 +296,7 @@ priv fn stage_external_dep_recursive(
     let slot = "ext_dep_${ext_names.len()}"
     ext_by_canon.insert(canon_dep.clone(), slot.clone())
     ext_names.push(slot.clone())
+    ext_pkg_names.push(parsed.name.clone())
 
     let dst_dir = std.path.join_in(flavor, stage_dir, slot)
     copy_project_tree_nofollow(canon_dep, dst_dir, true)?
@@ -247,10 +319,10 @@ priv fn stage_external_dep_recursive(
         } else {
             let sub_dir = std.path.normalize_in(flavor, std.path.join_in(flavor, canon_dep, dep.path))
             let sub_slot = stage_external_dep_recursive(
-                ExtDepTarget { dep_dir: sub_dir, origin_label: dep.name.clone() }
+                ExtDepTarget { dep_dir: sub_dir, raw_dep_path: dep.path.clone(), origin_label: dep.name.clone() }
                 ctx
                 pkg_by_name, pkg_by_rel,
-                mut ext_by_canon, mut ext_names, mut sdk_queue, mut direct_blood_deps
+                mut ext_by_canon, mut ext_names, mut ext_pkg_names, mut sdk_queue, mut direct_blood_deps
             )?
             rewrites.push((dep.name.clone(), "../$sub_slot"))
         }
@@ -259,6 +331,339 @@ priv fn stage_external_dep_recursive(
     let rewritten = rewrite_path_deps_manifest(cleaned, rewrites, pkg_file)?
     write_file_create_new(std.path.join_in(flavor, dst_dir, "package.blood"), std.bytes.of_str(rewritten))?
     slot
+}
+
+priv fn collect_stage_files_sorted(root: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } fails { BuildError } {
+    let flavor = std.path.host_flavor()
+    let dir = if rel.is_empty() { root.clone() } else { std.path.join_in(flavor, root, rel) }
+    let entries = std.sys.Fs.list(dir) catch { e =>
+        fail .Io { path: dir, detail: "cannot list staged workspace: $e" }
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        let child_rel = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
+        let child_abs = std.path.join_in(flavor, dir, entry.name)
+        let st = std.sys.Fs.lstat(child_abs) catch { e =>
+            fail .Io { path: child_abs, detail: "cannot lstat staged entry: $e" }
+        }
+        if st.kind == .Symlink {
+            fail .SymlinkRefused { path: child_rel, detail: "symlink inside staged workspace" }
+        }
+        if st.kind == .Dir {
+            collect_stage_files_sorted(root, child_rel, mut out)?
+        } else if st.kind == .File {
+            out.push(child_rel)
+        }
+    }
+}
+
+priv fn compute_stage_tree_digest(stage_canon: str) -> str needs { std.sys.Fs } fails { BuildError } {
+    let rels: Vec<str> = []
+    collect_stage_files_sorted(stage_canon, "", mut rels)?
+    rels.sort()
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str("myaku-staged-workspace-v1\n"))
+    let flavor = std.path.host_flavor()
+    for rel in rels {
+        let bytes = read_regular_nofollow(std.path.join_in(flavor, stage_canon, rel), MAX_SDK_FILE_BYTES)?
+        let rb: [u8] = rel
+        let n = rb.len
+        h.update([
+            ((n >> 56) & 0xFF).to_u8(), ((n >> 48) & 0xFF).to_u8(), ((n >> 40) & 0xFF).to_u8(), ((n >> 32) & 0xFF).to_u8()
+            ((n >> 24) & 0xFF).to_u8(), ((n >> 16) & 0xFF).to_u8(), ((n >> 8) & 0xFF).to_u8(), (n & 0xFF).to_u8()
+        ])
+        h.update(rb)
+        let bhash = std.crypto.sha256(bytes.view_of())
+        h.update(bhash)
+    }
+    std.enc.hex_32(h.finish())
+}
+
+priv fn strip_line_comments_for_scan(src: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let run_start: u64 = 0
+    let n = src.len()
+    let in_str = false
+    while i < n {
+        let c = src.byte(i)
+        if in_str {
+            if c == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if c == '"' {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if c == '"' {
+            in_str = true
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            if i > run_start { out.push(src[run_start..i]) }
+            i = src.find_from("\n", i + 2) catch { std.NotFound => n }
+            run_start = i
+            continue
+        }
+        i += 1
+    }
+    if n > run_start { out.push(src[run_start..n]) }
+    out
+}
+
+priv fn collect_project_source_blob(proj_pkg_dir: str) -> str needs { std.sys.Fs } fails { BuildError } {
+    let rels: Vec<str> = []
+    collect_stage_files_sorted(proj_pkg_dir, "", mut rels)?
+    rels.sort()
+    let flavor = std.path.host_flavor()
+    let blob = ""
+    for rel in rels {
+        if !rel.ends_with(".blood") || rel == "package.blood" { continue }
+        let text = read_text_nofollow(std.path.join_in(flavor, proj_pkg_dir, rel), MAX_SDK_FILE_BYTES)?
+        blob.push(strip_line_comments_for_scan(text))
+        blob.push("\n")
+    }
+    blob
+}
+
+/// Synthesizes a private non-shipping `_dev_runner` workspace member inside the ephemeral stage
+/// to support `--dump-snapshots` for pinned SDK projects without leaking dev flags into `project_cli`
+/// or `pkg/author` into the shipping SDK.
+priv fn emit_pinned_dev_runner(
+    stage_canon: str
+    proj_pkg_name: str
+    proj_pkg_dir: str
+    proj_manifest: ParsedPackageManifest
+    mut sdk_queue: Vec<str>
+    pkg_by_name: Map<str, SdkPackageEntry>
+) -> str needs { std.sys.Fs } fails { BuildError } {
+    let src_blob = collect_project_source_blob(proj_pkg_dir)?
+    let has_v1_kit = src_blob.contains("pub fn load_project_game(")
+        && src_blob.contains("pub fn project_content_paths(")
+        && src_blob.contains("pub fn split_scene_override(")
+        && src_blob.contains("pub fn try_handle_metadata_cli(")
+        && src_blob.contains("pub fn load_starter_expected_map(")
+    let has_v2_with = src_blob.contains("pub fn v2_meta(")
+        && src_blob.contains("pub fn v2_scenarios(")
+        && src_blob.contains("pub fn v2_create(")
+    if !has_v1_kit && !has_v2_with {
+        fail .InvalidManifest {
+            path: "package.blood"
+            detail: "snapshot capture (--capture / --dump-snapshots) on a pinned SDK project requires a playable ProjectGame (load_project_game) or v2 (v2_meta/v2_scenarios/v2_create) entry"
+        }
+    }
+    let flavor = std.path.host_flavor()
+    let dev_dir = std.path.join_in(flavor, stage_canon, "_dev_runner")
+    let _ = ensure_dir_no_symlink(dev_dir)?
+    for req_pkg in ["core", "project", "project_cli"] {
+        let .Some(pe) = pkg_by_name.get_view(req_pkg) else {
+            fail .MissingFile { path: "sdk-package:$req_pkg" }
+        }
+        sdk_queue.push(pe.rel_path.clone())
+    }
+    let kits_dep_line = ""
+    if has_v1_kit {
+        let .Some(ke) = pkg_by_name.get_view("kits") else {
+            fail .MissingFile { path: "sdk-package:kits" }
+        }
+        sdk_queue.push(ke.rel_path.clone())
+        kits_dep_line = "        Dep { name: \"kits\", source: .Path { path: \"../pkg/kits\" } }\n"
+    }
+    let proj_caps = format_policy_caps(proj_manifest.has_explicit_caps, proj_manifest.caps)
+    let proj_caps_arg = if proj_caps == "implicit" { ", caps: [.Fs, .Stdio]" } else { ", caps: $proj_caps" }
+    let pkg_blood = "Package {\n    name: \"myaku_dev_runner\"\n    entry: \"myaku_dev_runner.main\"\n    caps: [.Env, .Fs, .Stdio]\n    deps: [\n        Dep { name: ${std.json.encode(proj_pkg_name)}, source: .Path { path: \"../project_pkg\" }$proj_caps_arg }\n        Dep { name: \"core\", source: .Path { path: \"../pkg/core\" } }\n        Dep { name: \"project\", source: .Path { path: \"../pkg/project\" }, caps: [] }\n        Dep { name: \"project_cli\", source: .Path { path: \"../pkg/project_cli\" }, caps: [.Fs, .Stdio] }\n$kits_dep_line    ]\n}\n"
+    write_file_create_new(std.path.join_in(flavor, dev_dir, "package.blood"), std.bytes.of_str(pkg_blood))?
+
+    let main_src = if has_v1_kit {
+        r#"namespace myaku_dev_runner
+
+priv fn parse_dump_flag(args: [str]) -> (Option<str>, Vec<str>) {
+    let dump: Option<str> = .None
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--dump-snapshots" && i + 1 < args.len() {
+            dump = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        rest.push(args[i].clone())
+        i += 1
+    }
+    (dump, rest)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let (scene_path, raw_args) = __PROJ__.split_scene_override(std.os.args())
+    if __PROJ__.try_handle_metadata_cli(raw_args) is .Some(code) {
+        return code
+    }
+    let (dump_opt, cli_args) = parse_dump_flag(raw_args)
+    let expected_map = __PROJ__.load_starter_expected_map() catch {
+        kits.KitError { detail } => {
+            std.sys.Stdio.eprintln("_dev_runner failed: $detail")
+            return 1
+        }
+    }
+    let game = try {
+        let content: Vec<str> = []
+        for path in __PROJ__.project_content_paths() {
+            content.push(std.sys.Fs.read_text(path)?)
+        }
+        let scene_json = std.sys.Fs.read_text(scene_path)?
+        let play_json = std.sys.Fs.read_text("scenarios/play.json")?
+        __PROJ__.load_project_game(scene_json, content, play_json, expected_map)?
+    } catch {
+        kits.KitError { detail } => {
+            std.sys.Stdio.eprintln("_dev_runner failed: $detail")
+            return 1
+        }
+        _ => {
+            std.sys.Stdio.eprintln("Cannot read project files from working directory.")
+            return 1
+        }
+    }
+    let .Some(dump_path) = dump_opt else {
+        return project_cli.run_project_cli(mut game, cli_args, expected_map)
+    }
+    let opts = project_cli.parse_cli_options(cli_args) catch {
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
+        }
+    }
+    let specs = game.scenarios()
+    let selected: Option<project.ProjectScenarioSpec> = match opts.mode {
+        .ScenarioFile { path } => {
+            let raw_spec = project_cli.read_cli_text(path) catch {
+                e => { std.sys.Stdio.eprintln("$e"); return 1 }
+            }
+            let pspec = project_cli.parse_scenario_or_v2_tape(raw_spec, "tape", expected_map) catch {
+                e => { std.sys.Stdio.eprintln("$e"); return 1 }
+            }
+            .Some(pspec)
+        }
+        .Scenario { name } => {
+            let hit: Option<project.ProjectScenarioSpec> = .None
+            for s in specs {
+                if s.name == name { hit = .Some(s.clone()); break }
+            }
+            hit
+        }
+        .RunDefault => if specs.is_empty() { .None } else { .Some(specs[0].clone()) }
+        _ => { return project_cli.run_project_cli(mut game, cli_args, expected_map) }
+    }
+    let .Some(spec) = selected else {
+        std.sys.Stdio.eprintln("no matching project scenario")
+        return 1
+    }
+    let snapshots: Vec<project.PresentSnapshot> = []
+    let report = project.verify_project_v1_with_snapshots(mut game, spec, true, mut snapshots) catch {
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
+        }
+    }
+    std.sys.write_text(dump_path, std.json.encode(snapshots)) catch {
+        _ => {
+            std.sys.Stdio.eprintln("cannot write snapshots to $dump_path")
+            return 1
+        }
+    }
+    let out = if opts.json {
+        std.json.encode(report)
+    } else {
+        "[Observed] ${report.project_name} scenario=${report.scenario} tick=${report.ticks} state_hash=${report.state_hash} checkpoint_matched=${report.checkpoint_matched}"
+    }
+    project_cli.write_cli_output(out) catch { _ => return 1 }
+    if report.passed { 0 } else { 1 }
+}
+"#.replace("__PROJ__", proj_pkg_name)
+    } else {
+        r#"namespace myaku_dev_runner
+
+priv fn parse_dump_flag(args: [str]) -> (Option<str>, Vec<str>) {
+    let dump: Option<str> = .None
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--dump-snapshots" && i + 1 < args.len() {
+            dump = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        rest.push(args[i].clone())
+        i += 1
+    }
+    (dump, rest)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let (dump_opt, cli_args) = parse_dump_flag(std.os.args())
+    let meta = __PROJ__.v2_meta()
+    let specs = __PROJ__.v2_scenarios()
+    let .Some(dump_path) = dump_opt else {
+        return project_cli.run_project_factory_cli_with(meta, specs, { init => try __PROJ__.v2_create(init) }, cli_args)
+    }
+    let opts = project_cli.parse_cli_options(cli_args) catch {
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
+        }
+    }
+    let selected: Option<project.ProjectScenarioSpec> = match opts.mode {
+        .ScenarioFile { path } => {
+            let raw_spec = project_cli.read_cli_text(path) catch {
+                e => { std.sys.Stdio.eprintln("$e"); return 1 }
+            }
+            let pspec = project_cli.parse_scenario_or_v2_tape(raw_spec, "tape", .None) catch {
+                e => { std.sys.Stdio.eprintln("$e"); return 1 }
+            }
+            .Some(pspec)
+        }
+        .Scenario { name } => {
+            let hit: Option<project.ProjectScenarioSpec> = .None
+            for s in specs {
+                if s.name == name { hit = .Some(s.clone()); break }
+            }
+            hit
+        }
+        .RunDefault => if specs.is_empty() { .None } else { .Some(specs[0].clone()) }
+        _ => { return project_cli.run_project_factory_cli_with(meta, specs, { init => try __PROJ__.v2_create(init) }, cli_args) }
+    }
+    let .Some(spec) = selected else {
+        std.sys.Stdio.eprintln("no matching project scenario")
+        return 1
+    }
+    let snapshots: Vec<project.PresentSnapshot> = []
+    let report = project.verify_project_factory_with(meta, spec, { init => try __PROJ__.v2_create(init) }, true, mut snapshots) catch {
+        e => {
+            std.sys.Stdio.eprintln("$e")
+            return 1
+        }
+    }
+    std.sys.write_text(dump_path, std.json.encode(snapshots)) catch {
+        _ => {
+            std.sys.Stdio.eprintln("cannot write snapshots to $dump_path")
+            return 1
+        }
+    }
+    let out = if opts.json {
+        std.json.encode(report)
+    } else {
+        "[Observed] ${report.project_name} scenario=${report.scenario} tick=${report.ticks} state_hash=${report.state_hash} checkpoint_matched=${report.checkpoint_matched}"
+    }
+    project_cli.write_cli_output(out) catch { _ => return 1 }
+    if report.passed { 0 } else { 1 }
+}
+"#.replace("__PROJ__", proj_pkg_name)
+    }
+    write_file_create_new(std.path.join_in(flavor, dev_dir, "main.blood"), std.bytes.of_str(main_src))?
+    "_dev_runner"
 }
 
 /// Materializes a private, self-contained workspace under `stage_dir` from a verified SDK
@@ -370,6 +775,7 @@ pub fn materialize_project_stage(
     let direct_blood_deps: Set<str> = []
     let ext_by_canon: Map<str, str> = Map.new()
     let ext_names: Vec<str> = []
+    let ext_pkg_names: Vec<str> = []
     let rewrites: Vec<(str, str)> = []
 
     for dep in parsed_proj.deps {
@@ -392,10 +798,10 @@ pub fn materialize_project_stage(
                 fail .ForbiddenContent { path: proj_manifest_path, detail: "dependency '${dep.name}' points to undeclared SDK path '${dep.path}'" }
             }
             let slot = stage_external_dep_recursive(
-                ExtDepTarget { dep_dir: ext_dir, origin_label: dep.name.clone() }
-                ExtDepStageCtx { sdk_root: canon_sdk.clone(), stage_dir: stage_canon.clone(), allow_external: options.allow_external_path_deps }
+                ExtDepTarget { dep_dir: ext_dir, raw_dep_path: dep.path.clone(), origin_label: dep.name.clone() }
+                ExtDepStageCtx { sdk_root: canon_sdk.clone(), stage_dir: stage_canon.clone(), project_root: canon_proj.clone(), allow_external: options.allow_external_path_deps }
                 pkg_by_name, pkg_by_rel,
-                mut ext_by_canon, mut ext_names, mut sdk_queue, mut direct_blood_deps
+                mut ext_by_canon, mut ext_names, mut ext_pkg_names, mut sdk_queue, mut direct_blood_deps
             )?
             rewrites.push((dep.name.clone(), "../$slot"))
         }
@@ -420,8 +826,16 @@ pub fn materialize_project_stage(
         host_pkg_dir = .Some(std.path.join_in(flavor, stage_canon, player_entry.rel_path))
     }
 
+    let dev_runner_member: Option<str> = .None
+    if options.include_dev_runner {
+        let dev_member = emit_pinned_dev_runner(
+            stage_canon, parsed_proj.name, proj_pkg_dir, parsed_proj, mut sdk_queue, pkg_by_name
+        )?
+        dev_runner_member = .Some(dev_member)
+    }
+
     let proj_cleaned = strip_test_deps_manifest(raw_proj_manifest, proj_manifest_path)?
-    if options.include_host {
+    if options.include_host || options.include_dev_runner {
         proj_cleaned = strip_entry_manifest(proj_cleaned, proj_manifest_path)?
     }
     let proj_rewritten = rewrite_path_deps_manifest(proj_cleaned, rewrites, proj_manifest_path)?
@@ -430,6 +844,7 @@ pub fn materialize_project_stage(
     // 6. Expand transitive SDK package closure and copy ONLY needed allowlisted packages from canon_sdk.
     let staged_sdk_set: Set<str> = []
     let staged_sdk_packages: Vec<str> = []
+    let staged_sdk_names: Set<str> = []
     let qi: u64 = 0
     while qi < sdk_queue.len() {
         let rel = sdk_queue[qi].clone()
@@ -438,6 +853,7 @@ pub fn materialize_project_stage(
         let .Some(pkg_entry) = pkg_by_rel.get_view(rel) else {
             fail .MissingFile { path: "sdk-package:$rel" }
         }
+        let _ = staged_sdk_names.insert(pkg_entry.name.clone())
         if is_forbidden_sdk_package_name(pkg_entry.name) || !is_allowed_sdk_package_rel_path(rel) {
             fail .ForbiddenContent { path: rel, detail: "forbidden SDK package '${pkg_entry.name}'" }
         }
@@ -487,6 +903,16 @@ pub fn materialize_project_stage(
         }
     }
     staged_sdk_packages.sort()
+
+    // Reject local external package name collisions against any staged SDK package (never silently shadow).
+    for ext_pkg in ext_pkg_names {
+        if staged_sdk_names.contains(ext_pkg) {
+            fail .InvalidPath {
+                path: ext_pkg.clone()
+                detail: "local path dependency package '$ext_pkg' collides with SDK package '$ext_pkg' in the same workspace; rename the local package"
+            }
+        }
+    }
 
     // 7. Merge sdk.lock and optional project_root/package.lock fail-closed.
     let sdk_lock_text = read_text_nofollow(std.path.join_in(flavor, canon_sdk, SDK_LOCK_FILENAME), MAX_LOCK_BYTES)?
@@ -552,6 +978,7 @@ pub fn materialize_project_stage(
     let members: Vec<str> = ["project_pkg"]
     for en in ext_names { members.push(en.clone()) }
     for sp in staged_sdk_packages { members.push(sp.clone()) }
+    if dev_runner_member is .Some(dm) { members.push(dm.clone()) }
     if used_lock_anchor {
         let anchor_dir = std.path.join_in(flavor, stage_canon, "_lock_anchor")
         let _ = ensure_dir_no_symlink(anchor_dir)?
@@ -574,6 +1001,7 @@ pub fn materialize_project_stage(
     let ws_text = "Workspace {\n    toolchain: ${std.json.encode(verified_sdk.compiler_version)}\n    members: ${std.json.encode(members)}\n}\n"
     write_file_create_new(workspace_path, std.bytes.of_str(ws_text))?
 
+    let stage_digest = compute_stage_tree_digest(stage_canon)?
     cleanup_stage = false
     StagedWorkspace {
         stage_dir: stage_canon
@@ -582,6 +1010,8 @@ pub fn materialize_project_stage(
         project_pkg_dir: proj_pkg_dir
         project_pkg_name: parsed_proj.name
         host_pkg_dir
+        dev_runner_member
+        stage_digest
         sdk_version: verified_sdk.engine_version
         sdk_digest: verified_sdk.sdk_digest
         compiler_version: verified_sdk.compiler_version

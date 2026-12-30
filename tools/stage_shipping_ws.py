@@ -7,7 +7,9 @@ of grepping shell script text.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -147,15 +149,78 @@ def check_nested_filter(root: pathlib.Path, pkg_rels: list[str]) -> int:
     return 0
 
 
+def _validate_pin_and_sdk(proj_dir: pathlib.Path, sdk_root: pathlib.Path | None) -> pathlib.Path | None:
+    """Fail closed when `proj_dir/myaku.toolchain.json` is present: require valid pin + matching verified `--sdk-root`."""
+    pin_path = proj_dir / "myaku.toolchain.json"
+    if not os.path.lexists(pin_path):
+        return sdk_root
+    if pin_path.is_symlink():
+        raise SystemExit(f"symlink_refused: {pin_path} is a symbolic link")
+    if not pin_path.is_file():
+        raise SystemExit(f"invalid_manifest: {pin_path} is not a regular file")
+    try:
+        pin = json.loads(pin_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise SystemExit(f"invalid_manifest: cannot parse {pin_path}: {exc}")
+    if not isinstance(pin, dict):
+        raise SystemExit(f"invalid_manifest: {pin_path} must be a JSON object")
+    if pin.get("schema_version") != 1:
+        raise SystemExit(f"invalid_manifest: unsupported schema_version in {pin_path}")
+    sdk_ver = pin.get("sdk_version")
+    sdk_dig = pin.get("sdk_digest")
+    comp_ver = pin.get("compiler_version")
+    if not isinstance(sdk_ver, str) or not sdk_ver.strip():
+        raise SystemExit(f"invalid_manifest: missing sdk_version in {pin_path}")
+    if not isinstance(sdk_dig, str) or not re.fullmatch(r"[0-9a-f]{64}", sdk_dig):
+        raise SystemExit(f"invalid_manifest: invalid sdk_digest in {pin_path}")
+    if not isinstance(comp_ver, str) or not comp_ver.strip():
+        raise SystemExit(f"invalid_manifest: missing compiler_version in {pin_path}")
+    if sdk_root is None:
+        raise SystemExit(
+            f"pin_mismatch: project declares myaku.toolchain.json (SDK {sdk_ver} {sdk_dig[:12]}) "
+            "but stage_shipping_ws.py was invoked without a verified --sdk-root"
+        )
+    if sdk_root.is_symlink() or not sdk_root.is_dir():
+        raise SystemExit(f"invalid_path: --sdk-root is missing or symlinked: {sdk_root}")
+    manifest_path = sdk_root / "sdk-manifest.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise SystemExit(f"invalid_manifest: --sdk-root missing sdk-manifest.json: {sdk_root}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("engine_version") != sdk_ver or manifest.get("sdk_digest") != sdk_dig:
+        raise SystemExit(
+            f"pin_mismatch: --sdk-root ({manifest.get('engine_version')} {str(manifest.get('sdk_digest', ''))[:12]}) "
+            f"does not match project pin ({sdk_ver} {sdk_dig[:12]})"
+        )
+    if manifest.get("compiler_version") != comp_ver:
+        raise SystemExit(
+            f"pin_mismatch: SDK compiler_version {manifest.get('compiler_version')!r} != pin {comp_ver!r}"
+        )
+    if pin.get("compiler_commit") and manifest.get("compiler_commit") != pin["compiler_commit"]:
+        raise SystemExit("pin_mismatch: SDK compiler_commit disagrees with project pin")
+    if pin.get("stdlib_vintage") and manifest.get("stdlib_vintage") != pin["stdlib_vintage"]:
+        raise SystemExit("pin_mismatch: SDK stdlib_vintage disagrees with project pin")
+    for fentry in manifest.get("files", []):
+        rel = fentry["path"]
+        fp = sdk_root / rel
+        if fp.is_symlink() or not fp.is_file():
+            raise SystemExit(f"missing_file: SDK file missing or symlinked: {rel}")
+        data = fp.read_bytes()
+        if len(data) != fentry["bytes"] or hashlib.sha256(data).hexdigest() != fentry["sha256"]:
+            raise SystemExit(f"digest_mismatch: SDK file tampered: {rel}")
+    return sdk_root.resolve()
+
+
 def stage_workspace(
     root: pathlib.Path,
     ws: pathlib.Path,
     proj_pkg_file: pathlib.Path,
     proj_pkg: str,
     proj_origin_dir: pathlib.Path | None = None,
+    sdk_root: pathlib.Path | None = None,
 ) -> None:
-    ws_root = root.resolve()
     proj_dir = (proj_origin_dir if proj_origin_dir is not None else proj_pkg_file.parent).resolve()
+    verified_sdk = _validate_pin_and_sdk(proj_dir, sdk_root)
+    ws_root = verified_sdk if verified_sdk is not None else root.resolve()
     pkg_src = proj_pkg_file.read_text()
 
     def rewrite_project_path(match: re.Match) -> str:
@@ -187,7 +252,7 @@ def stage_workspace(
     else:
         grant_str = ", caps: [.Fs, .Stdio]"
 
-    host_pkg_src = strip_test_deps((root / "apps/player/package.blood").read_text())
+    host_pkg_src = strip_test_deps((ws_root / "apps/player/package.blood").read_text())
     host_pkg_src = host_pkg_src.replace("../../pkg/", "../pkg/")
     host_pkg_src = host_pkg_src.replace(
         "    deps: [\n",
@@ -199,7 +264,7 @@ def stage_workspace(
     visited = set()
     blood_deps = set()
     queue = [
-        (ws / "host_pkg" / "package.blood", root / "apps/player"),
+        (ws / "host_pkg" / "package.blood", ws_root / "apps/player"),
         (ws / "project_pkg" / "package.blood", proj_dir),
     ]
     shipping_members = []
@@ -212,7 +277,7 @@ def stage_workspace(
             if rel == "../project_pkg":
                 continue
             if rel.startswith("../pkg/"):
-                target = (root / rel[3:]).resolve()
+                target = (ws_root / rel[3:]).resolve()
             else:
                 target = (orig_dir / rel).resolve()
             try:
@@ -230,7 +295,8 @@ def stage_workspace(
             copy_package_tree(target, ws / rel_to_root)
             queue.append((target / "package.blood", target))
 
-    lock_text = (root / "package.lock").read_text()
+    lock_src_path = (ws_root / "sdk.lock") if verified_sdk is not None else (ws_root / "package.lock")
+    lock_text = lock_src_path.read_text()
     blocks = {}
     for m in re.finditer(r"    LockedDep\s*\{.*?\n    \}", lock_text, flags=re.DOTALL):
         blk = m.group(0)
@@ -272,18 +338,24 @@ def stage_workspace(
 
 
 def main() -> int:
-    if len(sys.argv) >= 3 and sys.argv[1] == "--check-nested-filter":
-        return check_nested_filter(pathlib.Path(sys.argv[2]), sys.argv[3:])
-    if len(sys.argv) not in (5, 6):
+    args = sys.argv[1:]
+    if len(args) >= 2 and args[0] == "--check-nested-filter":
+        return check_nested_filter(pathlib.Path(args[1]), args[2:])
+    sdk_root: pathlib.Path | None = None
+    if len(args) >= 2 and args[0] == "--sdk-root":
+        sdk_root = pathlib.Path(args[1])
+        args = args[2:]
+    if len(args) not in (4, 5):
         raise SystemExit(
-            "usage: stage_shipping_ws.py <root> <ws> <proj_pkg_file> <proj_pkg> [proj_origin_dir] | --check-nested-filter <root> <pkg_rel>..."
+            "usage: stage_shipping_ws.py [--sdk-root DIR] <root> <ws> <proj_pkg_file> <proj_pkg> [proj_origin_dir] | --check-nested-filter <root> <pkg_rel>..."
         )
     stage_workspace(
-        pathlib.Path(sys.argv[1]),
-        pathlib.Path(sys.argv[2]),
-        pathlib.Path(sys.argv[3]),
-        sys.argv[4],
-        pathlib.Path(sys.argv[5]) if len(sys.argv) == 6 else None,
+        pathlib.Path(args[0]),
+        pathlib.Path(args[1]),
+        pathlib.Path(args[2]),
+        args[3],
+        pathlib.Path(args[4]) if len(args) == 5 else None,
+        sdk_root,
     )
     return 0
 

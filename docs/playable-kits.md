@@ -79,9 +79,16 @@ correspond to **Space**, **E** and **Shift** by default.
   `package.lock`. Projects scaffolded from an installed Myaku bundle (or with
   `--sdk DIR`) write `myaku.toolchain.json` pinning an immutable, digest-verified
   SDK under `$MYAKU_HOME/sdks/<version>-<digest12>/` (with no copied `engine/pkg/`
-  tree and no `dev/` member); `myaku play --headless`, MCP `project.run`/
-  `project.apply`, and `myaku studio` resolve that pin before installed latest
-  and materialize only the allowlisted runtime+host closure into a private stage.
+  tree and no `dev/` member); `myaku play --headless`, `myaku play --capture`,
+  MCP `project.run`/`project.apply`, `myaku studio`, and
+  `tools/package_release.sh --project` resolve that pin before installed latest,
+  verify the active compiler version/commit/stdlib vintage, and materialize only
+  the allowlisted runtime+host closure into a private stage (using an ephemeral
+  private non-shipping capture runner for `--capture` / snapshot dumps). Run
+  `myaku sdk fetch .` once on a fresh machine if locked `.Blood` packages are not
+  cached yet (opt-in), `myaku sdk run .` for minimal `2d`/`3d` starters, and
+  `myaku sdk pin . --sdk DIR` to switch `myaku.toolchain.json` and `package.lock`
+  together.
   Projects scaffolded from a source checkout (`--engine-path <checkout>`) and
   preserved v1 vendored projects (`engine/pkg/` + `workspace.blood` without
   `myaku.toolchain.json`) remain supported as pinned legacy inputs: `src/main.blood`

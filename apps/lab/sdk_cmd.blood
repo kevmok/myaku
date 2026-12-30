@@ -1,0 +1,253 @@
+// Explicit opt-in SDK operations for pinned projects (`myaku.toolchain.json`):
+//   myaku sdk fetch [DIR] [--sdk DIR]   explicitly download locked `.Blood` deps into BLOOD_PKG_CACHE
+//   myaku sdk run [DIR] [--sdk DIR]     compile & run a pinned project's `project_pkg` offline
+//   myaku sdk pin [DIR] [--sdk DIR]     atomically update `myaku.toolchain.json` + `package.lock` together
+namespace lab_app
+
+priv const SDK_USAGE: str = r#"usage: myaku sdk <fetch|run|pin> [PROJECT_DIR] [--sdk DIR]
+
+  fetch [DIR]            opt in to downloading locked .Blood dependencies for a pinned project
+  run [DIR]              compile and run a pinned project offline against its verified SDK
+  pin [DIR] [--sdk DIR]  update myaku.toolchain.json and package.lock together to a verified SDK
+"#
+
+priv struct SdkCmdOptions {
+    action: str = ""
+    project_dir: str = "."
+    sdk_dir: Option<str> = .None
+}
+
+priv fn parse_sdk_cmd_args(args: [str]) -> SdkCmdOptions fails { UsageError } {
+    if args.is_empty() {
+        fail UsageError { detail: "missing action (expected fetch, run, or pin)" }
+    }
+    let opts = SdkCmdOptions { action: args[0].clone() }
+    if opts.action != "fetch" && opts.action != "run" && opts.action != "pin" {
+        fail UsageError { detail: "unknown sdk action '${opts.action}' (expected fetch, run, or pin)" }
+    }
+    let got_dir = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--sdk" {
+            let val = flag_value(args, i)?
+            opts.sdk_dir = .Some(parse_new_sdk_value(val)?)
+            i += 2
+            continue
+        }
+        if flag_shaped(a) {
+            fail UsageError { detail: "unknown flag '$a'" }
+        }
+        if got_dir {
+            fail UsageError { detail: "unexpected extra argument '$a'" }
+        }
+        opts.project_dir = a.clone()
+        got_dir = true
+        i += 1
+    }
+    opts
+}
+
+priv fn atomic_write_regular_file(dir: str, rel_name: str, text: str) needs { std.sys.Fs } fails { LabError } {
+    let target = std.path.join(dir, rel_name)
+    if (try std.sys.Fs.lstat(target)) is .Ok(st) {
+        if st.kind == .Symlink {
+            fail LabError { detail: "symlink_refused: refusing to overwrite symlink $target" }
+        }
+        if st.kind != .File {
+            fail LabError { detail: "invalid_path: $target exists and is not a regular file" }
+        }
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(".sdk-pin")
+    let tmp = std.path.join(dir, ".$rel_name-$pid-$nonce.tmp")
+    let cleanup = true
+    errdefer {
+        if cleanup { let _ = try std.sys.Fs.remove(tmp) }
+    }
+    project_build.write_file_create_new(tmp, std.bytes.of_str(text)) catch { e => fail build_err_lab(e) }
+    std.sys.Fs.rename(tmp, target) catch {
+        e => fail LabError { detail: "cannot atomically replace $target (${e.kind})" }
+    }
+    cleanup = false
+}
+
+priv fn run_sdk_pin(o: SdkCmdOptions, installed: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { LabError } {
+    let proj_canon = project_build.check_no_symlinks_to_dir(o.project_dir) catch { e => fail build_err_lab(e) }
+    let host_env = read_lab_host_sdk_env()
+    let target_sdk = resolve_lab_default_sdk(installed, host_env, o.sdk_dir) catch { e => fail build_err_lab(e) }
+
+    // Collect any prior SDK lock dep names if an existing pin resolves cleanly, so obsolete
+    // SDK-only entries are dropped while extra project-only .Blood deps are preserved.
+    let prior_sdk_dep_names: Vec<str> = []
+    if has_toolchain_pin_entry(proj_canon)? {
+        if (try resolve_lab_project_sdk(proj_canon, installed, host_env)) is .Ok(prev) {
+            let prev_lock_path = std.path.join(prev.sdk_dir, project_build.SDK_LOCK_FILENAME)
+            if (try project_build.read_text_nofollow(prev_lock_path, project_build.MAX_LOCK_BYTES)) is .Ok(ptxt) {
+                if (try project_build.parse_lock_file(ptxt, prev_lock_path)) is .Ok(pdeps) {
+                    for d in pdeps { prior_sdk_dep_names.push(d.name.clone()) }
+                }
+            }
+        }
+    }
+
+    let target_lock_path = std.path.join(target_sdk.sdk_dir, project_build.SDK_LOCK_FILENAME)
+    let target_lock_text = project_build.read_text_nofollow(target_lock_path, project_build.MAX_LOCK_BYTES) catch {
+        e => fail build_err_lab(e)
+    }
+    let target_locked = project_build.verify_sdk_lock_text(target_lock_text, target_lock_path) catch {
+        e => fail build_err_lab(e)
+    }
+    let proj_locked: Vec<project_build.ParsedLockedDep> = []
+    let proj_lock_path = std.path.join(proj_canon, "package.lock")
+    if (try std.sys.Fs.lstat(proj_lock_path)) is .Ok(lst) {
+        if lst.kind == .Symlink {
+            fail LabError { detail: "symlink_refused: $proj_lock_path is a symbolic link" }
+        }
+        if lst.kind != .File {
+            fail LabError { detail: "invalid_manifest: $proj_lock_path is not a regular file" }
+        }
+        let cur_text = project_build.read_text_nofollow(proj_lock_path, project_build.MAX_LOCK_BYTES) catch {
+            e => fail build_err_lab(e)
+        }
+        proj_locked = project_build.parse_lock_file(cur_text, proj_lock_path) catch {
+            e => fail build_err_lab(e)
+        }
+    }
+    let merged = project_build.repin_project_lock_deps(target_locked, proj_locked, prior_sdk_dep_names) catch {
+        e => fail build_err_lab(e)
+    }
+    let new_lock = project_build.encode_lock_file(merged)
+    let new_pin = project_build.encode_project_toolchain_pin(project_build.pin_from_manifest(target_sdk.manifest))
+
+    atomic_write_regular_file(proj_canon, "package.lock", new_lock)?
+    atomic_write_regular_file(proj_canon, project_build.TOOLCHAIN_PIN_FILENAME, new_pin)?
+    let short_digest = target_sdk.manifest.sdk_digest[0..12].clone()
+    emit("[Structural] sdk pin ok: version=${target_sdk.manifest.engine_version} digest=$short_digest dir=${target_sdk.sdk_dir}\n", true)
+}
+
+priv fn run_sdk_fetch_or_run(o: SdkCmdOptions, installed: Option<str>, do_run: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { LabError } {
+    let proj_canon = project_build.check_no_symlinks_to_dir(o.project_dir) catch { e => fail build_err_lab(e) }
+    if !has_toolchain_pin_entry(proj_canon)? {
+        fail LabError { detail: "pin_not_found: '$proj_canon' does not contain ${project_build.TOOLCHAIN_PIN_FILENAME}" }
+    }
+    let host_env = read_lab_host_sdk_env()
+    let resolved = resolve_lab_project_sdk(proj_canon, installed, host_env, [], o.sdk_dir) catch {
+        e => fail build_err_lab(e)
+    }
+    let .PinnedSdk { pin } = resolved.source else {
+        fail LabError { detail: "invalid_manifest: expected pinned SDK" }
+    }
+    let .Some(sdk_manifest) = resolved.manifest else {
+        fail LabError { detail: "invalid_manifest: resolved SDK missing manifest" }
+    }
+    let env = play_clean_env()
+    let tmp_dir = make_private_temp_dir(proj_canon, "myaku-sdk-op", mut env)?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp_dir) }
+    let stage_ws = std.path.join(tmp_dir, "ws")
+    let staged = project_build.materialize_project_stage(
+        sdk_manifest
+        resolved.sdk_dir
+        proj_canon
+        stage_ws
+        project_build.StageOptions { optional_packages: pin.optional_packages.clone() }
+    ) catch { e => fail build_err_lab(e) }
+
+    let build_env = [entry.clone() for entry in env if !entry.starts_with("BLOOD_DB=") && !entry.starts_with("BLOOD_TOOLCHAIN_ACTIVE=")]
+    build_env.push("BLOOD_DB=${std.path.join(tmp_dir, "blood-db")}")
+    let compiler = resolved.compiler_path ?? "blood"
+    let _ = project_build.verify_compiler_for_pin(
+        compiler, .Some(build_env.clone()), pin, sdk_manifest, .Some(stage_ws.clone())
+    ) catch { e => fail build_err_lab(e) }
+
+    let fcmd = std.sys.command(compiler)
+    fcmd.cwd = stage_ws.clone()
+    fcmd.env = .Some(build_env.clone())
+    fcmd.stdout = .Capture
+    fcmd.stderr = .Capture
+    fcmd.timeout_ns = PLAY_BUILD_TIMEOUT_NS
+    fcmd.args = if do_run { ["pkg", "fetch", "--offline"] } else { ["pkg", "fetch"] }
+    let fout = std.sys.Process.run_status(fcmd) catch {
+        e => fail LabError { detail: "failed to run $compiler pkg fetch: ${e.kind}" }
+    }
+    if fout.timed_out || !(fout.status is .Code { code: 0 }) {
+        let raw = "${fout.stderr}\n${fout.stdout}"
+        let diag = bounded_diag(raw)
+        let hint = if do_run && (raw.contains("unavailable offline") || raw.contains("not cached") || raw.contains("mirror absent")) {
+            "\nhint: Blood packages are not cached offline; run 'myaku sdk fetch \"$proj_canon\"' to opt in to downloading locked dependencies"
+        } else {
+            ""
+        }
+        fail LabError { detail: "sdk pkg fetch failed (${fout.status}):\n$diag$hint" }
+    }
+    if !do_run {
+        let short_digest = sdk_manifest.sdk_digest[0..12].clone()
+        return emit("[Observed] sdk fetch ok: version=${sdk_manifest.engine_version} digest=$short_digest blood_deps=${staged.blood_deps.len()}\n", true)
+    }
+
+    let bin_path = std.path.join(tmp_dir, "project-bin")
+    let bcmd = std.sys.command(compiler)
+    bcmd.cwd = stage_ws
+    bcmd.env = .Some(move build_env)
+    bcmd.stdout = .Capture
+    bcmd.stderr = .Capture
+    bcmd.timeout_ns = PLAY_BUILD_TIMEOUT_NS
+    bcmd.args = ["build", "--frozen", "project_pkg", "-o", bin_path.clone()]
+    let bout = std.sys.Process.run_status(bcmd) catch {
+        e => fail LabError { detail: "failed to run $compiler build: ${e.kind}" }
+    }
+    if bout.timed_out || !(bout.status is .Code { code: 0 }) {
+        let diag = bounded_diag("${bout.stderr}\n${bout.stdout}")
+        fail LabError { detail: "sdk build failed (${bout.status}):\n$diag" }
+    }
+
+    let rcmd = std.sys.command(bin_path)
+    rcmd.cwd = proj_canon
+    rcmd.env = .Some(env)
+    rcmd.stdout = .Inherit
+    rcmd.stderr = .Inherit
+    rcmd.timeout_ns = PLAY_RUN_TIMEOUT_NS
+    let rout = std.sys.Process.run_status(rcmd) catch {
+        e => fail LabError { detail: "failed to run compiled project: ${e.kind}" }
+    }
+    if rout.timed_out {
+        fail LabError { detail: "compiled project timed out" }
+    }
+    match rout.status {
+        .Code { code } => code
+        _ => 1
+    }
+}
+
+priv fn sdk_has_help_flag(args: [str]) -> bool {
+    for a in args {
+        if a == "--help" || a == "-h" { return true }
+    }
+    false
+}
+
+priv fn sdk_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if args.is_empty() || sdk_has_help_flag(args) {
+        return emit(SDK_USAGE, true)
+    }
+    let opts = parse_sdk_cmd_args(args) catch {
+        UsageError { detail } => {
+            std.sys.Stdio.eprintln("myaku sdk: $detail\n$SDK_USAGE")
+            return 2
+        }
+    }
+    let installed: Option<str> = .Some(own_program())
+    let res: Result<u8, LabError> = match opts.action {
+        "pin" => try run_sdk_pin(opts, installed)
+        "fetch" => try run_sdk_fetch_or_run(opts, installed, false)
+        "run" => try run_sdk_fetch_or_run(opts, installed, true)
+        _ => .Err(LabError { detail: "unknown sdk action '${opts.action}'" })
+    }
+    match res {
+        .Ok(code) => code
+        .Err(LabError { detail }) => {
+            std.sys.Stdio.eprintln("myaku sdk: $detail")
+            1
+        }
+    }
+}

@@ -3,10 +3,11 @@ set -euo pipefail
 command -v blood >/dev/null 2>&1 || export PATH="$PATH:$HOME/.blood/bin"
 export LC_ALL=C
 
-usage() { echo "usage: tools/package_release.sh [--project DIR] [--out DIR] [--lab-bin PATH] [--asset-allow PATH] [--verify]"; }
+usage() { echo "usage: tools/package_release.sh [--project DIR] [--sdk DIR] [--out DIR] [--lab-bin PATH] [--asset-allow PATH] [--verify]"; }
 die() { echo "package_release: $*" >&2; exit 1; }
 out=
 project_dir=
+sdk_dir_arg=
 lab_bin_arg=
 asset_allow_arg=
 verify=false
@@ -19,6 +20,10 @@ while (($#)); do
         --project)
             [[ -z "$project_dir" && -n "${2:-}" && "$2" != -* ]] || { usage >&2; exit 2; }
             project_dir=$2
+            shift 2 ;;
+        --sdk)
+            [[ -z "$sdk_dir_arg" && -n "${2:-}" && "$2" != -* ]] || { usage >&2; exit 2; }
+            sdk_dir_arg=$2
             shift 2 ;;
         --lab-bin)
             [[ -z "$lab_bin_arg" && -n "${2:-}" && "$2" != -* ]] || { usage >&2; exit 2; }
@@ -773,15 +778,152 @@ PY
     local ws="$scratch/project-ws"
     rm -rf "$ws"
     mkdir -p "$ws/project_pkg/src" "$ws/host_pkg" "$ws/pkg"
-    cp "$root/package.lock" "$ws/package.lock"
     cp -R "$stage_dir/src/." "$ws/project_pkg/src/"
     find "$ws/project_pkg/src" -name '*_tests.blood' -delete
 
-    # Copy only the transitive shipping pkg/ dependency closure into the isolated temporary workspace.
-    python3 "$root/tools/stage_shipping_ws.py" "$root" "$ws" "$stage_dir/package.blood" "$proj_pkg" "$proj"
+    # Resolve & verify any declared myaku.toolchain.json pin before staging so shipping builds
+    # never ignore a project's pin or silently substitute checkout pkg/ sources.
+    local resolved_sdk_root=""
+    local engine_src_root="$root"
+    if [[ -e "$proj/myaku.toolchain.json" || -L "$proj/myaku.toolchain.json" ]]; then
+        local blood_ver_out
+        blood_ver_out=$(env -u BLOOD_TOOLCHAIN_ACTIVE blood --version) || die "failed to query active blood --version"
+        resolved_sdk_root=$(python3 - "$proj" "$sdk_dir_arg" "$blood_ver_out" <<'PY'
+import hashlib, json, os, pathlib, re, sys
+
+proj = pathlib.Path(sys.argv[1])
+explicit_sdk = sys.argv[2]
+blood_ver_line = sys.argv[3].strip()
+pin_path = proj / "myaku.toolchain.json"
+if pin_path.is_symlink():
+    raise SystemExit(f"symlink_refused: {pin_path} is a symbolic link")
+if not pin_path.is_file():
+    raise SystemExit(f"invalid_manifest: {pin_path} is not a regular file")
+try:
+    pin = json.loads(pin_path.read_text(encoding="utf-8"))
+except Exception as exc:
+    raise SystemExit(f"invalid_manifest: {pin_path}: {exc}")
+if not isinstance(pin, dict) or pin.get("schema_version") != 1:
+    raise SystemExit(f"invalid_manifest: invalid myaku.toolchain.json schema_version")
+sdk_ver = pin.get("sdk_version", "")
+sdk_dig = pin.get("sdk_digest", "")
+comp_ver = pin.get("compiler_version", "")
+if not isinstance(sdk_ver, str) or not sdk_ver.strip() or not isinstance(sdk_dig, str) or not re.fullmatch(r"[0-9a-f]{64}", sdk_dig):
+    raise SystemExit(f"invalid_manifest: missing or invalid sdk_version/sdk_digest in {pin_path}")
+if not isinstance(comp_ver, str) or not comp_ver.strip():
+    raise SystemExit(f"invalid_manifest: missing compiler_version in {pin_path}")
+
+# Verify active compiler matches pin before staging.
+m_ver = re.match(r"^blood\s+([^\s]+)", blood_ver_line)
+if not m_ver:
+    raise SystemExit(f"process: unexpected blood --version output: {blood_ver_line}")
+actual_ver = m_ver.group(1)
+m_com = re.search(r"\(#([^,)]+)", blood_ver_line)
+actual_commit = m_com.group(1).strip() if m_com else "unknown"
+m_vin = re.search(r"vintage #([^)]+)", blood_ver_line)
+actual_vintage = m_vin.group(1).strip() if m_vin else "unknown"
+if actual_ver != comp_ver:
+    raise SystemExit(f"pin_mismatch: active compiler {actual_ver} != pinned {comp_ver}")
+if pin.get("compiler_commit") and actual_commit != pin["compiler_commit"]:
+    raise SystemExit(f"pin_mismatch: active compiler commit {actual_commit} != pinned {pin['compiler_commit']}")
+if pin.get("stdlib_vintage") and actual_vintage != pin["stdlib_vintage"]:
+    raise SystemExit(f"pin_mismatch: active stdlib vintage {actual_vintage} != pinned {pin['stdlib_vintage']}")
+
+def check_candidate(cand: pathlib.Path, fail_on_corrupt: bool = False) -> pathlib.Path | None:
+    if not os.path.lexists(cand):
+        return None
+    if cand.is_symlink():
+        if fail_on_corrupt:
+            raise SystemExit(f"symlink_refused: SDK dir is a symlink: {cand}")
+        return None
+    if not cand.is_dir():
+        return None
+    mp = cand / "sdk-manifest.json"
+    if mp.is_symlink() or not mp.is_file():
+        if fail_on_corrupt:
+            raise SystemExit(f"invalid_manifest: missing sdk-manifest.json in {cand}")
+        return None
+    try:
+        m = json.loads(mp.read_text(encoding="utf-8"))
+    except Exception as exc:
+        if fail_on_corrupt:
+            raise SystemExit(f"invalid_manifest: {mp}: {exc}")
+        return None
+    if m.get("engine_version") != sdk_ver or m.get("sdk_digest") != sdk_dig:
+        if fail_on_corrupt:
+            raise SystemExit(
+                f"pin_mismatch: SDK at {cand} ({m.get('engine_version')} {str(m.get('sdk_digest', ''))[:12]}) "
+                f"does not match pin ({sdk_ver} {sdk_dig[:12]})"
+            )
+        return None
+    if m.get("compiler_version") != actual_ver or m.get("compiler_commit") != actual_commit or m.get("stdlib_vintage") != actual_vintage:
+        raise SystemExit(f"pin_mismatch: active compiler ({actual_ver}, {actual_commit}, {actual_vintage}) disagrees with SDK manifest")
+    for fe in m.get("files", []):
+        fp = cand / fe["path"]
+        if fp.is_symlink() or not fp.is_file():
+            raise SystemExit(f"missing_file: {fe['path']} in {cand}")
+        raw = fp.read_bytes()
+        if len(raw) != fe["bytes"] or hashlib.sha256(raw).hexdigest() != fe["sha256"]:
+            raise SystemExit(f"digest_mismatch: {fe['path']} in {cand}")
+    return cand.resolve()
+
+if explicit_sdk:
+    hit = check_candidate(pathlib.Path(explicit_sdk), fail_on_corrupt=True)
+    assert hit is not None
+    print(hit)
+    sys.exit(0)
+
+stores = []
+for raw in (os.environ.get("MYAKU_HOME", ""), os.path.join(os.environ.get("HOME", ""), ".myaku")):
+    if raw and os.path.isdir(raw):
+        canon = pathlib.Path(os.path.realpath(raw))
+        if canon not in stores:
+            stores.append(canon)
+slot_name = f"{sdk_ver}-{sdk_dig[:12]}"
+for st in stores:
+    exact = st / "sdks" / slot_name
+    if os.path.lexists(exact):
+        hit = check_candidate(exact, fail_on_corrupt=True)
+        if hit is not None:
+            print(hit)
+            sys.exit(0)
+    sdks_dir = st / "sdks"
+    if sdks_dir.is_dir() and not sdks_dir.is_symlink():
+        for entry in sorted(sdks_dir.iterdir()):
+            if entry.name.startswith(".") or entry == exact:
+                continue
+            hit = check_candidate(entry, fail_on_corrupt=False)
+            if hit is not None:
+                print(hit)
+                sys.exit(0)
+    hit = check_candidate(st / "sdk", fail_on_corrupt=False)
+    if hit is not None:
+        print(hit)
+        sys.exit(0)
+
+env_sdk = os.environ.get("MYAKU_SDK_DIR", "")
+if env_sdk:
+    hit = check_candidate(pathlib.Path(env_sdk), fail_on_corrupt=False)
+    if hit is not None:
+        print(hit)
+        sys.exit(0)
+
+raise SystemExit(
+    f"pin_not_found: project pins SDK {sdk_ver} ({sdk_dig[:12]}) — pass --sdk DIR or install the matching SDK before packaging"
+)
+PY
+        ) || die "failed to resolve/verify pinned SDK for $proj"
+        engine_src_root="$resolved_sdk_root"
+        cp "$resolved_sdk_root/sdk.lock" "$ws/package.lock"
+        python3 "$root/tools/stage_shipping_ws.py" --sdk-root "$resolved_sdk_root" "$root" "$ws" "$stage_dir/package.blood" "$proj_pkg" "$proj"
+    else
+        cp "$root/package.lock" "$ws/package.lock"
+        # Copy only the transitive shipping pkg/ dependency closure into the isolated temporary workspace.
+        python3 "$root/tools/stage_shipping_ws.py" "$root" "$ws" "$stage_dir/package.blood" "$proj_pkg" "$proj"
+    fi
 
     local file
-    for file in "$root"/apps/player/*.blood; do
+    for file in "$engine_src_root"/apps/player/*.blood; do
         case "${file##*/}" in
             package.blood|*_tests.blood) continue ;;
             main.blood)

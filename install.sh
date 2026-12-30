@@ -48,8 +48,10 @@ TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/myaku-install.XXXXXX")
 cleanup() {
   rm -rf "$TMP_DIR"
   if [ -n "${STAGING:-}" ]; then rm -rf "$STAGING"; fi
+  if [ -n "${CUR_TMP:-}" ]; then rm -f "$CUR_TMP"; fi
 }
 STAGING=""
+CUR_TMP=""
 trap cleanup EXIT INT TERM
 
 if [ -n "${MYAKU_ARCHIVE_DIR:-}" ]; then
@@ -113,7 +115,7 @@ validate_sdk_slot_fields() {
   _ver=$(read_manifest_field "$_manifest" "engine_version")
   _dig=$(read_manifest_field "$_manifest" "sdk_digest")
   case "$_ver" in
-    ""|*[^0-9A-Za-z._+-]*|.*|*..*) die "invalid engine_version '$_ver' in $_manifest" ;;
+    ""|*[!0-9A-Za-z._+-]*|.*|*..*) die "invalid engine_version '$_ver' in $_manifest" ;;
   esac
   case "$_dig" in
     *[!0-9a-f]*) die "invalid sdk_digest in $_manifest" ;;
@@ -125,26 +127,40 @@ validate_sdk_slot_fields() {
 SDK_SLOT=""
 SDK_VER=""
 SDK_DIGEST=""
+LEGACY_SDK=0
 if [ -d "$STAGING/sdk" ]; then
   [ ! -L "$STAGING/sdk" ] || die "unexpected symlink in staged sdk"
-  set -- $(validate_sdk_slot_fields "$STAGING/sdk/sdk-manifest.json")
-  SDK_VER="$1"
-  SDK_DIGEST="$2"
-  SDK_PREFIX=$(printf '%s' "$SDK_DIGEST" | cut -c1-12)
-  SDK_SLOT="${SDK_VER}-${SDK_PREFIX}"
-  if [ -L "$INSTALL_DIR/sdks" ] || { [ -e "$INSTALL_DIR/sdks" ] && [ ! -d "$INSTALL_DIR/sdks" ]; }; then
-    die "refusing to use non-directory or symlink $INSTALL_DIR/sdks"
-  fi
-  if [ -L "$INSTALL_DIR/sdks/$SDK_SLOT" ]; then
-    die "existing immutable SDK slot $INSTALL_DIR/sdks/$SDK_SLOT is a symlink"
-  fi
-  if [ -e "$INSTALL_DIR/sdks/$SDK_SLOT" ]; then
-    [ -d "$INSTALL_DIR/sdks/$SDK_SLOT" ] || die "existing immutable SDK slot $INSTALL_DIR/sdks/$SDK_SLOT is not a directory"
-    set -- $(validate_sdk_slot_fields "$INSTALL_DIR/sdks/$SDK_SLOT/sdk-manifest.json")
-    [ "$1" = "$SDK_VER" ] && [ "$2" = "$SDK_DIGEST" ] || die "existing immutable SDK slot $INSTALL_DIR/sdks/$SDK_SLOT failed manifest verification; refusing to overwrite"
-  fi
-  if [ -L "$INSTALL_DIR/sdks/current.json" ]; then
-    die "existing $INSTALL_DIR/sdks/current.json is a symlink"
+  if [ -e "$STAGING/sdk/sdk-manifest.json" ] || [ -L "$STAGING/sdk/sdk-manifest.json" ]; then
+    sdk_fields=$(validate_sdk_slot_fields "$STAGING/sdk/sdk-manifest.json") || exit 1
+    set -- $sdk_fields
+    SDK_VER="$1"
+    SDK_DIGEST="$2"
+    SDK_PREFIX=$(printf '%s' "$SDK_DIGEST" | cut -c1-12)
+    SDK_SLOT="${SDK_VER}-${SDK_PREFIX}"
+    if [ -L "$INSTALL_DIR/sdks" ] || { [ -e "$INSTALL_DIR/sdks" ] && [ ! -d "$INSTALL_DIR/sdks" ]; }; then
+      die "refusing to use non-directory or symlink $INSTALL_DIR/sdks"
+    fi
+    if [ -L "$INSTALL_DIR/sdks/$SDK_SLOT" ]; then
+      die "existing immutable SDK slot $INSTALL_DIR/sdks/$SDK_SLOT is a symlink; remove it and retry"
+    fi
+    if [ -e "$INSTALL_DIR/sdks/$SDK_SLOT" ]; then
+      [ -d "$INSTALL_DIR/sdks/$SDK_SLOT" ] || die "existing immutable SDK slot $INSTALL_DIR/sdks/$SDK_SLOT is not a directory"
+      existing_fields=$(validate_sdk_slot_fields "$INSTALL_DIR/sdks/$SDK_SLOT/sdk-manifest.json") || exit 1
+      set -- $existing_fields
+      [ "$1" = "$SDK_VER" ] && [ "$2" = "$SDK_DIGEST" ] || die "existing immutable SDK slot $INSTALL_DIR/sdks/$SDK_SLOT failed manifest verification; refusing to overwrite (remove '$INSTALL_DIR/sdks/$SDK_SLOT' and retry)"
+      if [ -n "$(find "$INSTALL_DIR/sdks/$SDK_SLOT" -type l 2>/dev/null)" ]; then
+        die "existing immutable SDK slot $INSTALL_DIR/sdks/$SDK_SLOT contains a symlink; refusing to overwrite (remove '$INSTALL_DIR/sdks/$SDK_SLOT' and retry)"
+      fi
+      if ! diff -rq "$STAGING/sdk" "$INSTALL_DIR/sdks/$SDK_SLOT" >/dev/null 2>&1; then
+        die "existing immutable SDK slot $INSTALL_DIR/sdks/$SDK_SLOT failed full integrity check; refusing to overwrite (remove '$INSTALL_DIR/sdks/$SDK_SLOT' and retry)"
+      fi
+    fi
+    if [ -e "$INSTALL_DIR/sdks/current.json" ] || [ -L "$INSTALL_DIR/sdks/current.json" ]; then
+      real_file "$INSTALL_DIR/sdks/current.json" || die "existing $INSTALL_DIR/sdks/current.json is not a regular file"
+    fi
+  else
+    # Preserve pre-0.3.12 manifest-less sdk/ tarball install compatibility.
+    LEGACY_SDK=1
   fi
 fi
 
@@ -159,7 +175,10 @@ for sub in starter skills; do
     mv "$STAGING/$sub" "$INSTALL_DIR/$sub"
   fi
 done
-if [ -n "$SDK_SLOT" ]; then
+if [ "$LEGACY_SDK" -eq 1 ]; then
+  rm -rf "${INSTALL_DIR:?}/sdk"
+  mv "$STAGING/sdk" "$INSTALL_DIR/sdk"
+elif [ -n "$SDK_SLOT" ]; then
   mkdir -p "$INSTALL_DIR/sdks"
   if [ -d "$INSTALL_DIR/sdks/$SDK_SLOT" ]; then
     rm -rf "$STAGING/sdk"
@@ -176,6 +195,7 @@ if [ -n "$SDK_SLOT" ]; then
 }
 CURJSON
   mv -f "$CUR_TMP" "$INSTALL_DIR/sdks/current.json"
+  CUR_TMP=""
 fi
 for doc in LICENSE THIRD_PARTY_NOTICES.md README.txt; do
   if [ -f "$STAGING/$doc" ]; then

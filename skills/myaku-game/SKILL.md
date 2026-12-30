@@ -29,10 +29,14 @@ action indices when rebinding `actions.json`.
 - For a longer recording use `myaku play --headless` in the game directory.
   The agent operation accepts 3,600 ticks and the CLI accepts 36,000.
   `myaku play --capture NEW_DIR --stride 3` renders the winning route.
-  Installed projects pin an immutable SDK via `myaku.toolchain.json` (zero
-  copied `engine/pkg/`); run `myaku play --headless` or MCP `project.run`
-  to verify edits in an isolated stage (legacy vendored projects with
-  `engine/pkg/` still run via `blood run .` and `myaku play --headless`).
+  Installed projects pin an immutable SDK via `myaku.toolchain.json` and
+  `package.lock` (zero copied `engine/pkg/`); run `myaku play --headless`,
+  `myaku play --capture NEW_DIR --stride 3`, `myaku sdk run .`, or MCP
+  `project.run` to verify edits in an isolated stage. Run `myaku sdk fetch .`
+  once on a clean machine to opt in to caching locked `.Blood` deps, and
+  `myaku sdk pin . --sdk DIR` to update `myaku.toolchain.json` and
+  `package.lock` together (legacy vendored projects with `engine/pkg/` still
+  run via `blood run .` and `myaku play --headless`).
   The installed player runs compiled kit code and reads the game files.
 - Use `myaku.gameplay.loot_preview` for a bounded, seeded sample of a loot
   table. Use `myaku schema all` to regenerate the editor schemas.

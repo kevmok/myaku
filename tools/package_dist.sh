@@ -400,13 +400,52 @@ PYEOF
             test -s "$scratch/$kit.png"
         done
 
-        # Verify minimal 2d/3d templates emit pinned SDK projects without checkout paths.
+        # Verify minimal 2d/3d templates emit pinned SDK projects without checkout paths,
+        # carry pinned-specific AGENTS.md, and compile & run offline even with an empty BLOOD_PKG_CACHE.
+        cold_home="$scratch/cold-home"
+        cold_pkg_cache="$scratch/cold-pkg-cache"
+        mkdir -p "$cold_home" "$cold_pkg_cache"
         for tmpl in 2d 3d; do
             env -u MYAKU_SDK_DIR MYAKU_HOME="$test_home" "$cli" new "min_$tmpl" --template "$tmpl"
             test -f "min_$tmpl/myaku.toolchain.json"
             test -f "min_$tmpl/package.lock"
-            ! grep -Fq "../myaku" "min_$tmpl/package.blood"
+            if grep -Fq "../myaku" "min_$tmpl/package.blood"; then die "min_$tmpl/package.blood leaked ../myaku"; fi
+            grep -Fq "myaku sdk run" "min_$tmpl/AGENTS.md" || die "min_$tmpl/AGENTS.md missing pinned instructions"
+            env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
+                HOME="$cold_home" BLOOD_PKG_CACHE="$cold_pkg_cache" MYAKU_HOME="$test_home" \
+                "$cli" sdk run "min_$tmpl"
         done
+
+        # Opus M10: cold BLOOD_PKG_CACHE on a pinned kit fails closed offline with actionable `myaku sdk fetch` hint.
+        set +e
+        env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
+            HOME="$cold_home" BLOOD_PKG_CACHE="$cold_pkg_cache" MYAKU_HOME="$test_home" \
+            "$cli" play toy2d --headless --json > "$scratch/cold-cache-toy2d.log" 2>&1
+        cold_rc=$?
+        set -e
+        test "$cold_rc" -ne 0
+        grep -Fq "myaku sdk fetch" "$scratch/cold-cache-toy2d.log"
+
+        # Astra M6 / Opus M9: pinned kit --capture works via private non-shipping dev runner.
+        env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
+            MYAKU_HOME="$test_home" "$cli" play toy2d --capture "$scratch/toy2d-pinned-cap" --stride 30 > "$scratch/toy2d-pinned-cap.log"
+        grep -Fq "frames=" "$scratch/toy2d-pinned-cap.log"
+        test -n "$(find "$scratch/toy2d-pinned-cap" -name '*.png' | head -n 1)"
+
+        # Opus B1 / Astra M3: unpacked portable tarball (bin/, sdk/, starter/ — no install.sh!) with empty HOME.
+        portable_dir="$scratch/portable-unpack"
+        mkdir -p "$portable_dir"
+        tar -xzf "$tarball" -C "$portable_dir"
+        portable_cli="$portable_dir/myaku/bin/myaku"
+        env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u MYAKU_HOME -u BLOOD_DB \
+            HOME="$cold_home" "$portable_cli" new portable_toy --template toy2d --out "$scratch/games/portable_toy"
+        env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u MYAKU_HOME -u BLOOD_DB \
+            HOME="$cold_home" BLOOD_PKG_CACHE="${BLOOD_PKG_CACHE:-$HOME/.cache/blood/v1/pkgs}" \
+            "$portable_cli" play "$scratch/games/portable_toy" --headless --json > "$scratch/portable-toy.json"
+        cmp "$scratch/toy2d-cli.json" "$scratch/portable-toy.json"
+        (cd "$scratch/games/portable_toy" && env -u MYAKU_HOME -u MYAKU_SDK_DIR HOME="$cold_home" \
+            "$portable_cli" studio --hidden --auto-exit-frames 3 --screenshot-out "$scratch/portable-toy.png")
+        test -s "$scratch/portable-toy.png"
 
         # Wave 5 Final: two side-by-side immutable SDKs (0.3.11-prev + current), older pin outranks newer default,
         # relocation to path with spaces + non-ASCII, offline rebuild twice from fresh stages, preserved v1 vendored project,
@@ -435,7 +474,7 @@ PYEOF
         env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
             MYAKU_HOME="$test_home" "$cli" play "$reloc_proj" --headless --json > "$scratch/reloc-run2.json"
         cmp "$scratch/reloc-run1.json" "$scratch/reloc-run2.json"
-        # Causal 1: corrupt 1 byte in older SDK -> fail closed (zero fallback to newer current.json).
+        # Causal 1: corrupt 1 byte in older SDK -> fail closed with digest_mismatch (zero fallback to newer current.json).
         cp "$prev_sdk_slot/pkg/core/ids.blood" "$scratch/core-ids.orig"
         printf 'X' >> "$prev_sdk_slot/pkg/core/ids.blood"
         set +e
@@ -443,16 +482,26 @@ PYEOF
         corrupt_rc=$?
         set -e
         test "$corrupt_rc" -ne 0
+        grep -Fq "digest_mismatch" "$scratch/corrupt-sdk.log"
         mv "$scratch/core-ids.orig" "$prev_sdk_slot/pkg/core/ids.blood"
-        # Causal 2: remove THIRD_PARTY_NOTICES.md -> fail closed.
+        # Causal 2: remove THIRD_PARTY_NOTICES.md -> fail closed with missing_notice.
         mv "$prev_sdk_slot/THIRD_PARTY_NOTICES.md" "$scratch/notices.orig"
         set +e
         MYAKU_HOME="$test_home" "$cli" play "$reloc_proj" --headless --json > "$scratch/missing-notice.log" 2>&1
         notice_rc=$?
         set -e
         test "$notice_rc" -ne 0
+        grep -Fq "missing_notice" "$scratch/missing-notice.log"
         mv "$scratch/notices.orig" "$prev_sdk_slot/THIRD_PARTY_NOTICES.md"
-        # Causal 3: switch pin to current version -> succeeds while prior SDK remains untouched.
+        # Opus M5: package_release.sh --project refuses a pinned project when its pinned SDK is absent.
+        set +e
+        env -u MYAKU_HOME -u MYAKU_SDK_DIR HOME="$cold_home" \
+            bash "$root/tools/package_release.sh" --project "$reloc_proj" --out "$scratch/pkg-pin-fail" > "$scratch/pkg-pin-fail.log" 2>&1
+        pkg_pin_fail_rc=$?
+        set -e
+        test "$pkg_pin_fail_rc" -ne 0
+        grep -Fq "pin_not_found" "$scratch/pkg-pin-fail.log"
+        # Causal 3: switch pin to current version via `myaku sdk pin` -> succeeds while prior SDK remains untouched.
         python3 - "$prev_sdk_slot" "$scratch/prev-before.sha" <<'PYEOF'
 import hashlib, pathlib, sys
 root = pathlib.Path(sys.argv[1])
@@ -462,7 +511,7 @@ for p in sorted(root.rglob("*")):
         rows.append(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(root).as_posix()}")
 pathlib.Path(sys.argv[2]).write_text("\n".join(rows) + "\n")
 PYEOF
-        cp "$scratch/games/toy2d/myaku.toolchain.json" "$reloc_proj/myaku.toolchain.json"
+        MYAKU_HOME="$test_home" "$cli" sdk pin "$reloc_proj" --sdk "$installed_sdk_dir"
         env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
             MYAKU_HOME="$test_home" "$cli" play "$reloc_proj" --headless --json > "$scratch/switched-run.json"
         cmp "$scratch/reloc-run1.json" "$scratch/switched-run.json"
@@ -500,9 +549,9 @@ a, b = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
 assert a["state_hash"] == b["state_hash"] and b["passed"] is True and b["checkpoint_matched"] is True, (a, b)
 PYEOF
 
-        # Checkout compiled live play (2D + 3D) with the verified compiler must present >= 1 frame.
+        # Checkout compiled live play (2D + 3D) with the verified pinned SDK must present >= 1 frame.
         for kit in toy2d cozy3d; do
-            (cd "$root" && "$myaku_bin" play "$scratch/games/$kit" --frames 3) > "$scratch/$kit-checkout-live.log" 2>&1
+            (cd "$root" && MYAKU_HOME="$test_home" "$myaku_bin" play "$scratch/games/$kit" --frames 3) > "$scratch/$kit-checkout-live.log" 2>&1
             grep -Eq '^myaku-player: presented=[1-3] \(frames=3\); exiting cleanly$' "$scratch/$kit-checkout-live.log"
         done
         # Installed CLI compiler-free prebuilt play (valid prebuilt kit without compiled entry, blood absent from PATH).
