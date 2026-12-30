@@ -42,9 +42,9 @@ expected_version=$(sed -n 's/^pub const ENGINE_VERSION: str = "\([^"]*\)".*/\1/p
 [[ -n "$expected_version" ]] || die "cannot read ENGINE_VERSION from pkg/core/manifest.blood"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/myaku-release.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
-sdl=libSDL3.0.dylib
-link="@executable_path/$sdl"
-lab="$scratch/myaku-lab"
+source "$root/tools/sdl3_macos.sh"
+use_pinned_sdl
+lab="$scratch/myaku"
 
 shopt -s nullglob dotglob
 check_contents() {
@@ -60,33 +60,6 @@ check_contents() {
     done
 }
 
-bundle_sdl_and_sign() {
-    local bin=$1
-    local dst_dir=$2
-    local symbols_bin=${3:-}
-    local original
-    original=$(otool -L "$bin" | awk '/\/libSDL3[.]0[.]dylib / {print $1}')
-    [[ "$original" == /* && -f "$original" ]] || die "cannot locate linked SDL3 ($original)"
-    cp "$original" "$scratch/$sdl"
-    chmod u+w "$scratch/$sdl"
-    install_name_tool -id "$link" "$scratch/$sdl"
-    mv -f "$scratch/$sdl" "$dst_dir/$sdl"
-    install_name_tool -change "$original" "$link" "$bin"
-    if [[ -n "$symbols_bin" ]]; then
-        local sym_orig
-        sym_orig=$(otool -L "$symbols_bin" | awk '/\/libSDL3[.]0[.]dylib / {print $1}')
-        [[ "$sym_orig" == /* ]] || die "cannot locate linked SDL3 in symbols twin ($sym_orig)"
-        install_name_tool -change "$sym_orig" "$link" "$symbols_bin"
-        codesign --force --sign - "$symbols_bin"
-        codesign --verify --strict "$symbols_bin"
-    fi
-    local binary
-    for binary in "$dst_dir/$sdl" "$bin"; do
-        codesign --force --sign - "$binary"
-        codesign --verify --strict "$binary"
-    done
-}
-
 verify_shipping_binary() {
     local bin=$1
     local symbols_bin=$2
@@ -96,9 +69,6 @@ verify_shipping_binary() {
     local why_db=${6:-}
     local dep
 
-    otool -L "$bin" | tail -n +2 > "$scratch/links"
-    grep -Fq "$link " "$scratch/links" || die "missing bundled SDL3 link"
-    if grep -E '/opt/homebrew|/usr/local' "$scratch/links"; then die "nonportable dependency"; fi
     strings "$bin" > "$scratch/strings"
     if grep -E 'ObjectIdFragUniform|ObjectId3DFragUniform|capture_scene_rgba|capture_object_id_rgba|capture_frame_rgba|capture_visibility_|capture_vfx_overdraw|read_object_ids|run_object_id_readback|init_with_diagnostics|record_picking_draws|record_object_id_draws|terrain_id_draws|cook_clip|register_cooked_|cook_impacts|attach_cooked_footsteps|bloodshot_export|TearHost|SandboxInspector|Showcase10|feature_clips_10|sizzle_audio|smoke_10|ArcaneLibrary|showcase/media' "$scratch/strings"; then
         die "lab diagnostics in shipping executable"
@@ -114,9 +84,6 @@ verify_shipping_binary() {
     fi
     if grep -E 'myaku\.plugin\.abi@|myaku\.ext\.|__myaku_extensions' "$scratch/strings"; then
         die "local plugin host in shipping executable"
-    fi
-    if awk '{print $1}' "$scratch/links" | grep -Fvx -e "$link" -e /usr/lib/libSystem.B.dylib; then
-        die "unexpected linked library in shipping executable"
     fi
     nm "$symbols_bin" > "$scratch/symbols"
     grep -Eq "$expected_entry_re" "$scratch/symbols" ||
@@ -650,10 +617,12 @@ namespace player
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let base = provide { platform.Native } { platform.base_path() }
-    let inputs = load_shipping_project_inputs(std.os.args(), base, ${content_paths_expr}) catch {
-        ShippingStartError { detail, exit_code } => {
-            std.sys.Stdio.eprintln("${bin_name}: \$detail")
-            return exit_code
+    let inputs = provide { platform.Native } {
+        load_shipping_project_inputs(std.os.args(), base, ${content_paths_expr}) catch {
+            ShippingStartError { detail, exit_code } => {
+                std.sys.Stdio.eprintln("${bin_name}: \$detail")
+                return exit_code
+            }
         }
     }
     if inputs.exit_now {
@@ -678,10 +647,12 @@ namespace player
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let base = provide { platform.Native } { platform.base_path() }
-    let inputs = load_shipping_project_inputs(std.os.args(), base, ${content_paths_expr}) catch {
-        ShippingStartError { detail, exit_code } => {
-            std.sys.Stdio.eprintln("${bin_name}: \$detail")
-            return exit_code
+    let inputs = provide { platform.Native } {
+        load_shipping_project_inputs(std.os.args(), base, ${content_paths_expr}) catch {
+            ShippingStartError { detail, exit_code } => {
+                std.sys.Stdio.eprintln("${bin_name}: \$detail")
+                return exit_code
+            }
         }
     }
     if inputs.exit_now {
@@ -700,10 +671,12 @@ namespace player
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let base = provide { platform.Native } { platform.base_path() }
-    let inputs = load_shipping_project_inputs(std.os.args(), base, ${content_paths_expr}) catch {
-        ShippingStartError { detail, exit_code } => {
-            std.sys.Stdio.eprintln("${bin_name}: \$detail")
-            return exit_code
+    let inputs = provide { platform.Native } {
+        load_shipping_project_inputs(std.os.args(), base, ${content_paths_expr}) catch {
+            ShippingStartError { detail, exit_code } => {
+                std.sys.Stdio.eprintln("${bin_name}: \$detail")
+                return exit_code
+            }
         }
     }
     if inputs.exit_now {
@@ -728,10 +701,12 @@ namespace player
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let base = provide { platform.Native } { platform.base_path() }
-    let inputs = load_shipping_project_inputs(std.os.args(), base, ${content_paths_expr}) catch {
-        ShippingStartError { detail, exit_code } => {
-            std.sys.Stdio.eprintln("${bin_name}: \$detail")
-            return exit_code
+    let inputs = provide { platform.Native } {
+        load_shipping_project_inputs(std.os.args(), base, ${content_paths_expr}) catch {
+            ShippingStartError { detail, exit_code } => {
+                std.sys.Stdio.eprintln("${bin_name}: \$detail")
+                return exit_code
+            }
         }
     }
     if inputs.exit_now {
@@ -758,7 +733,7 @@ EOF
     (cd "$pack_root" && "$lab_bin" asset pack "$pak" "${pack_paths[@]}")
     "$lab_bin" asset verify "$pak"
 
-    bundle_sdl_and_sign "$bin" "$dst" "$symbols_bin"
+    bundle_sdl_and_sign "$bin" "$symbols_bin"
     verify_shipping_binary \
         "$bin" \
         "$symbols_bin" \
@@ -812,11 +787,12 @@ if $verify; then
 fi
 if [[ -n "$lab_bin_arg" ]]; then
     [[ -x "$lab_bin_arg" ]] || die "--lab-bin is not executable: $lab_bin_arg"
-    lab="$lab_bin_arg"
+    cp "$lab_bin_arg" "$lab"
 else
     blood build --frozen --dev apps/lab -o "$lab"
 fi
 
+bundle_sdl_and_sign "$lab"
 if [[ -n "$project_dir" ]]; then
     package_custom_project "$project_dir" "$out" "$lab" true
     exit 0
@@ -840,7 +816,7 @@ blood build --frozen --release --symbols apps/player -o "$player_symbols"
 # and reject showcase/ entries in that list before signing.
 "$lab" asset verify "$pak" --shipping
 
-bundle_sdl_and_sign "$player" "$out" "$player_symbols"
+bundle_sdl_and_sign "$player" "$player_symbols"
 verify_shipping_binary "$player" "$player_symbols" '_blood[$]player_player\.main[$]' '' "$root"
 if $verify; then
     "$audit_bin" --baseline-report || die "shipping_audit --baseline-report failed"
@@ -864,6 +840,8 @@ for file in myaku-player "$sdl" assets.mpak README.txt; do
     [[ -s "$out/$file" ]] || die "missing $file"
 done
 if $verify; then
+    blood build --frozen --dev apps/studio -o "$scratch/myaku-studio"
+    bundle_sdl_and_sign "$scratch/myaku-studio"
     player_ver=$("$player" --version)
     [[ "$player_ver" == "myaku-player $expected_version" ]] || die "expected 'myaku-player $expected_version', got '$player_ver'"
     verify_scene() {

@@ -49,8 +49,8 @@ cd "$root"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/myaku-dist.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
-sdl="libSDL3.0.dylib"
-link="@executable_path/$sdl"
+source "$root/tools/sdl3_macos.sh"
+use_pinned_sdl
 
 echo "Building portable release myaku (apps/lab) and myaku-studio (apps/studio)..."
 mkdir -p "$scratch/bin"
@@ -61,26 +61,7 @@ blood build --frozen --release apps/lab -o "$myaku_bin"
 blood build --frozen --release apps/studio -o "$studio_bin"
 blood build --frozen --release apps/player -o "$kit_player"
 
-original=$(otool -L "$myaku_bin" | awk '/\/libSDL3[.]0[.]dylib / {print $1}')
-[[ "$original" == /* && -f "$original" ]] || die "cannot locate linked SDL3 ($original)"
-cp "$original" "$scratch/bin/$sdl"
-chmod u+w "$scratch/bin/$sdl"
-install_name_tool -id "$link" "$scratch/bin/$sdl"
-for binary in "$myaku_bin" "$studio_bin" "$kit_player"; do
-    install_name_tool -change "$original" "$link" "$binary"
-done
-for binary in "$scratch/bin/$sdl" "$myaku_bin" "$studio_bin" "$kit_player"; do
-    codesign --force --sign - "$binary"
-    codesign --verify --strict "$binary"
-done
-
-for binary in "$myaku_bin" "$studio_bin" "$kit_player"; do
-    otool -L "$binary" | tail -n +2 > "$scratch/links"
-    grep -Fq "$link " "$scratch/links" || die "missing bundled SDL3 link in $binary"
-    if grep -E '/opt/homebrew|/usr/local' "$scratch/links"; then
-        die "nonportable Homebrew/usr-local dependency in $binary"
-    fi
-done
+bundle_sdl_and_sign "$myaku_bin" "$studio_bin" "$kit_player"
 
 ver_out=$("$myaku_bin" --version)
 [[ "$ver_out" == "myaku $version" ]] || die "expected 'myaku $version', got '$ver_out'"

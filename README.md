@@ -258,14 +258,20 @@ Prebuilt macOS arm64 users do **not** need Blood unless they want to compile cus
 ### Prerequisites
 
 - [**Blood `0.0.26`**](https://github.com/anomalyco/blood/releases) (`blood --version`)
-- **SDL3** (`brew install sdl3` on macOS)
+- **SDL 3.4.22** from the verified release archive below (Linux builds also need CMake and Ninja)
 - **Clang 16+** (Xcode Command Line Tools on macOS)
+
+On macOS, checkout binaries load the verified library from the cache. Set `MYAKU_SDL3_CACHE` to an external directory before setup to override its location. The packaging scripts copy the library beside each executable and remove the cache path from its load commands. Use `--backend-version` on the CLI, Studio, or a player to check the loaded version.
 
 ### Build, Test &amp; Verify
 
 ```sh
 git clone https://github.com/kevmok/myaku.git
 cd myaku
+
+# Run once per shell. The helper verifies the archive in ~/.cache/myaku.
+native_env=$(tools/sdl3_pin.sh --env) && eval "$native_env"
+blood run --frozen apps/player -- --backend-version  # 3004022
 
 # Type-check and lint (0 errors, 0 lint findings)
 blood check && blood lint
