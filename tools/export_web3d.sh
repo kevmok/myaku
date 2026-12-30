@@ -5,7 +5,8 @@
 #   myaku-web3d-player.mjs  the embeddable ES module
 #   index.html              the three 3D games, or one scene with --scene
 set -euo pipefail
-export PATH="/opt/homebrew/opt/lld/bin:$HOME/.blood/bin:$PATH"
+command -v blood >/dev/null 2>&1 || export PATH="$PATH:$HOME/.blood/bin"
+command -v wasm-ld >/dev/null 2>&1 || export PATH="$PATH:/opt/homebrew/opt/lld/bin"
 export LC_ALL=C
 
 usage() {
@@ -57,7 +58,7 @@ js=$(command -v bun || command -v node || true)
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/myaku-web3d.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
-blood build web3d --target wasm32-unknown-unknown --emit cdylib --release -o "$scratch/myaku_web3d.wasm"
+blood build --frozen web3d --target wasm32-unknown-unknown --emit cdylib --release -o "$scratch/myaku_web3d.wasm"
 cp apps/web3d/runtime/myaku-web3d-player.mjs "$scratch/"
 
 config='{ "scene": null, "title": "Myaku 3D" }'

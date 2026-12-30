@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export PATH="$HOME/.blood/bin:$PATH"
+command -v blood >/dev/null 2>&1 || export PATH="$PATH:$HOME/.blood/bin"
 export LC_ALL=C
 
-usage() { echo "usage: tools/package_release.sh [--project DIR] [--out DIR] [--verify]"; }
+usage() { echo "usage: tools/package_release.sh [--project DIR] [--out DIR] [--lab-bin PATH] [--verify]"; }
 die() { echo "package_release: $*" >&2; exit 1; }
 out=
 project_dir=
+lab_bin_arg=
 verify=false
 while (($#)); do
     case "$1" in
@@ -18,6 +19,10 @@ while (($#)); do
             [[ -z "$project_dir" && -n "${2:-}" && "$2" != -* ]] || { usage >&2; exit 2; }
             project_dir=$2
             shift 2 ;;
+        --lab-bin)
+            [[ -z "$lab_bin_arg" && -n "${2:-}" && "$2" != -* ]] || { usage >&2; exit 2; }
+            lab_bin_arg=$2
+            shift 2 ;;
         --verify)
             if $verify; then usage >&2; exit 2; fi
             verify=true
@@ -28,6 +33,8 @@ while (($#)); do
 done
 
 root=$(cd "$(dirname "$0")/.." && pwd -P)
+expected_version=$(sed -n 's/^pub const ENGINE_VERSION: str = "\([^"]*\)".*/\1/p' "$root/pkg/core/manifest.blood")
+[[ -n "$expected_version" ]] || die "cannot read ENGINE_VERSION from pkg/core/manifest.blood"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/myaku-release.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 sdl=libSDL3.0.dylib
@@ -115,10 +122,14 @@ verify_shipping_binary() {
         die "Studio or Blood UI symbols in shipping executable"
     fi
     # Catches a dependency even when dead code removal hides its symbols.
-    (cd "$why_cwd" && blood pkg why ui.authority) > "$scratch/why" 2>&1 || die "dependency query failed"
+    local why_db=""
+    if [[ "$why_cwd" != "$root" ]]; then
+        why_db=$(mktemp -d "$scratch/why-db.XXXXXX")/db
+    fi
+    (cd "$why_cwd" && ${why_db:+BLOOD_DB="$why_db"} blood pkg why ui.authority) > "$scratch/why" 2>&1 || die "dependency query failed"
     grep -Eq '^ *player -> gameui -> ui\.authority$' "$scratch/why" || die "dependency gate would be vacuous"
     for dep in lab lab_app observe plugin myaku_mcp codemode mcp lua jsonrpc http studio studio_app studio_bloodui studio_sdl_gameui baku ui ui.app; do
-        (cd "$why_cwd" && blood pkg why "$dep") > "$scratch/why" 2>&1 || true
+        (cd "$why_cwd" && ${why_db:+BLOOD_DB="$why_db"} blood pkg why "$dep") > "$scratch/why" 2>&1 || true
         if grep -E '^ *player -> ' "$scratch/why"; then die "player depends on $dep"; fi
     done
 }
@@ -542,7 +553,7 @@ filtered_blocks = [blocks[n][0] for n in sorted(needed_blood) if n in blocks]
 
 shipping_members.sort()
 all_members = ["project_pkg", "host_pkg"] + shipping_members
-(ws / "workspace.blood").write_text(f'Workspace {{ toolchain: "0.0.25", members: {json.dumps(all_members)} }}\n')
+(ws / "workspace.blood").write_text(f'Workspace {{ toolchain: "0.0.26", members: {json.dumps(all_members)} }}\n')
 PY
 
     local file
@@ -583,8 +594,10 @@ EOF
     local bin="$dst/$bin_name"
     local symbols_bin="$scratch/${bin_name}-symbols"
     local pak="$dst/assets.mpak"
-    (cd "$ws" && blood build --frozen --release host_pkg -o "$bin")
-    (cd "$ws" && blood build --frozen --release --symbols host_pkg -o "$symbols_bin")
+    local ws_db
+    ws_db=$(mktemp -d "$scratch/ws-db.XXXXXX")/db
+    (cd "$ws" && BLOOD_DB="$ws_db" blood pkg fetch && BLOOD_DB="$ws_db" blood build --frozen --release host_pkg -o "$bin")
+    (cd "$ws" && BLOOD_DB="$ws_db" blood build --frozen --release --symbols host_pkg -o "$symbols_bin")
 
     # Pack validated project assets from the symlink-free staging root (plus assets_rel itself).
     (cd "$pack_root" && "$lab_bin" asset pack "$pak" "${pack_paths[@]}")
@@ -629,7 +642,12 @@ PY
 }
 
 cd "$root"
-blood build --dev apps/lab -o "$lab"
+if [[ -n "$lab_bin_arg" ]]; then
+    [[ -x "$lab_bin_arg" ]] || die "--lab-bin is not executable: $lab_bin_arg"
+    lab="$lab_bin_arg"
+else
+    blood build --frozen --dev apps/lab -o "$lab"
+fi
 
 if [[ -n "$project_dir" ]]; then
     package_custom_project "$project_dir" "$out" "$lab" true
@@ -646,9 +664,9 @@ check_contents "$out" myaku-player
 player="$out/myaku-player"
 pak="$out/assets.mpak"
 
-blood build --release apps/player -o "$player"
+blood build --frozen --release apps/player -o "$player"
 player_symbols="$scratch/myaku-player-symbols"
-blood build --release --symbols apps/player -o "$player_symbols"
+blood build --frozen --release --symbols apps/player -o "$player_symbols"
 "$lab" asset pack "$pak"
 # MPAK stores path hashes. Check the actual table against the shipping paths
 # and reject showcase/ entries in that list before signing.
@@ -674,7 +692,7 @@ for file in myaku-player "$sdl" assets.mpak README.txt; do
 done
 if $verify; then
     player_ver=$("$player" --version)
-    [[ "$player_ver" == "myaku-player 0.3.3" ]] || die "expected 'myaku-player 0.3.3', got '$player_ver'"
+    [[ "$player_ver" == "myaku-player $expected_version" ]] || die "expected 'myaku-player $expected_version', got '$player_ver'"
     verify_scene() {
         local empty
         empty=$(mktemp -d "$scratch/empty.XXXXXX")
@@ -711,8 +729,9 @@ MCP
     # and run strictly from .mpak in an empty directory proving modified gameplay ships.
     custom_proj="$scratch/custom-game"
     custom_out="$scratch/custom-out"
+    custom_db="$scratch/custom-game-db"
     "$lab" new custom-game --template toy2d --out "$custom_proj" --engine-path "$root"
-    (cd "$custom_proj" && blood build --frozen . -o "$scratch/custom-baseline")
+    (cd "$custom_proj" && BLOOD_DB="$custom_db" blood pkg fetch && BLOOD_DB="$custom_db" blood build --frozen . -o "$scratch/custom-baseline")
     (cd "$custom_proj" && "$scratch/custom-baseline" --scenario play --json) > "$scratch/custom-baseline.json"
     python3 - "$custom_proj/src/main.blood" <<'PY'
 import pathlib, sys
@@ -727,7 +746,7 @@ new = (
 assert src.count(old) == 1, "expected unique apply_custom_rules hook in src/main.blood"
 p.write_text(src.replace(old, new, 1))
 PY
-    (cd "$custom_proj" && blood build --frozen . -o "$scratch/custom-modified")
+    (cd "$custom_proj" && BLOOD_DB="$custom_db" blood build --frozen . -o "$scratch/custom-modified")
     (cd "$custom_proj" && "$scratch/custom-modified" --scenario play --json) > "$scratch/custom-modified.json"
     package_custom_project "$custom_proj" "$custom_out" "$lab" false
     custom_empty=$(mktemp -d "$scratch/custom-empty.XXXXXX")

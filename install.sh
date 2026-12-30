@@ -1,17 +1,17 @@
 #!/bin/sh
 # Myaku (脈) installer for macOS Apple Silicon.
 # Usage:
-#   curl -fsSL https://github.com/kevmok/myaku/releases/download/v0.3.3/install.sh | sh
+#   curl -fsSL https://github.com/kevmok/myaku/releases/download/v0.3.4/install.sh | sh
 #
 # Environment overrides:
 #   MYAKU_HOME        Install directory (default: $HOME/.myaku)
-#   MYAKU_VERSION     Release tag to install, e.g. v0.3.3 (default: v0.3.3)
+#   MYAKU_VERSION     Release tag to install, e.g. v0.3.4 (default: v0.3.4)
 #   MYAKU_ARCHIVE_DIR Local directory holding release tarballs + SHA256SUMS.txt (for offline tests)
 #   MYAKU_NO_PATH     Set to 1 to skip global symlinks and shell rc edits
 set -eu
 
 REPO="kevmok/myaku"
-VERSION="${MYAKU_VERSION:-v0.3.3}"
+VERSION="${MYAKU_VERSION:-v0.3.4}"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'myaku install: %s\n' "$*" >&2; exit 1; }
@@ -148,7 +148,8 @@ say "  Claude Code:  claude mcp add myaku -- \"$INSTALL_DIR/bin/myaku\" mcp --al
 say "  Codex:        codex mcp add myaku -- \"$INSTALL_DIR/bin/myaku\" mcp --allow-writes"
 say "  Cursor:       \"$INSTALL_DIR/bin/myaku\" mcp --print-client-config cursor --allow-writes"
 say "  VS Code:      \"$INSTALL_DIR/bin/myaku\" mcp --print-client-config vscode --allow-writes"
-say "  Starter game: myaku new lantern --template topdown2d && myaku play lantern"
+say "  Starter game: myaku new lantern --template topdown2d && myaku play lantern --headless"
+say "                (compiled live play outside a checkout returns installed_host_unavailable until v0.3.13)"
 say "  Live window:  \"$INSTALL_DIR/bin/myaku\" dev \"$INSTALL_DIR/starter\" --mcp-http --allow-writes"
 if [ -x "$INSTALL_DIR/bin/myaku-studio" ]; then
   say "  Myaku Studio: myaku studio"

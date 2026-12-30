@@ -5,13 +5,17 @@
 #   3. install.sh                        (SHA-256 verified macOS one-line installer)
 #   4. SHA256SUMS.txt                    (Checksums for release archives)
 set -euo pipefail
-export PATH="$HOME/.blood/bin:$PATH"
+command -v blood >/dev/null 2>&1 || export PATH="$PATH:$HOME/.blood/bin"
 export LC_ALL=C
 
-usage() { echo "usage: tools/package_dist.sh [--version 0.3.3] [--out DIR] [--verify]"; }
+usage() { echo "usage: tools/package_dist.sh [--version X.Y.Z] [--out DIR] [--verify]"; }
 die() { echo "package_dist: $*" >&2; exit 1; }
 
-version="0.3.3"
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+manifest_version=$(sed -n 's/^pub const ENGINE_VERSION: str = "\([^"]*\)".*/\1/p' "$root/pkg/core/manifest.blood")
+[[ -n "$manifest_version" ]] || die "cannot read ENGINE_VERSION from pkg/core/manifest.blood"
+
+version="$manifest_version"
 out=""
 verify=false
 while (($#)); do
@@ -31,8 +35,8 @@ while (($#)); do
         *) usage >&2; exit 2 ;;
     esac
 done
+[[ "$version" == "$manifest_version" ]] || die "--version '$version' disagrees with pkg/core/manifest.blood ENGINE_VERSION '$manifest_version'"
 
-root=$(cd "$(dirname "$0")/.." && pwd -P)
 out=${out:-"$root/dist/release-v$version"}
 mkdir -p "$out"
 out=$(cd "$out" && pwd -P)
@@ -53,9 +57,9 @@ mkdir -p "$scratch/bin"
 myaku_bin="$scratch/bin/myaku"
 studio_bin="$scratch/bin/myaku-studio"
 kit_player="$scratch/bin/myaku-player"
-blood build --release apps/lab -o "$myaku_bin"
-blood build --release apps/studio -o "$studio_bin"
-blood build --release apps/player -o "$kit_player"
+blood build --frozen --release apps/lab -o "$myaku_bin"
+blood build --frozen --release apps/studio -o "$studio_bin"
+blood build --frozen --release apps/player -o "$kit_player"
 
 original=$(otool -L "$myaku_bin" | awk '/\/libSDL3[.]0[.]dylib / {print $1}')
 [[ "$original" == /* && -f "$original" ]] || die "cannot locate linked SDL3 ($original)"
@@ -188,8 +192,8 @@ Keep the sdk directory next to bin to create playable projects.
 Quickstart:
   ./bin/myaku doctor
   ./bin/myaku new lantern --template topdown2d
-  ./bin/myaku play lantern
   ./bin/myaku play lantern --headless
+  ./bin/myaku play lantern --headless --json
   (cd lantern && ../bin/myaku studio)
   (cd starter && ../bin/myaku worlds crossing --style anime-cel)
   ./bin/myaku --version
@@ -198,6 +202,10 @@ Quickstart:
   ./bin/myaku-studio --scene ./starter/scenes/cozy_iso3d.json
   ./bin/myaku-studio --mode workbench --model ./starter/assets/models/hero_explorer.glb
   ./bin/myaku mcp --print-client-config claude --allow-writes
+
+Note: Installed compiled live play (`myaku play <dir>` without `--headless`) outside
+a Myaku source checkout returns `installed_host_unavailable` until v0.3.13. Use
+`myaku play <dir> --headless` or run `blood run .` inside the generated project.
 
 Full guide: https://github.com/kevmok/myaku
 README
@@ -291,8 +299,26 @@ rm -f "$out/$mcpb_name"
 # Artifact 3 & 4: install.sh + SHA256SUMS.txt
 # ---------------------------------------------------------------------------
 # The downloadable installer must default to its own release, including when
-# testing an unpublished build. Leave the checkout's public download pin alone.
-sed -E "s/v[0-9]+\\.[0-9]+\\.[0-9]+/v$version/g" "$root/install.sh" > "$out/install.sh"
+# testing an unpublished build. Replace only the exact release version fields.
+python3 - "$root/install.sh" "$out/install.sh" "$version" <<'PYEOF'
+import pathlib, re, sys
+src, dst, ver = sys.argv[1:]
+lines = pathlib.Path(src).read_text().splitlines(keepends=True)
+out_lines = []
+replaced_default = 0
+for line in lines:
+    if line.startswith('VERSION="${MYAKU_VERSION:-v'):
+        out_lines.append(f'VERSION="${{MYAKU_VERSION:-v{ver}}}"\n')
+        replaced_default += 1
+    elif line.startswith("#   curl -fsSL https://github.com/kevmok/myaku/releases/download/v"):
+        out_lines.append(f"#   curl -fsSL https://github.com/kevmok/myaku/releases/download/v{ver}/install.sh | sh\n")
+    elif line.startswith("#   MYAKU_VERSION     Release tag to install,"):
+        out_lines.append(f"#   MYAKU_VERSION     Release tag to install, e.g. v{ver} (default: v{ver})\n")
+    else:
+        out_lines.append(line)
+assert replaced_default == 1, f"expected 1 VERSION default in install.sh, replaced {replaced_default}"
+pathlib.Path(dst).write_text("".join(out_lines))
+PYEOF
 chmod +x "$out/install.sh"
 (
     cd "$out"
@@ -321,14 +347,42 @@ if $verify; then
         "$cli" metrics audit
         for kit in toy2d arcade2d topdown2d platformer2d cozy3d sandbox3d character3d; do
             "$cli" new "$kit" --template "$kit"
-            "$cli" play "$kit" --headless | tee "$scratch/$kit-headless.log"
-            (cd "$kit" && blood run game) | tee "$scratch/$kit-source.log"
-            hash=$(sed -n 's/.*state_hash=\([0-9][0-9]*\)$/\1/p' "$scratch/$kit-headless.log")
-            [[ -n "$hash" ]] || die "no replay hash for $kit"
-            grep -q " hash=$hash$" "$scratch/$kit-source.log" || die "$kit source and installed replay differ"
-            "$cli" play "$kit" --frames 2
+            (
+                cd "$kit"
+                export BLOOD_DB="$scratch/db-$kit"
+                blood pkg fetch
+                blood check --frozen
+                blood lint --frozen
+                blood build --frozen . -o "$scratch/$kit.exe"
+                "$scratch/$kit.exe" --scenario play --json > "$scratch/$kit-source.json"
+            )
+            "$cli" play "$kit" --headless --json > "$scratch/$kit-cli.json"
+            "$cli" play "$kit" --headless > "$scratch/$kit-headless.log"
+            python3 - "$kit" "$scratch/$kit-cli.json" "$scratch/$kit-source.json" "$scratch/$kit-headless.log" <<'PYEOF'
+import json, sys
+kit, cli_path, src_path, human_path = sys.argv[1:]
+cli = json.load(open(cli_path))
+src = json.load(open(src_path))
+for field in ("project_name", "dimension", "scenario", "passed", "ticks", "state_hash", "events_count", "event_names", "checkpoint_tick", "checkpoint_matched"):
+    assert cli[field] == src[field], f"{kit} mismatch on {field}: cli={cli[field]!r} src={src[field]!r}"
+assert cli["passed"] is True and cli["checkpoint_matched"] is True, cli
+human = open(human_path).read()
+assert f"state_hash={src['state_hash']}" in human, f"{kit} human output missing state_hash={src['state_hash']}: {human!r}"
+PYEOF
+            # Until v0.3.13, installed compiled live play outside a checkout must fail with installed_host_unavailable and zero fallback.
+            set +e
+            "$cli" play "$kit" --frames 3 > "$scratch/$kit-inst-live.log" 2>&1
+            inst_live_rc=$?
+            set -e
+            test "$inst_live_rc" -ne 0
+            grep -Fq "installed_host_unavailable" "$scratch/$kit-inst-live.log"
             (cd "$kit" && "$cli" studio --hidden --auto-exit-frames 3 --screenshot-out "$scratch/$kit.png")
             test -s "$scratch/$kit.png"
+        done
+        # Checkout compiled live play (2D + 3D) with the verified compiler must present >= 1 frame.
+        for kit in toy2d cozy3d; do
+            (cd "$root" && "$myaku_bin" play "$scratch/games/$kit" --frames 3) > "$scratch/$kit-checkout-live.log" 2>&1
+            grep -Eq '^myaku-player: presented=[1-3] \(frames=3\); exiting cleanly$' "$scratch/$kit-checkout-live.log"
         done
         cd topdown2d
         "$cli" plugins new torch scenes/main.json lantern
@@ -375,17 +429,17 @@ PYEOF
     [[ "$("$scratch/symlink_bin/myaku" --version)" == "myaku $version" ]] || die "symlinked myaku failed"
     [[ "$("$scratch/symlink_bin/myaku-studio" --version)" == "myaku-studio $version" ]] || die "symlinked myaku-studio failed"
 
-    # 2b. Verify `myaku-player --version` and foreign-CWD auto-.mpak discovery.
+    # 2b. Verify `myaku-player --version`, compiler-free prebuilt play, and foreign-CWD auto-.mpak discovery.
     player_dir="$scratch/player_release"
-    bash "$root/tools/package_release.sh" --out "$player_dir"
+    bash "$root/tools/package_release.sh" --lab-bin "$myaku_bin" --out "$player_dir"
     player_ver_out=$("$player_dir/myaku-player" --version)
     [[ "$player_ver_out" == "myaku-player $version" ]] || die "expected 'myaku-player $version', got '$player_ver_out'"
     foreign_cwd="$scratch/foreign_player_cwd"
     mkdir -p "$foreign_cwd"
-    (cd "$foreign_cwd" && "$player_dir/myaku-player" --frames 3) 2>&1 | tee "$scratch/player_auto.log"
+    (cd "$foreign_cwd" && env PATH="/usr/bin:/bin" "$player_dir/myaku-player" --frames 3) 2>&1 | tee "$scratch/player_auto.log"
     grep -Eq '^myaku-player: presented=[1-3] \(frames=3\); exiting cleanly$' "$scratch/player_auto.log" ||
         die "myaku-player foreign-CWD auto-.mpak 2D presentation failed"
-    (cd "$foreign_cwd" && "$player_dir/myaku-player" --sandbox3d --frames 3) 2>&1 | tee "$scratch/player_auto3d.log"
+    (cd "$foreign_cwd" && env PATH="/usr/bin:/bin" "$player_dir/myaku-player" --sandbox3d --frames 3) 2>&1 | tee "$scratch/player_auto3d.log"
     grep -Eq '^myaku-player: presented=[1-3] \(frames=3\); exiting cleanly$' "$scratch/player_auto3d.log" ||
         die "myaku-player foreign-CWD auto-.mpak 3D presentation failed"
     # Confirm auto-discovery actually opens and verifies the sibling assets.mpak (tampered copy exits 3).
@@ -484,9 +538,12 @@ assert r1["result"]["serverInfo"]["version"] == version, r1
 tool_names = [t["name"] for t in r2["result"]["tools"]]
 assert tool_names == ["search", "describe", "execute"], tool_names
 search_hits = json.loads(search_res["result"]["content"][0]["text"])
-assert search_hits["total_ops"] == 93 and len(search_hits["matches"]) == 10, search_hits
+assert search_hits["total_ops"] == 116 and len(search_hits["matches"]) == 10, search_hits
 hits = json.loads(catalog_res["result"]["contents"][0]["text"])
-assert hits["total_ops"] == len({op["path"] for op in hits["matches"]}) == 93, hits["total_ops"]
+paths = {op["path"] for op in hits["matches"]}
+namespaces = {op["namespace"] for op in hits["matches"]}
+assert hits["total_ops"] == len(paths) == 116, (hits["total_ops"], len(paths))
+assert len(namespaces) == 23, sorted(namespaces)
 result = execution["result"]
 assert not result.get("isError", False), result
 body = json.loads(result["content"][0]["text"])

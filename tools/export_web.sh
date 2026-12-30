@@ -5,7 +5,8 @@
 #   myaku-web-player.mjs  the embeddable ES module
 #   index.html            the three arcade games, or one scene with --scene
 set -euo pipefail
-export PATH="/opt/homebrew/opt/lld/bin:$HOME/.blood/bin:$PATH"
+command -v blood >/dev/null 2>&1 || export PATH="$PATH:$HOME/.blood/bin"
+command -v wasm-ld >/dev/null 2>&1 || export PATH="$PATH:/opt/homebrew/opt/lld/bin"
 export LC_ALL=C
 
 usage() {
@@ -57,7 +58,7 @@ js=$(command -v bun || command -v node || true)
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/myaku-web.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
-blood build web --target wasm32-unknown-unknown --emit cdylib --release -o "$scratch/myaku_web.wasm"
+blood build --frozen web --target wasm32-unknown-unknown --emit cdylib --release -o "$scratch/myaku_web.wasm"
 cp apps/web/runtime/myaku-web-player.mjs "$scratch/"
 
 config='{ "scene": null, "title": "Myaku Arcade" }'

@@ -6,7 +6,8 @@
 #    zero llvm.fmuladd contractions, and zero llvm.fma contractions outside stdlib's explicit wrapper.
 # 3. Verifies simulation packages contain zero wall-clock, Map/Set, or explicit fma calls.
 set -euo pipefail
-export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$HOME/.local/bin:$PATH"
+command -v blood >/dev/null 2>&1 || export PATH="$PATH:$HOME/.blood/bin"
+export PATH="$PATH:/opt/homebrew/bin:$HOME/.local/bin"
 export LC_ALL=C
 
 usage() {
@@ -40,7 +41,7 @@ trap 'rm -rf "$scratch"' EXIT
 if [[ -z "$bin_path" ]]; then
     bin_path="$scratch/myaku-player"
     echo "[audit] building apps/player --release -> $bin_path"
-    (cd "$root" && blood build --release apps/player -o "$bin_path")
+    (cd "$root" && blood build --frozen --release apps/player -o "$bin_path")
 fi
 
 [[ -f "$bin_path" ]] || { echo "[audit] FAIL: binary not found: $bin_path" >&2; exit 1; }
@@ -102,12 +103,12 @@ audit_ir_dir() {
 if ! $skip_ir; then
     player_ir="$scratch/player_ir"
     echo "[audit] verifying real apps/player --release LLVM IR"
-    (cd "$root" && blood build --release --emit ir apps/player -o "$player_ir" >/dev/null)
+    (cd "$root" && blood build --frozen --release --emit ir apps/player -o "$player_ir" >/dev/null)
     audit_ir_dir "apps/player" "$player_ir"
 
     lab_ir="$scratch/lab_ir"
     echo "[audit] verifying real apps/lab --release LLVM IR"
-    (cd "$root" && blood build --release --emit ir apps/lab -o "$lab_ir" >/dev/null)
+    (cd "$root" && blood build --frozen --release --emit ir apps/lab -o "$lab_ir" >/dev/null)
     audit_ir_dir "apps/lab" "$lab_ir"
 
     # Confirm real phys2/phys3 code is present in the audited lab IR shards.
@@ -142,7 +143,7 @@ pub fn main() -> u8 {
 }
 BLOOD
     echo "[audit] verifying canary --release LLVM IR"
-    (cd "$canary_dir" && blood build --release --emit ir canary.main -o "$canary_ir" >/dev/null)
+    (cd "$canary_dir" && BLOOD_DB="$scratch/canary-db" blood build --release --emit ir canary.main -o "$canary_ir" >/dev/null)
     audit_ir_dir "canary" "$canary_ir"
 fi
 
