@@ -5,6 +5,8 @@ Also provides `--check-nested-filter <engine_root> <pkg_rel>...` so
 `tools/shipping_audit --baseline-report` exercises the real copy filter instead
 of grepping shell script text.
 """
+from __future__ import annotations
+
 import json
 import pathlib
 import re
@@ -149,9 +151,10 @@ def stage_workspace(
     ws: pathlib.Path,
     proj_pkg_file: pathlib.Path,
     proj_pkg: str,
+    proj_origin_dir: pathlib.Path | None = None,
 ) -> None:
     ws_root = root.resolve()
-    proj_dir = proj_pkg_file.parent.resolve()
+    proj_dir = (proj_origin_dir if proj_origin_dir is not None else proj_pkg_file.parent).resolve()
     pkg_src = proj_pkg_file.read_text()
 
     def rewrite_project_path(match: re.Match) -> str:
@@ -193,7 +196,7 @@ def stage_workspace(
     blood_deps = set()
     queue = [
         (ws / "host_pkg" / "package.blood", root / "apps/player"),
-        (ws / "project_pkg" / "package.blood", ws / "project_pkg"),
+        (ws / "project_pkg" / "package.blood", proj_dir),
     ]
     shipping_members = []
     while queue:
@@ -267,15 +270,16 @@ def stage_workspace(
 def main() -> int:
     if len(sys.argv) >= 3 and sys.argv[1] == "--check-nested-filter":
         return check_nested_filter(pathlib.Path(sys.argv[2]), sys.argv[3:])
-    if len(sys.argv) != 5:
+    if len(sys.argv) not in (5, 6):
         raise SystemExit(
-            "usage: stage_shipping_ws.py <root> <ws> <proj_pkg_file> <proj_pkg> | --check-nested-filter <root> <pkg_rel>..."
+            "usage: stage_shipping_ws.py <root> <ws> <proj_pkg_file> <proj_pkg> [proj_origin_dir] | --check-nested-filter <root> <pkg_rel>..."
         )
     stage_workspace(
         pathlib.Path(sys.argv[1]),
         pathlib.Path(sys.argv[2]),
         pathlib.Path(sys.argv[3]),
         sys.argv[4],
+        pathlib.Path(sys.argv[5]) if len(sys.argv) == 6 else None,
     )
     return 0
 
