@@ -381,42 +381,72 @@ def strip_test_deps_block(text):
         i = j
     return "".join(out)
 
-def strip_blood_comments(text):
+def strip_blood_comments(text, mask_strings=False):
     out, i, n = [], 0, len(text)
     while i < n:
         ch = text[i]
-        # Raw string literal: r#"..."# (with any number of #)
-        if ch == "r" and i + 1 < n and text[i + 1] in ('"', "#"):
+        # Raw string literal: r#"..."# or r"..." (with any number of #)
+        if ch == "r" and i + 1 < n and text[i + 1] in ('"', "#") and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
             j = i + 1
             hashes = 0
             while j < n and text[j] == "#":
                 hashes += 1
                 j += 1
             if j < n and text[j] == '"':
-                out.append(text[i : j + 1])
+                start = i
                 i = j + 1
                 end_delim = '"' + ("#" * hashes)
                 end_pos = text.find(end_delim, i)
                 if end_pos == -1:
-                    out.append(text[i:])
+                    seg = text[start:]
+                    out.append('""' + ("\n" * seg.count("\n")) if mask_strings else seg)
                     break
-                out.append(text[i : end_pos + len(end_delim)])
+                seg = text[start : end_pos + len(end_delim)]
+                out.append('""' + ("\n" * seg.count("\n")) if mask_strings else seg)
                 i = end_pos + len(end_delim)
                 continue
+        # Triple-quoted multi-line string literal: """..."""
+        if text[i : i + 3] == '"""':
+            start = i
+            i += 3
+            end_pos = text.find('"""', i)
+            if end_pos == -1:
+                seg = text[start:]
+                out.append('""' + ("\n" * seg.count("\n")) if mask_strings else seg)
+                break
+            seg = text[start : end_pos + 3]
+            out.append('""' + ("\n" * seg.count("\n")) if mask_strings else seg)
+            i = end_pos + 3
+            continue
+        # Normal string literal: "..."
         if ch == '"':
-            out.append(ch)
+            start = i
             i += 1
             while i < n:
                 c = text[i]
-                out.append(c)
                 if c == "\\" and i + 1 < n:
-                    out.append(text[i + 1])
                     i += 2
                     continue
                 i += 1
                 if c == '"':
                     break
+            seg = text[start:i]
+            out.append('""' + ("\n" * seg.count("\n")) if mask_strings else seg)
             continue
+        # Single-quoted character literal (prevents `'"'` from opening a string literal)
+        if ch == "'":
+            if i + 2 < n and text[i + 1] == "\\":
+                end_c = i + 3
+                while end_c < n and end_c < i + 8 and text[end_c] != "'" and text[end_c] != "\n":
+                    end_c += 1
+                if end_c < n and text[end_c] == "'":
+                    out.append("''" if mask_strings else text[i : end_c + 1])
+                    i = end_c + 1
+                    continue
+            elif i + 2 < n and text[i + 2] == "'" and text[i + 1] != "\n":
+                out.append("''" if mask_strings else text[i : i + 3])
+                i += 3
+                continue
         if ch == "/" and i + 1 < n and text[i + 1] == "/":
             nl = text.find("\n", i)
             if nl == -1:
@@ -482,16 +512,17 @@ def parse_creator_bundle_sig(src, fn_name):
         "(refusing to fall back to legacy snapshot host)"
     )
 
-# Exclude `*_tests.blood` BEFORE every production source scan, and strip comments before matching.
+# Exclude `*_tests.blood` BEFORE every production source scan, and strip comments + mask string
+# literal contents before scanning `src/*.blood` for exports or legacy `author.` references.
 staged_src_texts = []
 for src_file in sorted(pathlib.Path(stage_dir, "src").rglob("*.blood")):
     if src_file.name.endswith("_tests.blood"):
         continue
     staged_src_texts.append((
         src_file.relative_to(stage_dir).as_posix(),
-        strip_blood_comments(src_file.read_text()),
+        strip_blood_comments(src_file.read_text(), mask_strings=True),
     ))
-pkg_prod_text = strip_blood_comments(strip_test_deps_block(pkg_text))
+pkg_prod_text = strip_blood_comments(strip_test_deps_block(pkg_text), mask_strings=False)
 has_author_dep = bool(re.search(r'Dep\s*\{[^}]*name:\s*"author"', pkg_prod_text))
 legacy_src_hits = [
     rel for rel, txt in staged_src_texts
@@ -1518,5 +1549,19 @@ PY
     cp -R "$custom_proj" "$comment_proj"
     printf '\n// pub fn project_creator_bundle_2d(init: project.ProjectInit) -> u64 { 0 }\n' >> "$comment_proj/src/main.blood"
     package_custom_project "$comment_proj" "$scratch/commented-creator-out" "$lab" false
+
+    # 7. Positive (Astra R2-M4): string/raw-string literals mentioning another creator export or `author.`
+    #    must NOT trigger ambiguous-contract or legacy-starter false positives.
+    strlit_proj="$scratch/creator-string-literals"
+    copy_creator_fixture "$strlit_proj"
+    cat >> "$strlit_proj/src/presenter.blood" <<'BLOOD'
+
+pub fn usage_help() -> str {
+    let a = "pub fn project_creator_bundle_3d( author.ProjectInput"
+    let b = r#"pub fn project_creator_bundle_3d( // author.ProjectGame"#
+    if a.byte(0) == '"' { b } else { a }
+}
+BLOOD
+    package_custom_project "$strlit_proj" "$scratch/creator-string-literals-out" "$lab" true "$strlit_proj/assets.allow"
 fi
 echo "Release verified at $out"
