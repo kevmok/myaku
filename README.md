@@ -65,11 +65,13 @@ See the [release roadmap](docs/roadmap.md) for the engineering details, stabiliz
 
 ```sh
 myaku new lantern --template topdown2d
-myaku play lantern
 myaku play lantern --headless
+myaku play lantern --headless --json
 cd lantern
 myaku studio
 ```
+
+> Note: Running `myaku play lantern` (compiled live window) requires running from a Myaku source checkout until `v0.3.13`; from an installed bundle outside a checkout, it returns `installed_host_unavailable` (use `myaku play lantern --headless` or `blood run .` inside `lantern`).
 
 In Lantern Crypt, walk north and then east, pick up the lantern with **E**
 and brave the embers. **Space** swings your sword and **Shift** dashes.
@@ -255,7 +257,7 @@ Prebuilt macOS arm64 users do **not** need Blood unless they want to compile cus
 
 ### Prerequisites
 
-- [**Blood `0.0.25`**](https://github.com/anomalyco/blood/releases) (`blood --version`)
+- [**Blood `0.0.26`**](https://github.com/anomalyco/blood/releases) (`blood --version`)
 - **SDL3** (`brew install sdl3` on macOS)
 - **Clang 16+** (Xcode Command Line Tools on macOS)
 

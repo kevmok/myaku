@@ -183,9 +183,8 @@ cp -R "$scratch/sdk-sample/assets" "$tar_stage/sdk/assets"
 cp -R "$starter" "$tar_stage/starter"
 cp "$root/skills/myaku-game/SKILL.md" "$tar_stage/skills/myaku-game/SKILL.md"
 cp "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$tar_stage/"
-cat > "$tar_stage/README.txt" <<README
-Myaku v$version (macOS Apple Silicon)
-
+printf 'Myaku v%s (macOS Apple Silicon)\n\n' "$version" > "$tar_stage/README.txt"
+cat >> "$tar_stage/README.txt" <<'README'
 Keep bin/myaku, bin/myaku-player, bin/myaku-studio and bin/libSDL3.0.dylib together.
 Keep the sdk directory next to bin to create playable projects.
 
@@ -205,7 +204,8 @@ Quickstart:
 
 Note: Installed compiled live play (`myaku play <dir>` without `--headless`) outside
 a Myaku source checkout returns `installed_host_unavailable` until v0.3.13. Use
-`myaku play <dir> --headless` or run `blood run .` inside the generated project.
+`cd <myaku-checkout> && myaku play /path/to/game`, `myaku play <dir> --headless`,
+or `blood run --frozen .` inside the generated project.
 
 Full guide: https://github.com/kevmok/myaku
 README
@@ -301,22 +301,28 @@ rm -f "$out/$mcpb_name"
 # The downloadable installer must default to its own release, including when
 # testing an unpublished build. Replace only the exact release version fields.
 python3 - "$root/install.sh" "$out/install.sh" "$version" <<'PYEOF'
-import pathlib, re, sys
+import pathlib, sys
 src, dst, ver = sys.argv[1:]
 lines = pathlib.Path(src).read_text().splitlines(keepends=True)
 out_lines = []
 replaced_default = 0
+replaced_curl = 0
+replaced_env_comment = 0
 for line in lines:
     if line.startswith('VERSION="${MYAKU_VERSION:-v'):
         out_lines.append(f'VERSION="${{MYAKU_VERSION:-v{ver}}}"\n')
         replaced_default += 1
     elif line.startswith("#   curl -fsSL https://github.com/kevmok/myaku/releases/download/v"):
         out_lines.append(f"#   curl -fsSL https://github.com/kevmok/myaku/releases/download/v{ver}/install.sh | sh\n")
+        replaced_curl += 1
     elif line.startswith("#   MYAKU_VERSION     Release tag to install,"):
         out_lines.append(f"#   MYAKU_VERSION     Release tag to install, e.g. v{ver} (default: v{ver})\n")
+        replaced_env_comment += 1
     else:
         out_lines.append(line)
 assert replaced_default == 1, f"expected 1 VERSION default in install.sh, replaced {replaced_default}"
+assert replaced_curl == 1, f"expected 1 curl example in install.sh, replaced {replaced_curl}"
+assert replaced_env_comment == 1, f"expected 1 MYAKU_VERSION comment in install.sh, replaced {replaced_env_comment}"
 pathlib.Path(dst).write_text("".join(out_lines))
 PYEOF
 chmod +x "$out/install.sh"
@@ -354,20 +360,31 @@ if $verify; then
                 blood check --frozen
                 blood lint --frozen
                 blood build --frozen . -o "$scratch/$kit.exe"
-                "$scratch/$kit.exe" --scenario play --json > "$scratch/$kit-source.json"
+                blood run --frozen . -- --scenario play --json > "$scratch/$kit-source.json"
+                "$scratch/$kit.exe" --scenario play --json > "$scratch/$kit-built.json"
             )
             "$cli" play "$kit" --headless --json > "$scratch/$kit-cli.json"
             "$cli" play "$kit" --headless > "$scratch/$kit-headless.log"
-            python3 - "$kit" "$scratch/$kit-cli.json" "$scratch/$kit-source.json" "$scratch/$kit-headless.log" <<'PYEOF'
-import json, sys
-kit, cli_path, src_path, human_path = sys.argv[1:]
+            python3 - "$kit" "$scratch/$kit-cli.json" "$scratch/$kit-source.json" "$scratch/$kit-built.json" "$scratch/$kit-headless.log" <<'PYEOF'
+import json, re, sys
+kit, cli_path, src_path, built_path, human_path = sys.argv[1:]
 cli = json.load(open(cli_path))
 src = json.load(open(src_path))
-for field in ("project_name", "dimension", "scenario", "passed", "ticks", "state_hash", "events_count", "event_names", "checkpoint_tick", "checkpoint_matched"):
-    assert cli[field] == src[field], f"{kit} mismatch on {field}: cli={cli[field]!r} src={src[field]!r}"
+built = json.load(open(built_path))
+assert src == built, f"{kit} blood run --frozen vs built binary mismatch:\nsrc={src!r}\nbuilt={built!r}"
+assert cli == src, f"{kit} myaku play --headless --json vs blood run --frozen mismatch:\ncli={cli!r}\nsrc={src!r}"
+for field in (
+    "project_name", "dimension", "scenario", "kind", "passed", "ticks",
+    "first_win_tick", "first_loss_tick", "paused_ticks", "menu_opened",
+    "state_hash", "events_count", "matched_events", "event_names",
+    "checkpoint_tick", "checkpoint_matched",
+):
+    assert field in cli, f"{kit} missing required report field {field}"
 assert cli["passed"] is True and cli["checkpoint_matched"] is True, cli
 human = open(human_path).read()
-assert f"state_hash={src['state_hash']}" in human, f"{kit} human output missing state_hash={src['state_hash']}: {human!r}"
+assert re.search(rf'(?:^|\s)state_hash={src["state_hash"]}(?:\s|$)', human), (
+    f"{kit} human output missing exact token state_hash={src['state_hash']}: {human!r}"
+)
 PYEOF
             # Until v0.3.13, installed compiled live play outside a checkout must fail with installed_host_unavailable and zero fallback.
             set +e
@@ -384,6 +401,19 @@ PYEOF
             (cd "$root" && "$myaku_bin" play "$scratch/games/$kit" --frames 3) > "$scratch/$kit-checkout-live.log" 2>&1
             grep -Eq '^myaku-player: presented=[1-3] \(frames=3\); exiting cleanly$' "$scratch/$kit-checkout-live.log"
         done
+        # Installed CLI compiler-free prebuilt play (valid prebuilt kit without compiled entry, blood absent from PATH).
+        prebuilt_proj="$scratch/games/prebuilt_toy2d"
+        cp -R "$scratch/games/toy2d" "$prebuilt_proj"
+        rm -rf "$prebuilt_proj/src" "$prebuilt_proj/package.blood" "$prebuilt_proj/workspace.blood" "$prebuilt_proj/package.lock" "$prebuilt_proj/engine"
+        python3 - "$prebuilt_proj/game.json" <<'PYEOF'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+m = json.loads(p.read_text())
+m["entry_module"] = ""
+p.write_text(json.dumps(m, indent=2) + "\n")
+PYEOF
+        (cd "$scratch/games" && env PATH="/usr/bin:/bin" "$cli" play "$prebuilt_proj" --frames 3) > "$scratch/installed-prebuilt-live.log" 2>&1
+        grep -Eq '^myaku-player: presented=[1-3] \(frames=3\); exiting cleanly$' "$scratch/installed-prebuilt-live.log"
         cd topdown2d
         "$cli" plugins new torch scenes/main.json lantern
         "$cli" plugins lock torch
@@ -541,8 +571,10 @@ search_hits = json.loads(search_res["result"]["content"][0]["text"])
 assert search_hits["total_ops"] == 116 and len(search_hits["matches"]) == 10, search_hits
 hits = json.loads(catalog_res["result"]["contents"][0]["text"])
 paths = {op["path"] for op in hits["matches"]}
-namespaces = {op["namespace"] for op in hits["matches"]}
-assert hits["total_ops"] == len(paths) == 116, (hits["total_ops"], len(paths))
+namespaces = {op["ns"] for op in hits["matches"]}
+assert len(hits["matches"]) == len(paths) == hits["total_ops"] == 116, (
+    len(hits["matches"]), len(paths), hits["total_ops"]
+)
 assert len(namespaces) == 23, sorted(namespaces)
 result = execution["result"]
 assert not result.get("isError", False), result

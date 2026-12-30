@@ -79,6 +79,7 @@ verify_shipping_binary() {
     local expected_entry_re=$3
     local extra_required_re=${4:-}
     local why_cwd=${5:-$root}
+    local why_db=${6:-}
     local dep
 
     otool -L "$bin" | tail -n +2 > "$scratch/links"
@@ -122,14 +123,21 @@ verify_shipping_binary() {
         die "Studio or Blood UI symbols in shipping executable"
     fi
     # Catches a dependency even when dead code removal hides its symbols.
-    local why_db=""
-    if [[ "$why_cwd" != "$root" ]]; then
+    if [[ "$why_cwd" != "$root" && -z "$why_db" ]]; then
         why_db=$(mktemp -d "$scratch/why-db.XXXXXX")/db
     fi
-    (cd "$why_cwd" && ${why_db:+BLOOD_DB="$why_db"} blood pkg why ui.authority) > "$scratch/why" 2>&1 || die "dependency query failed"
+    (
+        cd "$why_cwd"
+        if [[ -n "$why_db" ]]; then export BLOOD_DB="$why_db"; fi
+        blood pkg why ui.authority
+    ) > "$scratch/why" 2>&1 || die "dependency query failed: $(cat "$scratch/why")"
     grep -Eq '^ *player -> gameui -> ui\.authority$' "$scratch/why" || die "dependency gate would be vacuous"
-    for dep in lab lab_app observe plugin myaku_mcp codemode mcp lua jsonrpc http studio studio_app studio_bloodui studio_sdl_gameui baku ui ui.app; do
-        (cd "$why_cwd" && ${why_db:+BLOOD_DB="$why_db"} blood pkg why "$dep") > "$scratch/why" 2>&1 || true
+    for dep in lab lab_app observe plugin myaku_mcp codemode mcp lua jsonrpc http studio studio_app studio_bloodui studio_sdl_gameui baku ui ui.app compat_tool; do
+        (
+            cd "$why_cwd"
+            if [[ -n "$why_db" ]]; then export BLOOD_DB="$why_db"; fi
+            blood pkg why "$dep"
+        ) > "$scratch/why" 2>&1 || true
         if grep -E '^ *player -> ' "$scratch/why"; then die "player depends on $dep"; fi
     done
 }
@@ -609,7 +617,8 @@ EOF
         "$symbols_bin" \
         '_blood[$]player_player\.main[$]' \
         "_blood[\$]${proj_pkg}_${proj_pkg}\\.load_project_game[\$]" \
-        "$ws"
+        "$ws" \
+        "$ws_db"
 
     cat > "$scratch/README.txt" <<EOF
 ${bin_name} for macOS

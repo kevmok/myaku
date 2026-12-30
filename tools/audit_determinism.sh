@@ -35,6 +35,14 @@ while (($#)); do
 done
 
 root=$(cd "$(dirname "$0")/.." && pwd -P)
+workspace_toolchain=$(sed -n 's/.*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' "$root/workspace.blood" | head -n 1)
+[[ -n "$workspace_toolchain" ]] || { echo "[audit] FAIL: cannot read toolchain pin from workspace.blood" >&2; exit 1; }
+resolved_blood=$(cd "$root" && blood --version)
+if [[ "$resolved_blood" != "blood $workspace_toolchain "* && "$resolved_blood" != "blood $workspace_toolchain" ]]; then
+    echo "[audit] FAIL: resolved blood '$resolved_blood' does not match workspace.blood toolchain '$workspace_toolchain'" >&2
+    exit 1
+fi
+echo "[audit] verified compiler: $resolved_blood (workspace pin $workspace_toolchain)"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/myaku-det-audit.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
@@ -111,17 +119,36 @@ if ! $skip_ir; then
     (cd "$root" && blood build --frozen --release --emit ir apps/lab -o "$lab_ir" >/dev/null)
     audit_ir_dir "apps/lab" "$lab_ir"
 
-    # Confirm real phys2/phys3 code is present in the audited lab IR shards.
-    if ! grep -rqlE 'verify_fp_env|phys3|phys2' "$lab_ir"; then
-        echo "[audit] FAIL: expected phys2/phys3 IR symbols not found in apps/lab shards" >&2
-        exit 1
-    fi
-    echo "[audit] ok: confirmed real phys2/phys3 IR symbols present in audited shards"
+    # Confirm real phys2, phys3, and both verify_fp_env definitions exist independently in apps/lab IR shards.
+    for req_label_pat in \
+        'phys2:^define .*@blood\$phys2_' \
+        'phys3:^define .*@blood\$phys3_' \
+        'phys2.verify_fp_env:^define .*@blood\$phys2_phys2\.verify_fp_env\$' \
+        'phys3.verify_fp_env:^define .*@blood\$phys3_phys3\.verify_fp_env\$'; do
+        req_label="${req_label_pat%%:*}"
+        req_pat="${req_label_pat#*:}"
+        if ! grep -rqE "$req_pat" "$lab_ir"; then
+            echo "[audit] FAIL: expected $req_label IR definition not found in apps/lab shards" >&2
+            exit 1
+        fi
+    done
+    echo "[audit] ok: confirmed real phys2, phys3, and both verify_fp_env IR definitions independently present"
 
-    # Verify pkg/char compiles cleanly to strict IR too via a tiny check canary.
+    # Verify a standalone strict-FP canary under the exact pinned workspace toolchain and --frozen.
     canary_dir="$scratch/canary"
     canary_ir="$scratch/canary_ir"
     mkdir -p "$canary_dir"
+    cat > "$canary_dir/workspace.blood" <<WS
+Workspace {
+    toolchain: "$workspace_toolchain"
+    members: ["."]
+}
+WS
+    cat > "$canary_dir/package.lock" <<'LOCK'
+Lock {
+    deps: []
+}
+LOCK
     cat > "$canary_dir/package.blood" <<'PKG'
 Package {
     name: "canary"
@@ -142,8 +169,13 @@ pub fn main() -> u8 {
     if v.is_finite() { 0u8 } else { 1u8 }
 }
 BLOOD
-    echo "[audit] verifying canary --release LLVM IR"
-    (cd "$canary_dir" && BLOOD_DB="$scratch/canary-db" blood build --release --emit ir canary.main -o "$canary_ir" >/dev/null)
+    canary_blood=$(cd "$canary_dir" && blood --version)
+    if [[ "$canary_blood" != "$resolved_blood" ]]; then
+        echo "[audit] FAIL: canary resolved blood '$canary_blood' != workspace blood '$resolved_blood'" >&2
+        exit 1
+    fi
+    echo "[audit] verifying pinned --frozen canary --release LLVM IR ($canary_blood)"
+    (cd "$canary_dir" && BLOOD_DB="$scratch/canary-db" blood build --frozen --release --emit ir canary.main -o "$canary_ir" >/dev/null)
     audit_ir_dir "canary" "$canary_ir"
 fi
 

@@ -21,7 +21,11 @@ myaku mcp --print-client-config vscode --allow-writes
 ```
 
 - **Claude Desktop (zero terminal):** Download `myaku-v0.3.3-macos-arm64.mcpb` → drag into **Settings → Extensions** → accept `~/MyakuGames`.
-- **From source (custom `.blood` gameplay / Linux / contributors):** Use Blood `0.0.25`, SDL3 and Clang 16+. The [source build](../README.md#build-test--verify) runs native and VM-only tests separately.
+- **From source (custom `.blood` gameplay / Linux / contributors):** Use Blood `0.0.26` on `v0.3.4` (`0.0.25` on published `v0.3.3`), SDL3 `3.4.22`, and Clang 16+. The [source build](../README.md#build-test--verify) runs native and VM-only tests separately.
+- **Upgrading existing `v0.3.3` projects to `v0.3.4`:**
+  1. **Local plugins (`myaku.lock`):** Because `LOCAL_TOOLCHAIN` moved from `blood-0.0.25` to `blood-0.0.26`, existing `myaku.lock` hashes go stale even when plugin manifests are unchanged. Review your plugins and run `myaku plugins lock <id> [...]` to refresh `myaku.lock`.
+  2. **Generated `v0.3.3` source projects:** Update `toolchain: "0.0.26"` in `workspace.blood` and run `blood pkg update && blood pkg fetch` inside the project before running `blood build --frozen .`.
+  3. **Installed compiled live play:** Outside a Myaku source checkout, `myaku play <dir>` on a compiled `src/main.blood` project returns `installed_host_unavailable` until `v0.3.13` — use `myaku play <dir> --headless` (or `--headless --json`), `blood run .`, or `cd <myaku-checkout> && myaku play /path/to/game`.
 
 ---
 
