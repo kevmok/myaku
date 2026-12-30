@@ -2,7 +2,7 @@ Baseline: main (e04f66d, v0.3.3)
 
 # Myaku (脈) — Creator path and three-desktop launch · Commit-pinned wave plan
 
-**Status** — `ready_for_release` for Wave 0 (`v0.3.4`) on integration branch `creator-path-waves` (verified code SHA `63cdf70e43c6c629d391beafb7984652cde15ef3`; `main` untouched, unpushed, untagged). Track 0 probes `EXP-1`, `EXP-2` (MSL/SPIR-V/Metal), and `EXP-5` (Universal/Rosetta) complete; `EXP-3`/`EXP-4` and physical Intel/signing checks pending remote hardware/credentials. Proceeding to Wave 1 (`05 ∥ 06`).
+**Status** — `ready_for_release` through Wave 1 · `v0.3.5` on integration branch `creator-path-waves` (`v0.3.4` verified at `63cdf70e43c6c629d391beafb7984652cde15ef3`; `v0.3.5` verified at `b56ae0c18fff8062935ba8102108eb1292a10f0a`; `main` untouched, unpushed, untagged). Track 0 probes `EXP-1`, `EXP-2` (MSL/SPIR-V/Metal), and `EXP-5` (Universal/Rosetta) complete; `EXP-3`/`EXP-4` and physical Intel/signing checks pending remote hardware/credentials. Proceeding to Wave 1 · `v0.3.6` (`06 + J06`).
 **Code** — `e04f66d81118b9150bbdbff5b3ff50ebe56865df`. **Approved input** — working copy of `docs/roadmap.md`, Git blob `f30b4c8fd2cfc039f65fea6c512c349b99416317`, separate from that commit. Leave the unrelated untracked `docs/cinematic-gaps.md` alone.  
 **Toolchain** — Blood `0.0.25` (observed locally, store `e480e909`) → `0.0.26` in Wave 0. Use `AGENTS.md`, `docs/architecture.md` and the approved roadmap in that order for invariants and release scope.
 
@@ -627,6 +627,27 @@ Further cooking, streaming, physics scale, typography, Studio parity and ecosyst
   - Gate `V` single-field mutation negative control (`--kit toy2d --mutate-tick 10`): failed with `rc=1` and `toy2d/play (primary): first mismatch at tick 10: state_hash expected 11813284255460620755, got 13040664369626119634`.
   - `package_release.sh --verify` custom game `apply_custom_rules` mutation changed `state_hash` and emitted `custom_spark` strictly from `.mpak`; symlink escape rejected; `package_dist.sh --verify` tampered sibling `assets.mpak` rejected with exit `3`.
   - `tools/should_run_determinism.sh` verified across 6 synthetic PR scenarios (docs-only skip, forced `0.3.4`, 5,000-file huge PR with `pkg/phys2/game.blood`, version-only `manifest.blood`, 3,500-line non-version `manifest.blood`, root `package.blood`).
+
+### Wave 1 · `v0.3.5` (`f15d1d442ef177fc37f8bce27477fe69a2a099e8` → `b56ae0c18fff8062935ba8102108eb1292a10f0a`, `ready_for_release`, unpushed/untagged)
+
+- **Scope & tracks:** Track `05` (`codex:gpt-6.3-astra @high`, branch `wave-1-track-05-unified-write-policy` at `b5fe0d73fddff82bf30bda9938cb11ea3ef097a5`, 15 owned files in `pkg/codemode/` and `pkg/myaku_mcp/`, strict disjoint ownership verified against sibling Track `06`), integrated + version bumped to `0.3.5` at `9db4e8041e3533448354210355b6c4cb7b6be070`.
+- **Environment:** macOS 26.6.2 `arm64` (Apple M5 Pro), Blood `0.0.26 (#26b18274, store vintage #33f2e756)`, SDL3 `3.4.22`. Evidence dir: `/var/folders/23/_zgn50m121v294crqv39rljm0000gn/T/myaku-v035-gate.1R4Avx` (`BLOOD_NO_VERDICT_CACHE=1`, isolated `BLOOD_DB` and `BLOOD_PKG_CACHE`).
+- **Cross-family hardening (2 rounds, author was Astra so reviewed by Opus 5.6 + Gemini Helium):**
+  - Round 1 (`claudeAgent:claude-opus-5-6 @high` on linked `MacBook Pro (2)` + `antigravity:gemini-helium @high` local worktree): 0 Blockers, 4 Majors (Opus M1 concurrent edit wedging `pending.json`, Opus M2 unjournaled enclosing Lua script rollback, Helium M1 `rollback_verified: true` reported while `pending.json` remained on disk, Helium M2 pending journal ignored on read-only/dry-run/verify/blood-reload paths & dangling symlink blind spot) — all 4 closed in `8aae2730a5819bcc858fd433dfc52ba2b3b01085`.
+  - Round 2: Gemini Helium `APPROVE` (0 Blockers, 0 Majors); Opus 5.6 confirmed all 4 Round 1 Majors closed and caught 1 regression Major (`N1`: collapsing repeated `project.apply` writes across an intervening external edit `A->B`, external `E`, `E->D` plus strict newest-first ordering across mixed writes) — closed with causal regression tests + moved-workspace recovery test in `b56ae0c18fff8062935ba8102108eb1292a10f0a`. 0 Blockers / 0 Majors remain.
+- **[Structural]**
+  - Unified `WritePolicy` and `project_will_write` across `execute_schema()`, `ExecuteRequest`, `ExecuteArgs`, `project_catalog.blood`, `runner.blood`, `tx.blood`, `project_ops.blood`, and `engine_ops.blood` (`reload_module`); omitted inner `dry_run` defaults to `true` (stage-only).
+  - `ENGINE_VERSION == "0.3.5"`; `blood pkg fetch` (`21 verified dependencies`), `blood check --frozen` (`ok`), `blood lint --frozen` (`ok: 0 lint findings`), `git diff --check` clean, lockfiles clean (`git diff --exit-code`).
+  - Forced Gate `D` (`tools/audit_determinism.sh --binary "$E/player/myaku-player"`): PASS (`72.10s`, `0` forbidden libm imports, `218` player / `278` lab / `31` pinned canary shards, independent `phys2`/`phys3`/`verify_fp_env`).
+  - Gate `I` (`tools/package_release.sh --verify`): PASS (`53.94s`).
+- **[Observed]**
+  - Full 81-case `execute` authorization matrix verified (`36` staged, `44` refused, `1` published — only trusted writer with inner `dry_run=false`, outer `dry_run=false`, `commit=true` publishes; malformed booleans and unauthorized native `list`/`run`/dry-run rejected).
+  - Full native release test suite (`MYAKU_VFX_CAPTURE="$E/vfx" MTL_DEBUG_LAYER=1`): **4,069 / 4,069 passed** (0 failed, 0 skipped, 0 refused, `352.61s`).
+  - VM fuzz suite: **7 / 7 passed** (`17.18s`). Web tests & exports: **42 / 42 passed** + Node + Wasm exports + `cmp` + `test_install.sh` (`65.01s`).
+  - Distribution verification (`package_dist.sh --version 0.3.5 --verify`): PASS (`156.90s`). Artifacts: `myaku-v0.3.5-macos-arm64.tar.gz` (40M, SHA-256 `c0f6d7fc38e17c7b03f11eafcc094b52d706f3b6a5f93ab3b645bb24e3d0cc1b`), `myaku-v0.3.5-macos-arm64.mcpb` (29M, SHA-256 `b05a482ce6fb3fefc459d75c70a2cd06b7b27a8e232001f7b24d20fc29a9e53b`).
+  - Gate `V` (`tools/compat --reference tests/compat/v033 --all-kits`): **PASS** (`kits=7 scenarios=42 codecs=21`, `43.39s`).
+- **[Causal]**
+  - All Track 05 + hardening causal suites verified: file mutation during smoke, revision conflict, injected write-2 failure (both orders), concurrent external edit on write-2 (restores write-1, preserves write-2, retires journal cleanly, follow-up publish succeeds), interrupted `publishing` & `rolling_back` journals across session loss + moved workspaces, repeated applies across an intervening external edit (`A->B`, external `E`, `E->D` restores `E` with conflict & zero leftover journal), mixed non-project write + `project.apply` newest-first rollback, dangling symlink & torn `game.json` read-only pending-journal blocking across `project.run`/`project.apply`/`gameplay.verify`/`blood` reload/`restore_checkpoint` (`rollback_verified == false`), plus Gate `V` `--mutate-tick 10` negative control (`rc=1`, tick 10 mismatch).
 
 ## Departures from this plan
 
