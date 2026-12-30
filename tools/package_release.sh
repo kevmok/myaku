@@ -58,6 +58,7 @@ check_contents() {
 bundle_sdl_and_sign() {
     local bin=$1
     local dst_dir=$2
+    local symbols_bin=${3:-}
     local original
     original=$(otool -L "$bin" | awk '/\/libSDL3[.]0[.]dylib / {print $1}')
     [[ "$original" == /* && -f "$original" ]] || die "cannot locate linked SDL3 ($original)"
@@ -66,6 +67,14 @@ bundle_sdl_and_sign() {
     install_name_tool -id "$link" "$scratch/$sdl"
     mv -f "$scratch/$sdl" "$dst_dir/$sdl"
     install_name_tool -change "$original" "$link" "$bin"
+    if [[ -n "$symbols_bin" ]]; then
+        local sym_orig
+        sym_orig=$(otool -L "$symbols_bin" | awk '/\/libSDL3[.]0[.]dylib / {print $1}')
+        [[ "$sym_orig" == /* ]] || die "cannot locate linked SDL3 in symbols twin ($sym_orig)"
+        install_name_tool -change "$sym_orig" "$link" "$symbols_bin"
+        codesign --force --sign - "$symbols_bin"
+        codesign --verify --strict "$symbols_bin"
+    fi
     local binary
     for binary in "$dst_dir/$sdl" "$bin"; do
         codesign --force --sign - "$binary"
@@ -111,8 +120,8 @@ verify_shipping_binary() {
         grep -Eq "$extra_required_re" "$scratch/symbols" ||
             die "missing expected project symbol '$extra_required_re' in --symbols build"
     fi
-    if grep -E '_blood[$](lab|lab_app|observe|plugin|codemode|myaku_mcp|mcp([._]stdio)?|lua|jsonrpc|http|baku)_' "$scratch/symbols"; then
-        die "Lab/observe/plugin/MCP/CodeMode/Lua/HTTP/Baku symbols in shipping executable"
+    if grep -E '_blood[$](author|inspector|lab|lab_app|observe|plugin|codemode|myaku_mcp|mcp([._]stdio)?|lua|jsonrpc|http|baku)_' "$scratch/symbols"; then
+        die "Author/inspector/lab/observe/plugin/MCP/CodeMode/Lua/HTTP/Baku symbols in shipping executable"
     fi
     nm "$bin" > "$scratch/shipped-symbols"
     if grep -E '_blood_(ui|mac)_' "$scratch/shipped-symbols" "$scratch/symbols"; then
@@ -132,7 +141,7 @@ verify_shipping_binary() {
         blood pkg why ui.authority
     ) > "$scratch/why" 2>&1 || die "dependency query failed: $(cat "$scratch/why")"
     grep -Eq '^ *player -> gameui -> ui\.authority$' "$scratch/why" || die "dependency gate would be vacuous"
-    for dep in lab lab_app observe plugin myaku_mcp codemode mcp lua jsonrpc http studio studio_app studio_bloodui studio_sdl_gameui baku ui ui.app compat_tool; do
+    for dep in author inspector lab lab_app observe plugin myaku_mcp codemode mcp lua jsonrpc http studio studio_app studio_bloodui studio_sdl_gameui baku ui ui.app compat_tool; do
         (
             cd "$why_cwd"
             if [[ -n "$why_db" ]]; then export BLOOD_DB="$why_db"; fi
@@ -473,7 +482,7 @@ ws = pathlib.Path(sys.argv[2])
 proj_pkg_file = pathlib.Path(sys.argv[3])
 proj_pkg = sys.argv[4]
 
-forbidden = {"pkg/lab", "pkg/observe", "pkg/plugin", "pkg/codemode", "pkg/myaku_mcp", "pkg/studio"}
+forbidden = {"pkg/author", "pkg/inspector", "pkg/lab", "pkg/observe", "pkg/plugin", "pkg/codemode", "pkg/myaku_mcp", "pkg/studio"}
 
 # Rewrite project package.blood to resolve engine deps against ../pkg and drop entry.
 pkg_src = proj_pkg_file.read_text()
@@ -523,7 +532,19 @@ while queue:
         shipping_members.append(rel_to_root)
         dst = ws / rel_to_root
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(target, dst, dirs_exist_ok=True, ignore=shutil.ignore_patterns("*_tests.blood", "*.o", "*.a"))
+        def skip_nested_and_dev(dirpath, names):
+            cur = pathlib.Path(dirpath).resolve()
+            ignored = []
+            for n in names:
+                if n.endswith("_tests.blood") or n.endswith(".o") or n.endswith(".a"):
+                    ignored.append(n)
+                    continue
+                child = cur / n
+                if child.is_dir() and child != target and (child / "package.blood").is_file():
+                    ignored.append(n)
+            return ignored
+
+        shutil.copytree(target, dst, dirs_exist_ok=True, ignore=skip_nested_and_dev)
         queue.append((target / "package.blood", target))
 
 # Filter package.lock to the transitive closure of shipping .Blood deps so zero
@@ -611,7 +632,7 @@ EOF
     (cd "$pack_root" && "$lab_bin" asset pack "$pak" "${pack_paths[@]}")
     "$lab_bin" asset verify "$pak"
 
-    bundle_sdl_and_sign "$bin" "$dst"
+    bundle_sdl_and_sign "$bin" "$dst" "$symbols_bin"
     verify_shipping_binary \
         "$bin" \
         "$symbols_bin" \
@@ -619,6 +640,17 @@ EOF
         "_blood[\$]${proj_pkg}_${proj_pkg}\\.load_project_game[\$]" \
         "$ws" \
         "$ws_db"
+    if $verify; then
+        # Expected paths come from the declared input manifest, not the packed archive.
+        local asset_allow="$scratch/project.assets.allow"
+        printf '%s\n' "${pack_paths[@]}" | LC_ALL=C sort -u > "$asset_allow"
+        local std_allow="$root/tests/isolation/generated.assets.allow"
+        if cmp -s "$asset_allow" "$std_allow"; then
+            asset_allow="$std_allow"
+        fi
+        (cd "$root" && "$audit_bin" --generated macos "$bin" "$symbols_bin" "$pak" "$ws" "$proj_pkg" "$asset_allow") ||
+            die "shipping_audit --generated failed"
+    fi
 
     cat > "$scratch/README.txt" <<EOF
 ${bin_name} for macOS
@@ -651,6 +683,10 @@ PY
 }
 
 cd "$root"
+audit_bin="$scratch/shipping_audit"
+if $verify; then
+    blood build --frozen --release tools/shipping_audit -o "$audit_bin"
+fi
 if [[ -n "$lab_bin_arg" ]]; then
     [[ -x "$lab_bin_arg" ]] || die "--lab-bin is not executable: $lab_bin_arg"
     lab="$lab_bin_arg"
@@ -681,8 +717,13 @@ blood build --frozen --release --symbols apps/player -o "$player_symbols"
 # and reject showcase/ entries in that list before signing.
 "$lab" asset verify "$pak" --shipping
 
-bundle_sdl_and_sign "$player" "$out"
+bundle_sdl_and_sign "$player" "$out" "$player_symbols"
 verify_shipping_binary "$player" "$player_symbols" '_blood[$]player_player\.main[$]' '' "$root"
+if $verify; then
+    "$audit_bin" --baseline-report || die "shipping_audit --baseline-report failed"
+    "$audit_bin" --run-negative-controls || die "shipping_audit --run-negative-controls failed"
+    "$audit_bin" --generic macos "$player" "$player_symbols" "$pak" || die "shipping_audit --generic failed"
+fi
 
 cat > "$scratch/README.txt" <<'README'
 Myaku for macOS

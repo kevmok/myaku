@@ -1,0 +1,99 @@
+// Load-time VFX IO and draw bridge. Keeps pkg/content free of std.sys.Fs and draw,
+// and keeps pkg/procgen free of pkg/author.
+namespace procgen
+
+priv fn vfx_bridge_error(path: str, error: str) -> content.VfxError {
+    content.VfxError { path: path.clone(), error: error.clone() }
+}
+
+priv fn read_vfx_fd(fd: std.os.Fd, path: str, expected: Option<std.sys.FileId>, limit: u64)
+    -> Vec<u8> needs { std.sys.Fs } fails { content.VfxError } {
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => fail vfx_bridge_error(path, "cannot inspect opened VFX file") }
+    if st.kind != .File || st.file_id() != expected { fail vfx_bridge_error(path, "VFX file changed before open") }
+    if st.len > limit { fail vfx_bridge_error(path, "VFX file exceeds $limit bytes") }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, limit) catch { _ => fail vfx_bridge_error(path, "cannot read VFX file within $limit bytes") }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+/// Shared by manifests and asset reads. Blood Fs has no openat. Post-read identity checks
+/// detect replacements still present when the path is rechecked.
+pub fn read_anchored_vfx_file(dir: str, name: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { content.VfxError } {
+    if !content.fx_relative_path(name) || name.contains("\0") { fail vfx_bridge_error(name, "invalid relative VFX path") }
+    let root = std.path.resolve(dir) catch { _ => fail vfx_bridge_error(dir, "cannot resolve VFX directory") }
+    let base = std.sys.Fs.lstat(root) catch { _ => fail vfx_bridge_error(dir, "cannot inspect VFX directory") }
+    if base.kind != .Dir { fail vfx_bridge_error(dir, "expected a VFX directory") }
+    let parents: Vec<(str, Option<std.sys.FileId>)> = [(root.clone(), base.file_id())]
+    let at = root.clone()
+    let segments = name.split("/")
+    for i in 0..segments.len() {
+        let segment = segments[i]
+        if segment.is_empty() || segment == "." || segment == ".." { fail vfx_bridge_error(name, "invalid VFX path component") }
+        at = std.path.join(at, segment)
+        let st = std.sys.Fs.lstat(at) catch { _ => fail vfx_bridge_error(at, "cannot inspect VFX path") }
+        if st.kind == .Symlink { fail vfx_bridge_error(at, "symlinks are forbidden in VFX paths") }
+        let resolved = std.path.resolve(at) catch { _ => fail vfx_bridge_error(at, "cannot resolve VFX path") }
+        if resolved == root || !std.path.is_under_in(std.path.host_flavor(), resolved, root) {
+            fail vfx_bridge_error(at, "VFX path escapes directory")
+        }
+        if i + 1 < segments.len() {
+            if st.kind != .Dir { fail vfx_bridge_error(at, "expected a VFX directory") }
+            parents.push((at.clone(), st.file_id()))
+            continue
+        }
+        if st.kind != .File { fail vfx_bridge_error(at, "expected a regular VFX file") }
+        let fd = std.sys.Fs.open(at, .ReadNonBlockNoFollow) catch { _ => fail vfx_bridge_error(at, "cannot open VFX file") }
+        let result = try read_vfx_fd(fd, at, st.file_id(), limit)
+        std.sys.Fs.close_quiet(move fd)
+        let bytes = result?
+        for (path, id) in parents {
+            let now = std.path.resolve(path) catch { _ => fail vfx_bridge_error(path, "cannot resolve VFX parent") }
+            let parent = std.sys.Fs.lstat(path) catch { _ => fail vfx_bridge_error(path, "cannot inspect VFX parent") }
+            if now != path || parent.kind != .Dir || parent.file_id() != id {
+                fail vfx_bridge_error(path, "VFX parent replaced during read")
+            }
+        }
+        let after = std.sys.Fs.lstat(at) catch { _ => fail vfx_bridge_error(at, "cannot recheck VFX file") }
+        if after.kind != .File || after.file_id() != st.file_id() { fail vfx_bridge_error(at, "VFX file replaced during read") }
+        return bytes
+    }
+    fail vfx_bridge_error(name, "empty VFX path")
+}
+
+priv fn vfx_read(dir: str, name: str) -> str needs { std.sys.Fs } fails { content.VfxError } {
+    let bytes = read_anchored_vfx_file(dir, name, content.VFX_MAX_MANIFEST_BYTES)?
+    std.text.from_utf8(bytes) catch { _ => fail vfx_bridge_error("$dir/$name", "expected UTF-8 VFX library") }
+}
+
+/// Reads and validates `recipes.json`, `looks.json`, and `sets.json` from an anchored directory.
+pub fn load_vfx_library(dir: str) -> content.VfxLibrary needs { std.sys.Fs } fails { content.VfxError } {
+    content.VfxLibrary.decode(vfx_read(dir, "recipes.json")?, vfx_read(dir, "looks.json")?, vfx_read(dir, "sets.json")?)?
+}
+
+/// Expand a static GLB primitive once at load time, before registering it on the effect.
+pub fn vfx_glb_mesh(bytes: [u8], mesh_id: u32, primitive: u32 = 0) -> world.VfxMeshData fails { content.VfxError } {
+    let (parts, _) = draw.import_glb_meshes(bytes) catch { _ => fail vfx_bridge_error("mesh.path", "cannot import GLB") }
+    if primitive.to_u64() >= parts.len() { fail vfx_bridge_error("mesh.primitive", "missing GLB primitive") }
+    parts[primitive.to_u64()].vfx_mesh(mesh_id) catch { _ => fail vfx_bridge_error("mesh", "invalid triangle list") }
+}
+
+/// RGB is the square root of each stop over the peak, and the shader squares it again. Linear
+/// eight-bit texels would round a stop below peak / 510 to black.
+pub fn vfx_gradient_lut(s: content.VfxStyleDef) -> draw.CpuTexture fails { content.VfxError } {
+    let peak = s.gradient_peak()?
+    if peak == 0.0 { fail vfx_bridge_error("gradient_stops", "missing ramp") }
+    let bytes = Vec.with_capacity<u8>(1024)
+    let j = 1u64
+    for i in 0..256 {
+        let t = i.to_f32() / 255.0
+        while j + 1 < s.gradient_stops.len() && t > s.gradient_stops[j].t { j += 1 }
+        let a = s.gradient_stops[j - 1]
+        let b = s.gradient_stops[j]
+        let u = std.num.clamp((t - a.t) / (b.t - a.t), 0.0, 1.0)
+        for k in 0..3 {
+            let rgb = a.rgb[k] * (1.0 - u) + b.rgb[k] * u
+            bytes.push((std.num.clamp(rgb / peak, 0.0, 1.0).sqrt() * 255.0 + 0.5).to_u8())
+        }
+        bytes.push(((a.alpha * (1.0 - u) + b.alpha * u) * 255.0 + 0.5).to_u8())
+    }
+    draw.build_cpu_texture_mips("VFX ramp", .Linear, .ClampToEdge, .ClampToEdge, 256, 1, move bytes)
+}
