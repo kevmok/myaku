@@ -88,8 +88,35 @@ function pollPads(pads, keys, deadzone) {
   }
 }
 
+const scrollKeys = new Set(['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'])
+const modifierKey = /^(Shift|Control|Alt|Meta)(Left|Right)$/
+
 /**
- * Attach to a CSS-sized, borderless Canvas2D. poll() consumes edges once per tick.
+ * Fit the backing store to the canvas's CSS box in device pixels. A canvas without
+ * CSS sizing takes its box from the backing store, so at DPR 2 each resize would
+ * double the next one. If a resize moves the box, pin the box it had before.
+ */
+function fitBackingStore(canvas) {
+  const rect = canvas.getBoundingClientRect()
+  const drawableW = Math.round(rect.width * window.devicePixelRatio)
+  const drawableH = Math.round(rect.height * window.devicePixelRatio)
+  const space = { rect, drawableW, drawableH }
+  // A hidden canvas has no box. Shrinking it to 0x0 would collapse it for good.
+  if (!drawableW || !drawableH || (canvas.width === drawableW && canvas.height === drawableH)) return space
+  const style = getComputedStyle(canvas)
+  const { width, height } = style
+  canvas.width = drawableW
+  canvas.height = drawableH
+  const moved = () => style.width !== width || style.height !== height
+  // A fixed ratio alone keeps a responsive width such as 100% responsive.
+  if (moved()) canvas.style.aspectRatio = parseFloat(width) + ' / ' + parseFloat(height)
+  if (moved()) Object.assign(canvas.style, { width, height })
+  return space
+}
+
+/**
+ * Attach to a borderless Canvas2D, or any { canvas, fit, resize(width, height) } whose
+ * resize() updates fit. poll() consumes edges once per tick.
  * Change camera fields in place as the view moves. consumePointer can reserve HUD hits.
  */
 export function attachInput2D(renderer, { camera = {}, deadzone, consumePointer } = {}) {
@@ -103,13 +130,10 @@ export function attachInput2D(renderer, { camera = {}, deadzone, consumePointer 
   let lastDpr, animationFrame
 
   function syncSize() {
-    const rect = canvas.getBoundingClientRect()
-    const dpr = window.devicePixelRatio
-    lastDpr = dpr
-    const drawableW = Math.round(rect.width * dpr)
-    const drawableH = Math.round(rect.height * dpr)
-    renderer.resize(drawableW, drawableH)
-    return { rect, drawableW, drawableH }
+    lastDpr = window.devicePixelRatio
+    const space = fitBackingStore(canvas)
+    if (space.drawableW && space.drawableH) renderer.resize(space.drawableW, space.drawableH)
+    return space
   }
 
   // Chrome can change device scale without a CSS resize or media-query event.
@@ -141,12 +165,26 @@ export function attachInput2D(renderer, { camera = {}, deadzone, consumePointer 
   window.addEventListener('focus', () => { focused = true }, options)
   document.addEventListener('visibilitychange', releaseAll, options)
   window.addEventListener('keydown', e => {
-    if (!focused || document.hidden || e.defaultPrevented || e.repeat || keys.has(e.code)) return
+    if (!focused || document.hidden || e.defaultPrevented) return
+    // Stop the page from scrolling, including on repeats. Leave browser shortcuts
+    // and keys typed into another focused control alone.
+    const active = document.activeElement
+    if (scrollKeys.has(e.code) && !e.ctrlKey && !e.metaKey && !e.altKey && (!active || active.contains(canvas))) {
+      e.preventDefault()
+    }
+    if (e.repeat || keys.has(e.code)) return
     keys.add(e.code)
     pressed.add(e.code)
   }, options)
   window.addEventListener('keyup', e => {
     if (keys.delete(e.code)) released.add(e.code)
+    if (e.key !== 'Meta') return
+    // macOS sends no keyup for a key released while Command is down.
+    for (const code of keys) {
+      if (modifierKey.test(code)) continue
+      keys.delete(code)
+      released.add(code)
+    }
   }, options)
 
   function point(e) {
@@ -172,10 +210,11 @@ export function attachInput2D(renderer, { camera = {}, deadzone, consumePointer 
   canvas.addEventListener('contextmenu', e => e.preventDefault(), options)
   canvas.addEventListener('wheel', e => {
     if (!point(e).inCanvas) return
-    // Browser deltas are positive down. Normalize line/page units to CSS pixels.
-    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? canvas.clientHeight : 1
-    wheelX += e.deltaX * unit
-    wheelY -= e.deltaY * unit
+    // Browser deltas are positive down. Native reports 1.0 per notch, which is
+    // 120 px here. Line and page deltas already count steps.
+    const step = e.deltaMode === WheelEvent.DOM_DELTA_PIXEL ? 120 : 1
+    wheelX += e.deltaX / step
+    wheelY -= e.deltaY / step
     e.preventDefault()
   }, { ...options, passive: false })
 

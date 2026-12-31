@@ -124,17 +124,21 @@ async function opfs(dir, action, slot, bytes) {
         if (error.name !== 'NotFoundError') throw error;
       }
       return;
-    case 'save': {
-      const tmp = crypto.randomUUID() + '.tmp';
-      const staged = await dir.getFileHandle(tmp, { create: true });
-      try {
-        await write(staged, bytes);
-        decode(slot, await read(staged));
-        await publish(dir, name, staged, bytes);
-      } finally {
-        await dir.removeEntry(tmp).catch(() => {});
-      }
-    }
+    case 'save':
+      if (!navigator.locks) return stageAndPublish(dir, slot, bytes);
+      return navigator.locks.request(database, { mode: 'shared' }, () => stageAndPublish(dir, slot, bytes));
+  }
+}
+
+async function stageAndPublish(dir, slot, bytes) {
+  const tmp = crypto.randomUUID() + '.tmp';
+  const staged = await dir.getFileHandle(tmp, { create: true });
+  try {
+    await write(staged, bytes);
+    decode(slot, await read(staged));
+    await publish(dir, slot + '.sav', staged, bytes);
+  } finally {
+    await dir.removeEntry(tmp).catch(() => {});
   }
 }
 
@@ -176,17 +180,39 @@ async function indexed(factory, action, slot, bytes) {
   }
 }
 
+// Saves share this lock and cleanup takes it exclusively, so a staged file seen
+// under the exclusive lock belongs to a page that died, not to another tab.
+async function sweepStaged(dir) {
+  await navigator.locks?.request(database, { ifAvailable: true }, async lock => {
+    if (!lock) return;
+    const staged = [];
+    for await (const [file, entry] of dir.entries()) {
+      if (entry.kind === 'file' && file.endsWith('.tmp')) staged.push(file);
+    }
+    for (const file of staged) await dir.removeEntry(file);
+  });
+}
+
+// Some browsers have OPFS but can only write it from a worker.
+function canWriteOpfs(storage) {
+  return typeof storage?.getDirectory === 'function' && typeof FileSystemFileHandle !== 'undefined' &&
+    typeof FileSystemFileHandle.prototype?.createWritable === 'function';
+}
+
 async function selectBackend(options) {
-  try {
-    const storage = 'storage' in options ? options.storage : navigator.storage;
-    if (storage?.getDirectory) {
+  const storage = 'storage' in options ? options.storage : navigator.storage;
+  if (canWriteOpfs(storage)) {
+    try {
       const root = await storage.getDirectory();
       const dir = await root.getDirectoryHandle(database, { create: true });
+      // Leftover files waste quota but never block saving.
+      await sweepStaged(dir).catch(() => {});
       return { name: 'opfs', run: opfs.bind(null, dir) };
+    } catch (error) {
+      // Policy denies OPFS for good, as in some private windows. After any other
+      // failure, falling back would hide this session's saves from the next one.
+      if (error?.name !== 'SecurityError') throw error;
     }
-  } catch (error) {
-    // Never switch namespaces on quota exhaustion or after selecting a backend.
-    if (failure(error).name === 'QuotaExceeded') throw error;
   }
   const factory = 'indexedDB' in options ? options.indexedDB : globalThis.indexedDB;
   if (!factory) throw new MyakuStorageError('StorageUnavailable');
@@ -200,12 +226,18 @@ export class MyakuWebStorage {
     this.options = options;
   }
 
+  // Keep a backend for the session, but let the next call retry a failed selection.
+  select() {
+    const selection = this.selection ??= selectBackend(this.options);
+    selection.catch(() => { if (this.selection === selection) this.selection = undefined; });
+    return selection;
+  }
+
   async run(action, slot, data) {
     if (action !== 'list') validate(slot);
     const bytes = action === 'save' ? encode(slot, data) : undefined;
     try {
-      this.selection ??= selectBackend(this.options);
-      const backend = await this.selection;
+      const backend = await this.select();
       this.backend = backend.name;
       return await backend.run(action, slot, bytes);
     } catch (error) {

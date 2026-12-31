@@ -1,8 +1,10 @@
 // Call activate() from a user gesture. No context, producer calls or timers before it.
 // renderBlock(frames) returns borrowed, interleaved stereo Float32Array at 48 kHz.
+// workletUrl overrides the sibling audio_worklet.js, such as with a verified blob URL.
 export class MyakuWebAudio {
-  constructor(renderBlock) {
+  constructor(renderBlock, { workletUrl } = {}) {
     this.renderBlock = renderBlock;
+    this.workletUrl = workletUrl;
     this.context = this.node = null;
     this.closed = this.playing = false;
     this.epoch = this.request = 0;
@@ -18,30 +20,35 @@ export class MyakuWebAudio {
   async activate() {
     if (this.closed) return false;
     if (!globalThis.AudioContext || !globalThis.AudioWorkletNode) return false;
+    let ctx = this.context;
     try {
-      if (!this.context) {
-        this.context = new AudioContext({ sampleRate: 48000 });
-        this.context.addEventListener('statechange', this.onState);
+      if (!ctx) {
+        ctx = this.context = new AudioContext({ sampleRate: 48000 });
+        ctx.addEventListener('statechange', this.onState);
         document.addEventListener('visibilitychange', this.onVisibility);
       }
       // Resume synchronously in the gesture, before awaiting module loading.
-      const state = document.hidden ? this.context.suspend() : this.context.resume();
+      const state = document.hidden ? ctx.suspend() : ctx.resume();
       this.loading ??= this.init();
       await Promise.all([state, this.loading]);
+      if (this.context !== ctx) return false;
+      this.error = undefined;
       this.sync();
       return !this.closed;
     } catch (error) {
       // Hosts can continue silently on browsers without a usable audio device/worklet.
+      // A failed worklet fetch stays failed for its context, so the next gesture
+      // starts over with a new one. Skip that if another call already has.
       this.error = error;
-      await this.close();
+      if (this.context === ctx) await this.release();
       return false;
     }
   }
 
   async init() {
     const ctx = this.context;
-    await ctx.audioWorklet.addModule(new URL('./audio_worklet.js', import.meta.url));
-    if (this.closed) return;
+    await ctx.audioWorklet.addModule(this.workletUrl ?? new URL('./audio_worklet.js', import.meta.url));
+    if (this.context !== ctx) return;
     this.node = new AudioWorkletNode(ctx, 'myaku-pcm', {
       numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2],
     });
@@ -100,16 +107,22 @@ export class MyakuWebAudio {
   async close() {
     if (this.closed) return;
     this.closed = true;
+    await this.release();
+  }
+
+  async release() {
+    const { context, node } = this;
+    this.context = this.node = this.loading = null;
     this.playing = false;
     document.removeEventListener('visibilitychange', this.onVisibility);
-    this.context?.removeEventListener('statechange', this.onState);
-    if (this.node) {
-      this.node.port.onmessage = this.node.onprocessorerror = null;
-      this.node.port.close();
-      this.node.disconnect();
+    context?.removeEventListener('statechange', this.onState);
+    if (node) {
+      node.port.onmessage = node.onprocessorerror = null;
+      node.port.close();
+      node.disconnect();
     }
     for (const { reject } of this.pending.values()) reject(new Error('Audio closed'));
     this.pending.clear();
-    if (this.context && this.context.state !== 'closed') await this.context.close();
+    if (context && context.state !== 'closed') await context.close();
   }
 }

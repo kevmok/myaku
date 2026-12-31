@@ -6,8 +6,9 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { findChrome } from './chrome_cdp.mjs'
 
-const chromePath = process.env.CHROME_BIN ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+const chromePath = findChrome()
 const host = '127.0.0.1'
 
 async function browserSuite() {
@@ -229,10 +230,22 @@ async function browserSuite() {
     const { left, top } = canvas.getBoundingClientRect()
     const x = left + 100, y = top + 100
     for (const b of [0, 1, 2]) mouse('mousedown', x, y, b)
-    canvas.dispatchEvent(new WheelEvent('wheel', { clientX: x, clientY: y, deltaX: 2, deltaY: 3 }))
+    const wheel = init => canvas.dispatchEvent(new WheelEvent('wheel', { clientX: x, clientY: y, ...init }))
+    wheel({ deltaX: 240, deltaY: 360 })
     const down = input.poll()
     check(down.pointerHeld === 7 && down.pointerPressed === 7 && down.wheelX === 2 &&
       down.wheelY === -3 && down.aimValid, 'mouse and wheel')
+    // Native reports 1.0 for one notch away from the user.
+    wheel({ deltaY: -120 })
+    check(input.poll().wheelY === 1, 'one 120 px notch')
+    wheel({ deltaY: -30 })
+    wheel({ deltaY: -30 })
+    check(input.poll().wheelY === 0.5, 'partial notches accumulate')
+    for (const deltaMode of [WheelEvent.DOM_DELTA_LINE, WheelEvent.DOM_DELTA_PAGE]) {
+      wheel({ deltaMode, deltaX: 1, deltaY: -1 })
+      const step = input.poll()
+      check(step.wheelX === 1 && step.wheelY === 1, 'wheel steps in mode ' + deltaMode)
+    }
     for (const b of [0, 1, 2]) mouse('mouseup', x, y, b)
     const up = input.poll()
     check(up.pointerReleased === 7 && !up.pointerDown && !up.wheelY, 'mouse release')
@@ -262,9 +275,110 @@ async function browserSuite() {
     window.dispatchEvent(new Event('focus'))
   }
 
+  // Every backing size an auto-sized canvas passes through, over real frames.
+  // Before pinning, each one fed the next at any DPR but 1.
+  async function autoSized(dpr) {
+    check(near(devicePixelRatio, dpr), 'CDP DPR ' + dpr)
+    const layouts = {
+      unstyled: ['', '', 300, 150, 300],
+      capped: ['', 'max-width:100%;min-width:320px', 300, 150, 320],
+      // One pixel of rounding on the width moves a tall canvas by more than one.
+      responsive: ['width:200.4px', 'width:100%', 300, 900, 200.4],
+    }
+    const seen = {}
+    for (const [name, [outer, style, width, height, cssWidth]] of Object.entries(layouts)) {
+      const box = Object.assign(document.body.appendChild(document.createElement('div')), { style: outer })
+      const auto = Object.assign(document.createElement('canvas'), { width, height, style })
+      box.append(auto)
+      const view = new Canvas2D(auto, { atlas: { width: 8, height: 4, rgba } })
+      const controls = attachInput2D(view)
+      const sizes = new Set()
+      for (let i = 0; i < 20; i++) {
+        await nextFrame()
+        controls.poll()
+        window.dispatchEvent(new Event('resize'))
+        sizes.add(auto.width + 'x' + auto.height)
+      }
+      seen[name] = [...sizes].join()
+      const want = cssWidth * dpr
+      check(sizes.size === 1 && Math.abs(auto.width - want) <= 0.5 &&
+        Math.abs(auto.getBoundingClientRect().width - cssWidth) < 0.05 &&
+        view.fit.drawableW === auto.width, `${name} canvas at DPR ${dpr}: ${seen[name]}, expected width ${want}`)
+      if (name === 'responsive') {
+        box.style.width = '260px'
+        controls.poll()
+        check(auto.width === Math.round(260 * dpr), 'a responsive canvas stopped following its container')
+      }
+      controls.dispose()
+      view.dispose()
+      box.remove()
+    }
+    // A canvas attached while hidden must still have a size once it is shown.
+    const late = Object.assign(document.body.appendChild(document.createElement('canvas')), { style: 'display:none' })
+    const view = new Canvas2D(late, { atlas: { width: 8, height: 4, rgba } })
+    const controls = attachInput2D(view)
+    controls.poll()
+    late.style.display = 'block'
+    controls.poll()
+    check(late.width === Math.round(300 * dpr) && late.height === Math.round(150 * dpr), 'hidden canvas collapsed to ' + late.width)
+    controls.dispose()
+    view.dispose()
+    late.remove()
+    return seen
+  }
+
+  // The same unstyled canvas moves between displays of different density.
+  const roaming = []
+  let roamer
+  async function roam(dpr) {
+    if (!roamer) {
+      const view = new Canvas2D(document.body.appendChild(document.createElement('canvas')), { atlas: { width: 8, height: 4, rgba } })
+      roamer = { view, controls: attachInput2D(view) }
+    }
+    for (let i = 0; i < 5; i++) await nextFrame()
+    roaming.push(roamer.view.canvas.width / dpr)
+    return roaming
+  }
+
+  function keyboard() {
+    const key = (type, init, target = document.activeElement) => {
+      const event = new KeyboardEvent(type, { bubbles: true, cancelable: true, ...init })
+      target.dispatchEvent(event)
+      return event
+    }
+    for (const code of ['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']) {
+      check(key('keydown', { code }).defaultPrevented, code + ' scrolls the page')
+      check(key('keydown', { code, repeat: true }).defaultPrevented, code + ' repeat scrolls the page')
+      key('keyup', { code })
+    }
+    check(!key('keydown', { code: 'KeyA' }).defaultPrevented, 'KeyA was blocked')
+    key('keyup', { code: 'KeyA' })
+    check(!key('keydown', { code: 'ArrowLeft', altKey: true }).defaultPrevented, 'Alt+Left was blocked')
+    key('keyup', { code: 'ArrowLeft' })
+    const field = document.body.appendChild(document.createElement('input'))
+    field.focus()
+    check(!key('keydown', { code: 'Space' }).defaultPrevented, 'Space was blocked in a text field')
+    key('keyup', { code: 'Space' })
+    field.remove()
+    input.poll()
+
+    // macOS: Cmd down, A down, A up (never sent), Cmd up.
+    key('keydown', { code: 'ShiftLeft', key: 'Shift' })
+    key('keydown', { code: 'MetaLeft', key: 'Meta' })
+    key('keydown', { code: 'KeyA', key: 'a', metaKey: true })
+    check(input.poll().keys.has('KeyA'), 'Cmd+A not held')
+    key('keyup', { code: 'MetaLeft', key: 'Meta' })
+    const up = input.poll()
+    check(!up.keys.has('KeyA') && up.released.has('KeyA') && !up.moveX, 'Cmd+A left KeyA stuck')
+    check(up.keys.has('ShiftLeft') && !up.keys.has('MetaLeft'), 'Cmd release changed the held modifiers')
+    key('keyup', { code: 'ShiftLeft', key: 'Shift' })
+    input.poll()
+  }
+
   policies()
   window.suite = {
-    sweep, resize, dprChange, pixels, recovery, devices, release,
+    sweep, resize, dprChange, pixels, recovery, devices, release, autoSized, roam, keyboard,
+    idle: () => { input.poll() },
     totals: () => ({ interiors, bars, dispatched, fits }),
     dispose() { input.dispose(); renderer.dispose() },
   }
@@ -351,9 +465,32 @@ async function run({ send, evaluate, loaded }, url) {
   await setDpr(2)
   await evaluate('suite.dprChange()')
   console.log(`[Causal] ResizeObserver + same-task resize, DPR 1→2, scale ${scale}→3, stale fit rejected`)
+  for (const dpr of [2, 1.25, 0.8]) {
+    await setDpr(dpr)
+    const sizes = await evaluate(`suite.autoSized(${dpr})`)
+    console.log(`[Causal] DPR ${dpr}, 20 resizing frames each, one backing size: ${Object.entries(sizes).map(e => e.join(' ')).join(', ')}`)
+  }
+  let widths
+  for (const dpr of [1, 2, 0.8, 1.25, 1]) {
+    await setDpr(dpr)
+    widths = await evaluate(`suite.roam(${dpr})`)
+  }
+  if (widths.some(width => width !== 300)) throw new Error('Unstyled CSS width drifted across DPR changes ' + widths)
+  console.log(`[Causal] One unstyled canvas across DPR 1, 2, 0.8, 1.25, 1 kept its ${widths[0]} px CSS width`)
+  await setDpr(2)
   const { blocks, blackBars, covered, visible } = await evaluate('suite.pixels()')
   console.log(`[Observed] ${blocks} exact 1×/2×/3× blocks, ${blackBars} black bar pixels, ${visible} visible HUD glyph pixels, 0/${covered} covered pixels leaked`)
   await evaluate('suite.devices()')
+  await evaluate('suite.keyboard()')
+  // A trusted key press, which can actually scroll a tall page.
+  await evaluate(`document.body.insertAdjacentHTML('beforeend', '<div id="tall" style="position:absolute;top:0;width:1px;height:9000px"></div>')`)
+  const space = { code: 'Space', key: ' ', text: ' ', windowsVirtualKeyCode: 32 }
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', ...space })
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', ...space })
+  const scrolled = await evaluate(`new Promise(done => setTimeout(() => { done(scrollY); document.querySelector('#tall').remove() }, 300))`)
+  if (scrolled) throw new Error('Space scrolled the page by ' + scrolled)
+  await evaluate('suite.idle()')
+  console.log('[Causal] 120 px notch = 1.0, Space and arrows never scroll, text fields and shortcuts keep them, Cmd release frees KeyA')
   for (const type of ['blur', 'visibilitychange']) {
     const key = { code: 'KeyW', key: 'w', windowsVirtualKeyCode: 87 }
     await send('Input.dispatchKeyEvent', { type: 'keyDown', ...key })

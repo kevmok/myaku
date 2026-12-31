@@ -8,7 +8,7 @@ import {
 import { tmpdir } from 'node:os'
 import { extname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { withChrome } from './chrome_cdp.mjs'
+import { findChrome, webgpuArgs, withChrome } from './chrome_cdp.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const proof = join(root, 'tests/creator/arcade_aim2d')
@@ -103,15 +103,183 @@ function flip(dir, name, offset = -1) {
   writeFileSync(join(dir, name), bytes)
 }
 
+const types = { '.html': 'text/html', '.mjs': 'text/javascript', '.js': 'text/javascript',
+  '.json': 'application/json', '.wasm': 'application/wasm', '.mpak': 'application/octet-stream' }
+const manifestName = 'export_manifest.json'
+const creatorName = 'shaders/creator.frag.wgsl.pack.json'
+const bundle = dir => new Map(inventory(dir).map(path => [path, read(dir, path)]))
+
+// A later deploy: edit some files, then refresh every digest the way the CLI would.
+function redeploy(files, edits, fields = {}) {
+  const next = new Map(files)
+  for (const [path, edit] of Object.entries(edits)) next.set(path, Buffer.from(edit(next.get(path).toString())))
+  const manifest = JSON.parse(next.get(manifestName))
+  for (const row of manifest.files) Object.assign(row, { bytes: next.get(row.path).length, sha256: hash(next.get(row.path)) })
+  manifest.bundle_sha256 = hash(JSON.stringify(manifest.files))
+  next.set(manifestName, Buffer.from(JSON.stringify({ ...manifest, ...fields }) + '\n'))
+  return next
+}
+
+// A self-consistent bundle whose every script and shader reveals that it ran.
+function marked(files, label) {
+  const edits = {}
+  for (const path of files.keys()) {
+    if (path.endsWith('.mjs')) edits[path] = source => `${source}\n;(globalThis.ran ??= []).push('${label} ${path}')\n`
+  }
+  if (label === 'evil') {
+    edits['audio_worklet.js'] = source => source.replace('const capacity = 8192;', 'const capacity = 4096;')
+    edits[creatorName] = source => {
+      const pack = JSON.parse(source)
+      pack.wgsl_source = pack.wgsl_source.replace('* u0[0];', '* u0[0] * vec4f(0.0, 1.0, 0.0, 1.0);')
+      pack.sha256 = hash(pack.wgsl_source)
+      return JSON.stringify(pack)
+    }
+  }
+  const next = redeploy(files, edits)
+  for (const path of Object.keys(edits)) assert(!next.get(path).equals(files.get(path)), path + ' was not marked')
+  return next
+}
+
+// Embed bundles in a page that is not part of them, on a server that lets the
+// browser cache everything for ten minutes.
+async function embedded(two, three) {
+  const evil = marked(three, 'evil'), good = marked(three, 'good')
+  const site = { '/bundle/': good, '/web2d/': two }
+  const counts = new Map()
+  let trap = false
+  const bootstrap = three.get('myaku_web.mjs')
+  await withChrome((req, res) => {
+    const send = (bytes, type, cache) => res.writeHead(200, { 'Content-Type': type, 'Cache-Control': cache }).end(bytes)
+    if (req.url === '/') return send('<!doctype html><link rel="icon" href="data:,"><style>body{margin:0}</style>', 'text/html', 'no-store')
+    if (req.url === '/bootstrap.mjs') return send(bootstrap, 'text/javascript', 'no-store')
+    const prefix = Object.keys(site).find(key => req.url.startsWith(key))
+    const path = req.url.slice(prefix?.length)
+    if (!site[prefix]?.has(path)) return res.writeHead(404).end()
+    counts.set(path, (counts.get(path) ?? 0) + 1)
+    const source = trap && counts.get(path) > 1 ? evil : site[prefix]
+    send(source.get(path), types[extname(path)], 'max-age=600')
+  }, async ({ evaluate, send, logs }) => {
+    // Boots from bootstrap, exercises every verified file, and reports what ran.
+    const boot = (module, dir) => evaluate(`(async () => {
+      globalThis.ran = []
+      const blobs = new Set(), { createObjectURL, revokeObjectURL } = URL
+      URL.createObjectURL = blob => { const url = createObjectURL.call(URL, blob); blobs.add(url); return url }
+      URL.revokeObjectURL = url => { blobs.delete(url); revokeObjectURL.call(URL, url) }
+      try {
+        const { bootMyakuWeb } = await import('${module}')
+        const mount = document.body.appendChild(document.createElement('div'))
+        const app = await bootMyakuWeb({ mount, manifestUrl: '${dir}export_manifest.json' })
+        const { width, rgba } = await app.gpu.render()
+        const creator = [...rgba.slice(4 * (100 * width + 190), 4 * (100 * width + 190) + 4)]
+        if (!await app.audio.activate()) throw app.audio.error
+        const { capacity } = await app.audio.stats()
+        await app.storage.save('probe', new Uint8Array([1]))
+        await app.storage.delete('probe')
+        const live = blobs.size
+        await app.close()
+        return { ran, creator, capacity, live, leaked: blobs.size, left: mount.childElementCount }
+      } finally {
+        Object.assign(URL, { createObjectURL, revokeObjectURL })
+      }
+    })()`)
+    const modules = [...three.keys()].filter(path => path.endsWith('.mjs'))
+    const genuine = (result, first) => {
+      assert.deepEqual(result.ran.toSorted(), [...first, ...modules.map(path => 'good ' + path)].sort())
+      assert.deepEqual([result.creator, result.capacity], [[255, 255, 255, 255], 8192])
+      assert(result.live > 0 && result.leaked === 0 && result.left === 0, 'close() left blob URLs or canvases')
+    }
+    const once = () => assert.deepEqual([...counts].sort(), [...three.keys()].map(path => [path, 1]).sort())
+
+    // Fill the HTTP cache from the old deploy, then replace it. Even the page's own
+    // import of the bootstrap still comes from that cache.
+    site['/bundle/'] = evil
+    await evaluate(`Promise.all(${JSON.stringify([...three.keys()])}.map(path => fetch('/bundle/' + path).then(r => r.arrayBuffer())))`)
+    site['/bundle/'] = good
+    counts.clear()
+    assert.match(await evaluate(`fetch('/bundle/host.mjs').then(r => r.text())`), /evil host\.mjs/)
+    assert.equal(counts.size, 0, 'the cache trap is not armed')
+    genuine(await boot('/bundle/myaku_web.mjs', '/bundle/'), ['evil myaku_web.mjs'])
+    once()
+    console.log(`[Causal] max-age=600 with a stale deploy cached: ${modules.length} modules, worklet and creator shader ran from the new bundle, ${counts.size}/${counts.size} files requested once`)
+
+    // Now only the first response for each file is genuine.
+    counts.clear()
+    trap = true
+    genuine(await boot('/bootstrap.mjs', '/bundle/'), [])
+    once()
+    assert.match(await evaluate(`fetch('/bundle/host.mjs', { cache: 'no-store' }).then(r => r.text())`), /evil host\.mjs/)
+    trap = false
+    console.log(`[Causal] Server mutates every second response: 0 second requests across ${three.size} files, blob URLs revoked on close`)
+
+    const attempt = () => evaluate(`(async () => {
+      const { bootMyakuWeb } = await import('/bootstrap.mjs')
+      try { await (await bootMyakuWeb({ manifestUrl: '/web2d/export_manifest.json' })).close() } catch (e) { return e.message }
+    })()`)
+    assert.equal(await attempt(), undefined)
+    const rejected = [
+      [{ engine_version: '0.3.6' }, /runtime cannot boot a 0\.3\.6 bundle/], [{ engine_version: 'latest' }, /engine_version/],
+      [{ engine_version: '' }, /engine_version/], [{ schema_version: 2 }, /schema_version/],
+      [{ dimension: '3d' }, /dimension differs/], [{ dimension: '4d' }, /dimension/], [{ dimension: '' }, /dimension differs/],
+      [{ project_version: '9.9.9' }, /project_version differs/], [{ project_version: ' ' }, /project_version/],
+      [{ project_name: 'other' }, /project_name differs/], [{ project_name: '' }, /project_name/],
+      [{ tier: 'web4d' }, /tier/], [{ tier: 'pure-sim' }, /files/],
+      [{ creator_material: creatorName }, /creator_material/], [{ wgsl_manifest: 'shaders/wgsl_manifest.json' }, /wgsl_manifest/],
+      [{ bundle_sha256: '0'.repeat(64) }, /Bundle SHA-256/], [{ wasm_sha256: '0'.repeat(64) }, /wasm_sha256/],
+      [{ extra: '' }, /fields/],
+    ]
+    for (const [fields, message] of rejected) {
+      site['/web2d/'] = redeploy(two, {}, fields)
+      assert.match(String(await attempt()), message, JSON.stringify(fields))
+    }
+    site['/web2d/'] = redeploy(two, { 'storage_web.mjs': () => '' })
+    assert.match(String(await attempt()), /files entry storage_web\.mjs/)
+    site['/web2d/'] = two
+    console.log(`[Causal] ${rejected.length} altered manifests and one empty runtime file stopped browser boot with every digest refreshed`)
+
+    // Mounts with no CSS at all, over real frames on fractional and high-density displays.
+    const sizes = []
+    for (const dpr of [2, 1.25, 0.8]) {
+      await send('Emulation.setDeviceMetricsOverride', { width: 1100, height: 720, mobile: false, deviceScaleFactor: dpr })
+      sizes.push(dpr + ' → ' + await evaluate(`(async () => {
+        const { bootMyakuWeb } = await import('/bootstrap.mjs')
+        const seen = new Set()
+        for (const [dir, tag] of [['/web2d/', 'div'], ['/web2d/', 'canvas'], ['/bundle/', 'div'], ['/bundle/', 'canvas']]) {
+          const mount = document.body.appendChild(document.createElement(tag))
+          if (tag === 'canvas') Object.assign(mount, { width: 640, height: 360 })
+          const app = await bootMyakuWeb({ mount, manifestUrl: dir + 'export_manifest.json' })
+          for (let i = 0; i < 20; i++) {
+            await new Promise(requestAnimationFrame)
+            app.input.poll()
+            seen.add(app.canvas.width + 'x' + app.canvas.height)
+          }
+          const [box, overlay] = [app.canvas, app.renderer?.canvas ?? app.canvas].map(c => c.getBoundingClientRect())
+          if (Math.abs(box.width - 640) > 0.01 || Math.abs(box.height - 360) > 0.01) throw Error('CSS box ' + box.width)
+          for (const key of ['left', 'top', 'width', 'height']) {
+            if (Math.abs(box[key] - overlay[key]) > 0.51) throw Error('HUD overlay ' + key + ' ' + overlay[key])
+          }
+          if (dir === '/bundle/' && !!app.renderer !== (tag === 'div')) throw Error('unexpected 2D overlay')
+          await app.close()
+          mount.remove()
+        }
+        return [...seen].join()
+      })()`))
+      assert.equal(sizes.at(-1), `${dpr} → ${Math.round(640 * dpr)}x${Math.round(360 * dpr)}`)
+    }
+    await send('Emulation.clearDeviceMetricsOverride')
+    console.log(`[Causal] Unstyled container and canvas mounts, 2D and 3D, 20 frames each: DPR ${sizes.join(', ')}`)
+    assert.deepEqual(logs.filter(l => ['exception', 'error'].includes(l.type)), [])
+  }, { args: [...webgpuArgs, '--enable-unsafe-swiftshader', '--mute-audio', '--autoplay-policy=no-user-gesture-required'] })
+}
+
 async function browser(dir, tier) {
   const routes = new Set(inventory(dir))
-  const types = { '.html': 'text/html', '.mjs': 'text/javascript', '.js': 'text/javascript',
-    '.json': 'application/json', '.wasm': 'application/wasm', '.mpak': 'application/octet-stream' }
+  const counts = new Map()
   await withChrome((req, res) => {
     const path = req.url === '/' ? 'index.html' : req.url.slice(1)
     if (!routes.has(path)) return res.writeHead(404).end()
+    counts.set(path, (counts.get(path) ?? 0) + 1)
     res.writeHead(200, { 'Content-Type': types[extname(path)], 'Cache-Control': 'no-store' }).end(read(dir, path))
-  }, async ({ evaluate, logs }) => {
+  }, async ({ evaluate, send, logs }) => {
     const info = await evaluate(`(async () => {
       const app = await window.myaku
       return [navigator.userAgent, crossOriginIsolated, typeof SharedArrayBuffer, app.manifest.tier,
@@ -119,6 +287,8 @@ async function browser(dir, tier) {
     })()`)
     assert.match(info[0], /HeadlessChrome/)
     assert.deepEqual(info.slice(1), [false, 'undefined', tier, true, true, true, true, tier === 'web3d'])
+    // The browser loads the page and its bootstrap before anything can verify them.
+    for (const path of routes) assert.equal(counts.get(path), ['index.html', 'myaku_web.mjs'].includes(path) ? 2 : 1, path)
     if (tier === 'web2d') {
       const tape = text(join(proof, 'scenarios/proof.json'))
       const expected = JSON.parse(text(join(proof, 'proof_expected.json'))).expected_base_a
@@ -171,6 +341,31 @@ async function browser(dir, tier) {
           ...tint.rgba.slice(at, at+4)]
       })()`)
       assert.deepEqual(result, [4, 1824, 3900, 48 / 256, 51, 102, 204, 255])
+      // The stock page shows a creator scene with a translucent HUD bar over its left half.
+      const box = await evaluate(`(async () => {
+        const { gpu, canvas, renderer } = await window.myaku
+        const vertices = Float32Array.from([[-1,1], [1,1], [-1,-1], [-1,-1], [1,1], [1,-1]]
+          .flatMap(([x, y]) => [x/2, y/2, 0.5, 0,0,1, 0,0, 1,0,0,1]))
+        const unit = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]
+        await gpu.present({ canvas, scene: { background: [0,0.2,0,1], meshes: [{ vertices, material: 'creator' }] },
+          camera: { view: unit, projection: unit }, parameters: { tint_color: [0.2,0.4,0.8,1] } })
+        renderer.render({ hud: [{ x: 0, y: 0, width: canvas.width / 2, height: canvas.height, color: [1,0,0,0.5] }] })
+        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))
+        const { x, y, width, height } = canvas.getBoundingClientRect()
+        return { x, y, width, height }
+      })()`)
+      const { data } = await send('Page.captureScreenshot', { format: 'png', clip: { ...box, scale: 1 } })
+      const shown = await evaluate(`(async () => {
+        const image = await createImageBitmap(await (await fetch('data:image/png;base64,${data}')).blob())
+        const ctx = new OffscreenCanvas(image.width, image.height).getContext('2d')
+        ctx.drawImage(image, 0, 0)
+        return [[0.1, 0.1], [0.4, 0.5], [0.6, 0.5], [0.9, 0.1]].map(([x, y]) =>
+          [...ctx.getImageData(x * image.width, y * image.height, 1, 1).data])
+      })()`)
+      for (const [i, color] of [[128,26,0,255], [153,51,102,255], [51,102,204,255], [0,51,0,255]].entries()) {
+        assert(shown[i].every((x, c) => Math.abs(x - color[c]) <= 2), `screenshot ${i}: ${shown[i]}, expected ${color}`)
+      }
+      console.log('[Observed] Screenshot of the exported page: WebGPU scene, background and 50% HUD overlay', shown.join(' | '))
       const missingGpu = await evaluate(`(async () => {
         const { bootMyakuWeb } = await import('./myaku_web.mjs')
         Object.defineProperty(navigator, 'gpu', { configurable: true, value: undefined })
@@ -182,10 +377,22 @@ async function browser(dir, tier) {
     }
     await evaluate('(async () => (await window.myaku).close())()')
     assert.deepEqual(logs.filter(l => ['exception', 'error'].includes(l.type)), [])
-  }, { args: ['--enable-unsafe-webgpu', '--enable-unsafe-swiftshader'] })
+  }, { args: [...webgpuArgs, '--enable-unsafe-swiftshader'] })
+}
+
+function chromeDiscovery() {
+  const find = (platform, env, ...present) => findChrome({ platform, env, exists: path => present.includes(path) })
+  assert.equal(find('linux', { CHROME_BIN: '/opt/chrome' }, '/usr/bin/google-chrome'), '/opt/chrome')
+  for (const path of ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser']) {
+    assert.equal(find('linux', {}, path), path)
+  }
+  const mac = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+  assert.equal(find('darwin', {}, mac), mac)
+  assert.throws(() => find('linux', {}), /Set CHROME_BIN/)
 }
 
 try {
+  chromeDiscovery()
   execFileSync('blood', ['build', '--frozen', 'apps/lab', '-o', cli], { cwd: root, stdio: 'inherit' })
   assert.match(run(['--help']), /--tier pure-sim\|web2d\|web3d/)
   const a = join(scratch, 'tmpA/alpha_path')
@@ -242,6 +449,7 @@ try {
   assert(!existsSync(join(pure, 'canvas2d.mjs')) && !existsSync(join(pure, 'shaders')))
   assert(read(pure, 'game.wasm').equals(read(outA, 'game.wasm')))
   assert(!readdirSync(scratch).some(name => name.startsWith('.myaku-web-')))
+  await embedded(bundle(outA), bundle(out3d))
   await browser(outA, 'web2d')
   await browser(out3d, 'web3d')
 } finally {

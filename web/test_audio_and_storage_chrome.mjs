@@ -5,8 +5,9 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { findChrome } from './chrome_cdp.mjs';
 
-const chrome = process.env.CHROME_PATH ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const chrome = findChrome();
 
 // Chrome's debugging pipe uses NUL-delimited CDP messages on fds 3 and 4.
 function connect(child) {
@@ -61,9 +62,13 @@ async function verify(child, origin) {
   await Promise.all([wait('Page.loadEventFired'), page('Page.navigate', { url: origin })]);
   await run(structural);
   await run(audio);
+  await run(audioRetry);
+  // One for audio(), one failed and one retried gesture, and the blob's source.
+  if (workletRequests !== 4) throw new Error('Expected 4 worklet requests, got ' + workletRequests);
   await run(storage, 'save');
   await Promise.all([wait('Page.loadEventFired'), page('Page.reload')]);
   await run(storage, 'reload');
+  await run(backends);
   if (exceptions.length) throw new Error(JSON.stringify(exceptions));
 }
 
@@ -229,6 +234,121 @@ async function audio() {
   return receipts;
 }
 
+async function audioRetry() {
+  const { MyakuWebAudio } = await import('/audio_web.mjs');
+  const check = (condition, message) => { if (!condition) throw new Error(message); };
+  const tone = frames => new Float32Array(frames * 2).fill(0.25);
+  const contexts = [];
+  const Native = AudioContext;
+  window.AudioContext = class extends Native {
+    constructor(options) { super(options); contexts.push(this); }
+  };
+  try {
+    // The server fails the first worklet request. Two gestures share that failure.
+    const host = new MyakuWebAudio(tone);
+    check((await Promise.all([host.activate(), host.activate()])).every(ok => ok === false), 'Broken worklet activated');
+    check(host.error && !host.closed && !host.context && contexts.length === 1 && contexts[0].state === 'closed',
+          'Failed activation left ' + contexts.map(c => c.state));
+    check(await host.activate(), 'Second gesture stayed silent: ' + host.error);
+    await new Promise(resolve => setTimeout(resolve, 250));
+    const stats = await host.stats();
+    check(!host.error && stats.framesRendered > 4096 && stats.peakLevel === 0.25, 'Retry PCM ' + JSON.stringify(stats));
+    await host.close();
+    check(await host.activate() === false && contexts.length === 2, 'Closed audio restarted');
+
+    // A verified worklet arrives as a blob URL, never from the server.
+    const source = await (await fetch('/audio_worklet.js')).blob();
+    const workletUrl = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+    const local = new MyakuWebAudio(tone, { workletUrl });
+    check(await local.activate(), 'Blob worklet: ' + local.error);
+    URL.revokeObjectURL(workletUrl);
+    await local.close();
+    return ['[Causal] Worklet HTTP 503 failed 2 overlapping gestures, the next rendered ' + stats.framesRendered +
+            ' frames in a new context, blob worklet activated'];
+  } finally {
+    window.AudioContext = Native;
+  }
+}
+
+// Which backend a session uses when OPFS is missing, denied or briefly failing.
+async function backends() {
+  const { MyakuWebStorage, MyakuStorageError } = await import('/storage_web.mjs');
+  const check = (condition, message) => { if (!condition) throw new Error(message); };
+  const same = (a, b) => a?.length === b.length && b.every((v, i) => a[i] === v);
+  const data = new Uint8Array([9, 0, 255, 7]), other = new Uint8Array([1, 2]);
+  const unavailable = promise => promise.then(() => { throw new Error('Expected StorageUnavailable'); }, error => {
+    if (!(error instanceof MyakuStorageError) || error.name !== 'StorageUnavailable') throw error;
+  });
+  const root = await navigator.storage.getDirectory();
+  const opfsFiles = async () => {
+    const names = [];
+    for await (const name of (await root.getDirectoryHandle('myaku_saves_v1', { create: true })).keys()) names.push(name);
+    return names.sort();
+  };
+  const idb = new MyakuWebStorage({ storage: null });
+  async function without(target, key, run) {
+    const own = Object.getOwnPropertyDescriptor(target, key);
+    delete target[key];
+    try { await run(); } finally { Object.defineProperty(target, key, own); }
+  }
+
+  await without(FileSystemFileHandle.prototype, 'createWritable', async () => {
+    const store = new MyakuWebStorage();
+    await store.save('old_safari', data);
+    check(store.backend === 'indexedDB' && same(await store.load('old_safari'), data) &&
+          same(await idb.load('old_safari'), data) && !(await opfsFiles()).length, 'createWritable fallback');
+    await store.delete('old_safari');
+  });
+  await without(window, 'FileSystemFileHandle', async () => {
+    const store = new MyakuWebStorage();
+    await store.save('no_handle', data);
+    check(store.backend === 'indexedDB' && same(await store.load('no_handle'), data), 'missing FileSystemFileHandle');
+    await store.delete('no_handle');
+  });
+
+  // A failed selection must be neither remembered nor diverted.
+  let failures = 1, name = 'UnknownError';
+  const storage = { getDirectory: () => failures-- > 0
+    ? Promise.reject(new DOMException('Injected', name)) : navigator.storage.getDirectory() };
+  const store = new MyakuWebStorage({ storage });
+  await unavailable(store.save('slot', data));
+  check(await idb.load('slot') === null && !store.backend, 'transient selection failure wrote to IndexedDB');
+  await store.save('slot', data);
+  check(store.backend === 'opfs' && same(await store.load('slot'), data), 'selection was not retried');
+
+  // The same holds once OPFS is selected.
+  const { createWritable } = FileSystemFileHandle.prototype;
+  FileSystemFileHandle.prototype.createWritable = () => Promise.reject(new DOMException('Injected', 'InvalidStateError'));
+  try {
+    await unavailable(store.save('slot', other));
+  } finally {
+    FileSystemFileHandle.prototype.createWritable = createWritable;
+  }
+  check(store.backend === 'opfs' && await idb.load('slot') === null && same(await store.load('slot'), data),
+        'transient write failure split the backends');
+  await store.save('slot', other);
+  check(same(await store.load('slot'), other), 'write after a transient failure');
+
+  // Policy denial never clears, so those browsers keep a working IndexedDB.
+  failures = Infinity;
+  name = 'SecurityError';
+  const denied = new MyakuWebStorage({ storage });
+  await denied.save('denied', data);
+  check(denied.backend === 'indexedDB' && same(await denied.load('denied'), data), 'denied OPFS fallback');
+  await denied.delete('denied');
+
+  // A dead page's staged file goes. One another tab is still writing stays.
+  const dir = await root.getDirectoryHandle('myaku_saves_v1');
+  await dir.getFileHandle('orphan.tmp', { create: true });
+  await navigator.locks.request('myaku_saves_v1', { mode: 'shared' }, () => new MyakuWebStorage().list());
+  check((await opfsFiles()).includes('orphan.tmp'), 'cleanup ran during another save');
+  check(same(await new MyakuWebStorage().list(), ['slot']) && same(await opfsFiles(), ['slot.sav']),
+        'orphan remained ' + await opfsFiles());
+  await store.delete('slot');
+  return ['[Causal] No createWritable or handle → IndexedDB round trip, transient OPFS failures → StorageUnavailable then retry on OPFS, ' +
+          'SecurityError → IndexedDB, orphan .tmp removed only without a concurrent save'];
+}
+
 async function storage(phase) {
   const { MyakuWebStorage, MyakuStorageError } = await import('/storage_web.mjs');
   const receipts = [];
@@ -355,11 +475,14 @@ const files = new Map([['/', '<!doctype html><title>Myaku Web-C</title>']]);
 for (const file of ['audio_web.mjs', 'audio_worklet.js', 'storage_web.mjs']) {
   files.set('/' + file, await readFile(new URL(file, import.meta.url)));
 }
+let workletRequests = 0;
 const server = createServer((req, res) => {
-  res.writeHead(files.has(req.url) ? 200 : 404, {
-    'Content-Type': req.url === '/' ? 'text/html' : 'text/javascript',
+  // audio() loads the worklet first. audioRetry() then sees one failure.
+  const fail = req.url === '/audio_worklet.js' && ++workletRequests === 2;
+  res.writeHead(fail ? 503 : files.has(req.url) ? 200 : 404, {
+    'Content-Type': req.url === '/' ? 'text/html' : 'text/javascript', 'Cache-Control': 'no-store',
   });
-  res.end(files.get(req.url));
+  res.end(fail ? '' : files.get(req.url));
 });
 const profile = await mkdtemp(join(tmpdir(), 'myaku-web-c-'));
 let child;

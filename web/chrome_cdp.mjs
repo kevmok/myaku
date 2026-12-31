@@ -1,14 +1,35 @@
 // Node 22 only. Every run gets a new profile, a loopback origin and a real tab.
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { existsSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-const defaultChrome = process.platform === 'darwin'
-  ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-  : process.platform === 'win32' ? 'chrome.exe' : 'google-chrome'
+const installed = {
+  darwin: ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'],
+  linux: ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser'],
+}
+
+// CHROME_BIN wins, then CHROME_PATH from earlier instructions, then the usual installs.
+export function findChrome({ env = process.env, platform = process.platform, exists = existsSync } = {}) {
+  const chosen = env.CHROME_BIN || env.CHROME_PATH
+  if (chosen) return chosen
+  if (platform === 'win32') return 'chrome.exe'
+  const paths = installed[platform] ?? []
+  const path = paths.find(path => exists(path))
+  if (!path) throw new Error('Chrome not found. Set CHROME_BIN to its executable. Tried ' + paths.join(', '))
+  return path
+}
+
+// Pin the output profile so a screenshot holds the same bytes the page drew.
+// Without the Linux flags, headless Chromium with no GPU loses its device on the
+// first canvas present: its compositor cannot share SwiftShader's textures.
+export const webgpuArgs = [
+  '--enable-unsafe-webgpu', '--force-color-profile=srgb',
+  ...(process.platform === 'linux' ? ['--enable-features=Vulkan', '--use-vulkan=swiftshader', '--use-angle=swiftshader'] : []),
+]
 
 async function bounded(promise, ms, label) {
   let timer
@@ -49,7 +70,7 @@ function connect(socket, logs) {
 
 // handler is a node:http request listener. run receives { origin, evaluate,
 // send, logs }. evaluate awaits page promises and returns JSON by value.
-export async function withChrome(handler, run, { chrome = process.env.CHROME_BIN || defaultChrome, args = [] } = {}) {
+export async function withChrome(handler, run, { chrome = findChrome(), args = [] } = {}) {
   const profile = await mkdtemp(join(tmpdir(), 'myaku-chrome-'))
   const server = createServer(handler)
   let child, socket, exited

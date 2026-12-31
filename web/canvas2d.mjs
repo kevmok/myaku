@@ -120,6 +120,7 @@ function pack(quads) {
  * render({sprites, hud}) accepts {x,y,width,height,z?,clip?,color?,u0?,v0?,u1?,v1?}.
  * UVs are normalized atlas edges. Omit UVs for a solid straight-alpha [0,1] color.
  * World quads use logical pixels, HUD quads and clips use backing-store pixels.
+ * alpha: true clears to transparent so the canvas can overlay a WebGPU canvas.
  */
 export class Canvas2D {
   #config
@@ -129,12 +130,12 @@ export class Canvas2D {
   #hud = pack([])
   #events = new AbortController()
 
-  constructor(canvas, { atlas, logicalW = 320, logicalH = 180, belowMin } = {}) {
+  constructor(canvas, { atlas, logicalW = 320, logicalH = 180, belowMin, alpha = false } = {}) {
     this.canvas = canvas
-    this.#config = { logicalW, logicalH, belowMin }
+    this.#config = { logicalW, logicalH, belowMin, alpha }
     this.fit = fitPixelCanvas(this.#config, canvas.width, canvas.height)
     const gl = canvas.getContext('webgl2', {
-      alpha: false, antialias: false, depth: false, preserveDrawingBuffer: true,
+      alpha, antialias: false, depth: false, preserveDrawingBuffer: true,
     })
     if (!gl) throw new Error('WebGL2 required for Canvas2D')
     this.gl = gl
@@ -180,7 +181,7 @@ export class Canvas2D {
     gl.disable(gl.DITHER)
     gl.enable(gl.BLEND)
     gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
-    gl.clearColor(0, 0, 0, 1)
+    gl.clearColor(0, 0, 0, this.#config.alpha ? 0 : 1)
     this.#gpu = { program, size, vao, buffer, target, fbo, atlas }
   }
 
