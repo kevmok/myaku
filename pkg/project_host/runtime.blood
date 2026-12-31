@@ -209,15 +209,97 @@ pub struct HostAudioStats {
     pub cues_rejected: u64 = 0
 }
 
+/// Tracks W20 `AudioProducer` bank retirement epochs without owning the producer thread
+/// or widening `pkg/project_host` capabilities (`caps: []`).
+@derive(Copy, Eq, Show)
+pub struct BankRetirementState {
+    pub requested_epoch: u64 = 0
+    pub acknowledged_epoch: u64 = 0
+    pub collected_count: u64 = 0
+    pub pending_swap: bool = false
+}
+
+pub fn BankRetirementState.record_swap_requested(mut state: BankRetirementState, epoch: u64) {
+    if epoch > state.requested_epoch {
+        state.requested_epoch = epoch
+    }
+    state.pending_swap = state.requested_epoch > state.acknowledged_epoch
+}
+
+pub fn BankRetirementState.sync_from_stats(mut state: BankRetirementState, stats: myaku_audio.ProducerStats) {
+    if stats.generation > state.requested_epoch {
+        state.requested_epoch = stats.generation
+    }
+    if stats.acknowledged > state.acknowledged_epoch {
+        state.acknowledged_epoch = stats.acknowledged
+    }
+    state.pending_swap = state.requested_epoch > state.acknowledged_epoch
+}
+
+pub fn BankRetirementState.record_retired_collected(mut state: BankRetirementState) {
+    state.collected_count += 1
+    state.pending_swap = state.requested_epoch > state.acknowledged_epoch
+}
+
+pub fn BankRetirementState.is_quiescent(state: BankRetirementState) -> bool {
+    !state.pending_swap && state.acknowledged_epoch >= state.requested_epoch
+}
+
+/// Pure conversion from a host `CreatorAudioCue` into a timestamped W20 `myaku_audio.AudioCommand`.
+/// Returns `.None` when parameters are non-finite/out of range or when a `BankCue` lacks a
+/// resolved bank slot.
+pub fn creator_cue_to_audio_command(
+    session_id: u32
+    frame: u64
+    cue: CreatorAudioCue
+    bank_slot: Option<u64> = .None
+) -> Option<myaku_audio.AudioCommand> {
+    match cue.command {
+        .OccurrenceCue { id, clip_index, gain, pan, pitch, bus, priority, layer } => {
+            if !std.f32.is_finite(gain) || gain <= 0.0
+                || !std.f32.is_finite(pan)
+                || !std.f32.is_finite(pitch) || pitch <= 0.0
+            {
+                return .None
+            }
+            .Some(myaku_audio.AudioCommand {
+                frame
+                key: myaku_audio.OccurrenceKey { session_id, producer: cue.producer, id }
+                source: .Clip { index: clip_index, layer, bus, pitch, priority }
+                gain
+                pan
+            })
+        }
+        .BankCue { id, gain, pan, distance, .. } => {
+            if !std.f32.is_finite(gain) || gain <= 0.0
+                || !std.f32.is_finite(pan)
+                || !std.f32.is_finite(distance) || distance < 0.0
+            {
+                return .None
+            }
+            let .Some(slot) = bank_slot else { return .None }
+            .Some(myaku_audio.AudioCommand {
+                frame
+                key: myaku_audio.OccurrenceKey { session_id, producer: cue.producer, id }
+                source: .Bank { slot, distance }
+                gain
+                pan
+            })
+        }
+    }
+}
+
 /// Occurrence-gated audio router defaulting strictly to quiet startup (`AudioStartPolicy.Quiet`).
-/// Suppresses all cue fan-out while `resimulating` is true (checkpoint restore and catch-up)
-/// and relies on `AudioEngine.reconcile_ledger` so each live occurrence fires at most once.
+/// Suppresses all cue fan-out while `resimulating` is true (checkpoint restore and catch-up),
+/// relies on `AudioEngine.reconcile_ledger` so each live occurrence fires at most once, and
+/// provides opt-in W20 `AudioProducer` command conversion + bank retirement epoch tracking.
 pub struct HostAudioRouter {
     pub session_id: u32 = 1
     pub start_policy: AudioStartPolicy = .Quiet
     pub resimulating: bool = false
     priv bank: Option<myaku_audio.AudioBankRuntime> = .None
     pub stats: HostAudioStats = HostAudioStats {}
+    pub bank_retirement: BankRetirementState = BankRetirementState {}
 }
 
 pub fn HostAudioRouter.new(
@@ -373,6 +455,141 @@ pub fn HostAudioRouter.dispatch_batch(
         router.stats.cues_dropped_overflow += 1
     }
     router.dispatch_cues(mut eng, batch.cues.view_of())
+}
+
+/// Converts a `CreatorAudioCue` into a W20 `myaku_audio.AudioCommand` using the router's
+/// `session_id` and attached `AudioBankRuntime` (when present) to resolve `BankCue` slots.
+pub fn HostAudioRouter.cue_to_audio_command(
+    mut router: HostAudioRouter
+    frame: u64
+    cue: CreatorAudioCue
+) -> Option<myaku_audio.AudioCommand> {
+    let bank_slot: Option<u64> = match cue.command {
+        .OccurrenceCue { .. } => .None
+        .BankCue { cue_id, .. } => {
+            let resolved: Option<u64> = .None
+            router.bank = match move router.bank {
+                .None => .None
+                .Some(bank) => {
+                    resolved = bank.find_cue_slot(cue_id)
+                    .Some(move bank)
+                }
+            }
+            resolved
+        }
+    }
+    creator_cue_to_audio_command(router.session_id, frame, cue, bank_slot)
+}
+
+/// Updates `router.stats` from a W20 `myaku_audio.AudioAdmission` result.
+/// Returns `true` only when the command was `.Accepted`.
+pub fn HostAudioRouter.record_producer_admission(
+    mut router: HostAudioRouter
+    admission: myaku_audio.AudioAdmission
+) -> bool {
+    match admission {
+        .Accepted => {
+            router.stats.cues_fired += 1
+            true
+        }
+        .Duplicate => {
+            router.stats.cues_deduped += 1
+            false
+        }
+        .Full => {
+            router.stats.cues_dropped_overflow += 1
+            false
+        }
+        .Invalid | .Disconnected => {
+            router.stats.cues_rejected += 1
+            false
+        }
+    }
+}
+
+/// Opt-in W20 hitch-resistant audio dispatch forwarding occurrence-tagged cues to an active
+/// `myaku_audio.AudioProducer` without requiring `platform` or `std.sys.Threads` in
+/// `pkg/project_host`. Enforces `HOST_MAX_AUDIO_CUES_PER_TICK` and resimulation suppression,
+/// then syncs `router.bank_retirement` from `producer.stats()`.
+pub fn HostAudioRouter.dispatch_cues_to_producer(
+    mut router: HostAudioRouter
+    producer: myaku_audio.AudioProducer
+    frame: u64
+    cues: [CreatorAudioCue]
+) -> u64 {
+    let total = cues.len()
+    let limit = std.num.min(total, HOST_MAX_AUDIO_CUES_PER_TICK)
+    if total > HOST_MAX_AUDIO_CUES_PER_TICK {
+        router.stats.cues_dropped_overflow += total - HOST_MAX_AUDIO_CUES_PER_TICK
+    }
+    let accepted_count: u64 = 0
+    for i in 0..limit {
+        let cue = cues[i]
+        router.stats.cues_received += 1
+        if router.resimulating {
+            router.stats.cues_suppressed_resim += 1
+            continue
+        }
+        let .Some(cmd) = router.cue_to_audio_command(frame, cue) else {
+            router.stats.cues_rejected += 1
+            continue
+        }
+        if router.record_producer_admission(producer.submit(cmd)) {
+            accepted_count += 1
+        }
+    }
+    let _ = router.sync_producer_stats(producer)
+    accepted_count
+}
+
+pub fn HostAudioRouter.dispatch_batch_to_producer(
+    mut router: HostAudioRouter
+    producer: myaku_audio.AudioProducer
+    frame: u64
+    batch: CreatorAudioBatch
+) -> u64 {
+    if batch.overflow {
+        router.stats.cues_dropped_overflow += 1
+    }
+    router.dispatch_cues_to_producer(producer, frame, batch.cues.view_of())
+}
+
+/// Surfaces live W20 `ProducerStats` and updates `router.bank_retirement` epoch state.
+pub fn HostAudioRouter.sync_producer_stats(
+    mut router: HostAudioRouter
+    producer: myaku_audio.AudioProducer
+) -> myaku_audio.ProducerStats {
+    let stats = producer.stats()
+    router.bank_retirement.sync_from_stats(stats)
+    stats
+}
+
+/// Requests a fenced W20 bank swap on `producer` and records the returned retirement epoch.
+pub fn HostAudioRouter.request_producer_bank_swap(
+    mut router: HostAudioRouter
+    producer: myaku_audio.AudioProducer
+    move next: myaku_audio.ProducerBank
+) -> Result<u64, myaku_audio.ProducerBank> {
+    match producer.replace_bank(move next) {
+        .Ok(epoch) => {
+            router.bank_retirement.record_swap_requested(epoch)
+            .Ok(epoch)
+        }
+        .Err(bank) => .Err(move bank)
+    }
+}
+
+/// Collects a retired W20 `ProducerBank` after the worker releases all retiring voices and tails.
+pub fn HostAudioRouter.collect_producer_retired_bank(
+    mut router: HostAudioRouter
+    producer: myaku_audio.AudioProducer
+) -> Option<myaku_audio.ProducerBank> {
+    let retired = producer.collect_retired()
+    let _ = router.sync_producer_stats(producer)
+    if retired.is_some() {
+        router.bank_retirement.record_retired_collected()
+    }
+    move retired
 }
 
 // Pure, opt-in bridge for generated creator sessions. Only the player owns
