@@ -1,0 +1,415 @@
+// node web/test_web2d_chrome.mjs (Node 22+, no npm dependencies)
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+
+const chromePath = process.env.CHROME_BIN ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+const host = '127.0.0.1'
+
+async function browserSuite() {
+  const { Canvas2D, fitPixelCanvas } = await import('/canvas2d.mjs')
+  const { attachInput2D, resolvePixelPointer, shapeStick } = await import('/input2d.mjs')
+  function check(ok, message) {
+    if (!ok) throw new Error(message)
+  }
+  const near = (a, b) => Math.abs(a - b) < 0.00001
+  const nextFrame = () => new Promise(requestAnimationFrame)
+  const canvas = document.querySelector('canvas')
+  const camera = { centerX: 3.5, centerY: -1.25, zoomPxPerMeter: 10 }
+
+  // Adjacent regions with no padding: a 4x4 tile, a transparent H glyph and a marker.
+  const tile = (x, y) => [25 + 50 * x, 67 + 53 * y, 255 - 13 * (4 * y + x), 255]
+  const glyph = (x, y) => x === 0 || x === 2 || y === 1
+  const black = [0, 0, 0, 255], white = [255, 255, 255, 255]
+  const marker = y => [219, 13 + y * 31, 132, 255]
+  const rgba = new Uint8Array(8 * 4 * 4)
+  for (let y = 0; y < 4; y++) {
+    for (let x = 0; x < 8; x++) {
+      const color = x < 4 ? tile(x, y) : x === 7 ? marker(y) : glyph(x - 4, y) ? white : [0, 0, 0, 0]
+      rgba.set(color, (y * 8 + x) * 4)
+    }
+  }
+  const renderer = new Canvas2D(canvas, { atlas: { width: 8, height: 4, rgba } })
+  const input = attachInput2D(renderer, { camera })
+  const gl = renderer.gl
+  const version = gl.getParameter(gl.VERSION)
+  check(version.includes('WebGL 2'), version)
+  const size = (width, height) => {
+    canvas.style.width = width + 'px'
+    canvas.style.height = height + 'px'
+  }
+  const mouse = (type, x, y, button = 0) => canvas.dispatchEvent(
+    new MouseEvent(type, { clientX: x, clientY: y, button, bubbles: true }))
+  const spaceFor = (drawableW, drawableH) =>
+    ({ drawableW, drawableH, rect: { width: drawableW, height: drawableH, left: 0, top: 0 } })
+
+  function policies() {
+    const aspect = fitPixelCanvas({}, 200, 120)
+    check(aspect.isBelowMinimum && !aspect.scale && aspect.offsetY === 3 &&
+      aspect.destW === 200 && aspect.destH === 113, 'aspect fallback')
+    const center = resolvePixelPointer(100, 59.5, spaceFor(200, 120), aspect)
+    check(center.canvasX === 160 && center.canvasY === 90, 'aspect pointer')
+    const crop = fitPixelCanvas({ belowMin: 'clamp_1x' }, 201, 119)
+    const hit = resolvePixelPointer(0.5, 0.5, spaceFor(201, 119), crop)
+    check(crop.offsetX === -59 && crop.offsetY === -30 && crop.scale === 1 &&
+      crop.visibleRect.width === 201 && hit.pixelX === 59 && hit.pixelY === 30, 'odd crop')
+    check(fitPixelCanvas({}, 1000, 1).destW === 2 && fitPixelCanvas({}, 1, 1000).destH === 1,
+      'extreme aspect')
+    check(!fitPixelCanvas({}, 0, 100).destW && !fitPixelCanvas({ logicalW: 0 }, 1, 1).scale, 'empty')
+    const rotated = resolvePixelPointer(170, 90, spaceFor(320, 180), fitPixelCanvas({}, 320, 180),
+      { ...camera, roll: Math.PI / 2, zoomPxPerMeter: 9.8, pixelArtIntegerScale: true })
+    check(near(rotated.worldX, 3.5) && near(rotated.worldY, -2.25), 'inverse camera roll')
+  }
+
+  // Hard-coded native draw2d_tests.blood vectors. Set real CSS dimensions at
+  // each CDP device scale factor, including fractional layout and page offsets.
+  const sizes = [
+    [320, 180, 1, 0, 0], [640, 360, 2, 0, 0], [960, 540, 3, 0, 0],
+    [1000, 600, 3, 20, 30], [1280, 800, 4, 0, 40], [1920, 1080, 6, 0, 0],
+  ]
+  let interiors = 0, bars = 0, dispatched = 0, fits = 0
+  function sweep(dpr) {
+    check(devicePixelRatio === dpr, 'CDP DPR ' + dpr)
+    for (const [w, h, k, ox, oy] of sizes) {
+      size(w / dpr, h / dpr)
+      const space = input.syncSize()
+      const fit = renderer.fit
+      check(canvas.width === w && canvas.height === h && fit.scale === k &&
+        fit.offsetX === ox && fit.offsetY === oy && fit.destW === k * 320 &&
+        fit.destH === k * 180 && !fit.isBelowMinimum, 'W18 fit ' + [w, h, dpr])
+      fits++
+      const { left, top, width, height } = space.rect
+      const clientX = x => left + x * width / w
+      const clientY = y => top + y * height / h
+      for (let y = 0; y < 180; y++) {
+        for (let x = 0; x < 320; x++) {
+          const p = resolvePixelPointer(clientX(ox + k * (x + 0.5)), clientY(oy + k * (y + 0.5)),
+            space, fit, camera)
+          if (!p.aimValid || p.pixelX !== x || p.pixelY !== y ||
+              !near(p.worldX, 3.5 + (x - 159.5) / 10) || !near(p.worldY, -1.25 + (89.5 - y) / 10)) {
+            throw new Error('Missed interior ' + [w, h, dpr, x, y])
+          }
+          interiors++
+        }
+      }
+      for (let y = 0; y < h; y++) {
+        const full = y < oy || y >= oy + k * 180
+        for (let x = 0; x < w; x++) {
+          if (!full && x === ox) x += k * 320
+          if (x >= w) break
+          const p = resolvePixelPointer(clientX(x + 0.5), clientY(y + 0.5), space, fit, camera)
+          if (p.inCanvas || p.aimValid || p.reject !== 'letterbox_bar') throw new Error('Bar accepted')
+          bars++
+        }
+      }
+      for (const [x, y] of [[1, h / 2], [w - 2, h / 2], [w / 2, 1], [w / 2, h - 2]]) {
+        if (x >= ox && x < w - ox && y >= oy && y < h - oy) continue
+        mouse('mousedown', clientX(x), clientY(y))
+        mouse('mouseup', clientX(x), clientY(y))
+        const frame = input.poll()
+        check(frame.reject === 'letterbox_bar' && !frame.pointerPressed && !frame.pointerReleased &&
+          !frame.pointerDown, 'Bar click delivered')
+        dispatched++
+      }
+    }
+  }
+
+  async function resize() {
+    size(501, 301)
+    await nextFrame()
+    await nextFrame()
+    check(canvas.width === Math.round(501 * devicePixelRatio) &&
+      canvas.height === Math.round(301 * devicePixelRatio), 'ResizeObserver')
+    const stale = renderer.fit
+    size(500, 300)
+    const rect = canvas.getBoundingClientRect()
+    const p = input.resolve(rect.left + 250, rect.top + 150)
+    check(p.pixelX === 160 && p.pixelY === 90 && renderer.fit !== stale &&
+      canvas.width === 500 * devicePixelRatio, 'same-task resize')
+    const space = input.syncSize()
+    check(resolvePixelPointer(100, 100, space, stale).reject === 'invalid_canvas', 'stale fit')
+    check(input.resolve(100, 100, true).reject === 'ui_consumed', 'HUD input priority')
+    return renderer.fit.scale
+  }
+
+  async function dprChange() {
+    await nextFrame()
+    await nextFrame()
+    check(devicePixelRatio === 2 && canvas.width === 1000 && canvas.height === 600 &&
+      renderer.fit.scale === 3, 'DPR observer ' + [devicePixelRatio, canvas.width, canvas.height, renderer.fit.scale])
+    const { left, top } = canvas.getBoundingClientRect()
+    const p = input.resolve(left + 10.75, top + 15.75)
+    check(near(p.canvasX, 0.5) && near(p.canvasY, 0.5), 'DPR remap')
+  }
+
+  const sprites = [{ x: 84, y: 32, width: 3, height: 2, u0: 7 / 8, v0: 0.5, u1: 1, v1: 1, z: 1 }]
+  for (let y = 0; y < 180; y += 4) {
+    for (let x = 0; x < 320; x += 4) {
+      sprites.push({ x, y, width: 4, height: 4, u0: 0, v0: 0, u1: 0.5, v1: 1 })
+    }
+  }
+  const hud = [
+    { x: 102, y: 81, width: 7, height: 5, z: 4, color: [0, 0, 1, 1],
+      clip: { x: 103, y: 82, width: 2, height: 2 } },
+    { x: 102, y: 81, width: 3, height: 4, z: 2, u0: 0.5, v0: 0, u1: 7 / 8, v1: 1 },
+  ]
+
+  function pixels() {
+    let blocks = 0, blackBars = 0, covered = 0, visible = 0
+    for (const [w, h, k, ox, oy] of [[327, 189, 1, 3, 4], [655, 373, 2, 7, 6], [1000, 600, 3, 20, 30]]) {
+      size(w / devicePixelRatio, h / devicePixelRatio)
+      input.syncSize()
+      check(renderer.fit.scale === k, 'unexpected render scale')
+      for (const overlay of [false, true]) {
+        check(renderer.render({ sprites, hud: overlay ? hud : [] }), 'draw paused')
+        const data = renderer.readbackRgba()
+        check(gl.getError() === gl.NO_ERROR && data.length === w * h * 4, 'WebGL draw/read error')
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < w; x++) {
+            const cx = Math.floor((x - ox) / k), cy = Math.floor((y - oy) / k)
+            let color = black
+            if (cx >= 0 && cx < 320 && cy >= 0 && cy < 180) {
+              color = cx >= 84 && cx < 87 && cy >= 32 && cy < 34 ? marker(cy - 30) : tile(cx % 4, cy % 4)
+              if (!overlay && (x - ox) % k === 0 && (y - oy) % k === 0) blocks++
+            } else if (!overlay) blackBars++
+            if (overlay && x >= 102 && x < 105 && y >= 81 && y < 85) {
+              const ink = glyph(x - 102, y - 81)
+              if (x >= 103 && y >= 82 && y < 84) {
+                color = [0, 0, 255, 255]
+                if (ink) covered++
+              } else if (ink) {
+                color = white
+                visible++
+              }
+            }
+            const i = (y * w + x) * 4
+            for (let c = 0; c < 4; c++) {
+              if (data[i + c] !== color[c]) {
+                throw new Error(`scale ${k} HUD=${overlay} (${x},${y}) expected ${color} got ${data.slice(i, i + 4)}`)
+              }
+            }
+          }
+        }
+      }
+    }
+    return { blocks, blackBars, covered, visible }
+  }
+
+  async function recovery() {
+    const ext = gl.getExtension('WEBGL_lose_context')
+    check(ext, 'WEBGL_lose_context unavailable')
+    const before = renderer.readbackRgba()
+    rgba.fill(0)
+    sprites.length = hud.length = 0
+    const event = type => new Promise(resolve => canvas.addEventListener(type, resolve, { once: true }))
+    const lost = event('webglcontextlost')
+    ext.loseContext()
+    check(!renderer.render(), 'draw submitted before loss notification')
+    check((await lost).defaultPrevented && renderer.paused, 'loss not handled')
+    await nextFrame()
+    check(!renderer.render() && renderer.readbackRgba() === null, 'unsafe lost-context operation')
+    const restored = event('webglcontextrestored')
+    ext.restoreContext()
+    await restored
+    await nextFrame()
+    const after = renderer.readbackRgba()
+    check(!renderer.paused && gl.getError() === gl.NO_ERROR && after.length === before.length,
+      'restore failed')
+    for (let i = 0; i < before.length; i++) {
+      if (before[i] !== after[i]) throw new Error('Recovery mismatch at byte ' + i)
+    }
+    return before.length
+  }
+
+  function devices() {
+    const { left, top } = canvas.getBoundingClientRect()
+    const x = left + 100, y = top + 100
+    for (const b of [0, 1, 2]) mouse('mousedown', x, y, b)
+    canvas.dispatchEvent(new WheelEvent('wheel', { clientX: x, clientY: y, deltaX: 2, deltaY: 3 }))
+    const down = input.poll()
+    check(down.pointerHeld === 7 && down.pointerPressed === 7 && down.wheelX === 2 &&
+      down.wheelY === -3 && down.aimValid, 'mouse and wheel')
+    for (const b of [0, 1, 2]) mouse('mouseup', x, y, b)
+    const up = input.poll()
+    check(up.pointerReleased === 7 && !up.pointerDown && !up.wheelY, 'mouse release')
+    check(typeof navigator.getGamepads === 'function', 'no Gamepad API')
+    const pad = { connected: true, mapping: 'standard', axes: [0.36, 0.48, 0.6, 0],
+      buttons: Array.from({ length: 17 }, () => ({ pressed: false, value: 0 })) }
+    pad.buttons[0].pressed = true
+    pad.buttons[7].value = 0.75
+    Object.defineProperty(navigator, 'getGamepads', { configurable: true, value: () => [null, pad] })
+    const frame = input.poll()
+    check(near(frame.moveX, 0.3) && near(frame.moveY, 0.4) && near(frame.lookX, 0.5 ** 1.8) &&
+      frame.actionChime && frame.triggerPrimary === 0.75 && !input.poll().gamepadPressed, 'standard pad')
+    pad.connected = false
+    check(input.poll().gamepadReleased === 1 && !shapeStick(0.1, 0.1)[0] &&
+      !shapeStick(0.9, 0.1, 0.2, true)[1], 'disconnect and deadzone')
+    delete navigator.getGamepads
+  }
+
+  function release(type) {
+    const held = input.poll()
+    check(held.keys.has('KeyW') && held.moveY === -1, 'missing keydown')
+    const target = type === 'blur' ? window : document
+    target.dispatchEvent(new Event(type))
+    const up = input.poll()
+    check(!up.keys.size && !up.moveY && up.released.has('KeyW') && !input.poll().released.size,
+      'stuck key after ' + type)
+    window.dispatchEvent(new Event('focus'))
+  }
+
+  policies()
+  window.suite = {
+    sweep, resize, dprChange, pixels, recovery, devices, release,
+    totals: () => ({ interiors, bars, dispatched, fits }),
+    dispose() { input.dispose(); renderer.dispose() },
+  }
+  return version
+}
+
+// A fresh profile and an ephemeral debugging port isolate concurrent test runs.
+async function connect(chrome) {
+  for await (const line of createInterface({ input: chrome.stderr })) {
+    const endpoint = line.match(/DevTools listening on (ws:\/\/\S+)/)?.[1]
+    if (!endpoint) continue
+    const port = new URL(endpoint).port
+    const pages = await (await fetch(`http://${host}:${port}/json/list`)).json()
+    const page = pages.find(target => target.type === 'page')
+    const socket = new WebSocket(page.webSocketDebuggerUrl)
+    await once(socket, 'open')
+    const pending = new Map()
+    const errors = []
+    let id = 0
+    socket.onmessage = event => {
+      const msg = JSON.parse(event.data)
+      if (msg.method === 'Runtime.exceptionThrown') {
+        const detail = msg.params.exceptionDetails
+        errors.push(detail.exception?.description ?? detail.text)
+      }
+      if (!pending.has(msg.id)) return
+      const { resolve, reject } = pending.get(msg.id)
+      pending.delete(msg.id)
+      if (msg.error) reject(new Error(msg.error.message))
+      else resolve(msg.result)
+    }
+    socket.onclose = () => {
+      for (const { reject } of pending.values()) reject(new Error('Chrome disconnected'))
+    }
+    function send(method, params = {}) {
+      return new Promise((resolve, reject) => {
+        pending.set(++id, { resolve, reject })
+        socket.send(JSON.stringify({ id, method, params }))
+      })
+    }
+    async function evaluate(expression) {
+      const out = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true })
+      if (out.exceptionDetails) throw new Error(out.exceptionDetails.exception?.description ?? out.exceptionDetails.text)
+      if (errors.length) throw new Error(errors.join('\n'))
+      return out.result.value
+    }
+    function loaded() {
+      return new Promise(resolve => {
+        function onMessage(event) {
+          if (JSON.parse(event.data).method !== 'Page.loadEventFired') return
+          socket.removeEventListener('message', onMessage)
+          resolve()
+        }
+        socket.addEventListener('message', onMessage)
+      })
+    }
+    return { socket, send, evaluate, loaded }
+  }
+  throw new Error('Chrome exited before DevTools connected')
+}
+
+async function run({ send, evaluate, loaded }, url) {
+  await send('Runtime.enable')
+  await send('Page.enable')
+  await send('Page.bringToFront')
+  const ready = loaded()
+  const { errorText } = await send('Page.navigate', { url })
+  if (errorText) throw new Error(errorText)
+  await ready
+  const version = await evaluate(`(${browserSuite})()`)
+  const browser = await send('Browser.getVersion')
+  console.log(`[Observed] ${browser.product}, ${version}`)
+  const setDpr = deviceScaleFactor => send('Emulation.setDeviceMetricsOverride',
+    { width: 1100, height: 720, mobile: false, deviceScaleFactor })
+  for (const dpr of [1, 1.5, 2, 3]) {
+    await setDpr(dpr)
+    await evaluate(`suite.sweep(${dpr})`)
+  }
+  const { interiors, bars, dispatched, fits } = await evaluate('suite.totals()')
+  console.log(`[Structural] ${fits}/24 W18 fits (6 sizes × DPR 1/1.5/2/3), aspect_fit_fallback, clamp_1x, empty`)
+  console.log(`[Causal] ${interiors} interior round trips, 0 missed, ${bars} bar pixels, ${dispatched} bar clicks, 0 delivered`)
+  await setDpr(1)
+  const scale = await evaluate('suite.resize()')
+  await setDpr(2)
+  await evaluate('suite.dprChange()')
+  console.log(`[Causal] ResizeObserver + same-task resize, DPR 1→2, scale ${scale}→3, stale fit rejected`)
+  const { blocks, blackBars, covered, visible } = await evaluate('suite.pixels()')
+  console.log(`[Observed] ${blocks} exact 1×/2×/3× blocks, ${blackBars} black bar pixels, ${visible} visible HUD glyph pixels, 0/${covered} covered pixels leaked`)
+  await evaluate('suite.devices()')
+  for (const type of ['blur', 'visibilitychange']) {
+    const key = { code: 'KeyW', key: 'w', windowsVirtualKeyCode: 87 }
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', ...key })
+    await evaluate(`suite.release('${type}')`)
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', ...key })
+  }
+  console.log('[Causal] blur + visibilitychange, 0 stuck keys, mouse and wheel edges, simulated standard gamepad passed')
+  const bytes = await evaluate('suite.recovery()')
+  await evaluate('suite.dispose()')
+  console.log(`[Causal] WEBGL_lose_context paused and restored, ${bytes}/${bytes} identical RGBA bytes, 0 unhandled errors`)
+}
+
+const files = new Map()
+for (const file of ['canvas2d.mjs', 'input2d.mjs']) {
+  files.set('/' + file, await readFile(new URL(file, import.meta.url)))
+}
+const server = createServer((req, res) => {
+  if (req.url === '/') {
+    res.writeHead(200, { 'Content-Type': 'text/html' })
+    res.end('<!doctype html><canvas style="position:absolute;left:17px;top:11px;width:320px;height:180px"></canvas>')
+  } else if (files.has(req.url)) {
+    res.writeHead(200, { 'Content-Type': 'text/javascript' })
+    res.end(files.get(req.url))
+  } else res.writeHead(404).end()
+})
+const profile = await mkdtemp(join(tmpdir(), 'myaku-web2d-'))
+let chrome, cdp, timeout
+try {
+  server.listen(0, host)
+  await once(server, 'listening')
+  chrome = spawn(chromePath, [
+    '--headless=new', '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
+    '--remote-debugging-port=0', '--enable-unsafe-swiftshader', '--use-angle=swiftshader',
+    '--user-data-dir=' + profile, 'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'pipe'] })
+  await once(chrome, 'spawn')
+  await Promise.race([
+    (async () => {
+      cdp = await connect(chrome)
+      await run(cdp, `http://${host}:${server.address().port}/`)
+    })(),
+    new Promise((_, reject) => {
+      timeout = setTimeout(() => reject(new Error('Web2D Chrome test timed out')), 45000)
+    }),
+  ])
+} finally {
+  clearTimeout(timeout)
+  cdp?.socket.close()
+  if (chrome?.pid && chrome.exitCode === null && chrome.signalCode === null) {
+    const exit = once(chrome, 'exit')
+    chrome.kill()
+    const force = setTimeout(() => chrome.kill('SIGKILL'), 3000)
+    await exit
+    clearTimeout(force)
+  }
+  server.close()
+  server.closeAllConnections()
+  await rm(profile, { recursive: true, force: true, maxRetries: 5 })
+}
