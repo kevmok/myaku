@@ -95,7 +95,7 @@ In Blood, use `studio.CompareTakeState.load_saved` to load the bytes of a saved 
 myaku temporal --quality-audit --model assets/models/hero_explorer.glb --clip Idle
 myaku temporal --quality-audit --model assets/models/hero_explorer.glb --clip Walk --root-speed 1.3
 myaku temporal --quality-audit --model assets/models/hero_explorer.glb --all-clips --json
-myaku temporal --quality-audit --clip-file walk.mrt --model assets/models/hero_explorer.glb
+myaku temporal --quality-audit --clip-file walk.mrt --model assets/models/hero_explorer.glb --root-speed 1.3
 ```
 
 ```text
@@ -109,7 +109,11 @@ The example output is for **Idle**. On the shipped explorer, `--all-clips` with 
 
 The audit plays one pass at 60 Hz, starting with the model’s first playable skeletal clip if you omit the selector. Use `--clip NAME` for one clip or `--all-clips` for every playable skeletal clip in model order. An unknown name fails. With `--all-clips --json`, the report contains a `clips` array and an overall `passed` flag. Any failed clip makes the command exit 1.
 
+Studio, `temporal` and `retarget` number duplicate clip names in file order. Use `--clip Idle` for the first and `--clip "Idle (2)"` for the second. The numbering skips names already in the file.
+
 Use `--clip-file PATH.mrt` with `--model TARGET.glb` to audit the saved poses and markers against the exact target skeleton. Choose only one of `--clip`, `--all-clips` and `--clip-file`.
+
+The `walk.mrt` saved above walks in place. Its `root_displacement` is zero. At 1.3 m/s the saved take reports four findings and exits 1. Two measure drift during saved plants and two flag fast motion near the ground. The audit keeps the saved markers when you change the speed.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
@@ -117,9 +121,9 @@ Use `--clip-file PATH.mrt` with `--model TARGET.glb` to audit the saved poses an
 | `--foot-slide-limit M` | `0.04` | How far a planted foot may drift from where it landed, in metres |
 | `--angular-jump-limit RAD_S` | `51` | Maximum angular speed in radians per second. Isolated jumps also have a 0.85 rad step limit. Raising the speed limit raises the step limit to one 60 Hz tick of that speed. |
 
-Both limits must be at least 0.001. Angular speed must stay below π radians per tick (about 188.5 rad/s at 60 Hz). The audit also checks source keys for isolated jumps that sampling at 60 Hz can smooth over. Each finding gives the joint, start and end time, measurement, unit and limit. Add `--inject-slip` to test a sideways skate. JSON reports the added speed as `injected_slip_mps`.
+Both limits must be at least 0.001. Angular speed must stay below π radians per tick (about 188.5 rad/s at 60 Hz). A single jump at 24 or 30 Hz can span two or three samples at 60 Hz. The audit measures short turns between calm samples in both GLB and saved clips. For GLB clips it also checks the original keys. Each finding gives the joint, start and end time, measurement, unit and limit. Add `--inject-slip` to test a sideways skate. JSON reports the added speed as `injected_slip_mps`.
 
-The GLB animation channels do not declare planted feet. The audit infers a plant near the rest ankle height at speeds up to **0.85 m/s**. Faster horizontal steps at ground height are ambiguous. The report gives `coverage.ambiguous_samples` and `ambiguous_intervals` with start and end times, drift and peak speed. Three or more consecutive fast steps that exceed the drift limit fail as a foot slide. Shorter or smaller ambiguous movements warn and prevent a foot-slide pass. Check the reported interval against the intended stride before changing the clip.
+The GLB audit and the retargeter infer a plant near the rest ankle height at speeds up to **0.85 m/s**. Both GLB and saved-clip audits also check faster horizontal motion near the ground, even if the foot has no plant markers. The report gives `coverage.ambiguous_samples` and `ambiguous_intervals` with start and end times, drift and peak speed. A single slower step between fast steps keeps the interval open. Drift over the limit fails even in two frames. Smaller movements warn and prevent a foot-slide pass. Check the reported interval against the intended stride before changing the clip.
 
 Two checks need Blood code, because a clip does not say what it is meant to show. Pass them to `observe.MotionQualityAudit`:
 

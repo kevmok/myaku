@@ -37,7 +37,7 @@
 myaku retarget --source assets/models/character_walker.glb --target assets/models/hero_explorer.glb --clip Walk --save-clip walk.mrt
 myaku temporal --quality-audit --model assets/models/hero_explorer.glb --clip Walk --root-speed 1.3
 myaku temporal --quality-audit --model assets/models/hero_explorer.glb --all-clips --json
-myaku temporal --quality-audit --clip-file walk.mrt --model assets/models/hero_explorer.glb
+myaku temporal --quality-audit --clip-file walk.mrt --model assets/models/hero_explorer.glb --root-speed 1.3
 ```
 
 Use `--root-speed MPS` for forward travel added by the game. Above the **0.85 m/s** inferred plant cutoff, the audit reports ambiguous ground motion with time ranges and peak speeds. Sustained slides beyond the drift limit fail. In Studio’s **Compare takes** panel, choose a workspace `.mrt` to play it alongside the selected model clip. Blood callers can use `studio.CompareTakeState.load_saved`.
