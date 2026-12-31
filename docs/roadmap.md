@@ -8,8 +8,10 @@
 | `v0.3.4` | **Creator Engine (macOS, Blood `0.0.28`):** Blood `0.0.26 → 0.0.28`, release/MCP/project safety, pure Option B creator contract & full input, shipping-only player isolation, pinned SDL `3.4.22` & safe Metal upload cleanup, creator-controlled live host, independently installable pinned SDK, installed shell-free play, responsive MCP, creator-frame capture, strict target shaders, and external creator packaging + First Creator Proof (internal Waves 0–9). |
 | `v0.3.5` | **3-OS Core Runtime & Creator Capabilities:** Cross-OS deterministic replay certification, Linux/Vulkan & Windows/D3D12 players (evaluating Blood `0.0.27+` `Ffi.archives` for pinned multi-OS SDL3) + durable Windows saves, offline creator HLSL materials & post passes, user `.gltf` with external resources, GPU morph targets, pixel-perfect 2D presenter, Z-ordered `gameui`, hitch-resistant Blood audio, Blood `0.0.28` `pkg/mcp/{tasks,http,testing}` upgrades, and reproducible player fault reports (internal Waves 10–21). |
 | `v0.3.6` | **Four-Platform Launch, Web Target, Multiplayer & Core Studio Authoring:** Unified release combining Three-Desktop distribution (Universal macOS `.app`/`.dmg`, Linux AppImage + Steam Deck depot, Windows x64 ZIP, exact-byte promotion), First-Class Web Target (`Web 01–12`: pure v2 WASM, Chrome parity, WebGL2 2D, zero-COOP audio, HLSL→WGSL WebGPU 3D, OPFS/IDB, `myaku export web`), Authoritative Multiplayer & Optional Native GNS (`Net 01–08`: `MemoryNet`, chunking/Tear, lobby/grace, secure dev UDP, direct FFI GNS, `myaku net host/join`), and [Core Studio Authoring](studio-authoring.md) (`Studio 01–05`: rig diagnostics, `.mrt` clips, dual-take comparison, motion quality audits, protected VFX reimport). |
-| `v0.3.7+` | **Deferred Studio Authoring (`Studio 06–16`) & Demand-Driven Scaling:** Optional external tool connections (Baku, Ajian, Kimodo), Audio Workbench, gesture scheduling, secondary motion, hybrid 2D/3D handoff, plus demand-driven cooking, streaming, physics scaling, and typography upgrades scheduled as external creator games hit measured triggers. |
-| `v0.4.0` | Reserved for the next major engine milestone once all four platforms (`v0.3.4`–`v0.3.6`) and the core creator loop are battle-tested by real external games. |
+| `v0.3.7` | **Expressive Animation, Live Action Studio & Audio Workbench:** Procedural expression envelopes (`lift`/`beat`/`spring`) over GPU morphs & bones (`Motion 01`), Studio live external-project runner (`Studio 18`), skinned mesh deformation QA (`Observe 01`), Blood gesture scheduling (`Studio 09`) + live animation state/blend inspector, synchronized Animation+Audio+VFX action preview (`Studio 10`), Audio Workbench (`Studio 11`) + Doppler/binaural acoustics, and Studio viewport spatial review pins + semantic `compare` (`Studio 17`: `gameplay_equal` vs. `visual`). |
+| `v0.3.8` | **Procedural Creatures, Secondary Motion & Optional Authoring Bridges:** Live XPBD secondary motion authoring (`Studio 14`), optional local tool connections & Baku rig round trip (`Studio 06–07`), optional Ajian / remote GPU worker / Kimodo CUDA motion generation (`Studio 08`, `Studio 12–13`), and optional pure-Blood SDF auto-rig & auto-skinner in `pkg/procgen` wired to `MultiGait` (`Procgen 01`). |
+| `v0.3.9` | **Creator Verification, Hardening & Specialized Workflows:** Blood `pkg/verify` property/model-check tests on core invariants + Perfetto JSON trace export from `ProfRing` (`Verify 01`), hybrid 3D↔2D animation handoff (`Studio 15`), and end-to-end AI creator verification (`Studio 16`). |
+| `v0.4.0` | Reserved for the next major engine milestone once `v0.3.4`–`v0.3.9` are battle-tested by real external games. Cooking, streaming, physics scaling, typography, and pack/marketplace ecosystem work remain demand-driven. |
 
 ## Shipped in `v0.3.3`
 
@@ -225,33 +227,55 @@ The [authoring guide](studio-authoring.md) covers the five workflows in this rel
 
 ---
 
-## `v0.3.7+` — Next Candidates (`Studio 06–16`) & Demand-Driven Scaling
+## `v0.3.7`–`v0.3.9` — Studio, Animation, Procedural Creatures & Verification Train
 
-These candidates in the [implementation plan](studio-authoring-plan.md) start at `v0.3.7+` with no fixed release date. Use the [creator trial](studio-authoring-research.md) to decide which to schedule. No generator, worker or model ships in the player or default install.
+`v0.3.7`, `v0.3.8`, and `v0.3.9` ship as **three separate public releases**, each with one unified cross-family hardening pass, one cold release gate, and real-Metal showcase media. Candidates referencing `Studio 06–16` follow the [implementation plan](studio-authoring-plan.md) and [creator trial](studio-authoring-research.md). No generator, worker, profiler HUD, or model ships in `myaku-player` or the default install.
 
-| Internal Step | Candidate | Exit evidence |
+### `v0.3.7` — Expressive Animation, Live Action Studio & Audio Workbench
+
+100% native in Myaku with zero external AI tools required—closing the live external-project Studio, animation, audio, and human-to-agent visual review loop.
+
+| Internal Step | Shippable outcome | Exit evidence |
 | --- | --- | --- |
+| **Motion 01** | Expressive procedural envelopes (`pkg/motion` + Lua MCP) | Composable `lift`/`beat`/`spring` additive channels drive `v0.3.5` GPU morph targets and bone offsets deterministically; identical seed/inputs reproduce byte-identical weights and poses without hand-baked morph clips. |
+| **Studio 18** | Studio live external-project runner | Open any external Option B Blood game in `myaku-studio` for live play/pause/scrub, ghost paths, spatial review pins, and Motion/Audio/VFX workbenches without modifying shipping player binaries. |
+| **Observe 01** | Skinned mesh deformation QA (extending `Studio 04`) | `myaku temporal --quality-audit` reports stretched, squeezed, or self-folded skin triangles (`stretch_ratio`, `fold_count`) and anatomical joint over-twist/flip faults with exact clip, joint, tick, and magnitude. |
+| **Studio 09** | Blood gesture scheduling + live state/blend inspector | Detect a same-arm conflict while allowing the other arm to move independently; Studio Motion Workbench visualizes live `LocomotionFsm`/`pkg/fsm` transitions, blend weights, and active hit/cancel windows on the timeline. |
+| **Studio 10** | Synchronized action preview | Replay a contact with animation, sound, VFX, and camera response together on one timeline. Seeking forward/backward creates no gameplay hit or duplicate sound. |
+| **Studio 11** | Audio Workbench + 3D acoustics polish | Audition, adjust, and undo one cue mix in context while preserving unrelated bindings; extend `pkg/audio` 3D acoustics with Doppler shift and analytical binaural headphone cues. |
+| **Studio 17** | Viewport spatial review pins + semantic `compare` | Pause on any Studio frame, pin `(tick, camera, pixel_xy, entity_id, comment)` directly on the viewport, and export/send to an agent; `myaku compare` classifies diffs into `definitions` / `gameplay` / `visual` so cosmetic edits prove `gameplay_equal: true`. |
+
+### `v0.3.8` — Procedural Creatures, Secondary Motion & Optional Authoring Bridges
+
+Asset and motion iteration velocity—combining live XPBD cloth physics, Baku rig round-trips, strictly opt-in motion generators (Ajian, remote GPU worker, Kimodo CUDA), and pure-Blood procedural auto-rigging.
+
+| Internal Step | Shippable outcome | Exit evidence |
+| --- | --- | --- |
+| **Studio 14** | Secondary motion authoring | Tune and replay a scarf/cape through a sharp turn with XPBD cloth within declared stretch, intersection, and frame/warmed-alloc budgets. |
 | **Studio 06** | Optional local tool connections | Connect and remove a user-selected tool. Opening a project launches nothing. |
-| **Studio 07** | Baku rig round trip | Reimport a Blender edit with verified scale, facing and socket alignment. Reopen without Blender. |
-| **Studio 08** | Ajian Motion import | Convert an editable gesture recipe into a reviewable candidate. Reject a dropped required gesture. |
-| **Studio 09** | Blood gesture scheduling | Detect a same-arm conflict while allowing the other arm to move independently. |
-| **Studio 10** | Synchronized action preview | Replay a contact with one sound and one effect. Seeking creates no gameplay hit. |
-| **Studio 11** | Audio Workbench | Audition, adjust and undo one cue mix in context while preserving unrelated bindings. |
-| **Studio 12** | Optional remote authoring job | Cancel a request and retry at the same revision. A late result cannot replace the retry. |
-| **Studio 13** | Kimodo motion generation | Review a constrained turn on the target rig and package the result on a machine without inference tools. |
-| **Studio 14** | Secondary motion authoring | Tune and replay a scarf through a sharp turn within declared intersection and frame budgets. |
-| **Studio 15** | Hybrid animation handoff | Match a moving 3D shot to sprite combat and back with stable facing, foot placement and one contact event. |
-| **Studio 16** | AI creator verification | Reproduce a requested action, one protected revision and offline delivery from an installed external project. Publish failures, timing and quality evidence. |
+| **Studio 07** | Baku rig round trip | Reimport a Blender/Baku edit with verified scale, facing, morph targets, and socket alignment. Reopen without Blender. |
+| **Studio 08** | Ajian Motion import | Convert an editable gesture recipe into a reviewable candidate feeding `Studio 03`/`04`/`05`. Reject a dropped required gesture. |
+| **Studio 12** | Optional remote authoring job | Cancel a request and retry at the same revision (e.g., remote GPU host). A late result cannot replace the retry. |
+| **Studio 13** | Kimodo motion generation | Review a constrained turn on the target rig (CUDA worker or local file exchange; synthetic mocks in hosted CI + live CUDA proof on GPU hosts) and package the result on a machine without inference tools. |
+| **Procgen 01** | Pure-Blood SDF auto-rig & auto-skinner (`pkg/procgen`) | Optional Blender-free creature sculptor: take an SDF + limb zones + body lines → auto-generate skeleton, skin weights, and `MultiGait`-compatible rigged `.glb` passing `myaku temporal --quality-audit`. |
+
+### `v0.3.9` — Creator Verification, Hardening & Specialized Workflows
+
+| Internal Step | Shippable outcome | Exit evidence |
+| --- | --- | --- |
+| **Verify 01** | Formal invariant & profiler hardening | Add Blood `pkg/verify` property and model-check tests across `pkg/world`, `pkg/phys2`/`phys3`, `pkg/author`, and `pkg/net`; add Chrome/Perfetto JSON trace export from `pkg/observe/prof_ring.blood` (zero player bloat). |
+| **Studio 15** | Hybrid animation handoff | Match a moving 3D shot to sprite combat and back with stable facing, foot placement, weapon tips, and one contact event (keeping `phys2`/`phys3` cleanly separate). |
+| **Studio 16** | AI creator verification | Reproduce a requested action, one protected revision, and offline delivery from an installed external project (with and without optional generators). Publish failures, timing, and quality evidence. |
 
 ---
 
-### Demand-driven engine scaling (`v0.3.7+`) & `v0.4.0`
+### Demand-driven engine scaling (`v0.4.0+`)
 
-`v0.4.0` stays reserved until all four platforms (`v0.3.4`–`v0.3.6`) are proven by real external games. Additional engine scaling work is scheduled across `v0.3.7+` only as real games hit measured triggers:
+`v0.4.0` stays reserved until `v0.3.4`–`v0.3.9` are proven by real external games. Additional engine scaling and ecosystem work is scheduled only as real games hit measured triggers:
 - Cook-time mesh LODs, vertex-cache reordering, GPU compressed textures (BC5/BC7), mip residency streaming, and transfer memory budgets (gated on real VRAM/bandwidth measurements).
 - Physics scaling upgrades (`MeshBVH` static `.glb` colliders, persistent broadphase, pruned CCD, compound shapes) validated against brute-force deterministic references.
-- Pure-Blood compressed streaming audio codecs, tiled polygon navmesh + additive sub-scene streaming, full Unicode/CJK/RTL shaping & IME, and Studio Live Project runner / 2D editor parity.
-- Official Myaku asset packs and community pack registry/marketplace (deferred until external creators pull for them).
+- Pure-Blood compressed streaming audio codecs, tiled polygon navmesh + additive sub-scene streaming, full Unicode/CJK/RTL shaping & IME, and Studio 2D editor parity.
+- Official Myaku asset packs and community pack registry/marketplace (built on `pkg/plugin` `ContentOnly` + `myaku.lock`; deferred until external creators pull for them).
 
 ## Engineering constraints
 
