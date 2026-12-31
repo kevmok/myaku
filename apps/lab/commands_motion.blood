@@ -18,8 +18,12 @@ priv fn skeletal_clip(rig: draw.ImportedRig, name: Option<str>) -> Option<u64> {
 }
 
 priv fn mapped_legs(map: myaku_motion.BipedJointMap) -> Vec<observe.LegChain> {
+    contact_chains([map.left_leg, map.right_leg])
+}
+
+priv fn contact_chains(chains: [myaku_motion.TwoBoneChain]) -> Vec<observe.LegChain> {
     let out: Vec<observe.LegChain> = []
-    for chain in [map.left_leg, map.right_leg] {
+    for chain in chains {
         out.push(observe.LegChain { foot_id: out.len().to_u8(), hip: chain.root, knee: chain.mid, foot: chain.tip })
     }
     out
@@ -35,12 +39,12 @@ priv fn mapping_check(subject: str, map: myaku_motion.BipedJointMap) -> core.Evi
 }
 
 /// A glTF channel carries no foot intent. Infer it once, before any injected displacement.
-priv fn infer_contacts(skel: myaku_motion.Skeleton, mut clip: myaku_motion.AnimClip, map: myaku_motion.BipedJointMap)
+priv fn infer_contacts(skel: myaku_motion.Skeleton, mut clip: myaku_motion.AnimClip, legs: [observe.LegChain], looping: bool = true)
     fails { LabError } {
     if clip.duration_s * studio.PLAYBACK_HZ > observe.MAX_LEDGER_TICKS.to_f32() {
         fail LabError { detail: "clip exceeds the motion ledger limit" }
     }
-    clip.markers = observe.synthesize_foot_markers_from_clip(skel, clip, mapped_legs(map), observe.FootMarkerSynthConfig {})
+    clip.markers = observe.synthesize_foot_markers_from_clip(skel, clip, legs, observe.FootMarkerSynthConfig { looping })
 }
 
 @derive(std.Json)
@@ -51,28 +55,188 @@ priv struct MotionCheck {
     detail: str
 }
 
+// Plain --clip names keep their existing meaning. A structured selector declares optional
+// requirements, pins and output, e.g. --clip '@{"check_rig":true,"require":["WristGuard"]}'
+// or --clip '@{"name":"Walk","save":"walk.mpak"}'. For a fresh load use --source walk.mpak
+// and optionally --clip assets/animations/retarget.mrt to select a different packed path.
+priv const RETARGET_ASSET: str = "assets/animations/retarget.mrt"
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RetargetRequest {
+    name: Option<str> = .None
+    check_rig: bool = false
+    require: Vec<myaku_motion.RigAction> = []
+    chains: Vec<myaku_motion.RigRequirement> = []
+    source_bones: Vec<myaku_motion.HumanoidOverride> = []
+    target_bones: Vec<myaku_motion.HumanoidOverride> = []
+    looping: bool = true
+    save: Option<str> = .None
+    asset: str = RETARGET_ASSET
+    max_position_error: f32 = 0.0005
+    max_angle_error_rad: f32 = 0.002
+}
+
+@derive(std.Json)
+priv struct RetargetAsset {
+    path: str
+    sha256: str
+    bytes: u64
+    duration_s: f32
+    markers: u64
+    looping: bool
+    max_position_error: f32
+    max_angle_error_rad: f32
+}
+
 @derive(std.Json)
 priv struct RetargetReview {
     source: str
     target: str
     clip: str
-    passed: bool
-    ledger_samples: u64
-    checks: Vec<MotionCheck>
+    passed: bool = false
+    ledger_samples: u64 = 0
+    checks: Vec<MotionCheck> = []
+    @std.Json(omit_empty)
+    diagnostics: Vec<observe.RigDiagnostic> = []
+    @std.Json(omit_empty)
+    asset: Option<RetargetAsset> = .None
 }
 
-priv fn review_retarget(o: CommandOptions, mut checks: Vec<core.EvidenceCheck>) -> (str, u64)
+priv fn retarget_request(clip: Option<str>) -> RetargetRequest fails { LabError } {
+    if clip is .Some(value) && value.starts_with("@{") {
+        let req = std.json.decode<RetargetRequest>(value[1..]) catch {
+            e => fail LabError { detail: "invalid --clip request ($e)" }
+        }
+        if req.check_rig && req.save.is_some() { fail LabError { detail: "check_rig cannot save a clip" } }
+        return req
+    }
+    RetargetRequest { name: clip.clone() }
+}
+
+priv fn verified_take(bytes: [u8], path: str, target: myaku_motion.Skeleton, mut report: RetargetReview,
+    mut checks: Vec<core.EvidenceCheck>) fails { LabError } {
+    if !path.ends_with(".mrt") { fail LabError { detail: "expected a project-relative .mrt asset" } }
+    let receipt = author.packed_asset_receipt(author.ProjectAssetEntry { path: path.clone(), kind: .RawData }, bytes) catch {
+        e => fail LabError { detail: "invalid clip asset ($e)" }
+    }
+    let take = myaku_motion.load_retargeted_clip(bytes, target) catch {
+        e => fail LabError { detail: "cannot load $path ($e)" }
+    }
+    report.clip = take.clip.name.clone()
+    report.asset = .Some(RetargetAsset {
+        path: receipt.path, sha256: receipt.sha256, bytes: receipt.bytes, duration_s: take.clip.duration_s
+        markers: take.clip.markers.len(), looping: take.looping
+        max_position_error: take.max_position_error, max_angle_error_rad: take.max_angle_error_rad
+    })
+    checks.push(structural(true, "retarget.binding", "$path matches ${target.joint_count()} joints, ${take.clip.markers.len()} markers, looping=${take.looping}"))
+    let pose = myaku_motion.LocalPose.from_skeleton(target)
+    for time in [0.0f32, take.clip.duration_s] {
+        take.sample(time, mut pose)
+        for j in 0..pose.joint_count() {
+            if !pose.get_translation(j).is_finite() || !pose.get_rotation(j).is_finite() || !pose.get_scale(j).is_finite() {
+                fail LabError { detail: "non-finite sample at joint $j" }
+            }
+        }
+    }
+    checks.push(observed(true, "retarget.reload", "sampled '${report.clip}' at 0 and ${take.clip.duration_s} s"))
+}
+
+priv fn verify_take_file(move bytes: Vec<u8>, packed: bool, path: str, target: myaku_motion.Skeleton,
+    mut report: RetargetReview, mut checks: Vec<core.EvidenceCheck>) fails { LabError } {
+    if !packed { return verified_take(bytes, path, target, mut report, mut checks)? }
+    let archive = assets.MpakArchive.open_verified(move bytes) catch { e => fail LabError { detail: "invalid clip pack ($e)" } }
+    let id = assets.asset_id_from_path(path)
+    let entry = archive.lookup(id) ?? fail LabError { detail: "no clip asset $path in pack" }
+    if entry.kind != .RawBlob { fail LabError { detail: "wrong asset kind for $path" } }
+    let raw = archive.read_verified(id) catch { e => fail LabError { detail: "invalid clip asset ($e)" } }
+    verified_take(raw, path, target, mut report, mut checks)?
+}
+
+priv fn persist_take(out: str, req: RetargetRequest, result: observe.RetargetResult, target: myaku_motion.Skeleton,
+    mut report: RetargetReview, mut checks: Vec<core.EvidenceCheck>) needs { std.sys.Fs } fails { LabError } {
+    let packed = out.ends_with(".mpak")
+    if !packed && !out.ends_with(".mrt") { fail LabError { detail: "save needs a .mrt or .mpak output path" } }
+    check_artifact_output(out)?
+    if artifact_paths_collide(out, report.source)? || artifact_paths_collide(out, report.target)? {
+        fail LabError { detail: "output would overwrite a rig" }
+    }
+    let raw = result.save_retargeted_clip(myaku_motion.CodecOptions {
+        max_position_error: req.max_position_error, max_angle_error_rad: req.max_angle_error_rad
+    }) catch { e => fail LabError { detail: "cannot encode '${report.clip}' ($e)" } }
+    let path = if !packed && author.shipping_asset_path(out) { out.clone() } else { req.asset.clone() }
+    let bytes = if packed {
+        let builder = assets.MpakBuilder.new()
+        add_packed_asset(mut builder, req.asset, .RawBlob, raw) catch { e => fail LabError { detail: "cannot pack clip ($e)" } }
+        builder.build() catch { e => fail LabError { detail: "cannot build clip pack ($e)" } }
+    } else { move raw }
+    // Verify the actual candidate before the atomic replacement, including its packed path.
+    verify_take_file(bytes.clone(), packed, path, target, mut report, mut checks)?
+    save_binary(out, bytes)?
+    checks.push(observed(true, "retarget.save", "$out (${bytes.len()} bytes)"))
+}
+
+/// The legacy biped checks are unchanged without pins. With pins the contact sampler must
+/// use the same resolved joints as the baker, including an overridden hip, knee or ankle.
+priv fn contact_legs(skel: myaku_motion.Skeleton, pins: [myaku_motion.HumanoidOverride], subject: str,
+    mut checks: Vec<core.EvidenceCheck>) -> Vec<observe.LegChain> {
+    if pins.is_empty() {
+        let map = myaku_motion.BipedJointMap.from_skeleton(skel)
+        checks.push(mapping_check(subject, map))
+        return mapped_legs(map)
+    }
+    let bones = myaku_motion.auto_map_humanoid(skel, pins)
+    if bones.rejected_overrides != 0 {
+        checks.push(structural(false, subject, "invalid or conflicting joint override"))
+        return []
+    }
+    let .Some(chains) = bones.contact_chains(skel) else {
+        checks.push(structural(false, subject, "overrides require complete hip, knee and foot chains"))
+        return []
+    }
+    checks.push(structural(true, subject, "complete leg chains with explicit overrides"))
+    contact_chains(chains)
+}
+
+priv fn review_retarget(o: CommandOptions, mut report: RetargetReview, mut checks: Vec<core.EvidenceCheck>)
     needs { std.sys.Fs } fails { LabError } {
-    let source = command_rig(o.source, true)?
+    if o.source.ends_with(".mpak") || o.source.ends_with(".mrt") {
+        let target = command_rig(o.target, false)?
+        let packed = o.source.ends_with(".mpak")
+        let path = if !packed && author.shipping_asset_path(o.source) { o.source.clone() } else { o.clip.clone() ?? RETARGET_ASSET }
+        verify_take_file(read_binary(o.source)?, packed, path, target.skeleton, mut report, mut checks)?
+        return
+    }
+    let req = retarget_request(o.clip)?
+    report.clip = req.name.clone() ?? ""
+    let source = command_rig(o.source, !req.check_rig)?
     let target = command_rig(o.target, false)?
-    let from = myaku_motion.BipedJointMap.from_skeleton(source.skeleton)
-    let to = myaku_motion.BipedJointMap.from_skeleton(target.skeleton)
-    checks.push(mapping_check("retarget.source", from))
-    checks.push(mapping_check("retarget.target", to))
-    let i = skeletal_clip(source, o.clip) ?? fail LabError { detail: "no playable skeletal clip matching '${o.clip ?? "first"}'" }
+    let cfg = observe.RetargetConfig {
+        entity: MOTION_SUBJECT, looping: req.looping, slip: observe.LedgerSlipOptions { inferred_contacts: true }
+        source_bones: req.source_bones.clone(), target_bones: req.target_bones.clone(), requirements: req.chains.clone()
+    }
+    for action in req.require {
+        for chain in action.requirements() { cfg.requirements.push(chain.clone()) }
+    }
+    if !cfg.requirements.is_empty() {
+        report.diagnostics = observe.check_rig(source.skeleton, target.skeleton, cfg) catch {
+            e => fail LabError { detail: "invalid rig requirements ($e)" }
+        }
+        for row in report.diagnostics {
+            let detail = "source=${row.source_joint ?? "missing"} (${row.mapping_origin.source}), target=${row.target_joint ?? "missing"} (${row.mapping_origin.target})"
+            if !row.blocking_reason.is_empty() { detail.push(", ${row.blocking_reason}") }
+            checks.push(structural(row.blocking_reason.is_empty(), "retarget.${row.action}.${row.side.label()}.${row.slot.label()}", detail))
+        }
+        if req.check_rig || !observe.checks_pass(checks) { return }
+    }
+    let legs = contact_legs(source.skeleton, cfg.source_bones, "retarget.source", mut checks)
+    let _ = contact_legs(target.skeleton, cfg.target_bones, "retarget.target", mut checks)
+    if req.check_rig { return }
+    let i = skeletal_clip(source, req.name) ?? fail LabError { detail: "no playable skeletal clip matching '${req.name ?? "first"}'" }
     let name = source.clips[i].name.clone()
-    if !from.mapping_valid || !to.mapping_valid { return (name, 0) }
-    infer_contacts(source.skeleton, mut source.clips[i], from)?
+    report.clip = name.clone()
+    if !observe.checks_pass(checks) { return }
+    infer_contacts(source.skeleton, mut source.clips[i], legs, req.looping)?
     let clip = source.clips[i]
     let rate = if o.ticks is .Some(n) { n.to_f32() / clip.duration_s } else { studio.PLAYBACK_HZ }
     if !(rate > 0.0 && rate <= 1000.0) {
@@ -80,31 +244,28 @@ priv fn review_retarget(o: CommandOptions, mut checks: Vec<core.EvidenceCheck>) 
     }
     checks.push(structural(true, "retarget.clip", "$name at ${observe.format_fixed3(rate)} Hz"))
     checks.push(observed(!clip.markers.is_empty(), "retarget.contacts", "${clip.markers.len()} inferred foot markers"))
-    if clip.markers.is_empty() { return (name, 0) }
-    let result = observe.retarget_clip_with_ledger(source.skeleton, clip, target.skeleton,
-        observe.RetargetConfig {
-            entity: MOTION_SUBJECT, sample_rate_hz: rate, slip: observe.LedgerSlipOptions { inferred_contacts: true }
-        }) catch {
+    if clip.markers.is_empty() { return }
+    cfg.sample_rate_hz = rate
+    let result = observe.retarget_clip_with_ledger(source.skeleton, clip, target.skeleton, cfg) catch {
         e => fail LabError { detail: "cannot bake '$name' ($e)" }
     }
     for c in result.report.checks { checks.push(c.clone()) }
+    report.ledger_samples = result.ledger.len()
     checks.push(observed(result.report.plant_intervals > 0, "retarget.coverage",
         "${result.report.plant_intervals} planted intervals, ${result.ledger.len()} samples, leg scale ${observe.format_fixed3(result.report.scale)}"))
-    (name, result.ledger.len())
+    if req.save is .Some(out) && observe.checks_pass(checks) {
+        persist_take(out, req, result, target.skeleton, mut report, mut checks)?
+    }
 }
 
 priv fn cmd_retarget(o: CommandOptions) -> (str, bool) needs { std.sys.Fs } {
     let checks: Vec<core.EvidenceCheck> = []
-    let (clip, ledger_samples) = review_retarget(o, mut checks) catch { e => {
-        checks.push(structural(false, "retarget.input", e.detail))
-        (o.clip.clone() ?? "", 0u64)
-    } }
+    let report = RetargetReview { source: o.source.clone(), target: o.target.clone(), clip: o.clip.clone() ?? "" }
+    review_retarget(o, mut report, mut checks) catch { e => checks.push(structural(false, "retarget.input", e.detail)) }
     let passed = observe.checks_pass(checks)
     if o.json_output {
-        let report = RetargetReview {
-            source: o.source.clone(), target: o.target.clone(), clip, passed, ledger_samples
-            checks: [MotionCheck { level: c.level.label(), status: c.status.label(), subject: c.subject.clone(), detail: c.detail.clone() } for c in checks]
-        }
+        report.passed = passed
+        report.checks = [MotionCheck { level: c.level.label(), status: c.status.label(), subject: c.subject.clone(), detail: c.detail.clone() } for c in checks]
         return ("${std.json.encode(report)}\n", passed)
     }
     (lab.format_checks_report("myaku retarget ${o.source} -> ${o.target}", checks), passed)
@@ -158,7 +319,7 @@ priv fn temporal_model(o: CommandOptions, path: str, ticks: u64) -> (str, bool) 
     let label = "procedural gait"
     let ankles: Vec<math.Vec3> = []
     let source = if skeletal_clip(rig, .None) is .Some(i) {
-        infer_contacts(rig.skeleton, mut rig.clips[i], map)?
+        infer_contacts(rig.skeleton, mut rig.clips[i], mapped_legs(map))?
         let clip = rig.clips[i]
         label = clip.name.clone()
         let cycles = std.f32.ceil(ticks.to_f32() / (studio.PLAYBACK_HZ * clip.duration_s))
