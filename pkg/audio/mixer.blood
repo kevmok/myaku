@@ -29,6 +29,26 @@ priv const MAX_PLAYBACK_RATE: f32 = 16.0
 priv const MAX_DELAY_MS: f32 = 3_600_000.0
 priv const OCCLUSION_MAX_LOSS_DB: f32 = 18.0
 priv const OCCLUSION_MIN_CUTOFF_HZ: f32 = 450.0
+/// Equal-power gain at centre, so a source ahead keeps its level when headphone mode toggles.
+priv const PAN_CENTER_GAIN: f32 = 0.70710677
+
+/// World placement of a voice started by `trigger_emitter_3d`. Every audible change ramps
+/// over one block on the sample timeline. `active` is false for all other voices.
+@derive(Copy, Eq)
+priv struct EmitterPlacement {
+    active: bool = false
+    source: AudioEmitter3D = AudioEmitter3D {}
+    /// Level before distance attenuation.
+    gain: f32 = 0.0
+    level: GainRamp = GainRamp {}
+    left: GainRamp = GainRamp {}
+    right: GainRamp = GainRamp {}
+    doppler: GainRamp = GainRamp {}
+    /// `0` is stereo pan, `1` is binaural.
+    blend: GainRamp = GainRamp { value: 0.0, target: 0.0 }
+    /// Frames left for the far ear to finish after the clip runs out.
+    drain: u64 = 0
+}
 
 @derive(Copy, Eq, Show)
 pub enum VoiceKind {
@@ -60,6 +80,7 @@ pub struct ActiveVoice {
     priv hdr: GainRamp = GainRamp {}
     priv hit_synth: CompositeHitState = CompositeHitState {}
     priv warning_synth: CompositeWarningState = CompositeWarningState {}
+    priv placement: EmitterPlacement = EmitterPlacement {}
     pub gain: f32
     pub gain_l: f32
     pub gain_r: f32
@@ -96,11 +117,18 @@ pub struct AudioEngine {
     priv scrape_clips: Vec<PcmClip>
     pub voices: Vec<ActiveVoice>
     pub fade_tails: Vec<ActiveVoice>
+    /// One processor per voice and tail slot, kept outside `ActiveVoice` so slot scans stay cheap.
+    priv voice_heads: Vec<BinauralProcessor>
+    priv tail_heads: Vec<BinauralProcessor>
     priv steal_curve: Vec<f32>
     pub scrapes: Vec<ScrapeChannel>
     pub scrape_update_seq: u64
     pub buses: BusGraph
     pub attenuation: AttenuationConfig
+    priv listener: AudioListener3D = AudioListener3D.default()
+    priv doppler: DopplerConfig = DopplerConfig { doppler_factor: 0.0 }
+    priv binaural: BinauralConfig = BinauralConfig {}
+    priv headphones: bool = false
     pub mix_buf: Vec<f32>
     pub seen_ids: Vec<core.EventOccurrenceId>
     pub seen_count: u64
@@ -180,6 +208,63 @@ priv fn soft_limit(x: f32) -> f32 {
     if x < 0.0 { -clamped } else { clamped }
 }
 
+// Steps the fade-out, if any. Returns exactly one for a voice that is not fading.
+@budget(max_heap_allocs: 0)
+priv fn next_fade(mut v: ActiveVoice, curve: [f32]) -> f32 {
+    if v.fade_total_frames == 0 { return 1.0 }
+    let gain = if v.cosine_fade {
+        curve[(v.fade_total_frames - v.fade_remaining_frames).to_u64()]
+    } else {
+        v.fade_remaining_frames.to_f32() / v.fade_total_frames.to_f32()
+    }
+    v.fade_remaining_frames -= 1
+    gain
+}
+
+// With Doppler and headphones off, this produces the same samples as a panned clip.
+@budget(max_heap_allocs: 0)
+priv fn mix_emitter(mut v: ActiveVoice, clip: PcmClip, curve: [f32], mut head: BinauralProcessor, mut sub: [f32], frames: u64) {
+    let length = clip.frames()
+    for f in 0..frames {
+        let ended = v.placement.drain > 0
+        let (l, r) = if ended { (0.0f32, 0.0f32) } else { sample_stereo(clip, v.cursor_frame, v.phase.to_f32()) }
+        let (fl, fr) = occluded_sample(mut v.filter, l, r)
+        let env = next_gain(mut v.hdr) * next_fade(mut v, curve)
+        let level = next_gain(mut v.placement.level)
+        let out_l = fl * next_gain(mut v.placement.left)
+        let out_r = fr * next_gain(mut v.placement.right)
+        let blend = next_gain(mut v.placement.blend)
+        if blend > 0.0 {
+            // Smoothstep keeps the ear delays inaudible while an empty ring fills.
+            let wet = blend * blend * (3.0 - 2.0 * blend)
+            let (near_l, near_r) = head.process_sample((fl + fr) * 0.5 * level * PAN_CENTER_GAIN)
+            out_l = out_l * (1.0 - wet) + near_l * wet
+            out_r = out_r * (1.0 - wet) + near_r * wet
+        }
+        sub[2 * f] += out_l * env
+        sub[2 * f + 1] += out_r * env
+        v.emitted = true
+        if ended {
+            v.placement.drain -= 1
+        } else {
+            let ratio = next_gain(mut v.placement.doppler)
+            v.phase += std.f32.clamp(v.playback_rate * ratio, MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE).to_f64()
+            let step = v.phase.to_u64()
+            v.cursor_frame += step
+            v.phase -= step.to_f64()
+            if v.cursor_frame >= length {
+                v.cursor_frame = length - 1
+                v.placement.drain = if blend > 0.0 { binaural_tail_frames(head) } else { 0 }
+                ended = true
+            }
+        }
+        if (ended && v.placement.drain == 0) || (v.fade_total_frames > 0 && v.fade_remaining_frames == 0) {
+            v = ActiveVoice.idle()
+            break
+        }
+    }
+}
+
 // Normal voices, reconciliation fades and stolen tails all use the same
 // resampler and filter history. A cancellation continues from the current phase.
 @budget(max_heap_allocs: 0)
@@ -187,6 +272,7 @@ priv fn mix_voice(
     mut v: ActiveVoice,
     bank: [PcmClip],
     curve: [f32],
+    mut head: BinauralProcessor,
     mut sub: [f32],
     mut transient_sub: [f32],
     frames: u64,
@@ -205,15 +291,7 @@ priv fn mix_voice(
                 let (crack, tail) = v.hit_synth.next_sample()
                 let (fl, fr) = occluded_sample(mut v.filter, tail, tail)
                 let (cl, cr) = (crack, crack)
-                let env = next_gain(mut v.hdr)
-                if v.fade_total_frames > 0 {
-                    env *= if v.cosine_fade {
-                        curve[(v.fade_total_frames - v.fade_remaining_frames).to_u64()]
-                    } else {
-                        v.fade_remaining_frames.to_f32() / v.fade_total_frames.to_f32()
-                    }
-                    v.fade_remaining_frames -= 1
-                }
+                let env = next_gain(mut v.hdr) * next_fade(mut v, curve)
                 sub[2 * f] += fl * v.gain_l * env
                 sub[2 * f + 1] += fr * v.gain_r * env
                 transient_sub[2 * f] += cl * v.gain_l * env
@@ -233,15 +311,7 @@ priv fn mix_voice(
             }
             for f in 0..frames {
                 let raw = v.warning_synth.next_sample()
-                let env = next_gain(mut v.hdr)
-                if v.fade_total_frames > 0 {
-                    env *= if v.cosine_fade {
-                        curve[(v.fade_total_frames - v.fade_remaining_frames).to_u64()]
-                    } else {
-                        v.fade_remaining_frames.to_f32() / v.fade_total_frames.to_f32()
-                    }
-                    v.fade_remaining_frames -= 1
-                }
+                let env = next_gain(mut v.hdr) * next_fade(mut v, curve)
                 sub[2 * f] += raw * v.gain_l * env
                 sub[2 * f + 1] += raw * v.gain_r * env
                 v.emitted = true
@@ -257,6 +327,10 @@ priv fn mix_voice(
                 v = ActiveVoice.idle()
                 return
             }
+            if v.placement.active {
+                mix_emitter(mut v, bank[v.clip_index], curve, mut head, mut sub, frames)
+                return
+            }
             let start: u64 = 0
             if v.delay_frames > 0 {
                 let wait = std.num.min(frames, v.delay_frames)
@@ -270,15 +344,7 @@ priv fn mix_voice(
             for f in start..frames {
                 let (l, r) = sample_stereo(bank[v.clip_index], v.cursor_frame, v.phase.to_f32())
                 let (fl, fr) = occluded_sample(mut v.filter, l, r)
-                let env = next_gain(mut v.hdr)
-                if v.fade_total_frames > 0 {
-                    env *= if v.cosine_fade {
-                        curve[(v.fade_total_frames - v.fade_remaining_frames).to_u64()]
-                    } else {
-                        v.fade_remaining_frames.to_f32() / v.fade_total_frames.to_f32()
-                    }
-                    v.fade_remaining_frames -= 1
-                }
+                let env = next_gain(mut v.hdr) * next_fade(mut v, curve)
                 sub[2 * f] += fl * v.gain_l * env
                 sub[2 * f + 1] += fr * v.gain_r * env
                 v.emitted = true
@@ -298,6 +364,7 @@ priv fn mix_voice(
 @budget(max_heap_allocs: 0)
 priv fn mix_voices_filtered(
     mut voices: [ActiveVoice],
+    mut heads: [BinauralProcessor],
     clips: [PcmClip],
     retiring: [PcmClip],
     impacts: [PcmClip],
@@ -307,11 +374,14 @@ priv fn mix_voices_filtered(
     frames: u64,
     want_exempt: bool,
 ) {
+    let slot: u64 = 0
     for v in mut voices {
+        let i = slot
+        slot += 1
         if !v.active || v.priority.hdr_exempt() != want_exempt { continue }
         let bank = if v.is_impact { impacts } else if v.retiring { retiring } else { clips }
         let idx = v.bus.index()
-        mix_voice(mut v, bank, curve, mut sub[idx], mut transient_sub, frames)
+        mix_voice(mut v, bank, curve, mut heads[i], mut sub[idx], mut transient_sub, frames)
     }
 }
 
@@ -353,8 +423,8 @@ priv fn mix_sources(
         }
     }
     let transient_sub: [f32; 512] = [0.0; 512]
-    mix_voices_filtered(mut e.fade_tails, e.clips, e.retiring_clips, e.impact_clips, e.steal_curve, mut sub, mut transient_sub, frames, false)
-    mix_voices_filtered(mut e.voices, e.clips, e.retiring_clips, e.impact_clips, e.steal_curve, mut sub, mut transient_sub, frames, false)
+    mix_voices_filtered(mut e.fade_tails, mut e.tail_heads, e.clips, e.retiring_clips, e.impact_clips, e.steal_curve, mut sub, mut transient_sub, frames, false)
+    mix_voices_filtered(mut e.voices, mut e.voice_heads, e.clips, e.retiring_clips, e.impact_clips, e.steal_curve, mut sub, mut transient_sub, frames, false)
     // Apply hitstop post-transient LP dip and combat mix duck to non-essential SFX before
     // restoring the hitstop-immune 0-12 ms crack and mixing HDR-exempt Warning/Essential cues.
     if e.hitstop_filter.is_active() || e.combat_ducker.is_active() {
@@ -371,8 +441,8 @@ priv fn mix_sources(
         sub[sfx][f] += transient_sub[f]
     }
     let exempt_transient: [f32; 512] = [0.0; 512]
-    mix_voices_filtered(mut e.fade_tails, e.clips, e.retiring_clips, e.impact_clips, e.steal_curve, mut sub, mut exempt_transient, frames, true)
-    mix_voices_filtered(mut e.voices, e.clips, e.retiring_clips, e.impact_clips, e.steal_curve, mut sub, mut exempt_transient, frames, true)
+    mix_voices_filtered(mut e.fade_tails, mut e.tail_heads, e.clips, e.retiring_clips, e.impact_clips, e.steal_curve, mut sub, mut exempt_transient, frames, true)
+    mix_voices_filtered(mut e.voices, mut e.voice_heads, e.clips, e.retiring_clips, e.impact_clips, e.steal_curve, mut sub, mut exempt_transient, frames, true)
     for f in 0..(frames * 2) {
         sub[sfx][f] += exempt_transient[f]
     }
@@ -463,6 +533,68 @@ priv fn refresh_playing_window(mut e: AudioEngine) {
     }
 }
 
+// A mono fold-down would comb the two ear delays, so mono output keeps the pan path.
+priv fn binaural_on(e: AudioEngine) -> bool { e.headphones && !e.mono_output }
+
+// Crossfades playing emitters after a headphone or mono-output change.
+@budget(max_heap_allocs: 0)
+priv fn blend_headphones(mut e: AudioEngine) {
+    let target: f32 = if binaural_on(e) { 1.0 } else { 0.0 }
+    for i in 0..e.voices.len() {
+        if !e.voices[i].active || !e.voices[i].placement.active || e.voices[i].placement.blend.target == target { continue }
+        if !e.voices[i].emitted {
+            place_emitter(mut e, i)
+            continue
+        }
+        if target > 0.0 {
+            if e.voices[i].placement.blend.value == 0.0 { e.voice_heads[i].reset() }
+            aim_head(mut e, i)
+        }
+        retarget_gain(mut e.voices[i].placement.blend, target)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aim_head(mut e: AudioEngine, slot: u64) {
+    let src = e.voices[slot].placement.source
+    e.voice_heads[slot].set_cues(compute_binaural_3d(e.listener, src.pos_x, src.pos_y, src.pos_z, e.spec.sample_rate, e.binaural))
+}
+
+priv fn aim_ramp(mut ramp: GainRamp, target: f32, snap: bool) {
+    if snap { ramp = GainRamp { value: target, target } } else { retarget_gain(mut ramp, target) }
+}
+
+// Recomputes distance, pan, Doppler and ear cues. A voice that has not sounded yet snaps.
+@budget(max_heap_allocs: 0)
+priv fn place_emitter(mut e: AudioEngine, slot: u64) {
+    let place = e.voices[slot].placement
+    let src = place.source
+    let snap = !e.voices[slot].emitted
+    let spatial = compute_spatial_3d(e.listener, src.pos_x, src.pos_y, src.pos_z, e.attenuation)
+    let level = place.gain * spatial.attenuation
+    let (l, r) = pan_gains(level, spatial.pan)
+    aim_ramp(mut place.level, level, snap)
+    aim_ramp(mut place.left, l, snap)
+    aim_ramp(mut place.right, r, snap)
+    aim_ramp(mut place.doppler, compute_doppler_3d(e.listener, src, e.doppler).ratio, snap)
+    if snap {
+        aim_ramp(mut place.blend, if binaural_on(e) { 1.0 } else { 0.0 }, true)
+        e.voice_heads[slot].reset()
+    }
+    if place.blend.target > 0.0 { aim_head(mut e, slot) }
+    e.voices[slot].placement = place
+    e.voices[slot].gain = level
+    e.voices[slot].gain_l = l
+    e.voices[slot].gain_r = r
+}
+
+@budget(max_heap_allocs: 0)
+priv fn place_all_emitters(mut e: AudioEngine) {
+    for i in 0..e.voices.len() {
+        if e.voices[i].active && e.voices[i].placement.active { place_emitter(mut e, i) }
+    }
+}
+
 // Use one signal path for the stream producer and arbitrary offline block sizes.
 // The HDR control period continues across API calls, including one-frame renders.
 @budget(max_heap_allocs: 0)
@@ -471,6 +603,7 @@ priv fn mix_block(mut e: AudioEngine, mut out: [f32]) {
     if out.len() % 2 != 0 { out[out.len() - 1] = 0.0 }
     e.buses.reset_meters()
     if total > 0 { prepare_bus_gains(mut e.buses) }
+    blend_headphones(mut e)
     let offset: u64 = 0
     while offset < total {
         if e.hdr.dirty || e.hdr.elapsed == BLOCK_FRAMES.to_u64() { refresh_playing_window(mut e) }
@@ -524,6 +657,8 @@ pub fn AudioEngine.new(sample_rate: u32) -> AudioEngine {
         scrape_clips: build_scrape_bank(sr)
         voices: Vec.filled(MAX_VOICES, ActiveVoice.idle())
         fade_tails: Vec.filled(MAX_FADE_TAILS, ActiveVoice.idle())
+        voice_heads: Vec.filled(MAX_VOICES, BinauralProcessor.new(sr))
+        tail_heads: Vec.filled(MAX_FADE_TAILS, BinauralProcessor.new(sr))
         steal_curve: build_steal_curve(sr)
         scrapes: Vec.filled(MAX_SCRAPES, ScrapeChannel.idle())
         scrape_update_seq: 0
@@ -766,11 +901,8 @@ pub fn AudioEngine.handle_hit_cue(
         eng.impacts_suppressed += 1
         return 0
     }
-    let victim = eng.voices[target_slot]
     let seq = eng.next_voice_seq
-    if victim.active {
-        spill_fade_tail(mut eng.fade_tails, victim, seq, eng.steal_curve.len().to_u32())
-    }
+    spill_voice(mut eng, target_slot, seq)
     eng.next_voice_seq += 1
     let (gain_l, gain_r) = pan_gains(1.0, cue.pan)
     let filter = OcclusionFilter {}
@@ -822,11 +954,8 @@ pub fn AudioEngine.trigger_warning_3d(
     let key = OccurrenceKey { session_id, producer: .Warning, id: cue.occurrence }
     let target_slot = pick_voice_slot(eng.voices, resolved.priority, eng.voices_triggered)
     if !accept_combat_cue(mut eng, key, payload_digest, predicted, target_slot) || target_slot == eng.voices.len() { return resolved }
-    let victim = eng.voices[target_slot]
     let seq = eng.next_voice_seq
-    if victim.active {
-        spill_fade_tail(mut eng.fade_tails, victim, seq, eng.steal_curve.len().to_u32())
-    }
+    spill_voice(mut eng, target_slot, seq)
     eng.next_voice_seq += 1
     let (gain_l, gain_r) = pan_gains(1.0, resolved.pan)
     eng.hdr.dirty = true
@@ -942,10 +1071,20 @@ priv fn pick_voice_slot(voices: [ActiveVoice], priority: AudioPriority, triggere
 }
 
 @budget(max_heap_allocs: 0)
-priv fn spill_fade_tail(mut tails: [ActiveVoice], voice: ActiveVoice, seq: u64, frames: u32) {
+priv fn spill_voice(mut eng: AudioEngine, voice_slot: u64, seq: u64) {
+    let voice = eng.voices[voice_slot]
+    if !voice.active { return }
+    let tail = spill_fade_tail(mut eng.fade_tails, voice, seq, eng.steal_curve.len().to_u32())
+    // The tail continues from the same delay line, so the steal has no jump in either ear.
+    if voice.placement.active && tail < eng.tail_heads.len() { eng.tail_heads[tail] = eng.voice_heads[voice_slot] }
+}
+
+// Returns the tail slot, or the pool length when nothing spilled.
+@budget(max_heap_allocs: 0)
+priv fn spill_fade_tail(mut tails: [ActiveVoice], voice: ActiveVoice, seq: u64, frames: u32) -> u64 {
     // A voice displaced before its first sample must not sound for the first
     // time in a tail or displace a fade that the listener already hears.
-    if tails.is_empty() || !voice.emitted { return }
+    if tails.is_empty() || !voice.emitted { return tails.len() }
     let slot: u64 = 0
     for i in 0..tails.len() {
         if !tails[i].active {
@@ -962,6 +1101,7 @@ priv fn spill_fade_tail(mut tails: [ActiveVoice], voice: ActiveVoice, seq: u64, 
         tails[slot].fade_total_frames = frames
         tails[slot].fade_remaining_frames = frames
     }
+    slot
 }
 
 // Starts a voice and returns its sequence, or zero if no slot qualifies.
@@ -989,9 +1129,7 @@ priv fn start_voice_at(
 ) -> u64 {
     let victim = eng.voices[target_slot]
     let seq = eng.next_voice_seq
-    if victim.active {
-        spill_fade_tail(mut eng.fade_tails, victim, seq, eng.steal_curve.len().to_u32())
-    }
+    spill_voice(mut eng, target_slot, seq)
     eng.next_voice_seq += 1
     let loudness_db = if is_impact { eng.impact_clips[clip_index].loudness_db } else { eng.clips[clip_index].loudness_db }
     if (delay_frames == 0 && hdr_bus(bus)) || (victim.active && victim.delay_frames == 0 && hdr_bus(victim.bus)) {
@@ -1075,6 +1213,78 @@ pub fn AudioEngine.set_voice_occlusion(mut eng: AudioEngine, seq: u64, state: Oc
         if v.active && v.started_seq == seq && (v.bus == .Sfx || v.bus == .Ambience) {
             retarget_occlusion(mut v.filter, state, eng.spec.sample_rate, !v.emitted)
             if v.delay_frames == 0 { eng.hdr.dirty = true }
+            return true
+        }
+    }
+    false
+}
+
+/// Listener for `trigger_emitter_3d` voices. APIs that take their own listener ignore it.
+/// Call once per frame. Playing emitters glide to the new pose over one block.
+@budget(max_heap_allocs: 0)
+pub fn AudioEngine.set_listener_3d(mut eng: AudioEngine, listener: AudioListener3D) {
+    eng.listener = listener
+    place_all_emitters(mut eng)
+}
+
+/// Doppler starts disabled. `DopplerConfig {}` is physical, and `doppler_factor: 0` disables it again.
+@budget(max_heap_allocs: 0)
+pub fn AudioEngine.set_doppler_config(mut eng: AudioEngine, config: DopplerConfig) {
+    eng.doppler = config
+    place_all_emitters(mut eng)
+}
+
+/// Tunes the head model. `set_headphone_binaural` turns it on.
+@budget(max_heap_allocs: 0)
+pub fn AudioEngine.set_binaural_config(mut eng: AudioEngine, config: BinauralConfig) {
+    eng.binaural = config
+    place_all_emitters(mut eng)
+}
+
+/// Replaces stereo pan with per-ear delay, level and head shadow on emitter voices.
+/// Playing emitters crossfade over one block. Mono output keeps stereo pan.
+@budget(max_heap_allocs: 0)
+pub fn AudioEngine.set_headphone_binaural(mut eng: AudioEngine, enabled: bool) {
+    eng.headphones = enabled
+}
+
+/// Plays a confirmed clip once per `key` from a moving world source heard by `set_listener_3d`.
+/// Returns the voice sequence for `update_emitter_3d`. Zero means invalid, out of range,
+/// already consumed or blocked by higher priority. An out-of-range call does not consume `key`.
+@budget(max_heap_allocs: 0)
+pub fn AudioEngine.trigger_emitter_3d(
+    mut eng: AudioEngine,
+    key: OccurrenceKey,
+    clip_index: u64,
+    emitter: AudioEmitter3D,
+    gain: f32,
+    bus: AudioBus = .Sfx,
+    playback_rate: f32 = 1.0,
+    priority: AudioPriority = .Foley,
+) -> u64 {
+    let spatial = compute_spatial_3d(eng.listener, emitter.pos_x, emitter.pos_y, emitter.pos_z, eng.attenuation)
+    let level = clamp_gain(gain) * spatial.attenuation
+    if level < DEFAULT_MIN_ATTENUATION { return 0 }
+    let seq = start_clip_layer(mut eng, key, 0, false, bus, clip_index, 0, level, spatial.pan, playback_rate, 0.0, priority)
+    if seq == 0 { return 0 }
+    for i in 0..eng.voices.len() {
+        if eng.voices[i].active && eng.voices[i].started_seq == seq {
+            eng.voices[i].placement = EmitterPlacement { active: true, source: emitter, gain: clamp_gain(gain) }
+            place_emitter(mut eng, i)
+            break
+        }
+    }
+    seq
+}
+
+/// Moves a playing emitter. Returns false once the voice has ended, been stolen,
+/// or if `seq` did not come from `trigger_emitter_3d`.
+@budget(max_heap_allocs: 0)
+pub fn AudioEngine.update_emitter_3d(mut eng: AudioEngine, seq: u64, emitter: AudioEmitter3D) -> bool {
+    for i in 0..eng.voices.len() {
+        if eng.voices[i].active && eng.voices[i].started_seq == seq && eng.voices[i].placement.active {
+            eng.voices[i].placement.source = emitter
+            place_emitter(mut eng, i)
             return true
         }
     }
