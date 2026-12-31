@@ -22,3 +22,9 @@ Build iteratively slice-by-slice (see Section 13 of [docs/architecture.md](docs/
 - **Slice 3:** Authoritative multiplayer sandbox (`MemoryNet`) + initial `Tear` fault-injection suite.
 - **Slice 4:** Characters, animation motion ledger, `128×72` visibility pass, adaptive music, `myaku ui audit` & `myaku look compare`.
 - **Slice 5:** Steam production polish (`GameNetworkingSockets`, streaming, localization, optional rollback & Bloodshot replay export).
+
+## CI Discipline
+
+- **Register new test targets in `tools/ci/test_shards.json`** (single source of truth verified by `tools/ci/test_shards.sh --verify`) instead of duplicating lists in workflow YAML.
+- **No arbitrary sleeps in tests:** wait for explicit events/conditions rather than fixed wall-clock sleeps.
+- **Keep CI timeouts strict:** do not raise `timeout-minutes` in `.github/workflows/*.yml` without explicit human approval; fix the regression instead.
