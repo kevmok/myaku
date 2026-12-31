@@ -13,7 +13,7 @@
   <a href="https://myaku.kevinmok.com">Live Showcase</a> ·
   <a href="docs/cheatsheet.md"><strong>Developer Cheatsheet</strong></a> ·
   <a href="#get-started">Get Started</a> ·
-  <a href="https://github.com/kevmok/myaku/releases/tag/v0.3.4">Release v0.3.4</a> ·
+  <a href="https://github.com/kevmok/myaku/releases/tag/v0.3.5">Release v0.3.5</a> ·
   <a href="#code-mode-mcp">Code Mode MCP</a> ·
   <a href="docs/architecture.md">Architecture</a>
 </p>
@@ -28,6 +28,14 @@
 </p>
 
 ---
+
+## What shipped in `v0.3.5`
+
+`v0.3.5` delivers the **3-OS Core Runtime & Creator Capabilities** milestone on Blood `0.0.28` and pinned SDL `3.4.22`, keeping all seven `v0.3.3` starter kits bit-exact (`42/42` scenarios, `21/21` codecs) and verifying **4,425 / 4,425** native release tests alongside live Windows 11 x64 + RTX 3060 Ti hardware checks.
+
+- **3-OS Replay Parity (`D2`), Linux Vulkan SPIR-V & Windows D3D12/DXIL.** Headless `tools/replay_matrix` certifies exact bit-for-bit cross-OS replay parity across macOS `arm64` and Windows `x86_64` (`--include-external` digest `1713912309513124162`, default `6998611865872986725`) with a 3-OS GitHub Actions matrix. All 98 shader stages cook and validate across MSL, unshifted Vulkan SPIR-V, and Windows DXIL (`98/98` native SDL GPU D3D12 shader creations on RTX 3060 Ti), paired with swapchain safety, silent no-audio startup, and durable Windows NTFS save barriers (`FlushFileBuffers` + `MoveFileExW`).
+- **Creator Materials, Pre-HUD Post-Processing, External `.gltf` & GPU Morph Targets.** Offline `tools/material_cook` compiles and reflects ABI 1 creator HLSL materials with zero post-prewarm PSO creations and rollback-safe handle liveness; opt-in pre-HUD creator post-processing (`PostColorSpace`, `render_scale`, `bypass_builtin_style`) preserves HUD pixels; `pkg/gltf` supports contained external `.gltf` resources and `COLOR_0` across disk and `.mpak`; GPU morph targets (`≤8` dense targets + 4-influence LBS) deform across lit, shadow, depth, and `128×72` ID passes with zero added shader stages while preserving static GLB compatibility.
+- **Pixel-Perfect 2D, Z-Ordered `gameui`, Hitch-Resistant Audio & Fault Reports.** Integer-scaled `PixelCanvas2D` with letterbox click suppression and pixel-exact `anim2` UVs; interleaved clipped Z-ordered `gameui` compositing across 2D and 3D PBR (`0` occluded glyph pixels); dedicated zero-alloc Blood audio producer (`0` underruns across 10×100 ms render stalls) with epoch-fenced bank retirement; opt-in `≤600`-tick / `≤1 MiB` reproducible player fault reports bound to resolved assets and creator identity; and Blood `0.0.28` `pkg/mcp/{tasks,http,testing}` adoption with fair finished-task eviction.
 
 ## What shipped in `v0.3.4`
 
@@ -74,7 +82,7 @@ See the [release roadmap](docs/roadmap.md) for the engineering details, stabiliz
 
 ```sh
 myaku new lantern --template topdown2d
-# For v0.3.4 pinned projects on a fresh machine. Skip once cached.
+# For v0.3.4+ pinned projects on a fresh machine. Skip once cached.
 if [ -f lantern/myaku.toolchain.json ]; then myaku sdk fetch lantern; fi
 myaku play lantern --headless
 myaku play lantern --headless --json
@@ -82,7 +90,7 @@ cd lantern
 myaku studio
 ```
 
-The `v0.3.4` installer keeps verified SDKs side by side under `~/.myaku/sdks/<version>-<digest12>/`. New games record the SDK in `myaku.toolchain.json` and dependencies in `package.lock`. With Blood `0.0.28` on `PATH`, one explicit fetch populates `BLOOD_PKG_CACHE` for headless play, live play, capture and packaging. You can then work offline without a Myaku checkout. Legacy vendored projects skip the SDK fetch step.
+The installer keeps verified SDKs side by side under `~/.myaku/sdks/<version>-<digest12>/`. New games record the SDK in `myaku.toolchain.json` and dependencies in `package.lock`. With Blood `0.0.28` on `PATH`, one explicit fetch populates `BLOOD_PKG_CACHE` for headless play, live play, capture and packaging. You can then work offline without a Myaku checkout. Legacy vendored projects skip the SDK fetch step.
 
 In Lantern Crypt, walk north and then east, pick up the lantern with **E**
 and brave the embers. **Space** swings your sword and **Shift** dashes.
@@ -131,7 +139,7 @@ The portable bundle includes `myaku`, `myaku-studio`, `myaku-player`, SDL3, embe
 
 ### Option 1 — Claude Desktop (No Terminal)
 
-1. Download [**`myaku-v0.3.4-macos-arm64.mcpb`**](https://github.com/kevmok/myaku/releases/download/v0.3.4/myaku-v0.3.4-macos-arm64.mcpb).
+1. Download [**`myaku-v0.3.5-macos-arm64.mcpb`**](https://github.com/kevmok/myaku/releases/download/v0.3.5/myaku-v0.3.5-macos-arm64.mcpb).
 2. Open **Claude Desktop → Settings → Extensions** and drag in the `.mcpb` file (or double-click it).
 3. Accept the default `~/MyakuGames` folder (Myaku seeds starter 2D &amp; 3D scenes automatically if empty).
 4. Ask Claude: *"Load `scenes/sandbox3d.json`, spawn a crate stack flush on the floor, take a Metal shot, and check if it collapses."*
@@ -141,7 +149,7 @@ The portable bundle includes `myaku`, `myaku-studio`, `myaku-player`, SDL3, embe
 The installer checks the archive’s SHA-256 digest and places the portable bundle in `~/.myaku`.
 
 ```sh
-curl -fsSL https://github.com/kevmok/myaku/releases/download/v0.3.4/install.sh | sh
+curl -fsSL https://github.com/kevmok/myaku/releases/download/v0.3.5/install.sh | sh
 myaku doctor
 ```
 
@@ -330,7 +338,7 @@ tools/export_web3d.sh --scene scenes/sandbox3d.json --out /tmp/box3d   # one Sce
 - **Editor scope.** Studio focuses on scenes, models, levels, replay and inspection. It has no asset store or general-purpose visual scripting suite.
 - **Production scale.** Myaku targets indie 2D and 3D games. AAA open-world streaming and console certification are outside the current scope.
 - **API stability.** Pre-1.0 Blood APIs can change between releases. Check the release notes before upgrading a custom game.
-- **Native platforms.** The `v0.3.4` prebuilt bundle targets macOS on Apple Silicon with Metal. The browser demos use WebAssembly. Universal macOS, Linux, Steam Deck and Windows distribution are planned for `v0.3.5`–`v0.3.6`.
+- **Native platforms.** The `v0.3.5` prebuilt release bundle targets macOS on Apple Silicon with Metal, alongside Linux Vulkan SPIR-V dev packaging (`tools/linux/`) and Windows x64 D3D12/DXIL runtime & tooling (`tools/windows/`). The browser demos use WebAssembly. Signed universal macOS, Linux, Steam Deck and Windows public distribution is planned for `v0.3.6`.
 - **Toolchain.** Blood is a young language. Compiling custom engine or gameplay code requires Blood `0.0.28`. The prebuilt tools can run declarative scenes and sandboxed Lua without the compiler.
 
 ---
