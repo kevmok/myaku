@@ -1,0 +1,198 @@
+# Check, keep and compare animation takes
+
+These tools answer five questions about a character's motion and its effects:
+
+| Question | Tool |
+| --- | --- |
+| Does this rig have the joints the action needs? | `myaku retarget --check-rig` |
+| Can I keep a retargeted clip and load it later without its source? | `myaku retarget --save-clip` and `--load-clip` |
+| How do two takes differ at the same moment? | **Compare takes** in Studio's Model Workbench |
+| Does a foot slide or a joint snap, and when? | `myaku temporal --quality-audit` |
+| Can I take in regenerated effects and keep the timing I set by hand? | `myaku vfx reimport` |
+
+They ship in `myaku` and `myaku-studio` `v0.3.9`. None of them needs an AI model, a network or another tool.
+
+Every command here exits 0 on success, 1 when a check fails or a change is refused, and 2 on bad arguments. Add `--json` for one machine-readable report on stdout.
+
+The flags on this page refuse a path that contains `..` or goes through a symbolic link. Name the file directly. A `retarget` or `temporal` command without one of these flags reads its models as before.
+
+## Check a rig before you bake
+
+```sh
+myaku retarget --source assets/models/humanoid_base.glb \
+  --target assets/models/hero_explorer.glb --check-rig --require WristGuard
+```
+
+```text
+[FAIL] [Structural] retarget.WristGuard.Left.LeftHand: source=LeftHand (Exact), target=missing (Missing), target missing LeftHand (wrist)
+[FAIL] [Structural] retarget.WristGuard.Right.RightHand: source=RightHand (Exact), target=missing (Missing), target missing RightHand (wrist)
+Result: FAIL (0/2 checks passed)
+```
+
+`--require` names what the take has to do. Repeat it for more than one action.
+
+| Action | Joints it needs on both rigs |
+| --- | --- |
+| `PointingRight` | The right hand and all three joints of the right index finger |
+| `WristGuard` | Both hands |
+| `LowerBodyRun` | The hips, and the upper leg, lower leg and foot on both sides |
+
+`--check-rig` stops after the rig check. Without it, `--require` still blocks the bake when a joint is missing. A rig without fingers can still run, because `LowerBodyRun` does not ask for them.
+
+A pass means the joints exist and are connected. It does not mean the pose looks right. Look at a pointing hand before you accept it.
+
+For your own joint chains, or to pin a joint by its number, use the structured selector: `--clip '@{"check_rig":true,"chains":[{"action":"Grip","chain":["RightHand"]}],"target_bones":[{"bone":"RightHand","joint":6}]}'`. Flags add to what the selector says.
+
+## Keep a retargeted clip
+
+```sh
+myaku retarget --source assets/models/character_walker.glb \
+  --target assets/models/hero_explorer.glb --clip Walk --save-clip walk.mrt
+myaku retarget --load-clip walk.mrt --target assets/models/hero_explorer.glb
+```
+
+The second command does not need `character_walker.glb`. With `--json`, both print the clip's SHA-256, duration, marker count and `root_displacement`, which is how far the hips travel in one pass. The values match.
+
+A path that ends in `.mpak` writes a pack instead. The clip's name inside the pack is `assets/animations/retarget.mrt`. To load another one, add `--clip NAME.mrt`.
+
+A saved clip is bound to the exact skeleton it was baked for. Loading refuses:
+
+| Error | Cause |
+| --- | --- |
+| `Truncated`, `ChecksumMismatch` | The file is damaged or was edited. |
+| `JointCountMismatch`, `JointOrderMismatch`, `HierarchyMismatch` | The rig has other joints, or the same joints in another order. |
+| `BindPoseMismatch` | A rest pose moved, even by a millimetre. |
+| `BoundsNotMet` | The clip does not keep the accuracy that it declares. |
+
+Saving refuses a take with stepped keys (`SteppedSource`). The codec blends between samples, so it would smooth a pose that you meant to hold. When a save fails, the file that was there stays as it was.
+
+Clip paths must end in `.mrt` or `.mpak`.
+
+## Compare two takes in Studio
+
+1. Open the model: `myaku studio --mode workbench --model assets/models/hero_explorer.glb`.
+2. Select a clip under **Clips**. This is the take you are working on.
+3. Under **Compare takes**, click another clip.
+
+The model keeps playing your clip. The second take is a magenta skeleton over it, on the same character and through the same camera.
+
+- **Frame** now covers the longer take. Both takes are always at the same absolute time. Neither one loops on its own.
+- When one take is over, the panel says so, for example **ended 0.18 s ago**. That take holds its last pose.
+- The panel lists each planted foot and how it knows. `Structural` comes from the clip's own markers. `Observed` is measured from the pose. **Hip gap** is the distance between the two hips.
+- **Play** stops at the end of the longer take. Press it again to start over.
+
+Click another clip to change the second take, or **Stop comparing** to put it away. Comparing makes no edit, so nothing appears in the activity feed.
+
+If you save the file while you compare, Studio finds both takes again by name and keeps the time. If the new file is broken, Studio reports it and leaves the model, the selection and the comparison as they were. If the new file no longer has one of the clips, the comparison ends with a message.
+
+Two limits:
+
+- The panel compares clips from one file. To compare with a take from another file, use `studio.CompareTakeState.load` from Blood. It refuses a take made for another rig.
+- Procedural gait has no takes. Switching the gait to **Procedural** ends the comparison.
+
+## Find a sliding foot or a snapping joint
+
+```sh
+myaku temporal --quality-audit --model assets/models/hero_explorer.glb
+```
+
+```text
+0 findings over 61 ticks, 122 planted-foot samples
+  [PASS] [Structural] temporal.rig: hips=1, feet=10,13
+  [PASS] [Observed] motion-quality.foot-slide: 122 planted samples stayed within 0.040 m
+  [PASS] [Observed] motion-quality.angular-jump: 854 joint orientations stayed within 51.000 rad/s
+```
+
+The audit plays the model's first skeletal clip once at 60 Hz. Each finding names the joint, the start and end time, the measured value and the limit.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--foot-slide-limit M` | `0.04` | How far a planted foot may drift from where it landed, in metres |
+| `--angular-jump-limit RAD_S` | `51` | How fast a joint may turn, in radians a second. The default is 0.85 rad in one tick. |
+
+Both limits must be 0.001 or more. To see a failure, add `--inject-slip`. It drags the character sideways and exits 1.
+
+A glTF clip does not say when a foot is planted, so the command infers it from the motion. The report says `inferred`. Check a finding by eye before you change the clip.
+
+Two checks need Blood code, because a clip does not say what it is meant to show. Pass them to `observe.MotionQualityAudit`:
+
+- `gestures` lists what an arm has to do in a time window, such as pointing ahead between 1 s and 2 s. A gesture that never happens is a finding.
+- `cuts` lists deliberate camera cuts. A camera cut is not a finding, and it does not hide one.
+
+## Take in regenerated effects and keep your timing
+
+Say you moved the gravel burst of a dodge to the frame where the heel lands. Then you regenerate the effect library, and the generator puts its own delay back.
+
+Preview first. This writes nothing:
+
+```sh
+myaku vfx reimport --preview --project my-game --from regenerated --protect dodge/gravel
+```
+
+```text
+[PASS] [Structural] reimport.protected.dodge/gravel.delay_ticks: keeps 3, the candidate had 9
+Result: PASS (1/1 checks passed)
+  recipes.dodge.layers.gravel.seconds: 0.25 -> 0.75
+  recipes.dodge.layers.order: ["gravel","spark"] -> ["spark","gravel"]
+  prefabs/vfx/recipes.json: a4d6dac7cf23 -> 2af735683dce
+Nothing was written. To accept this, repeat it with --commit --expected-revision c6d74fb8…
+```
+
+Then commit the revision you reviewed. Paste all 64 characters:
+
+```sh
+myaku vfx reimport --commit --project my-game --from regenerated --protect dodge/gravel --expected-revision c6d74fb8…
+```
+
+`--from` names a directory with the new `recipes.json` and `looks.json`. If it has no `sets.json`, the project keeps its own. `--protect` takes `RECIPE/LAYER` for the delay, or `RECIPE/LAYER:offset` for the position. Repeat it for each cue.
+
+What a reimport guarantees:
+
+- **Protected cues keep your value,** even when the generator reorders layers and recipes. They are found by ID and not by position.
+- **A missing cue stops everything.** If the new library has no such recipe or layer, nothing is written (`missing_binding`).
+- **You commit what you reviewed.** The revision is a SHA-256 over the exact bytes of the library. If anyone changed it since your preview, the commit is refused (`revision_conflict`).
+- **Other files keep their bytes.** Only the effect documents that differ are replaced. If one of them cannot be written, the others are rolled back.
+
+To go back:
+
+```sh
+myaku vfx reimport --undo --project my-game
+```
+
+Undo restores the exact bytes from before the commit, including your whitespace. It works in a later session, because the commit keeps a record in `.myaku/vfx-reimport/`. If you edited the library after the commit, undo is refused (`nothing_to_undo`) and your edit stays.
+
+The engine also leaves an empty lock file in `.myaku/project-commit/`. The command cannot name a recipe or layer whose ID contains `/`.
+
+## What the evidence labels mean
+
+| Label | Meaning | Example |
+| --- | --- | --- |
+| `Structural` | Read from a file or a rig. Nothing was played. | A joint is missing. |
+| `Observed` | Measured from sampled motion, or read back from disk. | A planted foot slid 1.8 m. |
+| `Causal` | Shown by a controlled change: the same input with and without one difference. | Reserved for tests. These commands never print it. |
+
+## What this release does not include
+
+`v0.3.9` covers Studio 01 to 05, the first five outcomes in the [implementation plan](studio-authoring-plan.md). The plan files them under `v0.4.21` to `v0.4.25`. Studio 06 to 16, which it files under `v0.4.26` to `v0.4.36`, are provisional and deferred. They include:
+
+- connections to Baku, Ajian, Kimodo or any other external tool
+- the Audio Workbench
+- remote authoring jobs
+- gesture scheduling and a synchronized preview of sound, effects and camera
+- secondary motion authoring
+- the hybrid 2D and 3D animation handoff
+
+Nothing here starts, installs or contacts such a tool. You can still use files that one made, as you would any other `.glb` or library.
+
+These features live in `myaku` and `myaku-studio`. A shipped `myaku-player` contains no AI model, no authoring code and none of these tools. The [shipping audit](../tools/shipping_audit) checks that. Coding agents keep the same 3 MCP tools and 116 operations. The commands on this page are for the command line and have no operation of their own.
+
+## Run the tests
+
+```sh
+blood test --frozen --release --engine native \
+  apps/lab/studio_authoring_tests.blood \
+  apps/lab/commands_motion_tests.blood \
+  apps/studio/desk_tests.blood
+```
+
+The first file runs all five features on the shipped rigs, with a passing and a failing case for each. It needs no display. To drive the comparison in a real window on a Mac, run `apps/studio/desk_live_tests.blood`.

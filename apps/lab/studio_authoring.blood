@@ -1,0 +1,295 @@
+// `myaku vfx reimport`: takes a regenerated VFX library into a project and keeps the cue offsets
+// that were edited by hand. Preview writes nothing, commit accepts one named library revision,
+// and undo puts the exact earlier bytes back. The guards are `myaku_mcp`'s own.
+namespace lab_app
+
+priv const REIMPORT_USAGE: str = """
+    usage:
+      myaku vfx reimport --preview --from DIR --protect RECIPE/LAYER[:FIELD]... [--expected-revision REV]
+      myaku vfx reimport --commit  --from DIR --protect RECIPE/LAYER[:FIELD]... --expected-revision REV
+      myaku vfx reimport --undo [--expected-revision REV]
+      All three accept [--project DIR] (default .) and [--json].
+      DIR holds the regenerated recipes.json and looks.json. Without a sets.json the project keeps its own.
+      --protect repeats. FIELD is delay_ticks (default) or offset. A protected cue that the candidate
+      lacks refuses the whole reimport.
+      REV is the library revision that --preview prints. A project that has changed since is refused.
+      --undo restores the bytes from before the reimport that produced the current library.
+      Exit 0 on success, 1 when refused, 2 on invalid arguments. Links and '..' are refused.
+
+    """
+
+priv const REIMPORT_DOC_NAMES: [str; 3] = ["recipes.json", "looks.json", "sets.json"]
+/// Six documents of at most 1 MiB, with room for JSON escapes.
+priv const MAX_UNDO_RECORD_BYTES: u64 = 40 * 1024 * 1024
+
+@derive(Copy, Eq)
+priv enum ReimportMode { Preview, Commit, Undo }
+
+priv fn ReimportMode.flag(m: ReimportMode) -> str {
+    match m {
+        .Preview => "--preview"
+        .Commit => "--commit"
+        .Undo => "--undo"
+    }
+}
+
+priv struct ReimportOptions {
+    mode: ReimportMode = .Preview
+    from: str = ""
+    project: str = "."
+    protect: Vec<author.CueBinding> = []
+    expected: Option<str> = .None
+    json: bool = false
+}
+
+@derive(std.Json)
+priv struct ReimportReview {
+    mode: str
+    project: str
+    passed: bool = false
+    /// Whether this command changed any VFX file.
+    written: bool = false
+    /// The library the command started from, and the one it staged.
+    base_revision: str = ""
+    proposed_revision: str = ""
+    preserved: Vec<author.PreservedCue> = []
+    changes: Vec<author.SceneDiffEntry> = []
+    files: Vec<myaku_mcp.ReimportFileDiff> = []
+    /// The engine's code for a refusal, such as `missing_binding` or `revision_conflict`.
+    @std.Json(omit_empty)
+    error: str = ""
+    checks: Vec<MotionCheck> = []
+}
+
+priv fn host_path(base: str, child: str) -> str { std.path.join_in(std.path.host_flavor(), base, child) }
+
+priv fn cue_binding(text: str) -> author.CueBinding fails { UsageError } {
+    let err = UsageError { detail: "--protect wants RECIPE/LAYER, RECIPE/LAYER:delay_ticks or RECIPE/LAYER:offset, got '$text'" }
+    let parts = text.split(":")
+    if parts.len() > 2 { fail err }
+    let field: author.CueField = if parts.len() == 1 || parts[1] == "delay_ticks" { .DelayTicks } else if parts[1] == "offset" { .Offset } else { fail err }
+    let ids = parts[0].split("/")
+    if ids.len() != 2 || ids[0].trim().is_empty() || ids[1].trim().is_empty() { fail err }
+    author.CueBinding { recipe_id: ids[0].clone(), layer_id: ids[1].clone(), field }
+}
+
+priv fn reimport_dir(flag: str, path: str) -> str fails { UsageError } {
+    if has_parent_segment(path) { fail UsageError { detail: "$flag refuses '..' in '$path'; name the directory directly" } }
+    path.clone()
+}
+
+priv fn parse_reimport_options(args: [str]) -> ReimportOptions fails { UsageError } {
+    let o = ReimportOptions {}
+    let mode: Option<ReimportMode> = .None
+    let seen: Set<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if !seen.insert(arg.clone()) && arg != "--protect" { fail UsageError { detail: "$arg was given twice" } }
+        i += 1
+        let chosen: Option<ReimportMode> = match arg {
+            "--preview" => .Some(.Preview)
+            "--commit" => .Some(.Commit)
+            "--undo" => .Some(.Undo)
+            _ => .None
+        }
+        if chosen.is_some() {
+            if mode.is_some() { fail UsageError { detail: "choose one of --preview, --commit and --undo" } }
+            mode = chosen
+            continue
+        }
+        match arg {
+            "--json" => {
+                o.json = true
+                continue
+            }
+            "--from" => o.from = reimport_dir(arg, flag_value(args, i - 1)?)?
+            "--project" => o.project = reimport_dir(arg, flag_value(args, i - 1)?)?
+            "--protect" => {
+                let cue = cue_binding(flag_value(args, i - 1)?)?
+                if o.protect.contains(cue) { fail UsageError { detail: "--protect ${args[i]} was given twice" } }
+                o.protect.push(cue)
+            }
+            "--expected-revision" => {
+                let rev = flag_value(args, i - 1)?
+                if !project_build.is_lower_hex_64(rev) {
+                    fail UsageError { detail: "--expected-revision wants the 64-digit library revision that --preview prints, got '$rev'" }
+                }
+                o.expected = .Some(rev)
+            }
+            _ => fail UsageError { detail: "unknown vfx reimport option '$arg'" }
+        }
+        i += 1
+    }
+    o.mode = mode ?? fail UsageError { detail: "choose one of --preview, --commit and --undo" }
+    if o.mode == .Undo {
+        if !o.from.is_empty() || !o.protect.is_empty() { fail UsageError { detail: "--from and --protect do not apply to --undo" } }
+        return o
+    }
+    if o.from.is_empty() { fail UsageError { detail: "${o.mode.flag()} needs --from DIR, the regenerated library" } }
+    if o.protect.is_empty() { fail UsageError { detail: "${o.mode.flag()} needs at least one --protect RECIPE/LAYER" } }
+    if o.mode == .Commit && o.expected.is_none() { fail UsageError { detail: "--commit needs --expected-revision REV, as printed by --preview" } }
+    o
+}
+
+priv fn build_refusal(e: project_build.BuildError) -> codemode.BridgeError {
+    codemode.BridgeError { code: "invalid_path", message: e.detail() }
+}
+
+/// The candidate under `dir`. `sets` stands in for a sets document that was not regenerated.
+priv fn read_candidate(dir: str, sets: [content.VfxSet]) -> content.VfxLibrary needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let root = project_build.check_no_symlinks_to_dir(dir) catch { e => fail build_refusal(e) }
+    let docs: Vec<str> = []
+    for name in REIMPORT_DOC_NAMES {
+        let doc = project_build.read_text_nofollow(host_path(root, name), myaku_mcp.VFX_MAX_DOC_BYTES) catch {
+            project_build.BuildError.MissingFile { .. } if name == "sets.json" => std.json.encode(sets.to_vec())
+            e => fail build_refusal(e)
+        }
+        docs.push(move doc)
+    }
+    content.VfxLibrary.decode(docs[0], docs[1], docs[2]) catch {
+        e => fail codemode.BridgeError { code: "invalid_recipe", message: "candidate ${e.path}: ${e.error}" }
+    }
+}
+
+priv fn undo_record_path(root: str, revision: str) -> str {
+    host_path(host_path(host_path(root, ".myaku"), "vfx-reimport"), "$revision.json")
+}
+
+/// Written before the library, so that a commit is never left without its undo.
+priv fn keep_undo_record(root: str, stage: myaku_mcp.StagedReimport) -> str needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let path = undo_record_path(root, stage.proposed_content())
+    try {
+        let _ = project_build.ensure_dir_no_symlink(host_path(host_path(root, ".myaku"), "vfx-reimport"))?
+        // The same library can be reached twice. Undo returns to where the last commit started.
+        if (try std.sys.Fs.lstat(path)) is .Ok(st) {
+            if st.kind != .File { fail project_build.BuildError.SymlinkRefused { path: path.clone(), detail: "not a regular file" } }
+            std.sys.Fs.remove(path) catch { e => fail project_build.BuildError.Io { path: path.clone(), detail: "${e.kind}" } }
+        }
+        project_build.write_file_create_new(path, stage.undo_record())?
+    } catch { e => fail build_refusal(e) }
+    path
+}
+
+priv fn cue_text(o: author.CueOffset) -> str {
+    match o {
+        .DelayTicks(n) => "$n"
+        .Offset(at) => std.json.encode(at)
+    }
+}
+
+priv fn show_stage(stage: myaku_mcp.StagedReimport, mut review: ReimportReview, mut checks: Vec<core.EvidenceCheck>) {
+    let p = stage.preview()
+    review.base_revision = stage.base_content()
+    review.proposed_revision = stage.proposed_content()
+    for cue in p.preserved {
+        let field = if cue.binding.field == .Offset { "offset" } else { "delay_ticks" }
+        checks.push(structural(true, "reimport.protected.${cue.binding.recipe_id}/${cue.binding.layer_id}.$field",
+            "keeps ${cue_text(cue.reapplied)}, the candidate had ${cue_text(cue.generated)}"))
+    }
+    review.preserved = p.preserved
+    review.changes = p.changes
+    review.files = p.files
+}
+
+priv fn refuse_stale(expected: Option<str>, found: str) fails { codemode.BridgeError } {
+    if expected is .Some(rev) && rev != found {
+        fail codemode.BridgeError { code: "revision_conflict", message: "expected library revision $rev, found $found; preview again" }
+    }
+}
+
+/// Publishes a stage and reads every written file back.
+priv fn publish_stage(session: myaku_mcp.EngineSession, root: str, stage: myaku_mcp.StagedReimport, mut review: ReimportReview,
+    mut checks: Vec<core.EvidenceCheck>) needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let _ = session.commit_reimport(stage)?
+    review.written = true
+    for f in review.files {
+        let bytes = project_build.read_regular_nofollow(host_path(root, f.path), myaku_mcp.VFX_MAX_DOC_BYTES) catch { e => fail build_refusal(e) }
+        let found = project_build.sha256_hex(bytes)
+        checks.push(observed(found == f.proposed_sha256, "reimport.written.${f.path}", "SHA-256 $found read back"))
+    }
+    let now = session.accepted_vfx()?.revision
+    checks.push(observed(now == review.proposed_revision, "reimport.revision", "library is at $now"))
+}
+
+priv fn run_reimport(o: ReimportOptions, session: myaku_mcp.EngineSession, mut review: ReimportReview, mut checks: Vec<core.EvidenceCheck>)
+    needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let accepted = session.accepted_vfx()?
+    review.base_revision = accepted.revision.clone()
+    refuse_stale(o.expected, accepted.revision)?
+    if o.mode == .Undo {
+        let path = undo_record_path(accepted.root, accepted.revision)
+        let record = project_build.read_text_nofollow(path, MAX_UNDO_RECORD_BYTES) catch {
+            project_build.BuildError.MissingFile { .. } => fail codemode.BridgeError {
+                code: "nothing_to_undo", message: "no reimport produced library revision ${accepted.revision}; it was edited since, or never reimported"
+            }
+            e => fail build_refusal(e)
+        }
+        let stage = session.stage_reimport_undo(record)?
+        show_stage(stage, mut review, mut checks)
+        publish_stage(session, accepted.root, stage, mut review, mut checks)?
+        if (try std.sys.Fs.remove(path)) is .Err(e) {
+            checks.push(core.EvidenceCheck.new(.Observed, .Warn, "reimport.record", "restored, but $path could not be removed (${e.kind})"))
+        }
+        return
+    }
+    let stage = session.preview_reimport(session.revision(), read_candidate(o.from, accepted.library.sets)?, o.protect)?
+    // The candidate borrowed the sets of `accepted`, so both must have read the same library.
+    refuse_stale(.Some(accepted.revision), stage.base_content())?
+    show_stage(stage, mut review, mut checks)
+    if o.mode == .Preview { return }
+    if review.files.is_empty() { fail codemode.BridgeError { code: "no_changes", message: "the candidate matches the accepted library" } }
+    let record = keep_undo_record(accepted.root, stage)?
+    publish_stage(session, accepted.root, stage, mut review, mut checks) catch { e => {
+        if !review.written { std.sys.Fs.remove(record) catch { gone => fail codemode.BridgeError { code: e.code, message: "${e.message}; $record is left over (${gone.kind})" } } }
+        fail e
+    } }
+    checks.push(observed(true, "reimport.record", record))
+}
+
+priv fn reimport_text(o: ReimportOptions, review: ReimportReview, checks: [core.EvidenceCheck]) -> str {
+    let text = lab.format_checks_report("myaku vfx reimport ${review.mode} ${review.project}", checks)
+    for c in review.changes { text.push("  ${c.path}: ${c.before} -> ${c.after}\n") }
+    for f in review.files { text.push("  ${f.path}: ${f.base_sha256[..12]} -> ${f.proposed_sha256[..12]}\n") }
+    if !review.passed { return text }
+    if o.mode == .Preview {
+        text.push(if review.files.is_empty() { "The candidate changes nothing.\n" } else {
+            "Nothing was written. To accept this, repeat it with --commit --expected-revision ${review.base_revision}\n"
+        })
+    } else if o.mode == .Commit { text.push("Committed. myaku vfx reimport --undo restores the earlier bytes.\n") }
+    text
+}
+
+priv fn cmd_vfx_reimport(o: ReimportOptions) -> (str, bool) needs { std.sys.Fs, std.sys.Process } {
+    let review = ReimportReview { mode: o.mode.flag(), project: o.project.clone() }
+    let checks: Vec<core.EvidenceCheck> = []
+    let outcome: Result<(), codemode.BridgeError> = try {
+        let root = project_build.check_no_symlinks_to_dir(o.project) catch { e => fail build_refusal(e) }
+        let session = myaku_mcp.EngineSession.new(myaku_mcp.ServerConfig { workspace_root: root, allow_writes: o.mode != .Preview })
+        let result = try run_reimport(o, session, mut review, mut checks)
+        myaku_mcp.EngineSession.close(move session)
+        result?
+    }
+    if outcome is .Err(e) {
+        review.error = e.code.clone()
+        checks.push(structural(false, "reimport.${e.code}", e.message))
+    }
+    review.passed = observe.checks_pass(checks)
+    if o.json {
+        review.checks = json_checks(checks)
+        return ("${std.json.encode(review)}\n", review.passed)
+    }
+    (reimport_text(o, review, checks), review.passed)
+}
+
+priv fn vfx_reimport_command(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if wants_help(args) { return emit(REIMPORT_USAGE, true) }
+    let o = parse_reimport_options(args) catch {
+        UsageError { detail } => {
+            std.sys.Stdio.eprintln("myaku: $detail\nRun 'myaku vfx reimport --help' for usage.")
+            return 2
+        }
+    }
+    let (text, ok) = cmd_vfx_reimport(o)
+    emit(text, ok)
+}

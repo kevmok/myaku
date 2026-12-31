@@ -100,6 +100,7 @@ Studio and replay the route to check your edit.
 - [Choose a game and edit its rules](docs/playable-kits.md). Run `myaku new --list` for all seven.
 - [Build and walk River Gate](docs/greybox.md) with Studio, the CLI or an agent.
 - [Rewind a missed jump](docs/studio-history.md#compare-two-jumps) or [transform a 3D selection](docs/viewport-tools.md).
+- [Check, keep and compare animation takes](docs/studio-authoring.md), and take in regenerated effects without losing your timing.
 - [Make a local mod](docs/local-plugins.md) with a Studio slider and an agent operation.
 - [Reproduce all six demo GIFs](docs/v0.3.1-replays.md) and check the seven reference hashes.
 

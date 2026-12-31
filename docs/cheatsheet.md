@@ -152,6 +152,9 @@ For the [v0.3.3 showcases](playable-showcases.md) use the lab binary from this c
 | **Look & FLIP** | `myaku look compare A.png B.png` · `myaku ui audit --locale fr` | Luminance, RMSE, CPU LDR-FLIP (`flip.*`), WCAG/focus audit |
 | **Audio & UI Docs** | `myaku audio cues\|render-wav\|audit` · `myaku ui preview\|example\|audit --preset arcane_sanctum` | Declarative `AudioBankDoc` PCM WAV synthesis/QA and `UiDocument` multi-scale Steam Deck audit |
 | **VFX & Receipts** | `myaku vfx fmt\|check\|audit --dir prefabs/vfx` · `myaku receipt create\|verify` | Unified VFX library validation and deterministic BLAKE3 `AssetReceipt` provenance |
+| **Retarget** | `myaku retarget --source A.glb --target B.glb --check-rig --require WristGuard` · `--save-clip walk.mrt` · `--load-clip walk.mrt` | [Name the joints a rig lacks](studio-authoring.md#check-a-rig-before-you-bake), then keep a clip bound to its exact skeleton. |
+| **Motion quality** | `myaku temporal --quality-audit --model hero.glb [--foot-slide-limit M] [--angular-jump-limit RAD_S]` | [When a planted foot slides or a joint snaps](studio-authoring.md#find-a-sliding-foot-or-a-snapping-joint). |
+| **VFX reimport** | `myaku vfx reimport --preview --project DIR --from DIR --protect RECIPE/LAYER` · `--commit --expected-revision REV` · `--undo` | [Take in regenerated effects](studio-authoring.md#take-in-regenerated-effects-and-keep-your-timing) and keep hand-set timing. |
 | **Record** | `myaku record courtyard3d --out clip.mp4 --ticks 120` | Synced BT.709 H.264 + 48 kHz AAC (`--still T` for PNG) |
 | **Export Web** | `tools/export_web.sh [--scene PATH]` · `tools/export_web3d.sh` | Zero-import `wasm32` (`~232 KB` 2D / `~534 KB` 3D gz) |
 | **Export Native** | `myaku asset pack out.mpak` · `tools/package_release.sh --verify` | Packs `.mpak`, proves 0 lab/MCP/Lua symbols in `myaku-player` |
