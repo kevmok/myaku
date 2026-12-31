@@ -94,9 +94,8 @@ if [[ $os == Darwin ]]; then
     (cd "$tmp" && echo "e044f364e4ad7b607fdbf8c020fbdc086ad5208e195f34b9c0c5cf6cc2795385  $sdl" | shasum -a 256 -c - >&2) ||
         die "SHA-256 mismatch for $original; remove it and rerun 'tools/sdl3_pin.sh'"
     chmod u+w "$tmp/$sdl"
-    codesign --remove-signature "$tmp/$sdl"
     install_name_tool -id "$link" "$tmp/$sdl"
-    codesign --sign - "$tmp/$sdl"
+    codesign --force --sign - "$tmp/$sdl"
     dylib="$lib/$sdl"
     [[ ! -L "$dylib" ]] || die "refusing linked dylib"
     if ! cmp -s "$tmp/$sdl" "$dylib"; then mv -f "$tmp/$sdl" "$dylib"; fi
@@ -110,9 +109,8 @@ if [[ $os == Darwin ]]; then
     [[ ! -L "$link_dir" && ! -L "$link_dir/libSDL3.dylib" ]] || die "refusing linked cache entries"
     mkdir -p "$link_dir"
     cp "$dylib" "$tmp/libSDL3.dylib"
-    codesign --remove-signature "$tmp/libSDL3.dylib"
     install_name_tool -id "$dylib" "$tmp/libSDL3.dylib"
-    codesign --sign - "$tmp/libSDL3.dylib"
+    codesign --force --sign - "$tmp/libSDL3.dylib"
     codesign --verify --strict "$tmp/libSDL3.dylib"
     if ! cmp -s "$tmp/libSDL3.dylib" "$link_dir/libSDL3.dylib"; then
         mv -f "$tmp/libSDL3.dylib" "$link_dir/libSDL3.dylib"
@@ -120,19 +118,24 @@ if [[ $os == Darwin ]]; then
     loader=DYLD_LIBRARY_PATH
 else
     dylib="$lib/libSDL3.so.0"
+    link_dir="$cache/link"
+    link_so="$link_dir/libSDL3.so"
     stamp="$cache/.built-$digest"
-    [[ ! -L "$dylib" && ! -L "$stamp" ]] ||
-        die "refusing linked Linux SDL cache entry ($dylib or $stamp); remove it and rerun 'tools/sdl3_pin.sh'"
+    [[ ! -L "$dylib" && ! -L "$stamp" && ! -L "$link_dir" && ! -L "$link_so" ]] ||
+        die "refusing linked Linux SDL cache entry ($dylib, $stamp, or $link_so); remove it and rerun 'tools/sdl3_pin.sh'"
     verify_linux_soname() {
+        local file=$1 expected=${2:-libSDL3.so.0}
         command -v readelf >/dev/null 2>&1 || die "missing readelf to verify Linux SDL3 SONAME"
-        readelf -d "$1" | awk '/\(SONAME\)/ && /\[libSDL3\.so\.0\]/ { found = 1 } END { exit !found }' ||
-            die "unexpected SONAME in $1 (expected [libSDL3.so.0])"
+        readelf -d "$file" | awk -v want="[$expected]" '/\(SONAME\)/ && index($0, want) > 0 { found = 1 } END { exit !found }' ||
+            die "unexpected SONAME in $file (expected [$expected])"
     }
     linux_cache_ok() {
         [[ ! -L "$dylib" && -f "$dylib" && ! -L "$stamp" && -f "$stamp" ]] || return 1
+        [[ ! -L "$link_so" && -f "$link_so" ]] || return 1
         [[ -L "$lib/libSDL3.so" && "$(readlink "$lib/libSDL3.so")" == "libSDL3.so.0" ]] || return 1
-        (cd "$lib" && sha256sum -c "$stamp" >/dev/null 2>&1) || return 1
-        (verify_linux_soname "$dylib") >/dev/null 2>&1 || return 1
+        (cd "$cache" && sha256sum -c "$stamp" >/dev/null 2>&1) || return 1
+        (verify_linux_soname "$dylib" "libSDL3.so.0") >/dev/null 2>&1 || return 1
+        (verify_linux_soname "$link_so" "$dylib") >/dev/null 2>&1 || return 1
     }
     if ! linux_cache_ok; then
         cp "$cache/$archive" "$tmp/$archive"
@@ -146,17 +149,61 @@ else
         cmake --install "$tmp/build" >&2
         built_so=$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$tmp/install/lib/libSDL3.so.0")
         [[ -f "$built_so" ]] || die "missing built SDL shared library at $tmp/install/lib/libSDL3.so.0"
-        verify_linux_soname "$built_so"
+        verify_linux_soname "$built_so" "libSDL3.so.0"
         cp "$built_so" "$tmp/libSDL3.so.0"
-        [[ ! -L "$dylib" && ! -L "$stamp" ]] || die "refusing linked Linux SDL cache entries"
+        # Blood clears LD_LIBRARY_PATH for some native test cohorts. Give the
+        # linker a separate stub whose DT_SONAME points directly at the verified
+        # libSDL3.so.0 path while keeping the portable image's SONAME intact.
+        mkdir -p "$link_dir"
+        if command -v patchelf >/dev/null 2>&1; then
+            cp "$built_so" "$tmp/link-libSDL3.so"
+            patchelf --set-soname "$dylib" "$tmp/link-libSDL3.so"
+        else
+            link_cmd=$(ninja -C "$tmp/build" -t commands libSDL3.so.0 | grep -E -- '-shared([[:space:]]|$)' | tail -n 1)
+            [[ -n "$link_cmd" ]] || die "unable to extract SDL3 shared link command from ninja"
+            python3 - "$tmp/build" "$link_cmd" "$dylib" "$tmp/link-libSDL3.so" <<'PY'
+import shlex, subprocess, sys
+cwd, cmd, soname, out_path = sys.argv[1:5]
+argv = shlex.split(cmd)
+out_argv = []
+i = 0
+replaced_soname = False
+replaced_out = False
+while i < len(argv):
+    tok = argv[i]
+    if tok == "-o" and i + 1 < len(argv):
+        out_argv.extend(["-o", out_path])
+        replaced_out = True
+        i += 2
+        continue
+    if tok.startswith("-Wl,-soname,"):
+        out_argv.append("-Wl,-soname," + soname)
+        replaced_soname = True
+    elif tok == "-soname" and i + 1 < len(argv):
+        out_argv.extend(["-soname", soname])
+        replaced_soname = True
+        i += 2
+        continue
+    else:
+        out_argv.append(tok)
+    i += 1
+if not replaced_out or not replaced_soname:
+    raise SystemExit(f"failed to rewrite SDL3 link command (out={replaced_out}, soname={replaced_soname})")
+subprocess.run(out_argv, cwd=cwd, check=True)
+PY
+        fi
+        verify_linux_soname "$tmp/link-libSDL3.so" "$dylib"
+        [[ ! -L "$dylib" && ! -L "$stamp" && ! -L "$link_so" ]] || die "refusing linked Linux SDL cache entries"
         mv -f "$tmp/libSDL3.so.0" "$dylib"
+        mv -f "$tmp/link-libSDL3.so" "$link_so"
         ln -sfn "libSDL3.so.0" "$lib/libSDL3.so"
-        (cd "$lib" && sha256sum "libSDL3.so.0" > "$tmp/.built")
+        (cd "$cache" && sha256sum "lib/libSDL3.so.0" "link/libSDL3.so" > "$tmp/.built")
         mv -f "$tmp/.built" "$stamp"
     fi
-    [[ ! -L "$dylib" && -f "$dylib" && -L "$lib/libSDL3.so" && "$(readlink "$lib/libSDL3.so")" == "libSDL3.so.0" ]] ||
+    [[ ! -L "$dylib" && -f "$dylib" && ! -L "$link_so" && -f "$link_so" && -L "$lib/libSDL3.so" && "$(readlink "$lib/libSDL3.so")" == "libSDL3.so.0" ]] ||
         die "missing SDL shared library"
-    verify_linux_soname "$dylib"
+    verify_linux_soname "$dylib" "libSDL3.so.0"
+    verify_linux_soname "$link_so" "$dylib"
     loader=LD_LIBRARY_PATH
 fi
 

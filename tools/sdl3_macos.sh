@@ -58,7 +58,6 @@ bundle_sdl_and_sign() {
         cmp "$pinned_sdl" "$dir/$sdl"
         verify_macos_image "$dir/$sdl"
         if otool -L "$binary" | grep -Fq "$pinned_sdl ("; then
-            codesign --remove-signature "$binary"
             install_name_tool -change "$pinned_sdl" "$link" "$binary"
         fi
         codesign --force --sign - "$binary"
