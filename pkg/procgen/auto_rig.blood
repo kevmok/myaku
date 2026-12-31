@@ -1,0 +1,1128 @@
+// SDF sculpt -> skeleton -> skin weights -> gait clips. A blueprint names every joint once, and the
+// solid, the bones and the weights all derive from those anchors, so they cannot drift apart.
+// Metres, Y up, facing +Z, anatomical left at +X, soles on y = 0. Equal input gives equal bytes.
+namespace procgen
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CreatureArchetype { Biped, Quadruped }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LimbKind {
+    LeftArm, RightArm, LeftLeg, RightLeg
+    FrontLeftLeg, FrontRightLeg, HindLeftLeg, HindRightLeg
+    Head, Tail
+}
+
+/// One joint. The bone and its skin run on to the next anchor, or to the tip of the chain.
+pub struct RigAnchor {
+    pub name: str
+    /// The humanoid slot this joint must resolve to. Unset for joints without a counterpart.
+    pub role: Option<myaku_motion.HumanoidBone> = .None
+    pub at: SdfPoint
+    pub radius: f32
+}
+
+/// A centreline of the body. The first line of a blueprint is the trunk and hangs from the root.
+pub struct BodyLine {
+    pub name: str
+    /// Joint the line grows from. Empty only for the trunk.
+    pub parent: str = ""
+    pub anchors: Vec<RigAnchor>
+    pub tip: SdfPoint
+    pub tip_radius: f32
+}
+
+/// A limb from proximal to distal. A leg has three anchors: hip, knee and ankle, with the toe as tip.
+pub struct LimbZone {
+    pub kind: LimbKind
+    pub parent: str
+    pub anchors: Vec<RigAnchor>
+    pub tip: SdfPoint
+    pub tip_radius: f32
+}
+
+pub struct CreatureBlueprint {
+    pub name: str
+    pub archetype: CreatureArchetype
+    pub lines: Vec<BodyLine>
+    pub limbs: Vec<LimbZone>
+    /// Bounded leaf primitives added to the solid. They get no joints and follow the nearest zone.
+    pub details: Vec<SdfNode> = []
+    /// Smooth-union radius where a limb meets the body.
+    pub blend_m: f32 = 0.04
+    pub voxel_m: f32 = 0.022
+    pub material: GlbRigMaterial = GlbRigMaterial {}
+}
+
+@derive(Eq, Show)
+pub enum AutoRigError {
+    UnknownPreset { name: str }
+    InvalidBlueprint { detail: str }
+    /// The solid had no closed surface at this voxel size.
+    EmptySurface
+    InvalidRig(myaku_motion.Error)
+    InvalidGait(myaku_motion.MultiGaitError)
+    /// The gait controller or a leg could not hold its foothold.
+    GaitUnstable { detail: str }
+    InvalidExport(GlbRigError)
+}
+
+/// A named joint with the slot that a retargeter will find it under.
+@derive(Eq, std.Json)
+pub struct CreatureRole {
+    pub bone: myaku_motion.HumanoidBone
+    pub joint: str
+}
+
+/// Joints `first..first + count` of one chain, in proximal to distal order.
+@derive(Copy)
+priv struct RigZone {
+    priv kind: Option<LimbKind>
+    priv first: u64
+    priv count: u64
+}
+
+/// A bone as the skinner sees it: a tapered capsule and the plane where its parent lets go.
+@derive(Copy)
+priv struct RigBone {
+    priv a: math.Vec3
+    priv b: math.Vec3
+    priv ra: f32
+    priv rb: f32
+    priv plane: math.Vec3
+    /// Half the distance over which that happens.
+    priv band: f32
+}
+
+pub struct RiggedCreature {
+    pub name: str
+    pub archetype: CreatureArchetype
+    pub skeleton: myaku_motion.Skeleton
+    /// The same joints in the form the writer takes. Every rest rotation is the identity.
+    pub joints: Vec<myaku_motion.JointDef>
+    pub roles: Vec<CreatureRole>
+    pub mesh: GlbRigMesh
+    pub material: GlbRigMaterial
+    /// Hip, knee and ankle in `MultiGait` order: left then right, front pair first.
+    pub legs: Vec<myaku_motion.TwoBoneChain>
+    pub aabb_min: math.Vec3
+    pub aabb_max: math.Vec3
+    priv zones: Vec<RigZone>
+    /// Ankle to toe tip along the ground, by leg.
+    priv foot_m: Vec<f32>
+}
+
+// --- Blueprint checks ------------------------------------------------------------------------
+
+priv fn bad_blueprint(detail: str) -> AutoRigError { .InvalidBlueprint { detail: detail.clone() } }
+
+priv fn rig_coord(p: SdfPoint) -> bool {
+    let v = sdf_vec(p)
+    v.is_finite() && v.x.abs() <= 100.0 && v.y.abs() <= 100.0 && v.z.abs() <= 100.0
+}
+
+priv fn rig_radius(r: f32) -> bool { r >= 0.001 && r <= 10.0 }
+
+/// Checks one chain and adds its joint names to `names`.
+priv fn check_chain(label: str, parent: str, anchors: [RigAnchor], tip: SdfPoint, tip_radius: f32,
+    mut names: Vec<str>) fails { AutoRigError } {
+    if anchors.is_empty() { fail bad_blueprint("$label has no anchors") }
+    if !names.contains(parent) { fail bad_blueprint("$label grows from unknown joint '$parent'") }
+    if !rig_coord(tip) || !rig_radius(tip_radius) { fail bad_blueprint("$label has an invalid tip") }
+    for i in 0..anchors.len() {
+        let a = anchors[i]
+        if a.name.is_empty() || names.contains(a.name) { fail bad_blueprint("$label repeats or omits the joint name '${a.name}'") }
+        if !rig_coord(a.at) || !rig_radius(a.radius) { fail bad_blueprint("'${a.name}' needs a finite position and a positive radius") }
+        let next = if i + 1 < anchors.len() { anchors[i + 1].at } else { tip }
+        if sdf_vec(a.at).distance(sdf_vec(next)) < 0.001 { fail bad_blueprint("the bone of '${a.name}' has no length") }
+        names.push(a.name.clone())
+    }
+}
+
+priv fn gait_limbs(archetype: CreatureArchetype) -> Vec<LimbKind> {
+    match archetype {
+        .Biped => [.LeftLeg, .RightLeg]
+        .Quadruped => [.FrontLeftLeg, .FrontRightLeg, .HindLeftLeg, .HindRightLeg]
+    }
+}
+
+pub fn CreatureBlueprint.validate(bp: CreatureBlueprint) fails { AutoRigError } {
+    if bp.name.is_empty() { fail bad_blueprint("the creature has no name") }
+    if bp.lines.is_empty() { fail bad_blueprint("a creature needs a trunk line") }
+    if bp.limbs.is_empty() { fail bad_blueprint("a creature needs limb zones") }
+    if !(bp.blend_m >= 0.0 && bp.blend_m <= 1.0) { fail bad_blueprint("the blend radius must be from 0 to 1 m") }
+    if !(bp.voxel_m >= 0.002 && bp.voxel_m <= 1.0) { fail bad_blueprint("the voxel size must be from 0.002 to 1 m") }
+    let names: Vec<str> = ["Root"]
+    for i in 0..bp.lines.len() {
+        let line = bp.lines[i]
+        if (i == 0) != line.parent.is_empty() { fail bad_blueprint("only the first body line is the trunk") }
+        let parent = if i == 0 { "Root" } else { line.parent.clone() }
+        check_chain(line.name, parent, line.anchors, line.tip, line.tip_radius, mut names)?
+    }
+    let kinds: Vec<LimbKind> = []
+    for limb in bp.limbs {
+        let label = "limb ${limb.kind}"
+        if kinds.contains(limb.kind) { fail bad_blueprint("$label is given twice") }
+        kinds.push(limb.kind)
+        check_chain(label, limb.parent, limb.anchors, limb.tip, limb.tip_radius, mut names)?
+    }
+    if names.len() > myaku_motion.MAX_JOINTS { fail bad_blueprint("a rig holds at most ${myaku_motion.MAX_JOINTS} joints") }
+    for kind in gait_limbs(bp.archetype) {
+        let i = bp.limbs.find_index({ l => l.kind == kind }) ?? fail bad_blueprint("${bp.archetype} needs limb $kind")
+        let leg = bp.limbs[i].anchors
+        if leg.len() != 3 { fail bad_blueprint("limb $kind needs a hip, a knee and an ankle") }
+        if !(leg[0].at.y > leg[1].at.y && leg[1].at.y > leg[2].at.y && leg[2].at.y > 0.0) {
+            fail bad_blueprint("limb $kind must descend to an ankle above the ground")
+        }
+    }
+    for node in bp.details {
+        if detail_bounds(node) is .None { fail bad_blueprint("a detail must be a finite sphere, box, capsule, cylinder or torus") }
+    }
+}
+
+priv fn detail_bounds(node: SdfNode) -> Option<(math.Vec3, math.Vec3)> {
+    let (a, b, r) = match node {
+        .Sphere { center, radius, .. } => (center, center, math.Vec3.splat(radius))
+        .Box { center, half, .. } => (center, center, sdf_vec(half))
+        .Capsule { a, b, radius, .. } => (a, b, math.Vec3.splat(radius))
+        .Cylinder { center, radius, half_height, .. } => (center, center, math.Vec3.new(radius, half_height, radius))
+        .Torus { center, major, minor, .. } => (center, center, math.Vec3.new(major + minor, minor, major + minor))
+        _ => return .None
+    }
+    if !rig_coord(a) || !rig_coord(b) || !r.is_finite() || r.x > 10.0 || r.y > 10.0 || r.z > 10.0 { return .None }
+    .Some((sdf_vec(a).min(sdf_vec(b)).sub(r), sdf_vec(a).max(sdf_vec(b)).add(r)))
+}
+
+// --- Joints ------------------------------------------------------------------------------------
+
+/// The joint list under construction, with one bone per joint. Entry 0 is the root, without skin.
+priv struct RigBuild {
+    priv joints: Vec<myaku_motion.JointDef> = []
+    priv at: Vec<math.Vec3> = []
+    priv bones: Vec<RigBone> = []
+    priv zones: Vec<RigZone> = []
+    priv roles: Vec<CreatureRole> = []
+}
+
+priv fn RigBuild.joint(mut b: RigBuild, name: str, parent: i32, at: math.Vec3, role: Option<myaku_motion.HumanoidBone>) {
+    let origin = if parent < 0 { math.Vec3.ZERO } else { b.at[parent.to_u64()] }
+    b.joints.push(myaku_motion.JointDef {
+        translation: at.sub(origin), inverse_bind: math.Mat4.from_translation(at.neg())
+        ..myaku_motion.JointDef.identity(name, parent)
+    })
+    b.at.push(at)
+    if role is .Some(bone) { b.roles.push(CreatureRole { bone, joint: name.clone() }) }
+}
+
+priv fn RigBuild.chain(mut b: RigBuild, kind: Option<LimbKind>, parent: str, anchors: [RigAnchor], tip: SdfPoint, tip_radius: f32) {
+    let first = b.joints.len()
+    let up = b.joints.find_index({ j => j.name == parent }) ?? 0
+    let before = math.Vec3.ZERO
+    for i in 0..anchors.len() {
+        let a = anchors[i]
+        let last = i + 1 == anchors.len()
+        b.joint(a.name, (if i == 0 { up } else { first + i - 1 }).to_i32(), sdf_vec(a.at), a.role)
+        let end = sdf_vec(if last { tip } else { anchors[i + 1].at })
+        let dir = end.sub(sdf_vec(a.at)).normalize_or_zero()
+        // Two bones part at the bisector of a bend, over a wide band that keeps the inside of a knee
+        // open. A foot turns too sharply for that. Its bisector would leave the heel on the shin, so
+        // cut nearly across the shin, tipped just enough to keep the toe on the foot too.
+        let hinge = i > 0 && before.dot(dir) > 0.5
+        let plane = if i == 0 { dir } else { before.add(dir.scale(if hinge { 1.0 } else { 0.35 })).normalize_or_zero() }
+        b.bones.push(RigBone {
+            a: sdf_vec(a.at), b: end, ra: a.radius, rb: if last { tip_radius } else { anchors[i + 1].radius }, plane
+            band: a.radius * (if hinge { 2.1 } else { 1.3 })
+        })
+        before = dir
+    }
+    b.zones.push(RigZone { kind, first, count: anchors.len() })
+}
+
+priv fn build_joints(bp: CreatureBlueprint) -> RigBuild {
+    let b = RigBuild {}
+    b.joint("Root", -1, math.Vec3.ZERO, .Some(.Root))
+    b.bones.push(RigBone { a: math.Vec3.ZERO, b: math.Vec3.ZERO, ra: 0.0, rb: 0.0, plane: math.Vec3.Y, band: 0.0 })
+    for i in 0..bp.lines.len() {
+        let line = bp.lines[i]
+        b.chain(.None, if i == 0 { "Root" } else { line.parent.clone() }, line.anchors, line.tip, line.tip_radius)
+    }
+    for limb in bp.limbs { b.chain(.Some(limb.kind), limb.parent, limb.anchors, limb.tip, limb.tip_radius) }
+    b
+}
+
+// --- Solid and surface ---------------------------------------------------------------------------
+
+priv const TAPER_STEPS: u64 = 3
+/// A wide blend would swell a limb wherever two steps overlap.
+priv const TAPER_BLEND: f32 = 0.12
+
+/// Each chain is one tapered subtree, blended into what precedes it. A last cut at the ground gives
+/// flat soles.
+priv fn creature_recipe(bp: CreatureBlueprint, b: RigBuild) -> SdfRecipe {
+    let nodes: Vec<SdfNode> = []
+    for z in 0..b.zones.len() {
+        let zone = b.zones[z]
+        for i in 0..zone.count * TAPER_STEPS {
+            let bone = b.bones[zone.first + i / TAPER_STEPS]
+            let from = (i % TAPER_STEPS).to_f32() / TAPER_STEPS.to_f32()
+            let to = from + 1.0 / TAPER_STEPS.to_f32()
+            let p = bone.a.lerp(bone.b, from)
+            let q = bone.a.lerp(bone.b, to)
+            let radius = bone.ra + (bone.rb - bone.ra) * 0.5 * (from + to)
+            nodes.push(.Capsule { a: SdfPoint.new(p.x, p.y, p.z), b: SdfPoint.new(q.x, q.y, q.z), radius, material: 0 })
+            if i > 0 { nodes.push(.Union { blend: TAPER_BLEND * radius }) }
+        }
+        if z > 0 { nodes.push(.Union { blend: bp.blend_m }) }
+    }
+    for d in bp.details {
+        nodes.push(d)
+        nodes.push(.Union { blend: 0.5 * bp.blend_m })
+    }
+    nodes.push(.Plane { normal: SdfPoint.new(0.0, -1.0, 0.0), offset: 0.0, material: 0 })
+    nodes.push(.Intersect {})
+    SdfRecipe { nodes: move nodes }
+}
+
+/// Lattice sites straddle x = 0 and y = 0, so a sole or a symmetry plane never lies on a sample.
+priv fn creature_grid(bp: CreatureBlueprint, b: RigBuild) -> ChunkGrid fails { AutoRigError } {
+    let lo = b.bones[1].a
+    let hi = lo
+    for bone in b.bones[1..] {
+        let r = math.Vec3.splat(std.f32.max(bone.ra, bone.rb))
+        lo = lo.min(bone.a.min(bone.b).sub(r))
+        hi = hi.max(bone.a.max(bone.b).add(r))
+    }
+    for d in bp.details {
+        if detail_bounds(d) is .Some((a, c)) {
+            lo = lo.min(a)
+            hi = hi.max(c)
+        }
+    }
+    let h = bp.voxel_m
+    let margin = math.Vec3.splat(bp.blend_m + 2.0 * h)
+    let low = lo.sub(margin).scale(1.0 / h)
+    let origin = math.Vec3.new(std.f32.floor(low.x) - 0.5, std.f32.floor(low.y) - 0.5, std.f32.floor(low.z) - 0.5).scale(h)
+    let size = hi.add(margin).sub(origin).scale(1.0 / (32.0 * h))
+    let chunks = [std.f32.ceil(size.x).to_u32_sat(), std.f32.ceil(size.y).to_u32_sat(), std.f32.ceil(size.z).to_u32_sat()]
+    // Up to 64 chunks of 32^3 sites, halo included, always fit the distance lattice.
+    if chunks[0] > 64 || chunks[1] > 64 || chunks[2] > 64 || chunks[0] * chunks[1] * chunks[2] > 64 {
+        fail bad_blueprint("the voxel size is too small for this body")
+    }
+    ChunkGrid { origin, cell_size: h, cells: 32, chunks, cache_limit: 4194304 }
+}
+
+/// Fill a cube of lattice sites, `size` to a side. The field has slope 1 at most, so a cube whose
+/// centre is far enough from the surface has one sign, also in every cell that touches it. The mesher
+/// reads nothing else from such a site. That skips most samples and leaves the mesh bit-identical.
+priv fn fill_lattice(mut buffer: NetBuffer, field: SdfField, grid: ChunkGrid, height: u64, depth: u64,
+    x: u64, y: u64, z: u64, size: u64) {
+    if x >= buffer.width || y >= height || z >= depth { return }
+    if size > 2 {
+        let half = 0.5 * (size - 1).to_f32()
+        let corner = net_point(grid, [0, 0, 0], x.to_i32() - 1, y.to_i32() - 1, z.to_i32() - 1)
+        let distance = field.distance(corner.add(math.Vec3.splat(half * grid.cell_size)))
+        // Half the diagonal of the cube, one cell diagonal and some room for rounding.
+        if distance.abs() <= (1.7321 * (half + 1.0) + 0.1) * field.lipschitz * grid.cell_size {
+            let s = size / 2
+            for i in 0u64..8 {
+                fill_lattice(mut buffer, field, grid, height, depth, x + (i & 1) * s, y + ((i >> 1) & 1) * s, z + (i >> 2) * s, s)
+            }
+            return
+        }
+        for c in z..std.num.min(z + size, depth) {
+            for b in y..std.num.min(y + size, height) {
+                for a in x..std.num.min(x + size, buffer.width) {
+                    buffer.lattice[c * buffer.plane + b * buffer.width + a] = LatticeValue { revision: 0, distance }
+                }
+            }
+        }
+        return
+    }
+    for c in z..std.num.min(z + size, depth) {
+        for b in y..std.num.min(y + size, height) {
+            for a in x..std.num.min(x + size, buffer.width) {
+                let distance = field.distance(net_point(grid, [0, 0, 0], a.to_i32() - 1, b.to_i32() - 1, c.to_i32() - 1))
+                buffer.lattice[c * buffer.plane + b * buffer.width + a] = LatticeValue { revision: 0, distance }
+            }
+        }
+    }
+}
+
+priv fn prefill_lattice(mut buffer: NetBuffer, field: SdfField, grid: ChunkGrid) {
+    if buffer.lattice.is_empty() { return }
+    let height = grid.cells.to_u64() * grid.chunks[1].to_u64() + 2
+    let depth = grid.cells.to_u64() * grid.chunks[2].to_u64() + 2
+    for z in 0..(depth + 15) / 16 {
+        for y in 0..(height + 15) / 16 {
+            for x in 0..(buffer.width + 15) / 16 {
+                fill_lattice(mut buffer, field, grid, height, depth, 16 * x, 16 * y, 16 * z, 16)
+            }
+        }
+    }
+}
+
+/// A vertex by its exact position. Chunk seams repeat positions bit for bit.
+@derive(Copy)
+priv struct SeamKey { priv x: u32, priv y: u32, priv z: u32, priv id: u32 }
+
+priv fn seam_order(a: SeamKey, b: SeamKey) -> Ordering {
+    for (p, q) in [(a.x, b.x), (a.y, b.y), (a.z, b.z), (a.id, b.id)] {
+        if p < q { return .Less }
+        if p > q { return .Greater }
+    }
+    .Equal
+}
+
+/// One indexed surface over all chunks. Vertices keep the order in which they first appeared.
+priv fn creature_surface(field: SdfField, grid: ChunkGrid) -> SdfMesh {
+    let buffer = new_net_buffer(grid)
+    prefill_lattice(mut buffer, field, grid)
+    let all = SdfMesh {}
+    for i in 0..grid.chunks[0].to_u64() * grid.chunks[1].to_u64() * grid.chunks[2].to_u64() {
+        extract_chunk(mut buffer, field, grid, i)
+        let base = all.vertices.len().to_u32()
+        for v in buffer.mesh.vertices { all.vertices.push(v) }
+        for k in buffer.mesh.indices { all.indices.push(base + k) }
+    }
+    let keys = Vec.with_capacity<SeamKey>(all.vertices.len())
+    for i in 0..all.vertices.len() {
+        let p = all.vertices[i].position
+        keys.push(SeamKey { x: p.x.to_bits(), y: p.y.to_bits(), z: p.z.to_bits(), id: i.to_u32() })
+    }
+    keys.sort_by { a, b => seam_order(a, b) }
+    let first = Vec.filled<u32>(keys.len(), 0)
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let same = i > 0 && keys[i - 1].x == k.x && keys[i - 1].y == k.y && keys[i - 1].z == k.z
+        first[k.id.to_u64()] = if same { first[keys[i - 1].id.to_u64()] } else { k.id }
+    }
+    let out = SdfMesh {}
+    let remap = Vec.filled<u32>(keys.len(), 0)
+    for i in 0..first.len() {
+        if first[i].to_u64() == i {
+            remap[i] = out.vertices.len().to_u32()
+            out.vertices.push(all.vertices[i])
+        } else { remap[i] = remap[first[i].to_u64()] }
+    }
+    for k in all.indices { out.indices.push(remap[k.to_u64()]) }
+    out
+}
+
+/// Surface nets leave slivers where two crossings nearly meet. Slide vertices toward their
+/// neighbours along the surface, then put them back on it.
+priv fn relax_surface(mut mesh: SdfMesh, field: SdfField, voxel: f32) {
+    let n = mesh.vertices.len()
+    let sums = Vec.filled<math.Vec3>(n, math.Vec3.ZERO)
+    let counts = Vec.filled<f32>(n, 0.0)
+    for _ in 0..4 {
+        for i in 0..n {
+            sums[i] = math.Vec3.ZERO
+            counts[i] = 0.0
+        }
+        // A closed surface visits each edge twice, so every neighbour has the same weight.
+        for t in 0..mesh.indices.len() / 3 {
+            for e in 0u64..3 {
+                let a = mesh.indices[3 * t + e].to_u64()
+                let b = mesh.indices[3 * t + (e + 1) % 3].to_u64()
+                sums[a] = sums[a].add(mesh.vertices[b].position)
+                counts[a] += 1.0
+            }
+        }
+        for i in 0..n {
+            let v = mesh.vertices[i]
+            if counts[i] == 0.0 { continue }
+            let pull = sums[i].scale(1.0 / counts[i]).sub(v.position).scale(0.5)
+            let p = v.position.add(pull.sub(v.normal.scale(pull.dot(v.normal))))
+            mesh.vertices[i].position = p.sub(v.normal.scale(std.f32.clamp(field.distance(p), -0.5 * voxel, 0.5 * voxel)))
+        }
+    }
+    for v in mut mesh.vertices { v.normal = field.normal(v.position, 0.25 * voxel) }
+}
+
+// --- Skin ------------------------------------------------------------------------------------------
+
+/// Cubic step from 0 at x = -1 to 1 at x = 1.
+priv fn skin_ramp(x: f32) -> f32 {
+    let t = std.f32.clamp(0.5 + 0.5 * x, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn RigBone.distance(bone: RigBone, p: math.Vec3) -> f32 {
+    let axis = bone.b.sub(bone.a)
+    let t = std.f32.clamp(p.sub(bone.a).dot(axis) / axis.length_sq(), 0.0, 1.0)
+    p.distance(bone.a.add(axis.scale(t))) - (bone.ra + (bone.rb - bone.ra) * t)
+}
+
+/// How far the parent has handed `p` over at the start of this bone.
+priv fn RigBone.takes(bone: RigBone, p: math.Vec3) -> f32 {
+    skin_ramp(p.sub(bone.a).dot(bone.plane) / bone.band)
+}
+
+/// Clearance over which a limb takes a vertex from the trunk, or yields it to another limb.
+priv const SKIN_CLEARANCE: f32 = 0.9
+
+/// The strongest four influences of one vertex.
+@derive(Copy)
+priv struct SkinRow {
+    priv joints: [u16; 4] = [0; 4]
+    priv weights: [f32; 4] = [0.0; 4]
+}
+
+/// Equal weights keep the joint that came first.
+priv fn SkinRow.add(mut row: SkinRow, joint: u64, weight: f32) {
+    if weight <= row.weights[3] || weight < 0.0001 { return }
+    let k: u64 = 3
+    while k > 0 && weight > row.weights[k - 1] {
+        row.weights[k] = row.weights[k - 1]
+        row.joints[k] = row.joints[k - 1]
+        k -= 1
+    }
+    row.weights[k] = weight
+    row.joints[k] = joint.to_u16()
+}
+
+priv fn SkinRow.normalized(row: SkinRow) -> SkinRow {
+    let sum = row.weights[0] + row.weights[1] + row.weights[2] + row.weights[3]
+    if !(sum > 0.0) { return SkinRow { joints: row.joints, weights: [1.0, 0.0, 0.0, 0.0] } }
+    let out = row
+    for k in 0u64..4 { out.weights[k] = row.weights[k] / sum }
+    out
+}
+
+/// Spread `share` along one chain. Each bone passes on what its child has taken.
+priv fn skin_chain(mut row: SkinRow, bones: [RigBone], zone: RigZone, p: math.Vec3, share: f32) {
+    let left = share
+    for i in 0..zone.count {
+        let j = zone.first + i
+        let passed = if i + 1 < zone.count { left * bones[j + 1].takes(p) } else { 0.0 }
+        row.add(j, left - passed)
+        left = passed
+    }
+}
+
+/// Weights are a continuous function of position. That bounds the stretch of an edge however short
+/// it is. A limb only claims a vertex that it is closer to than every other limb, so no vertex
+/// follows two limbs: a left thigh cannot drag the right one, whatever the gap between them.
+priv fn skin_vertex(bones: [RigBone], zones: [RigZone], p: math.Vec3) -> SkinRow {
+    let distances = [std.f32.MAX; 32]
+    let nearest: u64 = 0
+    for z in 0..zones.len() {
+        for i in 0..zones[z].count {
+            distances[z] = std.f32.min(distances[z], bones[zones[z].first + i].distance(p))
+        }
+        if z > 0 && (nearest == 0 || distances[z] < distances[nearest]) { nearest = z }
+    }
+    let row = SkinRow {}
+    let share: f32 = 0.0
+    if nearest > 0 {
+        let root = bones[zones[nearest].first]
+        let clearance = SKIN_CLEARANCE * root.ra
+        share = root.takes(p) * skin_ramp((distances[0] - distances[nearest]) / clearance)
+        for z in 1..zones.len() {
+            // Zero on the bisector between two limbs, then full a clearance inside.
+            if z != nearest { share *= skin_ramp(2.0 * (distances[z] - distances[nearest]) / clearance - 1.0) }
+        }
+        skin_chain(mut row, bones, zones[nearest], p, share)
+    }
+    skin_chain(mut row, bones, zones[0], p, 1.0 - share)
+    row.normalized()
+}
+
+priv fn auto_skin_mesh(mut mesh: GlbRigMesh, b: RigBuild) {
+    mesh.joints = Vec.with_capacity<[u16; 4]>(mesh.positions.len())
+    mesh.weights = Vec.with_capacity<[f32; 4]>(mesh.positions.len())
+    for p in mesh.positions {
+        let row = skin_vertex(b.bones, b.zones, p)
+        mesh.joints.push(row.joints)
+        mesh.weights.push(row.weights)
+    }
+}
+
+/// Oblique planar projection. The shear keeps faces that point sideways or up from collapsing, and
+/// it needs no seam. U and V fill 0..1.
+priv fn project_uvs(positions: [math.Vec3]) -> Vec<math.Vec2> {
+    let raw = [math.Vec2 { x: p.x + 0.41 * p.z, y: -p.y - 0.29 * p.z } for p in positions]
+    let lo = raw[0]
+    let hi = lo
+    for uv in raw {
+        lo = math.Vec2 { x: std.f32.min(lo.x, uv.x), y: std.f32.min(lo.y, uv.y) }
+        hi = math.Vec2 { x: std.f32.max(hi.x, uv.x), y: std.f32.max(hi.y, uv.y) }
+    }
+    let size = std.f32.max(std.f32.max(hi.x - lo.x, hi.y - lo.y), 0.001)
+    [math.Vec2 { x: (uv.x - lo.x) / size, y: (uv.y - lo.y) / size } for uv in raw]
+}
+
+/// Sculpt the solid, place the skeleton in it and weight the surface.
+pub fn sculpt_and_rig(bp: CreatureBlueprint) -> RiggedCreature fails { AutoRigError } {
+    bp.validate()?
+    let b = build_joints(bp)
+    if b.zones.len() > 32 { fail bad_blueprint("a creature holds at most 32 lines and limbs") }
+    let field = SdfField.new(creature_recipe(bp, b), 0) ?? fail bad_blueprint("the solid needs more than $MAX_SDF_NODES SDF nodes")
+    let surface = creature_surface(field, creature_grid(bp, b)?)
+    if surface.vertices.is_empty() || surface.indices.is_empty() { fail .EmptySurface }
+    relax_surface(mut surface, field, bp.voxel_m)
+    let positions = [v.position for v in surface.vertices]
+    let lo = positions[0]
+    let hi = lo
+    for p in positions {
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    let mesh = GlbRigMesh {
+        name: bp.name.clone(), uvs: project_uvs(positions), positions: move positions
+        normals: [v.normal for v in surface.vertices], indices: move surface.indices
+    }
+    auto_skin_mesh(mut mesh, b)
+    let skeleton = myaku_motion.Skeleton.from_joints(b.joints) catch { e => fail .InvalidRig(e) }
+    let legs: Vec<myaku_motion.TwoBoneChain> = []
+    let foot_m: Vec<f32> = []
+    for kind in gait_limbs(bp.archetype) {
+        for z in b.zones {
+            if z.kind != .Some(kind) { continue }
+            let hip = z.first.to_u16()
+            legs.push(myaku_motion.TwoBoneChain { root: hip, mid: hip + 1, tip: hip + 2, softness: 0.005 })
+            let foot = b.bones[z.first + 2]
+            foot_m.push((foot.b.z - foot.a.z).abs() + foot.rb)
+        }
+    }
+    RiggedCreature {
+        name: bp.name.clone(), archetype: bp.archetype, skeleton: move skeleton, joints: move b.joints, roles: move b.roles
+        mesh: move mesh, material: bp.material, legs: move legs, aabb_min: lo, aabb_max: hi, zones: move b.zones
+        foot_m: move foot_m
+    }
+}
+
+/// Limb that a joint belongs to. `.None` for the root and for body lines.
+pub fn RiggedCreature.limb_of(c: RiggedCreature, joint: u64) -> Option<LimbKind> {
+    for z in c.zones { if joint >= z.first && joint < z.first + z.count { return z.kind } }
+    .None
+}
+
+pub fn export_rigged_glb(c: RiggedCreature, clips: [myaku_motion.AnimClip]) -> Vec<u8> fails { AutoRigError } {
+    let rig = GlbRig { name: c.name.clone(), mesh: c.mesh.clone_mesh(), joints: clone_joints(c.joints), material: c.material }
+    write_rigged_glb(rig, clips) catch { e => fail .InvalidExport(e) }
+}
+
+priv fn GlbRigMesh.clone_mesh(m: GlbRigMesh) -> GlbRigMesh {
+    GlbRigMesh {
+        name: m.name.clone(), positions: m.positions.clone(), normals: m.normals.clone(), uvs: m.uvs.clone()
+        joints: m.joints.clone(), weights: m.weights.clone(), indices: m.indices.clone()
+    }
+}
+
+priv fn clone_joints(joints: [myaku_motion.JointDef]) -> Vec<myaku_motion.JointDef> {
+    [myaku_motion.JointDef {
+        name: j.name.clone(), parent: j.parent, translation: j.translation, rotation: j.rotation
+        scale: j.scale, inverse_bind: j.inverse_bind
+    } for j in joints]
+}
+
+// --- Gait -------------------------------------------------------------------------------------------
+
+pub const CREATURE_TICK_HZ: u32 = 60
+priv const GAIT_WARMUP_CYCLES: u64 = 8
+/// `MultiGait` calls a leg overstretched at 0.94 of its length and lifts it early. A walking leg is
+/// straighter than that, so bind it 6% long: the limit then sits at 0.996 of the real reach. The clip
+/// solves the real skeleton, and `verify_multigait_compatibility` reports how far that misses.
+priv const GAIT_REACH_MARGIN: f32 = 1.06
+/// Straightest a leg gets in stance, and half the stance travel, both as a share of leg length.
+priv const GAIT_STRAIGHT: f32 = 0.97
+priv const GAIT_HALF_STANCE: f32 = 0.20
+/// Peak lift as a share of leg length. A lower step skims the ground at swing speed.
+priv const GAIT_LIFT: f32 = 0.16
+
+priv struct GaitPlan {
+    priv gait: myaku_motion.MultiGait
+    /// Torso centre in the rest pose, midway between the hips.
+    priv center: math.Vec3
+    priv ankle_y: f32
+    priv period: u64
+    priv speed: f32
+    priv leg_m: f32
+}
+
+priv fn RiggedCreature.rest(c: RiggedCreature, joint: u16) -> math.Vec3 {
+    let w = c.joints[joint.to_u64()].inverse_bind.w_axis
+    math.Vec3.new(-w.x, -w.y, -w.z)
+}
+
+/// Fit the stock gait of the archetype to this skeleton. Timing and lockouts stay as authored.
+priv fn plan_gait(c: RiggedCreature, walking: bool) -> GaitPlan fails { AutoRigError } {
+    let n = c.legs.len()
+    let center = math.Vec3.ZERO
+    let ankle_y: f32 = 0.0
+    let leg_m: f32 = std.f32.MAX
+    for leg in c.legs {
+        center = center.add(c.rest(leg.root).scale(1.0 / n.to_f32()))
+        ankle_y += c.rest(leg.tip).y / n.to_f32()
+        leg_m = std.f32.min(leg_m, c.rest(leg.root).distance(c.rest(leg.mid)) + c.rest(leg.mid).distance(c.rest(leg.tip)))
+    }
+    center.x = 0.0
+    let half = GAIT_HALF_STANCE * leg_m
+    // Sink until the straightest leg still has bend left at both ends of its stance.
+    let sink: f32 = 0.0
+    for leg in c.legs {
+        let reach = GAIT_STRAIGHT * (c.rest(leg.root).distance(c.rest(leg.mid)) + c.rest(leg.mid).distance(c.rest(leg.tip)))
+        let off = c.rest(leg.tip).sub(c.rest(leg.root))
+        let ahead = off.z.abs() + if walking { half } else { 0.0 }
+        let height = std.f32.sqrt(std.f32.max(reach * reach - ahead * ahead - off.x * off.x, 0.01 * reach * reach))
+        sink = std.f32.max(sink, off.y.abs() - height)
+    }
+    let (kind, cycle_s): (myaku_motion.MultiGaitKind, f32) = match c.archetype {
+        .Biped => (.Alternating { legs: 2 }, 1.0)
+        .Quadruped => (.QuadWalk, 1.2)
+    }
+    let base = myaku_motion.MultiGait.new(kind, CREATURE_TICK_HZ, leg_m / 0.74) catch { e => fail .InvalidGait(e) }
+    let duty = base.leg_def(0).duty_factor
+    let config = base.settings()
+    // Natural cadence follows the square root of leg length, and stays a whole number of ticks.
+    let period = (cycle_s * std.f32.sqrt(leg_m / 0.8) * CREATURE_TICK_HZ.to_f32() + 0.5).to_u64()
+    let hz = CREATURE_TICK_HZ.to_f32()
+    config.cycle_s = period.to_f32() / hz
+    config.stride_limit_m = 0.0
+    config.ride_height_m = center.y - ankle_y - sink
+    config.lift_m = GAIT_LIFT * leg_m
+    config.max_swingers = 1
+    config.lead_limit_m = 4.0 * half
+    config.deadzone_m = 0.02 * leg_m
+    config.trigger_m = 4.0 * half
+    let defs: Vec<myaku_motion.MultiLegDef> = []
+    for i in 0..n {
+        let leg = c.legs[i]
+        let hip = c.rest(leg.root)
+        let knee = c.rest(leg.mid)
+        let ankle = c.rest(leg.tip)
+        let line = ankle.sub(hip)
+        let along = knee.sub(hip).dot(line) / line.length_sq()
+        // The knee keeps the side it has in the rest pose. A straight one bends forward.
+        let pole = knee.sub(hip.add(line.scale(along)))
+        defs.push(myaku_motion.MultiLegDef {
+            hip_local: hip.sub(center), foot_local: math.Vec3.new(ankle.x, ankle.y - ankle_y, ankle.z - center.z)
+            pole_local: if pole.length() > 0.001 * leg_m { pole.normalize_or_zero() } else { math.Vec3.Z }
+            upper_m: hip.distance(knee) * GAIT_REACH_MARGIN, lower_m: knee.distance(ankle) * GAIT_REACH_MARGIN
+            ..base.leg_def(i)
+        })
+    }
+    let gait = myaku_motion.MultiGait.bind(config, defs) catch { e => fail .InvalidGait(e) }
+    let speed = if walking { 2.0 * half / (duty * config.cycle_s) } else { 0.0 }
+    GaitPlan { gait: move gait, center, ankle_y, period, speed, leg_m }
+}
+
+/// Sine of a phase in turns, by Bhaskara's rational form. It is exact at the quarter turns and needs
+/// no math library, so clips do not depend on the platform.
+priv fn turn_wave(turns: f32) -> f32 {
+    let t = turns - std.f32.floor(turns)
+    let h = if t < 0.5 { 2.0 * t } else { 2.0 * t - 1.0 }
+    let p = h * (1.0 - h)
+    let s = 16.0 * p / (5.0 - 4.0 * p)
+    if t < 0.5 { s } else { -s }
+}
+
+/// Small rotation of about `v.length()` radians around `v`, from arithmetic and one square root.
+priv fn small_turn(x: f32, y: f32, z: f32) -> math.Quat {
+    math.Quat { x: 0.5 * x, y: 0.5 * y, z: 0.5 * z, w: 1.0 }.normalize_or_identity()
+}
+
+/// Amplitudes of the motion above the legs. The seed varies them by up to 15%.
+@derive(Copy)
+priv struct BodyStyle { priv sway: f32, priv arms: f32, priv breath: f32, priv tail: f32 }
+
+priv fn body_style(seed: u64) -> BodyStyle {
+    let values = [1.0f32; 4]
+    let h = core.fnv1a_u64(core.FNV1A_OFFSET_BASIS, seed)
+    for i in 0u64..4 {
+        h = core.fnv1a_u64(h, i + 1)
+        values[i] = 0.85 + 0.30 * ((h >> 40) % 1024).to_f32() / 1023.0
+    }
+    BodyStyle { sway: values[0], arms: values[1], breath: values[2], tail: values[3] }
+}
+
+priv fn RiggedCreature.turn_role(c: RiggedCreature, mut pose: myaku_motion.LocalPose, bone: myaku_motion.HumanoidBone, q: math.Quat) {
+    for r in c.roles {
+        if r.bone == bone && c.skeleton.find_joint(r.joint) is .Some(j) { pose.set_rotation(j, q) }
+    }
+}
+
+/// Pose everything but the legs. `phase` is in turns, and the left (hind) leg lifts at 0.
+priv fn pose_body(c: RiggedCreature, s: BodyStyle, walking: bool, phase: f32, mut pose: myaku_motion.LocalPose) {
+    let biped = c.archetype == .Biped
+    let swing = turn_wave(phase + 0.29)
+    let nod = turn_wave(2.0 * phase)
+    if walking {
+        let yaw = (if biped { 0.06 } else { 0.035 }) * s.sway * swing
+        c.turn_role(mut pose, .Spine, small_turn(0.02, yaw, 0.0))
+        c.turn_role(mut pose, .Chest, small_turn(0.02, yaw, 0.0))
+        c.turn_role(mut pose, .Neck, small_turn(-0.02, -yaw, 0.0))
+        c.turn_role(mut pose, .Head, small_turn(-0.02 + 0.015 * nod, -yaw, 0.0))
+        // A hand goes forward with the opposite foot.
+        c.turn_role(mut pose, .LeftUpperArm, small_turn(-0.32 * s.arms * swing, 0.0, 0.0))
+        c.turn_role(mut pose, .RightUpperArm, small_turn(0.32 * s.arms * swing, 0.0, 0.0))
+        c.turn_role(mut pose, .LeftLowerArm, small_turn(-0.20 - 0.12 * s.arms * swing, 0.0, 0.0))
+        c.turn_role(mut pose, .RightLowerArm, small_turn(-0.20 + 0.12 * s.arms * swing, 0.0, 0.0))
+    } else {
+        let breath = turn_wave(phase)
+        c.turn_role(mut pose, .Spine, small_turn(0.010 * s.breath * breath, 0.0, 0.0))
+        c.turn_role(mut pose, .Chest, small_turn(-0.016 * s.breath * breath, 0.0, 0.0))
+        c.turn_role(mut pose, .Head, small_turn(0.012 * s.breath * breath, 0.03 * s.sway * turn_wave(phase + 0.2), 0.0))
+        c.turn_role(mut pose, .LeftUpperArm, small_turn(0.0, 0.0, 0.015 * s.breath * breath))
+        c.turn_role(mut pose, .RightUpperArm, small_turn(0.0, 0.0, -0.015 * s.breath * breath))
+    }
+    for z in c.zones {
+        if z.kind != .Some(LimbKind.Tail) { continue }
+        for i in 0..z.count {
+            // Each segment follows the one before it.
+            pose.set_rotation(z.first + i, small_turn(0.0, 0.14 * s.tail * turn_wave(phase - 0.12 * i.to_f32()), 0.0))
+        }
+    }
+}
+
+/// Toe down after lift-off, toe up before landing, and level with no speed at both ends.
+priv fn swing_pitch(t: f32) -> f32 {
+    let arc = 16.0 * t * t * (1.0 - t) * (1.0 - t)
+    0.8 * arc * (1.0 - 2.0 * t)
+}
+
+/// Raise the ankle as the foot pitches, so neither the toe nor the heel dips toward the ground.
+/// The heel counts as half as long as the toe.
+priv fn pitch_clearance(pitch: f32, foot_m: f32) -> f32 {
+    if pitch > 0.0 { pitch * foot_m } else { -0.5 * pitch * foot_m }
+}
+
+priv struct GaitTake {
+    /// Local rotations by tick, then joint.
+    priv rotations: Vec<Vec<math.Quat>> = []
+    /// Translation of the trunk's first joint in the root's frame.
+    priv hips: Vec<math.Vec3> = []
+    priv report: CreatureGaitReport = CreatureGaitReport {}
+}
+
+/// What the gait did on this skeleton after warm-up. All misses are in metres.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CreatureGaitReport {
+    pub ticks: u64 = 0
+    pub legs: u64 = 0
+    pub cycle_ticks: u64 = 0
+    pub speed_mps: f32 = 0.0
+    pub lifts: u64 = 0
+    pub plants: u64 = 0
+    /// Ticks with an early emergency lift, a missing foothold or a leg out of reach.
+    pub faults: u64 = 0
+    pub min_support: u64 = 0
+    /// Distance between the solved ankle and its foothold on the generated bones.
+    pub max_ik_miss_m: f32 = 0.0
+    /// Largest movement of a planted ankle between two ticks.
+    pub max_stance_slip_m: f32 = 0.0
+}
+
+/// Step the controller and solve the skeleton. The last of `ticks + 1` frames is one step past the
+/// last whole tick, so it can be compared with the first.
+priv fn record_gait(c: RiggedCreature, walking: bool, seed: u64, ticks: u64, mut plan: GaitPlan, turns: f32) -> GaitTake
+    fails { AutoRigError } {
+    let style = body_style(seed)
+    let take = GaitTake {}
+    let step = plan.speed / CREATURE_TICK_HZ.to_f32()
+    let warmup = if walking { GAIT_WARMUP_CYCLES * plan.period } else { 0 }
+    let trunk = c.zones[0].first
+    let hips_rest = c.rest(trunk.to_u16())
+    let pose = myaku_motion.LocalPose.from_skeleton(c.skeleton)
+    let palette = myaku_motion.JointPalette.from_skeleton(c.skeleton)
+    let planted = Vec.filled<Option<math.Vec3>>(c.legs.len(), .None)
+    let report = CreatureGaitReport {
+        ticks, legs: c.legs.len(), cycle_ticks: plan.period, speed_mps: plan.speed, min_support: c.legs.len()
+    }
+    for tick in 0..=warmup + ticks {
+        let travel = math.Vec3.Z.scale(step * (tick.to_f32() - warmup.to_f32()))
+        let input = myaku_motion.MultiGaitInput {
+            tick, root_pos: travel.add(math.Vec3.new(0.0, 0.0, plan.center.z)), linear_vel: math.Vec3.Z.scale(plan.speed)
+        }
+        // The controller's foot tip is the ankle, which rides above the sole.
+        let r = plan.gait.step_plane(input, math.Vec3.new(0.0, plan.ankle_y, 0.0))
+        if !r.advanced { fail .GaitUnstable { detail: "MultiGait refused tick $tick" } }
+        if tick < warmup { continue }
+        let phase = (tick - warmup).to_f32() / (if walking { plan.period } else { ticks }).to_f32() * turns
+        pose.reset_to_rest(c.skeleton)
+        pose_body(c, style, walking, phase, mut pose)
+        // Lean over the standing leg of a biped, and breathe through the knees when idle.
+        let lean = if walking && c.archetype == .Biped { -0.018 * style.sway * turn_wave(phase + 0.04) } else { 0.0 }
+        let settle = if walking { 0.0 } else { -0.004 * style.breath * (1.0 + turn_wave(phase - 0.25)) }
+        let shift = math.Vec3.new(lean, settle, 0.0).scale(plan.leg_m)
+        let hips = r.torso_world.sub(travel).add(r.torso_rot.mul_vec3(hips_rest.sub(plan.center))).add(shift)
+        pose.set_translation(0, travel)
+        pose.set_translation(trunk, hips)
+        pose.set_rotation(trunk, r.torso_rot)
+        for i in 0..c.legs.len() {
+            // Bones rest unrotated, so undoing the chain above levels the sole.
+            let above = math.Quat.IDENTITY
+            let j = c.skeleton.parent_of(c.legs[i].tip.to_u64())
+            while j >= 0 {
+                above = pose.get_rotation(j.to_u64()).mul(above)
+                j = c.skeleton.parent_of(j.to_u64())
+            }
+            let pitch = small_turn(swing_pitch(plan.gait.leg(i).swing_t), 0.0, 0.0)
+            pose.set_rotation(c.legs[i].tip.to_u64(), above.conjugate().mul(pitch).normalize_or_identity())
+        }
+        myaku_motion.compute_palette(c.skeleton, pose, math.Mat4.IDENTITY, mut palette)
+        for i in 0..c.legs.len() {
+            let leg = plan.gait.leg(i)
+            let goal = leg.ik_goal()
+            goal.target.y += pitch_clearance(swing_pitch(leg.swing_t), c.foot_m[i])
+            let solved = myaku_motion.solve_two_bone_ik(mut pose, palette, c.legs[i], goal)
+            report.max_ik_miss_m = std.f32.max(report.max_ik_miss_m, solved.miss_m)
+            if leg.planted && planted[i] is .Some(at) {
+                report.max_stance_slip_m = std.f32.max(report.max_stance_slip_m, solved.tip_pos.distance(at))
+            }
+            planted[i] = if leg.planted { .Some(solved.tip_pos) } else { .None }
+        }
+        if (r.emergency_mask | r.miss_mask | r.unreachable_mask) != 0 { report.faults += 1 }
+        report.min_support = std.num.min(report.min_support, r.support_count)
+        for i in 0..c.legs.len() {
+            report.lifts += (r.lift_mask >> i) & 1
+            report.plants += (r.plant_mask >> i) & 1
+        }
+        take.rotations.push([pose.get_rotation(j) for j in 0..c.joints.len()])
+        take.hips.push(hips)
+    }
+    take.report = report
+    take
+}
+
+/// Checks that every declared humanoid slot resolves to its joint, then walks the skeleton for four
+/// cycles. Fails when a slot is wrong, a leg loses its foothold or the solved ankle misses it.
+pub fn verify_multigait_compatibility(c: RiggedCreature) -> CreatureGaitReport fails { AutoRigError } {
+    let map = myaku_motion.auto_map_humanoid(c.skeleton, [])
+    for r in c.roles {
+        if map.joint(r.bone) != c.skeleton.find_joint(r.joint) {
+            fail .GaitUnstable { detail: "'${r.joint}' does not resolve to ${r.bone.label()}" }
+        }
+    }
+    let biped = myaku_motion.BipedJointMap.from_skeleton(c.skeleton)
+    if !biped.mapping_valid { fail .GaitUnstable { detail: "the hips and a pair of legs do not resolve" } }
+    let plan = plan_gait(c, true)?
+    let ticks = 4 * plan.period
+    let report = record_gait(c, true, 0, ticks, mut plan, 1.0)?.report
+    check_gait(report, plan.leg_m)?
+    report
+}
+
+priv fn check_gait(r: CreatureGaitReport, leg_m: f32) fails { AutoRigError } {
+    if r.faults > 0 { fail .GaitUnstable { detail: "${r.faults} ticks with an emergency step or a lost foothold" } }
+    if !(r.max_ik_miss_m <= 0.001 * leg_m) { fail .GaitUnstable { detail: "an ankle misses its foothold by ${r.max_ik_miss_m} m" } }
+}
+
+/// Whether the walk carries the root forward or leaves travel to the game.
+@derive(Copy, Eq, Show, std.Json)
+pub enum WalkTravel {
+    /// The Root joint moves, so the clip holds its footholds in any player.
+    RootMotion
+    /// The game moves the actor at `CreatureGaitReport.speed_mps`. Audit it with `--root-speed`.
+    InPlace
+}
+
+priv fn build_clip(name: str, c: RiggedCreature, take: GaitTake, ticks: u64, travel: f32) -> myaku_motion.AnimClip fails { AutoRigError } {
+    let times = [i.to_f32() / CREATURE_TICK_HZ.to_f32() for i in 0..=ticks]
+    let channels: Vec<myaku_motion.ClipChannel> = []
+    if travel > 0.0 {
+        channels.push(myaku_motion.ClipChannel {
+            joint_index: 0, target: .Translation, interpolation: .Linear, times: [times[0], times[ticks]]
+            values: [[0.0; 4], [0.0, 0.0, travel, 0.0]]
+        })
+    }
+    // Close the cycle on the exact first frame. After warm-up the two differ only by rounding.
+    channels.push(myaku_motion.ClipChannel {
+        joint_index: c.zones[0].first, target: .Translation, interpolation: .Linear, times: times.clone()
+        values: [[take.hips[i % ticks].x, take.hips[i % ticks].y, take.hips[i % ticks].z, 0.0] for i in 0..=ticks]
+    })
+    for j in 0..c.joints.len() {
+        let values = Vec.with_capacity<[f32; 4]>(ticks + 1)
+        let moved = false
+        let before = math.Quat.IDENTITY
+        for i in 0..=ticks {
+            let q = take.rotations[i % ticks][j]
+            // Neighbouring keys stay in one hemisphere, for players that do not take the short way.
+            if q.dot(before) < 0.0 { q = q.neg() }
+            if q.x.abs() + q.y.abs() + q.z.abs() > 0.000001 { moved = true }
+            values.push([q.x, q.y, q.z, q.w])
+            before = q
+        }
+        if !moved { continue }
+        channels.push(myaku_motion.ClipChannel {
+            joint_index: j, target: .Rotation, interpolation: .Linear, times: times.clone(), values: move values
+        })
+    }
+    myaku_motion.AnimClip.new(name, move channels, []) catch { e => fail .InvalidRig(e) }
+}
+
+/// Bake `Idle` and `Walk` at 60 Hz. Idle lasts `ticks`. Walk holds as many whole cycles as fit in
+/// `ticks`, and at least one. Both loop on an exact pose. The seed varies sway, arms, breath and tail.
+pub fn bake_multigait_clips(c: RiggedCreature, seed: u64, ticks: u64, travel: WalkTravel = .RootMotion)
+    -> Vec<myaku_motion.AnimClip> fails { AutoRigError } {
+    if ticks < 30 || ticks > 3600 { fail bad_blueprint("a clip needs from 30 to 3600 ticks") }
+    let standing = plan_gait(c, false)?
+    let breaths = std.num.max(1, (ticks + 90) / 180)
+    let idle = record_gait(c, false, seed, ticks, mut standing, breaths.to_f32())?
+    check_gait(idle.report, standing.leg_m)?
+    let plan = plan_gait(c, true)?
+    let length = std.num.max(1, ticks / plan.period) * plan.period
+    let walk = record_gait(c, true, seed, length, mut plan, 1.0)?
+    check_gait(walk.report, plan.leg_m)?
+    let distance = if travel == .RootMotion { plan.speed * length.to_f32() / CREATURE_TICK_HZ.to_f32() } else { 0.0 }
+    [build_clip("Idle", c, idle, ticks, 0.0)?, build_clip("Walk", c, walk, length, distance)?]
+}
+
+// --- Presets -----------------------------------------------------------------------------------------
+
+priv fn anchor(name: str, role: Option<myaku_motion.HumanoidBone>, x: f32, y: f32, z: f32, radius: f32) -> RigAnchor {
+    RigAnchor { name: name.clone(), role, at: SdfPoint.new(x, y, z), radius }
+}
+
+priv fn rod(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32, radius: f32) -> SdfNode {
+    .Capsule { a: SdfPoint.new(ax, ay, az), b: SdfPoint.new(bx, by, bz), radius, material: 0 }
+}
+
+/// An upright humanoid, 1.7 m tall, with the bone names that `HumanoidMap` resolves without help.
+pub fn biped_creature_blueprint() -> CreatureBlueprint {
+    let limbs: Vec<LimbZone> = [LimbZone {
+        kind: .Head, parent: "Chest", tip: SdfPoint.new(0.0, 1.60, 0.015), tip_radius: 0.095
+        anchors: [anchor("Neck", .Some(.Neck), 0.0, 1.41, 0.0, 0.052), anchor("Head", .Some(.Head), 0.0, 1.50, 0.005, 0.078)]
+    }]
+    // The breastbone, the pelvis and a nose that shows which way it faces.
+    let details: Vec<SdfNode> = [rod(-0.10, 1.335, 0.0, 0.10, 1.335, 0.0, 0.072), rod(-0.06, 0.945, 0.0, 0.06, 0.945, 0.0, 0.095)
+        rod(0.0, 1.57, 0.09, 0.0, 1.555, 0.125, 0.022)]
+    for (s, side) in [(1.0f32, "L"), (-1.0f32, "R")] {
+        let left = s > 0.0
+        limbs.push(LimbZone {
+            kind: if left { .LeftArm } else { .RightArm }, parent: "Chest", tip: SdfPoint.new(s * 0.345, 0.745, 0.045), tip_radius: 0.034
+            anchors: [
+                anchor("UpperArm$side", .Some(if left { .LeftUpperArm } else { .RightUpperArm }), s * 0.185, 1.335, 0.0, 0.050)
+                anchor("LowerArm$side", .Some(if left { .LeftLowerArm } else { .RightLowerArm }), s * 0.275, 1.075, -0.005, 0.041)
+                anchor("Hand$side", .Some(if left { .LeftHand } else { .RightHand }), s * 0.33, 0.845, 0.025, 0.034)
+            ]
+        })
+        limbs.push(LimbZone {
+            kind: if left { .LeftLeg } else { .RightLeg }, parent: "Hips", tip: SdfPoint.new(s * 0.105, 0.040, 0.13), tip_radius: 0.040
+            anchors: [
+                anchor("UpperLeg$side", .Some(if left { .LeftUpperLeg } else { .RightUpperLeg }), s * 0.105, 0.90, 0.0, 0.074)
+                anchor("LowerLeg$side", .Some(if left { .LeftLowerLeg } else { .RightLowerLeg }), s * 0.105, 0.49, 0.02, 0.055)
+                anchor("Foot$side", .Some(if left { .LeftFoot } else { .RightFoot }), s * 0.105, 0.085, 0.0, 0.043)
+            ]
+        })
+        details.push(rod(s * 0.105, 0.038, -0.035, s * 0.105, 0.038, 0.13, 0.043))
+    }
+    CreatureBlueprint {
+        name: "BipedCreature", archetype: .Biped, limbs: move limbs, details: move details
+        lines: [BodyLine {
+            name: "Trunk", tip: SdfPoint.new(0.0, 1.35, 0.0), tip_radius: 0.098
+            anchors: [
+                anchor("Hips", .Some(.Hips), 0.0, 0.95, 0.0, 0.108), anchor("Spine", .Some(.Spine), 0.0, 1.08, 0.0, 0.103)
+                anchor("Chest", .Some(.Chest), 0.0, 1.22, 0.0, 0.120)
+            ]
+        }]
+        material: GlbRigMaterial { base_color: [0.36, 0.55, 0.62, 1.0] }
+    }
+}
+
+/// A four-legged creature, 0.6 m at the back. The hind legs take the humanoid leg slots, so biped
+/// tools such as the motion audit can follow them. The forelegs are named for the front.
+pub fn quadruped_creature_blueprint() -> CreatureBlueprint {
+    let limbs: Vec<LimbZone> = [
+        LimbZone {
+            kind: .Head, parent: "Chest", tip: SdfPoint.new(0.0, 0.79, 0.52), tip_radius: 0.045
+            anchors: [anchor("Neck", .Some(.Neck), 0.0, 0.67, 0.28, 0.068), anchor("Head", .Some(.Head), 0.0, 0.81, 0.38, 0.070)]
+        }
+        LimbZone {
+            kind: .Tail, parent: "Hips", tip: SdfPoint.new(0.0, 0.50, -0.66), tip_radius: 0.018
+            anchors: [anchor("Tail", .None, 0.0, 0.60, -0.40, 0.036), anchor("TailTip", .None, 0.0, 0.565, -0.53, 0.028)]
+        }
+    ]
+    let details: Vec<SdfNode> = []
+    for (s, side) in [(1.0f32, "L"), (-1.0f32, "R")] {
+        let left = s > 0.0
+        limbs.push(LimbZone {
+            kind: if left { .FrontLeftLeg } else { .FrontRightLeg }, parent: "Chest", tip: SdfPoint.new(s * 0.10, 0.030, 0.285), tip_radius: 0.030
+            anchors: [
+                anchor("FrontUpperLeg$side", .None, s * 0.10, 0.52, 0.22, 0.062), anchor("FrontLowerLeg$side", .None, s * 0.10, 0.29, 0.165, 0.044)
+                anchor("FrontFoot$side", .None, s * 0.10, 0.060, 0.215, 0.034)
+            ]
+        })
+        limbs.push(LimbZone {
+            kind: if left { .HindLeftLeg } else { .HindRightLeg }, parent: "Hips", tip: SdfPoint.new(s * 0.10, 0.030, -0.225), tip_radius: 0.030
+            anchors: [
+                anchor("UpperLeg$side", .Some(if left { .LeftUpperLeg } else { .RightUpperLeg }), s * 0.10, 0.53, -0.28, 0.068)
+                anchor("LowerLeg$side", .Some(if left { .LeftLowerLeg } else { .RightLowerLeg }), s * 0.10, 0.30, -0.225, 0.048)
+                anchor("Foot$side", .Some(if left { .LeftFoot } else { .RightFoot }), s * 0.10, 0.060, -0.295, 0.034)
+            ]
+        })
+        for (heel, toe) in [(0.205f32, 0.285f32), (-0.305f32, -0.225f32)] {
+            details.push(rod(s * 0.10, 0.030, heel, s * 0.10, 0.030, toe, 0.034))
+        }
+        details.push(rod(s * 0.045, 0.86, 0.365, s * 0.065, 0.925, 0.35, 0.020))
+    }
+    CreatureBlueprint {
+        name: "QuadrupedCreature", archetype: .Quadruped, limbs: move limbs, details: move details, voxel_m: 0.017
+        lines: [BodyLine {
+            name: "Trunk", tip: SdfPoint.new(0.0, 0.61, 0.25), tip_radius: 0.10
+            anchors: [
+                anchor("Hips", .Some(.Hips), 0.0, 0.60, -0.29, 0.100), anchor("Spine", .Some(.Spine), 0.0, 0.61, -0.10, 0.104)
+                anchor("Chest", .Some(.Chest), 0.0, 0.61, 0.10, 0.114)
+            ]
+        }]
+        material: GlbRigMaterial { base_color: [0.62, 0.45, 0.30, 1.0] }
+    }
+}
+
+// --- One call for tools ------------------------------------------------------------------------------
+
+pub const CREATURE_PRESETS: [str; 2] = ["biped", "quadruped"]
+
+pub fn creature_preset(name: str) -> CreatureBlueprint fails { AutoRigError } {
+    match name {
+        "biped" => biped_creature_blueprint()
+        "quadruped" => quadruped_creature_blueprint()
+        _ => fail .UnknownPreset { name: name.clone() }
+    }
+}
+
+/// Facts read from the generated rig. They say nothing about how it looks or moves, so the evidence
+/// level is always `Structural`.
+@derive(std.Json)
+pub struct CreatureSummary {
+    pub evidence: str = "Structural"
+    pub name: str
+    pub archetype: CreatureArchetype
+    pub vertices: u64
+    pub triangles: u64
+    pub joints: u64
+    pub bytes: u64
+    pub aabb_min: Vec<f32>
+    pub aabb_max: Vec<f32>
+    pub humanoid_roles: Vec<CreatureRole>
+    pub clips: Vec<str>
+    pub walk_speed_mps: f32
+}
+
+pub struct CreatureGlb {
+    pub bytes: Vec<u8>
+    pub summary: CreatureSummary
+}
+
+/// Blueprint to a verified `.glb`, with `Idle` and `Walk` when `include_clips` is set.
+pub fn build_creature_glb(bp: CreatureBlueprint, include_clips: bool, seed: u64 = 1, ticks: u64 = 120, travel: WalkTravel = .RootMotion)
+    -> CreatureGlb fails { AutoRigError } {
+    let c = sculpt_and_rig(bp)?
+    let gait = verify_multigait_compatibility(c)?
+    let clips = if include_clips { bake_multigait_clips(c, seed, ticks, travel)? } else { [] }
+    let bytes = export_rigged_glb(c, clips)?
+    let summary = CreatureSummary {
+        name: c.name.clone(), archetype: c.archetype, vertices: c.mesh.positions.len(), triangles: c.mesh.indices.len() / 3
+        joints: c.joints.len(), bytes: bytes.len(), aabb_min: [c.aabb_min.x, c.aabb_min.y, c.aabb_min.z]
+        aabb_max: [c.aabb_max.x, c.aabb_max.y, c.aabb_max.z], humanoid_roles: c.roles.clone()
+        clips: [clip.name.clone() for clip in clips], walk_speed_mps: gait.speed_mps
+    }
+    CreatureGlb { bytes: move bytes, summary: move summary }
+}
+
+/// `preset_name` is one of `CREATURE_PRESETS`.
+pub fn build_preset_creature_glb(preset_name: str, include_clips: bool, seed: u64 = 1, ticks: u64 = 120, travel: WalkTravel = .RootMotion)
+    -> CreatureGlb fails { AutoRigError } {
+    build_creature_glb(creature_preset(preset_name)?, include_clips, seed, ticks, travel)?
+}

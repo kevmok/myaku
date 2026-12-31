@@ -1,0 +1,351 @@
+// A skinned glTF 2.0 binary writer. It has no external tools and no clock: equal input gives equal
+// bytes. Validation comes first, so a rejected rig never leaves a partial file behind.
+namespace procgen
+
+priv const GLB_MAGIC: u32 = 0x46546c67
+priv const GLB_JSON_CHUNK: u32 = 0x4e4f534a
+priv const GLB_BIN_CHUNK: u32 = 0x004e4942
+priv const GLB_VERTEX_TARGET: u32 = 34962
+priv const GLB_INDEX_TARGET: u32 = 34963
+
+/// The first defect found. `index` is a vertex, joint, triangle corner, clip or channel.
+@derive(Copy, Eq, Show)
+pub enum GlbRigError {
+    EmptyGeometry
+    MismatchedLengths
+    InvalidPosition { index: u64 }
+    InvalidNormal { index: u64 }
+    InvalidUv { index: u64 }
+    InvalidWeights { index: u64 }
+    JointOutOfRange { index: u64 }
+    InvalidIndex { index: u64 }
+    InvalidMaterial
+    /// Joints need one root, at index 0, and parents that come before their children.
+    InvalidHierarchy { index: u64 }
+    InvalidJoint { index: u64 }
+    InvalidClip { index: u64 }
+    InvalidChannel { clip: u64, channel: u64 }
+    TooLarge
+}
+
+/// Bind-pose triangles in metres. All vertex columns have the same length.
+pub struct GlbRigMesh {
+    pub name: str = "Body"
+    pub positions: Vec<math.Vec3> = []
+    pub normals: Vec<math.Vec3> = []
+    /// glTF convention: V runs down the image.
+    pub uvs: Vec<math.Vec2> = []
+    pub joints: Vec<[u16; 4]> = []
+    pub weights: Vec<[f32; 4]> = []
+    pub indices: Vec<u32> = []
+}
+
+@derive(Copy, Eq)
+pub struct GlbRigMaterial {
+    pub base_color: [f32; 4] = [0.8, 0.8, 0.8, 1.0]
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 0.8
+}
+
+/// Joint i becomes glTF node i. The mesh node follows the last joint.
+pub struct GlbRig {
+    pub name: str = "Rig"
+    pub mesh: GlbRigMesh
+    pub joints: Vec<myaku_motion.JointDef>
+    pub material: GlbRigMaterial = GlbRigMaterial {}
+}
+
+priv fn glb_unit(length_sq: f32) -> bool { (length_sq - 1.0).abs() < 0.001 }
+
+priv fn check_glb_mesh(m: GlbRigMesh, joint_count: u64) fails { GlbRigError } {
+    let n = m.positions.len()
+    if n == 0 || m.indices.is_empty() { fail .EmptyGeometry }
+    if m.normals.len() != n || m.uvs.len() != n || m.joints.len() != n || m.weights.len() != n
+        || m.indices.len() % 3 != 0 { fail .MismatchedLengths }
+    // The importer bounds one accessor to 4M elements.
+    if n > 4194304 || m.indices.len() > 4194304 { fail .TooLarge }
+    for i in 0..n {
+        if !m.positions[i].is_finite() { fail .InvalidPosition { index: i } }
+        if !m.normals[i].is_finite() || !glb_unit(m.normals[i].length_sq()) { fail .InvalidNormal { index: i } }
+        if !m.uvs[i].x.is_finite() || !m.uvs[i].y.is_finite() { fail .InvalidUv { index: i } }
+        let sum: f32 = 0.0
+        for w in m.weights[i] {
+            if !w.is_finite() || w < 0.0 { fail .InvalidWeights { index: i } }
+            sum += w
+        }
+        if (sum - 1.0).abs() >= 0.00001 { fail .InvalidWeights { index: i } }
+        for j in m.joints[i] { if j.to_u64() >= joint_count { fail .JointOutOfRange { index: i } } }
+    }
+    for i in 0..m.indices.len() {
+        if m.indices[i].to_u64() >= n { fail .InvalidIndex { index: i } }
+    }
+}
+
+priv fn check_glb_joints(joints: [myaku_motion.JointDef]) fails { GlbRigError } {
+    if joints.is_empty() || joints.len() > myaku_motion.MAX_JOINTS { fail .InvalidHierarchy { index: joints.len() } }
+    for i in 0..joints.len() {
+        let j = joints[i]
+        let rooted = if i == 0 { j.parent == -1 } else { j.parent >= 0 && j.parent.to_u64() < i }
+        if !rooted { fail .InvalidHierarchy { index: i } }
+        if !j.translation.is_finite() || !j.rotation.is_finite() || !glb_unit(j.rotation.length_sq())
+            || !j.scale.is_finite() || !j.inverse_bind.is_finite() { fail .InvalidJoint { index: i } }
+        // The last row of an inverse bind matrix must be exactly 0, 0, 0, 1.
+        let m = j.inverse_bind
+        if m.x_axis.w != 0.0 || m.y_axis.w != 0.0 || m.z_axis.w != 0.0 || m.w_axis.w != 1.0 {
+            fail .InvalidJoint { index: i }
+        }
+    }
+}
+
+priv fn glb_channel_ok(ch: myaku_motion.ClipChannel, joint_count: u64) -> bool {
+    let cubic = ch.interpolation == .CubicSpline
+    let rows: u64 = if cubic { 3 } else { 1 }
+    if ch.joint_index >= joint_count || ch.times.is_empty() || (cubic && ch.times.len() < 2)
+        || ch.values.len() != ch.times.len() * rows { return false }
+    for i in 0..ch.times.len() {
+        if !ch.times[i].is_finite() || ch.times[i] < 0.0 || (i > 0 && ch.times[i] <= ch.times[i - 1]) { return false }
+    }
+    for i in 0..ch.values.len() {
+        let v = ch.values[i]
+        for x in v { if !x.is_finite() { return false } }
+        // Tangents of a spline are not rotations.
+        if ch.target == .Rotation && (!cubic || i % 3 == 1)
+            && !glb_unit(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]) { return false }
+    }
+    true
+}
+
+priv fn check_glb_clips(clips: [myaku_motion.AnimClip], joint_count: u64) fails { GlbRigError } {
+    for i in 0..clips.len() {
+        let clip = clips[i]
+        if clip.channels.is_empty() || !clip.ancestor_channels.is_empty() || !clip.morph_channels.is_empty() {
+            fail .InvalidClip { index: i }
+        }
+        for k in 0..clip.channels.len() {
+            let ch = clip.channels[k]
+            if !glb_channel_ok(ch, joint_count) { fail .InvalidChannel { clip: i, channel: k } }
+            for before in 0..k {
+                let other = clip.channels[before]
+                if other.joint_index == ch.joint_index && other.target == ch.target {
+                    fail .InvalidChannel { clip: i, channel: k }
+                }
+            }
+        }
+    }
+}
+
+/// Everything `write_rigged_glb` would refuse, without building the file.
+pub fn validate_glb_rig(rig: GlbRig, clips: [myaku_motion.AnimClip]) fails { GlbRigError } {
+    check_glb_joints(rig.joints)?
+    check_glb_mesh(rig.mesh, rig.joints.len())?
+    for c in rig.material.base_color { if !(c >= 0.0 && c <= 1.0) { fail .InvalidMaterial } }
+    if !(rig.material.metallic >= 0.0 && rig.material.metallic <= 1.0)
+        || !(rig.material.roughness >= 0.0 && rig.material.roughness <= 1.0) { fail .InvalidMaterial }
+    check_glb_clips(clips, rig.joints.len())?
+}
+
+/// The BIN chunk and the two JSON arrays that describe it. Each accessor owns one buffer view.
+priv struct GlbBuffer {
+    priv bin: std.bytes.Bytes
+    priv views: str = ""
+    priv accessors: str = ""
+    priv count: u64 = 0
+}
+
+priv fn glb_floats(values: [f32]) -> str {
+    let out = "["
+    for i in 0..values.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(values[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn GlbBuffer.f32(mut b: GlbBuffer, x: f32) { b.bin.push_u32_le(x.to_bits()) }
+
+priv fn GlbBuffer.vec3(mut b: GlbBuffer, v: math.Vec3) {
+    b.f32(v.x)
+    b.f32(v.y)
+    b.f32(v.z)
+}
+
+/// Close the accessor whose bytes began at `start`, and return its index. The next one starts on
+/// a four-byte boundary, which also leaves the finished chunk aligned.
+priv fn GlbBuffer.close(mut b: GlbBuffer, start: u64, component: u32, count: u64, shape: str,
+    target: Option<u32> = .None, bounds: str = "") -> u64 {
+    let id = b.count
+    if id > 0 {
+        b.views.push(",")
+        b.accessors.push(",")
+    }
+    b.views.push("{\"buffer\":0,\"byteOffset\":$start,\"byteLength\":${b.bin.len() - start}")
+    if target is .Some(t) { b.views.push(",\"target\":$t") }
+    b.views.push("}")
+    b.accessors.push("{\"bufferView\":$id,\"componentType\":$component,\"count\":$count,\"type\":\"$shape\"$bounds}")
+    while b.bin.len() % 4 != 0 { b.bin.push_byte(0) }
+    b.count += 1
+    id
+}
+
+priv fn GlbBuffer.geometry(mut b: GlbBuffer, m: GlbRigMesh) {
+    let n = m.positions.len()
+    let vertex: Option<u32> = .Some(GLB_VERTEX_TARGET)
+    let lo = m.positions[0]
+    let hi = lo
+    let at = b.bin.len()
+    for p in m.positions {
+        lo = lo.min(p)
+        hi = hi.max(p)
+        b.vec3(p)
+    }
+    let bounds = ",\"min\":${glb_floats([lo.x, lo.y, lo.z])},\"max\":${glb_floats([hi.x, hi.y, hi.z])}"
+    let _ = b.close(at, 5126, n, "VEC3", vertex, bounds)
+    at = b.bin.len()
+    for v in m.normals { b.vec3(v) }
+    let _ = b.close(at, 5126, n, "VEC3", vertex)
+    at = b.bin.len()
+    for uv in m.uvs {
+        b.f32(uv.x)
+        b.f32(uv.y)
+    }
+    let _ = b.close(at, 5126, n, "VEC2", vertex)
+    at = b.bin.len()
+    for row in m.joints { for j in row { b.bin.push_u16_le(j) } }
+    let _ = b.close(at, 5123, n, "VEC4", vertex)
+    at = b.bin.len()
+    for row in m.weights { for w in row { b.f32(w) } }
+    let _ = b.close(at, 5126, n, "VEC4", vertex)
+    at = b.bin.len()
+    // 65535 is the primitive restart value, so the last short index is 65534.
+    let short = n <= 65535
+    for i in m.indices { if short { b.bin.push_u16_le(i.to_u16()) } else { b.bin.push_u32_le(i) } }
+    let _ = b.close(at, if short { 5123 } else { 5125 }, m.indices.len(), "SCALAR", .Some(GLB_INDEX_TARGET))
+}
+
+priv fn GlbBuffer.vec4(mut b: GlbBuffer, v: math.Vec4) {
+    b.f32(v.x)
+    b.f32(v.y)
+    b.f32(v.z)
+    b.f32(v.w)
+}
+
+priv fn GlbBuffer.inverse_binds(mut b: GlbBuffer, joints: [myaku_motion.JointDef]) -> u64 {
+    let at = b.bin.len()
+    for j in joints {
+        b.vec4(j.inverse_bind.x_axis)
+        b.vec4(j.inverse_bind.y_axis)
+        b.vec4(j.inverse_bind.z_axis)
+        b.vec4(j.inverse_bind.w_axis)
+    }
+    b.close(at, 5126, joints.len(), "MAT4")
+}
+
+priv fn GlbBuffer.key_times(mut b: GlbBuffer, times: [f32]) -> u64 {
+    let at = b.bin.len()
+    for t in times { b.f32(t) }
+    let bounds = ",\"min\":${glb_floats([times[0]])},\"max\":${glb_floats([times[times.len() - 1]])}"
+    b.close(at, 5126, times.len(), "SCALAR", .None, bounds)
+}
+
+/// One glTF animation. Neighbouring channels with the same clock share an input accessor.
+priv fn GlbBuffer.animation(mut b: GlbBuffer, clip: myaku_motion.AnimClip) -> str {
+    let channels = ""
+    let samplers = ""
+    let clock: u64 = 0
+    for i in 0..clip.channels.len() {
+        let ch = clip.channels[i]
+        if i == 0 || clip.channels[i - 1].times != ch.times { clock = b.key_times(ch.times) }
+        let wide = ch.target == .Rotation
+        let at = b.bin.len()
+        for v in ch.values {
+            b.vec3(math.Vec3.new(v[0], v[1], v[2]))
+            if wide { b.f32(v[3]) }
+        }
+        let output = b.close(at, 5126, ch.values.len(), if wide { "VEC4" } else { "VEC3" })
+        let path = match ch.target {
+            .Translation => "translation"
+            .Rotation => "rotation"
+            .Scale => "scale"
+        }
+        let mode = match ch.interpolation {
+            .Step => "STEP"
+            .Linear => "LINEAR"
+            .CubicSpline => "CUBICSPLINE"
+        }
+        if i > 0 {
+            channels.push(",")
+            samplers.push(",")
+        }
+        channels.push("{\"sampler\":$i,\"target\":{\"node\":${ch.joint_index},\"path\":\"$path\"}}")
+        samplers.push("{\"input\":$clock,\"output\":$output,\"interpolation\":\"$mode\"}")
+    }
+    "{\"name\":${std.json.encode(clip.name)},\"channels\":[$channels],\"samplers\":[$samplers]}"
+}
+
+priv fn glb_nodes(rig: GlbRig) -> str {
+    let out = ""
+    for i in 0..rig.joints.len() {
+        let j = rig.joints[i]
+        let children = ""
+        for c in i + 1..rig.joints.len() {
+            if rig.joints[c].parent != i.to_i32() { continue }
+            if !children.is_empty() { children.push(",") }
+            children.push("$c")
+        }
+        let t = j.translation
+        let q = j.rotation
+        let s = j.scale
+        out.push("{\"name\":${std.json.encode(j.name)}")
+        if !children.is_empty() { out.push(",\"children\":[$children]") }
+        out.push(",\"translation\":${glb_floats([t.x, t.y, t.z])}")
+        out.push(",\"rotation\":${glb_floats([q.x, q.y, q.z, q.w])}")
+        out.push(",\"scale\":${glb_floats([s.x, s.y, s.z])}},")
+    }
+    out.push("{\"name\":${std.json.encode(rig.mesh.name)},\"mesh\":0,\"skin\":0}")
+    out
+}
+
+/// Encode a rig and its embedded clips as one `.glb`. Clips keep their key times, names and
+/// interpolation. Contact markers have no glTF form and are inferred again by a reader.
+pub fn write_rigged_glb(rig: GlbRig, clips: [myaku_motion.AnimClip]) -> Vec<u8> fails { GlbRigError } {
+    validate_glb_rig(rig, clips)?
+    let b = GlbBuffer { bin: std.bytes.Bytes.new() }
+    b.geometry(rig.mesh)
+    let binds = b.inverse_binds(rig.joints)
+    let animations = ""
+    for clip in clips {
+        if !animations.is_empty() { animations.push(",") }
+        animations.push(b.animation(clip))
+    }
+    let joint_ids = std.text.join(["$i" for i in 0..rig.joints.len()], ",")
+    let name = std.json.encode(rig.name)
+    let json = std.bytes.Bytes.new()
+    json.push_str("{\"asset\":{\"version\":\"2.0\",\"generator\":\"myaku procgen\"},\"scene\":0")
+    json.push_str(",\"scenes\":[{\"name\":$name,\"nodes\":[0,${rig.joints.len()}]}]")
+    json.push_str(",\"nodes\":[${glb_nodes(rig)}]")
+    json.push_str(",\"meshes\":[{\"name\":${std.json.encode(rig.mesh.name)},\"primitives\":[{\"attributes\":")
+    json.push_str("{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2,\"JOINTS_0\":3,\"WEIGHTS_0\":4}")
+    json.push_str(",\"indices\":5,\"material\":0,\"mode\":4}]}]")
+    let m = rig.material
+    json.push_str(",\"materials\":[{\"name\":$name,\"pbrMetallicRoughness\":{\"baseColorFactor\":${glb_floats(m.base_color)}")
+    json.push_str(",\"metallicFactor\":${std.json.encode(m.metallic)},\"roughnessFactor\":${std.json.encode(m.roughness)}}}]")
+    json.push_str(",\"skins\":[{\"name\":$name,\"inverseBindMatrices\":$binds,\"skeleton\":0,\"joints\":[$joint_ids]}]")
+    if !animations.is_empty() { json.push_str(",\"animations\":[$animations]") }
+    json.push_str(",\"accessors\":[${b.accessors}],\"bufferViews\":[${b.views}]")
+    json.push_str(",\"buffers\":[{\"byteLength\":${b.bin.len()}}]}")
+    while json.len() % 4 != 0 { json.push_byte(0x20) }
+    let total = 28 + json.len() + b.bin.len()
+    if total > std.u32.MAX.to_u64() { fail .TooLarge }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(GLB_MAGIC)
+    out.push_u32_le(2)
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le(json.len().to_u32())
+    out.push_u32_le(GLB_JSON_CHUNK)
+    out.push_bytes(json.view_of())
+    out.push_u32_le(b.bin.len().to_u32())
+    out.push_u32_le(GLB_BIN_CHUNK)
+    out.push_bytes(b.bin.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
