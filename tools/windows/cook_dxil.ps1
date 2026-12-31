@@ -10,7 +10,13 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $root = Split-Path (Split-Path $PSScriptRoot)
 $src = Join-Path $root 'shaders/src'
-if (!$DxcDir) { $DxcDir = Split-Path (Get-Command dxc.exe -CommandType Application).Source }
+if (!$DxcDir) {
+    $dxcCandidates = @(Get-Command dxc.exe -CommandType Application | ForEach-Object { Split-Path $_.Source })
+    $DxcDir = @($dxcCandidates | Where-Object {
+        (Test-Path -LiteralPath "$_\dxv.exe") -and (Test-Path -LiteralPath "$_\dxil.dll")
+    }) | Select-Object -First 1
+    if (!$DxcDir -and $dxcCandidates.Count -gt 0) { $DxcDir = $dxcCandidates[0] }
+}
 $dxc = (Get-Item -LiteralPath "$DxcDir\dxc.exe").FullName
 $dxv = (Get-Item -LiteralPath "$DxcDir\dxv.exe").FullName
 $null = Get-Item -LiteralPath "$DxcDir\dxil.dll"
