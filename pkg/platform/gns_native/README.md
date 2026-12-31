@@ -59,8 +59,12 @@ search paths. For example, on macOS, with the temporary workspace above and
 
 On Linux use a loader-visible `libGameNetworkingSockets.so`. On Windows
 use `GameNetworkingSockets.lib` and put the DLL and its dependencies on PATH.
-The linked test uses Valve's in-process socket pair to check all three send
-modes, receive metadata, release and disconnect. It requires no Steam login.
+The linked test uses both in-process and network loopback socket pairs to
+check all three send modes, receive metadata, release and disconnect. It
+requires no Steam login. Sends use the exact flags 0, 5 and 8. On receive,
+[Valve defines only the Reliable bit](https://github.com/ValveSoftware/GameNetworkingSockets/blob/v1.4.1/include/steam/steamnetworkingtypes.h#L890-L893).
+An in-process pair can echo 5 for UnreliableNoDelay while loopback returns
+0. Both paths report 0 for unreliable and 8 for reliable messages.
 
 ## Application use
 
