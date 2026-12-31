@@ -65,7 +65,11 @@ from the workspace root.
 
 Use `draw.import_skinned_glb_meshes` for GLB or `draw.import_skinned_gltf_meshes`
 for JSON and resolved resources. Upload the resulting geometry with
-`upload_skinned_mesh`. The static scene API retains bind geometry for tools.
+`upload_skinned_mesh`. Static scene and mesh imports retain bind geometry.
+If a primitive exceeds the GPU target limit, uses sparse or unsupported
+target streams, or lacks a target position stream, static imports skip
+the entire target set and report a warning. This preserves target order
+for supported primitives. Structural glTF validation still applies.
 
 - Triangle primitives use linear blend skinning with one `JOINTS_0` and
   `WEIGHTS_0` set, at most 128 joints, and up to eight targets per primitive.
@@ -73,7 +77,7 @@ for JSON and resolved resources. Upload the resulting geometry with
 - Each target requires dense `POSITION` and may include dense `NORMAL` and
   `TANGENT`. Each stream supplies one finite VEC3 delta per source vertex.
   Missing optional streams contribute zero. The tangent sign stays unchanged.
-  The draw importer rejects other target semantics and sparse target accessors.
+  The skinned importer rejects other target semantics and sparse target accessors.
   The underlying glTF reader still supports sparse accessors.
 - Each emitted corner inherits its source vertex's deltas and influences.
   Joint sorting permutes joint indices and inverse binds. The vertex shader
