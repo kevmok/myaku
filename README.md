@@ -29,6 +29,21 @@
 
 ---
 
+## Studio authoring in `v0.3.9`
+
+[Studio 01–05](docs/studio-authoring.md) lets you check the joints a motion needs, save a retargeted clip, compare takes, audit motion and reimport effects while preserving cue timing.
+
+```sh
+myaku retarget --source assets/models/character_walker.glb --target assets/models/hero_explorer.glb --clip Walk --save-clip walk.mrt
+myaku temporal --quality-audit --model assets/models/hero_explorer.glb --clip Walk --root-speed 1.3
+myaku temporal --quality-audit --model assets/models/hero_explorer.glb --all-clips --json
+myaku temporal --quality-audit --clip-file walk.mrt --model assets/models/hero_explorer.glb
+```
+
+Use `--root-speed MPS` for forward travel added by the game. Above the **0.85 m/s** inferred plant cutoff, the audit reports ambiguous ground motion with time ranges and peak speeds. Sustained slides beyond the drift limit fail. In Studio’s **Compare takes** panel, choose a workspace `.mrt` to play it alongside the selected model clip. Blood callers can use `studio.CompareTakeState.load_saved`.
+
+For protected VFX reimport, run `myaku vfx reimport --preview --project DIR --from GENERATED --protect RECIPE/LAYER`. Use the returned base revision and acceptance token in `myaku vfx reimport --commit --project DIR --from GENERATED --protect RECIPE/LAYER --expected-revision REV --accept TOKEN`.
+
 ## What shipped in `v0.3.5`
 
 `v0.3.5` delivers the **3-OS Core Runtime & Creator Capabilities** milestone on Blood `0.0.28` and pinned SDL `3.4.22`, keeping all seven `v0.3.3` starter kits bit-exact (`42/42` scenarios, `21/21` codecs) and verifying **4,425 / 4,425** native release tests alongside live Windows 11 x64 + RTX 3060 Ti hardware checks.

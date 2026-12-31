@@ -10,7 +10,7 @@
 | `v0.3.6` | **Three-Desktop Public Launch:** Signed Linux AppImage, Steam Deck depot & hardware verification, signed Windows distribution (OS UCRT unless Blood `0.0.28+` adds `/MT`), Universal notarized/stapled macOS `.app`/`.dmg`, and exact-byte promotion after ≥72 h soak (internal Waves 22–28). |
 | `v0.3.7` | **First-Class Web Target:** Pure v2 WASM build, headless browser replay parity, browser host & `.mpak` fetch, Web 2D fitted canvas & input, Web audio, offline HLSL→WGSL & Web 3D PBR/materials, OPFS/IndexedDB persistence, and host-independent `myaku export web` CLI (12 atomic internal steps). |
 | `v0.3.8` | **Authoritative Multiplayer & Optional Native GNS:** Two-seat `MemoryNet`, chunking/ack/Tear regression, multi-seat lobby & reconnect, secure dev UDP, optional direct Blood FFI GNS inside `pkg/platform/`, narrow 2P WAN + link-cut recovery, and `myaku net host/join` CLI (8 atomic internal steps). |
-| `v0.3.9` | **[AI-Assisted Studio Authoring](studio-authoring-plan.md) (provisional):** Rig diagnostics, persistent retargeted clips, Motion & Audio Workbenches, protected reimport, Baku/Ajian/Kimodo optional authoring integrations, secondary motion, and hybrid animation handoff (16 atomic internal steps). |
+| `v0.3.9` | [Studio authoring](studio-authoring.md) covers **Studio 01–05** with rig diagnostics, saved retargeted clips, take comparison, motion quality audits and protected VFX reimport. Studio 06–16 are deferred to future releases. |
 | `v0.4.0` | Reserved for the next major engine milestone once all four platforms and the core creator loop are battle-tested by real external games. Cooking, streaming, typography and ecosystem work remain demand-driven. |
 
 ## Shipped in `v0.3.3`
@@ -209,19 +209,24 @@ Existing browser snapshot exporters (`tools/export_web.sh` and `tools/export_web
 
 ---
 
-## `v0.3.9` — AI-Assisted Studio Authoring (provisional) · 16 Atomic Internal Steps
+## `v0.3.9` — Studio authoring · Studio 01–05
 
-**Creator trial after desktop launch.** Revise one dodge on a developer’s own character, keep the sword raised, then move only the dust cue. Replay identical inputs and ship the chosen take offline. Run this experiment independently of Web and multiplayer. Neither release queue depends on it.
-
-Use the [implementation plan](studio-authoring-plan.md) and [research and trial protocol](studio-authoring-research.md) before scheduling. Start with the first five outcomes. Promote later candidates only for measured creator needs. If one slips, slide it forward under the release policy above. Tool names identify optional workflows. No generator, worker or model ships in the player or default install.
+The [authoring guide](studio-authoring.md) covers the five workflows in this release. They work offline and keep the authoring tools out of the player.
 
 | Internal Step | One shippable outcome | Exit evidence |
 | --- | --- | --- |
 | **Studio 01** | Rig compatibility diagnostics | A missing index chain blocks a required skeletal point before baking. A run on the same rig remains valid. |
 | **Studio 02** | Persistent retargeted clips | Reload a saved bake offline with matching markers and bounded pose error. Reject an incompatible rig. |
-| **Studio 03** | Motion Workbench comparison | Scrub two takes at matched times on the same character and camera without changing the selected asset. |
+| **Studio 03** | Motion Workbench comparison | Scrub a model clip alongside another clip or a workspace `.mrt` at the same time and camera. |
 | **Studio 04** | Motion quality diagnostics | Locate planted drift, a jump and a missing gesture in separate failing fixtures. Pass the clean control. |
-| **Studio 05** | Protected reimport | Preserve a hand-edited cue offset across regeneration. A missing binding leaves the prior take intact. |
+| **Studio 05** | Protected reimport | Require the preview revision and acceptance token. Preserve a hand-edited cue offset across regeneration and refuse missing bindings. |
+
+### Deferred to future releases · Studio 06–16
+
+These candidates in the [implementation plan](studio-authoring-plan.md) have no release date. Use the [creator trial](studio-authoring-research.md) to decide which to schedule. No generator, worker or model ships in the player or default install.
+
+| Internal Step | Candidate | Exit evidence |
+| --- | --- | --- |
 | **Studio 06** | Optional local tool connections | Connect and remove a user-selected tool. Opening a project launches nothing. |
 | **Studio 07** | Baku rig round trip | Reimport a Blender edit with verified scale, facing and socket alignment. Reopen without Blender. |
 | **Studio 08** | Ajian Motion import | Convert an editable gesture recipe into a reviewable candidate. Reject a dropped required gesture. |
@@ -232,7 +237,7 @@ Use the [implementation plan](studio-authoring-plan.md) and [research and trial 
 | **Studio 13** | Kimodo motion generation | Review a constrained turn on the target rig and package the result on a machine without inference tools. |
 | **Studio 14** | Secondary motion authoring | Tune and replay a scarf through a sharp turn within declared intersection and frame budgets. |
 | **Studio 15** | Hybrid animation handoff | Match a moving 3D shot to sprite combat and back with stable facing, foot placement and one contact event. |
-| **Studio 16** | AI creator verification | Reproduce a requested action, one protected revision and offline delivery from an installed external project. Publish failures, timing and quality evidence, and cut **`v0.3.9`**. |
+| **Studio 16** | AI creator verification | Reproduce a requested action, one protected revision and offline delivery from an installed external project. Publish failures, timing and quality evidence. |
 
 ---
 

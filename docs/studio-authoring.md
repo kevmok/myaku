@@ -14,7 +14,7 @@ They ship in `myaku` and `myaku-studio` `v0.3.9`. None of them needs an AI model
 
 Every command here exits 0 on success, 1 when a check fails or a change is refused, and 2 on bad arguments. Add `--json` for one machine-readable report on stdout.
 
-The flags on this page refuse a path that contains `..` or goes through a symbolic link. Name the file directly. A `retarget` or `temporal` command without one of these flags reads its models as before.
+Name each file directly. Both `retarget` and `temporal` refuse parent segments (`..`), drive-relative paths such as `C:walk.mrt` and symbolic links in file or directory names. The same checks apply to paths in a structured selector and to saved clips passed via `--source` or `--load-clip`.
 
 ## Check a rig before you bake
 
@@ -41,7 +41,7 @@ Result: FAIL (0/2 checks passed)
 
 A pass means the joints exist and are connected. It does not mean the pose looks right. Look at a pointing hand before you accept it.
 
-For your own joint chains, or to pin a joint by its number, use the structured selector: `--clip '@{"check_rig":true,"chains":[{"action":"Grip","chain":["RightHand"]}],"target_bones":[{"bone":"RightHand","joint":6}]}'`. Flags add to what the selector says.
+For your own joint chains, or to pin a joint by its number, use the structured selector: `--clip '@{"check_rig":true,"chains":[{"action":"Grip","chain":["RightHand"]}],"target_bones":[{"bone":"RightHand","joint":6}]}'`. Flags add to what the selector says. Name each required action only once across both forms. A saved clip can only be reloaded against its target, so omit rig checks and save options when loading.
 
 ## Keep a retargeted clip
 
@@ -72,7 +72,7 @@ Clip paths must end in `.mrt` or `.mpak`.
 
 1. Open the model: `myaku studio --mode workbench --model assets/models/hero_explorer.glb`.
 2. Select a clip under **Clips**. This is the take you are working on.
-3. Under **Compare takes**, click another clip.
+3. Under **Compare takes**, click another clip or the path of a saved `.mrt` in the workspace. For example, select **Walk** and compare it with the `walk.mrt` saved above.
 
 The model keeps playing your clip. The second take is a magenta skeleton over it, on the same character and through the same camera.
 
@@ -85,34 +85,41 @@ Click another clip to change the second take, or **Stop comparing** to put it aw
 
 If you save the file while you compare, Studio finds both takes again by name and keeps the time. If the new file is broken, Studio reports it and leaves the model, the selection and the comparison as they were. If the new file no longer has one of the clips, the comparison ends with a message.
 
-Two limits:
+Studio scans the workspace for saved takes and skips hidden directories and links. A damaged take or one bound to another skeleton leaves the current comparison in place. Procedural gait has no takes, so switching to **Procedural** ends the comparison.
 
-- The panel compares clips from one file. To compare with a take from another file, use `studio.CompareTakeState.load` from Blood. It refuses a take made for another rig.
-- Procedural gait has no takes. Switching the gait to **Procedural** ends the comparison.
+In Blood, use `studio.CompareTakeState.load_saved` to load the bytes of a saved take against the selected model. Use `studio.CompareTakeState.load` to compare with a clip from another GLB.
 
 ## Find a sliding foot or a snapping joint
 
 ```sh
-myaku temporal --quality-audit --model assets/models/hero_explorer.glb
+myaku temporal --quality-audit --model assets/models/hero_explorer.glb --clip Idle
+myaku temporal --quality-audit --model assets/models/hero_explorer.glb --clip Walk --root-speed 1.3
+myaku temporal --quality-audit --model assets/models/hero_explorer.glb --all-clips --json
+myaku temporal --quality-audit --clip-file walk.mrt --model assets/models/hero_explorer.glb
 ```
 
 ```text
-0 findings over 61 ticks, 122 planted-foot samples
+0 findings over 61 ticks, 122 planted-foot samples, 0 ambiguous samples
   [PASS] [Structural] temporal.rig: hips=1, feet=10,13
   [PASS] [Observed] motion-quality.foot-slide: 122 planted samples stayed within 0.040 m
-  [PASS] [Observed] motion-quality.angular-jump: 854 joint orientations stayed within 51.000 rad/s
+  [PASS] [Observed] motion-quality.angular-jump: 854 joint orientations stayed within 51.000 rad/s and 0.850 rad per isolated step
 ```
 
-The audit plays the model's first skeletal clip once at 60 Hz. Each finding names the joint, the start and end time, the measured value and the limit.
+The example output is for **Idle**. On the shipped explorer, `--all-clips` with zero added speed reports ground slides in **Walk** and **Run** and exits 1. **Idle** and **Interact** have no findings. Adding 1.3 m/s to **Walk** still flags two low, fast foot movements. Review those windows for intended swing before editing the take.
+
+The audit plays one pass at 60 Hz, starting with the model’s first playable skeletal clip if you omit the selector. Use `--clip NAME` for one clip or `--all-clips` for every playable skeletal clip in model order. An unknown name fails. With `--all-clips --json`, the report contains a `clips` array and an overall `passed` flag. Any failed clip makes the command exit 1.
+
+Use `--clip-file PATH.mrt` with `--model TARGET.glb` to audit the saved poses and markers against the exact target skeleton. Choose only one of `--clip`, `--all-clips` and `--clip-file`.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
+| `--root-speed MPS` | `0` | Forward travel the game adds to an in-place walk or run, in metres per second. Leave it at zero if the clip already travels. |
 | `--foot-slide-limit M` | `0.04` | How far a planted foot may drift from where it landed, in metres |
-| `--angular-jump-limit RAD_S` | `51` | How fast a joint may turn, in radians a second. The default is 0.85 rad in one tick. |
+| `--angular-jump-limit RAD_S` | `51` | Maximum angular speed in radians per second. Isolated jumps also have a 0.85 rad step limit. Raising the speed limit raises the step limit to one 60 Hz tick of that speed. |
 
-Both limits must be 0.001 or more. To see a failure, add `--inject-slip`. It drags the character sideways and exits 1.
+Both limits must be at least 0.001. Angular speed must stay below π radians per tick (about 188.5 rad/s at 60 Hz). The audit also checks source keys for isolated jumps that sampling at 60 Hz can smooth over. Each finding gives the joint, start and end time, measurement, unit and limit. Add `--inject-slip` to test a sideways skate. JSON reports the added speed as `injected_slip_mps`.
 
-A glTF clip does not say when a foot is planted, so the command infers it from the motion. The report says `inferred`. Check a finding by eye before you change the clip.
+The GLB animation channels do not declare planted feet. The audit infers a plant near the rest ankle height at speeds up to **0.85 m/s**. Faster horizontal steps at ground height are ambiguous. The report gives `coverage.ambiguous_samples` and `ambiguous_intervals` with start and end times, drift and peak speed. Three or more consecutive fast steps that exceed the drift limit fail as a foot slide. Shorter or smaller ambiguous movements warn and prevent a foot-slide pass. Check the reported interval against the intended stride before changing the clip.
 
 Two checks need Blood code, because a clip does not say what it is meant to show. Pass them to `observe.MotionQualityAudit`:
 
@@ -135,13 +142,14 @@ Result: PASS (1/1 checks passed)
   recipes.dodge.layers.gravel.seconds: 0.25 -> 0.75
   recipes.dodge.layers.order: ["gravel","spark"] -> ["spark","gravel"]
   prefabs/vfx/recipes.json: a4d6dac7cf23 -> 2af735683dce
-Nothing was written. To accept this, repeat it with --commit --expected-revision c6d74fb8…
+base_revision=c6d74fb8… proposed_revision=43e528b9… acceptance_token=158e5687…
+Nothing was written. To accept this, repeat it with --commit --expected-revision c6d74fb8… --accept 158e5687…
 ```
 
-Then commit the revision you reviewed. Paste all 64 characters:
+Repeat the same project, candidate and protection flags. Replace `REV` with the preview’s `base_revision` and `TOKEN` with its `acceptance_token`. Copy all 64 characters of each value.
 
 ```sh
-myaku vfx reimport --commit --project my-game --from regenerated --protect dodge/gravel --expected-revision c6d74fb8…
+myaku vfx reimport --commit --project my-game --from regenerated --protect dodge/gravel --expected-revision REV --accept TOKEN
 ```
 
 `--from` names a directory with the new `recipes.json` and `looks.json`. If it has no `sets.json`, the project keeps its own. `--protect` takes `RECIPE/LAYER` for the delay, or `RECIPE/LAYER:offset` for the position. Repeat it for each cue.
@@ -150,7 +158,7 @@ What a reimport guarantees:
 
 - **Protected cues keep your value,** even when the generator reorders layers and recipes. They are found by ID and not by position.
 - **A missing cue stops everything.** If the new library has no such recipe or layer, nothing is written (`missing_binding`).
-- **You commit what you reviewed.** The revision is a SHA-256 over the exact bytes of the library. If anyone changed it since your preview, the commit is refused (`revision_conflict`).
+- **You commit what you reviewed.** The base revision identifies the project library. Changes to that library cause `revision_conflict`. The token binds the reviewed proposal and protected fields. A mismatch causes `acceptance_mismatch`. Preview again before committing.
 - **Other files keep their bytes.** Only the effect documents that differ are replaced. If one of them cannot be written, the others are rolled back.
 
 To go back:
