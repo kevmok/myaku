@@ -6,8 +6,18 @@ cbuffer HullUniform : register(b0, space1) {
     float4 viewport_inv;
 };
 float4 vs_main(float3 pos : TEXCOORD0, float3 normal : TEXCOORD1,
-               uint4 joints : TEXCOORD2, float4 weights : TEXCOORD3) : SV_Position {
+               uint4 joints : TEXCOORD2, float4 weights : TEXCOORD3
+#ifndef DQS
+               , uint vertex : SV_VertexID
+#endif
+               ) : SV_Position {
+#ifdef DQS
     float4x4 skin = skin_matrix(joints, weights, palette_base.x);
+#else
+    float3 tangent = 0;
+    uint base = morph_vertex(palette_base.x, vertex, pos, normal, tangent);
+    float4x4 skin = skin_matrix(joints, weights, base);
+#endif
     float4 clip = mul(mvp, mul(skin, float4(pos, 1)));
     float4 axis = mul(mvp, mul(skin, float4(normal, 0)));
     // Differentiate the perspective divide, then normalize in pixel space.

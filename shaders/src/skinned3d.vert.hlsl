@@ -5,6 +5,7 @@ struct Input {
     float3 normal : TEXCOORD1;
     float2 uv : TEXCOORD2;
     float4 tangent : TEXCOORD3;
+    uint vertex : SV_VertexID;
     uint4 joints : TEXCOORD4;
     float4 weights : TEXCOORD5;
 };
@@ -24,7 +25,8 @@ cbuffer Skinned3DVertUniform : register(b0, space1) {
 
 Varyings vs_main(Input v) {
     Varyings o;
-    float4x4 posed = mul(model, skin_matrix(v.joints, v.weights, palette_base.x));
+    uint base = morph_vertex(palette_base.x, v.vertex, v.pos, v.normal, v.tangent.xyz);
+    float4x4 posed = mul(model, skin_matrix(v.joints, v.weights, base));
     float4 world = mul(posed, float4(v.pos, 1.0));
     o.pos = mul(view_proj, world);
     o.world = world.xyz;

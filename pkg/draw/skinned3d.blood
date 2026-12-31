@@ -35,6 +35,16 @@ pub enum SkinError {
     AttributeCountMismatch
     JointOutOfRange
     InvalidWeights
+    TooManyMorphTargets
+    MissingMorphPosition
+    UnsupportedMorphSemantic
+    SparseMorphTarget
+    MorphCountMismatch
+    InvalidMorphWeight
+    InvalidMorphNode
+    InvalidMorphDelta
+    UnsupportedMorphSkin
+    MorphBufferTooLarge
 }
 
 /// Packs to the first 48 bytes of a `Vertex3D`, then uint4 joints and float4 weights.
@@ -49,6 +59,7 @@ pub struct SkinnedVertex3D {
 
 /// Geometry and bounds are in the bind pose.
 pub struct SkinnedMeshData3D {
+    pub morph_defaults: MorphDefaults3D = MorphDefaults3D {}
     pub morph_targets: Vec<MorphTarget3D> = []
     /// Global primitive index in the corresponding ImportedGltfScene.
     pub source_primitive: Option<u64> = .None
@@ -69,6 +80,7 @@ pub struct SkinnedMeshData3D {
 /// positions to posed model space (joint transform times inverse bind) and must cover every joint
 /// the mesh names, up to MAX_SKIN_JOINTS.
 pub struct SkinnedItem3D {
+    pub morph: MorphPose3D = MorphPose3D {}
     pub mesh_index: u64
     pub model: math.Mat4
     pub joint_matrices: Vec<math.Mat4>
@@ -92,6 +104,7 @@ pub fn SkinnedMeshData3D.bind(mesh: MeshData3D, joints: [[u32; 4]], weights: [[f
     -> SkinnedMeshData3D fails { SkinError } {
     let n = mesh.vertices.len()
     if joints.len() != n || weights.len() != n { fail .AttributeCountMismatch }
+    check_morph_targets(mesh.morph_targets, n)?
     let vertices = Vec.with_capacity<SkinnedVertex3D>(n)
     for i in 0..n {
         for j in joints[i] {
@@ -176,6 +189,7 @@ priv struct JointInfluence {
 }
 
 priv struct SkinnedMesh {
+    morph: MorphStream = MorphStream { defaults: MorphDefaults3D {}, count: 0 }
     mesh: UploadedMesh
     /// One more than the highest joint any vertex names, weighted or not, because the shader
     /// reads all four.
@@ -227,6 +241,7 @@ pub fn Renderer3D.upload_skinned_mesh(mut r: Renderer3D, mesh: SkinnedMeshData3D
     if r.skinned is .None { fail .PipelineCreationFailed }
     let center = checked_center(mesh.aabb_min, mesh.aabb_max)?
     check_mesh_size(mesh.vertices.len(), SKINNED_VERTEX_BYTES, mesh.indices)?
+    let morph = pack_morph(mesh) catch { _ => fail .BufferCreationFailed }
     let joint_count: u64 = 1
     let sums = InfluenceSums {}
     let bytes = Vec.with_capacity<u8>(mesh.vertices.len() * SKINNED_VERTEX_BYTES)
@@ -244,23 +259,30 @@ pub fn Renderer3D.upload_skinned_mesh(mut r: Renderer3D, mesh: SkinnedMeshData3D
     let buffers = upload_geometry(r.dev, bytes, mesh.pack_index_bytes())?
     let index = r.skinned_meshes.len()
     let uploaded = UploadedMesh { buffers, count: mesh.indices.len().to_u32(), center }
-    r.skinned_meshes.push(SkinnedMesh { mesh: uploaded, joint_count, influences: move influences })
+    r.skinned_meshes.push(SkinnedMesh { mesh: uploaded, joint_count, influences: move influences, morph: move morph })
     index
 }
 
-/// Validates the items, then writes their palettes end to end. `palette_bases[i]` is item i's
-/// first matrix.
+/// Each palette base addresses the first matrix or a tagged morph header.
 priv fn upload_palettes(mut r: Renderer3D, cmd: CmdHandle, items: [SkinnedItem3D]) needs { Gpu } fails { GpuError } {
     r.palette_bases.clear()
     r.palette_bytes.clear()
     if items.is_empty() { return }
     let .Some(palette) = r.palette else { fail .PipelineCreationFailed }
     for item in items {
+        if item.mesh_index >= r.skinned_meshes.len() { fail .BufferCreationFailed }
+        r.skinned_meshes[item.mesh_index].morph.first = .None
+    }
+    for item in items {
         let n = item.joint_matrices.len()
-        if item.mesh_index >= r.skinned_meshes.len() || n > MAX_SKIN_JOINTS
+        if n > MAX_SKIN_JOINTS
             || n < r.skinned_meshes[item.mesh_index].joint_count { fail .BufferCreationFailed }
-        r.palette_bases.push((r.palette_bytes.len() / JOINT_MATRIX_BYTES).to_u32())
+        let base = (r.palette_bytes.len() / JOINT_MATRIX_BYTES).to_u32()
         append_palette(mut r.palette_bytes, item.joint_matrices)
+        let stream = r.skinned_meshes[item.mesh_index].morph
+        let weights = resolve_morph(stream.defaults, stream.count, item.morph, .Lbs) catch { _ => fail .BufferCreationFailed }
+        let gpu_base = append_morph(mut r.palette_bytes, mut r.skinned_meshes[item.mesh_index].morph, base, weights)?
+        r.palette_bases.push(gpu_base)
     }
     let needed = r.palette_bytes.len() / JOINT_MATRIX_BYTES
     if needed > palette.capacity {
@@ -290,4 +312,186 @@ priv fn posed_center(item: SkinnedItem3D, influences: [JointInfluence]) -> math.
     let sum = math.Vec3.ZERO
     for f in influences { sum = sum.add(item.joint_matrices[f.joint].transform_point3(f.pivot).scale(f.share)) }
     item.model.transform_point3(sum)
+}
+
+/// Dense POSITION deltas with optional NORMAL/TANGENT, before four-lane LBS.
+/// The first two float4 columns of the palette header hold the eight weights.
+pub const MAX_GPU_MORPH_TARGETS: u64 = 8
+
+pub struct MorphNode3D {
+    pub node_index: u64
+    pub weights: Vec<f32>
+}
+
+pub struct MorphDefaults3D {
+    pub weights: Vec<f32> = []
+    pub nodes: Vec<MorphNode3D> = []
+}
+
+/// Zero active channels inherits authored weights. A sampled all-zero vector
+/// has a nonzero count and therefore overrides even a nonzero default.
+@derive(Copy)
+pub struct MorphPose3D {
+    pub node_index: Option<u64> = .None
+    pub count: u64 = 0
+    pub weights: [f32; 8] = [0.0; 8]
+}
+
+@budget(max_heap_allocs: 0)
+pub fn MorphPose3D.from_sample(clip: myaku_motion.AnimClip, sample: myaku_motion.MorphWeights, node: u64)
+    -> MorphPose3D fails { SkinError } {
+    let pose = MorphPose3D { node_index: .Some(node) }
+    pose.count = sample.copy_node(clip, node, mut pose.weights) catch { _ => fail .MorphCountMismatch }
+    pose
+}
+
+priv fn check_morph_targets(targets: [MorphTarget3D], n: u64) fails { SkinError } {
+    if targets.len > MAX_GPU_MORPH_TARGETS { fail .TooManyMorphTargets }
+    if n * targets.len > std.u32.MAX.to_u64() / JOINT_MATRIX_BYTES - 1 { fail .MorphBufferTooLarge }
+    for t in targets {
+        if t.positions.is_empty() { fail .MissingMorphPosition }
+        if t.positions.len() != n || (!t.normals.is_empty() && t.normals.len() != n)
+            || (!t.tangents.is_empty() && t.tangents.len() != n) { fail .MorphCountMismatch }
+        for v in t.positions { if !v.is_finite() { fail .InvalidMorphDelta } }
+        for v in t.normals { if !v.is_finite() { fail .InvalidMorphDelta } }
+        for v in t.tangents { if !v.is_finite() { fail .InvalidMorphDelta } }
+    }
+}
+
+priv fn check_default_weights(values: [f32], count: u64) fails { SkinError } {
+    if !values.is_empty() && values.len != count { fail .MorphCountMismatch }
+    for v in values { if !v.is_finite() { fail .InvalidMorphWeight } }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn resolve_morph(defaults: MorphDefaults3D, count: u64, pose: MorphPose3D, mode: SkinningMode)
+    -> [f32; 8] fails { SkinError } {
+    if count > MAX_GPU_MORPH_TARGETS { fail .TooManyMorphTargets }
+    if count > 0 && mode != .Lbs { fail .UnsupportedMorphSkin }
+    let result: [f32; 8] = [0.0; 8]
+    if pose.count != 0 {
+        if pose.count != count { fail .MorphCountMismatch }
+        result = pose.weights
+    } else {
+        for i in 0..defaults.weights.len() { result[i] = defaults.weights[i] }
+    }
+    if !defaults.nodes.is_empty() {
+        let index = if pose.node_index is .Some(id) {
+            let .Some(slot) = defaults.nodes.find_index({ node => node.node_index == id }) else { fail .InvalidMorphNode }
+            slot
+        } else {
+            if defaults.nodes.len() > 1 && pose.count == 0 {
+                for node in defaults.nodes { if !node.weights.is_empty() { fail .InvalidMorphNode } }
+            }
+            0
+        }
+        if pose.count == 0 {
+            let node = defaults.nodes[index]
+            for i in 0..node.weights.len() { result[i] = node.weights[i] }
+        }
+    }
+    for i in 0..count { if !result[i].is_finite() { fail .InvalidMorphWeight } }
+    result
+}
+
+pub fn SkinnedMeshData3D.morph_weights(mesh: SkinnedMeshData3D, pose: MorphPose3D, mode: SkinningMode = .Lbs)
+    -> [f32; 8] fails { SkinError } {
+    let n = mesh.morph_targets.len()
+    check_default_weights(mesh.morph_defaults.weights, n)?
+    for node in mesh.morph_defaults.nodes { check_default_weights(node.weights, n)? }
+    resolve_morph(mesh.morph_defaults, n, pose, mode)?
+}
+
+/// CPU reference in posed model space. Blend the matrix first, in shader
+/// lane order, and transform the morphed tangent axes just as the lit VS does.
+pub fn eval_skinned_morph_cpu(mesh: SkinnedMeshData3D, pose: MorphPose3D, joints: [math.Mat4])
+    -> Vec<Vertex3D> fails { SkinError } {
+    check_morph_targets(mesh.morph_targets, mesh.vertices.len())?
+    let weights = mesh.morph_weights(pose)?
+    let out = Vec.with_capacity<Vertex3D>(mesh.vertices.len())
+    for i in 0..mesh.vertices.len() {
+        let v = mesh.vertices[i]
+        let p = v.pos
+        let n = v.normal
+        let t = math.Vec3.new(v.tangent.x, v.tangent.y, v.tangent.z)
+        for j in 0..mesh.morph_targets.len() {
+            let target = mesh.morph_targets[j]
+            p = p.add(target.positions[i].scale(weights[j]))
+            if !target.normals.is_empty() { n = n.add(target.normals[i].scale(weights[j])) }
+            if !target.tangents.is_empty() { t = t.add(target.tangents[i].scale(weights[j])) }
+        }
+        let w = normalized_weights(v.weights)?
+        let skin: [f32; 16] = [0.0; 16]
+        for lane in 0..4 {
+            let id = v.joints[lane].to_u64()
+            if id >= joints.len || id >= MAX_SKIN_JOINTS { fail .JointOutOfRange }
+            let m = columns(joints[id])
+            for k in 0..16 { skin[k] += m[k] * w[lane] }
+        }
+        let x = math.Vec3.new(skin[0], skin[1], skin[2])
+        let y = math.Vec3.new(skin[4], skin[5], skin[6])
+        let z = math.Vec3.new(skin[8], skin[9], skin[10])
+        let q = x.scale(p.x).add(y.scale(p.y)).add(z.scale(p.z)).add(math.Vec3.new(skin[12], skin[13], skin[14]))
+        let tangent = x.scale(t.x).add(y.scale(t.y)).add(z.scale(t.z))
+        let b = n.cross(t)
+        let bitangent = x.scale(b.x).add(y.scale(b.y)).add(z.scale(b.z))
+        let normal = tangent.cross(bitangent).normalize_or_zero()
+        if normal.dot(x.scale(n.x).add(y.scale(n.y)).add(z.scale(n.z))) < 0.0 { normal = normal.scale(-1.0) }
+        let u = tangent.normalize_or_zero()
+        out.push(Vertex3D { px: q.x, py: q.y, pz: q.z, nx: normal.x, ny: normal.y, nz: normal.z,
+            u: v.uv.x, v: v.uv.y, tx: u.x, ty: u.y, tz: u.z, tw: v.tangent.w })
+    }
+    move out
+}
+
+priv struct MorphStream {
+    defaults: MorphDefaults3D
+    count: u64
+    bytes: Vec<u8> = []
+    reach: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
+    /// Cleared at the start of each palette build. Instances share their deltas.
+    first: Option<u32> = .None
+}
+
+priv fn pack_morph(mesh: SkinnedMeshData3D) -> MorphStream fails { SkinError } {
+    let n = mesh.morph_targets.len()
+    check_morph_targets(mesh.morph_targets, mesh.vertices.len())?
+    check_default_weights(mesh.morph_defaults.weights, n)?
+    for node in mesh.morph_defaults.nodes { check_default_weights(node.weights, n)? }
+    let stream = MorphStream { defaults: mesh.morph_defaults.clone(), count: n }
+    if n == 0 { return move stream }
+    stream.bytes = Vec.with_capacity<u8>(mesh.vertices.len() * n * JOINT_MATRIX_BYTES)
+    for i in 0..mesh.vertices.len() {
+        for j in 0..n {
+            let target = mesh.morph_targets[j]
+            let p = target.positions[i]
+            let normal = if target.normals.is_empty() { math.Vec3.ZERO } else { target.normals[i] }
+            let t = if target.tangents.is_empty() { math.Vec3.ZERO } else { target.tangents[i] }
+            stream.reach[j] = stream.reach[j].max(p).max(p.scale(-1.0))
+            push_floats(mut stream.bytes, [p.x,p.y,p.z,0.0, normal.x,normal.y,normal.z,0.0,
+                t.x,t.y,t.z,0.0, 0.0,0.0,0.0,0.0])
+        }
+    }
+    move stream
+}
+
+/// Every record is one 64-byte abi.Hlsl JointMatrix. Header columns 0-1
+/// hold weights, column 2 holds bit-preserved uint offsets and count.
+/// The tag is outside the range of valid matrix offsets in a u32-sized buffer.
+priv fn append_morph(mut bytes: Vec<u8>, mut stream: MorphStream, base: u32, weights: [f32; 8])
+    -> u32 fails { GpuError } {
+    if stream.count == 0 { return base }
+    let extra = if stream.first.is_none() { stream.bytes.len() } else { 0 }
+    if bytes.len() + extra + JOINT_MATRIX_BYTES > std.u32.MAX.to_u64() { fail .BufferCreationFailed }
+    if stream.first.is_none() {
+        stream.first = .Some((bytes.len() / JOINT_MATRIX_BYTES).to_u32())
+        bytes.push_bytes(stream.bytes)
+    }
+    let slot = (bytes.len() / JOINT_MATRIX_BYTES).to_u32()
+    push_floats(mut bytes, weights)
+    bytes.push_u32_le(base)
+    bytes.push_u32_le(stream.first ?? 0)
+    bytes.push_u32_le(stream.count.to_u32())
+    for _ in 0..5 { bytes.push_u32_le(0) }
+    0x80000000 | slot
 }
