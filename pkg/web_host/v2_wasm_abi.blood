@@ -1,0 +1,210 @@
+namespace web_host
+
+// JSON carries signed event values as decimal strings. Hashes cross the ABI
+// as i64 (BigInt), never as JS Numbers.
+@derive(Eq, Show, std.Json)
+pub struct Occurrence {
+    pub tick: u64
+    pub seq: u32
+    pub kind: str
+    pub subject: str
+    pub value: str
+}
+
+pub struct Replay<G> {
+    priv game: G
+    priv inputs: Vec<project.ProjectTickInput>
+    priv checkpoint: Option<project.ProjectCheckpoint> = .None
+    priv typed: project.TypedEvents
+    pub events: Vec<Occurrence> = []
+}
+
+/// Bind a fresh game created from tape.seed. Run expansion follows project.verify.
+pub fn Replay.new<G: project.ProjectGameV2>(move game: G, tape: project.ProjectTickInputTape) -> Replay<G> fails { project.Error } {
+    tape.validate()?
+    let meta = game.project_meta()
+    meta.validate()?
+    if meta.contract_version != project.PROJECT_CONTRACT_V2 || game.tick() != 0 || tape.total_ticks == 0 {
+        fail .Validation { detail: "expected fresh v2 game and nonempty tape" }
+    }
+    let inputs = Vec.with_capacity<project.ProjectTickInput>(tape.total_ticks)
+    for run in tape.runs {
+        inputs.push(run.input)
+        for offset in 1..run.ticks.to_u64() {
+            inputs.push(run.input.advance_held(run.input.tick + offset, run.input.sequence + offset.to_u32()))
+        }
+    }
+    Replay { game: move game, inputs: move inputs, typed: project.TypedEvents.new() }
+}
+
+pub fn Replay.step<G: project.ProjectGameV2>(mut r: Replay<G>) -> u64 fails { project.Error } {
+    let tick = r.game.tick()
+    if tick >= r.inputs.len() { fail .Validation { detail: "end of tape" } }
+    r.events.clear()
+    project.checked_step_typed(mut r.game, r.inputs[tick], mut r.typed)?
+    if !r.typed.is_empty() {
+        let named = project.materialize_game_events(r.game, r.typed)?
+        for event in named.items {
+            r.events.push(Occurrence {
+                tick: event.id.tick, seq: event.id.seq, kind: event.kind.clone()
+                subject: event.subject.clone(), value: "${event.value}"
+            })
+        }
+    }
+    r.game.state_hash()
+}
+
+pub fn Replay.save<G: project.ProjectGameV2>(mut r: Replay<G>) fails { project.Error } {
+    r.checkpoint = .Some(project.verify_captured_checkpoint(
+        r.game.tick(), r.game.state_hash(), r.game.project_meta().dimension, r.game.checkpoint()?
+    )?)
+}
+
+pub fn Replay.restore<G: project.ProjectGameV2>(mut r: Replay<G>, move fresh: G) fails { project.Error } {
+    let .Some(cp) = r.checkpoint else { fail .Validation { detail: "no saved checkpoint" } }
+    project.restore_game(mut fresh, cp)?
+    r.game = move fresh
+    r.events.clear()
+}
+
+// One opaque handle per session. A failed reload invalidates previous content.
+// blood_alloc/blood_free own scratch buffers for every slice crossing the ABI.
+priv struct Session {
+    pack: Option<assets.MpakArchive> = .None
+    replay: Option<Replay<ArcadeAim2D>> = .None
+    map_id: core.ActionMapId = core.ActionMapId {}
+    seed: u64 = 0
+    error: str = ""
+}
+
+@export("myaku_web_v2_create")
+pub fn create() -> u64 {
+    std.hot.box_new_shared(Session {})
+}
+
+@export("myaku_web_v2_destroy")
+pub fn destroy(handle: u64) {
+    let _ = std.hot.try_box_drop<Session>(handle)
+}
+
+@export("myaku_web_v2_load_mpak")
+pub fn load_mpak(handle: u64, bytes: [u8]) -> i32 {
+    std.hot.try_with_box_mut<Session, i32>(handle, { mut s =>
+        s.pack = .None
+        s.replay = .None
+        if bytes.len() > assets.MAX_MPAK_BYTES {
+            s.error = "mpak: budget exceeded"
+            return -1
+        }
+        let copy = Vec.with_capacity_u8(bytes.len())
+        copy.push_bytes(bytes)
+        let actions = assets.asset_id_from_path("actions.json")
+        let required = [
+            actions
+            assets.asset_id_from_path("assets/marker2d.png")
+            assets.asset_id_from_path("assets/hit_cue.wav")
+        ]
+        let pack = verify_pack(move copy, required) catch {
+            e => {
+                s.error = e.message()
+                return -1
+            }
+        }
+        // Bind the replay to the actual verified action map, including slot 31.
+        let map_id: Option<core.ActionMapId> = try {
+            let raw = pack.read_slice(actions)?
+            let map = core.ActionMap.parse(std.text.from_utf8_slice(raw)?)?
+            map.identity()?
+        }
+        let .Some(id) = map_id else {
+            s.error = "mpak: invalid actions.json"
+            return -1
+        }
+        s.map_id = id
+        s.pack = .Some(move pack)
+        s.error = ""
+        0
+    }) ?? -1
+}
+
+priv fn load_replay(mut s: Session, bytes: [u8]) fails { project.Error } {
+    if s.pack.is_none() { fail .Validation { detail: "missing verified mpak" } }
+    let json = std.text.from_utf8_slice(bytes) catch { _ => fail .ParseFailed { detail: "invalid tape UTF-8" } }
+    let tape = project.ProjectTickInputTape.parse_json(json)?
+    tape.validate_with_map_id(s.map_id)?
+    s.seed = tape.seed
+    s.replay = .Some(Replay.new(ArcadeAim2D.new(tape.seed), tape)?)
+}
+
+@export("myaku_web_v2_load_tape")
+pub fn load_tape(handle: u64, bytes: [u8]) -> i32 {
+    std.hot.try_with_box_mut<Session, i32>(handle, { mut s =>
+        s.replay = .None
+        load_replay(mut s, bytes) catch { e => {
+            s.error = "$e"
+            return -1
+        } }
+        s.error = ""
+        0
+    }) ?? -1
+}
+
+@derive(Copy)
+priv enum Operation { Step, Save, Restore }
+
+priv fn apply_operation(mut s: Session, op: Operation) -> u64 fails { project.Error } {
+    let .Some(r) = std.mem.take(mut s.replay) else { fail .Validation { detail: "no loaded tape" } }
+    let hash = match op {
+        .Step => r.step()?
+        .Save => { r.save()?; r.game.state_hash() }
+        .Restore => { r.restore(ArcadeAim2D.new(s.seed))?; r.game.state_hash() }
+    }
+    s.replay = .Some(move r)
+    hash
+}
+
+priv fn perform(handle: u64, op: Operation) -> u64 {
+    std.hot.try_with_box_mut<Session, u64>(handle, { mut s =>
+        s.error = ""
+        apply_operation(mut s, op) catch { e => {
+            s.error = "$e"
+            0
+        } }
+    }) ?? 0
+}
+
+@export("myaku_web_v2_step")
+pub fn step(handle: u64) -> u64 { perform(handle, .Step) }
+
+@export("myaku_web_v2_save")
+pub fn save(handle: u64) -> u64 { perform(handle, .Save) }
+
+@export("myaku_web_v2_restore")
+pub fn restore(handle: u64) -> u64 { perform(handle, .Restore) }
+
+// Return the required size without partial writes when scratch is too small.
+priv fn copy_text(text: str, mut out: [u8]) -> u32 {
+    if out.len() >= text.len() {
+        for i in 0..text.len() { out[i] = text.byte(i) }
+    }
+    text.len().to_u32()
+}
+
+@export("myaku_web_v2_last_error")
+pub fn last_error(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return copy_text("invalid session", mut out) }
+    let n = copy_text(s.error, mut out)
+    let _ = std.hot.try_box_put(handle, move s)
+    n
+}
+
+@export("myaku_web_v2_events")
+pub fn events(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<Session>(handle) else { return 0 }
+    let n = match s.replay {
+        .Some(r) => copy_text(std.json.encode(r.events), mut out)
+        .None => 0
+    }
+    let _ = std.hot.try_box_put(handle, move s)
+    n
+}
