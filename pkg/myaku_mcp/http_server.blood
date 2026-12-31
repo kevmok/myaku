@@ -161,6 +161,7 @@ priv fn is_json_request(req: http.Request) -> bool {
 }
 
 priv service HttpEvents {
+    fn live_tasks() -> bool { false }
     fn acquire(key: str) {}
     fn release(key: str) {}
     fn revoke(key: str) {}
@@ -179,8 +180,19 @@ priv layer DirectHttpEvents(config: ServerConfig): HttpEvents needs { codemode.E
 
 // A live HTTP thread has no engine services. The tick applies its own
 // session's policy at dispatch_op_with_policy, before any transaction.
-priv layer LiveHttpEvents(bridge: LiveMcpBridge): HttpEvents needs { std.sys.Clock } {
+priv layer LiveHttpEvents(bridge: LiveMcpBridge): HttpEvents needs { std.sys.Clock, std.sys.Random } {
+    fn live_tasks() -> bool { true }
     fn handle(mut session: mcp.Session, move event: mcp.Event, key: str) {
+        if event is .Request(request) {
+            handle_task_request(bridge, key, mut session, request)
+            return
+        }
+        if event is .CallTool(call) && call.name == "execute" && key != STATELESS_HTTP_OWNER
+            && call.meta.protocol_version is .Some(v) && v.era() is .Modern
+            && mcp.tasks.client_supports(call.meta.client_capabilities) {
+            start_live_task(bridge, key, mut session, call)
+            return
+        }
         provide { TickDispatch(bridge, key) } { dispatch_event(mut session, move event) }
     }
     fn acquire(key: str) {
@@ -203,8 +215,10 @@ priv layer LiveHttpEvents(bridge: LiveMcpBridge): HttpEvents needs { std.sys.Clo
 priv fn feed_http(mut session: mcp.Session, body: [u8], key: str = "") -> http.Response needs { HttpEvents } {
     if session.feed(body) is .Some(event) { HttpEvents.handle(mut session, move event, key) }
     let frames = session.take_outbound()
-    if frames.is_empty() { return http_empty(202) }
-    http_json(200, frames[0].bytes.to_str() ?? "")
+    let .Some(frame) = frames.try_remove(0) else { return http_empty(202) }
+    mcp.http.to_http_response(mcp.http.Response {
+        status: 200, headers: [], body: .Json { bytes: frame.bytes.into_vec() }
+    }).with_header("Cache-Control", "no-store")
 }
 
 priv fn is_modern_request(root: std.json.DocNode) -> bool {
@@ -228,12 +242,11 @@ priv fn start_session(state: HttpMcpState, body: [u8]) -> http.Response needs { 
         let .Some(method) = doc.root().get("method") else { return http_error(400, "bad_request") }
         if method.as_str() != .Some("initialize") { return http_error(400, "missing_session") }
     }
-    let session = create_session(state.server) catch { mcp.Error { .. } => return http_error(500, "session_config") }
+    let session = configured_session(state.server, HttpEvents.live_tasks() && !modern) catch { mcp.Error { .. } => return http_error(500, "session_config") }
     let response = feed_http(mut session, body, if modern { STATELESS_HTTP_OWNER } else { "" })
     if modern || !(session.phase() is .Initializing) { return response }
-    let bytes = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return http_error(500, "session_id") }
-    if bytes.len() != 16 { return http_error(500, "session_id") }
-    let id = std.enc.hex_str(bytes)
+    let id = mcp.http.mint_session_id() catch { std.os.Errno { .. } => return http_error(500, "session_id") }
+    if id.len() != 32 { return http_error(500, "session_id") }
     state.sessions.with_mutex { mut table =>
         if session_index(table.view_linear(), id).is_some() { return http_error(500, "session_id") }
         if table.len_linear() >= state.max_sessions && table.try_remove(0) is .Some(oldest) {
@@ -267,6 +280,7 @@ priv fn route_http(state: HttpMcpState, req: http.Request) -> http.Response need
         if delete { return http_error(400, "missing_session") }
         return start_session(state, req.body_bytes())
     }
+    if !mcp.http.is_valid_session_id(id) { return http_error(400, "invalid_session") }
     // A request keeps its own reference. DELETE and eviction can unlink a busy
     // session immediately, and finishing a request can never resurrect it.
     let found: Option<std.sync.Shared<std.sync.Mutex<mcp.Session>>> = state.sessions.with_mutex { mut table =>
@@ -310,9 +324,7 @@ pub fn handle_http_request_via_bridge(state: HttpMcpState, bridge: LiveMcpBridge
 }
 
 priv fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    b.add(.Post, "/mcp", 1)?
-    b.add(.Delete, "/mcp", 2)?
-    b.add(.Get, "/mcp", 3)?
+    mcp.http.register_routes(mut b, "/mcp", 1, 3, 2)?
 }
 
 pub layer HttpMcpApp(state: HttpMcpState): http.App needs { std.sys.Random, codemode.EngineBridge, ArtifactAccess } {
@@ -380,8 +392,9 @@ pub fn serve_http_on_listener(server: LoopbackHttp, signals: std.sys.SignalWatch
     }
 }
 
-// Each reply can wait on the tick or a compiled runner. Keep the socket
-// reactor free to accept a second client's discovery, heartbeat or edit.
+// mcp.http.Server owns its sessions and streams. Keep the worker routes so
+// DELETE and cancellation can revoke a live grant while a tick is blocked.
+// Myaku also rejects every Origin and accepts only the numeric IPv4 Host.
 priv layer LiveRequests(state: HttpMcpState, bridge: LiveMcpBridge): http.WorkerHandler needs { std.sys.Random, std.sys.Clock } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         .Reply(handle_http_request_via_bridge(state, bridge, req))

@@ -1,0 +1,244 @@
+namespace myaku_mcp
+
+test "Blood MCP pair negotiates three tools, calls, resources and cancellation in process" {
+    provide { WireEngine, WireArtifacts } {
+        let config = ServerConfig {}
+        let client = mcp.client.Client.new(mcp.client.Client.Config {
+            client: mcp.Implementation { name: "test", version: "1" }, mode: .Legacy
+        })?
+        let pair = mcp.testing.Pair.new(move client, create_session(config)?)
+        let _ = pair.client.start()?
+        let boot = pair.pump()
+        assert boot.server_events[0] is .Initialized && boot.client_events[0] is .Ready { era: .Handshake, .. }
+        let _ = pair.client.list_tools_page()?
+        let .Response { response: .Tools(page), .. } = pair.pump().client_events[0] else { fail NotFound {} }
+        assert [tool.name.clone() for tool in page.tools] == ["search", "describe", "execute"]
+
+        let args = mcp.JsonObject.parse(r#"{"code":"return 2+3"}"#)?
+        let call = pair.client.call_tool("execute", .Some(args.clone()))?
+        let list = pair.client.list_resources_page()?
+        let read = pair.client.read_resource(CATALOG_URI)?
+        for event in pair.pump_client_to_server() { handle_event(mut pair.server, event.clone(), config) }
+        let events = pair.pump_server_to_client()
+        assert events.len() == 3
+        assert events[0] is .Response { call: c, response: .CallTool(.Complete(r)) }
+            && c == call && !r.is_error && r.content[0] is .Text(s) && s.contains("\"value\":5")
+        assert events[1] is .Response { call: c, response: .Resources(p) } && c == list && p.resources.len() >= 2
+        assert events[2] is .Response { call: c, response: .ReadResource(r) }
+            && c == read && r.contents[0] is .Text { text, .. } && text.contains("myaku.sim.meta")
+
+        let pending = pair.client.call_tool("execute", .Some(args))?
+        let .CallTool(op) = pair.pump_client_to_server()[0] else { fail NotFound {} }
+        assert pair.client.cancel(pending)
+        assert pair.pump_client_to_server()[0] is .Cancelled
+        assert pair.server.reply_tool(op.id, mcp.Tool.Result.text("late")) is .Cancelled
+        assert pair.pump_server_to_client().is_empty()
+    }
+}
+
+priv fn pump_live_pair(mut pair: mcp.testing.Pair, bridge: LiveMcpBridge) -> mcp.client.Event
+    needs { std.sys.Clock, std.sys.Random } fails { NotFound } {
+    provide { LiveHttpEvents(bridge) } {
+        for event in pair.pump_client_to_server() { HttpEvents.handle(mut pair.server, event.clone(), "owner") }
+    }
+    pair.pump_server_to_client().get_cloned(0) ?? fail NotFound {}
+}
+
+test "Blood task client decodes a live task, polls its result and cancels a second call" {
+    provide { std.sys.Host, WireEngine, WireArtifacts } {
+        let bridge = LiveMcpBridge.new()
+        defer bridge.release()
+        let client = mcp.client.Client.new(mcp.client.Client.Config {
+            client: mcp.Implementation { name: "test", version: "1" }, mode: .Auto
+            capabilities: .Some(mcp.tasks.client_capability()?)
+        })?
+        let pair = mcp.testing.Pair.new(move client, configured_session(ServerConfig {}, true)?)
+        let _ = pair.client.start()?
+        assert pair.pump().client_events[0] is .Ready { era: .Modern, .. }
+        assert mcp.tasks.server_supports(pair.client.capabilities() ?? fail NotFound {})
+        for cancel in [false, true] {
+            let args = mcp.JsonObject.parse(r#"{"code":"return 6*7"}"#)?
+            let _ = pair.client.call_tool("execute", .Some(args))?
+            let .Response { response: .CallTool(outcome), .. } = pump_live_pair(mut pair, bridge)? else { fail NotFound {} }
+            let .Some(task) = mcp.tasks.decode_call_outcome(outcome)? else { fail NotFound {} }
+            assert task.status == .Working && task.ttl_ms == .Some(TASK_TTL_MS)
+            let _ = std.time.parse_rfc3339(task.created_at)?
+            let _ = mcp.tasks.get(mut pair.client, task.task_id)?
+            let .Response { response: .Raw(first), .. } = pump_live_pair(mut pair, bridge)? else { fail NotFound {} }
+            assert mcp.tasks.decode_get(first)?.status() == .Working
+            if cancel {
+                let _ = mcp.tasks.cancel(mut pair.client, task.task_id)?
+                let .Response { response: .Raw(ack), .. } = pump_live_pair(mut pair, bridge)? else { fail NotFound {} }
+                mcp.tasks.decode_cancel(ack)?
+                assert bridge.pending() == 0
+            } else {
+                assert bridge.drain_tick_boundary(1, ServerConfig {}) == 1
+            }
+            let _ = mcp.tasks.get(mut pair.client, task.task_id)?
+            let .Response { response: .Raw(last), .. } = pump_live_pair(mut pair, bridge)? else { fail NotFound {} }
+            let detail = mcp.tasks.decode_get(last)?
+            if cancel { assert detail.status() == .Cancelled }
+            else {
+                let .Completed(result) = detail.state else { fail NotFound {} }
+                let text = std.json.Cursor.new(result.as_bytes()).field("content")?.index(0)?.field("text")?.as_str()?
+                assert text.contains("\"value\":42")
+            }
+        }
+    }
+}
+
+priv fn task_frame(frame: str) -> str {
+    frame.replace(META_FIELDS, r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}}}"#)
+}
+
+priv fn task_execute(code: str) -> str {
+    task_frame(tool_frame("execute", codemode.obj([
+        ("code", text(code)), ("commit", .Bool(true)), ("dry_run", .Bool(false))
+    ]).to_json()))
+}
+
+priv fn task_control(method: str, id: str) -> str {
+    task_frame(wire_request(method, "\"taskId\":\"$id\""))
+}
+
+priv fn task_post(key: str, frame: str) -> str needs { http.Call }
+    fails { http.ClientError, http.InvalidHeader } {
+    expect_http(post_frame(frame, .Some(key.clone()))?, 200)?.text()?
+}
+
+priv fn task_id_of(reply: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(reply).field("result")?.field("taskId")?.as_str()?
+}
+
+test "live HTTP tasks require session ownership and the extension without widening host grants" {
+    provide { std.sys.Host, StubRenderPort(false), MemArtifactStore } {
+        let config = ServerConfig {}
+        let owner = EngineSession.new(config)
+        defer owner.close()
+        let session = owner.for_mcp(true)
+        defer session.close()
+        let live = LiveProjectHost.without_exec()
+        let state = HttpMcpState.new(HttpServerConfig { token_override: .Some(TEST_TOKEN) })?
+        defer state.release()
+        let bridge = LiveMcpBridge.new(1)
+        defer bridge.release()
+        provide { LiveHttpMcpApp(state, bridge), http.Call.Loopback, MyakuProjectEngineHost(session) } {
+            let discover = wire_request("server/discover")
+            assert !expect_http(post_frame(discover)?, 200)?.text()?.contains(mcp.tasks.EXTENSION_ID)
+            let a = expect_http(post_frame(init_frame())?, 200)?.header("Mcp-Session-Id") ?? fail NotFound {}
+            let b = expect_http(post_frame(init_frame())?, 200)?.header("Mcp-Session-Id") ?? fail NotFound {}
+            for key in [a.clone(), b.clone()] {
+                let _ = expect_http(post_frame(READY_FRAME, .Some(key.clone()))?, 202)?
+                assert task_post(key, discover)?.contains(mcp.tasks.EXTENSION_ID)
+            }
+            let execute = task_execute(ADD_SOURCE)
+            let id = task_id_of(task_post(a, execute)?)?
+            let get = task_control("tasks/get", id)
+            let cancel = task_control("tasks/cancel", id)
+            assert task_post(a, get)?.contains("working")
+            assert task_post(a, execute)?.contains("queue unavailable") && bridge.pending() == 1
+            for control in [get.clone(), cancel.clone()] {
+                assert task_post(b, control)?.contains("Task not found")
+                assert expect_http(post_frame(control)?, 200)?.text()?.contains("-32601")
+            }
+            assert task_post(a, wire_request("tasks/cancel", "\"taskId\":\"$id\""))?.contains("-32021")
+            for old in ["tasks/list", "tasks/result"] { assert task_post(a, task_control(old, id))?.contains("-32601") }
+            assert bridge.pending() == 1
+            assert live.drain_one(session, bridge, config, { => assert false }, { _ => assert false }) == 1
+            let result = task_post(a, get)?
+            assert result.contains("project_disabled") && result.contains("\"isError\":true")
+            assert task_post(a, cancel)?.contains("no longer cancellable")
+            assert task_post(b, get)?.contains("Task not found")
+            assert session.revision() == 0 && live.outstanding() == 0
+
+            let queued = task_id_of(task_post(a, execute)?)?
+            let notification = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}"#
+            let _ = expect_http(post_frame(notification, .Some(b.clone()))?, 202)?
+            assert bridge.pending() == 1
+            let _ = expect_http(post_frame(notification, .Some(a.clone()))?, 202)?
+            assert bridge.pending() == 0 && task_post(a, task_control("tasks/get", queued))?.contains("cancelled")
+            let _ = task_id_of(task_post(a, execute)?)?
+            let del = http.ClientRequest.delete(TEST_URL).with_bearer(TEST_TOKEN)?.with_header("Mcp-Session-Id", a)?
+            let _ = expect_http(del, 204)?
+            let _ = expect_http(post_frame(get, .Some(a))?, 404)?
+            assert bridge.pending() == 0 && (bridge.queue.with_mutex { q => q.tasks.is_empty() })
+        }
+    }
+}
+
+@timeout(ms: 60_000)
+test "[Causal] tasks/cancel revokes queued and compiling project applies before publication" {
+    provide { std.sys.Host, std.sys.Threads.Live, StubRenderPort(false), MemArtifactStore } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-task-cancel")?
+        defer dir.close_quiet()
+        let base = std.sys.Fs.resolve(dir.path())?
+        let fixture = blocked_fixture(base)?
+        let bin = fixture.toolchain.compiler_path ?? fail NotFound {}
+        std.sys.Fs.symlink(bin, std.path.join("$base/tool", if std.os.windows() { "blood.exe" } else { "blood" }))?
+        let root = fixture.project_root
+        let config = test_config(root, true)
+        let owner = EngineSession.new(config)
+        defer owner.close()
+        let session = owner.for_mcp(true)
+        defer session.close()
+        let bridge = LiveMcpBridge.new()
+        defer bridge.release()
+        let live = LiveProjectHost.open(bridge, fixture.host_target, "$base/staging")?
+        project_set_env_entry(mut live.host.env, "PATH", "$base/tool")
+        let state = HttpMcpState.new(HttpServerConfig { server: config.clone(), token_override: .Some(TEST_TOKEN) })?
+        defer state.release()
+        provide { LiveHttpMcpApp(state, bridge), http.Call.Loopback, MyakuProjectEngineHost(session) } {
+            let key = expect_http(post_frame(init_frame())?, 200)?.header("Mcp-Session-Id") ?? fail NotFound {}
+            let _ = expect_http(post_frame(READY_FRAME, .Some(key.clone()))?, 202)?
+            let execute = task_execute(ADD_SOURCE)
+            let first = task_id_of(task_post(key, execute)?)?
+            assert live.drain_one(session, bridge, config, { => assert false }, { _ => assert false }) == 1
+            let active = bridge.project_work_id(0) ?? fail NotFound {}
+            let child = wait_blocked_child(bridge, active)?
+            let second = task_id_of(task_post(key, execute.replace("\"id\":2", "\"id\":3"))?)?
+            assert live.drain_one(session, bridge, config, { => assert false }, { _ => assert false }) == 1
+            let queued = bridge.project_work_id(1) ?? fail NotFound {}
+            for task in [second, first] {
+                let get = task_control("tasks/get", task)
+                assert task_post(key, get)?.contains("working")
+                assert task_post(key, task_control("tasks/cancel", task))?.contains("complete")
+                assert task_post(key, get)?.contains("cancelled")
+            }
+            assert_rejected(bridge, queued, .Cancelled)?
+            assert_rejected(bridge, active, .Cancelled)?
+            assert_reaped(child)
+            let _ = live.drain_one(session, bridge, config, { => () }, { _ => () })
+            assert live.outstanding() == 0 && session.revision() == 0
+            assert !file_exists("$root/src/cancelled.blood") && !file_exists(pending_journal_file(root))
+            assert std.sys.Fs.read_text("$root/src/main.blood")? == "original"
+        }
+    }
+}
+
+test "task retention is bounded and expired requests never reach the tick" {
+    provide { std.sys.Random.Live, std.sys.MemFs, std.sys.Clock.Test, WireEngine, WireArtifacts } {
+        let state = HttpMcpState.new(HttpServerConfig { token_override: .Some(TEST_TOKEN) })?
+        defer state.release()
+        let bridge = LiveMcpBridge.new(1, 10)
+        defer bridge.release()
+        provide { LiveHttpMcpApp(state, bridge), http.Call.Loopback } {
+            let key = expect_http(post_frame(init_frame())?, 200)?.header("Mcp-Session-Id") ?? fail NotFound {}
+            let _ = expect_http(post_frame(READY_FRAME, .Some(key.clone()))?, 202)?
+            let execute = task_execute("return 1")
+            for _ in 0..MAX_LIVE_TASKS {
+                let id = task_id_of(task_post(key, execute)?)?
+                std.sys.Clock.Test.advance(std.time.millis(11))
+                assert bridge.drain_tick_boundary(1, ServerConfig {}) == 0
+                let result = task_post(key, task_control("tasks/get", id))?
+                assert result.contains("\"status\":\"failed\"") && result.contains("timed out")
+            }
+            assert task_post(key, execute)?.contains("queue unavailable") && bridge.pending() == 0
+            std.sys.Clock.Test.advance(std.time.millis(900_001))
+            let id = task_id_of(task_post(key, execute)?)?
+            assert bridge.pending() == 1
+            std.sys.Clock.Test.advance(std.time.millis(900_001))
+            assert task_post(key, task_control("tasks/get", id))?.contains("Task not found")
+            assert bridge.pending() == 0 && (bridge.queue.with_mutex { q => q.tasks.is_empty() && q.requests.is_empty() })
+        }
+    }
+}
