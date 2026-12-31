@@ -1,0 +1,481 @@
+// Lab-only observation of compiled projects. The child links the pure project
+// contract, never Studio or the shipping player. Its cwd contains copied inputs.
+namespace lab_app
+
+priv const EXTERNAL_TRACE_LIMIT: u64 = 64 * 1024 * 1024
+
+pub struct StudioExternalRunner {
+    pub session: studio.ExternalProjectSession
+    priv scratch: str
+    priv command: project_build.ToolRunRequest
+    priv sdk_dir: Option<str>
+    priv limit: Option<u64>
+}
+
+priv fn external_tool(cmd: project_build.ToolRunRequest, step: str) -> str
+    needs { std.sys.Process } fails { LabError } {
+    let out = project_build.run_tool_bounded(cmd) catch { e => fail build_err_lab(e) }
+    if out.timed_out { fail LabError { detail: "$step timed out" } }
+    if out.truncated { fail LabError { detail: "$step exceeded the output limit" } }
+    if !(out.status is .Code { code: 0 }) {
+        fail LabError { detail: "$step failed (${out.status})\n${out.stderr}\n${bounded_diag(out.stdout)}" }
+    }
+    out.stdout
+}
+
+// Resolve pins with the same precedence as play. For a checkout, export the
+// trusted engine's SDK as capture_project_frames does, never run a build tool
+// selected by the external project's package paths.
+priv fn external_sdk(root: str, host: LabHostSdkEnv, override_dir: Option<str>, compiler: str, scratch: str, env: [str])
+    -> (str, project_build.SdkManifest, project_build.ProjectToolchainPin)
+    needs { std.sys.Fs, std.sys.Process } fails { LabError, project_build.BuildError } {
+    let installed: Option<str> = .Some(own_program())
+    if has_toolchain_pin_entry(root)? {
+        let toolchain = resolve_lab_project_sdk(root, installed, host, [], override_dir)?
+        let .PinnedSdk { pin } = toolchain.source else { fail LabError { detail: "missing SDK pin" } }
+        let sdk = toolchain.manifest ?? fail LabError { detail: "missing pinned SDK" }
+        return (toolchain.sdk_dir, sdk, pin)
+    }
+    if override_dir.is_none() && host.myaku_sdk_dir.is_none() && find_myaku_checkout_root() is .Some(repo) {
+        let dir = std.path.join(scratch, "sdk")
+        let _ = external_tool(project_build.ToolRunRequest {
+            program: compiler.clone(), cwd: repo.clone(), env: env.to_vec()
+            args: ["--db", std.path.join(scratch, "sdk-db"), "run", "--frozen", "tools/build_sdk", "--", "--out", dir.clone()]
+        }, "checkout SDK")?
+        let sdk = project_build.read_sdk_manifest_nofollow(dir)?
+        let pin = project_build.pin_from_manifest(sdk)
+        return (dir, sdk, pin)
+    }
+    let sdk = resolve_lab_default_sdk(installed, host, override_dir)?
+    let pin = project_build.pin_from_manifest(sdk.manifest)
+    (sdk.sdk_dir, sdk.manifest, pin)
+}
+
+// Stage only data consumed by scenario selection and the legacy loader.
+// Discovery is structural and does not require a successful asset cook.
+priv fn external_inputs(root: str, cwd: str, legacy: bool) -> studio.ExternalProjectAssets
+    needs { std.sys.Fs } fails { LabError, project_build.BuildError, std.sys.IoError } {
+    let files: Vec<str> = []
+    let pending: Vec<str> = [""]
+    while !pending.is_empty() {
+        let dir = pending.pop() ?? break
+        let parent = std.path.join(root, dir)
+        for entry in std.sys.Fs.list(parent)? {
+            if entry.name.starts_with(".") { continue }
+            let rel = if dir.is_empty() { entry.name.clone() } else { "$dir/${entry.name}" }
+            if rel == "engine" || rel == "dev" || rel == "target" || rel == "dist" || rel == "build" { continue }
+            let path = std.path.join(root, rel)
+            let st = std.sys.Fs.lstat(path)?
+            if st.kind == .Dir { pending.push(rel); continue }
+            if st.kind != .File || !core.is_project_relative_path(rel) {
+                fail LabError { detail: "unsafe project input '$rel'" }
+            }
+            files.push(rel.clone())
+            if !legacy && rel != "actions.json" && !rel.starts_with("scenarios/") { continue }
+            if !rel.ends_with(".json") { continue }
+            if !dir.is_empty() { std.sys.Fs.make_dir_all(std.path.join(cwd, dir))? }
+            project_build.write_file_create_new(std.path.join(cwd, rel), project_build.read_regular_nofollow(path, MAX_PLAY_SOURCE_BYTES)?)?
+        }
+    }
+    studio.ExternalProjectAssets.discover(files)
+}
+
+priv fn external_observer(stage: str, move members: Vec<str>, version: str, vendored: bool,
+    contract: project_build.DetectedProjectContract)
+    needs { std.sys.Fs } fails { LabError, project_build.BuildError, std.sys.IoError } {
+    let package_path = std.path.join(stage, "project_pkg/package.blood")
+    let raw = project_build.read_text_nofollow(package_path)?
+    let pkg = project_build.parse_package_manifest(raw)?
+    let name = pkg.name
+    if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { fail LabError { detail: "invalid project package name" } }
+    for i in 0..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' {
+            fail LabError { detail: "invalid project package name" }
+        }
+    }
+    std.sys.Fs.write_atomic(package_path, project_build.strip_entry_manifest(raw)?)?
+    let caps = if pkg.has_explicit_caps { project_build.format_policy_caps(true, pkg.caps) } else { "[.Fs, .Stdio]" }
+    let dir = std.path.join(stage, "_studio")
+    std.sys.Fs.create_dir(dir)?
+    let manifest = r#"Package {
+    name: "studio_observer"
+    entry: "studio_observer.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "@GAME@", source: .Path { path: "../project_pkg" }, caps: @CAPS@ }
+        Dep { name: "core", source: .Path { path: "../pkg/core" }, caps: [] }
+        Dep { name: "project", source: .Path { path: "../pkg/project" }, caps: [] }
+        Dep { name: "project_cli", source: .Path { path: "../pkg/project_cli" }, caps: [.Fs, .Stdio] }
+    ]
+}
+"#.replace("@GAME@", name).replace("@CAPS@", caps)
+    if vendored { manifest = manifest.replace("../pkg/", "../project_pkg/engine/pkg/") }
+    let load = match contract {
+        .V1 { has_content_paths } => EXTERNAL_V1.replace("@PATHS@", if has_content_paths { "@GAME@.project_content_paths()" } else { "[]" })
+        _ => EXTERNAL_V2.clone()
+    }
+    let source = EXTERNAL_OBSERVER.replace("@LOAD@", load).replace("@GAME@", name)
+    project_build.write_file_create_new(std.path.join(dir, "package.blood"), manifest)?
+    project_build.write_file_create_new(std.path.join(dir, "main.blood"), source)?
+    members.push("project_pkg")
+    members.push("_studio")
+    members.sort()
+    std.sys.Fs.write_atomic(std.path.join(stage, "workspace.blood"), "Workspace { toolchain: ${std.json.encode(version)}, members: ${std.json.encode(members)} }\n")?
+}
+
+// Vendored starters own a complete workspace and lock. Their dependency
+// revisions must not be silently replaced by today's checkout SDK.
+priv fn external_vendored(root: str, stage: str, contract: project_build.DetectedProjectContract)
+    needs { std.sys.Fs } fails { LabError, project_build.BuildError, std.sys.IoError } {
+    let pkg = std.path.join(stage, "project_pkg")
+    let src = project_build.check_no_symlinks_to_dir(std.path.join(root, "src"))?
+    copy_runner_pkg_tree(src, std.path.join(pkg, "src"), true)?
+    let raw = project_build.read_text_nofollow(std.path.join(root, "package.blood"))?
+    project_build.write_file_create_new(std.path.join(pkg, "package.blood"), project_build.strip_test_deps_manifest(raw)?)?
+    let lock = project_build.read_regular_nofollow(std.path.join(root, "package.lock"), project_build.MAX_LOCK_BYTES)?
+    project_build.write_file_create_new(std.path.join(stage, "package.lock"), lock)?
+    let members: Vec<str> = []
+    let pending: Vec<str> = ["engine/pkg"]
+    if std.sys.Fs.exists(std.path.join(root, "_lock_anchor"))? { pending.push("_lock_anchor") }
+    while !pending.is_empty() {
+        let rel = pending.pop() ?? break
+        let dir = project_build.check_no_symlinks_to_dir(std.path.join(root, rel))?
+        if std.sys.Fs.exists(std.path.join(dir, "package.blood"))? {
+            copy_runner_pkg_tree(dir, std.path.join(pkg, rel), true)?
+            members.push("project_pkg/$rel")
+        }
+        for entry in std.sys.Fs.list(dir)? {
+            if entry.kind == .Dir && !entry.name.starts_with(".") { pending.push("$rel/${entry.name}") }
+        }
+    }
+    external_observer(stage, move members, read_repo_toolchain_version(root)?, true, contract)?
+}
+
+priv fn external_compile(root: str, contract: project_build.DetectedProjectContract, scratch: str,
+    host_env: [str], sdk_dir: Option<str>) -> project_build.ToolRunRequest
+    needs { std.sys.Fs, std.sys.Process } fails { LabError, project_build.BuildError, std.sys.IoError } {
+    let host = read_lab_host_sdk_env()
+    let target = project_build.detect_host_target()
+    let compiler = project_build.resolve_executable_path("blood", env_value(host_env, "PATH"), .None, target)?
+    let stage = std.path.join(scratch, "ws")
+    defer project_build.remove_tree_quiet(stage)
+    defer project_build.remove_tree_quiet(std.path.join(scratch, "db"))
+    defer project_build.remove_tree_quiet(std.path.join(scratch, "sdk"))
+    defer project_build.remove_tree_quiet(std.path.join(scratch, "sdk-db"))
+    let (env, sdl) = if !has_toolchain_pin_entry(root)? && std.sys.Fs.exists(std.path.join(root, "engine/pkg"))? {
+        external_vendored(root, stage, contract)?
+        project_build.build_clean_tool_env(host_env, project_build.CleanEnvPolicy { resolve_sdl: false })?
+    } else {
+        let (dir, sdk, pin) = external_sdk(root, host, sdk_dir, compiler, scratch, host_env)?
+        if sdk.host_target != target && !(sdk.host_target == "macos-universal" && target.starts_with("macos-")) {
+            fail LabError { detail: "SDK targets ${sdk.host_target}, expected $target" }
+        }
+        let packages = pin.optional_packages.clone()
+        packages.push("project")
+        packages.push("project_cli")
+        let ws = project_build.materialize_project_stage(sdk, dir, root, stage,
+            project_build.StageOptions { optional_packages: packages, allow_external_path_deps: false })?
+        let members = ws.staged_sdk_packages.clone()
+        for dep in ws.staged_external_deps { members.push(dep.clone()) }
+        if ws.used_lock_anchor { members.push("_lock_anchor") }
+        external_observer(stage, move members, ws.compiler_version, false, contract)?
+        let entries = strip_env_keys(host_env, ["LIBRARY_PATH", "LD_LIBRARY_PATH"])
+        if host.myaku_sdl3_cache is .Some(path) { entries.push("MYAKU_SDL3_CACHE=$path") }
+        let (env, sdl) = project_build.build_clean_tool_env(entries, project_build.CleanEnvPolicy {
+            host_target: target, installed_bin: .Some(own_program()), stage_parent: .Some(scratch.clone())
+            target_links: sdk.target_links.clone(), resolve_sdl: ws.staged_sdk_packages.contains("pkg/platform")
+        })?
+        let _ = project_build.verify_compiler_for_pin(compiler, .Some(env.clone()), pin, sdk, .Some(ws.stage_dir.clone()))?
+        (env, sdl)
+    }
+    let bin = std.path.join(scratch, if std.os.windows() { "observer.exe" } else { "observer" })
+    let cmd = project_build.ToolRunRequest {
+        program: compiler, cwd: stage.clone(), env, args: ["pkg", "fetch", "--offline"], timeout_ns: PLAY_BUILD_TIMEOUT_NS
+    }
+    let _ = external_tool(cmd, "project fetch")?
+    cmd.args = ["--db", std.path.join(scratch, "db"), "build", "--frozen", "_studio", "-o", bin.clone()]
+    let _ = external_tool(cmd, "project build")?
+    let runtime: Option<str> = if sdl is .Some(paths) { .Some(paths.runtime_dir.clone()) } else { .None }
+    project_build.ToolRunRequest {
+        cwd: std.path.join(scratch, "inputs"), env: project_build.apply_player_runtime_env(cmd.env, bin, runtime)
+        program: bin, timeout_ns: PLAY_RUN_TIMEOUT_NS, max_capture_bytes: EXTERNAL_TRACE_LIMIT, max_diag_bytes: EXTERNAL_TRACE_LIMIT
+    }
+}
+
+@derive(std.Json)
+priv struct ExternalHeader {
+    scenario: str
+    seed: u64
+    ticks: u64
+    dimension: str
+}
+
+@derive(std.Json)
+priv struct ExternalOccurrence {
+    tick: u64
+    seq: u32
+    kind: str
+    subject: str
+    value: i64
+}
+
+@derive(std.Json)
+priv struct ExternalRow {
+    tick: u64
+    state_hash: u64
+    events: Vec<ExternalOccurrence>
+    snapshot: Option<project.PresentSnapshot>
+}
+
+// PresentSnapshot exposes positions only. Velocity is a backwards difference
+// in metres/second, zero on first observation or after an absence.
+priv fn external_poses(snapshot: project.PresentSnapshot, previous: Map<str, [f32; 3]>, rate: u32)
+    -> Vec<studio.ExternalEntityPose> {
+    let poses: Vec<studio.ExternalEntityPose> = []
+    match snapshot {
+        .Dim2D { snapshot: frame } => for e in frame.entities {
+            poses.push(studio.ExternalEntityPose { id: e.id.clone(), pos: [e.x, e.y, 0.0] })
+        }
+        .Dim3D { snapshot: frame } => for e in frame.entities {
+            poses.push(studio.ExternalEntityPose { id: e.id.clone(), pos: [e.position.x, e.position.y, e.position.z] })
+        }
+    }
+    for pose in mut poses {
+        if previous.lookup(pose.id) is .Some(last) {
+            for axis in 0..3 { pose.vel[axis] = (pose.pos[axis] - last[axis]) * rate.to_f32() }
+        }
+    }
+    poses
+}
+
+priv fn external_sample(cmd: project_build.ToolRunRequest, move d: studio.ExternalProjectDescriptor, limit: Option<u64>)
+    -> studio.ExternalProjectSession needs { std.sys.Process } fails { LabError } {
+    let request = cmd.clone()
+    request.args.push(d.scenario.clone())
+    request.args.push("${limit ?? project.PROJECT_MAX_SCENARIO_TICKS}")
+    let lines = external_tool(request, "project observation")?.lines()
+    if lines.is_empty() { fail LabError { detail: "missing project trace" } }
+    let header = std.json.decode<ExternalHeader>(lines[0]) catch { e => fail LabError { detail: "invalid project trace header: $e" } }
+    if (!d.dimension.is_empty() && header.dimension != d.dimension) || (!d.scenario.is_empty() && d.scenario != header.scenario)
+        || header.ticks > project.PROJECT_MAX_SCENARIO_TICKS || header.ticks > (limit ?? project.PROJECT_MAX_SCENARIO_TICKS)
+        || lines.len() != header.ticks + 2 {
+        fail LabError { detail: "incomplete or mismatched project trace" }
+    }
+    d.dimension = header.dimension
+    d.scenario = header.scenario
+    d.seed = header.seed
+    let samples: Vec<studio.ExternalTickSample> = []
+    let previous: Map<str, [f32; 3]> = Map.new()
+    for tick in 0..=header.ticks {
+        let row = std.json.decode<ExternalRow>(lines[tick + 1]) catch { e => fail LabError { detail: "invalid project tick $tick: $e" } }
+        let sample = studio.ExternalTickSample { tick: row.tick, state_hash: row.state_hash }
+        for e in row.events {
+            sample.events.push(studio.ExternalEventSample {
+                occurrence_id: core.EventOccurrenceId { tick: e.tick, seq: e.seq }
+                kind: e.kind.clone(), summary: "${e.subject} value=${e.value}"
+            })
+        }
+        if row.snapshot is .Some(snap) {
+            if snap.tick() != tick || snap.state_hash() != row.state_hash || snap.dimension().slug() != d.dimension {
+                fail LabError { detail: "presentation disagrees with project at tick $tick" }
+            }
+            sample.entities = external_poses(snap, previous, d.tick_rate)
+        }
+        previous.clear()
+        for pose in sample.entities { previous.insert(pose.id.clone(), pose.pos) }
+        samples.push(move sample)
+    }
+    studio.ExternalProjectSession.new(move d, move samples) catch { e => fail LabError { detail: e.detail } }
+}
+
+/// The runner owns a private directory until close. A missing limit records
+/// the whole declared scenario, including its initial state.
+priv fn studio_external_open(target: str, max_tick: Option<u64> = .None,
+    scenario: Option<str> = .None, sdk_dir: Option<str> = .None)
+    -> StudioExternalRunner needs { std.sys.Fs, std.sys.Process } fails { LabError } {
+    let resolved = author.resolve_project_root(author.ProjectResolveRequest { target_path: target.clone() }) catch {
+        e => fail LabError { detail: "${e.code()}: ${e.detail()}" }
+    }
+    let game = resolved.manifest ?? fail LabError { detail: "missing game.json" }
+    if !resolved.entry_status.is_compiled_ready() { fail LabError { detail: "missing compiled project entry" } }
+    let contract = project_build.detect_project_contract(resolved.root_canon, game.dimension) catch { e => fail build_err_lab(e) }
+    StudioExternalRunner.open_and_sample(move resolved.root_canon, move resolved.rel_scene, move game, contract,
+        max_tick, scenario, sdk_dir)?
+}
+
+priv fn StudioExternalRunner.open_and_sample(move root: str, move scene: str, move game: core.GameManifest,
+    contract: project_build.DetectedProjectContract, max_tick: Option<u64>, scenario: Option<str>, sdk_dir: Option<str>)
+    -> StudioExternalRunner needs { std.sys.Fs, std.sys.Process } fails { LabError } {
+    let cooked = project_build.compute_cooked_data_identity(root) catch { e => fail build_err_lab(e) }
+    let env = play_raw_allowlist_env()
+    let scratch = make_private_temp_dir(root, "myaku-studio-external", mut env)?
+    errdefer project_build.remove_tree_quiet(scratch)
+    try {
+        let command = external_compile(root, contract, scratch, env, sdk_dir)?
+        std.sys.Fs.create_dir(command.cwd)?
+        let legacy = contract is .V1 { .. }
+        let assets = external_inputs(root, command.cwd, legacy)?
+        let digest = project_build.sha256_hex(project_build.read_regular_nofollow(command.program, 512 * 1024 * 1024)?)
+        let d = studio.ExternalProjectDescriptor {
+            root, name: game.name, dimension: game.dimension, entry_module: game.entry_module
+            contract_mode: if legacy { .Legacy } else { .OptionB }, tick_rate: game.tick_rate
+            scenario: scenario.clone() ?? "", seed: 0, assets, executable_digest: digest, cooked_data_digest: cooked.digest
+        }
+        command.args = [scene]
+        let session = external_sample(command, move d, max_tick)?
+        StudioExternalRunner { session, scratch, command, sdk_dir: sdk_dir.clone(), limit: max_tick }
+    } catch {
+        std.sys.IoError { path, kind } => fail LabError { detail: "$path: $kind" }
+        LabError { detail } => fail LabError { detail }
+        e => fail build_err_lab(e)
+    }
+}
+
+/// Replay the same compiled revision through the requested absolute tick.
+/// A failed child or divergent prefix leaves the previous recording intact.
+priv fn StudioExternalRunner.run_ticks(mut r: StudioExternalRunner, max_tick: u64)
+    needs { std.sys.Process } fails { LabError } {
+    let next = external_sample(r.command, r.session.descriptor.clone(), .Some(max_tick))?
+    let last = std.num.min(next.max_tick(), r.session.max_tick())
+    for tick in 0..=last {
+        if next.sample_at(tick) != r.session.sample_at(tick) {
+            fail LabError { detail: "[Observed] project replay diverged at tick $tick" }
+        }
+    }
+    next.restore_transport(r.session)
+    r.session = move next
+    r.limit = .Some(max_tick)
+}
+
+priv fn StudioExternalRunner.reload(mut r: StudioExternalRunner) needs { std.sys.Fs, std.sys.Process } fails { LabError } {
+    let next = studio_external_open(r.session.descriptor.root, r.limit,
+        .Some(r.session.descriptor.scenario.clone()), r.sdk_dir)?
+    next.session.restore_transport(r.session)
+    let old = std.mem.replace(mut r, move next)
+    studio_external_close(move old)
+}
+
+priv fn studio_external_close(move r: StudioExternalRunner) needs { std.sys.Fs } {
+    project_build.remove_tree_quiet(r.scratch)
+}
+
+/// Operations that require a child process, kept separate from in-memory
+/// transport controls so the host can run them outside its frame loop.
+@derive(Copy)
+priv enum ExternalProjectRequest {
+    RunTicks { max_tick: u64 }
+    Reload
+}
+
+priv fn studio_external_request(mut runner: StudioExternalRunner, request: ExternalProjectRequest)
+    -> studio.ExternalProjectSummary needs { std.sys.Fs, std.sys.Process } fails { LabError } {
+    match request {
+        .RunTicks { max_tick } => runner.run_ticks(max_tick)?
+        .Reload => runner.reload()?
+    }
+    runner.session.summary()
+}
+
+// Both adapters emit one JSON line per observation. Only the validated package
+// identifier and fixed adapter fragments become code. All paths and selections
+// are runtime arguments.
+priv const EXTERNAL_OBSERVER: str = r#"namespace studio_observer
+
+@derive(std.Json)
+priv struct Header { scenario: str, seed: u64, ticks: u64, dimension: str }
+
+@derive(std.Json)
+priv struct Occurrence { tick: u64, seq: u32, kind: str, subject: str, value: i64 }
+
+@derive(std.Json)
+priv struct Row {
+    tick: u64
+    state_hash: u64
+    events: Vec<Occurrence>
+    snapshot: Option<project.PresentSnapshot>
+}
+
+priv fn emit(tick: u64, state_hash: u64, events: project.ProjectEvents, move snapshot: Option<project.PresentSnapshot>)
+    needs { std.sys.Stdio } fails { project.Error } {
+    let items: Vec<Occurrence> = []
+    for e in events.items {
+        items.push(Occurrence { tick: e.id.tick, seq: e.id.seq, kind: e.kind.clone(), subject: e.subject.clone(), value: e.value })
+    }
+    project_cli.write_cli_output(std.json.encode(Row { tick, state_hash, events: items, snapshot }))?
+}
+
+priv fn run(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { project.Error } {
+    let limit = std.num.parse_u64(args[2]) ?? fail .Validation { detail: "invalid tick limit" }
+    let mode: project_cli.ProjectCliMode = if args[1].is_empty() { .RunDefault } else { .Scenario { name: args[1].clone() } }
+@LOAD@
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    run(std.os.args()) catch { e => { std.sys.Stdio.eprintln("$e"); return 1 } }
+    0
+}
+"#
+
+priv const EXTERNAL_V2: str = r#"    let meta = @GAME@.v2_meta()
+    let selected = project_cli.select_scenario_input(@GAME@.v2_scenarios(), mode, .None, true)?
+    let init = project.ProjectInit { seed: selected.seed(), scenario: selected.name(), revision: meta.revision }
+    let instance = project.SeededInstance.create(meta, init, @GAME@.v2_create)?
+    let game = project.SeededInstance.into_inner(move instance)
+    let ticks = std.num.min(limit, selected.duration())
+    project_cli.write_cli_output(std.json.encode(Header {
+        scenario: selected.name(), seed: selected.seed(), ticks, dimension: meta.dimension.slug()
+    }))?
+    emit(game.tick(), game.state_hash(), project.ProjectEvents { tick: 0 }, game.present_snapshot())?
+    let inputs: Vec<project.ProjectTickInput> = []
+    match move selected {
+        .Spec { spec } => {
+            let prior: u32 = 0
+            for run in spec.runs {
+                for _ in 0..run.ticks.to_u64() {
+                    let input = run.input.to_tick_input(inputs.len(), inputs.len().to_u32(), prior)
+                    prior = input.action_bits
+                    inputs.push(input)
+                }
+            }
+        }
+        .TickTape { tape, .. } => {
+            for run in tape.runs {
+                for offset in 0..run.ticks.to_u64() {
+                    inputs.push(if offset == 0 { run.input } else {
+                        run.input.advance_held(inputs.len(), (run.input.sequence.to_u64() + offset).to_u32())
+                    })
+                }
+            }
+        }
+    }
+    let scratch = project.TypedEvents.new()
+    for i in 0..ticks {
+        project.checked_step_typed(mut game, inputs[i], mut scratch)?
+        let named = project.materialize_game_events(game, scratch)?
+        emit(game.tick(), game.state_hash(), named, game.present_snapshot())?
+    }
+"#
+
+priv const EXTERNAL_V1: str = r#"    let paths: Vec<str> = @PATHS@
+    let content: Vec<str> = []
+    for path in paths {
+        if !core.is_project_relative_path(path) { fail .Validation { detail: "unsafe content path" } }
+        content.push(project_cli.read_cli_text(path)?)
+    }
+    let scene = project_cli.read_cli_text(args[0])?
+    let play = if std.sys.Fs.exists("scenarios/play.json") ?? false { project_cli.read_cli_text("scenarios/play.json")? } else { "" }
+    let game = @GAME@.load_project_game(scene, content, play) catch { e => fail .Validation { detail: "$e" } }
+    let spec = project_cli.select_scenario(game.scenarios(), mode)?
+    let ticks = std.num.min(limit, spec.duration())
+    project_cli.write_cli_output(std.json.encode(Header {
+        scenario: spec.name.clone(), seed: spec.seed, ticks, dimension: game.dimension().slug()
+    }))?
+    emit(game.tick(), game.state_hash(), project.ProjectEvents { tick: 0 }, .Some(game.present_snapshot()))?
+    for run in spec.runs {
+        for _ in 0..run.ticks.to_u64() {
+            if game.tick() == ticks { return }
+            let events = project.checked_step(mut game, run.input)?
+            emit(game.tick(), game.state_hash(), events, .Some(game.present_snapshot()))?
+        }
+    }
+"#
