@@ -125,6 +125,8 @@ For the [v0.3.3 showcases](playable-showcases.md) use the lab binary from this c
 | Check a seed range | `myaku pcg verify --seed 0 --count 1024` | Graph, navigation, physical traversal and replay. |
 | Test handheld menus | `myaku ui audit --steam-deck` | Focus, glyphs, scroll reveals, contrast and text size. |
 | Play two clients | `myaku net play --clients 2 --lag 120ms --trace link.json` | Use P for a partition and R to reconnect. |
+| Host a two-player match | `myaku net host --project my-game --scenario play --bind 0.0.0.0:7777` | Prints the token the guest needs. [How matches work](multiplayer.md). |
+| Join that match | `myaku net join 192.168.1.20:7777 --token HEX32 --project my-game --scenario play` | Both reports must say `MATCH`. Add `--lag 120ms --cut-at 96 --rebind-at 96` to simulate a bad link. |
 | Search for faults | `myaku qa fuzz --seed 42 --runs 24 --ticks 600 --minimize --out-dir qa` | A failing tape and its verified reduction are saved on a finding. |
 
 ### General commands

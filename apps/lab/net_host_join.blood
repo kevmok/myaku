@@ -18,21 +18,76 @@ priv const MATCH_GUEST_SEAT: core.SeatId = core.SeatId { raw: 1 }
 priv const MATCH_WORLD: str = "engine_two_seat_sandbox"
 priv const MATCH_CONNECTIVITY: str = "direct_udp_host_authoritative_input_gated"
 priv const MATCH_MAX_TICKS: u64 = 36_000
-/// A full 300-tick cut, its detection and the reconnect must fit in the grace
-/// window, which starts when the host notices the drop.
-priv const MATCH_MIN_GRACE: u64 = 420
-priv const MATCH_DEFAULT_GRACE: u64 = 480
-priv const MATCH_SILENCE: u64 = 60
-priv const MATCH_RETRY: u64 = 6
-/// Longer than every epoch-sync retry plus one round trip at 60 Hz.
-priv const MATCH_REDIAL: u64 = 120
 priv const MATCH_REDIAL_SYNCS: u32 = 10
-priv const MATCH_NOTICE: u64 = 12
-priv const MATCH_WINDOW: u64 = 128
-priv const MATCH_LEAD_SLACK: u64 = 16
+/// Every drop takes a full silence window, so no working host gets this far
+/// ahead of the epochs the guest has asked for.
+priv const MATCH_MAX_EPOCH_GAP: u64 = 2048
+/// A ping tick no clock reaches. The guest asks with it for the host's grace
+/// window, and the matching pong carries that window instead of a match tick.
+priv const MATCH_GRACE_ASK: u64 = std.u64.MAX
+priv const MATCH_PARTIALS: u64 = 48
+priv const MATCH_GOODBYES: u32 = 3
 
 @derive(Copy, Eq)
 pub enum MatchRole { Host, Join }
+
+/// Every deadline of one match, in ticks of that match's own rate. Each stands
+/// for a fixed span of real time, so 30, 60 and 240 Hz links behave alike.
+@derive(Copy, Eq)
+pub struct MatchTiming {
+    hz: u32
+    /// 1 s with nothing usable from the peer is a lost link. Also how long a
+    /// ping may stay unanswered before another one is measured.
+    silence: u64
+    /// 100 ms between repeats of anything that waits for an answer.
+    retry: u64
+    /// 2 s. Longer than every epoch-sync retry plus one round trip.
+    redial: u64
+    /// 5 s. The outage every grace window has to survive.
+    outage: u64
+    /// 7 s. An outage, its detection and the reconnect, counted from the moment
+    /// the host notices the drop.
+    min_grace: u64
+    /// 8 s.
+    default_grace: u64
+    /// 600 ms. The slowest round trip a match is paced for.
+    max_rtt: u64
+    /// Ticks of guest input the host can hold ahead of its own.
+    window: u64
+    slack: u64
+    max_lead: i32
+}
+
+priv fn match_ticks(hz: u32, ms: u64) -> u64 { (ms * hz.to_u64() + 999) / 1000 }
+
+pub fn MatchTiming.at(hz: u32) -> MatchTiming fails { LabError } {
+    if hz < core.MIN_TICK_RATE_HZ || hz > core.MAX_TICK_RATE_HZ {
+        fail LabError { detail: "a match runs at ${core.MIN_TICK_RATE_HZ} to ${core.MAX_TICK_RATE_HZ} Hz, but game.json sets tick_rate $hz" }
+    }
+    MatchTiming {
+        hz, silence: match_ticks(hz, 1000), retry: match_ticks(hz, 100), redial: match_ticks(hz, 2000)
+        outage: match_ticks(hz, 5000), min_grace: match_ticks(hz, 7000), default_grace: match_ticks(hz, 8000)
+        max_rtt: match_ticks(hz, 600), window: std.num.max(128, match_ticks(hz, 1250)), slack: match_ticks(hz, 266)
+        max_lead: std.num.max(12, match_ticks(hz, 200).to_i32())
+    }
+}
+
+/// Refuse options this rate cannot carry while nothing is open yet.
+pub fn MatchTiming.check(t: MatchTiming, o: MatchOptions) fails { LabError } {
+    let grace = o.grace ?? t.default_grace
+    if grace < t.min_grace || grace > myaku_net.MAX_LOBBY_WAIT_TICKS {
+        fail LabError {
+            detail: "--grace-ticks $grace does not work at ${t.hz} Hz. Use ${t.min_grace} to ${myaku_net.MAX_LOBBY_WAIT_TICKS}, so that a ${t.outage}-tick (5 s) outage fits"
+        }
+    }
+    let link = myaku_net.fault_profile(t.hz, o.lag_ms, o.jitter_ms, o.loss_ppm) catch { e => fail match_error(e) }
+    let trip = 2 * (link.latency_ticks.to_u64() + link.jitter_ticks.to_u64())
+    if trip + 2 * t.retry > t.silence {
+        fail LabError {
+            detail: "--lag ${o.lag_ms}ms with --jitter ${o.jitter_ms}ms makes round trips of up to $trip ticks at ${t.hz} Hz, and a link counts as lost after ${t.silence}. Lower one of them"
+        }
+    }
+}
 
 pub struct MatchOptions {
     role: MatchRole
@@ -45,13 +100,15 @@ pub struct MatchOptions {
     gns: bool = false
     reference: bool = false
     json: bool = false
-    grace: u64 = MATCH_DEFAULT_GRACE
+    /// Unset means MatchTiming.default_grace at the project's tick rate.
+    grace: Option<u64> = .None
     wait_seconds: u64 = 60
     lag_ms: u32 = 0
     jitter_ms: u32 = 0
     loss_ppm: u32 = 0
     cut_at: Option<u64> = .None
-    cut_ticks: u64 = 300
+    /// Unset means MatchTiming.outage at the project's tick rate.
+    cut_ticks: Option<u64> = .None
     rebind_at: Option<u64> = .None
 }
 
@@ -98,6 +155,18 @@ pub fn MatchDigest.seal(d: MatchDigest, epoch: myaku_net.ConnEpoch) -> myaku_net
 
 pub fn MatchDigest.sealed_by(d: MatchDigest, s: myaku_net.MatchSeal) -> bool { d.seal(s.epoch) == s }
 
+/// The host's answer to a guest seal it has checked. The hashes are mixed under
+/// their own label, so it can never be read as the seal the host opens with.
+pub fn MatchDigest.confirmation(d: MatchDigest, epoch: myaku_net.ConnEpoch) -> myaku_net.MatchSeal {
+    let label = core.fnv1a_str(core.FNV1A_OFFSET_BASIS, "myaku.net-match.confirmed")
+    myaku_net.MatchSeal {
+        epoch, server_tick: d.ticks, state_hash: core.fnv1a_u64(label, d.state)
+        event_hash: core.fnv1a_u64(label, d.events), input_hash: core.fnv1a_u64(label, d.inputs)
+    }
+}
+
+pub fn MatchDigest.confirmed_by(d: MatchDigest, s: myaku_net.MatchSeal) -> bool { d.confirmation(s.epoch) == s }
+
 pub struct MatchPlan {
     name: str
     version: str
@@ -106,6 +175,7 @@ pub struct MatchPlan {
     ticks: u64
     map: core.ActionMapId
     info: myaku_net.HandshakeInfo
+    time: MatchTiming
     inputs: Vec<[myaku_net.V2Input; 2]>
     /// State hash after each tick, computed without a network.
     hashes: Vec<u64>
@@ -130,12 +200,29 @@ priv fn match_text_hash(h: u64, text: str) -> u64 {
     core.fnv1a_str(core.fnv1a_u64(h, lf.len()), lf)
 }
 
+// `rel` always uses `/`. Join it one part at a time for the host's own paths.
+priv fn match_path(root: str, rel: str) -> str {
+    let flavor = std.path.host_flavor()
+    let at = root.clone()
+    for part in rel.split("/") { at = std.path.join_in(flavor, at, part) }
+    at
+}
+
+priv fn match_file(root: str, rel: str) -> str needs { std.sys.Fs } fails { LabError } {
+    play_refuse_links(root, rel)?
+    read_file(match_path(root, rel))?
+}
+
+// Checked before asking whether it exists, so a dangling link is refused too.
+priv fn match_has(root: str, rel: str) -> bool needs { std.sys.Fs } fails { LabError } {
+    play_refuse_links(root, rel)?
+    std.sys.Fs.exists(match_path(root, rel)) ?? false
+}
+
 priv fn match_scenario(root: str, asked: str) -> str needs { std.sys.Fs } fails { LabError } {
-    if !asked.is_empty() {
-        play_refuse_links(root, "scenarios/$asked.json")?
-        return asked.clone()
-    }
-    let entries = std.sys.Fs.list(std.path.join(root, "scenarios")) catch {
+    if !asked.is_empty() { return asked.clone() }
+    play_refuse_links(root, "scenarios")?
+    let entries = std.sys.Fs.list(match_path(root, "scenarios")) catch {
         _ => fail LabError { detail: "$root has no scenarios/ directory" }
     }
     let names = [e.name[..e.name.len() - 5].clone() for e in entries if e.name.ends_with(".json")]
@@ -144,6 +231,46 @@ priv fn match_scenario(root: str, asked: str) -> str needs { std.sys.Fs } fails 
         fail LabError { detail: "choose --scenario NAME (found: ${std.text.join(names, ", ")})" }
     }
     names[0].clone()
+}
+
+priv const MATCH_SCENARIO_FORMATS: str = "A match plays a project scenario (name, runs[].input), a v2 tick tape (schema_version 2), a kit recording (runs[].keys, expect) or a starter smoke check (scene, seed, steps, expect)"
+
+// `myaku new` writes kit recordings and smoke checks. Neither has controls of
+// its own that a v1 project scenario cannot hold, so both become one.
+priv fn parse_match_scenario(text: str, name: str, map: core.ActionMapId) -> project.SelectedScenario fails { LabError } {
+    let at = "scenarios/$name.json"
+    let json = std.json.Cursor.new(text)
+    let kind = if project.is_v2_tick_tape_json(text) { "v2 tick tape" }
+        else if (try json.field("name")).is_ok() { "project scenario" }
+        else if (try json.field("steps")).is_ok() { "starter smoke check" }
+        else if (try json.field("runs")).is_ok() { "kit recording" }
+        else { fail LabError { detail: "$at is not a scenario this command can read. $MATCH_SCENARIO_FORMATS" } }
+    let broken = LabError { detail: "$at looks like a $kind, but a field is missing, unknown or has the wrong type. $MATCH_SCENARIO_FORMATS" }
+    match kind {
+        "starter smoke check" => {
+            let smoke = std.json.decode<author.StarterScenario>(text) catch { _ => fail broken }
+            if smoke.steps == 0 || smoke.steps > MATCH_MAX_TICKS {
+                fail LabError { detail: "$at: steps must be 1 to $MATCH_MAX_TICKS" }
+            }
+            .Spec { spec: project.ProjectScenarioSpec {
+                name: name.clone(), seed: smoke.seed, runs: [project.ProjectInputRun { ticks: smoke.steps.to_u32() }]
+            } }
+        }
+        "kit recording" => {
+            let tape = std.json.decode<kits.Scenario>(text) catch { _ => fail broken }
+            let _ = tape.duration() catch { e => fail LabError { detail: "$at: ${e.detail}" } }
+            .Spec { spec: project.ProjectScenarioSpec { name: name.clone(), runs: [project.ProjectInputRun {
+                ticks: run.ticks, input: project.ProjectInput {
+                    x: run.keys.x, y: run.keys.y
+                    primary: run.keys.primary, interact: run.keys.interact, alternate: run.keys.alternate
+                }
+            } for run in tape.runs] } }
+        }
+        _ => project.parse_scenario_or_v2_tape(text, name, .Some(map)) catch {
+            project.Error.Validation { detail } => fail LabError { detail: "$at: $detail" }
+            _ => fail broken
+        }
+    }
 }
 
 priv fn scenario_inputs(sel: project.SelectedScenario) -> Vec<project.ProjectTickInput> {
@@ -172,21 +299,18 @@ priv fn load_match_plan(o: MatchOptions) -> MatchPlan needs { std.sys.Fs } fails
     }) catch { e => fail LabError { detail: "${e.code()}: ${e.detail()}" } }
     let .Some(game) = found.manifest else { fail LabError { detail: "${o.project} has no game.json" } }
     let root = found.root_canon.clone()
+    let time = MatchTiming.at(game.tick_rate)?
+    time.check(o)?
 
     let map = core.ActionMap.defaults()
-    let map_path = std.path.join(root, "actions.json")
-    if std.sys.Fs.exists(map_path) ?? false {
-        play_refuse_links(root, "actions.json")?
-        let text = read_file(map_path)?
+    if match_has(root, "actions.json")? {
+        let text = match_file(root, "actions.json")?
         map = core.ActionMap.parse(text) catch { e => fail LabError { detail: "actions.json: $e" } }
     }
     let map_id = map.identity() catch { e => fail LabError { detail: "actions.json: $e" } }
 
     let scenario = match_scenario(root, o.scenario)?
-    let text = read_file(std.path.join(root, "scenarios/$scenario.json"))?
-    let sel = project.parse_scenario_or_v2_tape(text, scenario, .Some(map_id)) catch {
-        e => fail LabError { detail: "scenarios/$scenario.json: $e" }
-    }
+    let sel = parse_match_scenario(match_file(root, "scenarios/$scenario.json")?, scenario, map_id)?
     let seed = o.seed ?? sel.seed()
     let ticks = o.ticks ?? sel.duration()
     if sel.duration() == 0 || sel.duration() > MATCH_MAX_TICKS || ticks == 0 || ticks > MATCH_MAX_TICKS {
@@ -224,16 +348,12 @@ priv fn load_match_plan(o: MatchOptions) -> MatchPlan needs { std.sys.Fs } fails
     }
     let (reference, hashes) = replay_match(map_id.digest, inputs) catch { e => fail match_error(e) }
 
-    let manifest_rel = if game.assets_manifest.is_empty() { "assets.manifest.json" } else { game.assets_manifest.clone() }
-    let manifest_path = std.path.join(root, manifest_rel)
+    let manifest = game.resolved_assets_manifest()
     let assets: u64 = 0
-    if std.sys.Fs.exists(manifest_path) ?? false {
-        play_refuse_links(root, manifest_rel)?
-        assets = match_text_hash(core.FNV1A_OFFSET_BASIS, read_file(manifest_path)?)
-    }
-    let scene = match_text_hash(core.FNV1A_OFFSET_BASIS, read_file(std.path.join(root, "game.json"))?)
+    if match_has(root, manifest)? { assets = match_text_hash(core.FNV1A_OFFSET_BASIS, match_file(root, manifest)?) }
+    let scene = match_text_hash(core.FNV1A_OFFSET_BASIS, match_file(root, "game.json")?)
     let info = myaku_net.HandshakeInfo {
-        build_tag: "myaku/${core.ENGINE_VERSION} net-match/1"
+        build_tag: "myaku/${core.ENGINE_VERSION} net-match/2"
         tick_rate_hz: game.tick_rate
         scene_hash: match_text_hash(scene, read_file(found.scene_abs)?)
         asset_manifest_hash: assets
@@ -243,7 +363,7 @@ priv fn load_match_plan(o: MatchOptions) -> MatchPlan needs { std.sys.Fs } fails
     }
     MatchPlan {
         name: game.name.clone(), version: game.version.clone(), scenario, seed, ticks, map: map_id
-        info, inputs, hashes, reference
+        info, time, inputs, hashes, reference
     }
 }
 
@@ -295,15 +415,32 @@ priv fn match_redial(mut net: platform.UdpNet, peer: myaku_net.PeerId) needs { s
     let _ = net.reconnect(peer) catch { e => fail match_error(e) }
 }
 
+// The host takes a packet from a new address only at or above the epoch it
+// expects next, two past the one it last asked us to send. Outages that only
+// the host noticed raise that without a redial here, so catch up in one go.
+priv fn guest_redial(mut net: platform.UdpNet) needs { std.sys.Net } fails { LabError } {
+    let (asked, have) = try {
+        (net.peer_send_epoch(MATCH_HOST)?.raw.to_u64(), net.peer_recv_epoch(MATCH_HOST)?.raw.to_u64())
+    } catch { e => fail match_error(e) }
+    let need = asked + 2
+    if need > have + MATCH_MAX_EPOCH_GAP { fail LabError { detail: "the host asked for connection epoch $asked, which no match reaches" } }
+    // One round always, because every redial has to demand a newer epoch.
+    loop (epoch: u64 = have) {
+        match_redial(mut net, MATCH_HOST)?
+        if epoch + 2 >= need { break }
+        continue(epoch + 2)
+    }
+}
+
 priv fn open_match_socket(
     local: myaku_net.PeerId, bind: std.sys.SocketAddr
     peer: myaku_net.PeerId, addr: std.sys.SocketAddr
-    token: platform.JoinToken, syncs: u32
+    token: platform.JoinToken, retry: u64, syncs: u32
 ) -> platform.UdpNet needs { std.sys.Net } fails { LabError } {
     let net = platform.UdpNet.bind(local, bind) catch { _ => fail LabError { detail: "cannot open UDP ${bind.text()}" } }
     let ready: Result<(), myaku_net.Error> = try {
         net.set_auth_policy(platform.UdpAuthPolicy {
-            allow_nat_rebind: local == MATCH_HOST, sync_retry_ticks: MATCH_RETRY, max_sync_retries: syncs
+            allow_nat_rebind: local == MATCH_HOST, sync_retry_ticks: retry, max_sync_retries: syncs
         })?
         net.register_authenticated_peer(peer, addr, token)?
     }
@@ -314,17 +451,31 @@ priv fn open_match_socket(
     net
 }
 
+/// A guest input and the connection it arrived on. The world only ever sees
+/// epoch 1, so equal inputs from two connections compare equal.
+@derive(Copy)
+priv struct GuestInput {
+    epoch: myaku_net.ConnEpoch
+    input: myaku_net.V2Input
+}
+
 pub struct MatchHost {
+    time: MatchTiming
+    grace: u64
+    /// The last tick on which the first guest may still arrive.
+    wait: u64
     session: myaku_net.V2Session
     lobby: myaku_net.LobbyState
     secret: u64
     link: Option<myaku_net.ConnEpoch> = .None
     acks: myaku_net.SnapshotWindow = myaku_net.SnapshotWindow { epoch: myaku_net.ConnEpoch { raw: 1 } }
+    /// When the guest last sent something this host could use.
     heard: u64 = 0
-    pending: [Option<myaku_net.V2Input>; 128] = [.None; 128]
+    pending: Vec<Option<GuestInput>>
     applied: Vec<[myaku_net.V2Input; 2]> = []
     live: MatchDigest = MatchDigest {}
     guest_seal: Option<myaku_net.MatchSeal> = .None
+    closed: bool = false
     refused: Option<myaku_net.RejectReason> = .None
     leave_at: Option<u64> = .None
     epochs: Vec<u32> = []
@@ -333,7 +484,7 @@ pub struct MatchHost {
     timeline: Vec<str> = []
 }
 
-pub fn MatchHost.new(p: MatchPlan, token: platform.JoinToken, grace: u64) -> MatchHost fails { LabError } {
+pub fn MatchHost.new(p: MatchPlan, token: platform.JoinToken, grace: u64, wait: u64) -> MatchHost fails { LabError } {
     try {
         let lobby = myaku_net.LobbyState.new(myaku_net.LobbyConfig {
             seat_count: 2, min_players: 2, grace_ticks: grace, countdown_ticks: 0, pre_match_drop: .Reserve
@@ -341,35 +492,43 @@ pub fn MatchHost.new(p: MatchPlan, token: platform.JoinToken, grace: u64) -> Mat
         let secret = seat_secret(token)
         let _ = lobby.join(MATCH_LOCAL, secret, 0, myaku_net.ConnEpoch { raw: 1 })?
         lobby.set_ready(MATCH_LOCAL, true)?
-        MatchHost { session: myaku_net.V2Session.open(p.seed, p.map.digest)?, lobby, secret }
+        MatchHost {
+            time: p.time, grace, wait, session: myaku_net.V2Session.open(p.seed, p.map.digest)?, lobby, secret
+            pending: Vec.filled<Option<GuestInput>>(p.time.window, .None)
+        }
     } catch { e => fail match_error(e) }
 }
 
 // One host tick. True once both players have sealed the match and the guest
-// has had time to hear the closing notice.
+// has either said goodbye or stayed away for the whole grace window.
 pub fn MatchHost.tick(mut h: MatchHost, mut net: platform.UdpNet, p: MatchPlan, now: u64) -> bool
     needs { std.sys.Net } fails { LabError } {
     match_poll(mut net, now)?
     h.lobby.tick_grace(now) catch { e => fail match_error(e) }
-    while true {
+    while !h.closed {
         let next = net.recv(MATCH_HOST) catch { e => fail match_error(e) }
         let .Some(d) = next else { break }
-        h.receive(mut net, p, d, now)?
+        // Only a packet this state can use proves the guest is there.
+        if h.receive(mut net, p, d, now)? { h.heard = now } else { h.unusable += 1 }
     }
-    let leaving = h.leave_at is .Some(at) && now >= at
     if h.refused is .Some(reason) {
-        if leaving { fail LabError { detail: match_refusal(reason) } }
-        if now % MATCH_RETRY == 0 { match_say(mut net, MATCH_GUEST, .HandshakeReject { reason })? }
+        if h.leave_at is .Some(at) && now >= at { fail LabError { detail: match_refusal(reason) } }
+        if now % h.time.retry == 0 { match_say(mut net, MATCH_GUEST, .HandshakeReject { reason })? }
         return false
     }
-    if h.link.is_some() && now - h.heard >= MATCH_SILENCE { h.drop_guest(mut net, now)? }
+    if h.epochs.is_empty() && now > h.wait {
+        fail LabError { detail: "nobody joined. ${net.dropped_auth()} packet(s) failed authentication" }
+    }
+    if h.link.is_some() && now - h.heard >= h.time.silence { h.drop_guest(mut net, now)? }
     h.note_lobby()?
-    if h.link is .Some(epoch) { h.serve(mut net, p, epoch, now)? }
-    leaving
+    if h.link is .Some(epoch) && !h.closed { h.serve(mut net, p, epoch, now)? }
+    h.closed
 }
 
 priv fn MatchHost.drop_guest(mut h: MatchHost, mut net: platform.UdpNet, now: u64) needs { std.sys.Net } fails { LabError } {
     h.link = .None
+    // The guest sends everything unapplied again on its next connection.
+    for i in 0..h.pending.len() { h.pending[i] = .None }
     h.lobby.disconnect(MATCH_GUEST, now) catch { e => fail match_error(e) }
     h.session.transition(MATCH_GUEST, false) catch { e => fail match_error(e) }
     match_redial(mut net, MATCH_GUEST)?
@@ -394,70 +553,82 @@ priv fn MatchHost.note_lobby(mut h: MatchHost) fails { LabError } {
         }
     }
     h.lobby.clear_events()
-    if expired { fail LabError { detail: "seat 1 did not return within the grace window" } }
+    if !expired { return }
+    if h.guest_seal.is_none() { fail LabError { detail: "seat 1 did not return within the grace window" } }
+    h.closed = true
 }
 
-priv fn MatchHost.receive(mut h: MatchHost, mut net: platform.UdpNet, p: MatchPlan, d: myaku_net.Datagram, now: u64)
+// True if the packet was valid for the state this host is in.
+priv fn MatchHost.receive(mut h: MatchHost, mut net: platform.UdpNet, p: MatchPlan, d: myaku_net.Datagram, now: u64) -> bool
     needs { std.sys.Net } fails { LabError } {
-    h.heard = now
-    if d.payload.len() < 3 || h.refused.is_some() {
-        h.unusable += 1
-        return
-    }
+    if d.payload.len() < 3 || h.refused.is_some() { return false }
     match d.payload[2] {
         1 | 10 | 11 => {
             let request = try myaku_net.WireReader.decode(d.payload)
-            let .Ok(.HandshakeReq { info }) = request else { h.unusable += 1; return }
+            let .Ok(.HandshakeReq { info }) = request else { return false }
             if myaku_net.validate_handshake(p.info, info) is .Some(reason) {
-                if h.lobby.seat(MATCH_GUEST_SEAT) != .Empty { h.unusable += 1; return }
+                if h.lobby.seat(MATCH_GUEST_SEAT) != .Empty { return false }
                 // The refusal can be lost, so repeat it before leaving.
                 h.refused = .Some(reason)
-                h.leave_at = .Some(now + MATCH_SILENCE)
+                h.leave_at = .Some(now + h.time.silence)
                 match_say(mut net, MATCH_GUEST, .HandshakeReject { reason })?
-                return
+                return true
             }
             h.admit(mut net, d.src_epoch, now)?
+            true
         }
         // Nothing else counts until the handshake for this exact epoch.
-        _ if h.link != .Some(d.src_epoch) => { h.unusable += 1 }
+        _ if h.link != .Some(d.src_epoch) => false
         7 => {
             let ping = try myaku_net.WireReader.decode(d.payload)
-            let .Ok(.Ping { tick }) = ping else { h.unusable += 1; return }
-            match_say(mut net, MATCH_GUEST, .Pong { tick, server_tick: h.live.ticks })?
+            let .Ok(.Ping { tick }) = ping else { return false }
+            let server_tick = if tick == MATCH_GRACE_ASK { h.grace } else { h.live.ticks }
+            match_say(mut net, MATCH_GUEST, .Pong { tick, server_tick })?
+            true
+        }
+        9 => {
+            let notice = try myaku_net.WireReader.decode(d.payload)
+            if h.guest_seal.is_none() || !(notice is .Ok(.DisconnectNotice { epoch }) && epoch == d.src_epoch) { return false }
+            h.closed = true
+            true
         }
         myaku_net.V2_INPUT_BATCH_TAG => h.buffer_inputs(p, d)?
         myaku_net.SNAPSHOT_ACK_TAG => {
             let ack = try myaku_net.SnapshotAck.decode(d.payload)
-            let .Ok(a) = ack else { h.unusable += 1; return }
-            if a.server_tick > h.live.ticks || (try h.acks.accept(a)).is_err() { h.unusable += 1 }
+            let .Ok(a) = ack else { return false }
+            a.server_tick <= h.live.ticks && (try h.acks.accept(a)).is_ok()
         }
         myaku_net.MATCH_SEAL_TAG => {
             let seal = try myaku_net.MatchSeal.decode(d.payload)
-            let .Ok(s) = seal else { h.unusable += 1; return }
-            if s.epoch != d.src_epoch || h.live.ticks < p.ticks { h.unusable += 1; return }
+            let .Ok(s) = seal else { return false }
+            if s.epoch != d.src_epoch || h.live.ticks < p.ticks { return false }
             if !h.live.sealed_by(s) { fail LabError { detail: "the guest sealed a different match at tick ${s.server_tick}" } }
             h.guest_seal = .Some(s)
+            h.confirm(mut net, s.epoch)?
+            true
         }
-        _ => { h.unusable += 1 }
+        _ => false
     }
 }
 
-priv fn MatchHost.buffer_inputs(mut h: MatchHost, p: MatchPlan, d: myaku_net.Datagram) fails { LabError } {
+// All or nothing: one input outside the match spoils its whole batch.
+priv fn MatchHost.buffer_inputs(mut h: MatchHost, p: MatchPlan, d: myaku_net.Datagram) -> bool fails { LabError } {
     let batch = try myaku_net.decode_v2_inputs(d.payload)
-    let .Ok(inputs) = batch else { h.unusable += 1; return }
+    let .Ok(inputs) = batch else { return false }
     for v in inputs {
-        if v.epoch != d.src_epoch || v.seat != MATCH_GUEST_SEAT || v.seq.to_u64() != v.tick + 1 || v.tick >= p.ticks {
-            h.unusable += 1
-            continue
-        }
-        if v.tick < h.live.ticks || v.tick - h.live.ticks >= MATCH_WINDOW { continue }
-        let slot = v.tick % MATCH_WINDOW
-        let canon = myaku_net.V2Input { epoch: myaku_net.ConnEpoch { raw: 1 }, ..v }
-        if h.pending[slot] is .Some(old) && old != canon {
+        // The tick is the peer's word. Bound it before doing arithmetic on it.
+        if v.tick >= p.ticks || v.seq.to_u64() != v.tick + 1 || v.epoch != d.src_epoch || v.seat != MATCH_GUEST_SEAT { return false }
+    }
+    for v in inputs {
+        if v.tick < h.live.ticks || v.tick - h.live.ticks >= h.time.window { continue }
+        let slot = v.tick % h.time.window
+        let input = myaku_net.V2Input { epoch: myaku_net.ConnEpoch { raw: 1 }, ..v }
+        if h.pending[slot] is .Some(old) && old.epoch == v.epoch && old.input != input {
             fail LabError { detail: "seat 1 sent two different inputs for tick ${v.tick}" }
         }
-        h.pending[slot] = .Some(canon)
+        h.pending[slot] = .Some(GuestInput { epoch: v.epoch, input })
     }
+    true
 }
 
 priv fn MatchHost.admit(mut h: MatchHost, mut net: platform.UdpNet, epoch: myaku_net.ConnEpoch, now: u64)
@@ -491,17 +662,23 @@ priv fn MatchHost.admit(mut h: MatchHost, mut net: platform.UdpNet, epoch: myaku
     match_say(mut net, MATCH_GUEST, .HandshakeAck { seat: MATCH_GUEST_SEAT, epoch, server_tick: h.live.ticks })?
 }
 
+// Seat 1's input for this tick, if it came over the connection that is up now.
+priv fn MatchHost.take_input(mut h: MatchHost, tick: u64, epoch: myaku_net.ConnEpoch) -> Option<myaku_net.V2Input> {
+    let slot = tick % h.time.window
+    let .Some(g) = h.pending[slot] else { return .None }
+    h.pending[slot] = .None
+    if g.epoch == epoch { .Some(g.input) } else { .None }
+}
+
 priv fn MatchHost.serve(mut h: MatchHost, mut net: platform.UdpNet, p: MatchPlan, epoch: myaku_net.ConnEpoch, now: u64)
     needs { std.sys.Net } fails { LabError } {
     let t = h.live.ticks
     if t < p.ticks {
-        let slot = t % MATCH_WINDOW
-        let .Some(remote) = h.pending[slot] else {
+        let .Some(remote) = h.take_input(t, epoch) else {
             h.stalled += 1
-            if now % MATCH_RETRY == 0 { h.broadcast(mut net, epoch)? }
+            if now % h.time.retry == 0 { h.broadcast(mut net, epoch)? }
             return
         }
-        h.pending[slot] = .None
         let pair = [p.inputs[t][0], remote]
         let out = try {
             let (_, a) = h.session.acknowledgements(core.SeatId { raw: 0 })?
@@ -516,14 +693,22 @@ priv fn MatchHost.serve(mut h: MatchHost, mut net: platform.UdpNet, p: MatchPlan
         h.broadcast(mut net, epoch)?
         return
     }
+    if now % h.time.retry != 0 { return }
     if h.guest_seal.is_some() {
-        if h.leave_at.is_none() { h.leave_at = .Some(now + MATCH_NOTICE) }
-        match_say(mut net, MATCH_GUEST, .DisconnectNotice { epoch })?
-    } else if now % MATCH_RETRY == 0 {
-        h.broadcast(mut net, epoch)?
-        let seal = h.live.seal(epoch).encode() catch { e => fail match_error(e) }
-        match_send(mut net, MATCH_GUEST, seal)?
+        h.confirm(mut net, epoch)?
+        return
     }
+    h.broadcast(mut net, epoch)?
+    let seal = h.live.seal(epoch).encode() catch { e => fail match_error(e) }
+    match_send(mut net, MATCH_GUEST, seal)?
+}
+
+// Sent only after checking the guest's seal. The guest reports a match on
+// nothing less, so it cannot pass a match this host goes on to fail.
+priv fn MatchHost.confirm(mut h: MatchHost, mut net: platform.UdpNet, epoch: myaku_net.ConnEpoch)
+    needs { std.sys.Net } fails { LabError } {
+    let bytes = h.live.confirmation(epoch).encode() catch { e => fail match_error(e) }
+    match_send(mut net, MATCH_GUEST, bytes)?
 }
 
 priv fn MatchHost.broadcast(mut h: MatchHost, mut net: platform.UdpNet, epoch: myaku_net.ConnEpoch)
@@ -538,8 +723,18 @@ priv fn MatchHost.broadcast(mut h: MatchHost, mut net: platform.UdpNet, epoch: m
     for frame in frames { match_send(mut net, MATCH_GUEST, frame)? }
 }
 
+/// One snapshot being put back together.
+priv struct PartialSnapshot {
+    tick: u64
+    chunks: myaku_net.ChunkReassembly
+}
+
 pub struct MatchGuest {
+    time: MatchTiming
+    /// How long to keep dialing. Grows to the host's window once that is known.
     grace: u64
+    host_grace: Option<u64> = .None
+    /// The last tick on which the first usable answer may still arrive.
     wait: u64
     /// Counts links, not transport epochs, so an outage only this side noticed
     /// also restarts the round-trip average and keeps the lead it had reached.
@@ -547,13 +742,18 @@ pub struct MatchGuest {
     clock: myaku_net.InputClock = myaku_net.InputClock.new()
     link: Option<myaku_net.ConnEpoch> = .None
     links: u32 = 0
+    /// When the host last sent something this guest could use.
     heard: u64 = 0
     produced: u64 = 0
     acked: u64 = 0
     hold: u64 = 0
     burst: bool = false
-    chunks: myaku_net.ChunkReassembly = myaku_net.ChunkReassembly.new(myaku_net.ConnEpoch { raw: 1 })
+    /// Unfinished snapshots, oldest first. Jitter can interleave the chunks of
+    /// more ticks than one ChunkReassembly has room for, so each gets its own.
+    partials: Vec<PartialSnapshot> = []
     seen: u64 = 0
+    /// Which ticks up to `seen` were checked, bit 0 being `seen` itself.
+    checked: myaku_net.SnapshotWindow = myaku_net.SnapshotWindow { epoch: myaku_net.ConnEpoch { raw: 1 } }
     verified: u64 = 0
     ping: Option<(u64, u64)> = .None
     host_seal: Option<myaku_net.MatchSeal> = .None
@@ -564,56 +764,57 @@ pub struct MatchGuest {
     timeline: Vec<str> = []
 }
 
-pub fn MatchGuest.new(grace: u64, wait: u64) -> MatchGuest fails { LabError } {
-    let lead = myaku_net.AdaptiveLeadController.new(myaku_net.ConnEpoch { raw: 1 }, myaku_net.LeadBounds {}) catch {
-        e => fail match_error(e)
-    }
-    MatchGuest { grace, wait, lead }
+pub fn MatchGuest.new(time: MatchTiming, grace: u64, wait: u64) -> MatchGuest fails { LabError } {
+    let bounds = myaku_net.LeadBounds { max_ticks: time.max_lead }
+    let lead = myaku_net.AdaptiveLeadController.new(myaku_net.ConnEpoch { raw: 1 }, bounds) catch { e => fail match_error(e) }
+    MatchGuest { time, grace, wait, lead }
 }
 
-// One guest tick. True once the host has closed a match both sides sealed.
+// One guest tick. True once the host has confirmed this guest's seal.
 pub fn MatchGuest.tick(mut g: MatchGuest, mut net: platform.UdpNet, p: MatchPlan, now: u64) -> bool
     needs { std.sys.Net } fails { LabError } {
     match_poll(mut net, now)?
     while !g.finished {
         let next = net.recv(MATCH_GUEST) catch { e => fail match_error(e) }
         let .Some(d) = next else { break }
-        g.receive(mut net, p, d, now)?
+        // Only a packet this state can use proves the host is there.
+        if g.receive(mut net, p, d, now)? { g.heard = now } else { g.unusable += 1 }
     }
     if g.finished { return true }
     if g.link is .Some(epoch) {
         // A new outbound epoch means the host dropped us and wants a handshake.
         let wanted = net.peer_send_epoch(MATCH_HOST) catch { e => fail match_error(e) }
-        if wanted != epoch || now - g.heard >= MATCH_SILENCE {
+        if wanted != epoch || now - g.heard >= g.time.silence {
             g.link = .None
             g.timeline.push("tick ${g.seen}: link lost")
         }
     }
     if g.link is .Some(epoch) { g.play(mut net, p, epoch, now)? } else { g.dial(mut net, p, now)? }
-    g.finished
+    false
 }
+
+// The host has sealed the match and every state up to the end was checked here.
+priv fn MatchGuest.sealed(g: MatchGuest, p: MatchPlan) -> bool { g.host_seal.is_some() && g.seen == p.ticks }
 
 priv fn MatchGuest.dial(mut g: MatchGuest, mut net: platform.UdpNet, p: MatchPlan, now: u64)
     needs { std.sys.Net } fails { LabError } {
-    let quiet = now - g.heard
     if g.links == 0 {
-        if quiet > g.wait {
+        // Absolute, so packets that get us nowhere cannot buy more time.
+        if now > g.wait {
             fail LabError { detail: "no authenticated answer from the host. Check the address, the token and that it is running" }
         }
     } else {
+        let quiet = now - g.heard
         let _ = g.lead.step_disconnect()
         g.outage += 1
-        if quiet > MATCH_SILENCE + g.grace {
-            if g.host_seal.is_none() || g.seen < p.ticks { fail LabError { detail: "lost the host at tick ${g.seen}" } }
-            g.timeline.push("tick ${g.seen}: sealed, but the closing notice never arrived")
-            g.finished = true
-            return
+        if quiet > g.time.silence + g.grace {
+            fail LabError { detail: if g.sealed(p) {
+                "every tick matched, but the host never confirmed the final seal. Its own report says whether the match counts"
+            } else { "lost the host at tick ${g.seen}" } }
         }
-        // Each redial asks for a newer epoch. A moved address is only accepted
-        // at or above the epoch the host expects, which it raises once per drop.
-        if quiet >= MATCH_SILENCE && (quiet - MATCH_SILENCE) % MATCH_REDIAL == 0 { match_redial(mut net, MATCH_HOST)? }
+        if quiet >= g.time.silence && (quiet - g.time.silence) % g.time.redial == 0 { guest_redial(mut net)? }
     }
-    if now % MATCH_RETRY == 0 { match_say(mut net, MATCH_HOST, .HandshakeReq { info: p.info.clone() })? }
+    if now % g.time.retry == 0 { match_say(mut net, MATCH_HOST, .HandshakeReq { info: p.info.clone() })? }
 }
 
 priv fn MatchGuest.play(mut g: MatchGuest, mut net: platform.UdpNet, p: MatchPlan, epoch: myaku_net.ConnEpoch, now: u64)
@@ -622,13 +823,15 @@ priv fn MatchGuest.play(mut g: MatchGuest, mut net: platform.UdpNet, p: MatchPla
         g.hold -= 1
     } else {
         // Stop a little past what the round trip explains, so an outage cannot
-        // pile up inputs before it is noticed.
-        let ahead = (g.lead.rtt_q8 / 256 + g.lead.target_lead).to_u64() + MATCH_LEAD_SLACK
-        let limit = std.num.min(p.ticks, g.seen + std.num.min(ahead, MATCH_WINDOW - 1))
+        // pile up inputs before it is noticed. Until one is measured, assume
+        // the slowest, or a long link would stall for all of its first trip.
+        let trip = if g.lead.rtt_q8 == 0 { g.time.max_rtt } else { (g.lead.rtt_q8 / 256).to_u64() }
+        let ahead = trip + g.lead.target_lead.to_u64() + g.time.slack
+        let limit = std.num.min(p.ticks, g.acked + std.num.min(ahead, g.time.window - 1))
         g.produced = std.num.max(g.produced, std.num.min(g.produced + g.clock.advance(), limit))
     }
     if g.acked < g.produced {
-        let every = g.burst || now % MATCH_RETRY == 0
+        let every = g.burst || now % g.time.retry == 0
         let at = if every || g.produced - g.acked <= myaku_net.V2_MAX_BATCH_INPUTS { g.acked } else {
             g.produced - myaku_net.V2_MAX_BATCH_INPUTS
         }
@@ -641,74 +844,100 @@ priv fn MatchGuest.play(mut g: MatchGuest, mut net: platform.UdpNet, p: MatchPla
             at = end
         }
     }
+    if now % g.time.retry != 0 { return }
     // Pings also keep the link and the NAT mapping alive when there is nothing
-    // else to say. Only one at a time is measured.
-    if now % MATCH_RETRY == 0 {
-        if !(g.ping is .Some((sent, _)) && now - sent < MATCH_SILENCE) { g.ping = .Some((now, g.produced)) }
-        match_say(mut net, MATCH_HOST, .Ping { tick: now })?
-    }
+    // else to say. Only one at a time is measured, for as long as its answer
+    // can still arrive over a link that counts as up.
+    if !(g.ping is .Some((sent, _)) && now - sent < g.time.silence) { g.ping = .Some((now, g.produced)) }
+    match_say(mut net, MATCH_HOST, .Ping { tick: now })?
+    if g.host_grace.is_none() { match_say(mut net, MATCH_HOST, .Ping { tick: MATCH_GRACE_ASK })? }
+    if g.sealed(p) { g.vouch(mut net, p, epoch)? }
 }
 
-priv fn MatchGuest.receive(mut g: MatchGuest, mut net: platform.UdpNet, p: MatchPlan, d: myaku_net.Datagram, now: u64)
+// Repeated until the host confirms it.
+priv fn MatchGuest.vouch(g: MatchGuest, mut net: platform.UdpNet, p: MatchPlan, epoch: myaku_net.ConnEpoch)
     needs { std.sys.Net } fails { LabError } {
-    g.heard = now
-    if d.payload.len() < 3 { g.unusable += 1; return }
+    let mine = p.reference.seal(epoch).encode() catch { e => fail match_error(e) }
+    match_send(mut net, MATCH_HOST, mine)?
+}
+
+// True if the packet was valid for the state this guest is in.
+priv fn MatchGuest.receive(mut g: MatchGuest, mut net: platform.UdpNet, p: MatchPlan, d: myaku_net.Datagram, now: u64) -> bool
+    needs { std.sys.Net } fails { LabError } {
+    if d.payload.len() < 3 { return false }
     match d.payload[2] {
         2 => {
             let reply = try myaku_net.WireReader.decode(d.payload)
-            let .Ok(.HandshakeAck { seat, epoch, server_tick }) = reply else { g.unusable += 1; return }
+            let .Ok(.HandshakeAck { seat, epoch, server_tick }) = reply else { return false }
+            // The host answers every request, so the same reply comes again.
+            if g.link is .Some(live) { return epoch == live }
             let wanted = net.peer_send_epoch(MATCH_HOST) catch { e => fail match_error(e) }
-            if epoch != wanted || g.link.is_some() { return }
+            if epoch != wanted { return false }
             if seat != MATCH_GUEST_SEAT { fail LabError { detail: "the host moved this player to seat ${seat.raw}" } }
             g.linked(epoch, server_tick, p)?
+            true
         }
         3 if g.links == 0 => {
             let reply = try myaku_net.WireReader.decode(d.payload)
-            let .Ok(.HandshakeReject { reason }) = reply else { g.unusable += 1; return }
+            let .Ok(.HandshakeReject { reason }) = reply else { return false }
             fail LabError { detail: match_refusal(reason) }
         }
-        _ if g.link.is_none() => { g.unusable += 1 }
-        8 => {
+        8 if g.link.is_some() => {
             let reply = try myaku_net.WireReader.decode(d.payload)
-            let .Ok(.Pong { tick, server_tick }) = reply else { g.unusable += 1; return }
-            if g.ping is .Some((sent, made)) && sent == tick {
-                g.ping = .None
-                // Near the end inputs run out, which would read as a falling lead.
-                if made < p.ticks {
-                    let lead = made.to_i32() - server_tick.to_i32()
-                    g.clock.nudge = g.lead.observe_sample(g.lead.epoch, (now - sent).to_u32(), lead)
-                }
-            }
-        }
-        9 => {
-            let notice = try myaku_net.WireReader.decode(d.payload)
-            if !(notice is .Ok(.DisconnectNotice { epoch }) && g.link == .Some(epoch)) { g.unusable += 1; return }
-            if g.host_seal.is_none() || g.seen < p.ticks { fail LabError { detail: "the host ended the match at tick ${g.seen}" } }
-            g.finished = true
+            let .Ok(.Pong { tick, server_tick }) = reply else { return false }
+            g.pong(p, tick, server_tick, now)
         }
         myaku_net.INPUT_ACK_TAG => {
             let ack = try myaku_net.InputAck.decode(d.payload)
-            let .Ok(a) = ack else { g.unusable += 1; return }
-            if g.link != .Some(a.epoch) || a.seq.to_u64() > g.produced { g.unusable += 1; return }
+            let .Ok(a) = ack else { return false }
+            if g.link != .Some(a.epoch) || a.seq.to_u64() > g.produced { return false }
             g.acked = std.num.max(g.acked, a.seq.to_u64())
+            true
         }
         myaku_net.CHUNK_FRAME_TAG => g.receive_chunk(mut net, p, d.payload)?
         myaku_net.MATCH_SEAL_TAG => {
             let seal = try myaku_net.MatchSeal.decode(d.payload)
-            let .Ok(s) = seal else { g.unusable += 1; return }
-            if g.link != .Some(s.epoch) { g.unusable += 1; return }
+            let .Ok(s) = seal else { return false }
+            if g.link != .Some(s.epoch) { return false }
+            if p.reference.confirmed_by(s) {
+                if !g.sealed(p) { return false }
+                g.finished = true
+                // The result stands without these. They only let the host leave.
+                for _ in 0..MATCH_GOODBYES { match_say(mut net, MATCH_HOST, .DisconnectNotice { epoch: s.epoch })? }
+                return true
+            }
             if !p.reference.sealed_by(s) {
                 fail LabError { detail: "the host sealed a match that differs from the headless reference" }
             }
             g.host_seal = .Some(s)
             // Vouch for the match only after checking its final snapshot.
-            if g.seen == p.ticks {
-                let mine = p.reference.seal(s.epoch).encode() catch { e => fail match_error(e) }
-                match_send(mut net, MATCH_HOST, mine)?
-            }
+            if g.sealed(p) { g.vouch(mut net, p, s.epoch)? }
+            true
         }
-        _ => { g.unusable += 1 }
+        _ => false
     }
+}
+
+priv fn MatchGuest.pong(mut g: MatchGuest, p: MatchPlan, tick: u64, server_tick: u64, now: u64) -> bool {
+    if tick == MATCH_GRACE_ASK {
+        if server_tick == 0 || server_tick > myaku_net.MAX_LOBBY_WAIT_TICKS { return false }
+        // Never give up while the host still holds the seat.
+        g.host_grace = .Some(server_tick)
+        g.grace = std.num.max(g.grace, server_tick)
+        return true
+    }
+    // An echo of our own clock, and a match tick no input of ours has reached
+    // yet, are both nonsense. Refuse them before any arithmetic.
+    if tick > now || server_tick > g.produced { return false }
+    if g.ping is .Some((sent, made)) && sent == tick {
+        g.ping = .None
+        // Near the end inputs run out, which would read as a falling lead.
+        if made < p.ticks {
+            let lead = made.to_i32() - server_tick.to_i32()
+            g.clock.nudge = g.lead.observe_sample(g.lead.epoch, (now - sent).to_u32(), lead)
+        }
+    }
+    true
 }
 
 priv fn MatchGuest.linked(mut g: MatchGuest, epoch: myaku_net.ConnEpoch, server_tick: u64, p: MatchPlan) fails { LabError } {
@@ -718,7 +947,7 @@ priv fn MatchGuest.linked(mut g: MatchGuest, epoch: myaku_net.ConnEpoch, server_
     g.links += 1
     g.link = .Some(epoch)
     g.epochs.push(epoch.raw)
-    g.chunks = myaku_net.ChunkReassembly.new(epoch)
+    g.partials.clear()
     g.ping = .None
     g.burst = true
     g.acked = std.num.max(g.acked, server_tick)
@@ -737,36 +966,60 @@ priv fn MatchGuest.linked(mut g: MatchGuest, epoch: myaku_net.ConnEpoch, server_
     g.timeline.push("tick $server_tick: linked again, epoch ${epoch.raw}, lead $lead")
 }
 
-priv fn MatchGuest.receive_chunk(mut g: MatchGuest, mut net: platform.UdpNet, p: MatchPlan, frame: [u8])
-    needs { std.sys.Net } fails { LabError } {
-    let .Some(epoch) = g.link else { return }
-    let parsed = try myaku_net.ChunkHeader.parse(frame)
-    let .Ok(h) = parsed else { g.unusable += 1; return }
-    if h.epoch != epoch { g.unusable += 1; return }
-    if h.msg_id > g.seen {
-        let pushed = try g.chunks.push(frame)
-        // Lost chunks can fill every slot. Full snapshots supersede them.
-        if pushed is .Err(.QueueOverflow) {
-            g.chunks = myaku_net.ChunkReassembly.new(epoch)
-            pushed = try g.chunks.push(frame)
+// Whether this exact tick was put together and checked. A later one being done
+// says nothing about it.
+pub fn MatchGuest.was_checked(g: MatchGuest, tick: u64) -> bool {
+    let w = g.checked
+    tick <= w.latest && w.latest - tick < 64 && (w.mask & (1 << (w.latest - tick))) != 0
+}
+
+// The finished bytes of a snapshot, once its last chunk is in.
+priv fn MatchGuest.assemble(mut g: MatchGuest, h: myaku_net.ChunkHeader, frame: [u8]) -> Option<Vec<u8>> fails { myaku_net.Error } {
+    let i: u64 = 0
+    while i < g.partials.len() && g.partials[i].tick < h.msg_id { i += 1 }
+    if i == g.partials.len() || g.partials[i].tick != h.msg_id {
+        // Full snapshots supersede each other, so the oldest is worth least.
+        if g.partials.len() >= MATCH_PARTIALS {
+            if i == 0 { return .None }
+            let _ = g.partials.remove(0) catch { std.NotFound => fail .InvalidPacket }
+            i -= 1
         }
-        let .Ok(whole) = move pushed else { g.unusable += 1; return }
-        let .Some(bytes) = whole else { return }
+        let part = PartialSnapshot { tick: h.msg_id, chunks: myaku_net.ChunkReassembly.new(h.epoch) }
+        g.partials.insert(i, part) catch { std.NotFound => fail .InvalidPacket }
+    }
+    g.partials[i].chunks.push(frame)?
+}
+
+priv fn MatchGuest.receive_chunk(mut g: MatchGuest, mut net: platform.UdpNet, p: MatchPlan, frame: [u8]) -> bool
+    needs { std.sys.Net } fails { LabError } {
+    let .Some(epoch) = g.link else { return false }
+    let parsed = try myaku_net.ChunkHeader.parse(frame)
+    let .Ok(h) = parsed else { return false }
+    // The host cannot be past the inputs it was sent.
+    if h.epoch != epoch || h.msg_id > g.produced { return false }
+    if h.msg_id > g.seen {
+        let pushed = try g.assemble(h, frame)
+        let .Ok(whole) = move pushed else { return false }
+        let .Some(bytes) = whole else { return true }
         let decoded = try { let s = myaku_net.V2Snapshot.decode(bytes)?; (s.server_tick, s.state_hash()?) }
-        let .Ok((tick, hash)) = decoded else { g.unusable += 1; return }
-        if tick != h.msg_id || tick > p.ticks { g.unusable += 1; return }
+        let .Ok((tick, hash)) = decoded else { return false }
+        if tick != h.msg_id { return false }
         if hash != p.hashes[tick - 1] {
             fail LabError { detail: "tick $tick: the host's state differs from the headless reference" }
         }
+        let _ = g.checked.accept(myaku_net.SnapshotAck { epoch: g.checked.epoch, server_tick: tick }) catch { e => fail match_error(e) }
         g.verified += 1
         g.seen = tick
         g.acked = std.num.max(g.acked, tick)
-    } else if h.chunk_index != 0 {
-        return
+        g.partials.retain { part => part.tick > tick }
+    } else if h.chunk_index != 0 || !g.was_checked(h.msg_id) {
+        // Superseded before it was complete. Nothing to vouch for.
+        return true
     }
-    // A repeat of an old snapshot means its receipt was lost.
+    // A repeat of a checked snapshot means its receipt was lost.
     let ack = myaku_net.SnapshotAck { epoch, server_tick: h.msg_id }.encode() catch { e => fail match_error(e) }
     match_send(mut net, MATCH_HOST, ack)?
+    true
 }
 
 /// A lab NAT box on the guest's side of the link. Real datagrams cross real
@@ -811,16 +1064,17 @@ priv fn wan_socket(addr: std.sys.SocketAddr) -> (std.os.Fd, u16) needs { std.sys
     (move fd, n)
 }
 
-pub fn WanLink.open(o: MatchOptions, hz: u32, seed: u64) -> WanLink needs { std.sys.Net } fails { LabError } {
-    let profile = myaku_net.fault_profile(hz, o.lag_ms, o.jitter_ms, o.loss_ppm) catch { e => fail match_error(e) }
+pub fn WanLink.open(o: MatchOptions, time: MatchTiming, seed: u64) -> WanLink needs { std.sys.Net } fails { LabError } {
+    let profile = myaku_net.fault_profile(time.hz, o.lag_ms, o.jitter_ms, o.loss_ppm) catch { e => fail match_error(e) }
     profile.max_queue = 1024
+    let cut_ticks = o.cut_ticks ?? time.outage
     let air = myaku_net.MemoryNet.new(seed, 2, .Automatic, profile) catch { e => fail match_error(e) }
     let (lan, lan_port) = wan_socket(std.sys.SocketAddr.localhost(0))?
     let outer = try wan_socket(local_side(o.addr))
     match move outer {
         .Ok((wan, port)) => WanLink {
             lan: move lan, wan: move wan, host: o.addr, guest: std.sys.SocketAddr.localhost(0), air, profile
-            cut_at: o.cut_at, cut_ticks: o.cut_ticks, rebind_at: o.rebind_at, lan_port, ports: [port]
+            cut_at: o.cut_at, cut_ticks, rebind_at: o.rebind_at, lan_port, ports: [port]
         }
         .Err(e) => {
             std.sys.Net.close_quiet(move lan)
@@ -957,6 +1211,16 @@ pub struct MatchReport {
 
 priv fn hash_text(x: u64) -> str { std.text.fmt_hex_u64(x, 16) }
 
+/// The report of a run that failed before both players had a match to play.
+pub fn MatchReport.unstarted(o: MatchOptions, detail: str) -> MatchReport {
+    MatchReport {
+        role: if o.reference { "reference" } else if o.role is .Host { "host" } else { "join" }
+        detail: detail.clone(), engine_version: core.ENGINE_VERSION.clone(), world: MATCH_WORLD.clone(), connectivity: "none"
+        project_name: "", project_version: "", scenario: o.scenario.clone(), seed: o.seed ?? 0, tick_hz: 0, match_ticks: 0
+        action_map_hash: "", reference_state_hash: ""
+    }
+}
+
 pub fn MatchReport.new(role: str, p: MatchPlan) -> MatchReport {
     MatchReport {
         role: role.clone(), engine_version: core.ENGINE_VERSION.clone(), world: MATCH_WORLD.clone()
@@ -1036,6 +1300,7 @@ pub fn MatchGuest.report(g: MatchGuest, net: platform.UdpNet, p: MatchPlan, ende
     ok = r.check(.Observed, g.seen == p.ticks, "host snapshots",
         "all ${g.verified} received match the headless reference, up to tick ${g.seen}") && ok
     ok = r.check(.Observed, sealed, "host seal", "the host sealed the same state, events and inputs") && ok
+    ok = r.check(.Observed, g.finished, "host confirmation", "the host checked this player's seal and confirmed it") && ok
     r.conclude(ended, ok)
     r
 }
@@ -1069,29 +1334,27 @@ priv fn announce(role: str, lines: [str], mut shown: u64) needs { std.sys.Stdio 
     }
 }
 
-priv fn host_loop(mut h: MatchHost, mut net: platform.UdpNet, p: MatchPlan, wait: u64)
+priv fn host_loop(mut h: MatchHost, mut net: platform.UdpNet, p: MatchPlan)
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { LabError } {
     let due = std.sys.Clock.now()
     let now: u64 = 0
     let shown: u64 = 0
     while !h.tick(mut net, p, now)? {
         announce("host", h.timeline, mut shown)
-        if h.epochs.is_empty() && h.refused.is_none() && now > wait {
-            fail LabError { detail: "nobody joined. ${net.dropped_auth()} packet(s) failed authentication" }
-        }
-        pace(mut due, p.info.tick_rate_hz)
+        pace(mut due, p.time.hz)
         now += 1
     }
 }
 
 priv fn run_match_host(o: MatchOptions, p: MatchPlan, token: platform.JoinToken) -> MatchReport
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { LabError } {
-    let h = MatchHost.new(p, token, o.grace)?
+    let grace = o.grace ?? p.time.default_grace
+    let h = MatchHost.new(p, token, grace, o.wait_seconds * p.time.hz.to_u64())?
     // Keep announcing for the whole grace window. The guest escalates, not us.
-    let syncs = (o.grace / MATCH_RETRY + 1).to_u32()
-    let net = open_match_socket(MATCH_HOST, o.addr, MATCH_GUEST, std.sys.SocketAddr.unspecified(0), token, syncs)?
+    let syncs = (grace / p.time.retry + 1).to_u32()
+    let net = open_match_socket(MATCH_HOST, o.addr, MATCH_GUEST, std.sys.SocketAddr.unspecified(0), token, p.time.retry, syncs)?
     std.sys.Stdio.eprintln("myaku net host: listening on ${net.local_addr().text()}")
-    let ended = try host_loop(mut h, mut net, p, o.wait_seconds * p.info.tick_rate_hz.to_u64())
+    let ended = try host_loop(mut h, mut net, p)
     let r = h.report(net, p, ended)
     net.close()
     r
@@ -1104,7 +1367,7 @@ priv fn join_loop(mut g: MatchGuest, mut net: platform.UdpNet, p: MatchPlan)
     let shown: u64 = 0
     while !g.tick(mut net, p, now)? {
         announce("join", g.timeline, mut shown)
-        pace(mut due, p.info.tick_rate_hz)
+        pace(mut due, p.time.hz)
         now += 1
     }
 }
@@ -1114,13 +1377,16 @@ priv fn join_loop_wan(mut g: MatchGuest, mut net: platform.UdpNet, mut wan: WanL
     let due = std.sys.Clock.now()
     let now: u64 = 0
     let shown: u64 = 0
-    while true {
+    // Leave the simulated link up until the goodbye has crossed it.
+    let left: Option<u64> = .None
+    while left != .Some(0) {
         wan.pump(mut g, now)?
-        let done = g.tick(mut net, p, now)?
+        if left is .Some(n) { left = .Some(n - 1) } else if g.tick(mut net, p, now)? {
+            left = .Some((wan.profile.latency_ticks + wan.profile.jitter_ticks).to_u64() + 1)
+        }
         wan.pump(mut g, now)?
-        if done { return }
         announce("join", g.timeline, mut shown)
-        pace(mut due, p.info.tick_rate_hz)
+        pace(mut due, p.time.hz)
         now += 1
     }
 }
@@ -1128,15 +1394,15 @@ priv fn join_loop_wan(mut g: MatchGuest, mut net: platform.UdpNet, mut wan: WanL
 pub fn WanLink.report(w: WanLink, o: MatchOptions, mut r: MatchReport) {
     r.wan = .Some(MatchWanReport {
         lag_ms: o.lag_ms, jitter_ms: o.jitter_ms, loss_ppm: o.loss_ppm
-        cut_ticks: if o.cut_at.is_some() { o.cut_ticks } else { 0 }
+        cut_ticks: if o.cut_at.is_some() { w.cut_ticks } else { 0 }
         public_ports: w.ports.clone(), forwarded: w.forwarded, lost: w.lost, lost_to_cut: w.cut_lost
     })
     r.address_changes = w.ports.len() - 1
     if o.cut_at.is_none() && o.rebind_at.is_none() { return }
     let ran = w.cut_at.is_none() && w.rebind_at.is_none() && w.heal_at.is_none()
     let held = ran && r.status == "MATCH"
-    let what = if o.cut_at.is_none() { "a NAT rebind" } else if o.rebind_at.is_none() { "a ${o.cut_ticks}-tick cut" } else {
-        "a ${o.cut_ticks}-tick cut and a NAT rebind"
+    let what = if o.cut_at.is_none() { "a NAT rebind" } else if o.rebind_at.is_none() { "a ${w.cut_ticks}-tick cut" } else {
+        "a ${w.cut_ticks}-tick cut and a NAT rebind"
     }
     if !r.check(.Causal, held, "link faults", "$what left every final hash equal to the undisturbed reference") {
         r.status = "FAILED"
@@ -1146,18 +1412,18 @@ pub fn WanLink.report(w: WanLink, o: MatchOptions, mut r: MatchReport) {
 
 priv fn run_match_join(o: MatchOptions, p: MatchPlan, token: platform.JoinToken) -> MatchReport
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { LabError } {
-    let g = MatchGuest.new(o.grace, o.wait_seconds * p.info.tick_rate_hz.to_u64())?
+    let g = MatchGuest.new(p.time, o.grace ?? p.time.default_grace, o.wait_seconds * p.time.hz.to_u64())?
     if !o.impaired() {
-        let net = open_match_socket(MATCH_GUEST, local_side(o.addr), MATCH_HOST, o.addr, token, MATCH_REDIAL_SYNCS)?
+        let net = open_match_socket(MATCH_GUEST, local_side(o.addr), MATCH_HOST, o.addr, token, p.time.retry, MATCH_REDIAL_SYNCS)?
         let ended = try join_loop(mut g, mut net, p)
         let r = g.report(net, p, ended)
         net.close()
         return r
     }
-    let wan = WanLink.open(o, p.info.tick_rate_hz, p.seed)?
+    let wan = WanLink.open(o, p.time, p.seed)?
     defer wan.close()
     let near = std.sys.SocketAddr.localhost(wan.lan_port)
-    let net = open_match_socket(MATCH_GUEST, std.sys.SocketAddr.localhost(0), MATCH_HOST, near, token, MATCH_REDIAL_SYNCS)?
+    let net = open_match_socket(MATCH_GUEST, std.sys.SocketAddr.localhost(0), MATCH_HOST, near, token, p.time.retry, MATCH_REDIAL_SYNCS)?
     wan.guest = net.local_addr()
     let ended = try join_loop_wan(mut g, mut net, mut wan, p)
     let r = g.report(net, p, ended)

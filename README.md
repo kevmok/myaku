@@ -127,6 +127,8 @@ blood build --release apps/lab -o .myaku/bin/myaku
 .myaku/bin/myaku net play --clients 2 --lag 120ms
 ```
 
+To play a match between two processes or two machines, run `myaku net host` on one and `myaku net join` on the other. The [multiplayer guide](docs/multiplayer.md) covers tokens, reconnecting and what the reports prove.
+
 Omit `--tour` to take control. Use `crypt --atlas` to browse seeds and watch the physical replay. The [developer cheatsheet](docs/cheatsheet.md) covers CLI commands, Lua examples and engine packages.
 
 ---
