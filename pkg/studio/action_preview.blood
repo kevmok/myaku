@@ -1,0 +1,344 @@
+// The sequencer owns time. Rebuilding a frame never consumes a presentation
+// occurrence, and committing a cue never advances the pose or the effect pools.
+namespace studio
+
+/// The referenced TimedRule owns contact timing and placement. Binding IDs
+/// are local to an occurrence and map to independent audio ledger layers.
+@derive(Copy, Eq, Show)
+pub struct ActionContact {
+    pub contact_id: u32
+    pub rule_index: u64
+    /// Registered main-bank clip index in the host's preview mixer.
+    pub sound_clip: u64
+    pub camera_weight: myaku_feel.ImpactWeight = .Heavy
+    pub sound_binding: u8 = 0
+    pub vfx_binding: u8 = 1
+    pub camera_binding: u8 = 2
+}
+
+@derive(Copy, Eq, Show)
+pub struct ActionMarker {
+    pub tick: u64
+    pub contact: ActionContact
+}
+
+@derive(Copy, Eq, Show)
+pub enum ActionCue {
+    Sound { clip: u64 }
+    Vfx { rule_index: u64 }
+    Camera { weight: myaku_feel.ImpactWeight }
+}
+
+/// One-shot notifications. Visual responses are already in the sampled frame.
+@derive(Copy, Eq, Show)
+pub struct ActionTrigger {
+    pub occurrence_id: core.EventOccurrenceId
+    pub binding_id: u8
+    pub cue: ActionCue
+    pub target_sample_48k: i64
+    pub explicit_audition: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct ActionPreviewSample {
+    pub tick: u64
+    pub grid_tick: i64
+    pub action_id: Option<u32>
+    pub phase: Option<myaku_motion.CombatPhase>
+    pub action_tick: u32
+    pub pose_hash: u64
+    pub active_effects: u64
+    pub vfx_hash: u64
+    /// First sound marker under the playhead, independent of dispatch.
+    pub sound_clip: Option<u64>
+    pub camera_offset: [f32; 3]
+    pub camera_angles_deg: [f32; 3]
+    pub zoom: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct ActionTriggerCounts {
+    pub sounds: u64 = 0
+    pub vfx: u64 = 0
+    pub camera: u64 = 0
+    pub duplicates: u64 = 0
+    pub auditions: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct ActionPreviewSummary {
+    pub sample: ActionPreviewSample
+    pub total_ticks: u64
+    pub playing: bool
+    pub paused: bool
+    pub markers: Vec<ActionMarker>
+    pub counts: ActionTriggerCounts
+    pub gameplay_hits_emitted: u64 = 0
+}
+
+pub fn ActionPreviewSummary.diagnostics(s: ActionPreviewSummary) -> str {
+    let c = s.counts
+    let out = "[Structural] ${s.markers.len()} contacts at 60 Hz, presentation only\n"
+    out.push("[Observed] tick ${s.sample.tick}/${s.total_ticks}, ${c.sounds} sound, ${c.vfx} VFX, ${c.camera} camera, ")
+    out.push("${c.duplicates} duplicates suppressed, ${c.auditions} auditions, ${s.gameplay_hits_emitted} gameplay hits")
+    out
+}
+
+pub struct ActionPreview {
+    priv timeline: sequencer.Timeline
+    priv clock: sequencer.Player
+    priv markers: Vec<ActionMarker>
+    priv scene: AuditionPlayer
+    priv punch: myaku_cam.PunchState
+    priv settings: core.AccessibilitySettings
+    priv ledger: myaku_audio.OccurrenceLedger = myaku_audio.OccurrenceLedger.new()
+    priv counts: ActionTriggerCounts = ActionTriggerCounts {}
+    priv output: Vec<ActionTrigger>
+    priv mixed: bool = false
+}
+
+pub fn ActionPreview.new(take: AuditionTake, lib: content.VfxLibrary, contacts: [ActionContact],
+    settings: core.AccessibilitySettings = core.AccessibilitySettings {}
+) -> ActionPreview fails { AuditionError, sequencer.Error } {
+    if take.tick_rate_hz != 60 { fail aud_err("tick_rate_hz", "action previews require 60 Hz") }
+    // Reserve all three bindings for the full pass. Eviction would make a
+    // previously sounded occurrence eligible again after a backward seek.
+    if contacts.is_empty() || contacts.len() > myaku_audio.RECONCILE_LEDGER_CAP / 3 {
+        fail aud_err("contacts", "expected 1..${myaku_audio.RECONCILE_LEDGER_CAP / 3} contacts")
+    }
+    let scene = AuditionPlayer.new(take, lib)?
+    // Keep rig, movement and timed effects. No hit confirmation, implicit
+    // hitstop, secondary camera impulse or automatic foley during replay.
+    scene.audio_enabled = false
+    scene.combat_hit_tick = .None
+    for press in mut scene.combat_followups { press.hit_tick = .None }
+    for slot in mut scene.slots { slot.impact_weight = .None }
+
+    let markers = Vec.with_capacity<ActionMarker>(contacts.len())
+    for c in contacts {
+        if c.rule_index >= scene.slots.len() || scene.slots[c.rule_index].disabled {
+            fail aud_err("contacts", "missing or disabled VFX rule ${c.rule_index}")
+        }
+        if c.sound_binding == c.vfx_binding || c.sound_binding == c.camera_binding || c.vfx_binding == c.camera_binding {
+            fail aud_err("contacts", "duplicate binding on contact ${c.contact_id}")
+        }
+        for m in markers {
+            if m.contact.contact_id == c.contact_id || m.contact.rule_index == c.rule_index {
+                fail aud_err("contacts", "expected unique contact IDs and VFX rules")
+            }
+        }
+        markers.push(ActionMarker { tick: take.events[c.rule_index].tick, contact: c })
+    }
+    markers.sort_by { a, b =>
+        if a.tick == b.tick { a.contact.contact_id.cmp(b.contact.contact_id) } else { a.tick.cmp(b.tick) }
+    }
+    let edges = Vec.with_capacity<sequencer.Edge>(markers.len())
+    for i in 0..markers.len() {
+        edges.push(sequencer.Edge {
+            tick: sequencer.frame_tick(markers[i].tick, 60)?
+            seq: markers[i].contact.contact_id
+            cue: .Vfx { effect: i }
+        })
+    }
+    let timeline = sequencer.Timeline.compile(sequencer.frame_tick(take.duration_ticks, 60)?, [], edges)?
+    let p = ActionPreview {
+        timeline: move timeline
+        clock: sequencer.Player.with_fps(60)?
+        markers: move markers
+        scene: move scene
+        punch: myaku_cam.PunchState.new()
+        settings
+        output: Vec.with_capacity<ActionTrigger>(contacts.len() * 3)
+    }
+    p.restore_frame()
+    p
+}
+
+/// Advance only the missing prefix on forward seeks. On rewind the camera
+/// springs and rig replay from birth together, including tick zero.
+@budget(max_heap_allocs: 0)
+priv fn ActionPreview.restore_frame(mut p: ActionPreview) {
+    let tick = (p.clock.position() / (sequencer.TICKS_PER_SEC / 60)).to_u64()
+    if tick < p.scene.current_tick {
+        p.scene.reset_warm()
+        p.punch = myaku_cam.PunchState.new()
+    }
+    let first = if p.scene.initialized { p.scene.current_tick + 1 } else { 0 }
+    for t in first..(tick + 1) {
+        p.punch.step(p.scene.dt_s)
+        for m in p.markers {
+            if m.tick > t { break }
+            if m.tick != t { continue }
+            let scale = myaku_feel.FeedbackScale.impact(m.contact.camera_weight, p.settings, 0.0, 0.0, -1.0)
+            myaku_feel.impact.apply_camera_feedback(mut p.scene.trauma, mut p.punch, scale, myaku_cam.Point3.new(0.0, 0.0, -1.0))
+        }
+        p.scene.step_tick_warm()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ActionPreview.sample(p: ActionPreview) -> ActionPreviewSample {
+    let tick = p.scene.current_tick
+    let active: u64 = 0
+    let hash = core.FNV1A_OFFSET_BASIS
+    for slot in p.scene.slots {
+        if slot.active && slot.effect_index is .Some(index) {
+            active += 1
+            hash = core.fnv1a_u64(hash, p.scene.effects[index].state_hash())
+        }
+    }
+    let sound_clip: Option<u64> = .None
+    for m in p.markers {
+        if m.tick == tick { sound_clip = .Some(m.contact.sound_clip); break }
+    }
+    let (x, y, z, pitch, yaw, roll) = p.scene.trauma.sample_offset_3d(p.scene.trauma_cfg)
+    let offset = p.punch.offset
+    ActionPreviewSample {
+        tick
+        grid_tick: p.clock.position()
+        action_id: p.scene.combat.current()
+        phase: p.scene.combat.current_phase()
+        action_tick: p.scene.combat.action_tick()
+        pose_hash: p.scene.joint_palette.state_hash()
+        active_effects: active
+        vfx_hash: hash
+        sound_clip
+        camera_offset: [x + offset.x, y + offset.y, z + offset.z]
+        camera_angles_deg: [pitch, yaw, roll]
+        zoom: p.punch.zoom
+    }
+}
+
+pub fn ActionPreview.summary(p: ActionPreview) -> ActionPreviewSummary {
+    ActionPreviewSummary {
+        sample: p.sample()
+        total_ticks: p.scene.duration_ticks
+        playing: !p.clock.paused && p.clock.position() < p.timeline.duration()
+        paused: p.clock.paused
+        markers: p.markers.clone()
+        counts: p.counts
+    }
+}
+
+pub fn ActionPreview.snapshot(p: ActionPreview) -> AuditionFrame { p.scene.snapshot() }
+
+@budget(max_heap_allocs: 0)
+pub fn ActionPreview.batches(mut p: ActionPreview, view: world.VfxView3D) -> [world.VfxBatch] {
+    let _ = p.scene.write_batches_warm(view)
+    p.scene.batches.view_of()
+}
+
+priv fn ActionPreview.clear_output(mut p: ActionPreview) {
+    p.output.clear()
+    p.mixed = false
+}
+
+/// Valid until the next transport or audition operation.
+pub fn ActionPreview.triggers(p: ActionPreview) -> [ActionTrigger] { p.output.view_of() }
+
+/// Immediate dispatch for a host stepping one tick at a time. For an offline
+/// multi-tick advance, schedule triggers by target_sample_48k instead.
+@budget(max_heap_allocs: 0)
+pub fn ActionPreview.play_sounds(mut p: ActionPreview, mut mixer: myaku_audio.AudioEngine) {
+    if p.mixed { return }
+    for event in p.output {
+        if event.cue is .Sound { clip } { mixer.trigger_clip(clip, 1.0, 0.0) }
+    }
+    p.mixed = true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ActionPreview.commit(mut p: ActionPreview, edge: sequencer.Fired, binding_id: u8, cue: ActionCue) {
+    let key = myaku_audio.OccurrenceKey { session_id: 0, producer: .Combat, id: edge.id }
+    if p.ledger.record_confirmed(key, 0, binding_id) != .PlayNew {
+        p.counts.duplicates += 1
+        return
+    }
+    match cue {
+        .Sound { .. } => p.counts.sounds += 1
+        .Vfx { .. } => p.counts.vfx += 1
+        .Camera { .. } => p.counts.camera += 1
+    }
+    p.output.push(ActionTrigger { occurrence_id: edge.id, binding_id, cue, target_sample_48k: edge.target_sample })
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ActionPreview.advance(mut p: ActionPreview, ticks: u64 = 1) fails { sequencer.Error } {
+    p.clear_output()
+    if ticks == 0 || p.clock.paused { return }
+    let span = p.clock.advance(p.timeline, ticks)?
+    let crossed = p.timeline.crossed(span)
+    while crossed.next() is .Some(edge) {
+        if edge.cue is .Vfx { effect } {
+            let c = p.markers[effect].contact
+            p.commit(edge, c.sound_binding, .Sound { clip: c.sound_clip })
+            p.commit(edge, c.vfx_binding, .Vfx { rule_index: c.rule_index })
+            p.commit(edge, c.camera_binding, .Camera { weight: c.camera_weight })
+        }
+    }
+    p.restore_frame()
+}
+
+pub fn ActionPreview.pause(mut p: ActionPreview) {
+    p.clear_output()
+    p.clock.paused = true
+}
+
+pub fn ActionPreview.play(mut p: ActionPreview) {
+    p.clear_output()
+    p.clock.paused = false
+}
+
+pub fn ActionPreview.hold(mut p: ActionPreview) { p.clear_output() }
+
+@budget(max_heap_allocs: 0)
+pub fn ActionPreview.seek_tick(mut p: ActionPreview, tick: u64) fails { sequencer.Error } {
+    p.clear_output()
+    if tick > p.scene.duration_ticks { fail .InvalidPlayhead }
+    p.clock.seek(p.timeline, sequencer.frame_tick(tick, 60)?)?
+    p.restore_frame()
+}
+
+/// Every preview edge is Drop on skip. Sample the terminal frame silently.
+pub fn ActionPreview.skip(mut p: ActionPreview) fails { sequencer.Error } {
+    p.clear_output()
+    let _ = p.clock.skip_to_end(p.timeline)?
+    p.restore_frame()
+}
+
+pub fn ActionPreview.restart(mut p: ActionPreview) fails { sequencer.Error } {
+    p.clear_output()
+    p.clock = sequencer.Player.with_fps(60)?
+    p.ledger.reset()
+    p.counts = ActionTriggerCounts {}
+    p.restore_frame()
+}
+
+/// Explicit auditions neither move the playhead nor consume a playback binding.
+pub fn ActionPreview.audition_contact(mut p: ActionPreview, contact_id: u32) -> bool {
+    p.clear_output()
+    for m in p.markers {
+        let c = m.contact
+        if c.contact_id != contact_id { continue }
+        let grid = m.tick.to_i64() * (sequencer.TICKS_PER_SEC / 60)
+        p.output.push(ActionTrigger {
+            occurrence_id: core.EventOccurrenceId { tick: grid.to_u64(), seq: contact_id }
+            binding_id: c.sound_binding
+            cue: .Sound { clip: c.sound_clip }
+            target_sample_48k: grid * sequencer.SAMPLES_PER_TICK_48K
+            explicit_audition: true
+        })
+        p.counts.auditions += 1
+        return true
+    }
+    false
+}
+
+/// At coincident contacts audition just the lowest ID.
+pub fn ActionPreview.audition_at(mut p: ActionPreview, tick: u64) -> bool {
+    for m in p.markers {
+        if m.tick == tick { return p.audition_contact(m.contact.contact_id) }
+    }
+    p.clear_output()
+    false
+}
