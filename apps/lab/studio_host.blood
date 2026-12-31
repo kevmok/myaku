@@ -66,8 +66,13 @@ pub linear struct StudioHost {
     gait_preview: Vec<studio.ProceduralGaitPreview> = []
     gait_key: Option<(str, u64, u64)> = .None
     gait_state: Option<(myaku_motion.GaitMood, f32)> = .None
-    gait_pending_dt: f32 = 0.0
+    /// Gait ticks since its controls were last set, the time since the last one in nanoseconds times 60, and
+    /// how many of them the preview has taken.
     gait_tick: u64 = 0
+    gait_clock: u64 = 0
+    gait_done: u64 = 0
+    /// Whether somebody asked for this tick, so that a change of model must not start the gait over.
+    gait_sought: bool = false
     vfx: Vec<VfxAudition> = []
     vfx_pic: Vec<VfxFloorPicture> = []
     /// Feed sequence IDs originating from explicit human VFX Floor edits (presented as `.Human`).
@@ -102,6 +107,8 @@ pub linear struct StudioHost {
     frozen: Option<StudioProfile> = .None
     /// The external project, motion inspector, action preview, audio workbench and review pins.
     v037: StudioV037
+    /// Compiles external projects beside the frame loop.
+    builds: BuildDesk
     /// The last reload of each model whose old copy may still be here.
     reloads: Vec<ModelReload> = []
     press: Option<Press> = .None
@@ -231,16 +238,25 @@ pub fn run_studio_with_projects(
     let listener = open_studio_listener(args, config)?
     defer close_studio_listener(move listener)
     let url: Option<str> = if listener is .Some(l) { .Some("http://$LOOPBACK_HOST:${l.port}/mcp") } else { .None }
+    let asks: std.sync.Channel<BuildAsk> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move asks)
+    let slot = std.sync.Shared.new_mutex(BuildSlot {})
+    defer std.sync.Shared.release_mutex(move slot)
     scope {
         let server = fork { serve_studio(listener, bridge) }
+        let builder = fork { serve_builds(asks, slot) }
         let ran = try {
             defer bridge.close()
-            let h = open_studio(args, prototype, surface, config, bridge, url, move grant, ext_artifacts_path)?
+            defer close_builds(asks, slot)
+            let builds = BuildDesk { asks: asks.sink(), slot: slot.share() }
+            let h = open_studio(args, prototype, surface, config, bridge, move builds, url, move grant, ext_artifacts_path)?
             defer h.close()
             body(mut h)?
             h.write_report()?
         }
         let served = server.join_ok()
+        builder.join_ok()
+        drop_builds(slot)
         ran?
         if served is .Err(e) { fail transport_fail("--mcp-http", e) }
     }
@@ -310,9 +326,10 @@ priv fn asset_root_for(config: myaku_mcp.ServerConfig, explicit_root: Option<str
     config.workspace_root.clone()
 }
 
-priv fn open_studio(args: StudioArgs, prototype: str, surface: StudioSurface, config: myaku_mcp.ServerConfig, bridge: myaku_mcp.LiveMcpBridge, url: Option<str>, move grant: Option<StudioProjectGrant>, staging_dir: str) -> StudioHost needs {
+priv fn open_studio(args: StudioArgs, prototype: str, surface: StudioSurface, config: myaku_mcp.ServerConfig, bridge: myaku_mcp.LiveMcpBridge, move builds: BuildDesk, url: Option<str>, move grant: Option<StudioProjectGrant>, staging_dir: str) -> StudioHost needs {
     platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals
 } fails { LabError } {
+    errdefer release_builds(move builds)
     let (manifest, face) = game_assets_with_fallback(asset_root_for(config, args.project_root), bundled_font_path((try std.sys.Process.self_path()).ok()))?
     let desk = match surface {
         .Window { title } => open_gpu_6(Window6 { title: title.clone(), width: args.width, height: args.height, resizable: true, hidden: args.hidden, debug: false }, manifest, if args.immediate { .Immediate } else { .Vsync })?
@@ -356,7 +373,10 @@ priv fn open_studio(args: StudioArgs, prototype: str, surface: StudioSurface, co
     let v037 = StudioV037 {}
     v037.ext_offer = offered_project(args)
     errdefer drop_external(mut v037)
-    if args.external_project is .Some(dir) {
+    // A window opens at once and builds beside its frames. A run that ends by itself, or whose picture is
+    // taken, has the recording from its first frame on.
+    let waits = !windowed || args.auto_exit_frames.is_some() || args.screenshot_out.is_some() || args.bench.is_some()
+    if args.external_project is .Some(dir) && waits {
         v037.external.push(studio_external_open(dir, .None, args.external_scenario)?)
         v037.ext_frame_due = true
         v037.drawer = .Game
@@ -364,8 +384,9 @@ priv fn open_studio(args: StudioArgs, prototype: str, surface: StudioSurface, co
         view.scene_paused = true
         session.set_view(view)
     }
+    if args.gesture_schedule is .Some(path) { v037.gesture = .Some(read_gesture_schedule(config.workspace_root, path)?) }
     if args.audio_bank is .Some(path) {
-        v037_set_audio(mut v037, read_audio_bank(config.workspace_root, path)?)?
+        v037_open_bank(mut v037, config.workspace_root, .Some(path.clone()))?
         if v037.drawer == .Feed { v037.drawer = .Audio }
     }
     let signals = open_stop_signals()?
@@ -375,9 +396,10 @@ priv fn open_studio(args: StudioArgs, prototype: str, surface: StudioSurface, co
         args: args.clone(), prototype: prototype.clone(), desk: move desk, session: move session, bridge: bridge.share(), signals: move signals
         config: config.clone(), shelf: new_shelf(config.workspace_root), g, windowed, url: url.clone(), glyphs, view, ring: move ring
         vfx: move vfx
-        pace, bench: move bench, last_update: now, began: now, debug: move debug, v037: move v037
+        pace, bench: move bench, last_update: now, began: now, debug: move debug, v037: move v037, builds: move builds
     }
     v037_load_pins(mut h)
+    if args.external_project is .Some(dir) && !waits { v037_start_build(mut h, dir, args.external_scenario) }
     h
 }
 
@@ -389,8 +411,9 @@ priv fn destroy_rings(dev: draw.DeviceHandle, mut rings: Vec<draw_diag.AsyncColo
 
 priv fn StudioHost.close(move h: StudioHost) needs { platform.Native, draw.Gpu, std.sys.Stdio, std.sys.Fs, std.sys.Signals } {
     drop_external(mut h.v037)
-    let StudioHost { desk, session, bridge, signals, shelf, scene, turntable, vfx_pic, ring, fences, g, debug, artifacts, .. } = move h
+    let StudioHost { builds, desk, session, bridge, signals, shelf, scene, turntable, vfx_pic, ring, fences, g, debug, artifacts, .. } = move h
     let _ = std.sync.Mutex.into_inner(move artifacts)
+    release_builds(move builds)
     bridge.close()
     wait_idle(g.dev)
     draw_diag.DebugRenderer.destroy(move debug)
@@ -579,6 +602,7 @@ pub fn StudioHost.update(mut h: StudioHost) needs {
         if m.has_drawable() { h.set_viewport(viewport_of(m))? }
     }
     h.profiler.enter(PROF_ADVANCE, std.sys.Clock.now())
+    v037_follow_build(mut h)
     h.advance(now)?
     h.profiler.exit(PROF_ADVANCE, std.sys.Clock.now())
     h.profiler.enter(PROF_MCP, std.sys.Clock.now())
@@ -634,7 +658,10 @@ priv fn StudioHost.advance(mut h: StudioHost, now: u64) needs {
     }
     if view.mode != .ModelWorkbench || !view.playback.playing || held { return }
     if h.workbench_controls.gait.mode == .ProceduralGait {
-        h.gait_pending_dt += std.num.min(dt, 0.25)
+        // Whole ticks of 1/60 s, so that a tick names one pose at any frame rate.
+        h.gait_clock += std.num.min(dt_ns, LONGEST_STEP_NS) * 60
+        h.gait_tick += h.gait_clock / NS_PER_SECOND
+        h.gait_clock = h.gait_clock % NS_PER_SECOND
     }
     // A window that was hidden or stopped for a while goes on from where it was.
     let step = std.num.min(dt, 0.25)
@@ -920,9 +947,11 @@ pub fn StudioHost.apply_vfx(mut h: StudioHost, cmd: VfxCommand) -> bool needs { 
 /// without mutating simulation revisions or agent history.
 pub fn StudioHost.set_workbench_controls(mut h: StudioHost, controls: studio.WorkbenchControls) {
     let next = controls.clamped()
-    if next.gait.mode != h.workbench_controls.gait.mode || next.gait.seed != h.workbench_controls.gait.seed {
+    // Another gait begins at its own tick 0.
+    if next.gait != h.workbench_controls.gait {
         h.gait_tick = 0
-        h.gait_pending_dt = 0.0
+        h.gait_clock = 0
+        h.gait_sought = false
     }
     h.workbench_controls = next
 }
@@ -1391,10 +1420,7 @@ priv fn StudioHost.compose_model(mut h: StudioHost, cam: studio.OrbitCamera, vie
     let p = posed.playback
     let generation = h.turntable[0].generation
     let ctrl = h.workbench_controls.clamped()
-    let gait_dt = h.gait_pending_dt
-    h.gait_pending_dt = 0.0
     let previews = std.mem.replace(mut h.gait_preview, [])
-    let (gait_began, gait_moved) = (false, false)
     let gkey = h.gait_key.clone()
     let gstate = h.gait_state
     let bones: Vec<studio.BoneState> = []
@@ -1408,21 +1434,30 @@ priv fn StudioHost.compose_model(mut h: StudioHost, cam: studio.OrbitCamera, vie
         if ctrl.gait.mode == .ProceduralGait && m.skeleton.is_some() {
             let key = (view.model_path.clone(), generation, ctrl.gait.seed)
             let state = (ctrl.gait.mood, ctrl.gait.speed_mps)
-            if previews.is_empty() || gkey != .Some(key.clone()) || gstate != .Some(state) {
+            if gkey is .Some(k) && k != key && !h.gait_sought {
+                h.gait_tick = 0
+                h.gait_clock = 0
+            }
+            h.gait_sought = false
+            if previews.is_empty() || gkey != .Some(key.clone()) || gstate != .Some(state) || h.gait_tick < h.gait_done {
                 previews.clear()
                 if studio.ProceduralGaitPreview.new(m, ctrl.gait) is .Some(pv) {
                     // Warm deterministically so toggling mood/speed updates the rendered pose immediately.
                     for _ in 0u64..24 {
                         let _ = pv.step(m, ctrl.gait, 1.0 / 60.0)
                     }
+                    v037_note_gait(mut h.v037, pv, 0, true)
+                    h.gait_done = 0
                     previews.push(move pv)
-                    gait_began = true
                     gkey = .Some(key)
                     gstate = .Some(state)
                 }
-            } else if gait_dt > 0.0 {
-                let _ = previews[0].step(m, ctrl.gait, gait_dt)
-                gait_moved = true
+            }
+            // From tick 0 or from the tick before, the same steps lead to the same pose.
+            while !previews.is_empty() && h.gait_done < h.gait_tick {
+                let _ = previews[0].step(m, ctrl.gait, 1.0 / 60.0)
+                h.gait_done += 1
+                if h.gait_done + INSPECTOR_TICKS > h.gait_tick { v037_note_gait(mut h.v037, previews[0], h.gait_done, false) }
             }
             if !previews.is_empty() {
                 joints = previews[0].palette.skin_matrices.clone()
@@ -1461,7 +1496,6 @@ priv fn StudioHost.compose_model(mut h: StudioHost, cam: studio.OrbitCamera, vie
     h.gait_preview = move previews
     h.gait_key = gkey
     h.gait_state = gstate
-    if gait_began || gait_moved { v037_note_gait(mut h, gait_began) }
     let .Some((desc, joints, labels)) = drawn else { return .None }
     let text: Vec<draw.TextQuad> = []
     for l in labels { h.push_label(mut text, l) }
@@ -1901,12 +1935,7 @@ priv fn StudioHost.carry_out(mut h: StudioHost, c: studio.StudioCommand) needs {
         .Scrub { frame } => {
             if view.mode == .ModelWorkbench && h.workbench_controls.gait.mode == .ProceduralGait {
                 view.playback.playing = false
-                if frame == 0 {
-                    h.gait_tick = 0
-                    h.gait_pending_dt = 0.0
-                    h.gait_preview.clear()
-                    h.gait_key = .None
-                }
+                studio_seek_gait(mut h, frame)
             } else if view.mode == .ModelWorkbench && h.takes.is_on() {
                 h.takes.scrub(frame, mut view)
             } else {
@@ -2038,7 +2067,6 @@ priv fn StudioHost.step_one(mut h: StudioHost, view: studio.StudioView) fails { 
         advance_scene(mut h, 1)?
     } else if h.workbench_controls.gait.mode == .ProceduralGait {
         next.playback.playing = false
-        h.gait_pending_dt += 1.0 / 60.0
         h.gait_tick += 1
     } else if view.mode == .ModelWorkbench && h.takes.is_on() {
         h.takes.scrub((h.takes.frame() + 1) % h.takes.frame_count(), mut next)
@@ -2593,6 +2621,14 @@ priv fn StudioHost.recent_fps(h: StudioHost) -> Option<f32> {
 }
 
 // A `priv` companion is callable in this file only. `studio_v037_host.blood` goes through these.
+
+/// Puts the gait on a tick. The next frame replays it from the start, so there is a limit to how far.
+priv fn studio_seek_gait(mut h: StudioHost, tick: u64) {
+    h.gait_tick = std.num.min(tick, GAIT_SEEK_TICKS)
+    h.gait_clock = 0
+    h.gait_sought = true
+    if tick > GAIT_SEEK_TICKS { h.say("stopped at gait tick ${h.gait_tick}, because one seek replays $GAIT_SEEK_TICKS steps at most") }
+}
 
 priv fn studio_say(mut h: StudioHost, text: str) { h.say(text) }
 
