@@ -121,6 +121,7 @@ run=$app/AppRun
 bin=$app/usr/bin
 share=$app/usr/share/myaku
 sdk=$share/sdk
+"$here/../package_dist.sh" --verify-web "$share"
 for file in "$run" "$app/myaku.desktop" "$app/myaku.png" "$bin/assets.mpak" "$sdk/sdk.lock" \
     "$share/starter/assets/fonts/"{JetBrainsMono-Regular.ttf,OFL.txt}; do
     [[ -s $file ]] || die "missing $file"

@@ -26,7 +26,7 @@ legacy_install() {
 INSTALL_DIR="${MYAKU_HOME-$HOME/.myaku}"
 [ -n "$INSTALL_DIR" ] && [ ! "$INSTALL_DIR" -ef / ] || die "MYAKU_HOME must not be empty or /"
 if ! real_file "$INSTALL_DIR/.myaku-install" && ! legacy_install; then
-  for sub in starter skills sdk sdks; do
+  for sub in starter skills sdk sdks share/myaku; do
     if [ -e "$INSTALL_DIR/$sub" ] || [ -L "$INSTALL_DIR/$sub" ]; then
       die "refusing to replace $INSTALL_DIR/$sub outside an existing Myaku installation"
     fi
@@ -88,6 +88,30 @@ mkdir -p "$INSTALL_DIR"
 # Stage on the destination filesystem. A shared bin directory may contain other tools.
 STAGING=$(mktemp -d "$INSTALL_DIR/.myaku-staging.XXXXXX")
 cp -R "$STAGE"/. "$STAGING/"
+if [ -e "$STAGING/share" ] || [ -L "$STAGING/share" ]; then
+  [ ! -L "$STAGING/share" ] && [ ! -L "$STAGING/share/myaku" ] || die "unexpected symlink in staged share"
+  [ ! -L "$INSTALL_DIR/share" ] && [ ! -L "$INSTALL_DIR/share/myaku" ] || die "refusing linked share directory"
+  (
+    cd "$STAGING/share/myaku" || exit 1
+    export LC_ALL=C
+    real_file web-SHA256SUMS.txt || exit 1
+    [ -z "$(find . \( -type l -o -name '*_tests.blood' \) -print)" ] || exit 1
+    for file in index.html myaku_web.mjs host.mjs canvas2d.mjs input2d.mjs audio_web.mjs audio_worklet.js storage_web.mjs renderer3d_webgpu.mjs; do
+      [ -s "web/$file" ] || exit 1
+    done
+    for file in wgsl_manifest.json pbr3d.vert.wgsl.pack.json pbr3d.frag.wgsl.pack.json depth.vert.wgsl.pack.json; do
+      [ -s "web_shaders/$file" ] || exit 1
+    done
+    for pkg in core assets project web_host; do
+      [ -s "web_sdk/pkg/$pkg/package.blood" ] || exit 1
+    done
+    find . -type f ! -path './web-SHA256SUMS.txt' -print | sed 's|^\./||' | sort | while IFS= read -r file; do
+      [ -s "$file" ] || exit 1
+      shasum -a 256 -- "$file" || exit 1
+    done > "$TMP_DIR/web-sums" || exit 1
+    cmp "$TMP_DIR/web-sums" web-SHA256SUMS.txt
+  ) || die "invalid web toolchain payload"
+fi
 VER_OUT=$("$STAGING/bin/myaku" --version) || die "staged myaku --version failed"
 # Release tags include a leading v, while the CLI prints the bare version.
 [ "$VER_OUT" = "myaku ${VERSION#v}" ] || die "unexpected myaku --version output: $VER_OUT"
@@ -132,9 +156,8 @@ if [ -d "$STAGING/sdk" ]; then
   [ ! -L "$STAGING/sdk" ] || die "unexpected symlink in staged sdk"
   if [ -e "$STAGING/sdk/sdk-manifest.json" ] || [ -L "$STAGING/sdk/sdk-manifest.json" ]; then
     sdk_fields=$(validate_sdk_slot_fields "$STAGING/sdk/sdk-manifest.json") || exit 1
-    set -- $sdk_fields
-    SDK_VER="$1"
-    SDK_DIGEST="$2"
+    SDK_VER=${sdk_fields% *}
+    SDK_DIGEST=${sdk_fields#* }
     SDK_PREFIX=$(printf '%s' "$SDK_DIGEST" | cut -c1-12)
     SDK_SLOT="${SDK_VER}-${SDK_PREFIX}"
     if [ -L "$INSTALL_DIR/sdks" ] || { [ -e "$INSTALL_DIR/sdks" ] && [ ! -d "$INSTALL_DIR/sdks" ]; }; then
@@ -146,8 +169,7 @@ if [ -d "$STAGING/sdk" ]; then
     if [ -e "$INSTALL_DIR/sdks/$SDK_SLOT" ]; then
       [ -d "$INSTALL_DIR/sdks/$SDK_SLOT" ] || die "existing immutable SDK slot $INSTALL_DIR/sdks/$SDK_SLOT is not a directory"
       existing_fields=$(validate_sdk_slot_fields "$INSTALL_DIR/sdks/$SDK_SLOT/sdk-manifest.json") || exit 1
-      set -- $existing_fields
-      [ "$1" = "$SDK_VER" ] && [ "$2" = "$SDK_DIGEST" ] || die "existing immutable SDK slot $INSTALL_DIR/sdks/$SDK_SLOT failed manifest verification; refusing to overwrite (remove '$INSTALL_DIR/sdks/$SDK_SLOT' and retry)"
+      [ "$existing_fields" = "$sdk_fields" ] || die "existing immutable SDK slot $INSTALL_DIR/sdks/$SDK_SLOT failed manifest verification; refusing to overwrite (remove '$INSTALL_DIR/sdks/$SDK_SLOT' and retry)"
       if [ -n "$(find "$INSTALL_DIR/sdks/$SDK_SLOT" -type l 2>/dev/null)" ]; then
         die "existing immutable SDK slot $INSTALL_DIR/sdks/$SDK_SLOT contains a symlink; refusing to overwrite (remove '$INSTALL_DIR/sdks/$SDK_SLOT' and retry)"
       fi
@@ -169,6 +191,13 @@ for file in "$STAGING/bin"/*; do
   mv -f "$file" "$INSTALL_DIR/bin/"
 done
 
+if [ -d "$STAGING/share/myaku" ]; then
+  mkdir -p "$INSTALL_DIR/share/myaku"
+  for sub in web web_sdk web_shaders web-SHA256SUMS.txt; do
+    rm -rf "${INSTALL_DIR:?}/share/myaku/$sub"
+    mv "$STAGING/share/myaku/$sub" "$INSTALL_DIR/share/myaku/$sub"
+  done
+fi
 for sub in starter skills; do
   if [ -d "$STAGING/$sub" ]; then
     rm -rf "${INSTALL_DIR:?}/$sub"

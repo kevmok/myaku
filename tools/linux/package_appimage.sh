@@ -142,6 +142,7 @@ manifest.write_text(json.dumps(m, indent=2) + "\n")
 PY
 "$work/build_sdk" --verify "$share/sdk"
 (cd "$view" && "$work/shipping_audit" --sdk "$share/sdk")
+tools/package_dist.sh --stage-web "$share"
 cp LICENSE THIRD_PARTY_NOTICES.md "$share/notices/"
 cp assets/fonts/{JetBrainsMono-Regular.ttf,OFL.txt} "$share/starter/assets/fonts/"
 
