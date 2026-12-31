@@ -2,7 +2,7 @@
 # Build offline from a pinned Linux checkout. See README.md for provisioning.
 set -euo pipefail
 export LC_ALL=C
-unset BLOOD_TOOLCHAIN_ACTIVE LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT LIBRARY_PATH
+unset BLOOD_TOOLCHAIN_ACTIVE LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT LIBRARY_PATH VERSION
 umask 022
 die() { echo "package_appimage: $*" >&2; exit 1; }
 usage() { echo "usage: $0 [--version X.Y.Z] [--out DIR] [--appdir-only] [--verify]"; }
@@ -227,7 +227,7 @@ digest_target=$base.AppDir/SHA256SUMS.txt
 if ! $dir_only; then
     artifact=$release/$base.AppImage
     digest_target=$base.AppImage
-    ARCH=x86_64 "$work/tool" --appimage-extract-and-run --no-appstream \
+    env -u VERSION ARCH=x86_64 "$work/tool" --appimage-extract-and-run --no-appstream \
         --runtime-file "$work/runtime" "$app" "$artifact"
     chmod 755 "$artifact"
     touch -d "@$SOURCE_DATE_EPOCH" "$artifact"
