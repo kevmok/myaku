@@ -95,7 +95,9 @@ function nativeReference(tape, graph) {
   mkdirSync(game)
   const names = ['core', 'assets', 'project', 'web_host']
   const members = ['game', ...names].map(n => JSON.stringify(n)).join(', ')
-  writeFileSync(join(scratch, 'workspace.blood'), `Workspace { members: [${members}] }`)
+  const toolchainLine = read(join(root, 'workspace.blood')).match(/^\s*toolchain:\s*"[^"]+"/m)?.[0]
+  const toolchain = toolchainLine ? `${toolchainLine}\n  ` : ''
+  writeFileSync(join(scratch, 'workspace.blood'), `Workspace {\n  ${toolchain}members: [${members}]\n}`)
   const deps = names.map(name => {
     cpSync(join(root, 'pkg', name), join(scratch, name), { recursive: true })
     const path = '../' + name
@@ -111,7 +113,9 @@ function nativeReference(tape, graph) {
   copyFileSync(join(proof, 'src/sim.blood'), join(game, 'sim.blood'))
   writeFileSync(join(game, 'main.blood'), driver)
   const exe = join(scratch, process.platform === 'win32' ? 'reference.exe' : 'reference')
-  blood(['build', '--frozen', 'arcade_aim2d.main', '--release', '-o', exe], { cwd: scratch })
+  const scratchEnv = { ...process.env }
+  delete scratchEnv.BLOOD_DB
+  blood(['build', '--frozen', 'arcade_aim2d.main', '--release', '-o', exe], { cwd: scratch, env: scratchEnv })
   const input = JSON.stringify({
     graph, tape,
     actions: [...readFileSync(join(proof, 'actions.json'))],
