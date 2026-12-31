@@ -53,32 +53,76 @@ pub fn hash_dir(dir: str) -> Vec<FileHash> needs { std.sys.Fs } fails { Promotio
     rows
 }
 
-// Each observed file consumes exactly one manifest entry. Paths are diagnostic
-// only. An extra copy of the payload cannot stand in for its enclosing archive.
+// Consume each expected path once, including its size and content identity.
 priv fn compare_files(m: CandidateManifest, dir: str) -> u64 needs { std.sys.Fs } fails { PromotionError } {
-    let expected: Map<str, u64> = Map.new()
+    let expected: Map<str, Artifact> = Map.new()
     for t in m.targets {
-        for a in t.artifacts { expected.insert(a.sha256.clone(), a.bytes) }
+        for a in t.artifacts { expected.insert(a.name.clone(), a.clone()) }
     }
     let rows = hash_dir(dir)?
     if rows.len() < expected.len() { fail .MissingTarget }
     for row in rows {
-        if expected.remove(row.sha256) != .Some(row.bytes) { fail .ArtifactByteMismatch }
+        let .Some(a) = expected.remove(row.name) else { fail .ArtifactByteMismatch }
+        if a.sha256 != row.sha256 || a.bytes != row.bytes { fail .ArtifactByteMismatch }
     }
     rows.len()
 }
 
-priv fn check_soak(s: SoakRecord, digest: str, minimum: u64) needs { std.sys.Clock } fails { PromotionError } {
-    if s.candidate_manifest_sha256 != digest || s.elapsed_hours < minimum
-        || s.hourly_checks < s.elapsed_hours || s.failures != 0 || s.monitoring_gaps != 0
-        || !s.started_utc.ends_with("Z") || !s.completed_utc.ends_with("Z") {
+priv fn utc_ns(value: str) -> i64 fails { PromotionError } {
+    if !value.ends_with("Z") { fail .PrematurePromotion }
+    let time = std.time.parse_rfc3339(value) catch { _ => fail .PrematurePromotion }
+    if time.ns < 0 { fail .PrematurePromotion }
+    time.ns
+}
+
+priv fn host_matches(host: HostSoakRecord) -> bool {
+    match host.target {
+        "macos_universal" => host.host_os == "macos" && (host.host_arch == "arm64" || host.host_arch == "x86_64")
+        "linux_x86_64" => host.host_os == "linux" && host.host_arch == "x86_64"
+        "windows_x86_64" => host.host_os == "windows" && host.host_arch == "x86_64"
+        _ => false
+    }
+}
+
+priv fn check_host(host: HostSoakRecord, gates: GateReceipts, digest: str, minimum: u64)
+    needs { std.sys.Clock } fails { PromotionError } {
+    if !host_matches(host) || host.bundle_artifact != gates.bundle_artifact || host.bundle_sha256 != gates.bundle_sha256
+        || host.candidate_manifest_sha256 != digest || host.samples.is_empty() || host.samples.len() < minimum {
         fail .PrematurePromotion
     }
-    let start = std.time.parse_rfc3339(s.started_utc) catch { _ => fail .PrematurePromotion }
-    let end = std.time.parse_rfc3339(s.completed_utc) catch { _ => fail .PrematurePromotion }
-    if start.ns < 0 || end < start || end > std.sys.Clock.wall()
-        || (end.ns - start.ns).to_u64() / 3_600_000_000_000 != s.elapsed_hours {
+    let start = utc_ns(host.started_utc)?
+    let end = utc_ns(host.completed_utc)?
+    if end < start || end > std.sys.Clock.wall().ns || host.elapsed_hours < minimum
+        || (end - start).to_u64() / 3_600_000_000_000 != host.elapsed_hours {
         fail .PrematurePromotion
+    }
+    let previous = start
+    for i in 0..host.samples.len() {
+        let sample = host.samples[i]
+        let time = utc_ns(sample.timestamp_utc)?
+        if sample.cycle != i + 1 || !sample.ok || sample.manifest_sha256 != digest
+            || sample.bundle_sha256 != gates.bundle_sha256 || !digest_valid(sample.replay_digest)
+            || sample.replay_digest != host.samples[0].replay_digest
+            || (i == 0 && time != start) || (i > 0 && time <= previous)
+            || time - previous > 4_500_000_000_000 {
+            fail .PrematurePromotion
+        }
+        previous = time
+    }
+    if previous != end { fail .PrematurePromotion }
+}
+
+priv fn check_soak(s: SoakRecord, m: CandidateManifest, digest: str, minimum: u64)
+    needs { std.sys.Clock } fails { PromotionError } {
+    if s.targets.len() != m.targets.len() { fail .PrematurePromotion }
+    for t in m.targets {
+        let found = false
+        for host in s.targets {
+            if host.target != t.name { continue }
+            check_host(host, t.gate_receipts, digest, minimum)?
+            found = true
+        }
+        if !found { fail .PrematurePromotion }
     }
 }
 
@@ -95,11 +139,11 @@ pub fn verify(manifest: str, artifacts: str, soak: str, request: PromotionReques
     if m.run_id != request.expected_run_id { fail .WrongRunId }
     if m.version != request.expected_version { fail .WrongVersion }
     let launch = !request.allow_rehearsal
-    validate(m, launch || request.require_signed, launch || request.require_notarized)?
+    validate(m, launch || request.require_signed, launch || request.require_notarized, request.allow_rehearsal)?
     let raw = std.sys.Fs.read_text(soak) catch { _ => fail .PrematurePromotion }
     let s = std.json.decode<SoakRecord>(raw) catch { _ => fail .PrematurePromotion }
     let hours = if launch { std.num.max(LAUNCH_HOURS, request.require_soak_hours) } else { request.require_soak_hours }
-    check_soak(s, digest, hours)?
+    check_soak(s, m, digest, hours)?
     compare_files(m, artifacts)?
 }
 
@@ -115,7 +159,7 @@ priv fn write_new(path: str, text: str) needs { std.sys.Fs } fails { PromotionEr
     std.sys.Fs.write_all(fd, text) catch { _ => fail .OutputFailed }
 }
 
-// CI supplies a schema-v1 draft assembled from hash-dir and protected job
+// CI supplies a schema-v2 draft assembled from hash-dir and protected job
 // receipts. Check the bytes before freezing it, never repair a stale digest.
 pub fn create_manifest(metadata: str, artifacts: str, out: str) -> str needs { std.sys.Fs } fails { PromotionError } {
     freeze(metadata, artifacts, out, false)?
@@ -123,7 +167,7 @@ pub fn create_manifest(metadata: str, artifacts: str, out: str) -> str needs { s
 
 priv fn freeze(metadata: str, artifacts: str, out: str, rehearsal: bool) -> str needs { std.sys.Fs } fails { PromotionError } {
     let (m, _) = read_manifest(metadata)?
-    validate(m, !rehearsal, !rehearsal)?
+    validate(m, !rehearsal, !rehearsal, rehearsal)?
     let _ = compare_files(m, artifacts)?
     m.targets.sort_by { a, b => a.name.cmp(b.name) }
     for t in mut m.targets { t.artifacts.sort_by { a, b => a.name.cmp(b.name) } }
