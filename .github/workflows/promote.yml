@@ -1,0 +1,222 @@
+name: Promote frozen candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_run_id:
+        description: Exact successful Release dispatch run ID
+        required: true
+        type: string
+      commit_sha:
+        description: Full lowercase 40-hex candidate commit
+        required: true
+        type: string
+      version:
+        description: Final X.Y.Z version
+        required: true
+        type: string
+      soak_json_b64:
+        description: Base64 of the detached soak.json (single line)
+        required: true
+        type: string
+      min_soak_hours:
+        description: Minimum observed whole hours (below 72 only in a dry run)
+        required: true
+        type: string
+        default: '72'
+      require_signed:
+        description: Require signed targets (mandatory for publication)
+        required: true
+        type: boolean
+        default: true
+      require_notarized:
+        description: Require macOS notarization (mandatory for publication)
+        required: true
+        type: boolean
+        default: true
+      dry_run:
+        description: Verify only, without tagging or publishing
+        required: true
+        type: boolean
+        default: true
+
+concurrency:
+  group: promote-${{ inputs.version }}
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  contents: read
+  attestations: read
+
+env:
+  RUN_ID: ${{ inputs.candidate_run_id }}
+  SHA: ${{ inputs.commit_sha }}
+  VERSION: ${{ inputs.version }}
+  HOURS: ${{ inputs.min_soak_hours }}
+  REQUIRE_SIGNED: ${{ inputs.require_signed }}
+  REQUIRE_NOTARIZED: ${{ inputs.require_notarized }}
+  DRY_RUN: ${{ inputs.dry_run }}
+  BLOOD_VERSION: '0.0.28'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    outputs:
+      digest: ${{ steps.identity.outputs.digest }}
+    steps:
+      - name: Reject mutable selectors, tag builds and relaxed publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ $RUN_ID =~ ^[1-9][0-9]*$ && $SHA =~ ^[a-f0-9]{40}$ ]]
+          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $HOURS =~ ^(0|[1-9][0-9]{0,7})$ ]]
+          if [[ $DRY_RUN != true ]]; then
+            [[ $REQUIRE_SIGNED == true && $REQUIRE_NOTARIZED == true && $HOURS -ge 72 ]]
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" > "$RUNNER_TEMP/run.json"
+          jq -e '.path == ".github/workflows/release.yml" and .event == "workflow_dispatch"
+               and .conclusion == "success" and .head_sha == env.SHA and .run_attempt == 1
+               and .head_repository.full_name == env.GITHUB_REPOSITORY' "$RUNNER_TEMP/run.json"
+
+      - &checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit_sha }}
+          persist-credentials: false
+      - &download
+        name: Download only the requested immutable run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ $(git rev-parse HEAD) == "$SHA" ]]
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "candidate-$RUN_ID" --dir candidate
+      - name: Authenticate manifest, toolchain and individual provenance subjects
+        id: identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd candidate
+          manifest=candidate-manifest.json
+          attest() {
+            gh attestation verify "$@" --repo "$GITHUB_REPOSITORY" --source-digest "$SHA" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
+          }
+          attest "$manifest"
+          sha256sum "$manifest" | cmp - candidate-manifest.sha256
+          jq -e --arg sdk "$(sha256sum sdk-set.json | cut -d' ' -f1)" \
+            --arg lock "$(sha256sum ../package.lock | cut -d' ' -f1)" '
+            .workflow_ref == (env.GITHUB_REPOSITORY + "/.github/workflows/release.yml@" + env.SHA)
+            and .blood_version == env.BLOOD_VERSION and .sdl3_version == "3.4.22"
+            and .sdk_digest == $sdk and .package_lock_sha256 == $lock
+            and all(.targets[].artifacts[]; .name | test("^[A-Za-z0-9][A-Za-z0-9._-]*$"))
+          ' "$manifest"
+          for target in macos_universal linux_x86_64 windows_x86_64; do
+            proof="evidence/$target/provenance.json"
+            digest=$(sha256sum "$proof" | cut -d' ' -f1)
+            jq -e --arg target "$target" --arg digest "$digest" \
+              '.targets[] | select(.name == $target) | .attestation_digest == $digest' "$manifest"
+            jq -r --arg target "$target" '.targets[] | select(.name == $target) | .artifacts[].name' "$manifest" |
+              while read -r file; do attest "artifacts/$file" --bundle "$proof"; done
+          done
+          echo "digest=$(cut -d' ' -f1 candidate-manifest.sha256)" >> "$GITHUB_OUTPUT"
+
+      - name: Require the soak to start after the candidate was frozen
+        env:
+          SOAK: ${{ inputs.soak_json_b64 }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$SOAK" | base64 --decode |
+            jq -e --slurpfile run "$RUNNER_TEMP/run.json" '(.started_utc | fromdateiso8601) >= ($run[0].updated_at | fromdateiso8601)'
+
+      - &install
+        name: Install the pinned verifier toolchain
+        run: |
+          set -euo pipefail
+          (
+            cd "$RUNNER_TEMP"
+            archive="blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+            base="https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION"
+            curl --retry 3 -fsSL "$base/$archive" -o "$archive"
+            curl --retry 3 -fsSL "$base/SHA256SUMS.txt" | grep -F "  $archive" | sha256sum -c -
+            mkdir blood
+            tar -xzf "$archive" -C blood
+          )
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/blood/blood" pkg fetch
+
+      - &verify
+        name: Verify all bytes, identity, gates and detached soak
+        env:
+          SOAK: ${{ inputs.soak_json_b64 }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$SOAK" | base64 --decode > "$RUNNER_TEMP/soak.json"
+          flags=()
+          if [[ $DRY_RUN == true ]]; then
+            flags+=(--allow-rehearsal --require-signed "$REQUIRE_SIGNED" --require-notarized "$REQUIRE_NOTARIZED")
+          fi
+          blood run --frozen tools/promotion -- verify --manifest candidate/candidate-manifest.json \
+            --artifacts candidate/artifacts --sha "$SHA" --run-id "$RUN_ID" --version "$VERSION" \
+            --soak "$RUNNER_TEMP/soak.json" --min-soak-hours "$HOURS" "${flags[@]}"
+
+  publish:
+    needs: verify
+    if: inputs.dry_run == false
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - *checkout
+      - *download
+      - name: Require the same authenticated manifest before using write access
+        env:
+          DIGEST: ${{ needs.verify.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ $DIGEST =~ ^[0-9a-f]{64}$ && $DRY_RUN == false ]]
+          echo "$DIGEST  candidate/candidate-manifest.json" | sha256sum -c -
+          cd candidate/artifacts
+          jq -r '.targets[].artifacts[] | "\(.sha256)  \(.name)"' ../candidate-manifest.json | sha256sum -c -
+      - *install
+      - *verify
+      - name: Create or verify the annotated tag and publish the frozen files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          api="repos/$GITHUB_REPOSITORY/git"
+          # Use the repository GITHUB_TOKEN so the tag cannot start a second release build.
+          existing=$(gh api "$api/matching-refs/tags/$tag" |
+            jq -er --arg ref "refs/tags/$tag" '[.[] | select(.ref == $ref)] | length')
+          if [[ $existing == 0 ]]; then
+            object=$(gh api "$api/tags" -f tag="$tag" -f message="Myaku $tag, candidate $RUN_ID" \
+              -f object="$SHA" -f type=commit --jq .sha)
+            gh api "$api/refs" -f ref="refs/tags/$tag" -f sha="$object"
+          fi
+          object=$(gh api "$api/ref/tags/$tag" | jq -er 'select(.object.type == "tag") | .object.sha')
+          gh api "$api/tags/$object" | jq -e --arg tag "$tag" \
+            '.tag == $tag and .object.type == "commit" and .object.sha == env.SHA'
+          gh release create "$tag" --verify-tag --generate-notes candidate/artifacts/*
+
+      - name: Compare every public download with the frozen manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          downloads=$(mktemp -d)
+          trap 'rm -rf "$downloads"' EXIT
+          gh release download "v$VERSION" --dir "$downloads"
+          blood run --frozen tools/promotion -- verify-downloads \
+            --manifest candidate/candidate-manifest.json --downloads "$downloads"
+          jq -r '.targets[].artifacts[] | "\(.sha256)  \(.name)"' candidate/candidate-manifest.json |
+            (cd "$downloads" && sha256sum -c -)
