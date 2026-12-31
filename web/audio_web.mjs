@@ -9,11 +9,19 @@ export class MyakuWebAudio {
     this.closed = this.playing = false;
     this.epoch = this.request = 0;
     this.pending = new Map();
+    this.transition = Promise.resolve();
     this.onState = () => this.sync();
     this.onVisibility = () => {
       this.sync();
-      const change = document.hidden ? this.context.suspend() : this.context.resume();
-      change.catch(error => { if (!this.closed) this.error = error; });
+      const ctx = this.context;
+      if (!ctx) return;
+      this.transition = this.transition.then(async () => {
+        if (this.closed || this.context !== ctx || ctx.state === 'closed') return;
+        const want = document.hidden ? 'suspended' : 'running';
+        if (ctx.state === want) return;
+        await (document.hidden ? ctx.suspend() : ctx.resume());
+        if (!this.closed && this.context === ctx) this.sync();
+      }).catch(error => { if (!this.closed) this.error = error; });
     };
   }
 

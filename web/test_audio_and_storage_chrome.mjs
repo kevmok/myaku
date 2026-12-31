@@ -187,10 +187,12 @@ async function audio() {
         peaks().every(value => value > 0.1), 'Interrupted state recovery');
   visibility(true);
   visibility(false);
+  await until(() => ctx.state === 'running' && host.playing, 'Rapid visibility resume');
   await sleep(200);
   const rapid = await host.stats();
   check(ctx.state === 'running' && starts === 5 && rapid.framesRendered > recovered.framesRendered + 4096 &&
-        !rapid.underruns && rapid.highWaterFrames <= 4096, 'Rapid visibility recovery');
+        !rapid.underruns && rapid.highWaterFrames <= 4096,
+        'Rapid visibility recovery ' + JSON.stringify({ state: ctx.state, starts, rapid, recovered }));
 
   // Deliberately overfill a separate real processor. FIFO stats see the entire
   // oversized block before or after rendering, with the same exact drop count.
