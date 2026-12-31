@@ -1,0 +1,585 @@
+// Pure-Blood Audio Workbench: audition, adjust and undo one cue of an audio bank.
+// Every measurement renders offline through `myaku_audio`, so nothing here needs an output
+// device. The authored bank stays untouched. Edits live in a mix table beside it.
+namespace studio
+
+pub const AUDIO_WORKBENCH_SCHEMA: u32 = 1
+pub const CUE_SILENCE_DB: f32 = -80.0
+/// The bank format stores linear cue gain up to 2.
+pub const CUE_MAX_GAIN_DB: f32 = 6.0206
+
+@derive(Eq, Show)
+pub enum AudioWorkbenchError {
+    UnknownCue { cue_id: str }
+    NoSelection
+    /// A non-finite mix value. Finite values clamp to their range instead.
+    InvalidValue { field: str }
+    /// The bank was rejected, or the cue could not be rendered (for example a missing WAV).
+    Bank { detail: str }
+    BadDocument { detail: str }
+}
+
+@derive(Eq, Show)
+pub enum AudioDeviceState {
+    Available
+    Unavailable { reason: str }
+}
+
+pub fn AudioDeviceState.from_error(e: myaku_audio.AudioError) -> AudioDeviceState {
+    .Unavailable { reason: match e {
+        .OpenFailed => "no output device could be opened"
+        .WriteFailed => "the output device stopped accepting audio"
+        .DeviceControlFailed => "the output device did not respond"
+    } }
+}
+
+/// How one cue is mixed. `bus` uses the bank document's names (`sfx`, `ui`, ...).
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CueMixBinding {
+    pub cue_id: str
+    pub bus: str
+    pub gain_db: f32
+    pub pitch_scale: f32 = 1.0
+    pub pan: f32 = 0.0
+    /// Distance attenuation, plus positional pan when `binaural` is off.
+    pub spatial: bool = false
+    pub doppler: bool = false
+    pub binaural: bool = false
+}
+
+/// The mix a bank cue has before anyone edits it.
+pub fn CueMixBinding.authored(cue: myaku_audio.BankSoundCueDef) -> CueMixBinding {
+    let gain_db = if cue.gain <= 0.0 { CUE_SILENCE_DB }
+        else { std.f32.clamp(20.0 * std.f32.log10(cue.gain), CUE_SILENCE_DB, CUE_MAX_GAIN_DB) }
+    CueMixBinding { cue_id: cue.id.clone(), bus: cue.bus.clone(), gain_db, spatial: cue.kind == "spatial" }
+}
+
+pub fn CueMixBinding.digest(b: CueMixBinding) -> u64 { text_digest(std.json.encode(b)) }
+
+/// The fields to change. Absent fields keep their value.
+@derive(Copy, Eq, Show)
+pub struct CueMixEdit {
+    pub bus: Option<myaku_audio.AudioBus> = .None
+    pub gain_db: Option<f32> = .None
+    pub pitch_scale: Option<f32> = .None
+    pub pan: Option<f32> = .None
+    pub spatial: Option<bool> = .None
+    pub doppler: Option<bool> = .None
+    pub binaural: Option<bool> = .None
+}
+
+pub fn audio_bus_name(bus: myaku_audio.AudioBus) -> str {
+    match bus {
+        .Master => "master"
+        .Music => "music"
+        .Dialogue => "dialogue"
+        .Sfx => "sfx"
+        .Ambience => "ambience"
+        .Ui => "ui"
+    }
+}
+
+priv fn known_bus(name: str) -> bool {
+    for i in 0..myaku_audio.AUDIO_BUS_COUNT {
+        if audio_bus_name(myaku_audio.AudioBus.from_index(i)) == name { return true }
+    }
+    false
+}
+
+priv fn mix_value(field: str, v: f32, lo: f32, hi: f32) -> f32 fails { AudioWorkbenchError } {
+    if !v.is_finite() { fail .InvalidValue { field: field.clone() } }
+    std.f32.clamp(v, lo, hi)
+}
+
+pub fn CueMixBinding.apply(b: CueMixBinding, e: CueMixEdit) -> CueMixBinding fails { AudioWorkbenchError } {
+    let next = b.clone()
+    if e.bus is .Some(bus) { next.bus = audio_bus_name(bus) }
+    if e.gain_db is .Some(v) { next.gain_db = mix_value("gain_db", v, CUE_SILENCE_DB, CUE_MAX_GAIN_DB)? }
+    if e.pitch_scale is .Some(v) { next.pitch_scale = mix_value("pitch_scale", v, 0.25, 4.0)? }
+    if e.pan is .Some(v) { next.pan = mix_value("pan", v, -1.0, 1.0)? }
+    next.spatial = e.spatial ?? b.spatial
+    next.doppler = e.doppler ?? b.doppler
+    next.binaural = e.binaural ?? b.binaural
+    next
+}
+
+/// Where the cue plays. One-shot voices are positioned once, at their onset, as in the game.
+@derive(Copy)
+pub struct AuditionContext {
+    pub listener: myaku_audio.AudioListener3D = myaku_audio.AudioListener3D.default()
+    pub source: myaku_audio.AudioEmitter3D = myaku_audio.AudioEmitter3D { pos_x: 2.0, pos_z: -2.0 }
+    pub doppler: myaku_audio.DopplerConfig = myaku_audio.DopplerConfig {}
+    pub binaural: myaku_audio.BinauralConfig = myaku_audio.BinauralConfig {}
+    pub duration_s: f64 = 0.6
+}
+
+/// Measured from the stereo output after bus and master gain.
+@derive(Copy, Eq, Show)
+pub struct AudioCaptureMetrics {
+    pub frames: u64
+    pub rms_l: f32
+    pub rms_r: f32
+    pub rms: f32
+    pub peak_l: f32
+    pub peak_r: f32
+    /// `-1` is left only, `1` is right only.
+    pub stereo_balance: f32
+    pub onset_l: Option<u64>
+    pub onset_r: Option<u64>
+    /// FNV-1a over every sample. Compare digests from the same build and platform only.
+    pub digest: u64
+}
+
+pub struct AudioAudition {
+    pub cue_id: str
+    pub bus: str
+    pub sample_rate: u32
+    pub samples: Vec<f32>
+    pub metrics: AudioCaptureMetrics
+    /// `0` when the mix made the cue inaudible.
+    pub layers_triggered: u32
+    /// Pitch scale times Doppler, before per-layer rates and jitter.
+    pub playback_rate: f32
+    pub doppler: Option<myaku_audio.DopplerResult>
+    pub binaural: Option<myaku_audio.BinauralCues>
+    /// Whether the host can also play the capture aloud.
+    pub playable: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct CaptureDelta {
+    pub identical: bool
+    pub rms_db: f32
+    pub peak_db: f32
+    pub balance: f32
+}
+
+@derive(Eq, Show)
+priv struct RememberedCapture {
+    cue_id: str
+    mix_digest: u64
+    metrics: AudioCaptureMetrics
+    doppler_ratio: f32
+}
+
+/// The saved project: the bank as authored, the mix table, and the events that fire its cues.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AudioWorkbenchDoc {
+    pub schema_version: u32 = AUDIO_WORKBENCH_SCHEMA
+    pub bank: myaku_audio.BankAudioDoc
+    pub mix: Vec<CueMixBinding> = []
+    pub events: Vec<myaku_audio.ScheduledCueEvent> = []
+}
+
+/// A runtime bank with bus and gain applied.
+@derive(Eq, Show)
+pub struct AudioBankExport {
+    pub json: str
+    /// Cues whose pitch, pan or 3D toggles have no field in the bank format. The game must apply them.
+    pub partial: Vec<str>
+}
+
+/// Panel state for `StudioSnapshot`.
+@derive(Eq, Show)
+pub struct AudioWorkbenchSummary {
+    pub bank_id: str
+    pub revision: u64
+    pub cues: Vec<CueMixBinding>
+    pub selected: Option<str>
+    /// The selected cue's mix, including an uncommitted preview.
+    pub binding: Option<CueMixBinding>
+    pub previewing: bool
+    /// Events and beat markers that fire the selected cue.
+    pub bound_events: u64
+    /// Whether the person at the desk can undo or redo. Agents keep their own history.
+    pub can_undo: bool
+    pub can_redo: bool
+    pub device: AudioDeviceState
+    /// The last audition of the selected cue.
+    pub capture: Option<AudioCaptureMetrics>
+    pub doppler_ratio: f32
+    /// The mix changed after `capture` was rendered.
+    pub capture_stale: bool
+    pub reference: Option<CaptureDelta>
+}
+
+pub struct AudioWorkbench {
+    pub context: AuditionContext = AuditionContext {}
+    pub device: AudioDeviceState = .Available
+    priv bank: myaku_audio.BankAudioDoc
+    priv events: Vec<myaku_audio.ScheduledCueEvent>
+    priv wavs: Map<str, Vec<u8>>
+    /// Committed mixes, in bank order. A preview never touches them.
+    priv mix: Vec<CueMixBinding>
+    priv selected: Option<u64> = .None
+    priv pending: Option<CueMixBinding> = .None
+    priv tx: TransactionCoordinator = TransactionCoordinator.new()
+    priv last: Option<RememberedCapture> = .None
+    priv reference: Option<RememberedCapture> = .None
+}
+
+priv fn text_digest(text: str) -> u64 { core.fnv1a_str(core.FNV1A_OFFSET_BASIS, text) }
+
+/// Opens a bank document with every cue at its authored mix. Validates it as the game would.
+pub fn AudioWorkbench.from_bank_json(
+    json: str
+    events: [myaku_audio.ScheduledCueEvent] = []
+    wavs: Map<str, Vec<u8>> = Map.new()
+) -> AudioWorkbench fails { AudioWorkbenchError } {
+    let rt = myaku_audio.AudioBankRuntime.from_json_with_wavs(json, wavs) catch { e => fail .Bank { detail: "$e" } }
+    let bank = move rt.doc
+    for ev in events {
+        if cue_index(bank, ev.cue_id).is_none() { fail .UnknownCue { cue_id: ev.cue_id.clone() } }
+    }
+    AudioWorkbench {
+        mix: [CueMixBinding.authored(c) for c in bank.cues]
+        bank: move bank
+        events: [ev.clone() for ev in events]
+        wavs: move rt.wav_blobs
+    }
+}
+
+/// Reopens a saved project. A cue without a saved mix keeps its authored one.
+pub fn AudioWorkbench.load_json(json: str, wavs: Map<str, Vec<u8>> = Map.new()) -> AudioWorkbench fails { AudioWorkbenchError } {
+    let doc = std.json.decode<AudioWorkbenchDoc>(json) catch { e => fail .BadDocument { detail: "$e" } }
+    if doc.schema_version != AUDIO_WORKBENCH_SCHEMA {
+        fail .BadDocument { detail: "unsupported schema_version ${doc.schema_version} (expected $AUDIO_WORKBENCH_SCHEMA)" }
+    }
+    let w = AudioWorkbench.from_bank_json(std.json.encode(doc.bank), doc.events, wavs)?
+    let seen: Set<str> = []
+    for b in doc.mix {
+        let i = cue_index(w.bank, b.cue_id) ?? fail .UnknownCue { cue_id: b.cue_id.clone() }
+        if !seen.insert(b.cue_id.clone()) { fail .BadDocument { detail: "duplicate mix for cue '${b.cue_id}'" } }
+        if !known_bus(b.bus) { fail .BadDocument { detail: "cue '${b.cue_id}': unknown bus '${b.bus}'" } }
+        let clean = b.apply(CueMixEdit { gain_db: .Some(b.gain_db), pitch_scale: .Some(b.pitch_scale), pan: .Some(b.pan) })?
+        if clean != b { fail .BadDocument { detail: "cue '${b.cue_id}': mix value out of range" } }
+        w.mix[i] = move clean
+    }
+    w
+}
+
+pub fn AudioWorkbench.save_json(w: AudioWorkbench) -> str {
+    std.json.encode(AudioWorkbenchDoc {
+        bank: w.bank.clone()
+        mix: [b.clone() for b in w.mix]
+        events: [ev.clone() for ev in w.events]
+    })
+}
+
+pub fn AudioWorkbench.export_bank(w: AudioWorkbench) -> AudioBankExport {
+    let bank = w.bank.clone()
+    let partial: Vec<str> = []
+    for i in 0..bank.cues.len() {
+        let b = w.mix[i]
+        let was = CueMixBinding.authored(w.bank.cues[i])
+        if b.pitch_scale != was.pitch_scale || b.pan != was.pan || b.spatial != was.spatial || b.doppler || b.binaural {
+            partial.push(b.cue_id.clone())
+        }
+        mix_into_cue(mut bank.cues[i], b)
+    }
+    AudioBankExport { json: std.json.encode(bank), partial: move partial }
+}
+
+priv fn cue_index(bank: myaku_audio.BankAudioDoc, cue_id: str) -> Option<u64> {
+    for i in 0..bank.cues.len() { if bank.cues[i].id == cue_id { return .Some(i) } }
+    .None
+}
+
+// An untouched gain keeps its authored bits instead of a round trip through decibels.
+priv fn mix_into_cue(mut cue: myaku_audio.BankSoundCueDef, b: CueMixBinding) {
+    if b.gain_db != CueMixBinding.authored(cue).gain_db {
+        cue.gain = if b.gain_db <= CUE_SILENCE_DB { 0.0 } else { std.f32.min(2.0, std.f32.pow(10.0, b.gain_db / 20.0)) }
+    }
+    cue.bus = b.bus.clone()
+}
+
+/// Selects the cue to audition and edit. Drops a preview of another cue.
+pub fn AudioWorkbench.select_cue(mut w: AudioWorkbench, cue_id: str) fails { AudioWorkbenchError } {
+    let i = cue_index(w.bank, cue_id) ?? fail .UnknownCue { cue_id: cue_id.clone() }
+    if w.selected != .Some(i) { let _ = w.cancel_preview() }
+    w.selected = .Some(i)
+}
+
+/// The committed mix of a cue.
+pub fn AudioWorkbench.binding(w: AudioWorkbench, cue_id: str) -> Option<CueMixBinding> {
+    let i = cue_index(w.bank, cue_id)?
+    .Some(w.mix[i].clone())
+}
+
+/// The mix an audition hears: the preview if this cue has one, otherwise the committed mix.
+priv fn AudioWorkbench.live(w: AudioWorkbench, i: u64) -> CueMixBinding {
+    if w.selected == .Some(i) && w.pending is .Some(p) { p.clone() } else { w.mix[i].clone() }
+}
+
+/// Digest of the serialized committed mixes of every cue except `cue_id`.
+pub fn AudioWorkbench.unrelated_digest(w: AudioWorkbench, cue_id: str) -> u64 {
+    text_digest(std.json.encode([b.clone() for b in w.mix if b.cue_id != cue_id]))
+}
+
+/// Digest of the serialized events and beat markers.
+pub fn AudioWorkbench.timing_digest(w: AudioWorkbench) -> u64 {
+    core.fnv1a_str(text_digest(std.json.encode(w.events)), std.json.encode(w.bank.beat_markers))
+}
+
+priv fn AudioWorkbench.live_digest(w: AudioWorkbench) -> u64 {
+    text_digest(std.json.encode([w.live(i) for i in 0..w.mix.len()]))
+}
+
+// ── Edits ──
+
+/// Applies `edit` on top of the selected cue's preview, starting one if needed. No revision until `commit_preview`.
+pub fn AudioWorkbench.preview(mut w: AudioWorkbench, edit: CueMixEdit, actor: author.EditActor = .Human) -> CueMixBinding fails { AudioWorkbenchError } {
+    let i = w.selected ?? fail .NoSelection
+    let next = w.live(i).apply(edit)?
+    if !w.tx.gesture.active {
+        w.tx.begin_gesture(actor, "audio", w.mix[i].cue_id, "Edit cue mix", w.mix[i].gain_db, std.json.encode(w.mix[i]))
+    }
+    let _ = w.tx.preview_gesture(next.gain_db)
+    w.pending = .Some(next.clone())
+    next
+}
+
+/// Commits the preview as at most one revision. Returns `.None` without a preview.
+pub fn AudioWorkbench.commit_preview(mut w: AudioWorkbench) -> Option<EditReceipt> {
+    let i = w.selected?
+    let next = w.pending?.clone()
+    let (_, receipt) = w.tx.commit_gesture(std.json.encode(next))
+    if receipt.committed { w.mix[i] = next }
+    w.pending = .None
+    .Some(receipt)
+}
+
+pub fn AudioWorkbench.cancel_preview(mut w: AudioWorkbench) -> Option<EditReceipt> {
+    if w.pending.is_none() { return .None }
+    let (_, _, receipt) = w.tx.cancel_gesture()
+    w.pending = .None
+    .Some(receipt)
+}
+
+/// Commits one edit without a preview. An open preview based on the older revision then conflicts on commit.
+pub fn AudioWorkbench.edit(mut w: AudioWorkbench, cue_id: str, edit: CueMixEdit, actor: author.EditActor = .Human) -> EditReceipt fails { AudioWorkbenchError } {
+    let i = cue_index(w.bank, cue_id) ?? fail .UnknownCue { cue_id: cue_id.clone() }
+    let next = w.mix[i].apply(edit)?
+    let receipt = w.tx.commit(EditTransaction {
+        actor, base_revision: w.tx.revision, domain: "audio", target: cue_id.clone(), summary: "Edit cue mix"
+    }, std.json.encode(w.mix[i]), std.json.encode(next))
+    if receipt.committed { w.mix[i] = move next }
+    receipt
+}
+
+priv fn AudioWorkbench.restore(mut w: AudioWorkbench, state: str) -> bool {
+    let b = std.json.decode<CueMixBinding>(state) ?? return false
+    let i = cue_index(w.bank, b.cue_id) ?? return false
+    w.mix[i] = move b
+    true
+}
+
+/// Drops any preview, then reverts the actor's last committed edit.
+pub fn AudioWorkbench.undo(mut w: AudioWorkbench, actor: author.EditActor = .Human) -> bool {
+    let _ = w.cancel_preview()
+    let .Some(e) = w.tx.undo(.Some(actor)) else { return false }
+    w.restore(e.before_state)
+}
+
+pub fn AudioWorkbench.redo(mut w: AudioWorkbench, actor: author.EditActor = .Human) -> bool {
+    let _ = w.cancel_preview()
+    let .Some(e) = w.tx.redo(.Some(actor)) else { return false }
+    w.restore(e.after_state)
+}
+
+// ── Audition ──
+
+priv fn channel_db(now: f32, was: f32) -> f32 {
+    20.0 * std.f32.log10(std.f32.max(now, 0.000001) / std.f32.max(was, 0.000001))
+}
+
+pub fn AudioCaptureMetrics.delta(now: AudioCaptureMetrics, reference: AudioCaptureMetrics) -> CaptureDelta {
+    CaptureDelta {
+        identical: now.frames == reference.frames && now.digest == reference.digest
+        rms_db: channel_db(now.rms, reference.rms)
+        peak_db: channel_db(std.f32.max(now.peak_l, now.peak_r), std.f32.max(reference.peak_l, reference.peak_r))
+        balance: now.stereo_balance - reference.stereo_balance
+    }
+}
+
+/// Measures interleaved stereo samples.
+pub fn measure_capture(stereo: [f32]) -> AudioCaptureMetrics {
+    let frames = stereo.len() / 2
+    let sum: [f64; 2] = [0.0; 2]
+    let peak: [f32; 2] = [0.0; 2]
+    let onset: [Option<u64>; 2] = [.None; 2]
+    let digest = core.FNV1A_OFFSET_BASIS
+    for f in 0..frames {
+        for ch in 0..2u64 {
+            let s = stereo[f * 2 + ch]
+            digest = core.fnv1a_f32(digest, s)
+            sum[ch] += s.to_f64() * s.to_f64()
+            peak[ch] = std.f32.max(peak[ch], s.abs())
+            if onset[ch].is_none() && s.abs() >= myaku_audio.BANK_ONSET_THRESHOLD { onset[ch] = .Some(f) }
+        }
+    }
+    let n = std.num.max(1, frames).to_f64()
+    let rms_l = std.f64.sqrt(sum[0] / n).to_f32()
+    let rms_r = std.f64.sqrt(sum[1] / n).to_f32()
+    let total = rms_l + rms_r
+    AudioCaptureMetrics {
+        frames, rms_l, rms_r, digest
+        rms: std.f64.sqrt((sum[0] + sum[1]) / (2.0 * n)).to_f32()
+        peak_l: peak[0]
+        peak_r: peak[1]
+        stereo_balance: if total > 0.0 { (rms_r - rms_l) / total } else { 0.0 }
+        onset_l: onset[0]
+        onset_r: onset[1]
+    }
+}
+
+// The cue and everything it plays, with live mixes applied. Leaving the rest out keeps an audition
+// quick and lets it work while an unrelated WAV is missing.
+priv fn AudioWorkbench.solo_bank(w: AudioWorkbench, cue_id: str) -> myaku_audio.AudioBankRuntime {
+    let needed: Set<str> = []
+    let queue: Vec<str> = [cue_id.clone()]
+    while (try queue.pop()) is .Ok(id) {
+        if !needed.insert(id.clone()) { continue }
+        let .Some(i) = cue_index(w.bank, id) else { continue }
+        for part in w.bank.cues[i].layered { queue.push(part.cue_id.clone()) }
+        if w.bank.cues[i].spatial is .Some(sp) { queue.push(sp.inner_cue_id.clone()) }
+    }
+    let cues: Vec<myaku_audio.BankSoundCueDef> = []
+    let wavs: Map<str, Vec<u8>> = Map.new()
+    for i in 0..w.bank.cues.len() {
+        if !needed.contains(w.bank.cues[i].id) { continue }
+        let cue = w.bank.cues[i].clone()
+        mix_into_cue(mut cue, w.live(i))
+        if cue.wav is .Some(src) && w.wavs.get_view(src.path) is .Some(bytes) { wavs.insert(src.path.clone(), bytes.to_owned()) }
+        cues.push(move cue)
+    }
+    myaku_audio.AudioBankRuntime {
+        doc: myaku_audio.BankAudioDoc {
+            id: w.bank.id.clone(), sample_rate: w.bank.sample_rate, buses: w.bank.buses.clone(), cues: move cues
+        }
+        wav_blobs: move wavs
+    }
+}
+
+/// Renders one cue alone through the real mixer, from its onset, with its live mix and the current
+/// context. The first event bound to the cue supplies gain, pan and the seed for pitch jitter.
+/// Binaural cues treat the cue as a point source, so its own stereo width and any room return fold to mono.
+pub fn AudioWorkbench.render_cue(w: AudioWorkbench, cue_id: str) -> AudioAudition fails { AudioWorkbenchError } {
+    let index = cue_index(w.bank, cue_id) ?? fail .UnknownCue { cue_id: cue_id.clone() }
+    let b = w.live(index)
+    let ctx = w.context
+    let sr = w.bank.sample_rate
+    let rt = w.solo_bank(cue_id)
+    let slot = cue_index(rt.doc, cue_id) ?? fail .UnknownCue { cue_id: cue_id.clone() }
+    let eng = myaku_audio.AudioEngine.new(sr)
+    rt.compile_into_engine(mut eng) catch { e => fail .Bank { detail: "$e" } }
+
+    let gain: f32 = 1.0
+    let pan = b.pan
+    let id = core.EventOccurrenceId { tick: 0, seq: 0 }
+    for ev in w.events {
+        if ev.cue_id == cue_id {
+            gain = ev.gain
+            pan += ev.pan
+            id = core.EventOccurrenceId { tick: ev.tick, seq: ev.seq }
+            break
+        }
+    }
+    let src = ctx.source
+    let distance: f32 = 0.0
+    if b.spatial {
+        let config = myaku_audio.AttenuationConfig.default()
+        let placed = myaku_audio.compute_spatial_3d(ctx.listener, src.pos_x, src.pos_y, src.pos_z, config)
+        // A spatial cue attenuates itself with its authored distances.
+        if w.bank.cues[index].kind == "spatial" { distance = placed.distance } else { gain *= placed.attenuation }
+        if !b.binaural { pan += placed.pan }
+    }
+    pan = if pan.is_finite() { std.f32.clamp(pan, -1.0, 1.0) } else { 0.0 }
+    let doppler: Option<myaku_audio.DopplerResult> =
+        if b.doppler { .Some(myaku_audio.compute_doppler_3d(ctx.listener, src, ctx.doppler)) } else { .None }
+    let cues: Option<myaku_audio.BinauralCues> = if b.binaural {
+        .Some(myaku_audio.compute_binaural_3d(ctx.listener, src.pos_x, src.pos_y, src.pos_z, sr, ctx.binaural))
+    } else { .None }
+
+    let key = myaku_audio.OccurrenceKey { session_id: 0, producer: .Gameplay, id }
+    let layers_triggered = rt.trigger_cue_slot(mut eng, slot, key, gain, if b.binaural { 0.0 } else { pan }, false, distance)
+    let rate = b.pitch_scale * (if doppler is .Some(d) { d.ratio } else { 1.0 })
+    for v in mut eng.voices { if v.active { v.playback_rate = std.f32.clamp(v.playback_rate * rate, 0.0625, 16.0) } }
+
+    let seconds = if ctx.duration_s.is_finite() { std.f64.clamp(ctx.duration_s, myaku_audio.BANK_MIN_BOUNCE_S, myaku_audio.BANK_MAX_BOUNCE_S) } else { 0.6 }
+    let total = (seconds * sr.to_f64()).to_u64()
+    let samples: Vec<f32> = Vec.filled(total * 2, 0.0)
+    let at: u64 = 0
+    while at < total {
+        let end = std.num.min(total, at + myaku_audio.BLOCK_FRAMES.to_u64())
+        eng.render_block_into(mut samples.items.slice_mut(at * 2, end * 2))
+        at = end
+    }
+    if cues is .Some(c) {
+        let head = myaku_audio.BinauralProcessor.new(sr)
+        head.set_cues(c)
+        for f in 0..total {
+            let (l, r) = head.process_sample((samples[f * 2] + samples[f * 2 + 1]) * 0.5)
+            samples[f * 2] = l * std.f32.min(1.0, 1.0 - pan)
+            samples[f * 2 + 1] = r * std.f32.min(1.0, 1.0 + pan)
+        }
+    }
+    AudioAudition {
+        cue_id: cue_id.clone(), bus: b.bus.clone(), sample_rate: sr
+        metrics: measure_capture(samples)
+        samples: move samples
+        layers_triggered, playback_rate: rate, doppler, binaural: cues
+        playable: w.device == .Available
+    }
+}
+
+/// Renders the selected cue and remembers its measurements for the panel and the reference check.
+pub fn AudioWorkbench.audition(mut w: AudioWorkbench) -> AudioAudition fails { AudioWorkbenchError } {
+    let i = w.selected ?? fail .NoSelection
+    let a = w.render_cue(w.mix[i].cue_id)?
+    w.last = .Some(RememberedCapture {
+        cue_id: a.cue_id.clone(), mix_digest: w.live_digest(), metrics: a.metrics
+        doppler_ratio: if a.doppler is .Some(d) { d.ratio } else { 1.0 }
+    })
+    a
+}
+
+/// Keeps the last audition as the reference its cue is compared with.
+pub fn AudioWorkbench.accept_reference(mut w: AudioWorkbench) -> bool {
+    if w.last.is_none() { return false }
+    w.reference = w.last.clone()
+    true
+}
+
+/// Compares the last audition with the accepted reference, if both are of the same cue.
+pub fn AudioWorkbench.reference_delta(w: AudioWorkbench) -> Option<CaptureDelta> {
+    if w.last is .Some(now) && w.reference is .Some(was) && now.cue_id == was.cue_id {
+        return .Some(now.metrics.delta(was.metrics))
+    }
+    .None
+}
+
+pub fn AudioWorkbench.summary(w: AudioWorkbench) -> AudioWorkbenchSummary {
+    let s = AudioWorkbenchSummary {
+        bank_id: w.bank.id.clone(), revision: w.tx.revision
+        cues: [b.clone() for b in w.mix]
+        selected: .None, binding: .None, previewing: w.pending.is_some(), bound_events: 0
+        can_undo: w.tx.can_undo(.Some(.Human)), can_redo: w.tx.can_redo(.Some(.Human)), device: w.device.clone()
+        capture: .None, doppler_ratio: 1.0, capture_stale: false, reference: .None
+    }
+    let .Some(i) = w.selected else { return s }
+    let cue_id = w.mix[i].cue_id
+    s.selected = .Some(cue_id.clone())
+    s.binding = .Some(w.live(i))
+    for ev in w.events { if ev.cue_id == cue_id { s.bound_events += 1 } }
+    for m in w.bank.beat_markers { if m.cue_id == cue_id { s.bound_events += 1 } }
+    if w.last is .Some(c) && c.cue_id == cue_id {
+        s.capture = .Some(c.metrics)
+        s.doppler_ratio = c.doppler_ratio
+        s.capture_stale = c.mix_digest != w.live_digest()
+        s.reference = w.reference_delta()
+    }
+    s
+}
