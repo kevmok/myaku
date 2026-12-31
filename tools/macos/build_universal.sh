@@ -26,6 +26,13 @@ mounted=false
 check_sha "$framework/Versions/A/SDL3" e044f364e4ad7b607fdbf8c020fbdc086ad5208e195f34b9c0c5cf6cc2795385
 verify_universal "$framework/Versions/A/SDL3" framework
 
+# The cooker runs on the build host. Stage its data before installing the
+# cross-compiler wrapper which resolves SDL against the app framework.
+(
+    eval "$(tools/sdl3_pin.sh --env)"
+    tools/package_dist.sh --stage-web "$stage/share/myaku"
+)
+
 # Only replace the platform manifest's -lSDL3. Do not edit the workspace
 # or put an absolute library path in the loader's search list.
 export BLOOD_DIRECT_LD=0 BLOOD_CC="$scratch/clang" BLOOD_CPU=generic MACOSX_DEPLOYMENT_TARGET=15.0

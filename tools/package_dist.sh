@@ -12,6 +12,74 @@ usage() { echo "usage: tools/package_dist.sh [--version X.Y.Z] [--out DIR] [--ve
 die() { echo "package_dist: $*" >&2; exit 1; }
 
 root=$(cd "$(dirname "$0")/.." && pwd -P)
+
+# Shared by the portable archives, Universal app and Linux AppImage. Keep
+# creator-only web sources out of the native SDK and the player asset pack.
+web_payload() (
+    local mode=$1 share=$2
+    cd "$root"
+    if [[ $mode == --stage-web ]]; then
+        for dir in web web_sdk web_shaders web-SHA256SUMS.txt; do
+            [[ ! -e "$share/$dir" && ! -L "$share/$dir" ]] || die "web destination already exists: $share/$dir"
+        done
+        blood run --frozen tools/material_cook -- --cook-web3d-shipping "$share/web_shaders"
+    fi
+    python3 - "$mode" "$share" <<'PY'
+from pathlib import Path
+import hashlib, shutil, sys
+
+stage = sys.argv[1] == "--stage-web"
+share = Path(sys.argv[2])
+files = {}
+for name in ("index.html", "myaku_web.mjs", "host.mjs", "canvas2d.mjs", "input2d.mjs",
+             "audio_web.mjs", "audio_worklet.js", "storage_web.mjs", "renderer3d_webgpu.mjs"):
+    files["web/" + name] = Path("web", name)
+for pkg in ("core", "assets", "project", "web_host"):
+    src = Path("pkg", pkg)
+    for path in src.glob("*.blood"):
+        if not path.name.endswith("_tests.blood"):
+            files["web_sdk/" + path.as_posix()] = path
+    if "web_sdk/pkg/" + pkg + "/package.blood" not in files:
+        sys.exit(f"missing package manifest for {pkg}")
+for name in ("wgsl_manifest.json", "pbr3d.vert.wgsl.pack.json", "pbr3d.frag.wgsl.pack.json",
+             "depth.vert.wgsl.pack.json"):
+    files["web_shaders/" + name] = None
+
+rows = []
+for rel, src in sorted(files.items()):
+    path = share / rel
+    if stage and src:
+        if src.is_symlink() or not src.is_file():
+            sys.exit(f"invalid web source {src}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, path)
+    if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+        sys.exit(f"invalid web payload {rel}")
+    data = path.read_bytes()
+    if src and data != src.read_bytes():
+        sys.exit(f"stale web payload {rel}")
+    rows.append(f"{hashlib.sha256(data).hexdigest()}  {rel}\n")
+allowed = {share / rel for rel in files}
+allowed.update(p for path in files for p in (share / path).parents)
+for name in ("web", "web_sdk", "web_shaders"):
+    base = share / name
+    if base.is_symlink() or any(p.is_symlink() or p not in allowed for p in base.rglob("*")):
+        sys.exit(f"unexpected file or link in {base}")
+inventory = share / "web-SHA256SUMS.txt"
+if stage:
+    inventory.write_bytes("".join(rows).encode())
+if inventory.is_symlink() or inventory.read_bytes() != "".join(rows).encode():
+    sys.exit("web payload SHA-256 inventory mismatch")
+print(f"[Structural] Verified {len(rows)} web payload files")
+PY
+)
+
+if [[ ${1:-} == --stage-web || ${1:-} == --verify-web ]]; then
+    [[ $# == 2 && $2 == /* ]] || die "expected an absolute share/myaku directory"
+    web_payload "$1" "$2"
+    exit
+fi
+
 manifest_version=$(sed -n 's/^pub const ENGINE_VERSION: str = "\([^"]*\)".*/\1/p' "$root/pkg/core/manifest.blood")
 [[ -n "$manifest_version" ]] || die "cannot read ENGINE_VERSION from pkg/core/manifest.blood"
 
@@ -163,13 +231,14 @@ cp -p "$myaku_bin" "$studio_bin" "$kit_player" "$scratch/bin/$sdl" "$tar_stage/b
 # reviewed isolation policy (zero pkg/author, zero tests, zero Studio shaders) and audit it.
 "$build_sdk_bin" --root "$root" --out "$tar_stage/sdk" --version "$version"
 "$shipping_audit_bin" --sdk "$tar_stage/sdk"
+web_payload --stage-web "$tar_stage/share/myaku"
 cp -R "$starter" "$tar_stage/starter"
 cp "$root/skills/myaku-game/SKILL.md" "$tar_stage/skills/myaku-game/SKILL.md"
 cp "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$tar_stage/"
 printf 'Myaku v%s (macOS Apple Silicon)\n\n' "$version" > "$tar_stage/README.txt"
 cat >> "$tar_stage/README.txt" <<'README'
 Keep bin/myaku, bin/myaku-player, bin/myaku-studio and bin/libSDL3.0.dylib together.
-Keep the immutable sdks/ (or sdk/) closure and starter/ directory next to bin to create
+Keep share/, the immutable sdks/ (or sdk/) closure and starter/ directory next to bin to create
 and build pinned playable projects (`myaku.toolchain.json`).
 
 Quickstart:
@@ -211,6 +280,7 @@ tar -C "$scratch/tarball" -czf "$out/$tar_name" myaku
 mcpb_stage="$scratch/mcpb"
 mkdir -p "$mcpb_stage/bin" "$mcpb_stage/skills/myaku-game"
 cp -p "$myaku_bin" "$scratch/bin/$sdl" "$mcpb_stage/bin/"
+cp -R "$tar_stage/share" "$mcpb_stage/share"
 cp -R "$starter" "$mcpb_stage/starter"
 cp "$root/skills/myaku-game/SKILL.md" "$mcpb_stage/skills/myaku-game/SKILL.md"
 cp "$root/site/public/assets/logo.png" "$mcpb_stage/icon.png"
@@ -329,6 +399,7 @@ if $verify; then
     # 1. Verify install.sh end-to-end into an isolated MYAKU_HOME (no PATH edits).
     test_home="$scratch/test_install_home"
     MYAKU_HOME="$test_home" MYAKU_VERSION="" MYAKU_ARCHIVE_DIR="$out" MYAKU_NO_PATH=1 sh "$out/install.sh"
+    web_payload --verify-web "$test_home/share/myaku"
     [[ "$("$test_home/bin/myaku" --version)" == "myaku $version" ]] || die "installed myaku --version mismatch"
     [[ "$("$test_home/bin/myaku-studio" --version)" == "myaku-studio $version" ]] || die "installed myaku-studio --version mismatch"
     "$test_home/bin/myaku-studio" --help >/dev/null || die "installed myaku-studio --help failed"
@@ -703,6 +774,7 @@ PYEOF
     mcpb_verify="$scratch/mcpb_verify"
     mkdir -p "$mcpb_verify"
     unzip -q "$out/$mcpb_name" -d "$mcpb_verify"
+    web_payload --verify-web "$mcpb_verify/share/myaku"
     python3 - "$mcpb_verify" "$version" <<'PYEOF'
 import json, os, sys
 root, ver = sys.argv[1], sys.argv[2]

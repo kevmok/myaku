@@ -1,5 +1,7 @@
 # Local multiplayer over UDP
 
+This guide covers two clients in one process on your own machine. To play between two processes or two machines with `myaku net host` and `myaku net join`, see [Two-player matches over UDP](multiplayer.md).
+
 From the workspace root, run the default 2D sandbox.
 
 ```sh

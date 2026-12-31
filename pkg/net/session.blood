@@ -52,16 +52,21 @@ pub fn PeerSession.reconnect(mut s: PeerSession, epoch: ConnEpoch) fails { Error
 // Sequences start at 1 per epoch. Bit zero acknowledges the most recent
 // applied input. Gaps stay clear even if a skipped input arrives late.
 pub fn PeerSession.accept_input(mut s: PeerSession, input: SeatInputWire) -> bool fails { Error } {
-    s.validate_epoch(input.epoch)?
-    if s.seat != input.seat { fail .InvalidSeat }
-    if input.seq == 0 { fail .InvalidSequence }
-    if input.seq <= s.last_processed_seq {
+    s.accept_sequence(input.epoch, input.seat, input.seq)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn PeerSession.accept_sequence(mut s: PeerSession, epoch: ConnEpoch, seat: core.SeatId, seq: u32) -> bool fails { Error } {
+    s.validate_epoch(epoch)?
+    if s.seat != seat { fail .InvalidSeat }
+    if seq == 0 { fail .InvalidSequence }
+    if seq <= s.last_processed_seq {
         s.duplicate_drops += 1
         return false
     }
-    let gap = input.seq - s.last_processed_seq
+    let gap = seq - s.last_processed_seq
     s.ack_mask = if gap >= 64 { 1 } else { (s.ack_mask << gap.to_u64()) | 1 }
-    s.last_processed_seq = input.seq
+    s.last_processed_seq = seq
     true
 }
 
@@ -104,4 +109,538 @@ pub fn AuthorityGate.grab_winner(tick: u64, requests: [SeatInputWire]) -> Option
         }
     }
     winner
+}
+
+// Snapshot IDs are positive server ticks. Late arrivals can fill holes
+// without moving the high-water mark or touching PeerSession's input ACKs.
+@derive(Copy, Eq)
+pub struct SnapshotWindow {
+    pub epoch: ConnEpoch
+    pub latest: u64 = 0
+    pub mask: u64 = 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn SnapshotWindow.seen(w: SnapshotWindow, id: u64) -> bool {
+    if id > w.latest { return false }
+    let gap = w.latest - id
+    gap >= 64 || (w.mask & (1 << gap)) != 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SnapshotWindow.accept(mut w: SnapshotWindow, ack: SnapshotAck) -> bool fails { Error } {
+    if ack.epoch != w.epoch || ack.epoch.raw == 0 { fail .StaleEpoch }
+    let id = ack.server_tick
+    if id == 0 { fail .InvalidSequence }
+    if w.seen(id) { return false }
+    if id > w.latest {
+        let gap = id - w.latest
+        w.mask = if gap >= 64 { 1 } else { (w.mask << gap) | 1 }
+        w.latest = id
+    } else {
+        w.mask |= 1 << (w.latest - id)
+    }
+    true
+}
+
+pub const V2_REASSEMBLY_SLOTS: u64 = 4
+
+priv struct PartialMessage {
+    header: ChunkHeader
+    received: u64 = 0
+    bytes: Vec<u8>
+}
+
+pub struct ChunkReassembly {
+    priv completed: SnapshotWindow
+    priv pending: Vec<PartialMessage> = []
+}
+
+pub fn ChunkReassembly.new(epoch: ConnEpoch) -> ChunkReassembly {
+    ChunkReassembly { completed: SnapshotWindow { epoch } }
+}
+
+pub fn ChunkReassembly.pending_count(table: ChunkReassembly) -> u64 {
+    table.pending.len()
+}
+
+// Idempotent retransmission. No partial bytes escape, and failed frames
+// never evict another message. At most four bounded buffers per peer.
+pub fn ChunkReassembly.push(mut table: ChunkReassembly, frame: [u8]) -> Option<Vec<u8>> fails { Error } {
+    let h = ChunkHeader.parse(frame)?
+    table.push_checked(h, frame)?
+}
+
+priv fn ChunkReassembly.push_checked(mut table: ChunkReassembly, h: ChunkHeader, frame: [u8]) -> Option<Vec<u8>> fails { Error } {
+    if h.epoch != table.completed.epoch { fail .StaleEpoch }
+    if table.completed.seen(h.msg_id) { return .None }
+    let i: u64 = 0
+    while i < table.pending.len() && table.pending[i].header.msg_id != h.msg_id { i += 1 }
+    if i == table.pending.len() {
+        if i >= V2_REASSEMBLY_SLOTS { fail .QueueOverflow }
+        table.pending.push(PartialMessage { header: h, bytes: Vec.filled(h.total_bytes.to_u64(), 0) })
+    }
+    let first = table.pending[i].header
+    if first.total_bytes != h.total_bytes || first.checksum != h.checksum { fail .InvalidPacket }
+    let bit: u64 = 1 << h.chunk_index.to_u64()
+    let start = h.chunk_index.to_u64() * CHUNK_MAX_PAYLOAD_BYTES
+    let data = frame[CHUNK_HEADER_BYTES..frame.len() - CHUNK_TRAILER_BYTES]
+    if (table.pending[i].received & bit) != 0 {
+        for j in 0..data.len() {
+            if table.pending[i].bytes[start + j] != data[j] { fail .InvalidPacket }
+        }
+        return .None
+    }
+    table.pending[i].bytes.copy_from_slice(start, data, 0, data.len())
+    table.pending[i].received |= bit
+    if table.pending[i].received != (1u64 << h.chunk_count.to_u64()) - 1 { return .None }
+    let .Some(done) = table.pending.try_remove(i) else { fail .InvalidPacket }
+    if core.fnv1a_bytes(FNV_OFFSET, done.bytes) != h.checksum { fail .DecodeError }
+    let _ = table.completed.accept(SnapshotAck { epoch: h.epoch, server_tick: h.msg_id })?
+    let window = table.completed
+    table.pending.retain { p => !window.seen(p.header.msg_id) }
+    .Some(move done.bytes)
+}
+
+// Shared headless and authoritative sandbox. Two players drive 32 shared
+// action targets. Each target records both seats' held level and cumulative
+// press/release/tap counts, including both edges of a same-tick tap.
+pub struct V2World {
+    priv state: V2Snapshot
+    priv action_map_hash: u64
+    priv held: [u32; 2] = [0; 2]
+}
+
+@derive(Copy, Eq)
+pub enum V2EventKind {
+    Actions { pressed: u32, released: u32, taps: u32 }
+    Pointer { pressed: u8, released: u8, wheel_x: f32, wheel_y: f32, aim: V2AimKind }
+}
+
+@derive(Copy, Eq)
+pub struct V2Event {
+    pub id: core.EventOccurrenceId
+    pub seat: core.SeatId
+    pub kind: V2EventKind
+}
+
+@derive(Copy, Eq)
+pub struct V2Tick {
+    pub tick: u64
+    pub state_hash: u64 = 0
+    pub input_hashes: [u64; 2] = [0; 2]
+    pub events: [Option<V2Event>; 4] = [.None; 4]
+    pub event_count: u32 = 0
+}
+
+pub fn V2World.new(action_map_hash: u64) -> V2World {
+    let state = V2Snapshot { server_tick: 0, revision: 1 }
+    for i in 0..34 {
+        state.entities.push(V2Entity {
+            net_id: core.NetId { raw: i + 1 }, fields: Vec.filled(if i < 2 { 20 } else { 8 }, 0.0)
+        })
+    }
+    V2World { state, action_map_hash }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn V2Tick.emit(mut out: V2Tick, seat: core.SeatId, kind: V2EventKind) {
+    let id = core.EventOccurrenceId { tick: out.tick, seq: out.event_count }
+    out.events[out.event_count.to_u64()] = .Some(V2Event { id, seat, kind })
+    out.event_count += 1
+}
+
+@budget(max_heap_allocs: 0)
+priv fn V2World.check_input(w: V2World, i: u64, input: V2Input) fails { Error } {
+    input.validate()?
+    if i >= 2 || input.seat.raw.to_u64() != i { fail .InvalidSeat }
+    if input.tick != w.state.server_tick { fail .TickRegression }
+    if input.action_map_hash != w.action_map_hash { fail .VersionMismatch }
+    if input.prev_action_bits != w.held[i] { fail .InvalidSequence }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn update_player(mut fields: Vec<f32>, input: V2Input) {
+    fields[0] += input.move_x
+    fields[1] += input.move_y
+    fields[2] = input.pointer_x
+    fields[3] = input.pointer_y
+    fields[4] = input.pointer_held.to_f32()
+    fields[5] = input.wheel_x
+    fields[6] = input.wheel_y
+    fields[7] = input.look_x
+    fields[8] = input.look_y
+    fields[9] = input.look_source.tag().to_f32()
+    fields[10] = input.trigger_primary
+    fields[11] = input.trigger_secondary
+    fields[12] = match input.aim_kind { .None => 0.0, .World2D => 1.0, .Ray3D => 2.0 }
+    fields[13] = input.aim_x
+    fields[14] = input.aim_y
+    fields[15] = input.aim_z
+    fields[16] = input.dir_x
+    fields[17] = input.dir_y
+    fields[18] = input.dir_z
+    fields[19] = if input.ui_consumed_pointer { 1.0 } else { 0.0 }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn V2World.step(mut w: V2World, inputs: [V2Input; 2]) -> V2Tick fails { Error } {
+    if w.state.server_tick == std.u64.MAX { fail .Exhausted }
+    // Validate both seats before committing either one.
+    for i in 0..2 { w.check_input(i, inputs[i])? }
+    let out = V2Tick { tick: w.state.server_tick }
+    for i in 0..2 {
+        let v = inputs[i]
+        out.input_hashes[i] = v.hash()
+        update_player(mut w.state.entities[i].fields, v)
+        let taps = v.action_tap_bits
+        let pressed = (v.action_bits & ~v.prev_action_bits) | taps
+        let released = (v.prev_action_bits & ~v.action_bits) | taps
+        w.held[i] = v.action_bits
+        for slot in 0..32 {
+            let mask: u32 = 1 << slot.to_u32()
+            let base = i * 4
+            w.state.entities[slot + 2].fields[base] = if (v.action_bits & mask) != 0 { 1.0 } else { 0.0 }
+            if (pressed & mask) != 0 { w.state.entities[slot + 2].fields[base + 1] += 1.0 }
+            if (released & mask) != 0 { w.state.entities[slot + 2].fields[base + 2] += 1.0 }
+            if (taps & mask) != 0 { w.state.entities[slot + 2].fields[base + 3] += 1.0 }
+        }
+        if (pressed | released) != 0 { out.emit(v.seat, .Actions { pressed, released, taps }) }
+        if v.pointer_pressed != 0 || v.pointer_released != 0 || v.wheel_x != 0.0 || v.wheel_y != 0.0 {
+            out.emit(v.seat, .Pointer {
+                pressed: v.pointer_pressed, released: v.pointer_released
+                wheel_x: core.canonical_f32(v.wheel_x), wheel_y: core.canonical_f32(v.wheel_y), aim: v.aim_kind
+            })
+        }
+    }
+    w.state.server_tick += 1
+    out.state_hash = w.state.state_hash()?
+    out
+}
+
+priv struct V2Connection {
+    authority: PeerSession
+    online: bool = true
+    joined: bool = false
+    // A delivered control can already be queued for the client's next turn
+    // when the transport disconnects. Validate again at activation.
+    offer: Option<ConnEpoch> = .None
+    active: Option<ConnEpoch> = .None
+    sent_seq: u32 = 0
+    staged: Option<V2Input> = .None
+    input_ack: u32 = 0
+    snapshot_acks: SnapshotWindow
+    chunks: ChunkReassembly
+    newest_fragment: u64 = 0
+    replica: V2Snapshot
+}
+
+priv fn V2Connection.new(i: u64, epoch: ConnEpoch) -> V2Connection {
+    V2Connection {
+        authority: PeerSession { seat: core.SeatId { raw: i.to_u8() }, peer: PeerId { raw: i.to_u32() + 1 }, epoch }
+        snapshot_acks: SnapshotWindow { epoch }, chunks: ChunkReassembly.new(epoch)
+        replica: V2Snapshot { server_tick: 0, revision: 1 }
+    }
+}
+
+pub struct V2Session {
+    priv net: MemoryNet
+    priv info: HandshakeInfo
+    priv world: V2World
+    priv peers: Vec<V2Connection>
+    priv fault: V2Fault = .None
+}
+
+pub fn V2Session.connect(seed: u64, action_map_hash: u64) -> V2Session fails { Error } {
+    let epoch = ConnEpoch { raw: 1 }
+    let info = cluster_handshake(seed)
+    info.build_tag = "myaku.net.v2/${core.ACTION_MAP_SCHEMA_VERSION}/$action_map_hash"
+    let s = V2Session {
+        net: MemoryNet.new(seed, 3, .Explicit, LinkFaultProfile {})?
+        info, world: V2World.new(action_map_hash)
+        peers: [V2Connection.new(0, epoch), V2Connection.new(1, epoch)]
+    }
+    for i in 0..2 { s.request_join(i)? }
+    s
+}
+
+pub fn V2Session.open(seed: u64, action_map_hash: u64 = 0) -> V2Session fails { Error } {
+    let s = V2Session.connect(seed, action_map_hash)?
+    s.flush()?
+    for i in 0..2 { s.client_turn(i)? }
+    if !s.ready() { fail .Disconnected }
+    s
+}
+
+pub fn V2Session.authority(s: V2Session) -> view V2Snapshot { s.world.state }
+
+pub fn V2Session.replica(s: V2Session, seat: core.SeatId) -> view V2Snapshot fails { Error } {
+    if seat.raw >= 2 { fail .InvalidSeat }
+    s.peers[seat.raw.to_u64()].replica
+}
+
+pub fn V2Session.acknowledgements(s: V2Session, seat: core.SeatId) -> (u32, SnapshotWindow) fails { Error } {
+    if seat.raw >= 2 { fail .InvalidSeat }
+    let p = s.peers[seat.raw.to_u64()]
+    (p.input_ack, p.snapshot_acks)
+}
+
+pub fn V2Session.ready(s: V2Session) -> bool {
+    s.peers.all { p => p.online && p.joined && p.active == .Some(p.authority.epoch) }
+}
+
+priv fn V2Session.request_join(mut s: V2Session, i: u64) fails { Error } {
+    let frame = WireWriter.encode(.HandshakeReq { info: s.info.clone() })?
+    let _ = s.net.send(s.peers[i].authority.peer, SERVER, frame)?
+}
+
+priv fn V2Session.send_receipt(mut s: V2Session, i: u64, server_tick: u64) fails { Error } {
+    let link = s.peers[i].authority
+    let frame = SnapshotAck { epoch: link.epoch, server_tick }.encode()?
+    let _ = s.net.send(link.peer, SERVER, frame)?
+}
+
+pub fn V2Session.client_turn(mut s: V2Session, i: u64) fails { Error } {
+    if i >= 2 { fail .InvalidSeat }
+    if !s.peers[i].online { fail .Disconnected }
+    if s.peers[i].offer.take() is .Some(epoch) {
+        if epoch == s.peers[i].authority.epoch || s.fault == .StaleHandshake {
+            s.peers[i].active = .Some(epoch)
+            return
+        }
+    }
+    if s.peers[i].active.is_none() {
+        s.request_join(i)?
+        return
+    }
+    // On a timeout, repeat only the most recent fully applied receipt.
+    let id = if s.fault == .AckIncomplete { s.peers[i].newest_fragment } else { s.peers[i].replica.server_tick }
+    if id > 0 { s.send_receipt(i, id)? }
+}
+
+pub fn V2Session.transition(mut s: V2Session, peer: PeerId, online: bool) fails { Error } {
+    if peer.raw == 0 || peer.raw > 2 { fail .InvalidPeer }
+    let i = peer.raw.to_u64() - 1
+    if s.peers[i].online == online { fail .InvalidPeer }
+    if online {
+        let epoch = s.net.reconnect(peer)?
+        let offer = s.peers[i].offer
+        s.peers[i] = V2Connection.new(i, epoch)
+        s.peers[i].offer = offer
+        s.request_join(i)?
+    } else {
+        let _ = s.net.disconnect(peer)?
+        s.peers[i].online = false
+        s.peers[i].active = .None
+        s.peers[i].staged = .None
+    }
+}
+
+pub fn V2Session.submit(mut s: V2Session, input: V2Input) fails { Error } {
+    let i = input.seat.raw.to_u64()
+    s.world.check_input(i, input)?
+    let link = s.peers[i].authority
+    if !s.ready() { fail .Disconnected }
+    if input.epoch != link.epoch { fail .StaleEpoch }
+    if input.seq <= s.peers[i].sent_seq { fail .InvalidSequence }
+    let frame = encode_v2_inputs([input])?
+    let _ = s.net.send(link.peer, SERVER, frame)?
+    s.peers[i].sent_seq = input.seq
+}
+
+priv fn V2Session.receive_server(mut s: V2Session, i: u64, frame: [u8]) fails { Error } {
+    let link = s.peers[i].authority
+    if frame.len() < 3 { fail .DecodeError }
+    match frame[2] {
+        1 | 10 | 11 => {
+            let .HandshakeReq { info } = WireReader.decode(frame)? else { fail .InvalidPacket }
+            if validate_handshake(s.info, info).is_some() { fail .VersionMismatch }
+            let reply = WireWriter.encode(.HandshakeAck {
+                seat: link.seat, epoch: link.epoch, server_tick: s.world.state.server_tick
+            })?
+            let _ = s.net.send(SERVER, link.peer, reply)?
+            s.peers[i].joined = true
+        }
+        V2_INPUT_BATCH_TAG => {
+            if !s.peers[i].joined { fail .Disconnected }
+            let inputs = decode_v2_inputs(frame)?
+            let staged = s.peers[i].staged
+            for v in inputs {
+                if v.epoch != link.epoch { fail .StaleEpoch }
+                if v.seat != link.seat { fail .InvalidSeat }
+                if v.tick < s.world.state.server_tick || v.seq <= link.last_processed_seq { continue }
+                s.world.check_input(i, v)?
+                if staged is .Some(old) {
+                    if old.seq == v.seq && old != v { fail .InvalidSequence }
+                    if old.seq >= v.seq { continue }
+                }
+                staged = .Some(v)
+            }
+            s.peers[i].staged = staged
+        }
+        SNAPSHOT_ACK_TAG => {
+            let ack = SnapshotAck.decode(frame)?
+            if !s.peers[i].joined || ack.server_tick > s.world.state.server_tick { fail .InvalidSequence }
+            if s.fault != .IgnoreSnapshotAck { let _ = s.peers[i].snapshot_acks.accept(ack)? }
+        }
+        _ => fail .InvalidPacket
+    }
+}
+
+priv fn V2Connection.receive_chunk(mut p: V2Connection, frame: [u8], fault: V2Fault) -> bool fails { Error } {
+    let h = ChunkHeader.parse(frame)?
+    if h.epoch != p.authority.epoch { fail .StaleEpoch }
+    // Full snapshots supersede old incomplete ones. Keep a sliding window
+    // of four ticks so repeated losses cannot fill the table permanently.
+    p.newest_fragment = std.num.max(p.newest_fragment, h.msg_id)
+    let latest = p.newest_fragment
+    if latest - h.msg_id >= V2_REASSEMBLY_SLOTS { return false }
+    p.chunks.pending.retain { entry => latest - entry.header.msg_id < V2_REASSEMBLY_SLOTS }
+    let .Some(bytes) = p.chunks.push_checked(h, frame)? else { return false }
+    let state = V2Snapshot.decode(bytes)?
+    if state.server_tick != h.msg_id || state.revision != p.replica.revision || state.entities.len() != 34 {
+        fail .InvalidPacket
+    }
+    for i in 0..state.entities.len() {
+        let fields: u64 = if i < 2 { 20 } else { 8 }
+        if state.entities[i].net_id.raw != i + 1 || state.entities[i].fields.len() != fields { fail .InvalidEntity }
+    }
+    if state.server_tick <= p.replica.server_tick && fault != .ApplyStaleSnapshot { return false }
+    p.replica = move state
+    true
+}
+
+priv fn V2Session.receive_client(mut s: V2Session, i: u64, frame: [u8]) fails { Error } {
+    if frame.len() < 3 { fail .DecodeError }
+    let link = s.peers[i].authority
+    if frame[2] == 2 {
+        let .HandshakeAck { seat, epoch, .. } = WireReader.decode(frame)? else { fail .InvalidPacket }
+        if seat != link.seat { fail .InvalidSeat }
+        if epoch != link.epoch { fail .StaleEpoch }
+        s.peers[i].offer = .Some(epoch)
+        return
+    }
+    if s.peers[i].active != .Some(link.epoch) { fail .Disconnected }
+    match frame[2] {
+        INPUT_ACK_TAG => {
+            let ack = InputAck.decode(frame)?
+            if ack.epoch != link.epoch { fail .StaleEpoch }
+            if ack.seq > s.peers[i].sent_seq { fail .InvalidSequence }
+            s.peers[i].input_ack = std.num.max(s.peers[i].input_ack, ack.seq)
+        }
+        CHUNK_FRAME_TAG => {
+            if s.peers[i].receive_chunk(frame, s.fault)? {
+                let tick = s.peers[i].replica.server_tick
+                s.send_receipt(i, tick)?
+            }
+        }
+        _ => fail .InvalidPacket
+    }
+}
+
+pub fn V2Session.deliver(mut s: V2Session, id: PacketId) fails { Error } {
+    if s.net.pending_packets().is_empty() || s.net.pending_packets()[0].id != id { fail .NotEligible }
+    let dst = s.net.pending_packets()[0].dst
+    s.net.deliver_packet(id)?
+    let .Some(p) = s.net.recv(dst)? else { fail .InvalidPacket }
+    s.net.validate_packet(p)?
+    if dst == SERVER {
+        if p.src.raw == 0 || p.src.raw > 2 { fail .InvalidPeer }
+        s.receive_server(p.src.raw.to_u64() - 1, p.payload)?
+    } else {
+        if p.src != SERVER || dst.raw > 2 { fail .InvalidPeer }
+        s.receive_client(dst.raw.to_u64() - 1, p.payload)?
+    }
+}
+
+pub fn V2Session.pending_packets(s: V2Session) -> [Datagram] { s.net.pending_packets() }
+
+pub fn V2Session.flush(mut s: V2Session) fails { Error } {
+    while !s.net.pending_packets().is_empty() {
+        let id = s.net.pending_packets()[0].id
+        s.deliver(id)?
+    }
+}
+
+// A world step changes values only, so its snapshot has the current encoded
+// size. Preview the exact deterministic fault outcomes on a copied link RNG
+// before committing either seat's input so QueueOverflow leaves authority intact
+// without rejecting feasible fault schedules.
+@budget(max_heap_allocs: 0)
+priv fn V2Session.check_broadcast(s: V2Session, inputs: [V2Input; 2]) fails { Error } {
+    let chunks = chunk_count(s.world.state.encoded_size()?)
+    for i in 0..s.peers.len() {
+        let peer = s.peers[i].authority.peer
+        let profile = s.net.defaults
+        let key = (SERVER.raw.to_u64() << 32) | peer.raw.to_u64()
+        let rng = core.SeededRng.fork_stream(s.net.seed, key)
+        for existing in s.net.links {
+            if existing.src == SERVER && existing.dst == peer {
+                profile = existing.profile
+                rng = existing.rng
+                break
+            }
+        }
+        // next_input carries the last processed sequence when a seat is idle.
+        let count = chunks + if inputs[i].seq > 0 { 1 } else { 0 }
+        let slots: u64 = 0
+        for _ in 0..count {
+            let lost = rng.next_u64() % 1000000 < profile.loss_ppm.to_u64() || profile.partitioned
+            let twice = rng.next_u64() % 1000000 < profile.duplicate_ppm.to_u64() && !lost
+            let _ = rng.next_u64()
+            let _ = rng.next_u64()
+            if !lost { slots += if twice { 2 } else { 1 } }
+        }
+        if s.net.queue_depth(SERVER, peer)? + slots > profile.max_queue.to_u64() { fail .QueueOverflow }
+    }
+}
+
+priv fn V2Session.broadcast(mut s: V2Session) fails { Error } {
+    let bytes = s.world.state.encode()?
+    for p in s.peers {
+        let link = p.authority
+        if link.last_processed_seq > 0 {
+            let ack = InputAck { epoch: link.epoch, seq: link.last_processed_seq }.encode()?
+            let _ = s.net.send(SERVER, link.peer, ack)?
+        }
+        let frames = fragment_v2(link.epoch, s.world.state.server_tick, bytes)?
+        for frame in frames { let _ = s.net.send(SERVER, link.peer, frame)? }
+    }
+}
+
+priv fn V2Session.next_input(s: V2Session, i: u64) -> V2Input {
+    if s.peers[i].staged is .Some(input) { return input }
+    // A missing input has no new edges, movement, or sequence to acknowledge.
+    let link = s.peers[i].authority
+    V2Input {
+        tick: s.world.state.server_tick, seat: link.seat, seq: link.last_processed_seq, epoch: link.epoch
+        prev_action_bits: s.world.held[i], action_bits: s.world.held[i], action_map_hash: s.world.action_map_hash
+    }
+}
+
+pub fn V2Session.advance(mut s: V2Session) -> V2Tick fails { Error } {
+    if !s.ready() { fail .Disconnected }
+    let inputs = [s.next_input(0), s.next_input(1)]
+    s.check_broadcast(inputs)?
+    let result = s.world.step(inputs)?
+    for p in mut s.peers {
+        if p.staged.take() is .Some(v) { let _ = p.authority.accept_sequence(v.epoch, v.seat, v.seq)? }
+    }
+    s.broadcast()?
+    result
+}
+
+// Local lockstep driver. Validate the complete pair before sending, then
+// use the same join, packet, authority and receipt paths as Tear.
+pub fn V2Session.step(mut s: V2Session, inputs: [V2Input; 2]) -> V2Tick fails { Error } {
+    for i in 0..2 {
+        s.world.check_input(i, inputs[i])?
+        if inputs[i].epoch != s.peers[i].authority.epoch { fail .StaleEpoch }
+        if inputs[i].seq <= s.peers[i].sent_seq { fail .InvalidSequence }
+    }
+    for input in inputs { s.submit(input)? }
+    s.flush()?
+    let result = s.advance()?
+    s.flush()?
+    result
 }

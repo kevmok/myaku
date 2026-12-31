@@ -44,6 +44,7 @@ fw="$app/Contents/Frameworks/SDL3.framework"
 verify_universal "$fw/Versions/A/SDL3" framework
 verify_signature "$fw/Versions/A/SDL3"
 verify_signature "$fw"
+tools/package_dist.sh --verify-web "$app/Contents/Resources/share/myaku"
 find "$app" -type f -perm +111 -print > "$scratch/executables"
 [[ $(wc -l < "$scratch/executables") -eq 4 ]] || die "unexpected executable count"
 for asset in sdk/sdk-manifest.json assets.mpak assets/fonts/JetBrainsMono-Regular.ttf \

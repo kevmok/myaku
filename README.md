@@ -13,7 +13,7 @@
   <a href="https://myaku.kevinmok.com">Live Showcase</a> ·
   <a href="docs/cheatsheet.md"><strong>Developer Cheatsheet</strong></a> ·
   <a href="#get-started">Get Started</a> ·
-  <a href="https://github.com/kevmok/myaku/releases/tag/v0.3.5">Release v0.3.5</a> ·
+  <a href="https://github.com/kevmok/myaku/releases/tag/v0.3.6">Release v0.3.6</a> ·
   <a href="#code-mode-mcp">Code Mode MCP</a> ·
   <a href="docs/architecture.md">Architecture</a>
 </p>
@@ -28,6 +28,28 @@
 </p>
 
 ---
+
+## What shipped in `v0.3.6`
+
+`v0.3.6` unifies **four complete milestones** into a single four-platform release on Blood `0.0.28` and pinned SDL `3.4.22`—keeping all seven `v0.3.3` starter kits bit-exact (`42/42` scenarios, `21/21` codecs), keeping the MCP contract frozen at **3 tools / 116 operations**, and keeping `myaku-player` strictly free of authoring/AI code:
+
+- **Three-Desktop Distribution & Promotion Gate (macOS Universal, Linux AppImage + Steam Deck, Windows x64).** Universal macOS `arm64` + `x86_64` `.app`/`.dmg` with Rosetta parity (`1713912309513124162`) and inside-out signing/notarization support; deterministic Linux `x86_64` AppImage + Steam Deck `1280×800` depot (`156/156` UI audit views, suspend/resume seat preservation); Windows `x86_64` ZIP with PE32+/CRT/DXIL/Authenticode auditing and zero MSVC redistributable DLLs; and pure-Blood exact-byte promotion verification (`tools/promotion`).
+- **First-Class Web Target (`Web 01–12`).** Pure v2 `wasm32` builds (`0` host imports) with native-parity headless Chrome replay (`240/240` ticks, `144/144` restored frames), verified `.mpak` fetch, pixel-exact WebGL2 2D fitted canvas & HiDPI input, zero-COOP AudioWorklet playback, OPFS/IndexedDB persistence, pure-Blood offline HLSL→WGSL shader cooking & WebGPU PBR/material passes, and deterministic host-independent `myaku export web` ([web guide](docs/web-target.md), [browser matrix](docs/browser-support-matrix.md)).
+- **Authoritative Multiplayer & Optional Native GNS (`Net 01–08`).** Two-seat authoritative `MemoryNet` with 1,200 B chunking, independent snapshot-ack, and Tear regression shrinking; multi-seat lobby, disconnect grace, and adaptive jitter/lead control; secure dev UDP with NAT port-rebind recovery, join tokens, and zero silent GNS→UDP downgrade; optional direct Blood FFI `pkg/platform/gns_native` (zero C shim, verified against Valve `GameNetworkingSockets v1.4.1`); and installed two-process `myaku net host` / `myaku net join` with 5 s link-cut recovery ([multiplayer guide](docs/multiplayer.md)).
+- **Core Studio Authoring Foundations (`Studio 01–05`).** Offline rig compatibility diagnostics (`myaku retarget --check-rig`), persistent target-bound `.mrt` retargeted clips (`--save-clip` / `--load-clip`), Studio Motion Workbench dual-take comparison (`Compare takes` for `.glb` + workspace `.mrt` with floor root paths and **Travel**/**Reach** readouts), motion quality audits (`myaku temporal --quality-audit` for foot slides, `0.85 m/s` ambiguous ground slides, and 24–120 Hz angular jumps), and protected VFX reimport with preview-bound `--accept` tokens and project-locked exact-byte `--undo` ([Studio authoring guide](docs/studio-authoring.md)).
+
+```sh
+# Check rig chains, save a target-bound retargeted clip, and audit motion quality
+myaku retarget --source assets/models/character_walker.glb --target assets/models/hero_explorer.glb --clip Walk --save-clip walk.mrt
+myaku temporal --quality-audit --model assets/models/hero_explorer.glb --clip Walk --root-speed 1.3
+myaku temporal --quality-audit --model assets/models/hero_explorer.glb --all-clips --json
+myaku temporal --quality-audit --clip-file walk.mrt --model assets/models/hero_explorer.glb --root-speed 1.3
+
+# Preview, commit with acceptance token, and byte-exact undo a protected VFX reimport
+myaku vfx reimport --preview --project DIR --from GENERATED --protect RECIPE/LAYER
+myaku vfx reimport --commit  --project DIR --from GENERATED --protect RECIPE/LAYER --expected-revision REV --accept TOKEN
+myaku vfx reimport --undo    --project DIR
+```
 
 ## What shipped in `v0.3.5`
 
@@ -100,6 +122,7 @@ Studio and replay the route to check your edit.
 - [Choose a game and edit its rules](docs/playable-kits.md). Run `myaku new --list` for all seven.
 - [Build and walk River Gate](docs/greybox.md) with Studio, the CLI or an agent.
 - [Rewind a missed jump](docs/studio-history.md#compare-two-jumps) or [transform a 3D selection](docs/viewport-tools.md).
+- [Check, keep and compare animation takes](docs/studio-authoring.md), and take in regenerated effects without losing your timing.
 - [Make a local mod](docs/local-plugins.md) with a Studio slider and an agent operation.
 - [Reproduce all six demo GIFs](docs/v0.3.1-replays.md) and check the seven reference hashes.
 
@@ -126,6 +149,8 @@ blood build --release apps/lab -o .myaku/bin/myaku
 .myaku/bin/myaku outpost --tour --preset captions
 .myaku/bin/myaku net play --clients 2 --lag 120ms
 ```
+
+To play a match between two processes or two machines, run `myaku net host` on one and `myaku net join` on the other. The [multiplayer guide](docs/multiplayer.md) covers tokens, reconnecting and what the reports prove.
 
 Omit `--tour` to take control. Use `crypt --atlas` to browse seeds and watch the physical replay. The [developer cheatsheet](docs/cheatsheet.md) covers CLI commands, Lua examples and engine packages.
 

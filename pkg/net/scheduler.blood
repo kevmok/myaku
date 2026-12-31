@@ -500,3 +500,241 @@ pub fn NetScheduler.drain_and_verify_convergence(mut s: NetScheduler, max_steps:
     }
     .None
 }
+
+@derive(Copy, Eq, Show)
+pub enum V2Fault { None, StaleHandshake, AckIncomplete, ApplyStaleSnapshot, IgnoreSnapshotAck }
+
+// Only the queue head can be delivered. Overtaking another frame requires
+// a recorded ReorderPacket, including during replay and minimization.
+pub struct V2Scheduler {
+    session: V2Session
+    transcript: Vec<SchedulerOp> = []
+    published: Vec<u64> = []
+    event_hash: u64 = FNV_OFFSET
+    clean_broadcast: bool = false
+}
+
+pub fn V2Scheduler.open(seed: u64, fault: V2Fault) -> V2Scheduler fails { Error } {
+    let session = V2Session.connect(seed, seed)?
+    session.fault = fault
+    V2Scheduler { session }
+}
+
+priv fn v2_submit(i: u64) -> SchedulerOp {
+    .SubmitInput {
+        seat: core.SeatId { raw: i.to_u8() }, move_x_milli: if i == 0 { 250 } else { -500 }
+        move_y_milli: 125, buttons: 0, action_bits: 0x80000000, action_tap_bits: 0x40000000
+    }
+}
+
+priv fn client_turn_op(i: u64) -> SchedulerOp {
+    .AdvanceNode { node: if i == 0 { .ClientA } else { .ClientB }, ticks: 1 }
+}
+
+pub fn V2Scheduler.choices(s: V2Scheduler) -> Vec<WeightedChoice> {
+    let pending = s.session.net.pending_packets()
+    let out: Vec<WeightedChoice> = [WeightedChoice { weight: 1, op: .CheckInvariants }]
+    if !pending.is_empty() {
+        let packet_id = pending[0].id
+        out.push(WeightedChoice { weight: 36, op: .DeliverPacket { packet_id } })
+        out.push(WeightedChoice { weight: 4, op: .DropPacket { packet_id } })
+        if pending.len() < 24 { out.push(WeightedChoice { weight: 3, op: .DuplicatePacket { packet_id } }) }
+        for j in 1..pending.len() {
+            out.push(WeightedChoice { weight: 2, op: .ReorderPacket {
+                packet_id: pending[j].id, before_id: packet_id
+            } })
+        }
+    }
+    if pending.len() >= 24 { return out }
+    let ready = s.session.ready()
+    if ready && pending.len() < 12 {
+        out.push(WeightedChoice { weight: 8, op: .AdvanceNode { node: .Server, ticks: 1 } })
+    }
+    for i in 0..2 {
+        let p = s.session.peers[i]
+        let peer = p.authority.peer
+        if !p.online {
+            out.push(WeightedChoice { weight: 16, op: .Reconnect { peer } })
+            continue
+        }
+        out.push(WeightedChoice { weight: if p.offer.is_some() { 4 } else { 1 }, op: .Disconnect { peer } })
+        // No queued response: give the client a timeout/retry opportunity.
+        let quiet = !(pending.any { d => d.dst == peer })
+        if p.offer.is_some() || (quiet && (p.active.is_none() || p.newest_fragment > p.snapshot_acks.latest)) {
+            out.push(WeightedChoice { weight: 12, op: client_turn_op(i) })
+        }
+        if ready && p.staged.is_none() && p.sent_seq < std.u32.MAX {
+            out.push(WeightedChoice { weight: 4, op: v2_submit(i) })
+        }
+    }
+    out
+}
+
+priv fn V2Scheduler.execute(mut s: V2Scheduler, op: SchedulerOp) fails { Error } {
+    match op {
+        .SubmitInput { seat, move_x_milli, move_y_milli, action_bits, action_tap_bits, .. } => {
+            let i = seat.raw.to_u64()
+            if i >= 2 { fail .InvalidSeat }
+            if s.session.peers[i].sent_seq == std.u32.MAX { fail .Exhausted }
+            let input = V2Input {
+                seat, tick: s.session.world.state.server_tick, seq: s.session.peers[i].sent_seq + 1
+                epoch: s.session.peers[i].authority.epoch, action_map_hash: s.session.world.action_map_hash
+                move_x: dequantize_milli_unit(move_x_milli), move_y: dequantize_milli_unit(move_y_milli)
+                prev_action_bits: s.session.world.held[i], action_bits, action_tap_bits
+                pointer_x: 123.25, pointer_y: 72.5, pointer_down: true, pointer_pressed: core.MOUSE_LEFT
+                aim_valid: true, aim_kind: .World2D, aim_x: 5.25, aim_y: -2.5
+            }
+            s.session.submit(input)?
+        }
+        .AdvanceNode { node, .. } => match node {
+            .ClientA => s.session.client_turn(0)?
+            .ClientB => s.session.client_turn(1)?
+            .Server => {
+                let tick = s.session.advance()?
+                s.published.push(tick.state_hash)
+                for event in tick.events {
+                    if event is .Some(e) {
+                        let h = core.fnv1a_u64(s.event_hash, e.id.tick)
+                        s.event_hash = core.fnv1a_u8(core.fnv1a_u32(h, e.id.seq), e.seat.raw)
+                    }
+                }
+            }
+        }
+        .DeliverPacket { packet_id } => s.session.deliver(packet_id)?
+        .DropPacket { packet_id } => s.session.net.drop_packet(packet_id)?
+        .DuplicatePacket { packet_id } => { let _ = s.session.net.duplicate_packet(packet_id)? }
+        .ReorderPacket { packet_id, before_id } => s.session.net.reorder_packet_before(packet_id, before_id)?
+        .Disconnect { peer } => s.session.transition(peer, false)?
+        .Reconnect { peer } => s.session.transition(peer, true)?
+        .ApplyRevision { .. } => fail .InvalidRevision
+        .CheckInvariants => {}
+    }
+}
+
+// These oracles inspect application and transport state independently of
+// the injected fault. A dropped packet alone is never a violation.
+pub fn V2Scheduler.check(s: V2Scheduler) -> Option<InvariantViolation> {
+    let tick = s.session.world.state.server_tick
+    for p in s.session.peers {
+        if !p.online { continue }
+        let seat = p.authority.seat.raw
+        if p.active is .Some(epoch) && (epoch != p.authority.epoch || !p.joined) {
+            return .Some(InvariantViolation {
+                name: "net.v2.handshake-epoch", tick
+                evidence: "seat $seat activated epoch ${epoch.raw} in ${p.authority.epoch.raw}"
+            })
+        }
+        let applied = p.replica.server_tick
+        let complete = p.chunks.completed.latest
+        if applied != complete {
+            return .Some(InvariantViolation {
+                name: "net.v2.snapshot-regression", tick
+                evidence: "seat $seat applied $applied after completing $complete"
+            })
+        }
+        if p.snapshot_acks.latest > complete {
+            return .Some(InvariantViolation {
+                name: "net.v2.incomplete-ack", tick
+                evidence: "seat $seat acknowledged ${p.snapshot_acks.latest} with only $complete complete"
+            })
+        }
+        if p.input_ack > p.authority.last_processed_seq || applied > s.published.len()
+            || (applied > 0 && (try p.replica.state_hash()).ok() != .Some(s.published[applied - 1])) {
+            return .Some(InvariantViolation {
+                name: "net.v2.replica", tick, evidence: "seat $seat does not match published state at $applied"
+            })
+        }
+    }
+    // Check receipts on the wire too. A subsequent drop or a newer
+    // snapshot must not hide an acknowledgement sent prematurely.
+    for d in s.session.pending_packets() {
+        if d.dst != SERVER || d.payload[2] != SNAPSHOT_ACK_TAG { continue }
+        let .Some(ack) = (try SnapshotAck.decode(d.payload)).ok() else { continue }
+        let i = d.src.raw.to_u64() - 1
+        let complete = s.session.peers[i].chunks.completed
+        if ack.server_tick > complete.latest {
+            return .Some(InvariantViolation {
+                name: "net.v2.incomplete-ack", tick
+                evidence: "seat $i sent receipt for ${ack.server_tick} with only ${complete.latest} complete"
+            })
+        }
+    }
+    .None
+}
+
+pub fn V2Scheduler.act(mut s: V2Scheduler, op: SchedulerOp) -> Option<InvariantViolation> {
+    s.transcript.push(op)
+    // CheckInvariants also verifies convergence after a fault-free two-input
+    // broadcast. Shrinking must not manufacture a failure by deleting a submit
+    // or delivery, or by keeping a drop in the final round.
+    match op {
+        .AdvanceNode { node: .Server, .. } => {
+            s.clean_broadcast = s.session.pending_packets().is_empty()
+                && s.session.peers.all { p => p.staged.is_some() }
+        }
+        .DeliverPacket { .. } | .CheckInvariants => {}
+        _ => s.clean_broadcast = false
+    }
+    s.execute(op) catch {
+        err => return .Some(InvariantViolation {
+            name: "net.v2.protocol", tick: s.session.world.state.server_tick, evidence: "session step failed with $err"
+        })
+    }
+    if s.check() is .Some(v) { return .Some(v) }
+    if op == .CheckInvariants && s.clean_broadcast && s.session.pending_packets().is_empty() {
+        return s.verify_convergence()
+    }
+    .None
+}
+
+priv fn V2Scheduler.flush(mut s: V2Scheduler) -> Option<InvariantViolation> {
+    while !s.session.net.pending_packets().is_empty() {
+        let packet_id = s.session.net.pending_packets()[0].id
+        if s.act(.DeliverPacket { packet_id }) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+// Restore both seats through ordinary handshakes, then require a real
+// two-input step and both receipt channels to converge after faults stop.
+pub fn V2Scheduler.drain(mut s: V2Scheduler) -> Option<InvariantViolation> {
+    if s.flush() is .Some(v) { return .Some(v) }
+    for i in 0..2 {
+        if !s.session.peers[i].online {
+            let peer = s.session.peers[i].authority.peer
+            if s.act(.Reconnect { peer }) is .Some(v) { return .Some(v) }
+        }
+        if s.session.peers[i].active.is_none() || s.session.peers[i].offer.is_some()
+            || s.session.peers[i].newest_fragment > s.session.peers[i].snapshot_acks.latest {
+            if s.act(client_turn_op(i)) is .Some(v) { return .Some(v) }
+        }
+    }
+    if s.flush() is .Some(v) { return .Some(v) }
+    for i in 0..2 {
+        if s.session.peers[i].offer.is_some() {
+            if s.act(client_turn_op(i)) is .Some(v) { return .Some(v) }
+        }
+    }
+    for i in 0..2 {
+        if s.session.peers[i].staged.is_none() {
+            if s.act(v2_submit(i)) is .Some(v) { return .Some(v) }
+        }
+    }
+    if s.flush() is .Some(v) { return .Some(v) }
+    if s.act(.AdvanceNode { node: .Server, ticks: 1 }) is .Some(v) { return .Some(v) }
+    if s.flush() is .Some(v) { return .Some(v) }
+    s.act(.CheckInvariants)
+}
+
+priv fn V2Scheduler.verify_convergence(s: V2Scheduler) -> Option<InvariantViolation> {
+    let tick = s.session.world.state.server_tick
+    for p in s.session.peers {
+        if p.replica != s.session.world.state || p.snapshot_acks.latest != tick
+            || p.input_ack == 0 || p.input_ack != p.authority.last_processed_seq {
+            return .Some(InvariantViolation {
+                name: "net.v2.convergence", tick, evidence: "seat ${p.authority.seat.raw} did not converge"
+            })
+        }
+    }
+    .None
+}

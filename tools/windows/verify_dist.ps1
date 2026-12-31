@@ -33,6 +33,21 @@ $required = @('bin/game.mpak','bin/assets.mpak','lib/SDL3.lib',
     'README.txt','notices/LICENSE','notices/THIRD_PARTY_NOTICES.md','sdk/sdk-manifest.json',
     'sdk/sdk.lock','sdk/LICENSE','sdk/THIRD_PARTY_NOTICES.md','sdk/shaders/cooked/manifest.json')
 foreach ($file in $payload) { $required += "bin/$file" }
+foreach ($file in 'index.html','myaku_web.mjs','host.mjs','canvas2d.mjs','input2d.mjs',
+                  'audio_web.mjs','audio_worklet.js','storage_web.mjs','renderer3d_webgpu.mjs') {
+    $required += "share/myaku/web/$file"
+}
+foreach ($file in 'wgsl_manifest.json','pbr3d.vert.wgsl.pack.json','pbr3d.frag.wgsl.pack.json','depth.vert.wgsl.pack.json') {
+    $required += "share/myaku/web_shaders/$file"
+}
+$root = Split-Path (Split-Path $PSScriptRoot)
+foreach ($pkg in 'core','assets','project','web_host') {
+    $required += "share/myaku/web_sdk/pkg/$pkg/package.blood"
+    foreach ($src in Get-ChildItem -LiteralPath "$root/pkg/$pkg" -Filter '*.blood' -File) {
+        if ($src.Name -eq 'package.blood' -or $src.Name -like '*_tests.blood') { continue }
+        $required += "share/myaku/web_sdk/pkg/$pkg/$($src.Name)"
+    }
+}
 
 function Assert-Digest($File, $Expected) {
     if ((Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash -ne $Expected) {

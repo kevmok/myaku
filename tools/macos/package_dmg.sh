@@ -9,6 +9,8 @@ contents="$scratch/Myaku.app/Contents"
 res="$contents/Resources"
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$res/notices" "$res/assets/fonts" "$res/starter/assets/fonts"
 ditto --noextattr --noqtn "$out/universal/Frameworks/SDL3.framework" "$contents/Frameworks/SDL3.framework"
+ditto --noextattr --noqtn "$out/universal/share/myaku" "$res/share/myaku"
+tools/package_dist.sh --verify-web "$res/share/myaku"
 for name in "${programs[@]}"; do
     install -m 755 "$out/universal/MacOS/$name" "$contents/MacOS/$name"
     [[ $("$contents/MacOS/$name" --version) == "$name $version" ]] || die "$name version mismatch"

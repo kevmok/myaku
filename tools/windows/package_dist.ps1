@@ -50,6 +50,24 @@ function Write-ShippingPack($BinDir, $SdkDir, $WorkDir) {
     } finally { Pop-Location }
 }
 
+function Write-WebPayload($Share) {
+    $runtime = [IO.Directory]::CreateDirectory("$Share/web").FullName
+    foreach ($file in 'index.html','myaku_web.mjs','host.mjs','canvas2d.mjs','input2d.mjs',
+                      'audio_web.mjs','audio_worklet.js','storage_web.mjs','renderer3d_webgpu.mjs') {
+        [IO.File]::Copy("$root/web/$file","$runtime/$file")
+    }
+    foreach ($pkg in 'core','assets','project','web_host') {
+        $dest = [IO.Directory]::CreateDirectory("$Share/web_sdk/pkg/$pkg").FullName
+        foreach ($src in Get-ChildItem -LiteralPath "$root/pkg/$pkg" -Filter '*.blood' -File) {
+            if ($src.Name -like '*_tests.blood') { continue }
+            if ($src.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked web source $src" }
+            [IO.File]::Copy($src.FullName,(Join-Path $dest $src.Name))
+        }
+    }
+    & $blood run --frozen tools/material_cook -- --cook-web3d-shipping "$Share/web_shaders"
+    if ($LASTEXITCODE) { throw 'Web3D shader cook failed' }
+}
+
 function Write-Bundle($Stage, $Destination, $Name, $Stamp) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zipName = "$Name.zip"
@@ -152,12 +170,13 @@ try {
     if ($LASTEXITCODE) { throw 'SDK export failed' }
     & "$scratch/shipping_audit.exe" --sdk $sdk
     if ($LASTEXITCODE) { throw 'SDK closure audit failed' }
+    Write-WebPayload "$stage/share/myaku"
     Write-ShippingPack $bin $sdk (Join-Path $scratch 'pack')
     $notices = [IO.Directory]::CreateDirectory((Join-Path $stage 'notices')).FullName
     Copy-Item -LiteralPath 'LICENSE','THIRD_PARTY_NOTICES.md' -Destination $notices
     [IO.File]::WriteAllText("$stage/README.txt",@"
 Myaku v$engineVersion for Windows 10/11 x64
-Keep bin, lib, sdk, starter and notices together. Leave SDL3.dll beside the three programs.
+Keep bin, lib, sdk, share, starter and notices together. Leave SDL3.dll beside the three programs.
 Run bin\myaku-player.exe --strict-pak --pak bin\game.mpak to play the shipping sandbox.
 Install the x64 Microsoft Visual C++ runtime if VCRUNTIME140.dll is missing.
 Run bin\myaku.exe doctor, or bin\myaku.exe mcp --stdio from your project.

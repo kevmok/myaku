@@ -938,3 +938,193 @@ pub fn CompressedClip.from_bytes(move bytes: Vec<u8>) -> CompressedClip fails { 
     }
     CompressedClip { name, duration_s, markers: move markers, report, sample_count, tracks: move tracks, words: move words }
 }
+
+// MRT1 wraps an unchanged MAK1/MAK2 clip. Duration, marker records and measured errors
+// live exactly once in that payload. The checksum covers the entire header and payload.
+@derive(Copy, Eq, Show)
+pub enum ClipBindingError {
+    Truncated
+    InvalidMagic
+    ChecksumMismatch
+    JointCountMismatch
+    JointOrderMismatch
+    HierarchyMismatch
+    BindPoseMismatch
+    InvalidClip
+    SteppedSource
+    Codec(CodecError)
+}
+
+@derive(Copy, Eq)
+pub struct SkeletonBinding {
+    pub joint_count: u64
+    pub wrapper_count: u64
+    pub hierarchy_hash: [u8; 32]
+    pub joint_order_hash: [u8; 32]
+    pub bind_pose_hash: [u8; 32]
+}
+
+priv fn bind_matrix(mut b: std.bytes.Bytes, m: math.Mat4) {
+    for col in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] {
+        for v in [col.x, col.y, col.z, col.w] { put_f32(mut b, v) }
+    }
+}
+
+priv fn bind_trs(mut b: std.bytes.Bytes, t: math.Vec3, q: math.Quat, s: math.Vec3) {
+    for v in [t.x, t.y, t.z, q.x, q.y, q.z, q.w, s.x, s.y, s.z] { put_f32(mut b, v) }
+}
+
+/// Hash explicit little-endian columns, including the permutation from skin order to palette
+/// order and skipped glTF frames. Two identical local poses need not have the same skinning.
+pub fn SkeletonBinding.from_skeleton(skel: Skeleton) -> SkeletonBinding {
+    let hierarchy = std.bytes.Bytes.new()
+    let order = std.bytes.Bytes.new()
+    let bind = std.bytes.Bytes.new()
+    for j in 0..skel.joint_count() {
+        hierarchy.push_u32_le((skel.parent_of(j) + 1).to_u32())
+        put_str(mut order, skel.names[j])
+        let (t, q, s) = skel.rest_trs(j)
+        bind_trs(mut bind, t, q, s)
+        bind_matrix(mut bind, skel.parent_offsets[j])
+        bind_matrix(mut bind, skel.inverse_bind_matrices[j])
+    }
+    order.push_u64_le(skel.node_indices.len())
+    for i in skel.node_indices { order.push_u64_le(i) }
+    order.push_u64_le(skel.animated_ancestors.len())
+    for i in skel.animated_ancestors { order.push_u64_le(i) }
+    order.push_u64_le(skel.gltf_joint_to_sorted.len())
+    for i in skel.gltf_joint_to_sorted { order.push_u16_le(i) }
+    order.push_u64_le(skel.sorted_to_gltf_joint.len())
+    for i in skel.sorted_to_gltf_joint { order.push_u16_le(i) }
+    for chain in skel.wrapper_chains {
+        hierarchy.push_u64_le(chain.len())
+        for link in chain {
+            match link {
+                .Animated(i) => hierarchy.push_u64_le(i + 1)
+                .Static(m) => {
+                    hierarchy.push_u64_le(0)
+                    bind_matrix(mut bind, m)
+                }
+            }
+        }
+    }
+    for w in skel.wrapper_rest { bind_trs(mut bind, w.translation, w.rotation, w.scale) }
+    SkeletonBinding {
+        joint_count: skel.joint_count(), wrapper_count: skel.wrapper_count()
+        hierarchy_hash: std.hash.blake3(hierarchy.view_of())
+        joint_order_hash: std.hash.blake3(order.view_of())
+        bind_pose_hash: std.hash.blake3(bind.view_of())
+    }
+}
+
+pub struct RetargetedClip {
+    pub clip: CompressedClip
+    pub looping: bool
+    pub max_position_error: f32
+    pub max_angle_error_rad: f32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RetargetedClip.sample(take: RetargetedClip, time_s: f32, mut pose: LocalPose) {
+    take.clip.sample(time_s, take.looping, mut pose)
+}
+
+priv fn check_binding(clip: CompressedClip, binding: SkeletonBinding, position: f32, angle: f32)
+    fails { ClipBindingError } {
+    let r = clip.report
+    if !position.is_finite() || !angle.is_finite() || !(position > 0.0 && angle > 0.0) {
+        fail .Codec(.InvalidOptions)
+    }
+    if clip.duration_s <= 0.0 || clip.tracks.is_empty() || r.sample_rate_hz <= 0.0 ||
+        r.max_position_error < 0.0 || r.max_angle_error_rad < 0.0 { fail .InvalidClip }
+    if !(r.max_position_error <= position && r.max_angle_error_rad <= angle) {
+        fail .Codec(.BoundsNotMet { max_position_error: r.max_position_error, max_angle_error_rad: r.max_angle_error_rad })
+    }
+    for track in clip.tracks {
+        let count = if track.ancestor { binding.wrapper_count } else { binding.joint_count }
+        if track.joint_index.to_u64() >= count { fail .Codec(.JointOutOfRange { joint_index: track.joint_index.to_u64() }) }
+    }
+    for marker in clip.markers {
+        if !(marker.phase >= 0.0 && marker.phase <= 1.0) { fail .InvalidClip }
+        match marker.kind {
+            .FootPlant { joint_index, .. } | .FootLift { joint_index, .. } => {
+                if joint_index.to_u64() >= binding.joint_count { fail .Codec(.JointOutOfRange { joint_index: joint_index.to_u64() }) }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv const RETARGET_MAGIC: u32 = 0x3154524D
+
+/// Borrow the source until the codec proves its error bounds. Publish no bytes on failure.
+pub fn save_retargeted_clip(clip: AnimClip, binding: SkeletonBinding, looping: bool, options: CodecOptions = CodecOptions {})
+    -> Vec<u8> fails { ClipBindingError } {
+    if !clip.morph_channels.is_empty() || !clip.duration_s.is_finite() || clip.duration_s <= 0.0 { fail .InvalidClip }
+    for ci in 0..clip.channels.len() + clip.ancestor_channels.len() {
+        let track = codec_channel(clip, ci)
+        let cubic = track.interpolation == .CubicSpline
+        if track.times.is_empty() || (cubic && track.times.len() < 2) ||
+            track.values.len() != track.times.len() * (if cubic { 3 } else { 1 }) { fail .InvalidClip }
+        let prev: f32 = -1.0
+        for time in track.times {
+            if !(time > prev && time >= 0.0 && time <= clip.duration_s) { fail .InvalidClip }
+            prev = time
+        }
+        for value in track.values { if !finite4(value) { fail .InvalidClip } }
+    }
+    let packed = compress_clip(clip, options) catch { e => fail .Codec(e) }
+    check_binding(packed, binding, options.max_position_error, options.max_angle_error_rad)?
+    let payload = packed.to_bytes()
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(RETARGET_MAGIC)
+    b.push_u64_le(payload.len())
+    b.push_u64_le(binding.joint_count)
+    b.push_u64_le(binding.wrapper_count)
+    b.push_bytes(binding.hierarchy_hash)
+    b.push_bytes(binding.joint_order_hash)
+    b.push_bytes(binding.bind_pose_hash)
+    b.push_byte(if looping { 1 } else { 0 })
+    put_f32(mut b, options.max_position_error)
+    put_f32(mut b, options.max_angle_error_rad)
+    b.push_bytes(payload)
+    let digest = std.hash.blake3(b.view_of())
+    b.push_bytes(digest)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn read_binding_hash(mut r: std.bytes.Reader) -> [u8; 32] fails { ClipBindingError } {
+    let bytes = r.take(32) ?? fail .Truncated
+    let digest: [u8; 32] = [0; 32]
+    for i in 0..32 { digest[i] = bytes[i] }
+    digest
+}
+
+/// Verify the complete envelope and the supplied target before decoding any animation data.
+pub fn load_retargeted_clip(bytes: [u8], target: Skeleton) -> RetargetedClip fails { ClipBindingError } {
+    let r = std.bytes.Reader.new(bytes)
+    let magic = r.u32_le() ?? fail .Truncated
+    if magic != RETARGET_MAGIC { fail .InvalidMagic }
+    let size = r.u64_le() ?? fail .Truncated
+    let joints = r.u64_le() ?? fail .Truncated
+    let wrappers = r.u64_le() ?? fail .Truncated
+    let hierarchy = read_binding_hash(mut r)?
+    let order = read_binding_hash(mut r)?
+    let rest = read_binding_hash(mut r)?
+    let looping = r.u8() ?? fail .Truncated
+    let position = std.f32.from_bits(r.u32_le() ?? fail .Truncated)
+    let angle = std.f32.from_bits(r.u32_le() ?? fail .Truncated)
+    if size > bytes.len() { fail .Truncated }
+    let payload = r.take(size) ?? fail .Truncated
+    let digest = read_binding_hash(mut r)?
+    if r.take(1).is_some() || digest != std.hash.blake3(bytes[..bytes.len() - 32]) { fail .ChecksumMismatch }
+    if looping > 1 { fail .InvalidClip }
+    if joints != target.joint_count() || wrappers != target.wrapper_count() { fail .JointCountMismatch }
+    let binding = SkeletonBinding.from_skeleton(target)
+    if order != binding.joint_order_hash { fail .JointOrderMismatch }
+    if hierarchy != binding.hierarchy_hash { fail .HierarchyMismatch }
+    if rest != binding.bind_pose_hash { fail .BindPoseMismatch }
+    let clip = CompressedClip.from_bytes(payload.to_vec()) catch { e => fail .Codec(e) }
+    check_binding(clip, binding, position, angle)?
+    RetargetedClip { clip: move clip, looping: looping == 1, max_position_error: position, max_angle_error_rad: angle }
+}

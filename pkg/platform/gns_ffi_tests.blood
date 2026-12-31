@@ -1,0 +1,287 @@
+// Deterministic service seam. No Valve library or host socket is used here.
+namespace platform
+
+priv struct GnsHarness {
+    init_ok: bool = true
+    inits: u32 = 0
+    kills: u32 = 0
+    next_connection: u32 = 101
+    state: i32 = GNS_STATE_CONNECTED
+    send_result: i32 = GNS_RESULT_OK
+    sends: Vec<(u32, i32, u8)> = []
+    closes: Vec<(u32, i32, bool)> = []
+    callbacks: u32 = 0
+    reads: u32 = 0
+    incoming: Vec<GnsRawReceive> = []
+    released: Vec<u64> = []
+}
+
+priv fn gns_msg(handle: u64, flags: i32, size: i32, connection: u32) -> GnsRawReceive {
+    .Message(GnsRawMessage { handle, connection, flags, size, payload: [handle.to_u8()] })
+}
+
+priv layer FakeGns(log: view std.sync.Mutex<GnsHarness>): NativeGnsRaw {
+    fn init() -> bool {
+        log.with { mut h =>
+            h.inits += 1
+            h.init_ok
+        }
+    }
+    fn kill() { log.with { mut h => h.kills += 1 } }
+    fn create_listen_socket(addr: std.sys.SocketAddr) -> u32 { addr.port().to_u32() }
+    fn close_listen_socket(socket: u32) -> bool { socket != 0 }
+    fn connect_by_ip(addr: std.sys.SocketAddr, send_buffer_bytes: u32) -> u32 {
+        assert addr.port() == 2026 && send_buffer_bytes == 524288
+        log.with { mut h =>
+            let handle = h.next_connection
+            h.next_connection += 1
+            handle
+        }
+    }
+    fn send_message(connection: u32, payload: [u8], flags: i32) -> i32 {
+        log.with { mut h =>
+            h.sends.push((connection, flags, payload[0]))
+            h.send_result
+        }
+    }
+    fn receive_messages(_connection: u32, _mtu_bytes: u32) -> GnsRawReceive {
+        log.with { mut h =>
+            h.reads += 1
+            h.incoming.try_remove(0) ?? GnsRawReceive.Empty
+        }
+    }
+    fn release_message(handle: u64) {
+        log.with { mut h =>
+            assert handle != 0 && !h.released.contains(handle)
+            h.released.push(handle)
+        }
+    }
+    fn run_callbacks() { log.with { mut h => h.callbacks += 1 } }
+    fn close_connection(connection: u32, reason: i32, linger: bool) -> bool {
+        log.with { mut h => h.closes.push((connection, reason, linger)) }
+        true
+    }
+    fn connection_metrics(_connection: u32) -> Option<GnsConnectionMetrics> {
+        let state = log.with { mut h => h.state }
+        if state == GNS_STATE_NONE { return .None }
+        .Some(GnsConnectionMetrics { state, ping_ms: 18 })
+    }
+}
+
+test "native unavailable cannot bind UDP and explicit fallback advertises its limits" {
+    assert gns_availability() is .Unavailable { .. }
+    let caps = gns_capabilities()
+    assert !caps.available && !caps.nat_relay && !caps.reliable_ordered && !caps.unreliable_nodelay
+    let cfg = GnsConfig { listen_port: 2026 }
+    // No Net provider is in scope at the native call site.
+    match try GnsTransport.open_native(cfg) {
+        .Err(e) => assert e == .InvalidProfile
+        .Ok(g) => {
+            provide { std.sys.Net.Live } { g.close() }
+            assert false
+        }
+    }
+    provide {
+        std.sim.SimTapeStore()
+        std.sim.SimClockStore()
+        std.sim.SimNetStore()
+        std.sim.NetEnv
+    } {
+        std.sim.Env.seed(82)
+        let g = GnsTransport.open_with_udp_fallback(myaku_net.PeerId { raw: 1 }, cfg)?
+        defer g.close()
+        let udp = g.capabilities()
+        assert g.local_port() == 2026 && udp.available && udp.backend_name == "UdpFallback"
+        assert !udp.reliable_ordered && !udp.nat_relay && !udp.unreliable_nodelay
+    }
+}
+
+test "GNS direct send flags, preflight limits, poll budget, ordered delivery and idempotent disconnect" {
+    let log = std.sync.Mutex.new(GnsHarness {
+        state: GNS_STATE_CONNECTING
+        incoming: [gns_msg(1, 8, 1, 101), gns_msg(2, 8, 1, 101), gns_msg(3, 0, 1, 101)]
+    })
+    errdefer { let _ = std.sync.Mutex.into_inner(move log) }
+    provide { FakeGns(log) } {
+        let cfg = GnsConfig { mtu_bytes: 64, max_messages_per_poll: 2 }
+        let s = GnsNativeSession.open(cfg, std.sys.SocketAddr.localhost(2026))?
+        defer s.shutdown()
+        let caps = s.capabilities()
+        assert caps.available && caps.unreliable_nodelay && caps.reliable_ordered && !caps.nat_relay
+        assert (try s.send([], .ReliableOrdered)).err() == .Some(.InvalidPacket)
+        assert (try s.send(Vec.filled<u8>(65, 1), .Unreliable)).err() == .Some(.PayloadTooLarge)
+        s.send([10], .Unreliable)?
+        s.send([11], .UnreliableNoDelay)?
+        s.send(Vec.filled<u8>(64, 12), .ReliableOrdered)?
+        s.poll()?
+        log.with { mut h =>
+            assert h.sends == [(101, 0, 10), (101, 5, 11), (101, 8, 12)]
+            assert h.callbacks == 1 && h.reads == 0
+            h.state = GNS_STATE_CONNECTED
+            h.send_result = GNS_RESULT_IGNORED
+        }
+        assert (try s.send([8], .UnreliableNoDelay)).err() == .Some(.QueueOverflow)
+        s.poll()?
+        let .Some(metrics) = s.connection_metrics() else { fail myaku_net.Error.InvalidPacket }
+        assert metrics.state == 3 && metrics.ping_ms == 18
+        let .Some(first) = s.recv()? else { fail myaku_net.Error.InvalidPacket }
+        let .Some(second) = s.recv()? else { fail myaku_net.Error.InvalidPacket }
+        assert first.reliable && second.reliable && first.payload == [1] && second.payload == [2]
+        assert s.recv()?.is_none()
+        log.with { mut h => assert h.reads == 2 && h.released == [1, 2] }
+        s.poll()?
+        let .Some(last) = s.recv()? else { fail myaku_net.Error.InvalidPacket }
+        assert !last.reliable && last.payload == [3] && last.epoch.raw == 1
+        s.disconnect()
+        s.disconnect()
+        assert (try s.send([1], .ReliableOrdered)).err() == .Some(.Disconnected)
+        assert (try s.poll()).err() == .Some(.Disconnected)
+    }
+    let h = std.sync.Mutex.into_inner(move log)
+    assert h.inits == 1 && h.kills == 1 && h.closes == [(101, 1000, true)]
+    assert h.sends.len() == 4 && h.released == [1, 2, 3]
+}
+
+test "[Causal] GNS receive keeps only the reliable bit even when a socket pair echoes send flags" {
+    let log = std.sync.Mutex.new(GnsHarness {
+        incoming: [
+            gns_msg(1, 0, 1, 101), gns_msg(2, 5, 1, 101)
+            gns_msg(3, 8, 1, 101), gns_msg(4, 13, 1, 101)
+        ]
+    })
+    errdefer { let _ = std.sync.Mutex.into_inner(move log) }
+    provide { FakeGns(log) } {
+        let s = GnsNativeSession.open(GnsConfig {}, std.sys.SocketAddr.localhost(2026))?
+        defer s.shutdown()
+        s.poll()?
+        for expected in [false, false, true, true] {
+            let .Some(frame) = s.recv()? else { fail myaku_net.Error.InvalidPacket }
+            assert frame.reliable == expected
+        }
+        assert s.recv()?.is_none()
+    }
+    let h = std.sync.Mutex.into_inner(move log)
+    assert h.released == [1, 2, 3, 4]
+}
+
+test "GNS releases every borrowed message on bad framing and full inbox" {
+    let log = std.sync.Mutex.new(GnsHarness {
+        incoming: [
+            gns_msg(1, 8, 0, 101), gns_msg(2, 0, -1, 101), gns_msg(3, 8, 2, 101)
+            gns_msg(4, 8, 1, 99), gns_msg(5, 8, 65, 101)
+        ]
+    })
+    errdefer { let _ = std.sync.Mutex.into_inner(move log) }
+    provide { FakeGns(log) } {
+        let cfg = GnsConfig { mtu_bytes: 64, max_messages_per_poll: 256 }
+        let s = GnsNativeSession.open(cfg, std.sys.SocketAddr.localhost(2026))?
+        defer s.shutdown()
+        for _ in 0..4 { assert (try s.poll()).err() == .Some(.InvalidPacket) }
+        assert (try s.poll()).err() == .Some(.PayloadTooLarge)
+        assert s.recv()?.is_none()
+        log.with { mut h =>
+            assert h.released == [1, 2, 3, 4, 5]
+            for i in 0..=GNS_MAX_INBOX { h.incoming.push(gns_msg(6 + i, 0, 1, 101)) }
+        }
+        s.poll()?
+        assert (try s.poll()).err() == .Some(.QueueOverflow)
+        log.with { mut h => assert h.released.len() == 6 + GNS_MAX_INBOX }
+        let .Some(d) = s.recv()? else { fail myaku_net.Error.InvalidPacket }
+        assert d.payload == [6]
+    }
+    let h = std.sync.Mutex.into_inner(move log)
+    assert h.closes.len() == 1 && h.kills == 1
+}
+
+test "GNS peer reset, broken send, receive fault and loss of metrics retire stale handles" {
+    let log = std.sync.Mutex.new(GnsHarness { incoming: [gns_msg(42, 8, 1, 101)] })
+    errdefer { let _ = std.sync.Mutex.into_inner(move log) }
+    provide { FakeGns(log) } {
+        let s = GnsNativeSession.open(GnsConfig {}, std.sys.SocketAddr.localhost(2026))?
+        defer s.shutdown()
+        s.poll()?
+        log.with { mut h => h.state = GNS_STATE_CLOSED_BY_PEER }
+        assert (try s.poll()).err() == .Some(.Disconnected)
+        assert s.connection_metrics().is_none() && s.epoch().raw == 1
+        assert (try s.send([7], .ReliableOrdered)).err() == .Some(.Disconnected)
+        log.with { mut h =>
+            h.state = GNS_STATE_CONNECTED
+            h.send_result = GNS_RESULT_NO_CONNECTION
+        }
+        assert s.reconnect()?.raw == 2 && s.reconnect()?.raw == 2
+        assert s.recv()?.is_none()
+        assert (try s.send([8], .ReliableOrdered)).err() == .Some(.Disconnected)
+        assert s.reconnect()?.raw == 3
+        log.with { mut h => h.incoming.push(.Fault) }
+        assert (try s.poll()).err() == .Some(.Disconnected)
+        for state in [GNS_STATE_PROBLEM_DETECTED_LOCALLY, GNS_STATE_NONE] {
+            let _ = s.reconnect()?
+            log.with { mut h => h.state = state }
+            assert (try s.poll()).err() == .Some(.Disconnected)
+        }
+        log.with { mut h =>
+            h.state = GNS_STATE_CONNECTED
+            h.send_result = GNS_RESULT_OK
+            h.incoming.push(gns_msg(43, 8, 1, 106))
+        }
+        assert s.reconnect()?.raw == 6
+        s.send([9], .Unreliable)?
+        s.poll()?
+        let .Some(d) = s.recv()? else { fail myaku_net.Error.InvalidPacket }
+        assert d.payload == [43] && d.epoch.raw == 6
+    }
+    let h = std.sync.Mutex.into_inner(move log)
+    assert h.released == [42, 43] && h.sends == [(102, 8, 8), (106, 0, 9)]
+    assert h.closes.len() == 6 && h.kills == 1
+    for i in 0..5 { assert h.closes[i] == (101 + i.to_u32(), 2000, false) }
+    assert h.closes[5] == (106, 1000, true)
+}
+
+test "GNS validates before init, unwinds invalid opens, and advances epoch only for a new handle" {
+    let log = std.sync.Mutex.new(GnsHarness { init_ok: false, next_connection: 0 })
+    errdefer { let _ = std.sync.Mutex.into_inner(move log) }
+    provide { FakeGns(log) } {
+        let addr = std.sys.SocketAddr.localhost(2026)
+        for limit in [0u32, 257] {
+            let bad = GnsConfig { max_messages_per_poll: limit }
+            match try GnsNativeSession.open(bad, addr) {
+                .Err(e) => assert e == .InvalidProfile
+                .Ok(unexpected) => {
+                    unexpected.shutdown()
+                    assert false
+                }
+            }
+        }
+        log.with { mut h => assert h.inits == 0 }
+        match try GnsNativeSession.open(GnsConfig {}, addr) {
+            .Err(e) => assert e == .InvalidProfile
+            .Ok(unexpected) => {
+                unexpected.shutdown()
+                assert false
+            }
+        }
+        log.with { mut h =>
+            assert h.inits == 1 && h.kills == 0
+            h.init_ok = true
+        }
+        match try GnsNativeSession.open(GnsConfig {}, addr) {
+            .Err(e) => assert e == .Disconnected
+            .Ok(unexpected) => {
+                unexpected.shutdown()
+                assert false
+            }
+        }
+        log.with { mut h => assert h.kills == 1 }
+        let s = GnsNativeSession.open(GnsConfig {}, addr)?
+        defer s.shutdown()
+        s.disconnect()
+        log.with { mut h => h.next_connection = 0 }
+        assert (try s.reconnect()).err() == .Some(.Disconnected)
+        assert (try s.reconnect()).err() == .Some(.Disconnected)
+        assert s.epoch().raw == 1
+        assert s.reconnect()?.raw == 2
+        s.send([1], .ReliableOrdered)?
+    }
+    let h = std.sync.Mutex.into_inner(move log)
+    assert h.kills == 2 && h.inits == 3 && h.sends == [(2, 8, 1)]
+}

@@ -125,6 +125,8 @@ For the [v0.3.3 showcases](playable-showcases.md) use the lab binary from this c
 | Check a seed range | `myaku pcg verify --seed 0 --count 1024` | Graph, navigation, physical traversal and replay. |
 | Test handheld menus | `myaku ui audit --steam-deck` | Focus, glyphs, scroll reveals, contrast and text size. |
 | Play two clients | `myaku net play --clients 2 --lag 120ms --trace link.json` | Use P for a partition and R to reconnect. |
+| Host a two-player match | `myaku net host --project my-game --scenario play --bind 0.0.0.0:7777` | Prints the token the guest needs. [How matches work](multiplayer.md). |
+| Join that match | `myaku net join 192.168.1.20:7777 --token HEX32 --project my-game --scenario play` | Both reports must say `MATCH`. Add `--lag 120ms --cut-at 96 --rebind-at 96` to simulate a bad link. |
 | Search for faults | `myaku qa fuzz --seed 42 --runs 24 --ticks 600 --minimize --out-dir qa` | A failing tape and its verified reduction are saved on a finding. |
 
 ### General commands
@@ -150,6 +152,11 @@ For the [v0.3.3 showcases](playable-showcases.md) use the lab binary from this c
 | **Look & FLIP** | `myaku look compare A.png B.png` · `myaku ui audit --locale fr` | Luminance, RMSE, CPU LDR-FLIP (`flip.*`), WCAG/focus audit |
 | **Audio & UI Docs** | `myaku audio cues\|render-wav\|audit` · `myaku ui preview\|example\|audit --preset arcane_sanctum` | Declarative `AudioBankDoc` PCM WAV synthesis/QA and `UiDocument` multi-scale Steam Deck audit |
 | **VFX & Receipts** | `myaku vfx fmt\|check\|audit --dir prefabs/vfx` · `myaku receipt create\|verify` | Unified VFX library validation and deterministic BLAKE3 `AssetReceipt` provenance |
+| **Retarget** | `myaku retarget --source A.glb --target B.glb --check-rig --require WristGuard` · `--save-clip walk.mrt` · `--load-clip walk.mrt` | [Name the joints a rig lacks](studio-authoring.md#check-a-rig-before-you-bake), then keep a clip bound to its exact skeleton. |
+| **Compare takes** | `myaku studio --mode workbench --model TARGET.glb` | Choose a model clip and a workspace `.mrt` under **Compare takes**. In Blood, use `studio.CompareTakeState.load_saved`. |
+| **Motion quality** | `myaku temporal --quality-audit --model hero.glb --clip Walk --root-speed 1.3` · `--all-clips --json` | Use `--root-speed MPS` for in-place gaits. The [audit](studio-authoring.md#find-a-sliding-foot-or-a-snapping-joint) reports ambiguous ground motion above the **0.85 m/s** inferred plant cutoff, with times and peak speeds. Sustained slides beyond the drift limit fail. |
+| **Saved clip audit** | `myaku temporal --quality-audit --clip-file walk.mrt --model TARGET.glb` | Check saved markers and poses against the target rig. Use `--foot-slide-limit M` and `--angular-jump-limit RAD_S` to tune either audit. |
+| **VFX reimport** | `myaku vfx reimport --preview --project DIR --from GENERATED --protect RECIPE/LAYER` · `myaku vfx reimport --commit --project DIR --from GENERATED --protect RECIPE/LAYER --expected-revision REV --accept TOKEN` · `--undo` | [Preserve hand-set timing](studio-authoring.md#take-in-regenerated-effects-and-keep-your-timing). Copy `base_revision` and `acceptance_token` from the same preview. |
 | **Record** | `myaku record courtyard3d --out clip.mp4 --ticks 120` | Synced BT.709 H.264 + 48 kHz AAC (`--still T` for PNG) |
 | **Export Web** | `tools/export_web.sh [--scene PATH]` · `tools/export_web3d.sh` | Zero-import `wasm32` (`~232 KB` 2D / `~534 KB` 3D gz) |
 | **Export Native** | `myaku asset pack out.mpak` · `tools/package_release.sh --verify` | Packs `.mpak`, proves 0 lab/MCP/Lua symbols in `myaku-player` |

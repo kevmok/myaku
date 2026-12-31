@@ -7,11 +7,9 @@
 | `v0.3.3` | AI-first end-to-end game authoring (116 Code Mode MCP ops across 23 namespaces), One Executable Game contract (`myaku.project.{apply,run}` + `--strict-pak` player), unified VFX Studio × `v0.3.2` HDR shells/flipbooks/`AuditionTake`, declarative audio/UI/2D authoring, and gameplay-core + game-feel primitives. |
 | `v0.3.4` | **Creator Engine (macOS, Blood `0.0.28`):** Blood `0.0.26 → 0.0.28`, release/MCP/project safety, pure Option B creator contract & full input, shipping-only player isolation, pinned SDL `3.4.22` & safe Metal upload cleanup, creator-controlled live host, independently installable pinned SDK, installed shell-free play, responsive MCP, creator-frame capture, strict target shaders, and external creator packaging + First Creator Proof (internal Waves 0–9). |
 | `v0.3.5` | **3-OS Core Runtime & Creator Capabilities:** Cross-OS deterministic replay certification, Linux/Vulkan & Windows/D3D12 players (evaluating Blood `0.0.27+` `Ffi.archives` for pinned multi-OS SDL3) + durable Windows saves, offline creator HLSL materials & post passes, user `.gltf` with external resources, GPU morph targets, pixel-perfect 2D presenter, Z-ordered `gameui`, hitch-resistant Blood audio, Blood `0.0.28` `pkg/mcp/{tasks,http,testing}` upgrades, and reproducible player fault reports (internal Waves 10–21). |
-| `v0.3.6` | **Three-Desktop Public Launch:** Signed Linux AppImage, Steam Deck depot & hardware verification, signed Windows distribution (OS UCRT unless Blood `0.0.28+` adds `/MT`), Universal notarized/stapled macOS `.app`/`.dmg`, and exact-byte promotion after ≥72 h soak (internal Waves 22–28). |
-| `v0.3.7` | **First-Class Web Target:** Pure v2 WASM build, headless browser replay parity, browser host & `.mpak` fetch, Web 2D fitted canvas & input, Web audio, offline HLSL→WGSL & Web 3D PBR/materials, OPFS/IndexedDB persistence, and host-independent `myaku export web` CLI (12 atomic internal steps). |
-| `v0.3.8` | **Authoritative Multiplayer & Optional Native GNS:** Two-seat `MemoryNet`, chunking/ack/Tear regression, multi-seat lobby & reconnect, secure dev UDP, optional direct Blood FFI GNS inside `pkg/platform/`, narrow 2P WAN + link-cut recovery, and `myaku net host/join` CLI (8 atomic internal steps). |
-| `v0.3.9` | **[AI-Assisted Studio Authoring](studio-authoring-plan.md) (provisional):** Rig diagnostics, persistent retargeted clips, Motion & Audio Workbenches, protected reimport, Baku/Ajian/Kimodo optional authoring integrations, secondary motion, and hybrid animation handoff (16 atomic internal steps). |
-| `v0.4.0` | Reserved for the next major engine milestone once all four platforms and the core creator loop are battle-tested by real external games. Cooking, streaming, typography and ecosystem work remain demand-driven. |
+| `v0.3.6` | **Four-Platform Launch, Web Target, Multiplayer & Core Studio Authoring:** Unified release combining Three-Desktop distribution (Universal macOS `.app`/`.dmg`, Linux AppImage + Steam Deck depot, Windows x64 ZIP, exact-byte promotion), First-Class Web Target (`Web 01–12`: pure v2 WASM, Chrome parity, WebGL2 2D, zero-COOP audio, HLSL→WGSL WebGPU 3D, OPFS/IDB, `myaku export web`), Authoritative Multiplayer & Optional Native GNS (`Net 01–08`: `MemoryNet`, chunking/Tear, lobby/grace, secure dev UDP, direct FFI GNS, `myaku net host/join`), and [Core Studio Authoring](studio-authoring.md) (`Studio 01–05`: rig diagnostics, `.mrt` clips, dual-take comparison, motion quality audits, protected VFX reimport). |
+| `v0.3.7+` | **Deferred Studio Authoring (`Studio 06–16`) & Demand-Driven Scaling:** Optional external tool connections (Baku, Ajian, Kimodo), Audio Workbench, gesture scheduling, secondary motion, hybrid 2D/3D handoff, plus demand-driven cooking, streaming, physics scaling, and typography upgrades scheduled as external creator games hit measured triggers. |
+| `v0.4.0` | Reserved for the next major engine milestone once all four platforms (`v0.3.4`–`v0.3.6`) and the core creator loop are battle-tested by real external games. |
 
 ## Shipped in `v0.3.3`
 
@@ -96,7 +94,7 @@ Code Mode has **73 built-in operations**. MCP advertises exactly `search`, `desc
 Myaku is an early-stage game engine built for **creator freedom**, not a closed template box. From `v0.3.4` onward, releases follow five rules:
 
 1. **Core engine first; creators bring their own assets.** Prioritize the real external-game loop (Option B: pure deterministic simulation plugged into MCP/CLI/replay, while creators own rendering, custom HLSL shaders, styles, UI, and audio freely). Official Myaku asset packs and marketplace features are deferred until external creator demand justifies them.
-2. **Atomic internal waves; meaningful non-skipping `0.3.x` public releases.** Internally, work executes as small, disjoint, independently revertible waves gated by fast dev checks. Public tags (`v0.3.4`, `v0.3.5`, `v0.3.6`, `v0.3.7`, `v0.3.8`, `v0.3.9`) bundle cohesive user-facing milestones with one unified cross-family hardening pass and one full cold release gate—never skipping version numbers or burning `v0.4.0` early. If an optional internal step misses its gate, slide it to the next `v0.3.x` release rather than weakening quality.
+2. **Atomic internal waves; meaningful non-skipping `0.3.x` public releases.** Internally, work executes as small, disjoint, independently revertible waves gated by fast dev checks. Public tags (`v0.3.4`, `v0.3.5`, `v0.3.6`) bundle cohesive user-facing milestones with one unified cross-family hardening pass and one full cold release gate—never skipping version numbers or burning `v0.4.0` early. If an optional internal step misses its gate, slide it to the next `v0.3.x` release rather than weakening quality.
 3. **Two clean install tiers.** Prebuilt Myaku installs remain compiler-free by default; compiling external Blood projects uses an explicit creator opt-in or an auto-detected verified `blood` toolchain (never silent background downloads during MCP runs or piped installs).
 4. **Promote exact soaked bytes.** Public desktop launch candidates (`v0.3.6`) are built via unpublished workflow-dispatch runs with final version metadata and soaked for ≥72 hours; launch promotes those exact attested bytes without rebuilding.
 5. **Bloat freeze through `v0.3.6`.** Zero net-new showcase worlds, starter kits, official asset packs, or redundant MCP ops outside Option B parity while closing core engine and cross-platform gaps.
@@ -157,7 +155,11 @@ Cross-platform feasibility probes (Blood `0.0.26 → 0.0.28` migration, multi-ba
 
 ---
 
-## `v0.3.6` — Three-Desktop Public Launch · Internal Waves 22–28
+## `v0.3.6` — Four-Platform Launch, Web Target, Multiplayer & Core Studio Authoring
+
+All four completed milestones below are consolidated into **`v0.3.6`**.
+
+### Part 1 — Three-Desktop Distribution & Promotion · Internal Waves 22–28
 
 | Internal Step | Shippable outcome | Exit evidence |
 | --- | --- | --- |
@@ -173,9 +175,9 @@ Cross-platform feasibility probes (Blood `0.0.26 → 0.0.28` migration, multi-ba
 
 ---
 
-## `v0.3.7` — First-Class Web Target · 12 Atomic Internal Steps
+### Part 2 — First-Class Web Target · `Web 01–12` (consolidated in `v0.3.6`)
 
-Existing browser snapshot exporters (`tools/export_web.sh` and `tools/export_web3d.sh`) stay maintained and isolated until `v0.3.7` lands after desktop launch.
+Existing browser snapshot exporters (`tools/export_web.sh` and `tools/export_web3d.sh`) stay maintained and isolated alongside the first-class v2 Web Target consolidated into `v0.3.6`.
 
 | Internal Step | Shippable outcome & exit evidence |
 | --- | --- |
@@ -190,11 +192,11 @@ Existing browser snapshot exporters (`tools/export_web.sh` and `tools/export_web
 | **Web 09** | **Web 3D PBR scene & depth parity:** render a supported PBR scene in headless Chromium passing `[0, 1]` depth and image-comparison masks against native reference. |
 | **Web 10** | **Web 3D creator offline HLSL material pass:** load and verify an external creator offline material pack translated to WGSL with matching parameter/texture sensitivity. |
 | **Web 11** | **Browser persistence & quota handling:** async save/reload over OPFS/IndexedDB with missing-storage and quota-exhaustion fail-closed tests. |
-| **Web 12** | **Host-independent `myaku export web` CLI & browser matrix:** export external creator projects identically from macOS, Linux, and Windows; publish explicit browser support matrix and cut **`v0.3.7`**. |
+| **Web 12** | **Host-independent `myaku export web` CLI & browser matrix:** export external creator projects identically from macOS, Linux, and Windows; publish explicit browser support matrix. |
 
 ---
 
-## `v0.3.8` — Authoritative Multiplayer & Optional Native GNS · 8 Atomic Internal Steps
+### Part 3 — Authoritative Multiplayer & Optional Native GNS · `Net 01–08` (consolidated in `v0.3.6`)
 
 | Internal Step | Shippable outcome & exit evidence |
 | --- | --- |
@@ -205,23 +207,30 @@ Existing browser snapshot exporters (`tools/export_web.sh` and `tools/export_web
 | **Net 05** | **Optional native GNS transport binding:** feature-gated direct Blood FFI to a prebuilt flat GNS API strictly inside `pkg/platform/` (zero handwritten first-party C shim). |
 | **Net 06** | **Native GNS reliability, disconnect & framing checks:** verified reliable/unreliable lanes, clean disconnect, and fault recovery on supported desktop builds. |
 | **Net 07** | **Narrow two-player WAN match & link-cut recovery:** proven remote connection, 5 s link-cut recovery, and matching replay with explicit connectivity model (relay, general replication, rollback, and browser networking stay separate). |
-| **Net 08** | **`myaku net host` / `join` CLI & external-game multiplayer proof:** run an external creator two-player match cleanly from installed binaries without a checkout and cut **`v0.3.8`**. |
+| **Net 08** | **`myaku net host` / `join` CLI & external-game multiplayer proof:** run an external creator two-player match cleanly from installed binaries without a checkout. |
 
 ---
 
-## `v0.3.9` — AI-Assisted Studio Authoring (provisional) · 16 Atomic Internal Steps
+### Part 4 — Core Studio Authoring · `Studio 01–05` (consolidated in `v0.3.6`)
 
-**Creator trial after desktop launch.** Revise one dodge on a developer’s own character, keep the sword raised, then move only the dust cue. Replay identical inputs and ship the chosen take offline. Run this experiment independently of Web and multiplayer. Neither release queue depends on it.
-
-Use the [implementation plan](studio-authoring-plan.md) and [research and trial protocol](studio-authoring-research.md) before scheduling. Start with the first five outcomes. Promote later candidates only for measured creator needs. If one slips, slide it forward under the release policy above. Tool names identify optional workflows. No generator, worker or model ships in the player or default install.
+The [authoring guide](studio-authoring.md) covers the five workflows in this release. They work offline and keep the authoring tools out of the player.
 
 | Internal Step | One shippable outcome | Exit evidence |
 | --- | --- | --- |
 | **Studio 01** | Rig compatibility diagnostics | A missing index chain blocks a required skeletal point before baking. A run on the same rig remains valid. |
 | **Studio 02** | Persistent retargeted clips | Reload a saved bake offline with matching markers and bounded pose error. Reject an incompatible rig. |
-| **Studio 03** | Motion Workbench comparison | Scrub two takes at matched times on the same character and camera without changing the selected asset. |
+| **Studio 03** | Motion Workbench comparison | Scrub a model clip alongside another clip or a workspace `.mrt` at the same time and camera. |
 | **Studio 04** | Motion quality diagnostics | Locate planted drift, a jump and a missing gesture in separate failing fixtures. Pass the clean control. |
-| **Studio 05** | Protected reimport | Preserve a hand-edited cue offset across regeneration. A missing binding leaves the prior take intact. |
+| **Studio 05** | Protected reimport | Require the preview revision and acceptance token. Preserve a hand-edited cue offset across regeneration and refuse missing bindings. |
+
+---
+
+## `v0.3.7+` — Next Candidates (`Studio 06–16`) & Demand-Driven Scaling
+
+These candidates in the [implementation plan](studio-authoring-plan.md) start at `v0.3.7+` with no fixed release date. Use the [creator trial](studio-authoring-research.md) to decide which to schedule. No generator, worker or model ships in the player or default install.
+
+| Internal Step | Candidate | Exit evidence |
+| --- | --- | --- |
 | **Studio 06** | Optional local tool connections | Connect and remove a user-selected tool. Opening a project launches nothing. |
 | **Studio 07** | Baku rig round trip | Reimport a Blender edit with verified scale, facing and socket alignment. Reopen without Blender. |
 | **Studio 08** | Ajian Motion import | Convert an editable gesture recipe into a reviewable candidate. Reject a dropped required gesture. |
@@ -232,13 +241,13 @@ Use the [implementation plan](studio-authoring-plan.md) and [research and trial 
 | **Studio 13** | Kimodo motion generation | Review a constrained turn on the target rig and package the result on a machine without inference tools. |
 | **Studio 14** | Secondary motion authoring | Tune and replay a scarf through a sharp turn within declared intersection and frame budgets. |
 | **Studio 15** | Hybrid animation handoff | Match a moving 3D shot to sprite combat and back with stable facing, foot placement and one contact event. |
-| **Studio 16** | AI creator verification | Reproduce a requested action, one protected revision and offline delivery from an installed external project. Publish failures, timing and quality evidence, and cut **`v0.3.9`**. |
+| **Studio 16** | AI creator verification | Reproduce a requested action, one protected revision and offline delivery from an installed external project. Publish failures, timing and quality evidence. |
 
 ---
 
-## `v0.4.0` & Demand-Driven Later Work
+### Demand-driven engine scaling (`v0.3.7+`) & `v0.4.0`
 
-`v0.4.0` is reserved until all four platforms (`v0.3.4`–`v0.3.9`) are proven by real external games. Additional engine work is scheduled only as real games hit measured triggers:
+`v0.4.0` stays reserved until all four platforms (`v0.3.4`–`v0.3.6`) are proven by real external games. Additional engine scaling work is scheduled across `v0.3.7+` only as real games hit measured triggers:
 - Cook-time mesh LODs, vertex-cache reordering, GPU compressed textures (BC5/BC7), mip residency streaming, and transfer memory budgets (gated on real VRAM/bandwidth measurements).
 - Physics scaling upgrades (`MeshBVH` static `.glb` colliders, persistent broadphase, pruned CCD, compound shapes) validated against brute-force deterministic references.
 - Pure-Blood compressed streaming audio codecs, tiled polygon navmesh + additive sub-scene streaming, full Unicode/CJK/RTL shaping & IME, and Studio Live Project runner / 2D editor parity.

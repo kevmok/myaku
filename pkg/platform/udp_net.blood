@@ -1,19 +1,21 @@
 // Non-blocking UDP NetTransport over std.sys.Net (works with both Net.Live and std.sim.SimNet).
 //
-// Intended for local loopback and trusted LAN testing only: source-address lookup is NOT
-// cryptographically authenticated. Production internet play uses an authenticated transport
-// (e.g. Steam GameNetworkingSockets / DTLS).
+// Development only. Legacy v1 uses address pinning on trusted links. Opt-in v2
+// authenticates packets with a fresh, independently provisioned token per peer
+// pair and session. It does not encrypt traffic or authenticate a network path.
 //
 // Overflow semantics differ from MemoryNet: MemoryNet rejects overflow at `send()` against its
 // per-link `max_queue`, whereas UdpNet enforces `MAX_UDP_INBOX` at receive time inside `poll()`
 // (because datagrams arrive asynchronously from the OS kernel socket buffer).
 //
-// Each UDP datagram carries a 12-byte little-endian envelope before the caller payload:
+// Little-endian envelope (12 bytes for v1, 32 for v2):
 //   [0..2]  magic     = "MY" (0x4D, 0x59)
-//   [2]     version   = 1
-//   [3]     flags     = UDP_FLAG_DATA (0) | UDP_FLAG_EPOCH_SYNC (1)
+//   [2]     version   = 1 or 2
+//   [3]     flags     = DATA, EPOCH_SYNC, EPOCH_SYNC_ACK or REBIND_PROBE (v2 only)
 //   [4..8]  src_peer  (u32 LE)
 //   [8..12] src_epoch (u32 LE)
+//   v2 adds [12..16] sequence and [16..32] tag (two LE u64 words).
+// Sequence numbers span control and data packets and never wrap within a session.
 //
 // Stripping the envelope on receive keeps inner data payloads byte-identical to
 // myaku_net.WireWriter and myaku_net.WireReader frames (up to MAX_PACKET_BYTES = 1400 bytes).
@@ -25,12 +27,29 @@ pub const MAX_UDP_INBOX: u64 = 256
 pub const MAX_UDP_POLL_ERRORS: u32 = 64
 pub const UDP_ENVELOPE_BYTES: u64 = 12
 pub const UDP_ENVELOPE_VERSION: u8 = 1
+pub const UDP_ENVELOPE_VERSION_V2: u8 = 2
+pub const UDP_ENVELOPE_BYTES_V2: u64 = 32
+pub const UDP_FLAG_EPOCH_SYNC_ACK: u8 = 2
+pub const UDP_FLAG_REBIND_PROBE: u8 = 4
 pub const UDP_FLAG_DATA: u8 = 0
 pub const UDP_FLAG_EPOCH_SYNC: u8 = 1
 
 priv const UDP_MAGIC_0: u8 = 0x4D
 priv const UDP_MAGIC_1: u8 = 0x59
-priv const MAX_UDP_WIRE_BYTES: u64 = myaku_net.MAX_PACKET_BYTES.to_u64() + UDP_ENVELOPE_BYTES
+priv const MAX_UDP_WIRE_BYTES: u64 = myaku_net.MAX_PACKET_BYTES.to_u64() + UDP_ENVELOPE_BYTES_V2
+
+@derive(Copy)
+pub struct JoinToken {
+    pub hi: u64
+    pub lo: u64
+}
+
+@derive(Copy)
+pub struct UdpAuthPolicy {
+    pub allow_nat_rebind: bool = false
+    pub sync_retry_ticks: u64 = 6
+    pub max_sync_retries: u32 = 8
+}
 
 @derive(Copy)
 pub struct UdpPeerEndpoint {
@@ -39,6 +58,13 @@ pub struct UdpPeerEndpoint {
     pub send_epoch: myaku_net.ConnEpoch = myaku_net.ConnEpoch { raw: 1 }
     pub recv_epoch: myaku_net.ConnEpoch = myaku_net.ConnEpoch { raw: 1 }
     pub connected: bool = true
+    priv key: Option<[u8; 32]> = .None
+    priv tx_seq: u32 = 0
+    priv rx_seq: u32 = 0
+    priv rx_mask: u64 = 0
+    priv pending_epoch_sync: bool = false
+    priv last_sync_tick: u64 = 0
+    priv sync_retries: u32 = 0
 }
 
 @derive(Copy)
@@ -46,6 +72,8 @@ priv struct UdpEnvelope {
     flags: u8
     src_peer: myaku_net.PeerId
     src_epoch: myaku_net.ConnEpoch
+    header_len: u64
+    seq: u32
 }
 
 priv fn socket_addr_eq(a: std.sys.SocketAddr, b: std.sys.SocketAddr) -> bool {
@@ -77,39 +105,85 @@ priv fn is_per_datagram_recv_error(err: std.sys.IoError) -> bool {
     }
 }
 
+priv fn join_key(token: JoinToken) -> [u8; 32] {
+    let material: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut material, 0, token.hi)
+    std.bytes.store_u64_le_slice(mut material, 8, token.lo)
+    std.hash.blake3_derive_key("Myaku dev UDP v2 join", material)
+}
+
+priv fn udp_tag(key: [u8; 32], header: [u8], payload: [u8]) -> [u8; 32] {
+    let mac = std.hash.Blake3.keyed(key)
+    mac.update(header)
+    mac.update(payload)
+    mac.finish()
+}
+
 priv fn encode_envelope(
     mut buf: std.bytes.Bytes
     flags: u8
     src_peer: myaku_net.PeerId
     src_epoch: myaku_net.ConnEpoch
     payload: [u8]
+    key: Option<[u8; 32]>
+    seq: u32
 ) {
     buf.clear()
     buf.push_byte(UDP_MAGIC_0)
     buf.push_byte(UDP_MAGIC_1)
-    buf.push_byte(UDP_ENVELOPE_VERSION)
+    buf.push_byte(if key.is_some() { UDP_ENVELOPE_VERSION_V2 } else { UDP_ENVELOPE_VERSION })
     buf.push_byte(flags)
     buf.push_u32_le(src_peer.raw)
     buf.push_u32_le(src_epoch.raw)
+    if key is .Some(k) {
+        buf.push_u32_le(seq)
+        let tag = udp_tag(k, buf.view_of(), payload)
+        buf.push_bytes(tag[0..16])
+    }
     buf.push_bytes(payload)
 }
 
 priv fn decode_envelope(frame: [u8]) -> Option<UdpEnvelope> {
-    if frame.len() < UDP_ENVELOPE_BYTES { return .None }
-    let r = std.bytes.Reader.new(frame)
-    let m0 = r.u8()?
-    let m1 = r.u8()?
-    let ver = r.u8()?
-    let flags = r.u8()?
-    if m0 != UDP_MAGIC_0 || m1 != UDP_MAGIC_1 || ver != UDP_ENVELOPE_VERSION {
-        return .None
+    if frame.len() < UDP_ENVELOPE_BYTES || frame[0] != UDP_MAGIC_0 || frame[1] != UDP_MAGIC_1 { return .None }
+    let header_len = match frame[2] {
+        UDP_ENVELOPE_VERSION => UDP_ENVELOPE_BYTES
+        UDP_ENVELOPE_VERSION_V2 => UDP_ENVELOPE_BYTES_V2
+        _ => return .None
     }
-    if flags != UDP_FLAG_DATA && flags != UDP_FLAG_EPOCH_SYNC {
-        return .None
+    if frame.len() < header_len || frame.len() - header_len > myaku_net.MAX_PACKET_BYTES.to_u64() { return .None }
+    let flags = frame[3]
+    if flags != UDP_FLAG_DATA {
+        if frame.len() != header_len { return .None }
+        if flags != UDP_FLAG_EPOCH_SYNC && flags != UDP_FLAG_EPOCH_SYNC_ACK
+            && !(flags == UDP_FLAG_REBIND_PROBE && header_len == UDP_ENVELOPE_BYTES_V2) { return .None }
     }
-    let src_peer = myaku_net.PeerId { raw: r.u32_le()? }
-    let src_epoch = myaku_net.ConnEpoch { raw: r.u32_le()? }
-    .Some(UdpEnvelope { flags, src_peer, src_epoch })
+    let src_peer = myaku_net.PeerId { raw: std.bytes.load_u32_le(frame, 4) }
+    let src_epoch = myaku_net.ConnEpoch { raw: std.bytes.load_u32_le(frame, 8) }
+    let seq = if header_len == UDP_ENVELOPE_BYTES_V2 { std.bytes.load_u32_le(frame, 12) } else { 0 }
+    .Some(UdpEnvelope { flags, src_peer, src_epoch, header_len, seq })
+}
+
+// Check the registered peer's protocol before considering a change of address.
+priv fn UdpPeerEndpoint.authenticates(p: UdpPeerEndpoint, frame: [u8], env: UdpEnvelope) -> bool {
+    let .Some(key) = p.key else { return env.header_len == UDP_ENVELOPE_BYTES }
+    if env.header_len != UDP_ENVELOPE_BYTES_V2 || env.seq == 0 { return false }
+    let tag = udp_tag(key, frame[0..16], frame[32..frame.len()])
+    std.crypto.ct_eq(tag[0..16], frame[16..32])
+}
+
+// Reordering is allowed on the current path. Only a new high-water mark
+// may change paths, so a delayed packet cannot undo a successful rebind.
+priv fn UdpPeerEndpoint.accept_seq(mut p: UdpPeerEndpoint, seq: u32, moving: bool) -> bool {
+    if seq > p.rx_seq {
+        let gap = seq - p.rx_seq
+        p.rx_mask = if gap >= 64 { 1 } else { (p.rx_mask << gap.to_u64()) | 1 }
+        p.rx_seq = seq
+        return true
+    }
+    let age = (p.rx_seq - seq).to_u64()
+    if moving || age >= 64 || (p.rx_mask & (1 << age)) != 0 { return false }
+    p.rx_mask |= 1 << age
+    true
 }
 
 pub linear struct UdpNet {
@@ -122,6 +196,10 @@ pub linear struct UdpNet {
     priv inbox: Vec<myaku_net.Datagram> = []
     priv tx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_UDP_WIRE_BYTES)
     priv rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_UDP_WIRE_BYTES)
+    priv policy: UdpAuthPolicy = UdpAuthPolicy {}
+    priv nat_rebinds: u64 = 0
+    priv dropped_auth: u64 = 0
+    priv failed_control_sends: u64 = 0
     priv now: u64 = 0
     priv next_id: u64 = 1
     priv dropped_stale: u64 = 0
@@ -254,19 +332,92 @@ pub fn UdpNet.register_peer(
     u.peers.push(UdpPeerEndpoint { peer, addr })
 }
 
-priv fn UdpNet.try_send_epoch_sync(
+pub fn UdpNet.set_auth_policy(mut u: UdpNet, policy: UdpAuthPolicy) fails { myaku_net.Error } {
+    if policy.sync_retry_ticks == 0 { fail .InvalidProfile }
+    u.policy = policy
+}
+
+pub fn UdpNet.nat_rebinds(u: UdpNet) -> u64 { u.nat_rebinds }
+pub fn UdpNet.dropped_auth(u: UdpNet) -> u64 { u.dropped_auth }
+pub fn UdpNet.failed_control_sends(u: UdpNet) -> u64 { u.failed_control_sends }
+
+pub fn UdpNet.peer_addr(u: UdpNet, peer: myaku_net.PeerId) -> std.sys.SocketAddr fails { myaku_net.Error } {
+    let .Some(i) = u.peer_index(peer) else { fail .InvalidPeer }
+    u.peers[i].addr
+}
+
+pub fn UdpNet.pending_epoch_sync(u: UdpNet, peer: myaku_net.PeerId) -> bool fails { myaku_net.Error } {
+    let .Some(i) = u.peer_index(peer) else { fail .InvalidPeer }
+    u.peers[i].pending_epoch_sync
+}
+
+pub fn UdpNet.register_authenticated_peer(
     mut u: UdpNet
-    dst_addr: std.sys.SocketAddr
-    announced_epoch: myaku_net.ConnEpoch
-) -> bool needs { std.sys.Net } {
-    encode_envelope(mut u.tx_buf, UDP_FLAG_EPOCH_SYNC, u.local_peer, announced_epoch, [])
-    let wire_len = u.tx_buf.len()
-    let res: Result<u64, std.sys.IoError> = try {
-        std.sys.Net.send_to(u.socket, dst_addr, u.tx_buf.view_of())?
+    peer: myaku_net.PeerId
+    addr: std.sys.SocketAddr
+    token: JoinToken
+) fails { myaku_net.Error } {
+    if token.hi == 0 && token.lo == 0 { fail .InvalidProfile }
+    u.register_peer(peer, addr)?
+    let i = u.peers.len() - 1
+    u.peers[i].key = .Some(join_key(token))
+}
+
+priv fn UdpNet.send_frame(
+    mut u: UdpNet
+    i: u64
+    flags: u8
+    epoch: myaku_net.ConnEpoch
+    payload: [u8]
+) needs { std.sys.Net } fails { myaku_net.Error } {
+    if u.peers[i].key.is_some() {
+        if u.peers[i].tx_seq == std.u32.MAX { fail .Exhausted }
+        u.peers[i].tx_seq += 1
     }
-    match res {
-        .Ok { value: sent } => sent == wire_len
-        .Err { .. } => false
+    let p = u.peers[i]
+    encode_envelope(mut u.tx_buf, flags, u.local_peer, epoch, payload, p.key, p.tx_seq)
+    let sent = try {
+        std.sys.Net.send_to(u.socket, p.addr, u.tx_buf.view_of())?
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail myaku_net.Error.QueueOverflow
+        _ => fail myaku_net.Error.Disconnected
+    }
+    if sent != u.tx_buf.len() { fail .QueueOverflow }
+}
+
+pub fn UdpNet.probe_rebind(mut u: UdpNet, peer: myaku_net.PeerId) needs { std.sys.Net } fails { myaku_net.Error } {
+    let .Some(i) = u.peer_index(peer) else { fail .InvalidPeer }
+    if !u.local_connected || !u.peers[i].connected { fail .Disconnected }
+    if u.peers[i].key.is_none() { fail .InvalidProfile }
+    let epoch = u.peers[i].send_epoch
+    u.send_frame(i, UDP_FLAG_REBIND_PROBE, epoch, [])?
+}
+
+priv fn UdpNet.announce_epoch(mut u: UdpNet, i: u64) needs { std.sys.Net } {
+    let epoch = u.peers[i].recv_epoch
+    u.peers[i].last_sync_tick = u.now
+    if (try u.send_frame(i, UDP_FLAG_EPOCH_SYNC, epoch, [])).is_err() {
+        u.failed_control_sends += 1
+    }
+}
+
+priv fn UdpNet.start_epoch_sync(mut u: UdpNet, i: u64) needs { std.sys.Net } {
+    u.peers[i].pending_epoch_sync = true
+    u.peers[i].sync_retries = 0
+    u.announce_epoch(i)
+}
+
+priv fn UdpNet.retry_syncs(mut u: UdpNet) needs { std.sys.Net } {
+    if !u.local_connected { return }
+    for i in 0..u.peers.len() {
+        let p = u.peers[i]
+        if !p.connected || !p.pending_epoch_sync || u.now - p.last_sync_tick < u.policy.sync_retry_ticks { continue }
+        if p.sync_retries >= u.policy.max_sync_retries {
+            u.peers[i].pending_epoch_sync = false
+            continue
+        }
+        u.peers[i].sync_retries += 1
+        u.announce_epoch(i)
     }
 }
 
@@ -283,18 +434,8 @@ pub fn UdpNet.send(
     if payload.len() > myaku_net.MAX_PACKET_BYTES.to_u64() { fail .PayloadTooLarge }
     if u.next_id == std.u64.MAX { fail .Exhausted }
 
-    let dst_addr = u.peers[i].addr
-    let send_epoch = u.peers[i].send_epoch
-    encode_envelope(mut u.tx_buf, UDP_FLAG_DATA, src, send_epoch, payload)
-    let wire_len = u.tx_buf.len()
-    let sent = try {
-        std.sys.Net.send_to(u.socket, dst_addr, u.tx_buf.view_of())?
-    } catch {
-        std.sys.IoError { kind: .WouldBlock, .. } => fail myaku_net.Error.QueueOverflow
-        _ => fail myaku_net.Error.Disconnected
-    }
-    if sent != wire_len { fail .QueueOverflow }
-
+    let epoch = u.peers[i].send_epoch
+    u.send_frame(i, UDP_FLAG_DATA, epoch, payload)?
     let id = myaku_net.PacketId { raw: u.next_id }
     u.next_id += 1
     id
@@ -347,21 +488,18 @@ pub fn UdpNet.poll(
             u.dropped_malformed += 1
             continue
         }
-        let payload_len = frame.len() - UDP_ENVELOPE_BYTES
-        if env.flags == UDP_FLAG_EPOCH_SYNC && payload_len != 0 {
-            u.dropped_malformed += 1
-            continue
-        }
-        if payload_len > myaku_net.MAX_PACKET_BYTES.to_u64() {
-            u.dropped_malformed += 1
-            continue
-        }
-        let .Some(idx) = u.peer_index_by_addr(info.addr) else {
+        let .Some(idx) = u.peer_index(env.src_peer) else {
             u.dropped_unknown += 1
             continue
         }
         let endpoint = u.peers[idx]
-        if endpoint.peer != env.src_peer {
+        if !endpoint.authenticates(frame, env) {
+            u.dropped_auth += 1
+            continue
+        }
+        let moving = !socket_addr_eq(endpoint.addr, info.addr)
+        if moving && (endpoint.key.is_none() || !u.policy.allow_nat_rebind
+            || socket_addr_eq(info.addr, u.local_addr) || u.peer_index_by_addr(info.addr).is_some()) {
             u.dropped_unknown += 1
             continue
         }
@@ -369,19 +507,55 @@ pub fn UdpNet.poll(
             u.dropped_stale += 1
             continue
         }
+        // A path change doesn't change which direction the epoch belongs to.
+        // SYNC requests our outbound epoch. ACK, DATA and PROBE concern inbound traffic.
         if env.flags == UDP_FLAG_EPOCH_SYNC {
-            if env.src_epoch.raw > endpoint.send_epoch.raw {
-                u.peers[idx].send_epoch = env.src_epoch
+            if env.src_epoch.raw < endpoint.send_epoch.raw {
+                u.dropped_stale += 1
+                continue
             }
-            continue
-        }
-        if env.src_epoch != endpoint.recv_epoch {
+        } else if env.flags == UDP_FLAG_EPOCH_SYNC_ACK {
+            if !endpoint.pending_epoch_sync || env.src_epoch != endpoint.recv_epoch { continue }
+        } else if env.src_epoch.raw < endpoint.recv_epoch.raw
+            || (endpoint.key.is_none() && env.src_epoch != endpoint.recv_epoch) {
             u.dropped_stale += 1
-            if env.src_epoch.raw < endpoint.recv_epoch.raw {
-                let _ = u.try_send_epoch_sync(endpoint.addr, endpoint.recv_epoch)
+            // Preserve the v1 loopback protocol's immediate stale-packet repair.
+            if endpoint.key.is_none() && env.src_epoch.raw < endpoint.recv_epoch.raw
+                && endpoint.pending_epoch_sync && endpoint.sync_retries == 0 && u.policy.max_sync_retries > 0 {
+                u.peers[idx].sync_retries += 1
+                u.announce_epoch(idx)
             }
             continue
         }
+        if endpoint.key.is_some() && !u.peers[idx].accept_seq(env.seq, moving) {
+            u.dropped_stale += 1
+            continue
+        }
+        if moving {
+            u.peers[idx].addr = info.addr
+            u.nat_rebinds += 1
+        }
+        if env.flags == UDP_FLAG_EPOCH_SYNC {
+            u.peers[idx].send_epoch = env.src_epoch
+            if (try u.send_frame(idx, UDP_FLAG_EPOCH_SYNC_ACK, env.src_epoch, [])).is_err() {
+                u.failed_control_sends += 1
+            }
+            // Even the last retry may have gone to the old port. Advertise the
+            // current inbound floor on the new path without incrementing it.
+            if moving && endpoint.recv_epoch.raw > 1 { u.start_epoch_sync(idx) }
+            continue
+        }
+        if env.flags == UDP_FLAG_EPOCH_SYNC_ACK {
+            u.peers[idx].pending_epoch_sync = false
+            continue
+        }
+        if env.src_epoch.raw > endpoint.recv_epoch.raw {
+            u.peers[idx].recv_epoch = env.src_epoch
+            u.peers[idx].pending_epoch_sync = false
+            u.inbox.retain { packet => packet.src != env.src_peer }
+        }
+        if env.flags == UDP_FLAG_REBIND_PROBE { continue }
+        let payload_len = frame.len() - env.header_len
         if u.inbox.len() >= MAX_UDP_INBOX {
             u.dropped_overflow += 1
             fail .QueueOverflow
@@ -389,7 +563,7 @@ pub fn UdpNet.poll(
         if u.next_id == std.u64.MAX { fail .Exhausted }
 
         let payload: Vec<u8> = Vec.with_capacity(payload_len)
-        payload.push_bytes(frame[UDP_ENVELOPE_BYTES..frame.len()])
+        payload.push_bytes(frame[env.header_len..frame.len()])
         let id = myaku_net.PacketId { raw: u.next_id }
         u.next_id += 1
         u.inbox.push(myaku_net.Datagram {
@@ -403,6 +577,8 @@ pub fn UdpNet.poll(
             payload: move payload
         })
     }
+    // Drain ACKs first, including those arriving on a retry deadline.
+    u.retry_syncs()
 }
 
 pub fn UdpNet.recv(
@@ -434,6 +610,7 @@ priv fn UdpNet.transition(
     let next = myaku_net.ConnEpoch { raw: u.peers[i].recv_epoch.raw + 1 }
     u.peers[i].recv_epoch = next
     u.peers[i].connected = connected
+    u.peers[i].pending_epoch_sync = false
     u.inbox.retain { p => p.src != peer && p.dst != peer }
     next
 }
@@ -455,7 +632,7 @@ pub fn UdpNet.disconnect(
 }
 
 /// Reconnects `peer`, bumps its epoch, purges stale queued packets, and for remote peers sends
-/// a best-effort `UDP_FLAG_EPOCH_SYNC` frame so the remote peer auto-advances its `send_epoch`.
+/// a bounded series of epoch announcements until the remote peer acknowledges.
 pub fn UdpNet.reconnect(
     mut u: UdpNet
     peer: myaku_net.PeerId
@@ -463,9 +640,7 @@ pub fn UdpNet.reconnect(
     let was_connected = u.peer_connected(peer)?
     let next = u.transition(peer, true)?
     if !was_connected && peer != u.local_peer {
-        if u.peer_index(peer) is .Some(i) {
-            let _ = u.try_send_epoch_sync(u.peers[i].addr, next)
-        }
+        if u.peer_index(peer) is .Some(i) { u.start_epoch_sync(i) }
     }
     next
 }
