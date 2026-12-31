@@ -8,6 +8,9 @@ struct Input {
     float2 uv : TEXCOORD2;
     float4 tangent : TEXCOORD3;
 #ifdef SKINNED
+#ifndef DQS
+    uint vertex : SV_VertexID;
+#endif
     uint4 joints : TEXCOORD4;
     float4 weights : TEXCOORD5;
 #endif
@@ -36,7 +39,12 @@ cbuffer PbrDrawVertUniform : register(b0, space1) {
 Varyings vs_main(Input v) {
     Varyings o;
 #ifdef SKINNED
+#ifdef DQS
     float4x4 skin = skin_matrix(v.joints, v.weights, palette_base.x);
+#else
+    uint base = morph_vertex(palette_base.x, v.vertex, v.pos, v.normal, v.tangent.xyz);
+    float4x4 skin = skin_matrix(v.joints, v.weights, base);
+#endif
     float4 local = mul(skin, float4(v.pos, 1.0));
     float4x4 posed = mul(model, skin);
 #else

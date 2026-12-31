@@ -6,6 +6,8 @@ pub struct Renderer2D {
     batch_pipe: PipelineHandle
     text_pipe: PipelineHandle
     compiled: CompiledBatch2D = CompiledBatch2D {}
+    overlay_runs: Vec<OverlayRun> = []
+    glyph_offsets: Vec<u32> = []
     geometry: StreamBuffers
     text: StreamBuffers
     white: TextureHandle
@@ -254,6 +256,10 @@ priv fn scaled_edge(px: i32, source: u32, target: u32) -> i32 {
     ((px.to_u64() * target.to_u64() + (d - 1) / 2) / d).to_i32()
 }
 
+priv fn scissor_in_bounds(clip: ClipRect, w: u32, h: u32) -> ClipRect {
+    intersect_clip(ClipRect { x: 0, y: 0, w: w.to_i32(), h: h.to_i32() }, clip)
+}
+
 priv fn scissor_2d(r: Renderer2D, clip: ClipRect, w: u32, h: u32) -> ClipRect {
     let bounds = ClipRect { x: 0, y: 0, w: r.width.to_i32(), h: r.height.to_i32() }
     let c = intersect_clip(bounds, clip)
@@ -263,38 +269,164 @@ priv fn scissor_2d(r: Renderer2D, clip: ClipRect, w: u32, h: u32) -> ClipRect {
     ClipRect { x, y, w: scaled_edge(c.x + c.w, r.width, w) - x, h: scaled_edge(c.y + c.h, r.height, h) - y }
 }
 
-priv fn prepare_overlay(mut r: Renderer2D, cmd: CmdHandle, batch: Batch2D, quads: [TextQuad], ids: bool)
-    -> u32 needs { Gpu } fails { GpuError } {
-    reserve_stream(mut r.geometry, r.dev, stream_units(batch), 24)?
-    compile_into(batch, ids, mut r.compiled)
-    if !r.compiled.runs.is_empty() {
-        upload_stream(r.geometry, r.dev, cmd, r.compiled.vertices, r.compiled.indices)?
-    }
-    upload_glyphs(mut r.text, r.dev, cmd, quads)?
+/// Schedule the next glyphs in the companion TextQuad slice at this layer and clip.
+/// Empty indexed meshes are never emitted by the geometry API. They make zero-index
+/// boundaries in the existing painter sort, including when batches are appended.
+/// The otherwise unused object ID on a boundary is its length in glyphs.
+pub fn Batch2D.push_text_run(mut b: Batch2D, glyphs: u64) {
+    if glyphs == 0 { return }
+    b.primitives.push(Primitive2D {
+        layer: b.layer, state: RunState { texture: .None, clip: current_clip(b), nearest_filter: false, ink: SpriteInk2D {} }
+        geometry: .Indexed { vertex: 0, vertices: 0, index: 0, indices: 0 }
+        color: Color2D { r: 0.0, g: 0.0, b: 0.0 }, object_id: std.num.min(glyphs, std.u32.MAX.to_u64()).to_u32()
+    })
+    b.mesh_count += 1
 }
 
-// Leaves the scissor at the last run's clip.
+@derive(Copy)
+priv struct OverlayRun {
+    // Geometry indexes the compiled material table. Text uses the shared glyph atlas.
+    material: Option<u64>
+    rebind: bool = false
+    clip: ClipRect
+    first: u32
+    count: u32
+}
+
+@derive(Copy)
+priv struct OverlayPlan {
+    ordered: bool = false
+    text: PassCount = PassCount {}
+    geometry_binds: u32 = 0
+    text_binds: u32 = 0
+}
+
+priv fn append_glyph_run(mut runs: Vec<OverlayRun>, clip: ClipRect, first: u32, count: u32) {
+    if count == 0 || clip.w == 0 || clip.h == 0 { return }
+    let n = runs.len()
+    if n > 0 && runs[n - 1].material.is_none() && runs[n - 1].clip == clip
+        && runs[n - 1].first + runs[n - 1].count == first {
+        runs[n - 1].count += count
+    } else {
+        runs.push(OverlayRun { material: .None, clip, first, count })
+    }
+}
+
+// Geometry may have coalesced across a text boundary. Walk the same stable painter
+// keys as compile_into and split the index ranges there, without repacking vertices.
+priv fn order_overlay(mut r: Renderer2D, b: Batch2D, text_indices: u32) -> bool fails { GpuError } {
+    r.overlay_runs.clear()
+    r.glyph_offsets.clear()
+    let marked: u32 = 0
+    if b.mesh_count > 0 && text_indices > 0 {
+        for p in b.primitives {
+            r.glyph_offsets.push(marked)
+            if p.geometry is .Indexed { indices: 0, .. } {
+                if p.object_id > (text_indices - marked) / 6 { fail .BufferCreationFailed }
+                marked += p.object_id * 6
+            }
+        }
+    }
+    if marked == 0 { return false }
+    let first: u32 = 0
+    let material: u64 = 0
+    for k in 0..b.primitives.len() {
+        let i = if r.compiled.keys.is_empty() { k } else { r.compiled.keys[k].insertion_order.to_u64() }
+        let p = b.primitives[i]
+        let count = match p.geometry {
+            .Indexed { indices, .. } => indices.to_u32()
+            .Quad { triangle, .. } => if triangle { 3u32 } else { 6u32 }
+        }
+        if count == 0 {
+            append_glyph_run(mut r.overlay_runs, p.state.clip, r.glyph_offsets[i], p.object_id * 6)
+            continue
+        }
+        while first >= r.compiled.runs[material].first_index + r.compiled.runs[material].index_count {
+            material += 1
+        }
+        let n = r.overlay_runs.len()
+        if n > 0 && r.overlay_runs[n - 1].material == .Some(material) {
+            r.overlay_runs[n - 1].count += count
+        } else {
+            r.overlay_runs.push(OverlayRun { material: .Some(material), clip: p.state.clip, first, count })
+        }
+        first += count
+    }
+    // Legacy callers provide unmarked text as a final, full-viewport overlay.
+    append_glyph_run(mut r.overlay_runs, UNCLIPPED, marked, text_indices - marked)
+    true
+}
+
+// Each TEXT_BATCH starts a new local u16 index space, even in the middle of a run.
+priv const GLYPH_PAGE: u32 = TEXT_BATCH.to_u32() * 6
+
+priv fn prepare_overlay(mut r: Renderer2D, cmd: CmdHandle, batch: Batch2D, quads: [TextQuad], ids: bool,
+    target_w: u32 = 0, target_h: u32 = 0, scale_scissor: bool = true) -> OverlayPlan needs { Gpu } fails { GpuError } {
+    reserve_stream(mut r.geometry, r.dev, stream_units(batch), 24)?
+    compile_into(batch, ids, mut r.compiled)
+    if !r.compiled.indices.is_empty() {
+        upload_stream(r.geometry, r.dev, cmd, r.compiled.vertices, r.compiled.indices)?
+    }
+    let count = if ids { 0 } else { upload_glyphs(mut r.text, r.dev, cmd, quads)? }
+    if !order_overlay(mut r, batch, count)? {
+        return OverlayPlan { text: PassCount { vertices: count, draws: (count + GLYPH_PAGE - 1) / GLYPH_PAGE } }
+    }
+    let plan = OverlayPlan { ordered: true }
+    let w = if target_w == 0 { r.width } else { target_w }
+    let h = if target_h == 0 { r.height } else { target_h }
+    let active: Option<bool> = .None
+    for i in 0..r.overlay_runs.len() {
+        let run = r.overlay_runs[i]
+        let c = if scale_scissor { scissor_2d(r, run.clip, w, h) } else { scissor_in_bounds(run.clip, w, h) }
+        r.overlay_runs[i].clip = c
+        if c.w == 0 || c.h == 0 { continue }
+        let text = run.material.is_none()
+        if active != .Some(text) {
+            r.overlay_runs[i].rebind = true
+            if text { plan.text_binds += 1 } else { plan.geometry_binds += 1 }
+            active = .Some(text)
+        }
+        if text {
+            plan.text.vertices += run.count
+            plan.text.draws += 1 + (run.first + run.count - 1) / GLYPH_PAGE - run.first / GLYPH_PAGE
+        }
+    }
+    plan
+}
+
+priv fn bind_geometry(r: Renderer2D, mesh: Mesh, cmd: CmdHandle, pass: RenderPassHandle, pipe: PipelineHandle,
+    vp_w: u32, vp_h: u32) needs { Gpu } {
+    Gpu.bind_pipeline(pass, pipe)
+    let viewport = Batch2DVertUniform { viewport_size: [vp_w.to_f32(), vp_h.to_f32(), 0.0, 0.0] }
+    Gpu.push_vertex_uniform(cmd, 0, viewport.to_bytes())
+    Gpu.bind_vertex_buffer(pass, 0, mesh.vertices, 0)
+    Gpu.bind_index_buffer(pass, mesh.indices, 0, .U32)
+}
+
+priv fn issue_geometry(r: Renderer2D, cmd: CmdHandle, pass: RenderPassHandle, run: BatchRun2D,
+    transfer: [f32; 4], ids: bool, mut ink: Option<SpriteInk2D>) needs { Gpu } {
+    if !ids && ink != .Some(run.ink) {
+        Gpu.push_fragment_uniform(cmd, 0, sprite_ink_uniform(run.ink, transfer).to_bytes())
+        ink = .Some(run.ink)
+    }
+    let filter = if run.nearest_filter { r.nearest } else { r.linear }
+    Gpu.bind_fragment_sampler(pass, 0, run.texture ?? r.white, filter)
+    Gpu.draw_indexed_primitives(pass, run.index_count, 1, run.first_index, 0, 0)
+}
+
 priv fn draw_batch(r: Renderer2D, compiled: CompiledBatch2D, mesh: Mesh, cmd: CmdHandle, pass: RenderPassHandle,
-    pipe: PipelineHandle, w: u32, h: u32, transfer: [f32; 4], ids: bool) -> PassCount needs { Gpu } {
+    pipe: PipelineHandle, w: u32, h: u32, transfer: [f32; 4], ids: bool, scale_scissor: bool = true) -> PassCount needs { Gpu } {
     let drawn = PassCount {}
     if !compiled.runs.is_empty() {
-        Gpu.bind_pipeline(pass, pipe)
-        let viewport = Batch2DVertUniform { viewport_size: [r.width.to_f32(), r.height.to_f32(), 0.0, 0.0] }
-        Gpu.push_vertex_uniform(cmd, 0, viewport.to_bytes())
-        let active: Option<SpriteInk2D> = .None
-        Gpu.bind_vertex_buffer(pass, 0, mesh.vertices, 0)
-        Gpu.bind_index_buffer(pass, mesh.indices, 0, .U32)
+        let vp_w = if scale_scissor { r.width } else { w }
+        let vp_h = if scale_scissor { r.height } else { h }
+        bind_geometry(r, mesh, cmd, pass, pipe, vp_w, vp_h)
+        let ink: Option<SpriteInk2D> = .None
         for run in compiled.runs {
-            let c = scissor_2d(r, run.clip, w, h)
-            if c.w == 0 || c.h == 0 { continue }
-            if !ids && active != .Some(run.ink) {
-                Gpu.push_fragment_uniform(cmd, 0, sprite_ink_uniform(run.ink, transfer).to_bytes())
-                active = .Some(run.ink)
-            }
+            let c = if scale_scissor { scissor_2d(r, run.clip, w, h) } else { scissor_in_bounds(run.clip, w, h) }
+            if c.w == 0 || c.h == 0 || run.index_count == 0 { continue }
             Gpu.set_scissor(pass, c.x, c.y, c.w, c.h)
-            let filter = if run.nearest_filter { r.nearest } else { r.linear }
-            Gpu.bind_fragment_sampler(pass, 0, run.texture ?? r.white, filter)
-            Gpu.draw_indexed_primitives(pass, run.index_count, 1, run.first_index, 0, 0)
+            issue_geometry(r, cmd, pass, run, transfer, ids, mut ink)
             count_draw(mut drawn, run.index_count)
         }
     }
@@ -302,48 +434,89 @@ priv fn draw_batch(r: Renderer2D, compiled: CompiledBatch2D, mesh: Mesh, cmd: Cm
 }
 
 priv fn draw_overlay(r: Renderer2D, cmd: CmdHandle, pass: RenderPassHandle, pipe: PipelineHandle,
-    w: u32, h: u32, count: u32, ids: bool) -> PassCount needs { Gpu } {
+    w: u32, h: u32, plan: OverlayPlan, ids: bool, scale_scissor: bool = true) -> PassCount needs { Gpu } {
     let transfer: [f32; 4] = [encode_srgb_flag(r.format), 0.0, 0.0, 0.0]
-    let drawn = draw_batch(r, r.compiled, r.geometry.mesh, cmd, pass, pipe, w, h, transfer, ids)
-    if count > 0 {
-        Gpu.set_scissor(pass, 0, 0, w.to_i32(), h.to_i32())
-        draw_text(cmd, pass, r.text_pipe, r.text.mesh, r.atlas, r.linear, w, h, transfer, count)
+    if !plan.ordered {
+        let drawn = draw_batch(r, r.compiled, r.geometry.mesh, cmd, pass, pipe, w, h, transfer, ids, scale_scissor)
+        if plan.text.vertices > 0 {
+            Gpu.set_scissor(pass, 0, 0, w.to_i32(), h.to_i32())
+            draw_text(cmd, pass, r.text_pipe, r.text.mesh, r.atlas, r.linear, w, h, transfer, plan.text.vertices)
+        }
+        return drawn
+    }
+    let vp_w = if scale_scissor { r.width } else { w }
+    let vp_h = if scale_scissor { r.height } else { h }
+    let drawn = PassCount {}
+    let ink: Option<SpriteInk2D> = .None
+    for run in r.overlay_runs {
+        let c = run.clip
+        if c.w == 0 || c.h == 0 { continue }
+        Gpu.set_scissor(pass, c.x, c.y, c.w, c.h)
+        if run.material is .Some(i) {
+            if run.rebind {
+                bind_geometry(r, r.geometry.mesh, cmd, pass, pipe, vp_w, vp_h)
+                ink = .None
+            }
+            let part = BatchRun2D { first_index: run.first, index_count: run.count, ..r.compiled.runs[i] }
+            issue_geometry(r, cmd, pass, part, transfer, ids, mut ink)
+            count_draw(mut drawn, run.count)
+        } else {
+            if run.rebind {
+                Gpu.bind_pipeline(pass, r.text_pipe)
+                let viewport = TextVertUniform { viewport_size: [w.to_f32(), h.to_f32(), 0.0, 0.0] }
+                Gpu.push_vertex_uniform(cmd, 0, viewport.to_bytes())
+                Gpu.push_fragment_uniform(cmd, 0, TextFragUniform { encode_srgb: transfer }.to_bytes())
+                Gpu.bind_fragment_sampler(pass, 0, r.atlas, r.linear)
+                Gpu.bind_vertex_buffer(pass, 0, r.text.mesh.vertices, 0)
+                Gpu.bind_index_buffer(pass, r.text.mesh.indices, 0, .U16)
+            }
+            let first = run.first
+            let end = first + run.count
+            while first < end {
+                let base = first - first % GLYPH_PAGE
+                let count = std.num.min(end - first, GLYPH_PAGE - (first - base))
+                Gpu.draw_indexed_primitives(pass, count, 1, first, (base / 6 * 4).to_i32(), 0)
+                first += count
+            }
+        }
     }
     drawn
 }
 
-/// Mirrors the batching in `draw_text`.
-priv fn text_pass(count: u32) -> PassCount {
-    let per_draw = TEXT_BATCH * 6
-    PassCount { draws: ((count.to_u64() + per_draw - 1) / per_draw).to_u32(), vertices: count }
-}
+priv fn text_pass(plan: OverlayPlan) -> PassCount { plan.text }
 
 /// Vertices copied by `prepare_overlay`: the batch stream when it has runs, plus four per glyph.
 priv fn overlay_upload_vertices(r: Renderer2D, quads: [TextQuad], ids: bool) -> u32 {
     let pitch: u64 = if ids { 28 } else { 32 }
     let batch = if r.compiled.runs.is_empty() { 0 } else { r.compiled.vertices.len() / pitch }
-    std.num.min(batch + quads.len() * 4, std.u32.MAX.to_u64()).to_u32()
+    let glyphs = if ids { 0 } else { quads.len() * 4 }
+    std.num.min(batch + glyphs, std.u32.MAX.to_u64()).to_u32()
 }
 
 /// Every bind of a prewarmed pipeline is a cache lookup.
 priv fn record_overlay_binds(mut t: PsoCacheTracker, has_runs: bool, pipe: PipelineHandle,
-    text_pipe: PipelineHandle, count: u32) {
-    if has_runs { let _ = t.record_bind(pipe) }
-    if count > 0 { let _ = t.record_bind(text_pipe) }
+    text_pipe: PipelineHandle, plan: OverlayPlan) {
+    if !plan.ordered {
+        if has_runs { let _ = t.record_bind(pipe) }
+        if plan.text.vertices > 0 { let _ = t.record_bind(text_pipe) }
+        return
+    }
+    for _ in 0..plan.geometry_binds { let _ = t.record_bind(pipe) }
+    for _ in 0..plan.text_binds { let _ = t.record_bind(text_pipe) }
 }
 
 pub fn Renderer2D.record_2d_with_pipe(mut r: Renderer2D, cmd: CmdHandle, target: TextureHandle, w: u32, h: u32,
     batch: Batch2D, quads: [TextQuad], clear: (f32, f32, f32, f32), pipe: PipelineHandle, ids: bool)
     -> OverlayCounts needs { Gpu } fails { GpuError } {
-    let count = prepare_overlay(mut r, cmd, batch, quads, ids)?
+    let plan = prepare_overlay(mut r, cmd, batch, quads, ids, w, h)?
     let encode = encode_srgb_flag(r.format)
     let (red, green, blue, alpha) = clear
     let bg = display_rgb(color.Rgb { r: red, g: green, b: blue }, encode)
     let pass = Gpu.begin_render_pass(cmd, clear_color(target, bg, alpha), .None)?
-    let overlay = draw_overlay(r, cmd, pass, pipe, w, h, count, ids)
+    let overlay = draw_overlay(r, cmd, pass, pipe, w, h, plan, ids)
     Gpu.end_render_pass(pass)
-    record_overlay_binds(mut r.pso_tracker, !r.compiled.runs.is_empty(), pipe, r.text_pipe, count)
-    OverlayCounts { upload_vertices: overlay_upload_vertices(r, quads, ids), overlay, text: text_pass(count) }
+    record_overlay_binds(mut r.pso_tracker, !r.compiled.runs.is_empty(), pipe, r.text_pipe, plan)
+    OverlayCounts { upload_vertices: overlay_upload_vertices(r, quads, ids), overlay, text: plan.text }
 }
 
 pub fn Renderer2D.record_2d(mut r: Renderer2D, cmd: CmdHandle, target: TextureHandle, w: u32, h: u32,
@@ -404,7 +577,7 @@ pub fn Renderer2D.record_hdr_2d(mut r: Renderer2D, cmd: CmdHandle, target: Textu
     if world_drawn {
         upload_stream(stream, r.dev, cmd, r.hdr_compiled.vertices, r.hdr_compiled.indices)?
     }
-    let text_count = prepare_overlay(mut r, cmd, hud, quads, false)?
+    let overlay_plan = prepare_overlay(mut r, cmd, hud, quads, false)?
     let .Some(sparks) = r.hdr_particles else { fail .PipelineCreationFailed }
     let spark_count = upload_hdr_particles(sparks, cmd, particles)?
     let .Some(post) = r.hdr_post else { fail .PipelineCreationFailed }
@@ -430,16 +603,16 @@ pub fn Renderer2D.record_hdr_2d(mut r: Renderer2D, cmd: CmdHandle, target: Textu
         texture: target, clear_r: 0.0, clear_g: 0.0, clear_b: 0.0, clear_a: 0.0, load_op: .Load, store_op: .Store
     }
     let pass = Gpu.begin_render_pass(cmd, keep, .None)?
-    let overlay = draw_overlay(r, cmd, pass, r.batch_pipe, w, h, text_count, false)
+    let overlay = draw_overlay(r, cmd, pass, r.batch_pipe, w, h, overlay_plan, false)
     Gpu.end_render_pass(pass)
-    let text = text_pass(text_count)
+    let text = overlay_plan.text
     r.hdr_frame.record_pass(.Overlay2D, overlay.draws, overlay.vertices, 0)
     r.hdr_frame.record_pass(.Text, text.draws, text.vertices, 0)
 
     if world_drawn { let _ = r.pso_tracker.record_bind(world_pipe) }
     if spark_count > 0 { let _ = r.pso_tracker.record_bind(sparks.pipeline(true)) }
     post.record_binds(mut r.pso_tracker, settings)
-    record_overlay_binds(mut r.pso_tracker, !r.compiled.runs.is_empty(), r.batch_pipe, r.text_pipe, text_count)
+    record_overlay_binds(mut r.pso_tracker, !r.compiled.runs.is_empty(), r.batch_pipe, r.text_pipe, overlay_plan)
     r.hdr_frame.pso_stats = r.pso_tracker.stats()
 }
 
@@ -465,6 +638,277 @@ pub fn Renderer2D.render_hdr_frame(mut r: Renderer2D, win: WindowHandle, world_b
     Gpu.submit(cmd)?
     if recorded? {
         std.mem.swap(mut r.last_frame, mut r.hdr_frame)
+        r.presented_frames += 1
+    }
+}
+
+/// Offscreen logical-resolution 2D canvas presented into an integer-scaled fitted drawable rect
+/// with nearest-neighbor sampling, letterbox/pillarbox clipping, and native-resolution UI on top.
+/// Reuses `Renderer2D`'s existing flat batch/text pipelines and samplers with zero extra shaders.
+pub struct PixelCanvas2D {
+    dev: DeviceHandle
+    format: TextureFormat
+    pub config: PixelCanvasConfig
+    target: TextureHandle
+    blit_geometry: StreamBuffers
+    world_geometry: StreamBuffers
+    world_compiled: CompiledBatch2D = CompiledBatch2D {}
+    blit_vertices: Vec<u8> = []
+    blit_indices: Vec<u8> = []
+    last_fit: PixelCanvasFit = PixelCanvasFit {}
+    frame_telemetry: FrameTelemetry = FrameTelemetry {}
+}
+
+priv fn create_canvas_target(dev: DeviceHandle, format: TextureFormat, w: u32, h: u32)
+    -> TextureHandle needs { Gpu } fails { GpuError } {
+    Gpu.create_texture(dev, TextureDesc {
+        format
+        width: w
+        height: h
+        usage_sampler: true
+        usage_color_target: true
+        usage_depth_target: false
+    })?
+}
+
+pub fn PixelCanvas2D.init(r: Renderer2D, config: PixelCanvasConfig)
+    -> PixelCanvas2D needs { Gpu } fails { GpuError } {
+    if !config.is_valid() { fail .TextureCreationFailed }
+    let target = create_canvas_target(r.dev, r.format, config.logical_w, config.logical_h)?
+    errdefer Gpu.release_texture(r.dev, target)
+    let blit_geometry = new_stream(r.dev, 1, 24)?
+    errdefer release_stream(blit_geometry, r.dev)
+    let world_geometry = new_stream(r.dev, 256, 24)?
+    let blit_indices = Vec.with_capacity<u8>(24)
+    for i in [0u32, 1u32, 2u32, 0u32, 2u32, 3u32] { blit_indices.push_u32_le(i) }
+    PixelCanvas2D {
+        dev: r.dev
+        format: r.format
+        config
+        target
+        blit_geometry
+        world_geometry
+        blit_vertices: Vec.with_capacity<u8>(128)
+        blit_indices: move blit_indices
+    }
+}
+
+pub fn PixelCanvas2D.destroy(c: PixelCanvas2D) needs { Gpu } {
+    Gpu.release_texture(c.dev, c.target)
+    release_stream(c.blit_geometry, c.dev)
+    release_stream(c.world_geometry, c.dev)
+}
+
+pub fn PixelCanvas2D.texture(c: PixelCanvas2D) -> TextureHandle { c.target }
+pub fn PixelCanvas2D.format(c: PixelCanvas2D) -> TextureFormat { c.format }
+pub fn PixelCanvas2D.last_fit(c: PixelCanvas2D) -> PixelCanvasFit { c.last_fit }
+pub fn PixelCanvas2D.telemetry(c: PixelCanvas2D) -> FrameTelemetry { c.frame_telemetry.clone() }
+
+@budget(max_heap_allocs: 0)
+pub fn PixelCanvas2D.fit(c: PixelCanvas2D, drawable_w: u32, drawable_h: u32) -> PixelCanvasFit {
+    c.config.fit(drawable_w, drawable_h)
+}
+
+/// Color target for custom renderers (such as `SpriteLit2DRenderer`) drawing into this canvas
+/// at logical resolution before calling `Renderer2D.record_present_pixel_canvas`.
+pub fn PixelCanvas2D.clear_target(c: PixelCanvas2D, clear_rgba: (f32, f32, f32, f32)) -> ColorTarget {
+    let (red, green, blue, alpha) = clear_rgba
+    clear_color(c.target, display_rgb(color.Rgb { r: red, g: green, b: blue }, encode_srgb_flag(c.format)), alpha)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn PixelCanvas2D.resolve_pointer(
+    c: PixelCanvas2D
+    logical_x: f32
+    logical_y: f32
+    space: core.WindowSpace
+    cam: Camera2D
+    ui_consumed: bool
+) -> PixelPointerResult {
+    resolve_pixel_pointer_for_config(logical_x, logical_y, space, c.config, cam, ui_consumed)
+}
+
+/// Updates config atomically: reallocates the logical color target only when dimensions change,
+/// keeping the previous texture live if allocation fails.
+pub fn PixelCanvas2D.set_config(mut c: PixelCanvas2D, config: PixelCanvasConfig)
+    needs { Gpu } fails { GpuError } {
+    if !config.is_valid() { fail .TextureCreationFailed }
+    if config.logical_w != c.config.logical_w || config.logical_h != c.config.logical_h {
+        let next = create_canvas_target(c.dev, c.format, config.logical_w, config.logical_h)?
+        Gpu.release_texture(c.dev, c.target)
+        c.target = next
+    }
+    c.config = config
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pack_blit_quad(mut c: PixelCanvas2D, fit: PixelCanvasFit) {
+    c.blit_vertices.clear()
+    let corners = fit.corners()
+    let uvs: [(f32, f32); 4] = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    for i in 0..4 {
+        let (x, y) = corners[i]
+        let (u, v) = uvs[i]
+        push_floats(mut c.blit_vertices, [x, y, u, v, 1.0, 1.0, 1.0, 1.0])
+    }
+}
+
+priv fn present_pixel_canvas_pass(
+    mut r: Renderer2D
+    cmd: CmdHandle
+    mut canvas: PixelCanvas2D
+    target: TextureHandle
+    drawable_w: u32
+    drawable_h: u32
+    fit: PixelCanvasFit
+    overlay_plan: OverlayPlan
+    quads: [TextQuad]
+    world_drawn: PassCount
+) needs { Gpu } fails { GpuError } {
+    let encode = encode_srgb_flag(r.format)
+    let lb = canvas.config.letterbox_color
+    let bg = display_rgb(color.Rgb { r: lb.r, g: lb.g, b: lb.b }, encode)
+    let pass = Gpu.begin_render_pass(cmd, clear_color(target, bg, lb.a), .None)?
+    Gpu.set_viewport(pass, Viewport {
+        x: 0.0, y: 0.0, width: drawable_w.to_f32(), height: drawable_h.to_f32(), min_depth: 0.0, max_depth: 1.0
+    })
+    let blit_drawn = PassCount {}
+    if !fit.visible_rect.is_empty() {
+        let vis = fit.visible_rect
+        Gpu.set_scissor(pass, vis.x, vis.y, vis.width.to_i32(), vis.height.to_i32())
+        bind_geometry(r, canvas.blit_geometry.mesh, cmd, pass, r.batch_pipe, drawable_w, drawable_h)
+        // Canvas target is already in `r.format`'s transfer space; keep encode_srgb = 0 to avoid double gamma.
+        Gpu.push_fragment_uniform(cmd, 0, Batch2DFragUniform { encode_srgb: [0.0; 4] }.to_bytes())
+        Gpu.bind_fragment_sampler(pass, 0, canvas.target, r.nearest)
+        Gpu.draw_indexed_primitives(pass, 6, 1, 0, 0, 0)
+        count_draw(mut blit_drawn, 6)
+    }
+    let overlay = draw_overlay(r, cmd, pass, r.batch_pipe, drawable_w, drawable_h, overlay_plan, false, false)
+    Gpu.end_render_pass(pass)
+
+    if !fit.visible_rect.is_empty() { let _ = r.pso_tracker.record_bind(r.batch_pipe) }
+    record_overlay_binds(mut r.pso_tracker, !r.compiled.runs.is_empty(), r.batch_pipe, r.text_pipe, overlay_plan)
+    let upload_verts = saturating_add_u32(
+        saturating_add_u32(
+            (if world_drawn.draws > 0 { canvas.world_compiled.vertices.len() / 32 } else { 0 }).to_u32(),
+            if blit_drawn.draws > 0 { 4 } else { 0 }
+        ),
+        overlay_upload_vertices(r, quads, false)
+    )
+    canvas.frame_telemetry.begin_frame(r.presented_frames, r.pso_tracker.stats())
+    canvas.frame_telemetry.record_pass(.Upload, 0, upload_verts, 0)
+    canvas.frame_telemetry.record_pass(
+        .SceneTranslucent,
+        saturating_add_u32(world_drawn.draws, blit_drawn.draws),
+        saturating_add_u32(world_drawn.vertices, blit_drawn.vertices),
+        0
+    )
+    canvas.frame_telemetry.record_pass(.Overlay2D, overlay.draws, overlay.vertices, 0)
+    canvas.frame_telemetry.record_pass(.Text, overlay_plan.text.draws, overlay_plan.text.vertices, 0)
+    canvas.frame_telemetry.pso_stats = r.pso_tracker.stats()
+}
+
+/// Presents whatever was already rendered into `canvas.texture()` (for example by
+/// `SpriteLit2DRenderer`) with exact integer nearest-neighbor scaling, letterbox/pillarbox
+/// clearing, scissor clipping, and native-resolution Z-ordered UI overlay on top.
+pub fn Renderer2D.record_present_pixel_canvas(
+    mut r: Renderer2D
+    cmd: CmdHandle
+    mut canvas: PixelCanvas2D
+    target: TextureHandle
+    drawable_w: u32
+    drawable_h: u32
+    hud_batch: Batch2D
+    quads: [TextQuad]
+) needs { Gpu } fails { GpuError } {
+    if canvas.format != r.format || !valid_viewport(drawable_w, drawable_h) || !canvas.config.is_valid() {
+        fail .TextureCreationFailed
+    }
+    let fit = canvas.config.fit(drawable_w, drawable_h)
+    canvas.last_fit = fit
+    if !fit.visible_rect.is_empty() {
+        pack_blit_quad(mut canvas, fit)
+        upload_stream(canvas.blit_geometry, r.dev, cmd, canvas.blit_vertices, canvas.blit_indices)?
+    }
+    let overlay_plan = prepare_overlay(mut r, cmd, hud_batch, quads, false, drawable_w, drawable_h, false)?
+    present_pixel_canvas_pass(mut r, cmd, mut canvas, target, drawable_w, drawable_h, fit, overlay_plan, quads, PassCount {})?
+}
+
+/// Renders `world_batch` into `canvas`'s logical-resolution texture, blits it into the fitted
+/// integer-scaled rect with nearest-neighbor sampling and letterbox scissor clipping, then
+/// renders `hud_batch` + `quads` at full native drawable resolution (preserving Z-ordered
+/// geometry+glyph interleaving and clips).
+pub fn Renderer2D.record_pixel_frame(
+    mut r: Renderer2D
+    cmd: CmdHandle
+    mut canvas: PixelCanvas2D
+    target: TextureHandle
+    drawable_w: u32
+    drawable_h: u32
+    world_batch: Batch2D
+    world_clear: (f32, f32, f32, f32)
+    hud_batch: Batch2D
+    quads: [TextQuad]
+) needs { Gpu } fails { GpuError } {
+    if canvas.format != r.format || !valid_viewport(drawable_w, drawable_h) || !canvas.config.is_valid() {
+        fail .TextureCreationFailed
+    }
+    let (lw, lh) = (canvas.config.logical_w, canvas.config.logical_h)
+    let fit = canvas.config.fit(drawable_w, drawable_h)
+    canvas.last_fit = fit
+
+    reserve_stream(mut canvas.world_geometry, r.dev, stream_units(world_batch), 24)?
+    compile_into(world_batch, false, mut canvas.world_compiled)
+    let world_has_runs = !canvas.world_compiled.runs.is_empty()
+    if world_has_runs {
+        upload_stream(canvas.world_geometry, r.dev, cmd, canvas.world_compiled.vertices, canvas.world_compiled.indices)?
+    }
+    if !fit.visible_rect.is_empty() {
+        pack_blit_quad(mut canvas, fit)
+        upload_stream(canvas.blit_geometry, r.dev, cmd, canvas.blit_vertices, canvas.blit_indices)?
+    }
+    let overlay_plan = prepare_overlay(mut r, cmd, hud_batch, quads, false, drawable_w, drawable_h, false)?
+
+    let encode = encode_srgb_flag(r.format)
+    let (wr, wg, wb, wa) = world_clear
+    let world_bg = display_rgb(color.Rgb { r: wr, g: wg, b: wb }, encode)
+    let world_pass = Gpu.begin_render_pass(cmd, clear_color(canvas.target, world_bg, wa), .None)?
+    Gpu.set_viewport(world_pass, Viewport {
+        x: 0.0, y: 0.0, width: lw.to_f32(), height: lh.to_f32(), min_depth: 0.0, max_depth: 1.0
+    })
+    let world_drawn = draw_batch(r, canvas.world_compiled, canvas.world_geometry.mesh, cmd, world_pass, r.batch_pipe,
+        lw, lh, [encode, 0.0, 0.0, 0.0], false, false)
+    Gpu.end_render_pass(world_pass)
+    if world_has_runs { let _ = r.pso_tracker.record_bind(r.batch_pipe) }
+
+    present_pixel_canvas_pass(mut r, cmd, mut canvas, target, drawable_w, drawable_h, fit, overlay_plan, quads, world_drawn)?
+}
+
+/// Acquires the swapchain, presents `world_batch` through `canvas` at exact integer scale with
+/// letterboxing, and draws native-resolution `hud_batch` + `quads` on top in a single submit.
+pub fn Renderer2D.render_pixel_frame(
+    mut r: Renderer2D
+    mut canvas: PixelCanvas2D
+    win: WindowHandle
+    world_batch: Batch2D
+    world_clear: (f32, f32, f32, f32)
+    hud_batch: Batch2D
+    quads: [TextQuad]
+) needs { Gpu } fails { GpuError } {
+    let cmd = Gpu.acquire_command_buffer(r.dev)?
+    let recorded = try {
+        let swap = Gpu.wait_and_acquire_swapchain(cmd, win)?
+        let drawable = swap.valid && swap.width > 0 && swap.height > 0
+        if drawable {
+            r.resize(swap.width, swap.height)?
+            r.record_pixel_frame(cmd, mut canvas, swap.texture, swap.width, swap.height,
+                world_batch, world_clear, hud_batch, quads)?
+        }
+        drawable
+    }
+    Gpu.submit(cmd)?
+    if recorded? {
+        std.mem.swap(mut r.last_frame, mut canvas.frame_telemetry)
         r.presented_frames += 1
     }
 }

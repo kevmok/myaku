@@ -33,14 +33,39 @@ struct vs_main_in
     float4 v_weights [[attribute(3)]];
 };
 
-vertex vs_main_out vs_main(vs_main_in in [[stage_in]], constant SkinnedDepthCutoutVertUniform& _125 [[buffer(0)]], const device joint_palette& joint_palette_1 [[buffer(1)]])
+vertex vs_main_out vs_main(vs_main_in in [[stage_in]], constant SkinnedDepthCutoutVertUniform& _239 [[buffer(0)]], const device joint_palette& joint_palette_1 [[buffer(1)]], uint gl_VertexIndex [[vertex_id]])
 {
     vs_main_out out = {};
-    float4x4 _230 = joint_palette_1._data[_125.palette_base.x + in.v_joints.x].m * in.v_weights.x;
-    float4x4 _239 = joint_palette_1._data[_125.palette_base.x + in.v_joints.y].m * in.v_weights.y;
-    float4x4 _261 = joint_palette_1._data[_125.palette_base.x + in.v_joints.z].m * in.v_weights.z;
-    float4x4 _283 = joint_palette_1._data[_125.palette_base.x + in.v_joints.w].m * in.v_weights.w;
-    out.gl_Position = _125.mvp * (float4(in.v_pos, 1.0) * float4x4(((float4(_230[0][0], _230[1][0], _230[2][0], _230[3][0]) + float4(_239[0][0], _239[1][0], _239[2][0], _239[3][0])) + float4(_261[0][0], _261[1][0], _261[2][0], _261[3][0])) + float4(_283[0][0], _283[1][0], _283[2][0], _283[3][0]), ((float4(_230[0][1], _230[1][1], _230[2][1], _230[3][1]) + float4(_239[0][1], _239[1][1], _239[2][1], _239[3][1])) + float4(_261[0][1], _261[1][1], _261[2][1], _261[3][1])) + float4(_283[0][1], _283[1][1], _283[2][1], _283[3][1]), ((float4(_230[0][2], _230[1][2], _230[2][2], _230[3][2]) + float4(_239[0][2], _239[1][2], _239[2][2], _239[3][2])) + float4(_261[0][2], _261[1][2], _261[2][2], _261[3][2])) + float4(_283[0][2], _283[1][2], _283[2][2], _283[3][2]), ((float4(_230[0][3], _230[1][3], _230[2][3], _230[3][3]) + float4(_239[0][3], _239[1][3], _239[2][3], _239[3][3])) + float4(_261[0][3], _261[1][3], _261[2][3], _261[3][3])) + float4(_283[0][3], _283[1][3], _283[2][3], _283[3][3])));
+    uint _577;
+    float3 _578;
+    do
+    {
+        if ((_239.palette_base.x & 2147483648u) == 0u)
+        {
+            _578 = in.v_pos;
+            _577 = _239.palette_base.x;
+            break;
+        }
+        float4x4 _390 = transpose(transpose(joint_palette_1._data[_239.palette_base.x & 2147483647u].m));
+        uint _412 = as_type<uint>(_390[2].z);
+        uint _419 = as_type<uint>(_390[2].y) + (gl_VertexIndex * _412);
+        float3 _576;
+        _576 = in.v_pos;
+        float3 _444;
+        for (uint _575 = 0u; _575 < _412; _576 = _444, _575++)
+        {
+            float4x4 _395 = transpose(transpose(joint_palette_1._data[_419 + _575].m));
+            _444 = _576 + (_395[0].xyz * _390[_575 >> 2u][_575 & 3u]);
+        }
+        _578 = _576;
+        _577 = as_type<uint>(_390[2].x);
+        break;
+    } while(false);
+    float4x4 _478 = joint_palette_1._data[_577 + in.v_joints.x].m * in.v_weights.x;
+    float4x4 _487 = joint_palette_1._data[_577 + in.v_joints.y].m * in.v_weights.y;
+    float4x4 _509 = joint_palette_1._data[_577 + in.v_joints.z].m * in.v_weights.z;
+    float4x4 _531 = joint_palette_1._data[_577 + in.v_joints.w].m * in.v_weights.w;
+    out.gl_Position = _239.mvp * (float4(_578, 1.0) * float4x4(((float4(_478[0][0], _478[1][0], _478[2][0], _478[3][0]) + float4(_487[0][0], _487[1][0], _487[2][0], _487[3][0])) + float4(_509[0][0], _509[1][0], _509[2][0], _509[3][0])) + float4(_531[0][0], _531[1][0], _531[2][0], _531[3][0]), ((float4(_478[0][1], _478[1][1], _478[2][1], _478[3][1]) + float4(_487[0][1], _487[1][1], _487[2][1], _487[3][1])) + float4(_509[0][1], _509[1][1], _509[2][1], _509[3][1])) + float4(_531[0][1], _531[1][1], _531[2][1], _531[3][1]), ((float4(_478[0][2], _478[1][2], _478[2][2], _478[3][2]) + float4(_487[0][2], _487[1][2], _487[2][2], _487[3][2])) + float4(_509[0][2], _509[1][2], _509[2][2], _509[3][2])) + float4(_531[0][2], _531[1][2], _531[2][2], _531[3][2]), ((float4(_478[0][3], _478[1][3], _478[2][3], _478[3][3]) + float4(_487[0][3], _487[1][3], _487[2][3], _487[3][3])) + float4(_509[0][3], _509[1][3], _509[2][3], _509[3][3])) + float4(_531[0][3], _531[1][3], _531[2][3], _531[3][3])));
     out._entryPointOutput_uv = in.v_uv;
     return out;
 }

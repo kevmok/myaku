@@ -16,11 +16,16 @@ pub enum LiveOutcome {
     Closed
 }
 
+priv enum LiveReply {
+    Waiting { sink: std.sync.Sink<LiveOutcome> }
+    Task { encoder: mcp.Session, call: mcp.CallId }
+}
+
 priv linear struct PendingOp {
     id: u64
     op: LiveOp
     received_ns: u64
-    reply: std.sync.Sink<LiveOutcome>
+    reply: LiveReply
     work_id: u64 = 0
     drained_ns: u64 = 0
 }
@@ -36,6 +41,7 @@ priv struct LiveRequest {
 
 priv linear struct LiveQueue {
     requests: Vec<LiveRequest> = []
+    tasks: Vec<LiveTask> = []
     // An unlinked session only needs a tombstone while an HTTP handler
     // which acquired it before deletion could still enqueue a request.
     holders: Map<str, u64> = Map.new()
@@ -70,21 +76,30 @@ pub fn LiveMcpBridge.share(bridge: LiveMcpBridge) -> LiveMcpBridge {
     LiveMcpBridge { queue: bridge.queue.share(), timeout_ns: bridge.timeout_ns }
 }
 
+// Closing or revoking a grant discards the task encoder. A blocked caller
+// still needs its one-shot reply and the release of its sink.
 priv fn PendingOp.finish(move item: PendingOp, move outcome: LiveOutcome) {
-    let _ = item.reply.try_send(move outcome)
     let PendingOp { reply, .. } = move item
-    reply.release()
+    if move reply is .Waiting(sink) {
+        let _ = sink.try_send(move outcome)
+        sink.release()
+    }
+}
+
+priv fn reserve_request(mut q: LiveQueue, session_key: str, rpc_id: str) -> u64 fails { McpTransportError } {
+    if q.closed || q.revoked_sessions.contains(session_key) { fail .BridgeClosed }
+    if q.pending.len_linear() >= q.limit { fail .Timeout }
+    let id = q.next_id
+    q.next_id += 1
+    q.requests.push(LiveRequest { id, session_key: session_key.clone(), rpc_id: rpc_id.clone() })
+    id
 }
 
 priv fn enqueue(bridge: LiveMcpBridge, op: LiveOp, received_ns: u64, reply: std.sync.Channel<LiveOutcome>, session_key: str = "", rpc_id: str = "") -> u64
     fails { McpTransportError } {
     let queued: Result<u64, McpTransportError> = bridge.queue.with_mutex { mut q =>
-        if q.closed || q.revoked_sessions.contains(session_key) { return .Err(.BridgeClosed) }
-        if q.pending.len_linear() >= q.limit { return .Err(.Timeout) }
-        let id = q.next_id
-        q.next_id += 1
-        q.requests.push(LiveRequest { id, session_key: session_key.clone(), rpc_id: rpc_id.clone() })
-        q.pending.push_linear(PendingOp { id, op: op.clone(), received_ns, reply: reply.sink() })
+        let id = reserve_request(mut q, session_key, rpc_id) catch { e => return .Err(e) }
+        q.pending.push_linear(PendingOp { id, op: op.clone(), received_ns, reply: .Waiting(reply.sink()) })
         .Ok(id)
     }
     queued?
@@ -126,10 +141,12 @@ priv fn cancel_live(mut q: LiveQueue, id: u64) -> bool {
     true
 }
 
-priv fn cancel_rpc(bridge: LiveMcpBridge, key: str, rpc_id: str) {
+priv fn cancel_rpc(bridge: LiveMcpBridge, key: str, rpc_id: str) needs { std.sys.Clock } {
     bridge.queue.with_mutex { mut q =>
         let ids = [r.id for r in q.requests if r.session_key == key && r.rpc_id == rpc_id]
-        for id in ids { let _ = cancel_live(mut q, id) }
+        for id in ids {
+            if cancel_live(mut q, id) { transition_task(mut q, id, .Cancelled) }
+        }
     }
 }
 
@@ -138,6 +155,7 @@ priv fn cancel_session(bridge: LiveMcpBridge, key: str) {
         if q.holders.contains(key) { let _ = q.revoked_sessions.insert(key.clone()) }
         let ids = [r.id for r in q.requests if r.session_key == key]
         for id in ids { let _ = cancel_live(mut q, id) }
+        forget_tasks(mut q, key)
         purge_frames(mut q.frames, key)
     }
 }
@@ -217,7 +235,10 @@ pub fn LiveMcpBridge.drain_cooperative(
     before: () -> (), after: (DrainedOp) -> ()
 ) -> u64 needs { codemode.EngineBridge, ArtifactAccess, std.sys.Clock } {
     for i in 0..max_ops {
-        let next = bridge.queue.with_mutex { mut q => q.pending.try_remove(0) }
+        let next = bridge.queue.with_mutex { mut q =>
+            expire_tasks(mut q, std.sys.Clock.now())
+            q.pending.try_remove(0)
+        }
         let .Some(item) = move next else { return i }
         let drained_ns = std.sys.Clock.now()
         let owner = request_owner(bridge, item.id)
@@ -239,7 +260,7 @@ pub fn LiveMcpBridge.drain_cooperative(
             }
             .Reject(outcome) => {
                 let _ = bridge.queue.with_mutex { mut q => remove_request(mut q, item.id) }
-                item.finish(move outcome)
+                complete_reply(bridge, move item, move outcome)
                 continue
             }
             .Project(snapshot) => {
@@ -258,7 +279,7 @@ pub fn LiveMcpBridge.drain_cooperative(
             id: item.id, tool: item.op.label(), received_ns: item.received_ns, drained_ns, done_ns: std.sys.Clock.now()
             execute: move handled.execute
         })
-        item.finish(move handled.outcome)
+        complete_reply(bridge, move item, move handled.outcome)
     }
     max_ops
 }
@@ -275,6 +296,7 @@ pub fn LiveMcpBridge.close(bridge: LiveMcpBridge) {
     let worker = bridge.queue.with_mutex { mut q =>
         q.closed = true
         q.requests.clear()
+        q.tasks.clear()
         q.frames = ArtifactStoreState {}
         while q.pending.try_remove(0) is .Some(item) { item.finish(.Closed) }
         while q.deferred.try_remove(0) is .Some(item) { item.finish(.Closed) }
@@ -408,12 +430,24 @@ priv fn defer_project_reply(bridge: LiveMcpBridge, move request: PendingOp, move
         match submitted {
             .Ok(id) => {
                 grant.work_id = id
+                if bridge.timeout_ns >= DEFAULT_LIVE_TIMEOUT_MS * 1_000_000 {
+                    for task in mut q.tasks {
+                        if task.live_id == item.id {
+                            task.deadline_ns = std.u64.saturating_add(task.deadline_ns, grant.wait_ns)
+                            break
+                        }
+                    }
+                }
                 q.requests.push(move grant)
                 item.work_id = id
                 q.deferred.push_linear(move item)
             }
-            .Err(.BridgeClosed) => item.finish(.Closed)
-            .Err(e) => item.finish(.RpcError(jsonrpc.RpcError.internal_error("Project work rejected: $e")))
+            .Err(e) => {
+                let error = jsonrpc.RpcError.internal_error("Project work rejected: $e")
+                transition_task(mut q, item.id, .Failed(error.clone()))
+                if e == .BridgeClosed { item.finish(.Closed) }
+                else { item.finish(.RpcError(move error)) }
+            }
         }
     }
     if move waiting is .Some(item) { item.finish(.Closed) }
@@ -439,7 +473,7 @@ pub fn LiveMcpBridge.finish_project_reply(
         id: item.id, tool: item.op.label(), received_ns: item.received_ns
         drained_ns: item.drained_ns, done_ns: std.sys.Clock.now(), execute: move execute
     }
-    item.finish(move reply)
+    complete_reply(bridge, move item, move reply)
     .Some(move op)
 }
 
@@ -464,10 +498,11 @@ pub fn LiveMcpBridge.cancel_project_work(bridge: LiveMcpBridge, work_id: u64) ->
 /// Claim the worker data only. Publication still needs the live request grant,
 /// which remains revocable through the journal's final validation.
 pub fn LiveMcpBridge.poll_completed_work(bridge: LiveMcpBridge) -> Option<ProjectWorkOutcome> needs { std.sys.Clock } {
-    bridge.queue.with_mutex { q =>
+    bridge.queue.with_mutex { mut q =>
+        let now = std.sys.Clock.now()
+        expire_tasks(mut q, now)
         let .Some(w) = q.worker else { return .None }
         w.state.with_mutex { mut jobs =>
-            let now = std.sys.Clock.now()
             for i in 0..jobs.pending.len() {
                 if queue_limit(jobs.pending[i].input) <= now {
                     let id = jobs.pending[i].id
@@ -479,6 +514,12 @@ pub fn LiveMcpBridge.poll_completed_work(bridge: LiveMcpBridge) -> Option<Projec
             for i in 0..q.deferred.len_linear() {
                 let item = q.deferred.view_linear()[i]
                 if item.work_id == out.work_id { out.live_id = .Some(item.id) }
+            }
+            for task in q.tasks {
+                if out.live_id == .Some(task.live_id) {
+                    out.deadline_ns = std.num.min(out.deadline_ns, std.num.min(task.deadline_ns, task.expires_ns))
+                    break
+                }
             }
             if out.error != .Some(.Cancelled) {
                 if q.live.revision != out.base_revision || q.live.workspace_gen != out.workspace_gen { reject_work(mut out, .Stale) }

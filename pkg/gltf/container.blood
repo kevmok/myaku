@@ -115,3 +115,475 @@ pub fn decode_data_uri(uri: str, max_bytes: u64) -> Option<Vec<u8>> fails { Erro
     let .Ok(decoded) = try std.enc.base64_decode_vec(data, alphabet) else { fail .InvalidDataUri }
     .Some(move decoded)
 }
+
+/// Default per-file byte cap for an external `.bin` buffer, image, or data URI payload (16 MiB).
+pub const DEFAULT_MAX_RESOURCE_BYTES: u64 = 16 * 1024 * 1024
+/// Default aggregate byte cap across all buffers, images, and data URIs in one `.gltf` (64 MiB).
+pub const DEFAULT_MAX_AGGREGATE_BYTES: u64 = 64 * 1024 * 1024
+/// Default byte cap for the `.gltf` JSON document itself (16 MiB).
+pub const DEFAULT_MAX_JSON_BYTES: u64 = 16 * 1024 * 1024
+
+/// Extensions accepted by Myaku's glTF 2.0 importer.
+pub const SUPPORTED_EXTENSIONS: [str; 6] = [
+    "KHR_materials_unlit"
+    "KHR_materials_emissive_strength"
+    "KHR_texture_transform"
+    "KHR_materials_clearcoat"
+    "KHR_materials_ior"
+    "KHR_materials_transmission"
+]
+
+pub fn is_supported_extension(name: str) -> bool {
+    for supported in SUPPORTED_EXTENSIONS {
+        if name == supported { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResourceLimits {
+    pub max_json_bytes: u64 = DEFAULT_MAX_JSON_BYTES
+    pub max_file_bytes: u64 = DEFAULT_MAX_RESOURCE_BYTES
+    pub max_aggregate_bytes: u64 = DEFAULT_MAX_AGGREGATE_BYTES
+}
+
+/// Rich typed diagnostics for `.gltf` loading and external resource validation.
+/// Kept separate from `gltf.Error` so existing `Copy` error consumers remain unchanged.
+@derive(Eq, Show)
+pub enum LoadError {
+    Parse { cause: Error }
+    UnsupportedRequiredExtension { name: str }
+    EscapingUri { uri: str }
+    InvalidUri { uri: str, reason: str }
+    CaseCollision { first: str, second: str }
+    MissingResource { uri: str }
+    FileTooLarge { uri: str, bytes: u64, limit: u64 }
+    AggregateTooLarge { bytes: u64, limit: u64 }
+    ResourceSizeMismatch { uri: str, expected: u64, actual: u64 }
+}
+
+pub struct ExternalUriRef {
+    pub normalized_path: str
+    pub canonical_key: str
+    pub raw_uri: str
+    pub is_buffer: bool
+    pub expected_bytes: Option<u64>
+}
+
+pub struct ResolvedGltf {
+    pub document: Document
+    pub buffers: Vec<Vec<u8>>
+    /// Parallel to `document.images`. `None` indicates a `bufferView`-backed image inside `buffers`.
+    pub images: Vec<Option<Vec<u8>>>
+}
+
+pub fn is_data_uri(uri: str) -> bool {
+    uri.len() >= 5 && uri.byte(4) == 58 && std.text.eq_ignore_ascii_case(uri[0..5], "data:")
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(10 + b - 'a') }
+    if b >= 'A' && b <= 'F' { return .Some(10 + b - 'A') }
+    .None
+}
+
+priv fn is_windows_device_stem(segment: str) -> bool {
+    let stem = std.text.ascii_lower_str(segment.split(".")[0].trim())
+    if stem == "aux" || stem == "con" || stem == "prn" || stem == "nul" { return true }
+    if !stem.starts_with("com") && !stem.starts_with("lpt") { return false }
+    let port: view str = stem[3..]
+    (port.len() == 1 && port.byte(0) >= '1' && port.byte(0) <= '9')
+        || port == "¹" || port == "²" || port == "³"
+}
+
+priv fn percent_decode_strict(uri: str) -> str fails { LoadError } {
+    let raw: [u8] = uri
+    let out = Vec.with_capacity<u8>(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if b < 32 || b == 127 {
+            fail .InvalidUri { uri: uri.clone(), reason: "control character in URI" }
+        }
+        if b == '%' {
+            if i + 2 >= raw.len() {
+                fail .InvalidUri { uri: uri.clone(), reason: "truncated percent-escape" }
+            }
+            let .Some(hi) = hex_nibble(raw[i + 1]) else {
+                fail .InvalidUri { uri: uri.clone(), reason: "invalid percent-escape digit" }
+            }
+            let .Some(lo) = hex_nibble(raw[i + 2]) else {
+                fail .InvalidUri { uri: uri.clone(), reason: "invalid percent-escape digit" }
+            }
+            let decoded = (hi << 4) | lo
+            if decoded < 32 || decoded == 127 {
+                fail .InvalidUri { uri: uri.clone(), reason: "control or NUL byte in percent-escape" }
+            }
+            // Reject encoded path separators so `%2f`/`%5c` cannot smuggle separators.
+            if decoded == '/' || decoded == '\\' {
+                fail .EscapingUri { uri: uri.clone() }
+            }
+            out.push(decoded)
+            i += 3
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8(out) catch {
+        _ => fail .InvalidUri { uri: uri.clone(), reason: "non-UTF-8 URI" }
+    }
+}
+
+/// Validates and normalizes a relative external glTF URI (`buffers[].uri` or `images[].uri`).
+/// Forbids `..` traversal (raw or percent-decoded), leading `/` or `\`, backslashes,
+/// drive letters and URL schemes (`:`), query/fragment delimiters, control/NUL bytes,
+/// trailing dots/spaces, empty segments, and Windows reserved device names.
+pub fn normalize_external_uri(uri: str) -> str fails { LoadError } {
+    if uri.is_empty() {
+        fail .InvalidUri { uri: uri.clone(), reason: "empty URI" }
+    }
+    if uri.starts_with("/") || uri.starts_with("\\") || uri.contains("\\") || uri.contains(":") {
+        fail .EscapingUri { uri: uri.clone() }
+    }
+    if uri.contains("?") || uri.contains("#") {
+        fail .InvalidUri { uri: uri.clone(), reason: "query or fragment is not allowed in local URI" }
+    }
+    if uri.ends_with("/") {
+        fail .InvalidUri { uri: uri.clone(), reason: "trailing slash is not allowed in local URI" }
+    }
+    if uri.contains("..") {
+        // Defer exact check to decoded segments only if `..` is a real traversal segment;
+        // still reject raw `..` segments immediately.
+        for seg in uri.split("/") {
+            if seg == ".." { fail .EscapingUri { uri: uri.clone() } }
+        }
+    }
+    let decoded = percent_decode_strict(uri)?
+    if decoded.starts_with("/") || decoded.starts_with("\\") || decoded.contains("\\") || decoded.contains(":") {
+        fail .EscapingUri { uri: uri.clone() }
+    }
+    if decoded.contains("?") || decoded.contains("#") {
+        fail .InvalidUri { uri: uri.clone(), reason: "query or fragment is not allowed in local URI" }
+    }
+    for c in decoded.chars() {
+        if c < 32 || (c >= 127 && c <= 159) {
+            fail .InvalidUri { uri: uri.clone(), reason: "control character in decoded URI" }
+        }
+    }
+    let parts = decoded.split("/")
+    let segs: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() {
+            fail .InvalidUri { uri: uri.clone(), reason: "empty path segment" }
+        }
+        if seg == ".." {
+            fail .EscapingUri { uri: uri.clone() }
+        }
+        if seg == "." {
+            if i + 1 == parts.len() {
+                fail .InvalidUri { uri: uri.clone(), reason: "trailing dot segment" }
+            }
+            continue
+        }
+        if seg.trim_view() != seg {
+            fail .InvalidUri { uri: uri.clone(), reason: "leading or trailing whitespace in path segment" }
+        }
+        if seg.ends_with(".") {
+            fail .InvalidUri { uri: uri.clone(), reason: "trailing dot in path segment" }
+        }
+        if is_windows_device_stem(seg) {
+            fail .InvalidUri { uri: uri.clone(), reason: "reserved device name in path segment" }
+        }
+        for k in 0..seg.len() {
+            let b = seg.byte(k)
+            if b == '"' || b == '*' || b == '<' || b == '>' || b == '|' {
+                fail .InvalidUri { uri: uri.clone(), reason: "forbidden filename character" }
+            }
+        }
+        segs.push(seg.clone())
+    }
+    if segs.is_empty() {
+        fail .InvalidUri { uri: uri.clone(), reason: "URI resolves to empty path" }
+    }
+    std.text.join(segs, "/")
+}
+
+/// Checks `extensionsRequired` FIRST directly on raw `.gltf` JSON bytes before full schema
+/// validation, URI checks, or resource decoding. Fails closed naming the exact unsupported
+/// extension string.
+pub fn check_extensions_required_json(
+    json_bytes: [u8]
+    limits: ResourceLimits = ResourceLimits {}
+) -> () fails { LoadError } {
+    if json_bytes.len() > limits.max_json_bytes {
+        fail .FileTooLarge { uri: "<gltf>", bytes: json_bytes.len(), limit: limits.max_json_bytes }
+    }
+    let .Ok(root) = try std.json.Value.parse_bytes(json_bytes) else {
+        fail .Parse { cause: .InvalidJson }
+    }
+    if root.get_view("extensionsRequired") is .Some(field) {
+        let .List { items } = field else { fail .Parse { cause: .InvalidField } }
+        for i in 0..items.len() {
+            let .Some(ext_name) = items.get(i).as_str() else {
+                fail .Parse { cause: .InvalidField }
+            }
+            if !is_supported_extension(ext_name) {
+                fail .UnsupportedRequiredExtension { name: ext_name.clone() }
+            }
+        }
+    }
+}
+
+/// Checks `extensionsRequired` on a parsed glTF `Document`.
+pub fn check_extensions_required(doc: Document) -> () fails { LoadError } {
+    for ext_name in doc.extensions_required {
+        if !is_supported_extension(ext_name) {
+            fail .UnsupportedRequiredExtension { name: ext_name.clone() }
+        }
+    }
+}
+
+priv fn data_uri_decoded_size(uri: str) -> u64 fails { LoadError } {
+    let comma = std.text.find(uri, ",") ?? 0
+    if comma < 12 || uri.byte(comma - 7) != 59 || !std.text.eq_ignore_ascii_case(uri[comma - 7..comma], ";base64") {
+        fail .Parse { cause: .InvalidDataUri }
+    }
+    let bytes: [u8] = uri
+    let data = bytes[comma + 1..]
+    let tail = data.len() % 4
+    if tail == 1 { fail .Parse { cause: .InvalidDataUri } }
+    let size = data.len() / 4 * 3
+    if tail != 0 {
+        size += tail - 1
+    } else if data.len() > 0 && data[data.len() - 1] == 61 {
+        size -= 1
+        if data.len() >= 2 && data[data.len() - 2] == 61 { size -= 1 }
+    }
+    size
+}
+
+priv fn decode_data_uri_checked(
+    uri: str
+    label: str
+    limits: ResourceLimits
+    mut total_bytes: u64
+) -> Vec<u8> fails { LoadError } {
+    let size = data_uri_decoded_size(uri)?
+    if size > limits.max_file_bytes {
+        fail .FileTooLarge { uri: label.clone(), bytes: size, limit: limits.max_file_bytes }
+    }
+    if total_bytes > limits.max_aggregate_bytes || size > limits.max_aggregate_bytes - total_bytes {
+        let attempted = if total_bytes > std.u64.MAX - size { std.u64.MAX } else { total_bytes + size }
+        fail .AggregateTooLarge { bytes: attempted, limit: limits.max_aggregate_bytes }
+    }
+    let decoded = decode_data_uri(uri, limits.max_file_bytes) catch { e => fail .Parse { cause: e } }
+    let .Some(data) = move decoded else { fail .Parse { cause: .InvalidDataUri } }
+    total_bytes += data.len()
+    move data
+}
+
+priv fn register_external_ref(
+    mut seen_canonical: Map<str, str>
+    mut out: Vec<ExternalUriRef>
+    raw_uri: str
+    is_buffer: bool
+    expected_bytes: Option<u64>
+) -> str fails { LoadError } {
+    let norm = normalize_external_uri(raw_uri)?
+    let key = std.text.lower(norm)
+    if seen_canonical.get_view(key) is .Some(existing) {
+        if existing != norm {
+            fail .CaseCollision { first: existing.to_owned(), second: norm }
+        }
+        // Duplicate exact URI: keep the max expected byte size if a buffer reuses the file.
+        if expected_bytes is .Some(req) {
+            for r in mut out {
+                if r.normalized_path == norm {
+                    r.expected_bytes = match r.expected_bytes {
+                        .Some(prev) => .Some(std.num.max(prev, req))
+                        .None => .Some(req)
+                    }
+                    if is_buffer { r.is_buffer = true }
+                }
+            }
+        }
+        return norm
+    }
+    seen_canonical.insert(key.clone(), norm.clone())
+    out.push(ExternalUriRef {
+        normalized_path: norm.clone()
+        canonical_key: key
+        raw_uri: raw_uri.clone()
+        is_buffer
+        expected_bytes
+    })
+    norm
+}
+
+priv fn collect_refs_from_doc(
+    doc: Document
+    limits: ResourceLimits
+) -> Vec<ExternalUriRef> fails { LoadError } {
+    let seen_canonical: Map<str, str> = Map.new()
+    let refs: Vec<ExternalUriRef> = []
+    let data_total: u64 = 0
+    for i in 0..doc.buffers.len() {
+        let b = doc.buffers[i]
+        if b.byte_length > limits.max_file_bytes {
+            let label = b.uri.clone() ?? "<buffer[$i]>"
+            fail .FileTooLarge { uri: label, bytes: b.byte_length, limit: limits.max_file_bytes }
+        }
+        let .Some(uri) = b.uri else { continue }
+        if is_data_uri(uri) {
+            let size = data_uri_decoded_size(uri)?
+            if size > limits.max_file_bytes {
+                fail .FileTooLarge { uri: "<buffer[$i]>", bytes: size, limit: limits.max_file_bytes }
+            }
+            if size > limits.max_aggregate_bytes - data_total {
+                fail .AggregateTooLarge { bytes: data_total + size, limit: limits.max_aggregate_bytes }
+            }
+            data_total += size
+        } else {
+            let _ = register_external_ref(mut seen_canonical, mut refs, uri, true, .Some(b.byte_length))?
+        }
+    }
+    for i in 0..doc.images.len() {
+        let img = doc.images[i]
+        let .Some(uri) = img.uri else { continue }
+        if is_data_uri(uri) {
+            let size = data_uri_decoded_size(uri)?
+            if size > limits.max_file_bytes {
+                fail .FileTooLarge { uri: "<image[$i]>", bytes: size, limit: limits.max_file_bytes }
+            }
+            if size > limits.max_aggregate_bytes - data_total {
+                fail .AggregateTooLarge { bytes: data_total + size, limit: limits.max_aggregate_bytes }
+            }
+            data_total += size
+        } else {
+            let _ = register_external_ref(mut seen_canonical, mut refs, uri, false, .None)?
+        }
+    }
+    // Check declared buffer aggregate cap (deduplicated per unique external URI).
+    let declared_total = data_total
+    for r in refs {
+        if r.expected_bytes is .Some(req) {
+            if req > limits.max_aggregate_bytes - declared_total {
+                fail .AggregateTooLarge { bytes: declared_total + req, limit: limits.max_aggregate_bytes }
+            }
+            declared_total += req
+        }
+    }
+    refs.sort_by { a, b => a.normalized_path.cmp(b.normalized_path) }
+    move refs
+}
+
+/// Inspects a `.gltf` JSON payload, checking `extensionsRequired` FIRST, validating all
+/// external buffer/image URIs for containment and canonical case collisions, and returning
+/// the unique sorted list of external relative paths required from disk or `.mpak`.
+pub fn collect_gltf_external_uris(
+    json_bytes: [u8]
+    limits: ResourceLimits = ResourceLimits {}
+) -> Vec<ExternalUriRef> fails { LoadError } {
+    check_extensions_required_json(json_bytes, limits)?
+    let doc = parse_json(json_bytes) catch { e => fail .Parse { cause: e } }
+    check_extensions_required(doc)?
+    collect_refs_from_doc(doc, limits)?
+}
+
+priv fn fetch_external_checked(
+    external_resources: Map<str, Vec<u8>>
+    canonical_keys: Map<str, str>
+    norm_path: str
+    limits: ResourceLimits
+    mut total_bytes: u64
+) -> Vec<u8> fails { LoadError } {
+    let key = std.text.lower(norm_path)
+    if canonical_keys.get_view(key) is .Some(existing) && existing != norm_path {
+        fail .CaseCollision { first: existing.to_owned(), second: norm_path.clone() }
+    }
+    let .Some(bytes) = external_resources.get_view(norm_path) else {
+        fail .MissingResource { uri: norm_path.clone() }
+    }
+    if bytes.len() > limits.max_file_bytes {
+        fail .FileTooLarge { uri: norm_path.clone(), bytes: bytes.len(), limit: limits.max_file_bytes }
+    }
+    // Fetches are deduplicated, but every buffer and image owns a separate copy.
+    if bytes.len() > limits.max_aggregate_bytes - total_bytes {
+        let attempted = if total_bytes > std.u64.MAX - bytes.len() { std.u64.MAX } else { total_bytes + bytes.len() }
+        fail .AggregateTooLarge { bytes: attempted, limit: limits.max_aggregate_bytes }
+    }
+    total_bytes += bytes.len()
+    bytes.to_owned()
+}
+
+/// Pure table-backed `.gltf` loader. Callers supply external buffer/image bytes fetched
+/// from disk (with symlink refusal) or from an `.mpak` archive, keyed by normalized relative path.
+pub fn parse_gltf_with_resources(
+    json_bytes: [u8]
+    external_resources: Map<str, Vec<u8>>
+    limits: ResourceLimits = ResourceLimits {}
+) -> ResolvedGltf fails { LoadError } {
+    check_extensions_required_json(json_bytes, limits)?
+    let doc = parse_json(json_bytes) catch { e => fail .Parse { cause: e } }
+    check_extensions_required(doc)?
+    let _ = collect_refs_from_doc(doc, limits)?
+
+    // Detect canonical case collisions across caller-supplied resource keys too.
+    let canonical_keys: Map<str, str> = Map.new()
+    for k in external_resources.keys_view() {
+        let folded = std.text.lower(k)
+        if canonical_keys.get_view(folded) is .Some(existing) {
+            if existing != k {
+                fail .CaseCollision { first: existing.to_owned(), second: k.clone() }
+            }
+        } else {
+            canonical_keys.insert(folded, k.clone())
+        }
+    }
+
+    let total_bytes: u64 = 0
+
+    let buffers: Vec<Vec<u8>> = []
+    for i in 0..doc.buffers.len() {
+        let b = doc.buffers[i]
+        let .Some(uri) = b.uri else {
+            fail .MissingResource { uri: "<buffer[$i]>" }
+        }
+        let data: Vec<u8> = if is_data_uri(uri) {
+            decode_data_uri_checked(uri, "<buffer[$i]>", limits, mut total_bytes)?
+        } else {
+            let norm = normalize_external_uri(uri)?
+            fetch_external_checked(external_resources, canonical_keys, norm, limits, mut total_bytes)?
+        }
+        if data.len() < b.byte_length {
+            let label = if is_data_uri(uri) { "<buffer[$i]>" } else { uri.clone() }
+            fail .ResourceSizeMismatch { uri: label, expected: b.byte_length, actual: data.len() }
+        }
+        buffers.push(move data)
+    }
+
+    let images: Vec<Option<Vec<u8>>> = []
+    for i in 0..doc.images.len() {
+        let img = doc.images[i]
+        if img.buffer_view.is_some() {
+            images.push(.None)
+            continue
+        }
+        if img.uri is .Some(uri) {
+            let data: Vec<u8> = if is_data_uri(uri) {
+                decode_data_uri_checked(uri, "<image[$i]>", limits, mut total_bytes)?
+            } else {
+                let norm = normalize_external_uri(uri)?
+                fetch_external_checked(external_resources, canonical_keys, norm, limits, mut total_bytes)?
+            }
+            images.push(.Some(move data))
+        } else {
+            images.push(.None)
+        }
+    }
+
+    ResolvedGltf { document: move doc, buffers: move buffers, images: move images }
+}

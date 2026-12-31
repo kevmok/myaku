@@ -1,0 +1,177 @@
+namespace material_cook
+
+@derive(std.Json)
+priv struct EntryPoint {
+    name: str
+    mode: str
+}
+
+@derive(std.Json)
+priv struct Varying {
+    @std.Json(rename: "type")
+    kind: str
+    location: u32
+    array: Vec<u32> = []
+}
+
+@derive(std.Json)
+priv struct Member {
+    name: str
+    @std.Json(rename: "type")
+    kind: str
+    offset: u32
+    array: Vec<u32> = []
+}
+
+@derive(std.Json)
+priv struct Block {
+    members: Vec<Member>
+}
+
+@derive(std.Json)
+priv struct Resource {
+    name: str
+    @std.Json(rename: "type")
+    kind: str
+    @std.Json(rename: "set")
+    space: u32
+    binding: u32
+    block_size: u32 = 0
+    array: Vec<u32> = []
+}
+
+// No implicit permission for storage images, push constants or new resource classes.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Reflection {
+    @std.Json(rename: "entryPoints")
+    entries: Vec<EntryPoint>
+    types: Map<str, Block>
+    inputs: Vec<Varying> = []
+    outputs: Vec<Varying>
+    ubos: Vec<Resource> = []
+    textures: Vec<Resource> = []
+    separate_images: Vec<Resource> = []
+    separate_samplers: Vec<Resource> = []
+}
+
+priv fn check_slots(d: draw.CreatorMaterialDescriptor, resources: [Resource], kind: str)
+    fails { CookError } {
+    let seen: Set<u32> = Set.new()
+    for r in resources {
+        if r.space != 2 || r.binding >= d.num_samplers || r.kind != kind || !r.array.is_empty()
+            || !seen.insert(r.binding) {
+            fail problem(d, "$kind ${r.name} space${r.space} slot ${r.binding}: invalid, duplicate or reserved (creator ${d.num_samplers}, profile ${d.profile.budget().samplers})")
+        }
+        let t = d.textures[r.binding.to_u64()]
+        if kind != "sampler" && t.name != r.name {
+            fail problem(d, "t${r.binding} expected ${t.name}, reflected ${r.name}")
+        }
+    }
+    if resources.len() != d.textures.len() {
+        fail problem(d, "$kind count ${resources.len()}, expected ${d.num_samplers}")
+    }
+}
+
+priv fn check_parameters(d: draw.CreatorMaterialDescriptor, r: Reflection) fails { CookError } {
+    for u in r.ubos {
+        if u.space != 3 || u.binding != 0 || !u.array.is_empty() || u.name != "CreatorParams" {
+            fail problem(d, "UBOs=${r.ubos.len()} ${u.name} b${u.binding} space${u.space}: only CreatorParams b0 space3 allowed")
+        }
+    }
+    if r.ubos.len() != 1 { fail problem(d, "UBOs=${r.ubos.len()}, expected b0, profile ceiling 3") }
+    let u = r.ubos[0]
+    let .Some(block) = r.types.get_view(u.kind) else { fail problem(d, "missing b0 reflection") }
+    if block.members.len() != d.parameters.len() {
+        fail problem(d, "b0 reflected ${block.members.len()} parameters, expected ${d.parameters.len()}")
+    }
+    for i in 0..block.members.len() {
+        let p = d.parameters[i]
+        let m = block.members[i]
+        let kind = if p.size == 16 { "vec4" } else { "float" }
+        if m.name != p.name || m.kind != kind || !m.array.is_empty() || p.offset != m.offset {
+            fail problem(d, "b0 ${m.name} ${m.kind} offset ${m.offset}, expected ${p.name} $kind offset ${p.offset}")
+        }
+    }
+    // SPIRV-Cross reports the last scalar's logical end, without tail padding.
+    let last = d.parameters[d.parameters.len() - 1]
+    if u.block_size != last.offset + last.size {
+        fail problem(d, "b0 reflected size ${u.block_size}, expected ${last.offset + last.size}")
+    }
+}
+
+priv fn reflect_material(d: draw.CreatorMaterialDescriptor, json: str, combined: bool) fails { CookError } {
+    let r = std.json.decode<Reflection>(json) catch { e => fail problem(d, "unsupported reflection: $e") }
+    if r.entries.len() != 1 || r.entries[0].name != "fs_main" || r.entries[0].mode != "frag"
+        || r.outputs.len() != 1 || r.outputs[0].location != 0 || r.outputs[0].kind != "vec4" || !r.outputs[0].array.is_empty() {
+        fail problem(d, "expected fs_main fragment with one float4 SV_Target0")
+    }
+    let inputs: Vec<str> = if d.profile == .StyleRetro3D { ["vec2", "vec3", "vec3", "vec4"] }
+        else { ["vec3", "vec3", "vec4", "vec2", "vec4"] }
+    let used: Set<u32> = Set.new()
+    for v in r.inputs {
+        let at = v.location.to_u64()
+        if at >= inputs.len() || inputs[at] != v.kind || !v.array.is_empty() || !used.insert(v.location) {
+            fail problem(d, "incompatible fragment input $at ${v.kind}")
+        }
+    }
+    check_parameters(d, r)?
+    if combined {
+        if !r.separate_images.is_empty() || !r.separate_samplers.is_empty() { fail problem(d, "separate Vulkan resources") }
+        check_slots(d, r.textures, "sampler2D")?
+    } else {
+        if !r.textures.is_empty() { fail problem(d, "combined Metal resources") }
+        check_slots(d, r.separate_images, "texture2D")?
+        check_slots(d, r.separate_samplers, "sampler")?
+    }
+}
+
+// glslang --auto-sampled-textures discards the sampler operand. Verify
+// OpSampledImage pairs on the validated separate module before that loss.
+priv fn check_pairs(d: draw.CreatorMaterialDescriptor, bytes: [u8]) fails { CookError } {
+    let bindings: Map<u32, u32> = Map.new()
+    let loaded: Map<u32, u32> = Map.new()
+    // The separate, intermediate-only module carries HLSL UserSemantic.
+    // glslang assigns locations in declaration order, DXIL links by semantic.
+    let locations: Map<u32, u32> = Map.new()
+    let semantics: Map<u32, str> = Map.new()
+    let at: u64 = 20
+    while at < bytes.len() {
+        if bytes.len() - at < 4 { fail problem(d, "truncated SPIR-V") }
+        let word = std.bytes.load_u32_le(bytes, at)
+        let size = (word >> 16).to_u64() * 4
+        if size == 0 || size > bytes.len() - at { fail problem(d, "invalid SPIR-V instruction") }
+        let op = word & 65535
+        if op == 71 && size == 16 && std.bytes.load_u32_le(bytes, at + 8) == 33 {
+            bindings.insert(std.bytes.load_u32_le(bytes, at + 4), std.bytes.load_u32_le(bytes, at + 12))
+        }
+        if op == 71 && size == 16 && std.bytes.load_u32_le(bytes, at + 8) == 30 {
+            locations.insert(std.bytes.load_u32_le(bytes, at + 4), std.bytes.load_u32_le(bytes, at + 12))
+        }
+        if op == 5632 && size >= 16 && std.bytes.load_u32_le(bytes, at + 8) == 5635 {
+            let end = at + 12
+            while end < at + size && bytes[end] != 0 { end += 1 }
+            let name = std.text.from_utf8_slice(bytes[at + 12..end]) catch { _ => fail problem(d, "invalid semantic") }
+            semantics.insert(std.bytes.load_u32_le(bytes, at + 4), move name)
+        }
+        if op == 59 && size >= 16 {
+            let id = std.bytes.load_u32_le(bytes, at + 8)
+            if locations.lookup(id) is .Some(loc) {
+                let expected = if std.bytes.load_u32_le(bytes, at + 12) == 1 { "TEXCOORD$loc" } else { "SV_TARGET0" }
+                let semantic = semantics.lookup(id) ?? ""
+                if semantic != expected { fail problem(d, "location $loc semantic $semantic, expected $expected") }
+            }
+        }
+        if op == 61 && size >= 16 {
+            if bindings.lookup(std.bytes.load_u32_le(bytes, at + 12)) is .Some(slot) {
+                loaded.insert(std.bytes.load_u32_le(bytes, at + 8), slot)
+            }
+        }
+        if op == 86 && size == 20 {
+            let t = loaded.lookup(std.bytes.load_u32_le(bytes, at + 12)) ?? fail problem(d, "indirect texture")
+            let s = loaded.lookup(std.bytes.load_u32_le(bytes, at + 16)) ?? fail problem(d, "indirect sampler")
+            if t != s { fail problem(d, "mismatched pair t$t/s$s") }
+        }
+        at += size
+    }
+}

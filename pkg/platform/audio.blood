@@ -3,9 +3,30 @@ namespace platform
 
 priv const BYTES_PER_SAMPLE: u64 = 4
 
+// SdlRaw includes main-thread-only window calls. Only this small subset
+// may cross into the dedicated audio thread, with a single stream owner.
+priv shareable extern service PlaybackRaw {
+    fn device(stream: u64) -> u32 = "SDL_GetAudioStreamDevice"
+    fn queued(stream: u64) -> i32 = "SDL_GetAudioStreamQueued"
+    fn put(stream: u64, @ptr samples: [f32], len_bytes: i32) -> bool = "SDL_PutAudioStreamData"
+}
+
+pub bundle PlaybackNative = { PlaybackRaw }
+
+priv struct PlaybackStreams {
+    generation: u64 = 0
+    live: Vec<myaku_audio.StreamHandle> = []
+}
+
+priv fn streams() -> std.sync.Mutex<PlaybackStreams> {
+    std.sync.Mutex.new(PlaybackStreams {})
+}
+
 /// Playback on the default device. SDL opens the device paused, so nothing is heard until
 /// `resume`; samples pushed before then are queued.
 pub layer SdlAudio: myaku_audio.AudioSink needs { Native } {
+    let handles: std.sync.Mutex<PlaybackStreams> = streams()
+
     fn open_playback(
         spec: myaku_audio.AudioSpec
     ) -> myaku_audio.StreamHandle fails { myaku_audio.AudioError } {
@@ -20,13 +41,21 @@ pub layer SdlAudio: myaku_audio.AudioSink needs { Native } {
         }
         let raw = SdlRaw.open_audio_device_stream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, native, 0, 0)
         if raw == 0 { fail .OpenFailed }
-        myaku_audio.StreamHandle { raw }
+        handles.with { mut state =>
+            state.generation += 1
+            let handle = myaku_audio.StreamHandle { raw, generation: state.generation }
+            state.live.push(handle)
+            handle
+        }
     }
 
     fn push_f32(
         stream: myaku_audio.StreamHandle
         samples: [f32]
     ) fails { myaku_audio.AudioError } {
+        if !handles.with({ mut state => state.live.contains(stream) }) || SdlRaw.get_audio_stream_device(stream.raw) == 0 {
+            fail .WriteFailed
+        }
         if samples.len() == 0 { return }
         if samples.len() > std.i32.MAX.to_u64() / BYTES_PER_SAMPLE { fail .WriteFailed }
         let src = SdlAudioSpec { format: 0, channels: 0, freq: 0 }
@@ -42,6 +71,9 @@ pub layer SdlAudio: myaku_audio.AudioSink needs { Native } {
     fn queued_bytes(
         stream: myaku_audio.StreamHandle
     ) -> u32 fails { myaku_audio.AudioError } {
+        if !handles.with({ mut state => state.live.contains(stream) }) || SdlRaw.get_audio_stream_device(stream.raw) == 0 {
+            fail .DeviceControlFailed
+        }
         let queued = SdlRaw.get_audio_stream_queued(stream.raw)
         if queued < 0 { fail .DeviceControlFailed }
         queued.to_u32()
@@ -50,6 +82,7 @@ pub layer SdlAudio: myaku_audio.AudioSink needs { Native } {
     fn device_buffer_frames(
         stream: myaku_audio.StreamHandle
     ) -> u32 fails { myaku_audio.AudioError } {
+        if !handles.with({ mut state => state.live.contains(stream) }) { fail .DeviceControlFailed }
         let devid = SdlRaw.get_audio_stream_device(stream.raw)
         if devid == 0 { fail .DeviceControlFailed }
         let dev_spec = SdlAudioSpec { format: 0, channels: 0, freq: 0 }
@@ -67,22 +100,68 @@ pub layer SdlAudio: myaku_audio.AudioSink needs { Native } {
     }
 
     fn resume(stream: myaku_audio.StreamHandle) fails { myaku_audio.AudioError } {
+        if !handles.with({ mut state => state.live.contains(stream) }) { fail .DeviceControlFailed }
         if !SdlRaw.resume_audio_stream(stream.raw) { fail .DeviceControlFailed }
     }
 
     fn pause(stream: myaku_audio.StreamHandle) fails { myaku_audio.AudioError } {
+        if !handles.with({ mut state => state.live.contains(stream) }) { fail .DeviceControlFailed }
         if !SdlRaw.pause_audio_stream(stream.raw) { fail .DeviceControlFailed }
     }
 
     fn clear(stream: myaku_audio.StreamHandle) fails { myaku_audio.AudioError } {
+        if !handles.with({ mut state => state.live.contains(stream) }) { fail .DeviceControlFailed }
         if !SdlRaw.clear_audio_stream(stream.raw) { fail .DeviceControlFailed }
     }
 
     fn flush(stream: myaku_audio.StreamHandle) fails { myaku_audio.AudioError } {
+        if !handles.with({ mut state => state.live.contains(stream) }) { fail .DeviceControlFailed }
         if !SdlRaw.flush_audio_stream(stream.raw) { fail .DeviceControlFailed }
     }
 
     fn close(stream: myaku_audio.StreamHandle) {
-        SdlRaw.destroy_audio_stream(stream.raw)
+        let live = handles.with { mut state =>
+            for i in 0..state.live.len() {
+                if state.live[i] == stream {
+                    let _ = state.live.try_remove(i)
+                    return true
+                }
+            }
+            false
+        }
+        if live { SdlRaw.destroy_audio_stream(stream.raw) }
     }
+}
+
+priv fn playback_queue(stream: myaku_audio.StreamHandle) -> Result<u32, myaku_audio.AudioError> needs { PlaybackNative } {
+    if stream.raw == 0 || stream.generation == 0 || PlaybackRaw.device(stream.raw) == 0 {
+        return .Err(.DeviceControlFailed)
+    }
+    let depth = PlaybackRaw.queued(stream.raw)
+    if depth < 0 { return .Err(.DeviceControlFailed) }
+    .Ok(depth.to_u32())
+}
+
+priv fn playback_push(stream: myaku_audio.StreamHandle, samples: [f32]) -> Result<(), myaku_audio.AudioError> needs { PlaybackNative } {
+    if samples.len() != myaku_audio.BLOCK_SAMPLES || !PlaybackRaw.put(stream.raw, samples, myaku_audio.BLOCK_BYTES.to_i32()) {
+        return .Err(.WriteFailed)
+    }
+    .Ok(())
+}
+
+priv fn playback_main(move input: (myaku_audio.AudioWorker, ())) -> myaku_audio.AudioEngine
+    needs { PlaybackNative, std.sys.Clock } {
+    let (worker, _) = move input
+    worker.run(playback_queue, playback_push)
+}
+
+/// Use inside the same Native + SdlAudio scope as producer.stop(). The
+/// worker borrows the stream exclusively from launch through join.
+pub fn start_audio_producer(
+    move engine: myaku_audio.AudioEngine, mode: myaku_audio.AudioStartMode,
+    move bank: Option<myaku_audio.AudioBankRuntime> = .None,
+) -> myaku_audio.AudioProducer
+    needs { myaku_audio.AudioSink, PlaybackNative, std.sys.Clock, std.sys.Threads }
+    fails { myaku_audio.AudioError } {
+    myaku_audio.AudioProducer.start(move engine, mode, move bank, (), playback_main, { move _ => () })?
 }

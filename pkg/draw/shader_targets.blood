@@ -396,13 +396,140 @@ pub fn resolve_shader_target_index(index: ShaderTargetIndex, backend: BackendSha
     m
 }
 
+// glslang -e retains vs_main/fs_main. Check the actual OpEntryPoint and
+// vertex storage slot before SDL sees any package bytes. Decorations need
+// not be ordered. Full module validation remains an offline cook step.
+priv fn valid_spirv(bytes: [u8], vertex: bool, entry: str, storage: u32) -> bool {
+    if bytes.len() < 20 || bytes.len() % 4 != 0 || std.bytes.load_u32_le(bytes, 0) != 0x07230203 {
+        return false
+    }
+    let found = false
+    let storage_id: u32 = 0
+    let bindings: Map<u32, u32> = Map.new()
+    let at: u64 = 20
+    while at < bytes.len() {
+        let header = std.bytes.load_u32_le(bytes, at)
+        let end = at + (header >> 16).to_u64() * 4
+        if end <= at || end > bytes.len() { return false }
+        let op = header & 0xffff
+        if op == 15 {
+            if found || end <= at + 12 + entry.len() { return false }
+            let model = std.bytes.load_u32_le(bytes, at + 4)
+            if model != (if vertex { 0 } else { 4 }) || bytes[at + 12 + entry.len()] != 0 { return false }
+            for i in 0..entry.len() {
+                if bytes[at + 12 + i] != entry.byte(i) { return false }
+            }
+            found = true
+        }
+        if vertex && op == 71 && end == at + 16 {
+            let id = std.bytes.load_u32_le(bytes, at + 4)
+            let decoration = std.bytes.load_u32_le(bytes, at + 8)
+            let slot = std.bytes.load_u32_le(bytes, at + 12)
+            if decoration == 33 { bindings.insert(id, slot) }
+            if decoration == 34 && slot == 0 {
+                if storage_id != 0 || id == 0 { return false }
+                storage_id = id
+            }
+        }
+        at = end
+    }
+    if storage == 0 { return found && storage_id == 0 }
+    found && storage == 1 && storage_id != 0 && bindings.lookup(storage_id) == .Some(0)
+}
+
+// The pinned DXC emits PSV runtime info v3 or later. Its resource table
+// describes individual registers, followed by a string table containing
+// the entry point. Match the unshifted register spaces in cook_dxil.ps1.
+priv fn valid_dxil_bindings(psv: [u8], entry: ShaderEntry, vertex: bool) -> bool {
+    if psv.len() < 60 { return false }
+    let size = std.bytes.load_u32_le(psv, 0).to_u64()
+    if size < 52 || size + 8 > psv.len() || psv[28] != (if vertex { 1 } else { 0 }) { return false }
+    let name = std.bytes.load_u32_le(psv, 52).to_u64()
+    let count = std.bytes.load_u32_le(psv, size + 4)
+    if count != entry.num_uniform_buffers + entry.num_samplers * 2 + entry.num_storage_buffers { return false }
+    let at = size + 8
+    if count != 0 {
+        if at + 4 > psv.len() { return false }
+        let stride = std.bytes.load_u32_le(psv, at).to_u64()
+        at += 4
+        if stride != 24 || at + count.to_u64() * stride > psv.len() { return false }
+        let space: u32 = if vertex { 0 } else { 2 }
+        let seen: Set<u64> = Set.new()
+        for _ in 0..count {
+            let kind = std.bytes.load_u32_le(psv, at)
+            let bank = std.bytes.load_u32_le(psv, at + 4)
+            let slot = std.bytes.load_u32_le(psv, at + 8)
+            if slot != std.bytes.load_u32_le(psv, at + 12) || !seen.insert((kind.to_u64() << 32) | slot.to_u64()) {
+                return false
+            }
+            let valid = match kind {
+                1 | 3 => bank == space && slot < entry.num_samplers
+                2 => bank == space + 1 && slot < entry.num_uniform_buffers
+                5 => bank == space && slot >= entry.num_samplers && slot < entry.num_samplers + entry.num_storage_buffers
+                _ => false
+            }
+            if !valid { return false }
+            at += stride
+        }
+    }
+    if at + 4 > psv.len() { return false }
+    let strings = std.bytes.load_u32_le(psv, at).to_u64()
+    at += 4
+    if strings % 4 != 0 || at + strings > psv.len() || name + entry.entrypoint.len() >= strings { return false }
+    for i in 0..entry.entrypoint.len() {
+        if psv[at + name + i] != entry.entrypoint.byte(i) { return false }
+    }
+    psv[at + name + entry.entrypoint.len()] == 0
+}
+
+// Require the program part, not just the shared DXBC container signature.
+// dxv validates the bitcode itself offline.
+priv fn valid_dxil(bytes: [u8], entry: ShaderEntry) -> bool {
+    if bytes.len() < 32 || bytes.len() % 4 != 0 || bytes[0..4] != [68, 88, 66, 67]
+        || std.bytes.load_u32_le(bytes, 20) != 1 || std.bytes.load_u32_le(bytes, 24).to_u64() != bytes.len() {
+        return false
+    }
+    let vertex = entry.stage == "vertex"
+    let count = std.bytes.load_u32_le(bytes, 28).to_u64()
+    let next = 32 + count * 4
+    if next > bytes.len() { return false }
+    let program = false
+    let bindings = false
+    for i in 0..count {
+        let part = std.bytes.load_u32_le(bytes, 32 + i * 4).to_u64()
+        if part != next || part + 8 > bytes.len() { return false }
+        let size = std.bytes.load_u32_le(bytes, part + 4).to_u64()
+        let at = part + 8
+        next = at + size
+        if size % 4 != 0 || next > bytes.len() { return false }
+        match std.bytes.load_u32_le(bytes, part) {
+            0x4c495844 => { // DXIL, shader model 6.0
+                if program || size < 28 || std.bytes.load_u32_le(bytes, at) != (if vertex { 0x10060 } else { 0x60 })
+                    || std.bytes.load_u32_le(bytes, at + 4).to_u64() * 4 != size
+                    || std.bytes.load_u32_le(bytes, at + 8) != 0x4c495844 { return false }
+                let offset = std.bytes.load_u32_le(bytes, at + 16).to_u64()
+                let length = std.bytes.load_u32_le(bytes, at + 20).to_u64()
+                if offset < 16 || length < 4 || 8 + offset + length != size
+                    || std.bytes.load_u32_le(bytes, at + 8 + offset) != 0xdec04342 { return false }
+                program = true
+            }
+            0x30565350 => { // PSV0
+                if bindings || !valid_dxil_bindings(bytes[at..next], entry, vertex) { return false }
+                bindings = true
+            }
+            _ => {}
+        }
+    }
+    next == bytes.len() && program && bindings
+}
+
 // This checks the envelope produced by the offline cook. Full compilation and
 // reflection are cook responsibilities and never run in the player.
 priv fn valid_shader_format(target: ShaderTargetFormat, entry: ShaderEntry, bytes: [u8]) -> bool {
     if bytes.len() < 4 { return false }
     match target {
-        .Spirv => std.bytes.load_u32_le(bytes, 0) == 0x07230203
-        .Dxil => bytes[0..4] == [68, 88, 66, 67]
+        .Spirv => valid_spirv(bytes, entry.stage == "vertex", entry.entrypoint, entry.num_storage_buffers)
+        .Dxil => valid_dxil(bytes, entry)
         .Msl => {
             let source = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return false }
             (source.starts_with("#include") || source.starts_with("#pragma"))
@@ -433,7 +560,8 @@ pub fn validate_shader_blobs_strict(m: ResolvedShaderManifest, move files: Map<s
         let .Some(entry) = m.entry(id) else { fail .MissingRequiredStage }
         let .Some(bytes) = files.remove(entry.cooked) else { fail .MissingRequiredStage }
         if !valid_shader_format(m.target, entry, bytes) { fail .InvalidBlobFormat }
-        if (entry.fnv1a.is_empty() && entry.sha256.is_empty())
+        if (m.target == .Dxil && (entry.fnv1a.is_empty() || entry.sha256.is_empty()))
+            || (entry.fnv1a.is_empty() && entry.sha256.is_empty())
             || (!entry.fnv1a.is_empty() && entry.fnv1a != fnv1a_hex(bytes))
             || (!entry.sha256.is_empty() && entry.sha256 != std.enc.hex_32(std.crypto.sha256(bytes))) {
             fail .DigestMismatch
@@ -504,6 +632,11 @@ priv fn cooked_target(manifest: ShaderManifest) -> ShaderTargetFormat fails { Sh
         if row.id.is_empty() || row.group.is_empty() || row.fnv1a.is_empty() || row.sha256.is_empty() {
             fail .ContractMismatch
         }
+        if target == .Spirv || target == .Dxil {
+            let suffix = if target == .Dxil { "dxil" } else { "spv" }
+            let ext = if row.stage == "vertex" { "vert" } else { "frag" }
+            if row.cooked != "shaders/cooked/${row.name}.$ext.$suffix" { fail .ContractMismatch }
+        }
         if !row.cooked.starts_with("shaders/cooked/") || row.cooked.contains("..") || row.cooked.contains("\\")
             || row.cooked.contains("\0") { fail .ContractMismatch }
     }
@@ -569,3 +702,26 @@ pub fn require_shader_target(dev: DeviceHandle, target: ShaderTargetFormat) need
     let backend = Gpu.capabilities(dev).shader_capabilities()
     if intersect_shader_targets(target.mask(), backend.supported_targets) is .Err(_) { fail .ShaderCreationFailed }
 }
+
+// Keep development paths out of the player binary. Tests derive these
+// asset IDs from the main and Studio stage registries.
+pub const DEV_DXIL_ASSET_IDS: [u64; 18] = [
+    0x7058f700d3f2d506
+    0x58a596fc0c7a2109
+    0xb470f32cb9a6af6c
+    0x884085214c48b275
+    0xe787af9ead7a1880
+    0xd38d109627c2614e
+    0x6a4fa46f70745397
+    0x75825a3d8abe1982
+    0xa7c0613ef7c8f3b3
+    0xd066fab8cf42e29d
+    0x30689ff69ad8443a
+    0x741cdc013408e16b
+    0xe1de9d8c221fae2d
+    0xb0ed0aff9d5197cd
+    0x0e61df39e58290e2
+    0x362910196fefb413
+    0x4896dec8b4de398c
+    0xa61658a850864970
+]

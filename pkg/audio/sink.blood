@@ -8,6 +8,7 @@ namespace myaku_audio
 @derive(Copy, Eq)
 pub struct StreamHandle {
     pub raw: u64
+    pub generation: u64 = 0
 }
 
 @derive(Copy, Eq)
@@ -33,4 +34,292 @@ pub service AudioSink {
     fn clear(stream: StreamHandle) fails { AudioError }
     fn flush(stream: StreamHandle) fails { AudioError }
     fn close(stream: StreamHandle)
+}
+
+/// Absolute timestamps use the engine's mixed-frame clock. Late commands
+/// start on the next writable sample. Equal timestamps retain submission order.
+pub const AUDIO_COMMAND_CAP: u64 = 128
+
+@derive(Copy, Eq)
+pub enum CueSource {
+    Clip { index: u64, layer: u8 = 0, bus: AudioBus = .Sfx, pitch: f32 = 1.0, priority: AudioPriority = .Foley }
+    Bank { slot: u64, distance: f32 = 0.0 }
+}
+
+@derive(Copy, Eq)
+pub struct AudioCommand {
+    pub frame: u64
+    pub key: OccurrenceKey
+    pub source: CueSource
+    pub gain: f32 = 1.0
+    pub pan: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum AudioAdmission { Accepted, Duplicate, Full, Invalid, Disconnected }
+
+@derive(Copy, Eq)
+pub struct ProducerStats {
+    pub mixed_frames: u64 = 0
+    pub pending: u64 = 0
+    pub max_pending: u64 = 0
+    pub duplicates: u64 = 0
+    pub overflow: u64 = 0
+    pub fired: u64 = 0
+    pub peak: f32 = 0.0
+    pub generation: u64 = 0
+    pub acknowledged: u64 = 0
+    pub error: Option<AudioError> = .None
+}
+
+/// Both tables must be prepared together off the audio thread. Slot and
+/// clip numbers in subsequent commands refer to this replacement.
+pub struct ProducerBank {
+    pub clips: Vec<PcmClip>
+    pub runtime: Option<AudioBankRuntime> = .None
+}
+
+/// Extract a compiled replacement from a separate, unopened staging
+/// engine. Music transport, buses and effects stay on the playing engine.
+pub fn ProducerBank.from_engine(mut staging: AudioEngine, move runtime: Option<AudioBankRuntime>) -> ProducerBank {
+    ProducerBank { clips: std.mem.take(mut staging.clips), runtime: move runtime }
+}
+
+priv fn valid_playback_clips(clips: [PcmClip]) -> bool {
+    for clip in clips {
+        if clip.channels != STEREO_CHANNELS || clip.sample_rate != DEFAULT_SAMPLE_RATE || clip.samples.len() % 2 != 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv struct ProducerQueue {
+    pending: Vec<AudioCommand> = Vec.with_capacity(AUDIO_COMMAND_CAP)
+    seen: IssuedCues = IssuedCues {}
+    stats: ProducerStats = ProducerStats {}
+    clip_count: u64
+    slot_count: u64
+    replacement: Option<ProducerBank> = .None
+    retired: Option<ProducerBank> = .None
+    stop: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn submit_command(mut q: ProducerQueue, cmd: AudioCommand) -> AudioAdmission {
+    if q.stop || q.stats.error.is_some() { return .Disconnected }
+    if !cmd.gain.is_finite() || cmd.gain <= 0.0 || !cmd.pan.is_finite() { return .Invalid }
+    let layer_index = match cmd.source {
+        .Clip { index, layer, pitch, .. } => {
+            if index >= q.clip_count || !pitch.is_finite() || pitch <= 0.0 { return .Invalid }
+            layer
+        }
+        .Bank { slot, distance } => {
+            if slot >= q.slot_count || !distance.is_finite() || distance < 0.0 { return .Invalid }
+            0u8
+        }
+    }
+    if q.pending.len() == AUDIO_COMMAND_CAP {
+        q.stats.overflow += 1
+        return .Full
+    }
+    if !admit_issued(mut q.seen, cmd.key, layer_index) {
+        q.stats.duplicates += 1
+        return .Duplicate
+    }
+    // Latest first, so the worker only pops the due suffix.
+    let i = q.pending.len()
+    q.pending.push(cmd)
+    while i > 0 && q.pending[i - 1].frame <= cmd.frame {
+        q.pending[i] = q.pending[i - 1]
+        i -= 1
+    }
+    q.pending[i] = cmd
+    q.stats.pending = q.pending.len()
+    q.stats.max_pending = std.num.max(q.stats.max_pending, q.stats.pending)
+    .Accepted
+}
+
+pub linear struct AudioProducer {
+    priv shared: std.sync.Shared<std.sync.Mutex<ProducerQueue>>
+    priv thread: std.sys.Thread<AudioEngine>
+}
+
+pub fn AudioProducer.submit(p: AudioProducer, cmd: AudioCommand) -> AudioAdmission {
+    p.shared.with_mutex { mut q => submit_command(mut q, cmd) }
+}
+
+pub fn AudioProducer.stats(p: AudioProducer) -> ProducerStats {
+    p.shared.with_mutex { mut q => q.stats }
+}
+
+/// A single outstanding swap is allowed. Retry when earlier commands
+/// have drained and the last retired bank has been collected.
+pub fn AudioProducer.replace_bank(p: AudioProducer, move next: ProducerBank) -> Result<u64, ProducerBank> {
+    if !valid_playback_clips(next.clips) { return .Err(move next) }
+    let count = next.clips.len()
+    let slots = if next.runtime is .Some(rt) { rt.compiled.len() } else { 0u64 }
+    let pending: Option<ProducerBank> = .Some(move next)
+    let epoch = p.shared.with_mutex { mut q =>
+        if !q.pending.is_empty() || q.stats.acknowledged != q.stats.generation
+            || q.retired.is_some() || q.stats.error.is_some() { return 0u64 }
+        q.replacement = std.mem.replace(mut pending, .None)
+        q.clip_count = count
+        q.slot_count = slots
+        q.stats.generation += 1
+        q.stats.generation
+    }
+    if pending is .Some(bank) { return .Err(move bank) }
+    .Ok(epoch)
+}
+
+/// Ownership crosses back only after the last old voice and fade tail.
+pub fn AudioProducer.collect_retired(p: AudioProducer) -> Option<ProducerBank> {
+    p.shared.with_mutex { mut q => std.mem.replace(mut q.retired, .None) }
+}
+
+pub linear struct AudioWorker {
+    priv shared: std.sync.Shared<std.sync.Mutex<ProducerQueue>>
+    priv engine: AudioEngine
+    priv bank: Option<AudioBankRuntime>
+    priv due: Vec<AudioCommand>
+}
+
+/// The entry point installs its device adapter on the dedicated thread.
+/// Blood forbids capturing the caller's stateful layer across Thread.spawn.
+pub fn AudioProducer.start<T: ?Discard + std.Portable>(
+    move engine: AudioEngine, mode: AudioStartMode, move bank: Option<AudioBankRuntime>,
+    move context: T, entry: (move (AudioWorker, T)) -> AudioEngine, release: (move T) -> (),
+) -> AudioProducer needs { AudioSink, std.sys.Threads } fails { AudioError } {
+    if engine.stream.is_some() { engine.stop() }
+    if engine.spec.sample_rate != DEFAULT_SAMPLE_RATE || engine.spec.channels != STEREO_CHANNELS
+        || engine.mix_buf.len() != BLOCK_SAMPLES || !valid_playback_clips(engine.clips) {
+        release(move context)
+        fail .OpenFailed
+    }
+    // Always leave room for a full block while the device is draining.
+    engine.target_queued_blocks = std.num.max(DEFAULT_TARGET_QUEUED_BLOCKS, engine.target_queued_blocks)
+    engine.start_with(mode) catch { err => {
+        release(move context)
+        fail err
+    } }
+    let slots = if bank is .Some(rt) { rt.compiled.len() } else { 0u64 }
+    let shared = std.sync.Shared.new_mutex(ProducerQueue {
+        clip_count: engine.clip_count(), slot_count: slots
+        stats: ProducerStats { mixed_frames: engine.clock.mixed_frames, peak: engine.peak_since_reset() }
+    })
+    let worker = AudioWorker {
+        shared: shared.share(), engine: move engine, bank: move bank
+        due: Vec.with_capacity(AUDIO_COMMAND_CAP)
+    }
+    match std.sys.Thread.spawn((move worker, move context), std.sys.Thread.Options { name: .Some("myaku-audio") }, entry) {
+        .Ok(thread) => AudioProducer { shared: move shared, thread: move thread }
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move err
+            let (job, data) = move arg
+            let AudioWorker { shared: handle, engine: eng, .. } = move job
+            release(move data)
+            handle.release_mutex()
+            shared.release_mutex()
+            eng.stop()
+            fail .OpenFailed
+        }
+    }
+}
+
+/// Never hold the queue lock during join, device calls or destruction.
+pub fn AudioProducer.stop(move p: AudioProducer) -> ProducerStats needs { AudioSink } {
+    let AudioProducer { shared, thread } = move p
+    shared.with_mutex { mut q => q.stop = true }
+    let eng = std.sys.Thread.join(move thread)
+    eng.stop()
+    let stats = shared.with_mutex { mut q => q.stats }
+    shared.release_mutex()
+    if stats.error.is_none() { stats.error = eng.last_stop_error }
+    stats.acknowledged = stats.generation
+    stats
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drain_due(mut q: ProducerQueue, mut due: Vec<AudioCommand>, end: u64) {
+    due.clear()
+    while !q.pending.is_empty() && q.pending[q.pending.len() - 1].frame < end {
+        let .Ok(cmd) = (try q.pending.pop()) else { break }
+        due.push(cmd)
+    }
+    q.stats.pending = q.pending.len()
+}
+
+priv fn feed_blocks(
+    mut job: AudioWorker, stream: StreamHandle,
+    queued: (StreamHandle) -> Result<u32, AudioError>,
+    push: (StreamHandle, [f32]) -> Result<(), AudioError>,
+) needs { std.sys.Clock } fails { AudioError } {
+    let target = job.engine.target_queued_bytes()
+    let previous: Option<ProducerBank> = .None
+    // Some disconnected streams keep reporting the last valid queue depth.
+    // A resumed 48 kHz stream should consume one block every 5.33 ms.
+    let last_progress = std.sys.Clock.now()
+    loop {
+        for _ in 0..MAX_PUMP_BLOCKS_PER_CALL {
+            if job.shared.with_mutex({ mut q => q.stop }) { return }
+            let depth = queued(stream)?
+            if depth > target - BLOCK_BYTES {
+                if std.sys.Clock.now() - last_progress > 500_000_000 { fail .DeviceControlFailed }
+                break
+            }
+            let end = job.engine.clock.mixed_frames + BLOCK_FRAMES.to_u64()
+            let swap = job.shared.with_mutex { mut q =>
+                drain_due(mut q, mut job.due, end)
+                std.mem.replace(mut q.replacement, .None)
+            }
+            if swap is .Some(next) {
+                mark_retiring(mut job.engine.voices)
+                mark_retiring(mut job.engine.fade_tails)
+                job.engine.retiring_clips = std.mem.replace(mut job.engine.clips, move next.clips)
+                previous = .Some(ProducerBank {
+                    clips: [], runtime: std.mem.replace(mut job.bank, move next.runtime)
+                })
+            }
+            let fired = mix_commands(mut job.engine, mut job.bank, job.due)
+            push(stream, job.engine.mix_buf)?
+            last_progress = std.sys.Clock.now()
+            job.engine.total_frames_pushed += BLOCK_FRAMES.to_u64()
+            job.engine.clock.sync_sink(depth + BLOCK_BYTES, job.engine.clock.device_buffer_frames.to_u32())
+            let released = previous.is_some() && !holds_retiring(job.engine.voices) && !holds_retiring(job.engine.fade_tails)
+            job.shared.with_mutex { mut q =>
+                q.stats.mixed_frames = end
+                q.stats.fired += fired
+                q.stats.peak = job.engine.peak_since_reset()
+                if released && std.mem.replace(mut previous, .None) is .Some(old) {
+                    old.clips = std.mem.take(mut job.engine.retiring_clips)
+                    q.retired = .Some(move old)
+                    q.stats.acknowledged = q.stats.generation
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// The worker has exclusive use of the open stream until it returns.
+/// Device failure ends the loop immediately. Only the joining owner closes.
+pub fn AudioWorker.run(
+    move job: AudioWorker,
+    queued: (StreamHandle) -> Result<u32, AudioError>,
+    push: (StreamHandle, [f32]) -> Result<(), AudioError>,
+) -> AudioEngine needs { std.sys.Clock } {
+    if job.engine.stream is .Some(stream) {
+        feed_blocks(mut job, stream, queued, push) catch { err => {
+            job.shared.with_mutex { mut q => q.stats.error = .Some(err) }
+        } }
+    }
+    let AudioWorker { shared, engine, .. } = move job
+    shared.release_mutex()
+    move engine
+}
+
+pub fn AudioWorker.run_with_sink(move job: AudioWorker) -> AudioEngine needs { AudioSink, std.sys.Clock } {
+    job.run({ stream => try AudioSink.queued_bytes(stream) },
+        { stream, samples => try AudioSink.push_f32(stream, samples) })
 }

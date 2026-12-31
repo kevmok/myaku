@@ -5,27 +5,70 @@ namespace platform.durable
 @derive(Copy, Eq, Show)
 pub enum Error {
     Unsupported
+    InvalidPath
     SyncFailed { code: i32 }
+    ReplaceFailed { code: i32 }
 }
 
 pub fn supported() -> bool {
-    std.os.macos() || std.os.linux()
+    std.os.macos() || std.os.linux() || std.os.windows()
 }
 
 pub service Barrier {
     fn sync(fd: std.os.Fd, directory: bool) fails { Error }
+    /// Replace a sibling stage without a cross-volume copy fallback.
+    fn replace(src: str, dst: str) fails { Error, std.sys.IoError }
+    fn directory(path: str, after_replace: bool) fails { Error, std.sys.IoError }
 }
 
-// Expose just these two operations to the layer. Requiring std.os.Libc
-// here would also require every consumer to grant all libc access.
+// Guard the declarations and branch directly on target() so Blood prunes
+// calls before resolving foreign symbols, even in unoptimized builds.
+@target(os: "macos", os: "linux")
 priv extern service Posix {
     fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
     fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
 }
 
-pub layer Native: Barrier needs { std.sys.Fs, Posix } {
-    fn sync(fd: std.os.Fd, directory: bool) fails { Error } {
-        if !supported() || std.sys.Fs.native_fd(fd).is_none() { fail .Unsupported }
+@target(os: "windows")
+priv extern service Win32 {
+    fn flush(handle: u64) -> i32 = "FlushFileBuffers"
+    fn move_file(@ptr src: [u16], @ptr dst: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn last_error() -> u32 = "GetLastError"
+    fn open_dir(
+        @ptr path: [u16]
+        access: u32
+        share: u32
+        security: Option<std.ffi.Ptr<u8>>
+        disposition: u32
+        flags: u32
+        template: u64
+    ) -> u64 = "CreateFileW"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+}
+
+priv const MOVEFILE_REPLACE_EXISTING: u32 = 1
+priv const MOVEFILE_WRITE_THROUGH: u32 = 8
+priv const ERROR_ACCESS_DENIED: i32 = 5
+
+priv fn wide_path(path: str) -> Vec<u16> fails { Error } {
+    if path.is_empty() || path.contains("\0") { fail .InvalidPath }
+    std.sys.to_win32_wide_path(path)
+}
+
+// Keep the allocations alive until GetLastError has read the thread's
+// error code. Blood otherwise frees buffers immediately after their last use.
+priv fn keep_wide(_path: [u16]) {}
+
+priv fn flush(fd: std.os.Fd, directory: bool) needs { std.sys.Fs, Posix, Win32 } fails { Error } {
+    if std.sys.Fs.native_fd(fd).is_none() { fail .Unsupported }
+    if std.os.target() is .Windows {
+        let result: Option<Result<(), Error>> = std.os.with_win32_handle(fd.borrow(), { handle =>
+            if Win32.flush(handle) == 0 { .Err(.SyncFailed { code: Win32.last_error().cast_signed() }) }
+            else { .Ok(()) }
+        })
+        let .Some(status) = result else { fail .Unsupported }
+        if status is .Err(e) { fail e }
+    } else if std.os.target() is .MacOs | .Linux {
         let raw = fd.borrow().raw_fd()
         loop {
             let result: Result<(), std.os.Errno> = try {
@@ -40,14 +83,67 @@ pub layer Native: Barrier needs { std.sys.Fs, Posix } {
                 .Err(e) => if e.code != std.os.EINTR { fail .SyncFailed { code: e.code } }
             }
         }
+    } else { fail .Unsupported }
+}
+
+pub layer Native: Barrier needs { std.sys.Fs, Posix, Win32 } {
+    fn sync(fd: std.os.Fd, directory: bool) fails { Error } {
+        flush(fd, directory)?
+    }
+
+    fn replace(src: str, dst: str) fails { Error, std.sys.IoError } {
+        if std.os.target() is .Windows {
+            let from_w = wide_path(src)?
+            let to_w = wide_path(dst)?
+            defer keep_wide(from_w)
+            defer keep_wide(to_w)
+            if Win32.move_file(from_w, to_w, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0 {
+                fail .ReplaceFailed { code: Win32.last_error().cast_signed() }
+            }
+        } else if std.os.target() is .MacOs | .Linux {
+            std.sys.Fs.rename(src, dst)?
+        } else { fail .Unsupported }
+    }
+
+    fn directory(path: str, after_replace: bool) fails { Error, std.sys.IoError } {
+        if std.os.target() is .Windows {
+            let wide = wide_path(path)?
+            defer keep_wide(wide)
+            if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind != .Dir {
+                fail std.sys.io(.NotDir, path)
+            }
+            // GENERIC_WRITE, share read/write/delete, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS.
+            let handle = Win32.open_dir(wide, 0x40000000, 7, .None, 3, 0x02000000, 0)
+            if handle == std.os.WIN_INVALID_HANDLE {
+                let code = Win32.last_error().cast_signed()
+                if after_replace && code == ERROR_ACCESS_DENIED { return }
+                fail .SyncFailed { code }
+            }
+            let ok = Win32.flush(handle)
+            let code = if ok == 0 { Win32.last_error().cast_signed() } else { 0 }
+            if Win32.close(handle) == 0 { fail .SyncFailed { code: Win32.last_error().cast_signed() } }
+            if ok == 0 && !(after_replace && code == ERROR_ACCESS_DENIED) { fail .SyncFailed { code } }
+        } else {
+            let dir = std.sys.Fs.open(path, .ReadNonBlock)?
+            defer std.sys.Fs.close(move dir)?
+            if std.sys.Fs.stat_fd(dir)?.kind != .Dir { fail std.sys.io(.NotDir, path) }
+            flush(dir, true)?
+        }
     }
 }
 
-pub bundle Host = { Posix, Native }
+pub bundle Host = { Posix, Win32, Native }
 
-pub fn sync_directory(path: str) needs { std.sys.Fs, Barrier } fails { Error, std.sys.IoError } {
-    let dir = std.sys.Fs.open(path, .ReadNonBlock)?
-    defer std.sys.Fs.close(move dir)?
-    if std.sys.Fs.stat_fd(dir)?.kind != .Dir { fail std.sys.io(.NotDir, path) }
-    Barrier.sync(dir, true)?
+/// Standalone directory sync has no write-through operation to fall back on.
+pub fn sync_directory(path: str) needs { Barrier } fails { Error, std.sys.IoError } {
+    Barrier.directory(path, false)?
+}
+
+/// Only call after Barrier.replace succeeds. NTFS can deny directory flush
+/// to ordinary users. In that case the Windows metadata barrier is the
+/// write-through move itself. This is not a volume flush or proof of power
+/// loss survival on a particular filesystem, controller or write cache.
+pub fn sync_parent(path: str) needs { Barrier } fails { Error, std.sys.IoError } {
+    let dir = std.path.parent(path) ?? "."
+    Barrier.directory(if dir.is_empty() { "." } else { dir }, true)?
 }

@@ -1,17 +1,17 @@
 #!/bin/sh
 # Myaku (脈) installer for macOS Apple Silicon.
 # Usage:
-#   curl -fsSL https://github.com/kevmok/myaku/releases/download/v0.3.4/install.sh | sh
+#   curl -fsSL https://github.com/kevmok/myaku/releases/download/v0.3.5/install.sh | sh
 #
 # Environment overrides:
 #   MYAKU_HOME        Install directory (default: $HOME/.myaku)
-#   MYAKU_VERSION     Release tag to install, e.g. v0.3.4 (default: v0.3.4)
+#   MYAKU_VERSION     Release tag to install, e.g. v0.3.5 (default: v0.3.5)
 #   MYAKU_ARCHIVE_DIR Local directory holding release tarballs + SHA256SUMS.txt (for offline tests)
 #   MYAKU_NO_PATH     Set to 1 to skip global symlinks and shell rc edits
 set -eu
 
 REPO="kevmok/myaku"
-VERSION="${MYAKU_VERSION:-v0.3.4}"
+VERSION="${MYAKU_VERSION:-v0.3.5}"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'myaku install: %s\n' "$*" >&2; exit 1; }

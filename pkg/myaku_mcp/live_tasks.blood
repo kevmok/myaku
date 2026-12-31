@@ -1,0 +1,193 @@
+namespace myaku_mcp
+
+// Blood 0.0.28 implements SEP-2663. A modern execute with the extension
+// capability can return a task on an initialized HTTP session. Stateless
+// callers have no private owner and always get the synchronous result.
+// tasks/get includes the result. There is no tasks/result or tasks/list.
+priv const TASK_TTL_MS: u64 = 900_000
+priv const MAX_LIVE_TASKS: u64 = 64
+priv const MAX_ACTIVE_PER_OWNER: u64 = MAX_LIVE_TASKS / 4
+
+// One bounded table under the grant lock. A separate mcp.tasks.Store would
+// need a second index for ownership and live IDs, including during eviction.
+priv struct LiveTask {
+    owner: str
+    live_id: u64
+    deadline_ns: u64
+    expires_ns: u64
+    snapshot: mcp.tasks.DetailedTask
+}
+
+priv fn task_timestamp() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+}
+
+priv fn forget_tasks(mut q: LiveQueue, owner: str) {
+    let i = q.tasks.len()
+    while i > 0 {
+        i -= 1
+        if q.tasks[i].owner == owner { let _ = q.tasks.try_remove(i) }
+    }
+}
+
+// The retention TTL never extends the bridge's admission or worker deadline.
+// Sweep from the tick as well as HTTP so a disconnected caller cannot leave
+// an expired write queued for publication.
+priv fn expire_tasks(mut q: LiveQueue, now: u64) needs { std.sys.Clock } {
+    let i = q.tasks.len()
+    while i > 0 {
+        i -= 1
+        let id = q.tasks[i].live_id
+        if q.tasks[i].expires_ns <= now {
+            let _ = cancel_live(mut q, id)
+            let _ = q.tasks.try_remove(i)
+        } else if q.tasks[i].deadline_ns <= now && !q.tasks[i].snapshot.status().is_terminal() && cancel_live(mut q, id) {
+            transition_task(mut q, id, .Failed(jsonrpc.RpcError.internal_error("Live task timed out")))
+        }
+    }
+}
+
+priv fn transition_task(mut q: LiveQueue, id: u64, move state: mcp.tasks.Task.State) needs { std.sys.Clock } {
+    for entry in mut q.tasks {
+        if entry.live_id != id { continue }
+        if !entry.snapshot.status().can_transition(state.status()) { return }
+        entry.snapshot.state = move state
+        entry.snapshot.last_updated_at = task_timestamp()
+        return
+    }
+}
+
+priv fn start_live_task(bridge: LiveMcpBridge, key: str, mut session: mcp.Session, call: mcp.Tool.Call)
+    needs { std.sys.Random, std.sys.Clock } {
+    let token = generate_bearer_token()
+    if token.is_empty() || key.is_empty() || key == STATELESS_HTTP_OWNER {
+        let _ = session.reply_error(call.id, jsonrpc.RpcError.internal_error("Task unavailable"))
+        return
+    }
+    let stamp = task_timestamp()
+    let snapshot = mcp.tasks.DetailedTask {
+        task_id: token, state: .Working, created_at: stamp.clone(), last_updated_at: stamp
+        ttl_ms: .Some(TASK_TTL_MS), poll_interval_ms: .Some(250)
+    }
+    let (body, kind) = mcp.tasks.encode_task_created(snapshot.to_task()) catch {
+        mcp.tasks.Error { .. } => {
+            let _ = session.reply_error(call.id, jsonrpc.RpcError.internal_error("Cannot encode task"))
+            return
+        }
+    }
+    let rpc = rpc_key(session.request_id(call.id) ?? .Null)
+    let queued = bridge.queue.with_mutex { mut q =>
+        let now = std.sys.Clock.now()
+        expire_tasks(mut q, now)
+        let active: u64 = 0
+        let victim = q.tasks.len()
+        for i in 0..q.tasks.len() {
+            let entry = q.tasks[i]
+            if constant_time_eq(entry.snapshot.task_id, snapshot.task_id) { return false }
+            if !entry.snapshot.status().is_terminal() {
+                if entry.owner == key { active += 1 }
+                continue
+            }
+            // Monotonic live IDs also order tasks created at the same clock tick.
+            if victim == q.tasks.len() || (entry.owner == key && q.tasks[victim].owner != key)
+                || ((entry.owner == key) == (q.tasks[victim].owner == key) && entry.live_id < q.tasks[victim].live_id) {
+                victim = i
+            }
+        }
+        let full = q.tasks.len() >= MAX_LIVE_TASKS
+        if active >= MAX_ACTIVE_PER_OWNER || (full && victim == q.tasks.len()) { return false }
+        let .Ok(id) = try reserve_request(mut q, key, rpc) else { return false }
+        if full { let _ = q.tasks.try_remove(victim) }
+        q.tasks.push(LiveTask {
+            owner: key.clone(), live_id: id, snapshot: snapshot.clone()
+            deadline_ns: std.u64.saturating_add(now, bridge.timeout_ns)
+            expires_ns: std.u64.saturating_add(now, TASK_TTL_MS * 1_000_000)
+        })
+        // The pending call in this private copy lets Blood encode the exact
+        // tool result later, including artifacts, isError and server metadata.
+        q.pending.push_linear(PendingOp {
+            id, received_ns: now, reply: .Task { encoder: session.clone(), call: call.id }
+            op: .CallTool { name: call.name.clone(), arguments_raw: call.arguments_raw.clone() }
+        })
+        true
+    }
+    if !queued {
+        let _ = session.reply_error(call.id, jsonrpc.RpcError.internal_error("Live task queue unavailable"))
+        return
+    }
+    let _ = session.reply_raw(call.id, move body, kind)
+}
+
+priv fn task_outcome(move encoder: mcp.Session, call: mcp.CallId, move outcome: LiveOutcome) -> mcp.tasks.Task.State {
+    respond(mut encoder, call, move outcome)
+    for frame in encoder.take_outbound() {
+        if frame.kind != .Reply(call) { continue }
+        let .Ok(response) = try jsonrpc.parse_response_bytes(frame.bytes.view_of()) else { break }
+        match move response.outcome {
+            .Error(error) => return .Failed(move error)
+            .Result(raw) => {
+                let .Ok(result) = try mcp.JsonObject.parse(raw) else { break }
+                return .Completed(move result)
+            }
+        }
+    }
+    .Failed(jsonrpc.RpcError.internal_error("Cannot encode task result"))
+}
+
+priv fn complete_reply(bridge: LiveMcpBridge, move item: PendingOp, move outcome: LiveOutcome) needs { std.sys.Clock } {
+    let PendingOp { id, reply, .. } = move item
+    match move reply {
+        .Waiting(sink) => {
+            let _ = sink.try_send(move outcome)
+            sink.release()
+        }
+        .Task { encoder, call } => {
+            let state = task_outcome(move encoder, call, move outcome)
+            bridge.queue.with_mutex { mut q => transition_task(mut q, id, move state) }
+        }
+    }
+}
+
+priv fn handle_task_request(bridge: LiveMcpBridge, key: str, mut session: mcp.Session, request: mcp.RawRequest)
+    needs { std.sys.Clock } {
+    let parsed = mcp.tasks.parse_request(request) catch {
+        e => {
+            let _ = session.reply_error(request.id, move e)
+            return
+        }
+    }
+    let (token, cancel) = match parsed {
+        .Some(.Get { task_id, .. }) => (task_id, false)
+        .Some(.Cancel { task_id, .. }) => (task_id, true)
+        _ => {
+            // Live jobs do not request input.
+            let _ = session.reply_error(request.id, jsonrpc.RpcError.method_not_found())
+            return
+        }
+    }
+    let result: Result<mcp.tasks.DetailedTask, jsonrpc.RpcError> = bridge.queue.with_mutex { mut q =>
+        expire_tasks(mut q, std.sys.Clock.now())
+        for i in 0..q.tasks.len() {
+            if q.tasks[i].owner != key || !constant_time_eq(q.tasks[i].snapshot.task_id, token) { continue }
+            if cancel {
+                let id = q.tasks[i].live_id
+                if !cancel_live(mut q, id) {
+                    return .Err(jsonrpc.RpcError.invalid_params("Task no longer cancellable"))
+                }
+                transition_task(mut q, id, .Cancelled)
+            }
+            return .Ok(q.tasks[i].snapshot.clone())
+        }
+        .Err(mcp.tasks.task_not_found_error())
+    }
+    let snapshot = match move result {
+        .Ok(task) => move task
+        .Err(e) => {
+            let _ = session.reply_error(request.id, move e)
+            return
+        }
+    }
+    let reply = if cancel { try mcp.tasks.reply_ack(mut session, request.id) }
+        else { try mcp.tasks.reply_task(mut session, request.id, snapshot) }
+    if reply.is_err() { let _ = session.reply_error(request.id, jsonrpc.RpcError.internal_error("Cannot encode task status")) }
+}

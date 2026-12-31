@@ -6,7 +6,7 @@ export LC_ALL=C
 # --spirv-cross uses glslang, spirv-val and spirv-cross instead of SDL_shadercross.
 # --graphics-only preserves every pre-Slice 6 blob and cooks stages 25 onward.
 # --studio-only preserves every previous blob and cooks the viewport stages.
-# --reindex regenerates the fallback and manifest from an existing MSL cook.
+# --reindex regenerates the indexes from existing Metal and Vulkan cooks.
 case "${1:-}" in
     --graphics-only) cook=graphics ;;
     --studio-only) cook=studio ;;
@@ -382,8 +382,9 @@ pub fn embedded_vfx_overdraw_msl_shaders() -> Vec<Vec<u8>> {
 BLOOD
 
 manifests=("$tmp/manifest.json" "$tmp/studio.json")
+spirv_manifests=("$tmp/spirv_manifest.json" "$tmp/studio_spirv_manifest.json")
 separators=("" "")
-for manifest in "${manifests[@]}"; do printf '{"shaders": [\n' > "$manifest"; done
+for manifest in "${manifests[@]}" "${spirv_manifests[@]}"; do printf '{"shaders": [\n' > "$manifest"; done
 # Keep the generated compact runtime adapters stable. Disk order is immaterial.
 for bundle in shipping studio; do
     printf '{"shaders": [\n' > "$tmp/$bundle.index"
@@ -392,6 +393,7 @@ done
 # Archive entries retain asset IDs, not paths. Reject unindexed developer
 # assets without linking the Studio registry or its payloads into the player.
 printf '%s\n' shaders/cooked/studio.json > "$tmp/dev_paths"
+printf '%s\n' shaders/cooked/studio_spirv_manifest.json > "$tmp/dev_spv_paths"
 storage_count=0
 studio_count=0
 shipping_count=0
@@ -522,6 +524,30 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
         src="shaders/src/$stem.hlsl"
         dst="shaders/cooked/$stem.metal"
         file="$tmp/$stem.metal"
+        # SDL Vulkan uses HLSL register spaces directly. Never publish the
+        # binding-shifted intermediate used to generate Metal source.
+        spv_dst="shaders/cooked/$stem.spv"
+        spv=$spv_dst
+        if [[ $route != reindex ]]; then
+            spv="$tmp/$stem.spv"
+            glslang -D -V --auto-sampled-textures -e "$entry" -Ishaders/src -o "$spv" "$src"
+        fi
+        spirv-val --target-env vulkan1.0 "$spv"
+        spirv-cross "$spv" --reflect > "$tmp/reflection"
+        python3 - "$tmp/reflection" "$stem" "$entry" "$ext" "$samplers" "$uniforms" "$storage" <<'PYTHON'
+import json, sys
+path, stem, entry, mode, samplers, uniforms, storage = sys.argv[1:]
+with open(path) as stream:
+    reflection = json.load(stream)
+if [(x["name"], x["mode"]) for x in reflection["entryPoints"]] != [(entry, mode)]:
+    sys.exit(f"{stem}: unexpected Vulkan entry point")
+base = 0 if mode == "vert" else 2
+for kind, space, count in [("ubos", base + 1, uniforms), ("ssbos", base, storage),
+                           ("textures", base, samplers), ("separate_images", base, 0), ("separate_samplers", base, 0)]:
+    slots = sorted((x["set"], x["binding"]) for x in reflection.get(kind, []))
+    if slots != [(space, i) for i in range(int(count))]:
+        sys.exit(f"{stem}: unexpected Vulkan {kind} slots {slots}")
+PYTHON
         if [[ $route == shadercross ]]; then
             shadercross "$src" -s HLSL -d MSL -I shaders/src --msl-version 2.1.0 \
                 -t "$stage" -e "$entry" -o "$file"
@@ -532,9 +558,11 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
             if [[ $storage == 1 ]]; then
                 shift_args=(--shift-ssbo-binding "$uniforms") binding_args=(--msl-decoration-binding)
             fi
+            # Metal still needs separate textures and samplers.
+            metal_input="$tmp/msl-input.bin"
+            glslang -D -V ${shift_args[@]+"${shift_args[@]}"} -e "$entry" -Ishaders/src -o "$metal_input" "$src"
+            spirv-val "$metal_input"
             if (( index >= 25 )); then binding_args=(--msl-decoration-binding); fi
-            glslang -D -V ${shift_args[@]+"${shift_args[@]}"} -e "$entry" -Ishaders/src -o "$tmp/$stem.spv" "$src"
-            spirv-val "$tmp/$stem.spv"
             case "$stem" in
                 pbr3d.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 752 768 784 800 0 256 272 288 304 320 336 0 16 32 48 64 68 72 76 80 84 88 92 96 816 352 112" ;;
                 depth_cutout.frag|id_cutout.frag) layout="0 16 32 36 40 44 48" ;;
@@ -598,13 +626,12 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
             esac
             # Reflection lists field offsets first, then block sizes (0 for runtime arrays).
             # PBR reflects the scene block before the material block.
-            reflected=$(spirv-cross "$tmp/$stem.spv" --reflect |
-                awk '/"(offset|block_size)"[[:space:]]*:/ {gsub(/,/, "", $3); printf "%s%s", sep, $3; sep=" "}')
+            reflected=$(awk '/"(offset|block_size)"[[:space:]]*:/ {gsub(/,/, "", $3); printf "%s%s", sep, $3; sep=" "}' "$tmp/reflection")
             if [[ $reflected != "$layout" ]]; then
                 echo "Unexpected uniform layout in $stem (got '$reflected', expected '$layout')" >&2
                 exit 1
             fi
-            spirv-cross "$tmp/$stem.spv" --msl --msl-version 20100 \
+            spirv-cross "$metal_input" --msl --msl-version 20100 \
                 ${binding_args[@]+"${binding_args[@]}"} --output "$file"
         else
             file=$dst
@@ -627,19 +654,29 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
             grep -Eq "constant [A-Za-z0-9_]+& [A-Za-z0-9_]+ \[\[buffer\($slot\)\]\]" "$file"
         done
         if [[ $storage == 1 ]]; then grep -Eq "const device [^,]* \[\[buffer\($uniforms\)\]\]" "$file"; fi
-        if (( index >= 25 )) && [[ $metal == true && $route != reindex ]]; then
+        if [[ $metal == true && $route != reindex ]]; then
             xcrun -sdk macosx metal -c "$file" -o "$tmp/$stem.air"
         fi
         index=$((index + 1))
         storage_field=''
         if [[ $storage == 1 ]]; then storage_field='"num_storage_buffers":1,'; fi
         storage_count=$((storage_count + storage))
-        sha=$(shasum -a 256 "$file" | awk '{print $1}')
-        digest=$(fnv1a "$file")
-        row=$(printf '    {"name":"%s","stage":"%s","entrypoint":"%s","format":"msl","num_samplers":%d,"num_uniform_buffers":%d,%s"source":"%s","cooked":"%s","fnv1a":"%s","id":"%s.%s","layout_version":1,"sha256":"%s","group":"%s"}' \
-            "$name" "$stage" "$entry" "$samplers" "$uniforms" "$storage_field" "$src" "$dst" "$digest" "$name" "$stage" "$sha" "$family")
-        printf '%s%s' "${separators[group]}" "$row" >> "${manifests[group]}"
-        if [[ $bundle != shipping ]]; then printf '%s\n' "$dst" >> "$tmp/dev_paths"; fi
+        for format in spirv msl; do
+            if [[ $format == spirv ]]; then
+                blob=$spv path=$spv_dst manifest=${spirv_manifests[group]}
+            else
+                blob=$file path=$dst manifest=${manifests[group]}
+            fi
+            sha=$(shasum -a 256 "$blob" | awk '{print $1}')
+            digest=$(fnv1a "$blob")
+            row=$(printf '    {"name":"%s","stage":"%s","entrypoint":"%s","format":"%s","num_samplers":%d,"num_uniform_buffers":%d,%s"source":"%s","cooked":"%s","fnv1a":"%s","id":"%s.%s","layout_version":1,"sha256":"%s","group":"%s"}' \
+                "$name" "$stage" "$entry" "$format" "$samplers" "$uniforms" "$storage_field" "$src" "$path" "$digest" "$name" "$stage" "$sha" "$family")
+            printf '%s%s' "${separators[group]}" "$row" >> "$manifest"
+        done
+        if [[ $bundle != shipping ]]; then
+            printf '%s\n' "$dst" >> "$tmp/dev_paths"
+            printf '%s\n' "$spv_dst" >> "$tmp/dev_spv_paths"
+        fi
         if [[ -n $bundle ]]; then
             if [[ $bundle == shipping ]]; then
                 shipping_count=$((shipping_count + 1))
@@ -663,7 +700,7 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
     if [[ -n $bundle ]]; then echo '    blobs.clear()' >> "$tmp/$bundle.files"; fi
     printf '}\n' >> "$target_fb"
 done
-for manifest in "${manifests[@]}"; do printf '\n]}\n' >> "$manifest"; done
+for manifest in "${manifests[@]}" "${spirv_manifests[@]}"; do printf '\n]}\n' >> "$manifest"; done
 if (( index != 98 || studio_count != 4 || shipping_count != 81 || storage_count != 25 )); then
     echo "Unexpected stage counts: total=$index studio=$studio_count shipping=$shipping_count storage=$storage_count" >&2
     exit 1
@@ -696,7 +733,20 @@ cat "$tmp/style_indices" >> "$fallback"
 printf '\npriv const CONTACT_SHADOW_FS: u64 = %d\npriv const CONTACT_FILTER_FS: u64 = %d\n' \
     "$contact_shadow_fs" "$contact_filter_fs" >> "$fallback"
 mkdir -p shaders/cooked
-if [[ $cook != reindex ]]; then cp "$tmp"/*.metal shaders/cooked/; fi
-cp "${manifests[@]}" shaders/cooked/
-cp "$fallback" pkg/draw/embedded_msl.blood
-cp "$diag_fallback" pkg/draw_diag/embedded_diag_msl.blood
+if [[ $cook != reindex ]]; then cp "$tmp"/*.metal "$tmp"/*.spv shaders/cooked/; fi
+cp "${manifests[@]}" "${spirv_manifests[@]}" shaders/cooked/
+cmp -s "$fallback" pkg/draw/embedded_msl.blood || cp "$fallback" pkg/draw/embedded_msl.blood
+cmp -s "$diag_fallback" pkg/draw_diag/embedded_diag_msl.blood || cp "$diag_fallback" pkg/draw_diag/embedded_diag_msl.blood
+{
+    sed '/^\/\/ BEGIN cooked Vulkan exclusions/,$d' pkg/draw/shaders.blood
+    echo '// BEGIN cooked Vulkan exclusions'
+    printf 'pub const DEV_SPIRV_ASSET_IDS: [u64; %d] = [\n' "$((index - shipping_count + 1))"
+    while IFS= read -r path; do
+        printf '%s' "$path" > "$tmp/path"
+        printf '    0x%s\n' "$(fnv1a "$tmp/path")"
+    done < "$tmp/dev_spv_paths"
+    echo ']'
+    sed -n '/^\/\/ END cooked Vulkan exclusions/,$p' pkg/draw/shaders.blood
+} > "$tmp/shaders.blood"
+cmp -s "$tmp/shaders.blood" pkg/draw/shaders.blood || cp "$tmp/shaders.blood" pkg/draw/shaders.blood
+echo "Validated $index MSL and $index Vulkan stages ($shipping_count shipping, $studio_count Studio, $storage_count storage)."

@@ -60,3 +60,46 @@ payloads and supplies decompressed buffers before reading compressed views.
 
 Run `blood check`, `blood lint gltf` and `BLOOD_NO_VERDICT_CACHE=1 blood test gltf`
 from the workspace root.
+
+## Myaku skinned morph profile
+
+Use `draw.import_skinned_glb_meshes` for GLB or `draw.import_skinned_gltf_meshes`
+for JSON and resolved resources. Upload the resulting geometry with
+`upload_skinned_mesh`. Static scene and mesh imports retain bind geometry.
+If a primitive exceeds the GPU target limit, uses sparse or unsupported
+target streams, or lacks a target position stream, static imports skip
+the entire target set and report a warning. This preserves target order
+for supported primitives. Structural glTF validation still applies.
+
+- Triangle primitives use linear blend skinning with one `JOINTS_0` and
+  `WEIGHTS_0` set, at most 128 joints, and up to eight targets per primitive.
+  All primitives of a morph mesh must have the same number of targets.
+- Each target requires dense `POSITION` and may include dense `NORMAL` and
+  `TANGENT`. Each stream supplies one finite VEC3 delta per source vertex.
+  Missing optional streams contribute zero. The tangent sign stays unchanged.
+  The skinned importer rejects other target semantics and sparse target accessors.
+  The underlying glTF reader still supports sparse accessors.
+- Each emitted corner inherits its source vertex's deltas and influences.
+  Joint sorting permutes joint indices and inverse binds. The vertex shader
+  sums deltas in target order before applying the skin matrix.
+- Both `PbrSkinnedItem3D.morph` and `SkinnedItem3D.morph` default to node
+  weights, then mesh weights, then zeros. For shared geometry with distinct
+  node overrides, set `morph.node_index` to the glTF node. A missing node
+  selection with ambiguous defaults fails. Finite weights may extrapolate.
+- Allocate `myaku_motion.MorphWeights.from_clip(clip)` once. Each frame call
+  `myaku_motion.sample_morph_weights(clip, time, looping, mut sample)` and set
+  `item.morph = draw.MorphPose3D.from_sample(clip, sample, node)?`. A channel
+  replaces the whole vector, even if all its weights are zero. An absent
+  channel inherits defaults. Clear the pose when leaving a clip.
+- Use `mesh.morph_weights(pose, mode)?` to preflight a draw with typed
+  `SkinError` diagnostics. DQS with morph targets is unsupported. The GPU
+  interface reports invalid uploads and draws as `BufferCreationFailed`.
+  `draw.eval_skinned_morph_cpu(mesh, pose, joints)?` returns posed model-space
+  vertices for the corresponding joint slice.
+
+The existing vertex storage buffer holds one 64-byte matrix slot per emitted
+vertex and target, shared across instances of the same mesh in a palette
+upload, plus a 64-byte header per morph draw. The high bit of the draw's
+palette offset selects a header. All records must fit the buffer's 32-bit
+byte size. Ordinary draws keep their original palette offsets, vertex layout,
+uniform sizes and resource bindings.

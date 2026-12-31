@@ -104,18 +104,19 @@ priv fn guard_version(path: str, current: u32) needs { std.sys.Fs } fails { Erro
     let _ = read_header(fd, current) catch { e => if recoverable(e) { return } else { fail e } }
 }
 
-priv fn flush_error(e: platform.durable.Error, directory: bool) -> Error {
+priv fn barrier_error(e: platform.durable.Error, directory: bool) -> Error {
     match e {
         .Unsupported => .UnsupportedHost
+        .InvalidPath => .Io { detail: "invalid save path" }
+        .ReplaceFailed { code } => .Io { detail: "replace failed (Win32 $code)" }
         .SyncFailed { code } => .SyncFailed { directory, code }
     }
 }
 
 priv fn sync_parent(path: str) needs { Disk } fails { Error } {
-    let dir = std.path.parent(path) ?? "."
-    platform.durable.sync_directory(if dir.is_empty() { "." } else { dir }) catch {
+    platform.durable.sync_parent(path) catch {
         std.sys.IoError { kind, path: name } => fail io(std.sys.IoError { kind, path: name })
-        e => fail flush_error(e, true)
+        e => fail barrier_error(e, true)
     }
 }
 
@@ -130,7 +131,7 @@ priv enum Phase {
 }
 
 // A fresh CreateNew file cannot follow a stale symlink or truncate a link
-// to a committed inode. Only these two reserved staging names are cleaned.
+// to a committed inode. Only reserved staging names are cleaned while holding the lock.
 priv fn clear_staging(path: str) needs { std.sys.Fs } fails { Error } {
     let stat = std.sys.Fs.lstat(path) catch {
         e => if e.kind == .NotFound { return } else { fail io(e) }
@@ -142,30 +143,38 @@ priv fn clear_staging(path: str) needs { std.sys.Fs } fails { Error } {
 priv fn stage(
     path: str
     bytes: [u8]
-    reached: (Phase, str) -> () fails E
-) needs { Disk } fails { Error, E } {
+    reached: (Phase, str) -> Option<Error>
+) needs { Disk } fails { Error } {
     let fd = std.sys.Fs.open(path, .CreateNew) catch { e => fail io(e) }
     defer std.sys.Fs.close(move fd) catch { e => fail io(e) }
-    reached(.Created, path)?
+    if reached(.Created, path) is .Some(e) { fail e }
     std.sys.Fs.write_all(fd, bytes) catch { e => fail io(e) }
-    reached(.Written, path)?
-    platform.durable.Barrier.sync(fd, false) catch { e => fail flush_error(e, false) }
-    reached(.Synced, path)?
+    if reached(.Written, path) is .Some(e) { fail e }
+    platform.durable.Barrier.sync(fd, false) catch { e => fail barrier_error(e, false) }
+    if reached(.Synced, path) is .Some(e) { fail e }
 }
 
-priv fn publish(
-    path: str
-    bytes: [u8]
-    current: u32
-    reached: (Phase, str) -> () fails E
-) needs { Disk } fails { Error, E } {
+priv fn replace(src: str, dst: str) needs { Disk } fails { Error } {
+    platform.durable.Barrier.replace(src, dst) catch {
+        std.sys.IoError { kind, path } => fail io(std.sys.IoError { kind, path })
+        e => fail barrier_error(e, false)
+    }
+}
+
+priv fn publish(path: str, bytes: [u8], current: u32) needs { Disk } fails { Error } {
     let tmp = "$path.tmp"
     // A mismatched/short stage must not displace the last committed copy.
     check_stage(tmp, bytes, current)?
-    std.sys.Fs.rename(tmp, path) catch { e => fail io(e) }
-    reached(.Renamed, path)?
+    replace(tmp, path)?
+}
+
+priv fn finish_publish(
+    path: str
+    reached: (Phase, str) -> Option<Error>
+) needs { Disk } fails { Error } {
+    if reached(.Renamed, path) is .Some(e) { fail e }
     sync_parent(path)?
-    reached(.Durable, path)?
+    if reached(.Durable, path) is .Some(e) { fail e }
 }
 
 priv fn check_stage(path: str, bytes: [u8], current: u32) needs { std.sys.Fs } fails { Error } {
@@ -184,33 +193,89 @@ priv fn check_stage(path: str, bytes: [u8], current: u32) needs { std.sys.Fs } f
     }
 }
 
+// Keep the previous backup reachable until the primary rename succeeds.
+// A sibling hard link costs no third payload. On filesystems without links,
+// use an exclusive copy instead. Neither is a candidate for load/restore.
+priv fn keep_backup(bak: str, rollback: str) -> bool needs { std.sys.Fs } fails { Error } {
+    if !(std.sys.Fs.exists(bak) catch { e => fail io(e) }) { return false }
+    std.sys.Fs.link_os(std.path.OsPath.from_str(bak), std.path.OsPath.from_str(rollback)) catch {
+        e => {
+            if e.kind == .Exists { fail io(e) }
+            let _ = std.sys.Fs.copy_file_with(bak, rollback, std.sys.CopyOptions { overwrite: .FailIfExists }) catch {
+                other => fail io(other)
+            }
+        }
+    }
+    true
+}
+
 priv fn commit(
     path: str
     bytes: [u8]
     current: u32
     backup: Option<Vec<u8>>
-    reached: (Phase, str) -> () fails E
-) needs { Disk } fails { Error, E } {
+    reached: (Phase, str) -> Option<Error>
+) needs { Disk } fails { Error } {
     let tmp = "$path.tmp"
     let bak = "$path.bak"
     let bak_tmp = "$bak.tmp"
+    let rollback = "$bak.rollback"
     clear_staging(tmp)?
     clear_staging(bak_tmp)?
-    stage(tmp, bytes, reached)?
-    reached(.Closed, tmp)?
-    if backup is .Some(previous) {
-        stage(bak_tmp, previous, reached)?
-        reached(.Closed, bak_tmp)?
-        publish(bak, previous, current, reached)?
+    clear_staging(rollback)?
+    try {
+        stage(tmp, bytes, reached)?
+        if reached(.Closed, tmp) is .Some(e) { fail e }
+        if backup is .Some(previous) {
+            stage(bak_tmp, previous, reached)?
+            if reached(.Closed, bak_tmp) is .Some(e) { fail e }
+            let saved = keep_backup(bak, rollback)?
+            publish(bak, previous, current) catch {
+                e => {
+                    if saved { clear_staging(rollback)? }
+                    fail e
+                }
+            }
+            // Roll back only before publication. After a successful primary
+            // rename, even a directory failure must retain the new backup.
+            try {
+                finish_publish(bak, reached)?
+                publish(path, bytes, current)?
+            } catch {
+                Error.Interrupted => fail .Interrupted
+                e => {
+                    if saved {
+                        replace(rollback, bak)?
+                        sync_parent(bak)?
+                    } else {
+                        clear_staging(bak)?
+                    }
+                    fail e
+                }
+            }
+            // Cleanup must never prevent the primary's directory barrier.
+            defer if saved { clear_staging(rollback)? }
+            finish_publish(path, reached)?
+        } else {
+            publish(path, bytes, current)?
+            finish_publish(path, reached)?
+        }
+    } catch {
+        // A simulated process cut leaves the interrupted files for inspection.
+        Error.Interrupted => fail .Interrupted
+        e => {
+            clear_staging(tmp)?
+            clear_staging(bak_tmp)?
+            fail e
+        }
     }
-    publish(path, bytes, current, reached)?
 }
 
 priv fn write_slot(
     path: str
     file: Envelope
-    reached: (Phase, str) -> () fails E
-) needs { Disk } fails { Error, E } {
+    reached: (Phase, str) -> Option<Error>
+) needs { Disk } fails { Error } {
     if !platform.durable.supported() { fail .UnsupportedHost }
     let encoded = file.encode()?
     let lock = std.sys.Fs.lock_path(path) catch { e => fail io(e) }
@@ -222,23 +287,24 @@ priv fn write_slot(
     commit(path, encoded, current, previous, reached)?
 }
 
-/// Use an existing writable directory. A failure after rename can leave
+/// Reserve .tmp, .bak, .bak.tmp and .bak.rollback siblings in an existing
+/// writable directory. A failure after rename can leave
 /// the new bytes visible, so load to discover which revision is present.
 pub fn write_atomic(path: str, file: Envelope) needs { Disk } fails { Error } {
-    write_slot(path, file, { _, _ => () })?
+    write_slot(path, file, { _, _ => .None })?
 }
 
 /// Reinstall verified backup bytes without rotating the damaged primary
 /// over them. No migration is applied and the backup stays intact.
 pub fn restore(path: str, current: u32) needs { Disk } fails { Error } {
-    restore_slot(path, current, { _, _ => () })?
+    restore_slot(path, current, { _, _ => .None })?
 }
 
 priv fn restore_slot(
     path: str
     current: u32
-    reached: (Phase, str) -> () fails E
-) needs { Disk } fails { Error, E } {
+    reached: (Phase, str) -> Option<Error>
+) needs { Disk } fails { Error } {
     if !platform.durable.supported() { fail .UnsupportedHost }
     let lock = std.sys.Fs.lock_path(path) catch { e => fail io(e) }
     defer std.sys.Fs.Lock.release(move lock)

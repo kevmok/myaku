@@ -43,6 +43,7 @@ pub fn HostClock.fixed_dt_secs(clock: HostClock) -> f32 {
 /// Explicit host configuration preserving strict accessibility settings and custom bindings.
 /// Does not silently replace caller-supplied settings or action maps.
 pub struct HostConfig {
+    pub fault_checkpoints: bool = false
     pub tick_rate_hz: u32 = HOST_DEFAULT_TICK_RATE_HZ
     pub audio_start: AudioStartPolicy = .Quiet
     pub session_id: u32 = 1
@@ -149,18 +150,46 @@ pub fn route_live_input_2d(
     map_id: core.ActionMapId
     prior_gameplay_held: u8
 ) -> (project.ProjectTickInput, u8, core.ResolvedAim) {
+    let pointer = frame
+    let space = metrics.space
+    let viewport = metrics.viewport
+    if metrics.pixel_fit is .Some(fit) {
+        // Resolve the exact canvas coordinates first, including cropped 1x and fractional fits.
+        let hit = draw.resolve_pixel_pointer(frame.pointer_x, frame.pointer_y, space, fit, draw.Camera2D {
+            center_x: 0.0, center_y: 0.0, zoom_px_per_meter: 1.0, viewport_w: fit.logical_w, viewport_h: fit.logical_h
+        }, metrics.ui_consumed)
+        if !hit.in_canvas {
+            let reason: core.AimRejectReason = match hit.reject {
+                .Some(.UiConsumed) => .UiConsumed
+                .Some(.NoDrawable) => .NoDrawable
+                .Some(.InvalidMetrics) => .InvalidMetrics
+                .Some(.InvalidPointer) => .InvalidPointer
+                .Some(.LetterboxBar) => .OutsideViewport
+                _ => .InvalidViewport
+            }
+            let blocked = frame.consume_ui_pointer(true, prior_gameplay_held)
+            let aim = core.ResolvedAim.rejected(reason)
+            return (project.ProjectTickInput.from_input_frame(blocked, aim, map_id, metrics.ui_consumed), blocked.pointer_held, aim)
+        }
+        pointer.pointer_x = hit.canvas_x
+        pointer.pointer_y = hit.canvas_y
+        space = core.WindowSpace {
+            logical_width: fit.logical_w, logical_height: fit.logical_h, pixel_width: fit.logical_w, pixel_height: fit.logical_h
+        }
+        viewport = core.PixelRect.full(space)
+    }
     let (routed, aim) = match view {
         .Some(v) => core.resolve_tick_aim_2d(
-            frame
-            metrics.space
-            metrics.viewport
+            pointer
+            space
+            viewport
             v
             metrics.ui_consumed
             prior_gameplay_held
         )
         .None => {
             let blocked = metrics.ui_consumed || !metrics.has_drawable()
-            (frame.consume_ui_pointer(blocked, prior_gameplay_held), core.ResolvedAim {})
+            (pointer.consume_ui_pointer(blocked, prior_gameplay_held), core.ResolvedAim {})
         }
     }
     let next_held = routed.pointer_held & core.MOUSE_BUTTON_MASK
@@ -208,15 +237,98 @@ pub struct HostAudioStats {
     pub cues_rejected: u64 = 0
 }
 
+/// Tracks W20 `AudioProducer` bank retirement epochs without owning the producer thread
+/// or widening `pkg/project_host` capabilities (`caps: []`).
+@derive(Copy, Eq, Show)
+pub struct BankRetirementState {
+    pub requested_epoch: u64 = 0
+    pub acknowledged_epoch: u64 = 0
+    pub collected_count: u64 = 0
+    pub pending_swap: bool = false
+}
+
+pub fn BankRetirementState.record_swap_requested(mut state: BankRetirementState, epoch: u64) {
+    if epoch > state.requested_epoch {
+        state.requested_epoch = epoch
+    }
+    state.pending_swap = state.requested_epoch > state.acknowledged_epoch
+}
+
+pub fn BankRetirementState.sync_from_stats(mut state: BankRetirementState, stats: myaku_audio.ProducerStats) {
+    if stats.generation > state.requested_epoch {
+        state.requested_epoch = stats.generation
+    }
+    if stats.acknowledged > state.acknowledged_epoch {
+        state.acknowledged_epoch = stats.acknowledged
+    }
+    state.pending_swap = state.requested_epoch > state.acknowledged_epoch
+}
+
+pub fn BankRetirementState.record_retired_collected(mut state: BankRetirementState) {
+    state.collected_count += 1
+    state.pending_swap = state.requested_epoch > state.acknowledged_epoch
+}
+
+pub fn BankRetirementState.is_quiescent(state: BankRetirementState) -> bool {
+    !state.pending_swap && state.acknowledged_epoch >= state.requested_epoch
+}
+
+/// Pure conversion from a host `CreatorAudioCue` into a timestamped W20 `myaku_audio.AudioCommand`.
+/// Returns `.None` when parameters are non-finite/out of range or when a `BankCue` lacks a
+/// resolved bank slot.
+pub fn creator_cue_to_audio_command(
+    session_id: u32
+    frame: u64
+    cue: CreatorAudioCue
+    bank_slot: Option<u64> = .None
+) -> Option<myaku_audio.AudioCommand> {
+    match cue.command {
+        .OccurrenceCue { id, clip_index, gain, pan, pitch, bus, priority, layer } => {
+            if !std.f32.is_finite(gain) || gain <= 0.0
+                || !std.f32.is_finite(pan)
+                || !std.f32.is_finite(pitch) || pitch <= 0.0
+            {
+                return .None
+            }
+            .Some(myaku_audio.AudioCommand {
+                frame
+                key: myaku_audio.OccurrenceKey { session_id, producer: cue.producer, id }
+                source: .Clip { index: clip_index, layer, bus, pitch, priority }
+                gain
+                pan
+            })
+        }
+        .BankCue { id, gain, pan, distance, .. } => {
+            if !std.f32.is_finite(gain) || gain <= 0.0
+                || !std.f32.is_finite(pan)
+                || !std.f32.is_finite(distance) || distance < 0.0
+            {
+                return .None
+            }
+            let .Some(slot) = bank_slot else { return .None }
+            .Some(myaku_audio.AudioCommand {
+                frame
+                key: myaku_audio.OccurrenceKey { session_id, producer: cue.producer, id }
+                source: .Bank { slot, distance }
+                gain
+                pan
+            })
+        }
+    }
+}
+
 /// Occurrence-gated audio router defaulting strictly to quiet startup (`AudioStartPolicy.Quiet`).
-/// Suppresses all cue fan-out while `resimulating` is true (checkpoint restore and catch-up)
-/// and relies on `AudioEngine.reconcile_ledger` so each live occurrence fires at most once.
+/// Suppresses all cue fan-out while `resimulating` is true (checkpoint restore and catch-up),
+/// relies on `AudioEngine.reconcile_ledger` so each live occurrence fires at most once, and
+/// provides opt-in W20 `AudioProducer` command conversion + bank retirement epoch tracking.
 pub struct HostAudioRouter {
     pub session_id: u32 = 1
     pub start_policy: AudioStartPolicy = .Quiet
     pub resimulating: bool = false
     priv bank: Option<myaku_audio.AudioBankRuntime> = .None
+    priv producer_slots: Map<str, u64> = Map.new()
     pub stats: HostAudioStats = HostAudioStats {}
+    pub bank_retirement: BankRetirementState = BankRetirementState {}
 }
 
 pub fn HostAudioRouter.new(
@@ -227,6 +339,7 @@ pub fn HostAudioRouter.new(
 }
 
 pub fn HostAudioRouter.attach_bank(mut router: HostAudioRouter, move bank: myaku_audio.AudioBankRuntime) {
+    router.producer_slots = bank.cue_slots.clone()
     router.bank = .Some(move bank)
 }
 
@@ -374,6 +487,221 @@ pub fn HostAudioRouter.dispatch_batch(
     router.dispatch_cues(mut eng, batch.cues.view_of())
 }
 
+/// Converts a `CreatorAudioCue` into a W20 `myaku_audio.AudioCommand` using the router's
+/// `session_id` and attached `AudioBankRuntime` (when present) to resolve `BankCue` slots.
+pub fn HostAudioRouter.cue_to_audio_command(
+    mut router: HostAudioRouter
+    frame: u64
+    cue: CreatorAudioCue
+) -> Option<myaku_audio.AudioCommand> {
+    let bank_slot: Option<u64> = match cue.command {
+        .OccurrenceCue { .. } => .None
+        .BankCue { cue_id, .. } => router.producer_slots.lookup(cue_id)
+    }
+    creator_cue_to_audio_command(router.session_id, frame, cue, bank_slot)
+}
+
+/// Updates `router.stats` from a W20 `myaku_audio.AudioAdmission` result.
+/// Returns `true` only when the command was `.Accepted`.
+pub fn HostAudioRouter.record_producer_admission(
+    mut router: HostAudioRouter
+    admission: myaku_audio.AudioAdmission
+) -> bool {
+    match admission {
+        .Accepted => {
+            router.stats.cues_fired += 1
+            true
+        }
+        .Duplicate => {
+            router.stats.cues_deduped += 1
+            false
+        }
+        .Full => {
+            router.stats.cues_dropped_overflow += 1
+            false
+        }
+        .Invalid | .Disconnected => {
+            router.stats.cues_rejected += 1
+            false
+        }
+    }
+}
+
+/// Opt-in W20 hitch-resistant audio dispatch forwarding occurrence-tagged cues to an active
+/// `myaku_audio.AudioProducer` without requiring `platform` or `std.sys.Threads` in
+/// `pkg/project_host`. Enforces `HOST_MAX_AUDIO_CUES_PER_TICK` and resimulation suppression,
+/// then syncs `router.bank_retirement` from `producer.stats()`.
+pub fn HostAudioRouter.dispatch_cues_to_producer(
+    mut router: HostAudioRouter
+    producer: myaku_audio.AudioProducer
+    frame: u64
+    cues: [CreatorAudioCue]
+) -> u64 {
+    let total = cues.len()
+    let limit = std.num.min(total, HOST_MAX_AUDIO_CUES_PER_TICK)
+    if total > HOST_MAX_AUDIO_CUES_PER_TICK {
+        router.stats.cues_dropped_overflow += total - HOST_MAX_AUDIO_CUES_PER_TICK
+    }
+    let accepted_count: u64 = 0
+    for i in 0..limit {
+        let cue = cues[i]
+        router.stats.cues_received += 1
+        if router.resimulating {
+            router.stats.cues_suppressed_resim += 1
+            continue
+        }
+        let .Some(cmd) = router.cue_to_audio_command(frame, cue) else {
+            router.stats.cues_rejected += 1
+            continue
+        }
+        if router.record_producer_admission(producer.submit(cmd)) {
+            accepted_count += 1
+        }
+    }
+    let _ = router.sync_producer_stats(producer)
+    accepted_count
+}
+
+pub fn HostAudioRouter.dispatch_batch_to_producer(
+    mut router: HostAudioRouter
+    producer: myaku_audio.AudioProducer
+    frame: u64
+    batch: CreatorAudioBatch
+) -> u64 {
+    if batch.overflow {
+        router.stats.cues_dropped_overflow += 1
+    }
+    router.dispatch_cues_to_producer(producer, frame, batch.cues.view_of())
+}
+
+/// Surfaces live W20 `ProducerStats` and updates `router.bank_retirement` epoch state.
+pub fn HostAudioRouter.sync_producer_stats(
+    mut router: HostAudioRouter
+    producer: myaku_audio.AudioProducer
+) -> myaku_audio.ProducerStats {
+    let stats = producer.stats()
+    router.bank_retirement.sync_from_stats(stats)
+    stats
+}
+
+/// Requests a fenced W20 bank swap on `producer` and records the returned retirement epoch.
+pub fn HostAudioRouter.request_producer_bank_swap(
+    mut router: HostAudioRouter
+    producer: myaku_audio.AudioProducer
+    move next: myaku_audio.ProducerBank
+) -> Result<u64, myaku_audio.ProducerBank> {
+    admit_producer_bank(mut router, move next) { move bank => producer.replace_bank(move bank) }
+}
+
+// Only copy the routing index. The producer owns the compiled clips and runtime.
+priv fn admit_producer_bank(
+    mut router: HostAudioRouter
+    move next: myaku_audio.ProducerBank
+    admit: (move myaku_audio.ProducerBank) -> Result<u64, myaku_audio.ProducerBank>
+) -> Result<u64, myaku_audio.ProducerBank> {
+    let slots = if next.runtime is .Some(rt) { rt.cue_slots.clone() } else { Map.new<str, u64>() }
+    match admit(move next) {
+        .Ok(epoch) => {
+            router.producer_slots = move slots
+            router.bank_retirement.record_swap_requested(epoch)
+            .Ok(epoch)
+        }
+        .Err(bank) => .Err(move bank)
+    }
+}
+
+/// Collects a retired W20 `ProducerBank` after the worker releases all retiring voices and tails.
+pub fn HostAudioRouter.collect_producer_retired_bank(
+    mut router: HostAudioRouter
+    producer: myaku_audio.AudioProducer
+) -> Option<myaku_audio.ProducerBank> {
+    let retired = producer.collect_retired()
+    let _ = router.sync_producer_stats(producer)
+    if retired.is_some() {
+        router.bank_retirement.record_retired_collected()
+    }
+    move retired
+}
+
+// Pure, opt-in bridge for generated creator sessions. Only the player owns
+// input history, report formatting and storage.
+
+pub const MAX_FAULT_RING_TICKS: u64 = 600
+pub const MAX_FAULT_CHECKPOINT_BYTES: u64 = 65_536
+
+@derive(Eq)
+pub struct FaultCheckpoint {
+    pub tick: u64
+    pub state_hash: u64
+    priv scalars: str
+}
+
+pub fn FaultCheckpoint.values(cp: FaultCheckpoint) -> view str { cp.scalars }
+
+/// Fixed-width numeric state for simulations that do not use project JSON.
+pub fn FaultCheckpoint.from_words(tick: u64, state_hash: u64, words: Vec<u64>) -> FaultCheckpoint {
+    FaultCheckpoint { tick, state_hash, scalars: std.json.encode(words) }
+}
+
+/// Never export arbitrary checkpoint JSON. Only flat scalar state is supported.
+/// The matching game supplies the field names locally when restoring in the lab.
+pub fn fault_checkpoint(tick: u64, state_hash: u64, payload: str) -> Option<FaultCheckpoint> {
+    if payload.len() > MAX_FAULT_CHECKPOINT_BYTES { return .None }
+    let cursor = std.json.Cursor.new(payload)
+    let fields = cursor.next_doc() catch { std.json.Bad { .. } => return .None }
+    let .Some(obj) = fields else { return .None }
+    if !cursor.at_end() || (try obj.kind()) != .Ok(.Object) { return .None }
+    let scalars = "["
+    loop {
+        let .Some(field) = obj.next_field() catch { std.json.Bad { .. } => return .None } else { break }
+        let kind = field.value.kind() catch { std.json.Bad { .. } => return .None }
+        if kind != .Bool && kind != .Number { return .None }
+        let raw = field.value.raw() catch { std.json.Bad { .. } => return .None }
+        let value = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => return .None }
+        if scalars.len() > 1 { scalars.push(",") }
+        scalars.push(value)
+    }
+    if scalars.len() == 1 { return .None }
+    scalars.push("]")
+    .Some(FaultCheckpoint { tick, state_hash, scalars })
+}
+
+/// Two half-window anchors. Rotate before stepping so the failing input is
+/// always replayable, including failures exactly on a checkpoint boundary.
+pub fn advance_fault_checkpoints(mut anchors: Vec<FaultCheckpoint>, move cp: FaultCheckpoint) {
+    if anchors.len() == 2 {
+        let older = std.mem.replace(mut anchors[1], move cp)
+        anchors[0] = move older
+    } else {
+        anchors.push(move cp)
+    }
+}
+
+priv fn step_with_fault_guard<G: project.ProjectGameV2, P>(
+    mut bundle: HostBundle<G, P>, input: project.ProjectTickInput, mut scratch: project.TypedEvents
+) -> ValidatedEvents fails { HostError } {
+    if !bundle.fault_checkpoints { return step_checked(mut bundle.game, input, mut scratch)? }
+    let tick = bundle.game.tick()
+    if tick % (MAX_FAULT_RING_TICKS / 2) == 0 {
+        if (try bundle.game.checkpoint()) is .Ok(cp) && cp.tick == tick && cp.dimension == bundle.meta.dimension
+            && cp.state_hash == bundle.game.state_hash() && cp.schema_version == project.PROJECT_CONTRACT_VERSION
+            && fault_checkpoint(tick, cp.state_hash, cp.payload_json) is .Some(anchor) {
+            advance_fault_checkpoints(mut bundle.anchors, move anchor)
+        } else {
+            bundle.anchors.clear()
+        }
+    }
+    step_checked(mut bundle.game, input, mut scratch) catch {
+        HostError.Project { err } => {
+            if !bundle.anchors.is_empty() && tick < std.u64.MAX && bundle.game.tick() == tick + 1 {
+                fail .StepFault { err, checkpoint: bundle.anchors[0].clone(), state_hash: bundle.game.state_hash() }
+            }
+            fail .Project { err }
+        }
+        e => fail e
+    }
+}
+
 /// Strictly zero-allocation simulation step + shared `project.checked_step_typed_budgeted`
 /// guard returning a sealed `Copy` `ValidatedEvents` value on success.
 @budget(max_heap_allocs: 0)
@@ -465,11 +793,12 @@ pub fn HostBundle.new<G: project.ProjectGameV2, P>(
         action_map: config.action_map.clone()
         action_map_id
         settings: config.strict_settings()
+        fault_checkpoints: config.fault_checkpoints
     }
 }
 
 /// Resolves the active creator viewport and UI pointer consumption for `frame` and raw `space`.
-/// Falls back to `ViewportMetrics.full(space, false)` when the creator provides no viewport callback.
+/// Without a callback, refit the last 2D canvas to the current drawable on every poll.
 pub fn HostBundle.resolve_viewport<G: project.ProjectGameV2, P>(
     bundle: HostBundle<G, P>
     frame: core.InputFrame
@@ -479,6 +808,16 @@ pub fn HostBundle.resolve_viewport<G: project.ProjectGameV2, P>(
         .Creator2D { callbacks } => {
             if callbacks.viewport_metrics is .Some(vf) {
                 return vf(bundle.presenter, bundle.game, frame, space)
+            }
+            if bundle.pixel_canvas is .Some(cfg) {
+                let fit = cfg.fit(space.pixel_width, space.pixel_height)
+                let rect = fit.visible_rect
+                return ViewportMetrics {
+                    space, pixel_fit: .Some(fit)
+                    viewport: core.PixelRect {
+                        x: rect.x.to_f32(), y: rect.y.to_f32(), width: rect.width.to_f32(), height: rect.height.to_f32()
+                    }
+                }
             }
             ViewportMetrics.full(space, false)
         }
@@ -784,6 +1123,7 @@ pub fn HostBundle.present_current_2d<G: project.ProjectGameV2, P>(
     if after_hash != before_hash {
         fail .PresenterMutation { tick, before_hash, after_hash }
     }
+    bundle.pixel_canvas = frame.pixel_canvas
     move frame
 }
 
@@ -863,6 +1203,7 @@ pub fn HostBundle.present_with_2d<G: project.ProjectGameV2, P>(
     if after_hash != before_hash {
         fail .PresenterMutation { tick, before_hash, after_hash }
     }
+    bundle.pixel_canvas = frame.pixel_canvas
     move frame
 }
 
@@ -898,7 +1239,7 @@ pub fn HostBundle.step_and_present_2d_frame<G: project.ProjectGameV2, P>(
     metrics: ViewportMetrics
 ) -> (ValidatedEvents, CreatorFrame2D) fails { HostError } {
     validate_input_for_bundle_map(input, bundle.action_map_id)?
-    let events = step_checked(mut bundle.game, input, mut scratch)?
+    let events = step_with_fault_guard(mut bundle, input, mut scratch)?
     let frame = bundle.present_current_2d(move events, alpha, metrics)?
     (events, move frame)
 }
@@ -912,7 +1253,7 @@ pub fn HostBundle.step_and_present_3d_frame<G: project.ProjectGameV2, P>(
     metrics: ViewportMetrics
 ) -> (ValidatedEvents, CreatorFrame3D) fails { HostError } {
     validate_input_for_bundle_map(input, bundle.action_map_id)?
-    let events = step_checked(mut bundle.game, input, mut scratch)?
+    let events = step_with_fault_guard(mut bundle, input, mut scratch)?
     let frame = bundle.present_current_3d(move events, alpha, metrics)?
     (events, move frame)
 }

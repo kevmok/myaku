@@ -12,6 +12,7 @@ priv const USAGE: str = """
       --scene PATH     scene to play (default scenes/sandbox2d.json, or scenes/sandbox3d.json with
                        --sandbox3d; built-in copy if absent)
       --seed N         initial simulation seed for live v2 project play (default 42)
+      --fault-report DIR  write player.fault on a supported Slice 0 or creator step failure
       --slice0         run the Slice 0 cube and quad scene instead
       --manifest PATH  game manifest (default game.json). With a kit, play its entry scene or --scene.
       --locale CODE    UI locale (default en; supports en, fr, pseudo, or locales/CODE.json)
@@ -47,6 +48,7 @@ priv struct LiveError {
 priv struct FrameStats {
     frames: u64
     presented: u64
+    audio_active: bool
     startup_peak: f32 = 0.0
     audio_peak: f32 = 0.0
     cues_fired: u64 = 0
@@ -65,6 +67,7 @@ priv struct Options {
     verify_assets: bool = false
     scenario: Option<str> = .None
     seed: Option<u64> = .None
+    fault_dir: Option<str> = .None
     json: bool = false
     slice0: bool
     sandbox3d: bool
@@ -132,6 +135,9 @@ priv fn parse_options(args: [str]) -> Options fails { UsageError } {
             opts.headless = true
         } else if arg == "--json" {
             opts.json = true
+        } else if arg == "--fault-report" {
+            opts.fault_dir = .Some(flag_value(args, i)?)
+            i += 1
         } else if arg == "--settings" || arg == "--bindings" || arg == "--scenario" {
             let path = flag_value(args, i)?
             if arg == "--settings" {
@@ -174,6 +180,9 @@ priv fn parse_options(args: [str]) -> Options fails { UsageError } {
         }
         i += 1
     }
+    if opts.fault_dir.is_some() && (opts.headless || opts.verify_assets || opts.sandbox3d) {
+        fail UsageError { detail: "--fault-report requires live Slice 0 or creator play" }
+    }
     if opts.slice0 && opts.sandbox3d {
         fail UsageError { detail: "--slice0 and --sandbox3d are different modes" }
     }
@@ -215,6 +224,17 @@ priv fn gpu_fail(stage: str, e: draw.GpuError) -> LiveError needs { platform.Nat
     LiveError { detail: "$stage failed: $e (${platform.last_error()})" }
 }
 
+priv fn create_player_device(target: draw.ShaderTargetFormat, debug: bool)
+    -> draw.DeviceHandle needs { platform.Native, draw.Gpu } fails { LiveError } {
+    let dev = draw.Gpu.create_device(debug) catch { e => fail gpu_fail("create GPU device for $target", e) }
+    errdefer draw.Gpu.destroy_device(dev)
+    let caps = draw.Gpu.capabilities(dev)
+    caps.require_player_adapter(target) catch {
+        e => fail LiveError { detail: "unsupported GPU adapter (${caps.driver_name}, $target): $e" }
+    }
+    dev
+}
+
 priv fn atlas_fail(e: font.AtlasError) -> LiveError {
     LiveError { detail: "glyph atlas build failed: $e" }
 }
@@ -242,6 +262,26 @@ priv fn wait_idle(dev: draw.DeviceHandle) needs { draw.Gpu, std.sys.Stdio } {
     }
 }
 
+// An unopened engine still accepts simulation events. Its pump and stop
+// are safe no-ops on the sink, including during a recorded creator replay.
+priv fn start_player_audio(available: bool, mut engine: myaku_audio.AudioEngine, mode: myaku_audio.AudioStartMode)
+    needs { myaku_audio.AudioSink, std.sys.Stdio } {
+    if !available {
+        std.sys.Stdio.eprintln("myaku-player: audio subsystem unavailable, running silent")
+        return
+    }
+    engine.start_with(mode) catch {
+        e => std.sys.Stdio.eprintln("myaku-player: audio unavailable ($e), running silent")
+    }
+}
+
+priv fn pump_player_audio(mut engine: myaku_audio.AudioEngine) needs { myaku_audio.AudioSink, std.sys.Stdio } {
+    if (try engine.pump()) is .Err(e) {
+        std.sys.Stdio.eprintln("myaku-player: audio disconnected ($e), running silent")
+        engine.stop()
+    }
+}
+
 priv fn stop_audio(mut engine: myaku_audio.AudioEngine) needs { myaku_audio.AudioSink, std.sys.Stdio } {
     engine.stop()
     if engine.last_stop_error is .Some(e) {
@@ -249,12 +289,164 @@ priv fn stop_audio(mut engine: myaku_audio.AudioEngine) needs { myaku_audio.Audi
     }
 }
 
+// MYF1: one compact JSON header followed by one canonical v2 input per line.
+// The checkpoint describes the state BEFORE input[checkpoint_tick]. Fault ticks
+// are completed step numbers, so the last input is numbered fault_tick - 1.
+
+priv const MAX_FAULT_RING_TICKS: u64 = project_host.MAX_FAULT_RING_TICKS
+priv const MAX_FAULT_REPORT_BYTES: u64 = 1_048_576
+
+@derive(Copy, std.Json)
+priv enum FaultKind { GameFault, InvalidEvents, InvalidSpeed }
+
+@derive(std.Json)
+priv struct FaultHeader {
+    magic: u32 = 0x4D594631
+    build_id: u64
+    action_map: core.ActionMapId
+    content_digest: u64
+    game_id: u64
+    seed: u64
+    tick_rate_hz: u32
+    kind: FaultKind
+    checkpoint_tick: u64
+    checkpoint_hash: u64
+    checkpoint: str
+    checkpoint_digest: u64
+    fault_tick: u64
+    fault_hash: u64
+}
+
+priv struct FaultConfig {
+    build_id: u64
+    action_map: core.ActionMapId
+    dir: str
+    game_id: u64
+    content_digest: u64
+    seed: u64
+}
+
+priv fn fault_config(
+    opts: Options, manifest: core.GameManifest, pak: PakBundle, action_map: core.ActionMapId
+    revision: u64 = 0, project_name: str = ""
+) -> Option<FaultConfig> {
+    let .Some(dir) = opts.fault_dir else { return .None }
+    let manifest_hash = core.fnv1a_str(core.FNV1A_OFFSET_BASIS, std.json.encode(manifest))
+    let scenario = if opts.slice0 { "slice0" } else { opts.scenario ?? "live" }
+    let base_game = core.fnv1a_str(core.fnv1a_str(core.FNV1A_OFFSET_BASIS, manifest.name), scenario)
+    let game_id = if project_name.len() > 0 {
+        core.fnv1a_str(core.fnv1a_u64(base_game, project_name.len()), project_name)
+    } else { base_game }
+    let build = core.fnv1a_u64(core.fnv1a_str(core.FNV1A_OFFSET_BASIS, core.ENGINE_VERSION), game_id)
+    .Some(FaultConfig {
+        dir: dir.clone(), game_id, action_map
+        build_id: core.fnv1a_u64(core.fnv1a_u64(build, manifest_hash), revision)
+        content_digest: fault_asset_digest(pak.fault_assets, manifest_hash)
+        seed: if opts.slice0 { SIM_SEED } else { opts.seed ?? SIM_SEED }
+    })
+}
+
+priv struct FaultRing {
+    config: Option<FaultConfig> = .None
+    frames: Vec<project.ProjectTickInput> = []
+}
+
+priv fn new_fault_ring(config: Option<FaultConfig>) -> FaultRing {
+    if config.is_none() { return FaultRing {} }
+    FaultRing { config: config.clone(), frames: Vec.with_capacity(MAX_FAULT_RING_TICKS) }
+}
+
+priv fn record_fault_input(mut ring: FaultRing, input: project.ProjectTickInput) {
+    if ring.config.is_none() { return }
+    let slot = input.tick % MAX_FAULT_RING_TICKS
+    if slot < ring.frames.len() { ring.frames[slot] = input }
+    else if slot == ring.frames.len() { ring.frames.push(input) }
+}
+
+priv fn FaultRing.write(
+    ring: FaultRing, rate: u32, kind: FaultKind, cp: project_host.FaultCheckpoint, tick: u64, fault_hash: u64
+) needs { std.sys.Fs } fails { LiveError } {
+    let .Some(cfg) = ring.config else { return }
+    let start = cp.tick
+    let hash = cp.state_hash
+    let checkpoint = cp.values()
+    if tick <= start || tick - start > MAX_FAULT_RING_TICKS || checkpoint.len() > project_host.MAX_FAULT_CHECKPOINT_BYTES {
+        fail LiveError { detail: "fault checkpoint outside report bounds" }
+    }
+    let header = FaultHeader {
+        build_id: cfg.build_id, action_map: cfg.action_map
+        content_digest: cfg.content_digest, game_id: cfg.game_id, seed: cfg.seed, tick_rate_hz: rate, kind
+        checkpoint_tick: start, checkpoint_hash: hash, checkpoint: checkpoint.to_owned()
+        checkpoint_digest: core.fnv1a_str(core.fnv1a_u64(core.fnv1a_u64(hash, start), cfg.seed), checkpoint)
+        fault_tick: tick, fault_hash
+    }
+    let report = std.json.encode(header)
+    for t in start..tick {
+        let slot = t % MAX_FAULT_RING_TICKS
+        if slot >= ring.frames.len() || ring.frames[slot].tick != t || ring.frames[slot].validate_raw().is_some() {
+            fail LiveError { detail: "missing or invalid resolved fault input" }
+        }
+        let line = ring.frames[slot].encode_json()
+        if report.len() + 1 + line.len() > MAX_FAULT_REPORT_BYTES {
+            fail LiveError { detail: "fault report exceeds byte limit" }
+        }
+        report.push("\n")
+        report.push(line)
+    }
+    try {
+        std.sys.Fs.make_dir_all(cfg.dir)?
+        std.sys.Fs.write_atomic(std.path.join(cfg.dir, "player.fault"), report)?
+    } catch { e => fail LiveError { detail: "cannot write player fault report: $e" } }
+}
+
+priv fn FaultRing.try_write(
+    ring: FaultRing, rate: u32, kind: FaultKind, cp: project_host.FaultCheckpoint, tick: u64, fault_hash: u64
+) needs { std.sys.Fs, std.sys.Stdio } {
+    ring.write(rate, kind, cp, tick, fault_hash) catch {
+        LiveError { detail } => std.sys.Stdio.eprintln("myaku-player: --fault-report: $detail")
+    }
+}
+
+priv fn creator_step_error(ring: FaultRing, rate: u32, before: u64, err: project_host.HostError)
+    -> LiveError needs { std.sys.Fs, std.sys.Stdio } {
+    if err is .StepFault { err: cause, checkpoint: cp, state_hash } {
+        let kind: FaultKind = if cause is .GameFault { .. } { .GameFault } else { .InvalidEvents }
+        ring.try_write(rate, kind, cp, before + 1, state_hash)
+    } else if ring.config.is_some() && err is .Project { .. } {
+        std.sys.Stdio.eprintln("myaku-player: --fault-report skipped: no replayable step with a valid numeric or boolean scalar checkpoint")
+    }
+    host_fail("creator step", err)
+}
+
+priv fn record_slice_input(mut ring: FaultRing, mut anchors: Vec<project_host.FaultCheckpoint>, w: core.SimWorld, input: core.InputFrame) {
+    let .Some(cfg) = ring.config else { return }
+    if w.tick % (MAX_FAULT_RING_TICKS / 2) == 0 {
+        let values: Vec<u64> = [w.rng.state, if w.paused { 1 } else { 0 }, if w.quit_requested { 1 } else { 0 }, w.chime_count.to_u64()]
+        for v in [w.cube_angle_y, w.prev_cube_angle_y, w.cube_angle_x, w.prev_cube_angle_x, w.cube_speed,
+            w.quad_phase, w.prev_quad_phase, w.quad_offset_x, w.quad_offset_y, w.last_pointer_x, w.last_pointer_y] {
+            values.push(v.to_bits().to_u64())
+        }
+        let anchor = project_host.FaultCheckpoint.from_words(w.tick, w.state_hash(), values)
+        project_host.advance_fault_checkpoints(mut anchors, move anchor)
+    }
+    record_fault_input(mut ring, project.ProjectTickInput.from_input_frame(input, core.ResolvedAim {}, cfg.action_map))
+}
+
+priv fn check_slice_step(ring: FaultRing, anchors: [project_host.FaultCheckpoint], w: core.SimWorld) needs { std.sys.Fs, std.sys.Stdio } fails { LiveError } {
+    if w.cube_speed >= core.MIN_CUBE_SPEED && w.cube_speed <= core.MAX_CUBE_SPEED { return }
+    if !anchors.is_empty() {
+        ring.try_write(w.tick_rate_hz, .InvalidSpeed, anchors[0], w.tick, w.state_hash())
+    }
+    fail LiveError { detail: "invalid simulation speed" }
+}
+
 priv fn run_live(
     manifest: core.GameManifest
     shaders: draw.CookedShaderSet
     move f: font.Font
     max_frames: Option<u64>
-) -> FrameStats needs { platform.Native, draw.Gpu, myaku_audio.AudioSink, std.sys.Stdio } fails { LiveError } {
+    faults: Option<FaultConfig>
+) -> FrameStats needs { std.sys.Fs, platform.Native, draw.Gpu, myaku_audio.AudioSink, std.sys.Stdio } fails { LiveError } {
     let clock = core.TickClock.new(manifest.tick_rate) catch {
         e => fail LiveError { detail: "tick clock: $e" }
     }
@@ -273,7 +465,7 @@ priv fn run_live(
     defer input_state.close()
     let win = platform.window_gpu_handle(window)
 
-    let dev = draw.Gpu.create_device(false) catch { e => fail gpu_fail("create GPU device", e) }
+    let dev = create_player_device(shaders.target, false)?
     defer draw.Gpu.destroy_device(dev)
     draw.Gpu.claim_window(dev, win) catch { e => fail gpu_fail("claim window", e) }
     defer draw.Gpu.release_window(dev, win)
@@ -281,7 +473,8 @@ priv fn run_live(
         e => fail gpu_fail("configure swapchain", e)
     }
 
-    let metrics = platform.window_metrics(window)
+    let measured = platform.window_metrics(window)
+    let metrics = measured.or_requested(manifest.window_width, manifest.window_height)
     let hud = draw.TextOverlay.new_unicode(move f, HUD_BASE_PX, metrics.ui_scale()) catch { e => fail atlas_fail(e) }
     let renderer = draw.Slice0Renderer.init(dev, format, metrics.pixel_width, metrics.pixel_height, shaders, hud.upload()) catch {
         e => fail gpu_fail("renderer init", e)
@@ -290,21 +483,20 @@ priv fn run_live(
     defer wait_idle(dev)
 
     let audio = myaku_audio.AudioEngine.new(manifest.audio_sample_rate)
-    audio.start() catch {
-        e => std.sys.Stdio.eprintln("myaku-player: audio unavailable ($e); running silent")
-    }
+    start_player_audio(session.has_audio(), mut audio, .Chime)
     defer stop_audio(mut audio)
 
+    let ring = new_fault_ring(faults)
+    let anchors: Vec<project_host.FaultCheckpoint> = []
     let world = core.SimWorld.new(SIM_SEED, manifest.tick_rate)
     let latched = core.InputFrame.empty(0, core.SeatId.local())
     let quads: Vec<draw.TextQuad> = []
     let sequence: u32 = 0
     let frames: u64 = 0
     let last_ns = platform.ticks_ns()
-    let audio_warned = false
     // Frames presented by renderers replaced after a display-scale change.
     let retired_presented: u64 = 0
-    let resize_pending = false
+    let resize_pending = !measured.has_drawable()
 
     loop {
         if max_frames is .Some(limit) && frames >= limit {
@@ -346,23 +538,23 @@ priv fn run_live(
         last_ns = now
         let steps = clock.advance(dt)
         for s in 0..steps {
-            let events = core.step(mut world, core.InputFrame.for_tick(poll.frame, latched, world.tick, s == 0))
+            let input = core.InputFrame.for_tick(poll.frame, latched, world.tick, s == 0)
+            record_slice_input(mut ring, mut anchors, world, input)
+            let events = core.step(mut world, input)
+            check_slice_step(ring, anchors, world)?
             audio.handle_events(events)
         }
         if steps > 0 {
             latched = core.InputFrame.empty(world.tick, core.SeatId.local())
         }
-        if (try audio.pump()) is .Err(e) && !audio_warned {
-            std.sys.Stdio.eprintln("myaku-player: audio pump failed: $e")
-            audio_warned = true
-        }
+        pump_player_audio(mut audio)
 
         let pose = world.presentation(clock.alpha())
         build_hud(hud, world, metrics, mut quads)
         renderer.render_frame(win, pose, quads) catch { e => fail gpu_fail("render frame", e) }
         frames += 1
     }
-    FrameStats { frames, presented: retired_presented + renderer.presented_frames }
+    FrameStats { frames, audio_active: audio.stream.is_some(), presented: retired_presented + renderer.presented_frames }
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
@@ -399,6 +591,10 @@ priv fn run_player(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, platfor
             }
         }
     }
+    if opts.fault_dir.is_some() && !opts.slice0 {
+        std.sys.Stdio.eprintln("myaku-player: --fault-report requires --slice0 or a generated creator player")
+        return 2
+    }
     let base = platform.base_path()
     let pak = open_project_pak(base, opts) catch {
         LiveError { detail } => {
@@ -406,6 +602,7 @@ priv fn run_player(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, platfor
             return EXIT_VERIFY_FAIL
         }
     }
+    track_fault_assets(mut pak, opts)
     let controls = try {
         if opts.strict_pak {
             strict_pak_controls(opts, mut pak)?
@@ -493,7 +690,7 @@ priv fn run_player(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, platfor
         let core_shaders = stages_for(shaders, .Slice0Core) catch {
             LiveError { detail } => { std.sys.Stdio.eprintln("myaku-player: $detail"); return EXIT_VERIFY_FAIL }
         }
-        try run_live(manifest, core_shaders, move f, opts.max_frames)
+        try run_live(manifest, core_shaders, move f, opts.max_frames, fault_config(opts, manifest, pak, controls.action_map_id))
     } else if opts.sandbox3d || (manifest.has_entry_module() && manifest.is_3d_dimension() == .Some(true)) {
         let project = load_project_3d_for(opts.scene_path, scene_disk, opts.scene_explicit, mut pak, opts.strict_pak) catch {
             LiveError { detail } => {
