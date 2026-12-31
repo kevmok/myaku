@@ -34,7 +34,11 @@ plutil -lint "$contents/Info.plist"
 install -m 644 LICENSE THIRD_PARTY_NOTICES.md assets/fonts/OFL.txt "$res/notices/"
 install -m 644 assets/fonts/JetBrainsMono-Regular.ttf "$res/assets/fonts/"
 install -m 644 assets/fonts/{JetBrainsMono-Regular.ttf,OFL.txt} "$res/starter/assets/fonts/"
-blood run --frozen tools/build_sdk -- --root "$root" --out "$res/sdk" --version "$version"
+if [[ -n "${MYAKU_BUILD_SDK_BIN:-}" && -x "$MYAKU_BUILD_SDK_BIN" ]]; then
+    "$MYAKU_BUILD_SDK_BIN" --root "$root" --out "$res/sdk" --version "$version"
+else
+    blood run --frozen tools/build_sdk -- --root "$root" --out "$res/sdk" --version "$version"
+fi
 "$contents/MacOS/myaku" asset pack "$res/assets.mpak"
 "$contents/MacOS/myaku" asset verify "$res/assets.mpak" --shipping
 mv "$scratch/Myaku.app" "$app"
