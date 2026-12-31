@@ -120,7 +120,7 @@ A `--grace-ticks` below the minimum for the project's rate is refused before any
 
 1. Either side treats a second without a usable packet as a lost link. A packet that is authentic but means nothing in the current state does not count. The host stops at the last tick it could step and reserves seat 1.
 2. The grace window starts when the host notices, not when the link broke. A 5 s cut uses about 4 s of it, plus the reconnect. The minimum always leaves room for that.
-3. The guest dials until it hears back, for at least as long as the host holds the seat. It asks the host for its grace window when they connect. It may come back from a different address or port, as it does when a NAT forgets its mapping. The host accepts the new address only for a packet that carries a valid tag, a new highest packet number and a current epoch.
+3. The guest dials until it hears back, for the negotiated grace window after the guest notices silence (the host sends its grace window alongside the initial handshake; if only one direction fails earlier, each side measures silence from its own last usable packet). It may come back from a different address or port, as it does when a NAT forgets its mapping. The host accepts the new address only for a packet that carries a valid tag, a new highest packet number and a current epoch.
 4. The host gives back the same seat on a newer connection epoch. Anything sent under the old epoch is dropped, including inputs the host had already buffered.
 5. The guest resends the inputs the host never applied and continues at the input lead it had before the cut.
 
