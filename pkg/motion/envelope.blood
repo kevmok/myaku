@@ -1,0 +1,711 @@
+// Expressive procedural envelopes: composable additive Lift, Beat, and Spring channels
+// targeting GPU morph slots (0..8) or additive bone offsets on `LocalPose`.
+//
+// Strict IEEE-754 determinism: zero libm calls, zero Map/Set, zero explicit fma,
+// zero wall-clock reads, and zero heap allocations in warmed evaluation paths.
+namespace myaku_motion
+
+/// Matches `draw.MAX_GPU_MORPH_TARGETS` (8) without depending on `pkg/draw`.
+pub const ENVELOPE_MAX_MORPH_SLOTS: u64 = 8
+pub const ENVELOPE_MAX_CHANNELS: u64 = 64
+pub const ENVELOPE_MAX_BONE_OFFSETS: u64 = 32
+pub const ENVELOPE_MAX_FREQ_HZ: f32 = 240.0
+
+@derive(Copy, Eq, Show)
+pub enum EnvelopeError {
+    NonFiniteParam
+    MorphSlotOutOfRange
+    InvalidDuration
+    InvalidFrequency
+    InvalidDutyCycle
+    InvalidDamping
+    InvalidGain
+    InvalidBoneIndex
+    TooManyChannels
+    TooManyBoneOffsets
+    WeightClampOutOfRange
+    RootMotionDisallowed
+}
+
+/// First-class procedural envelope shapes evaluated with pure IEEE-754 arithmetic.
+@derive(Copy, Eq, Show)
+pub enum EnvelopeShape {
+    /// Smooth attack/hold/release rise-and-settle curve driven by trigger rising edges.
+    Lift { attack_s: f32, hold_s: f32, release_s: f32 }
+    /// Periodic rhythmic pulse with phase offset, duty cycle, downbeat accent, and seeded jitter.
+    Beat { freq_hz: f32, phase_offset: f32, duty_cycle: f32, accent_weight: f32, micro_jitter: f32 }
+    /// Second-order spring impulse response reusing `myaku_motion.SpringParams` / `step_scalar_second_order`.
+    Spring { freq_hz: f32, damping: f32, response: f32, impulse_scale: f32 }
+}
+
+/// Constructs a `Beat` shape from tempo in beats per minute.
+pub fn EnvelopeShape.beat_bpm(
+    bpm: f32,
+    phase_offset: f32 = 0.0,
+    duty_cycle: f32 = 0.5,
+    accent_weight: f32 = 1.0,
+    micro_jitter: f32 = 0.0
+) -> EnvelopeShape {
+    .Beat {
+        freq_hz: bpm / 60.0
+        phase_offset
+        duty_cycle
+        accent_weight
+        micro_jitter
+    }
+}
+
+/// Target driven by an envelope channel: either a GPU morph slot (`0..8`) or an additive bone offset.
+@derive(Copy, Eq)
+pub enum EnvelopeTarget {
+    Morph { slot: u8 }
+    Bone {
+        joint_index: u16
+        translation: math.Vec3
+        rotation_euler: math.Vec3
+        allow_root: bool = false
+    }
+}
+
+/// Declarative definition of one additive envelope channel.
+@derive(Copy, Eq)
+pub struct EnvelopeChannelDef {
+    pub shape: EnvelopeShape
+    pub target: EnvelopeTarget
+    pub gain: f32 = 1.0
+    pub bias: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub struct EnvelopeRigConfig {
+    pub seed: u64 = 0
+    pub morph_min: f32 = -1.0
+    pub morph_max: f32 = 1.0
+    pub allow_root: bool = false
+}
+
+/// Accumulated additive bone offset for one joint index.
+@derive(Copy, Eq)
+pub struct BoneOffset {
+    pub joint_index: u16 = 0
+    pub translation: math.Vec3 = math.Vec3.ZERO
+    pub rotation_euler: math.Vec3 = math.Vec3.ZERO
+    pub allow_root: bool = false
+}
+
+/// Preallocated, `Copy`, zero-heap-allocation output frame from evaluating an `EnvelopeRig`.
+/// `morph_weights` and `morph_count` map directly onto `draw.MorphPose3D`.
+@derive(Copy, Eq)
+pub struct EnvelopeOutput {
+    pub morph_weights: [f32; 8] = [0.0; 8]
+    pub morph_count: u64 = 0
+    pub bone_offsets: [BoneOffset; 32] = [BoneOffset {}; 32]
+    pub bone_count: u64 = 0
+    pub channel_values: [f32; 64] = [0.0; 64]
+    pub channel_count: u64 = 0
+    pub tick: u64 = 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hash_bone_offset(h: u64, b: BoneOffset) -> u64 {
+    let acc = core.fnv1a_u16(h, b.joint_index)
+    acc = core.fnv1a_f32(core.fnv1a_f32(core.fnv1a_f32(acc, b.translation.x), b.translation.y), b.translation.z)
+    acc = core.fnv1a_f32(core.fnv1a_f32(core.fnv1a_f32(acc, b.rotation_euler.x), b.rotation_euler.y), b.rotation_euler.z)
+    core.fnv1a_bool(acc, b.allow_root)
+}
+
+/// Deterministic 64-bit FNV-1a hash of evaluated morph weights, bone offsets, and channel values.
+@budget(max_heap_allocs: 0)
+pub fn EnvelopeOutput.hash(out: EnvelopeOutput) -> u64 {
+    let h = core.fnv1a_u64(core.FNV1A_OFFSET_BASIS, out.tick)
+    h = core.fnv1a_u64(h, out.morph_count)
+    for i in 0..ENVELOPE_MAX_MORPH_SLOTS {
+        h = core.fnv1a_f32(h, out.morph_weights[i])
+    }
+    h = core.fnv1a_u64(h, out.bone_count)
+    let bc = std.num.min(out.bone_count, ENVELOPE_MAX_BONE_OFFSETS)
+    for i in 0..bc {
+        h = hash_bone_offset(h, out.bone_offsets[i])
+    }
+    h = core.fnv1a_u64(h, out.channel_count)
+    let cc = std.num.min(out.channel_count, ENVELOPE_MAX_CHANNELS)
+    for i in 0..cc {
+        h = core.fnv1a_f32(h, out.channel_values[i])
+    }
+    h
+}
+
+/// Copies the active morph weights into `dst` without allocating (compatible with `MorphWeights.values`).
+/// Returns the number of weights written.
+@budget(max_heap_allocs: 0)
+pub fn EnvelopeOutput.to_morph_values(out: EnvelopeOutput, mut dst: [f32]) -> u64 {
+    let n = std.num.min(std.num.min(out.morph_count, ENVELOPE_MAX_MORPH_SLOTS), dst.len)
+    for i in 0..n {
+        dst[i] = out.morph_weights[i]
+    }
+    n
+}
+
+/// Allocates a `MorphWeights` buffer containing the active procedural morph slots.
+pub fn EnvelopeOutput.to_morph_weights(out: EnvelopeOutput) -> MorphWeights {
+    let n = std.num.min(out.morph_count, ENVELOPE_MAX_MORPH_SLOTS)
+    let values = Vec.filled<f32>(n, 0.0)
+    for i in 0..n {
+        values[i] = out.morph_weights[i]
+    }
+    MorphWeights { values }
+}
+
+/// Pure-IEEE XYZ Euler (radians) to unit quaternion using `quat_from_axis_turns` (zero libm).
+@budget(max_heap_allocs: 0)
+pub fn euler_xyz_to_quat(euler_rad: math.Vec3) -> math.Quat {
+    if !euler_rad.is_finite() {
+        return math.Quat.IDENTITY
+    }
+    let qx = quat_from_axis_turns(math.Vec3.X, euler_rad.x)
+    let qy = quat_from_axis_turns(math.Vec3.Y, euler_rad.y)
+    let qz = quat_from_axis_turns(math.Vec3.Z, euler_rad.z)
+    qz.mul(qy).mul(qx).normalize_or_identity()
+}
+
+/// Applies accumulated additive bone offsets onto `pose` with zero heap allocations.
+/// Preserves unit quaternions and refuses to mutate root locomotion (`joint_index == 0`)
+/// unless that offset explicitly sets `allow_root: true`.
+@budget(max_heap_allocs: 0)
+pub fn apply_envelopes_to_pose(out: EnvelopeOutput, mut pose: LocalPose) {
+    let joint_count = pose.joint_count()
+    let bc = std.num.min(out.bone_count, ENVELOPE_MAX_BONE_OFFSETS)
+    for i in 0..bc {
+        let off = out.bone_offsets[i]
+        let ji = off.joint_index.to_u64()
+        if ji >= joint_count {
+            continue
+        }
+        if ji == 0 && !off.allow_root {
+            continue
+        }
+        if off.translation.is_finite() {
+            let t = LocalPose.get_translation(pose, ji)
+            LocalPose.set_translation(mut pose, ji, t.add(off.translation))
+        }
+        if off.rotation_euler.is_finite() {
+            let dq = euler_xyz_to_quat(off.rotation_euler)
+            let q = LocalPose.get_rotation(pose, ji)
+            LocalPose.set_rotation(mut pose, ji, q.mul(dq).normalize_or_identity())
+        }
+    }
+}
+
+/// Deterministic FNV-1a hash of every joint TRS in `pose` for byte-exact replay verification.
+@budget(max_heap_allocs: 0)
+pub fn hash_local_pose(pose: LocalPose) -> u64 {
+    let n = pose.joint_count()
+    let h = core.fnv1a_u64(core.FNV1A_OFFSET_BASIS, n)
+    for i in 0..n {
+        h = core.fnv1a_f32(h, pose.rows.tx[i])
+        h = core.fnv1a_f32(h, pose.rows.ty[i])
+        h = core.fnv1a_f32(h, pose.rows.tz[i])
+        h = core.fnv1a_f32(h, pose.rows.qx[i])
+        h = core.fnv1a_f32(h, pose.rows.qy[i])
+        h = core.fnv1a_f32(h, pose.rows.qz[i])
+        h = core.fnv1a_f32(h, pose.rows.qw[i])
+        h = core.fnv1a_f32(h, pose.rows.sx[i])
+        h = core.fnv1a_f32(h, pose.rows.sy[i])
+        h = core.fnv1a_f32(h, pose.rows.sz[i])
+    }
+    h
+}
+
+@derive(Copy, Eq)
+priv struct EnvelopeChannelState {
+    phase: f32 = 0.0
+    beat_index: u64 = 0
+    jitter: f32 = 1.0
+    rng: core.SeededRng
+    lift_stage: u8 = 0
+    lift_time: f32 = 0.0
+    lift_start_val: f32 = 0.0
+    last_val: f32 = 0.0
+    last_trigger: f32 = 0.0
+    pending_trigger: f32 = 0.0
+    spring: ScalarSpringState = ScalarSpringState {}
+    coeffs: SecondOrderCoeffs = SecondOrderCoeffs { k1: 0.0, k2: 1.0, k3: 0.0 }
+}
+
+priv fn validate_channel_def(def: EnvelopeChannelDef, rig_allow_root: bool) fails { EnvelopeError } {
+    if !def.gain.is_finite() || !def.bias.is_finite() {
+        fail .NonFiniteParam
+    }
+    match def.shape {
+        .Lift { attack_s, hold_s, release_s } => {
+            if !attack_s.is_finite() || !hold_s.is_finite() || !release_s.is_finite() {
+                fail .NonFiniteParam
+            }
+            if attack_s < 0.0 || hold_s < 0.0 || release_s < 0.0 {
+                fail .InvalidDuration
+            }
+            if attack_s + hold_s + release_s <= 0.0 {
+                fail .InvalidDuration
+            }
+        }
+        .Beat { freq_hz, phase_offset, duty_cycle, accent_weight, micro_jitter } => {
+            if !freq_hz.is_finite() || !phase_offset.is_finite() || !duty_cycle.is_finite()
+                || !accent_weight.is_finite() || !micro_jitter.is_finite() {
+                fail .NonFiniteParam
+            }
+            if freq_hz <= 0.0 || freq_hz > ENVELOPE_MAX_FREQ_HZ {
+                fail .InvalidFrequency
+            }
+            if duty_cycle <= 0.0 || duty_cycle > 1.0 {
+                fail .InvalidDutyCycle
+            }
+            if accent_weight < 0.0 || micro_jitter < 0.0 || micro_jitter > 1.0 {
+                fail .InvalidGain
+            }
+        }
+        .Spring { freq_hz, damping, response, impulse_scale } => {
+            if !freq_hz.is_finite() || !damping.is_finite() || !response.is_finite() || !impulse_scale.is_finite() {
+                fail .NonFiniteParam
+            }
+            if freq_hz <= 0.0 || freq_hz > ENVELOPE_MAX_FREQ_HZ {
+                fail .InvalidFrequency
+            }
+            if damping < 0.0 {
+                fail .InvalidDamping
+            }
+        }
+    }
+    match def.target {
+        .Morph { slot } => {
+            if slot.to_u64() >= ENVELOPE_MAX_MORPH_SLOTS {
+                fail .MorphSlotOutOfRange
+            }
+        }
+        .Bone { joint_index, translation, rotation_euler, allow_root } => {
+            if !translation.is_finite() || !rotation_euler.is_finite() {
+                fail .NonFiniteParam
+            }
+            if joint_index.to_u64() >= MAX_JOINTS {
+                fail .InvalidBoneIndex
+            }
+            if joint_index == 0 && !allow_root && !rig_allow_root {
+                fail .RootMotionDisallowed
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wrap_phase01(p: f32) -> (f32, u64) {
+    if !p.is_finite() {
+        return (0.0, 0)
+    }
+    let wrapped: f32 = p
+    let wraps: u64 = 0
+    while wrapped >= 1.0 {
+        wrapped -= 1.0
+        wraps += 1
+        if wraps >= 1024 {
+            wrapped = wrapped - std.f32.floor(wrapped)
+            break
+        }
+    }
+    while wrapped < 0.0 {
+        wrapped += 1.0
+    }
+    if wrapped >= 1.0 || wrapped < 0.0 || !wrapped.is_finite() {
+        wrapped = 0.0
+    }
+    (wrapped, wraps)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn init_channel_state(def: EnvelopeChannelDef, seed: u64, channel_idx: u64) -> EnvelopeChannelState {
+    let rng = core.SeededRng.fork_stream(seed, 0x454E565F00000000 ^ (channel_idx + 1))
+    let (phase, _): (f32, u64) = match def.shape {
+        .Beat { phase_offset, .. } => wrap_phase01(phase_offset)
+        _ => (0.0, 0)
+    }
+    let coeffs = match def.shape {
+        .Spring { freq_hz, damping, response, .. } => SecondOrderCoeffs.from_params(SpringParams {
+            freq_hz, damping, response
+        })
+        _ => SecondOrderCoeffs { k1: 0.0, k2: 1.0, k3: 0.0 }
+    }
+    let jitter: f32 = match def.shape {
+        .Beat { micro_jitter, .. } => {
+            if micro_jitter > 0.0 {
+                1.0 + (rng.next_f32_unit() * 2.0 - 1.0) * micro_jitter
+            } else {
+                1.0
+            }
+        }
+        _ => 1.0
+    }
+    EnvelopeChannelState { phase, jitter, rng, coeffs }
+}
+
+/// Deterministic, composable procedural envelope rig.
+/// All validation and slot-mapping allocations happen in `EnvelopeRig.new`;
+/// `step_warm` and `step` run with `@budget(max_heap_allocs: 0)`.
+pub struct EnvelopeRig {
+    pub config: EnvelopeRigConfig
+    pub channels: Vec<EnvelopeChannelDef>
+    priv states: Vec<EnvelopeChannelState>
+    priv bone_slots: Vec<i32>
+    priv bone_template: [BoneOffset; 32]
+    priv bone_count: u64
+    priv morph_count: u64
+    pub tick: u64 = 0
+}
+
+/// Validates channel definitions and builds a preallocated `EnvelopeRig`.
+pub fn EnvelopeRig.new(defs: [EnvelopeChannelDef], config: EnvelopeRigConfig = EnvelopeRigConfig {})
+    -> EnvelopeRig fails { EnvelopeError } {
+    if !config.morph_min.is_finite() || !config.morph_max.is_finite() {
+        fail .NonFiniteParam
+    }
+    if config.morph_min > config.morph_max {
+        fail .WeightClampOutOfRange
+    }
+    if defs.len > ENVELOPE_MAX_CHANNELS {
+        fail .TooManyChannels
+    }
+    let channels: Vec<EnvelopeChannelDef> = Vec.with_capacity<EnvelopeChannelDef>(defs.len)
+    let states: Vec<EnvelopeChannelState> = Vec.with_capacity<EnvelopeChannelState>(defs.len)
+    let bone_slots: Vec<i32> = Vec.with_capacity<i32>(defs.len)
+    let bone_template: [BoneOffset; 32] = [BoneOffset {}; 32]
+    let bone_count: u64 = 0
+    let morph_count: u64 = 0
+    for i in 0..defs.len {
+        let def = defs[i]
+        validate_channel_def(def, config.allow_root)?
+        let slot_idx: i32 = -1
+        match def.target {
+            .Morph { slot } => {
+                let end = slot.to_u64() + 1
+                if end > morph_count {
+                    morph_count = end
+                }
+            }
+            .Bone { joint_index, allow_root, .. } => {
+                let effective_allow_root = allow_root || config.allow_root
+                let found: i32 = -1
+                for bi in 0..bone_count {
+                    if bone_template[bi].joint_index == joint_index {
+                        found = bi.to_i32()
+                        if effective_allow_root {
+                            bone_template[bi].allow_root = true
+                        }
+                        break
+                    }
+                }
+                if found < 0 {
+                    if bone_count >= ENVELOPE_MAX_BONE_OFFSETS {
+                        fail .TooManyBoneOffsets
+                    }
+                    bone_template[bone_count] = BoneOffset {
+                        joint_index
+                        translation: math.Vec3.ZERO
+                        rotation_euler: math.Vec3.ZERO
+                        allow_root: effective_allow_root
+                    }
+                    found = bone_count.to_i32()
+                    bone_count += 1
+                }
+                slot_idx = found
+            }
+        }
+        channels.push(def)
+        states.push(init_channel_state(def, config.seed, i))
+        bone_slots.push(slot_idx)
+    }
+    EnvelopeRig {
+        config
+        channels: move channels
+        states: move states
+        bone_slots: move bone_slots
+        bone_template
+        bone_count
+        morph_count
+        tick: 0
+    }
+}
+
+/// Resets all channel states and seeded RNG streams to tick 0. Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn EnvelopeRig.reset(mut rig: EnvelopeRig) {
+    for i in 0..rig.channels.len() {
+        rig.states[i] = init_channel_state(rig.channels[i], rig.config.seed, i)
+    }
+    rig.tick = 0
+}
+
+pub fn EnvelopeRig.channel_count(rig: EnvelopeRig) -> u64 { rig.channels.len() }
+pub fn EnvelopeRig.morph_count(rig: EnvelopeRig) -> u64 { rig.morph_count }
+pub fn EnvelopeRig.bone_count(rig: EnvelopeRig) -> u64 { rig.bone_count }
+
+/// Queues a programmatic trigger (Lift rise or Spring velocity impulse) on one channel.
+@budget(max_heap_allocs: 0)
+pub fn EnvelopeRig.trigger_channel(mut rig: EnvelopeRig, index: u64, amount: f32 = 1.0) {
+    if index >= rig.states.len() || !amount.is_finite() {
+        return
+    }
+    rig.states[index].pending_trigger += amount
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_lift(
+    mut st: EnvelopeChannelState,
+    attack_s: f32,
+    hold_s: f32,
+    release_s: f32,
+    trigger: f32,
+    dt_s: f32
+) -> f32 {
+    let rising = trigger > 0.0 && st.last_trigger <= 0.0
+    st.last_trigger = trigger
+    if rising {
+        st.lift_start_val = st.last_val
+        st.lift_time = 0.0
+        if attack_s > 0.0 {
+            st.lift_stage = 1
+        } else if hold_s > 0.0 {
+            st.lift_stage = 2
+        } else if release_s > 0.0 {
+            st.lift_stage = 3
+        } else {
+            st.lift_stage = 0
+        }
+    }
+    let val: f32 = 0.0
+    if st.lift_stage == 1 {
+        st.lift_time += dt_s
+        if st.lift_time >= attack_s {
+            let overflow = st.lift_time - attack_s
+            st.lift_time = overflow
+            if hold_s > 0.0 {
+                st.lift_stage = 2
+                val = 1.0
+                if st.lift_time >= hold_s {
+                    st.lift_time -= hold_s
+                    if release_s > 0.0 {
+                        st.lift_stage = 3
+                        val = 1.0 - sstep01(st.lift_time / release_s)
+                        if st.lift_time >= release_s {
+                            st.lift_stage = 0
+                            st.lift_time = 0.0
+                            val = 0.0
+                        }
+                    } else {
+                        st.lift_stage = 0
+                        st.lift_time = 0.0
+                        val = 0.0
+                    }
+                }
+            } else if release_s > 0.0 {
+                st.lift_stage = 3
+                val = 1.0 - sstep01(st.lift_time / release_s)
+                if st.lift_time >= release_s {
+                    st.lift_stage = 0
+                    st.lift_time = 0.0
+                    val = 0.0
+                }
+            } else {
+                st.lift_stage = 0
+                st.lift_time = 0.0
+                val = 1.0
+            }
+        } else {
+            let u = sstep01(st.lift_time / attack_s)
+            val = st.lift_start_val + (1.0 - st.lift_start_val) * u
+        }
+    } else if st.lift_stage == 2 {
+        st.lift_time += dt_s
+        if st.lift_time >= hold_s {
+            st.lift_time -= hold_s
+            if release_s > 0.0 {
+                st.lift_stage = 3
+                val = 1.0 - sstep01(st.lift_time / release_s)
+                if st.lift_time >= release_s {
+                    st.lift_stage = 0
+                    st.lift_time = 0.0
+                    val = 0.0
+                }
+            } else {
+                st.lift_stage = 0
+                st.lift_time = 0.0
+                val = 0.0
+            }
+        } else {
+            val = 1.0
+        }
+    } else if st.lift_stage == 3 {
+        st.lift_time += dt_s
+        if st.lift_time >= release_s {
+            st.lift_stage = 0
+            st.lift_time = 0.0
+            val = 0.0
+        } else {
+            val = 1.0 - sstep01(st.lift_time / release_s)
+        }
+    }
+    st.last_val = if val.is_finite() { val } else { 0.0 }
+    st.last_val
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_beat(
+    mut st: EnvelopeChannelState,
+    freq_hz: f32,
+    duty_cycle: f32,
+    accent_weight: f32,
+    micro_jitter: f32,
+    dt_s: f32
+) -> f32 {
+    let raw_phase = st.phase
+    let pulse: f32 = if raw_phase < duty_cycle {
+        let u = raw_phase / duty_cycle
+        let raised_cos = 0.5 * (1.0 - cos_turns(u))
+        let accent = if (st.beat_index & 3) == 0 { accent_weight } else { 1.0 }
+        raised_cos * accent * st.jitter
+    } else {
+        0.0
+    }
+    let (next_phase, wraps) = wrap_phase01(st.phase + freq_hz * dt_s)
+    st.phase = next_phase
+    if wraps > 0 {
+        st.beat_index += wraps
+        if micro_jitter > 0.0 {
+            st.jitter = 1.0 + (st.rng.next_f32_unit() * 2.0 - 1.0) * micro_jitter
+        } else {
+            st.jitter = 1.0
+        }
+    }
+    st.last_val = if pulse.is_finite() { pulse } else { 0.0 }
+    st.last_val
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_spring_env(
+    mut st: EnvelopeChannelState,
+    impulse_scale: f32,
+    trigger: f32,
+    dt_s: f32
+) -> f32 {
+    if trigger != 0.0 && trigger.is_finite() {
+        st.spring.yd += trigger * impulse_scale
+    }
+    let y = step_scalar_second_order(mut st.spring, st.coeffs, 0.0, dt_s)
+    st.last_val = if y.is_finite() { y } else { 0.0 }
+    st.last_val
+}
+
+/// Warmed zero-allocation evaluation kernel updating `out` in place.
+/// Identical seed + channel definitions + triggers + `dt_s` produce byte-identical output.
+@budget(max_heap_allocs: 0)
+pub fn EnvelopeRig.step_warm(mut rig: EnvelopeRig, triggers: [f32], dt_s: f32, mut out: EnvelopeOutput) {
+    let dt = if dt_s.is_finite() && dt_s > 0.0 { dt_s } else { 0.0 }
+    for m in 0..ENVELOPE_MAX_MORPH_SLOTS {
+        out.morph_weights[m] = 0.0
+    }
+    out.morph_count = rig.morph_count
+    out.bone_count = rig.bone_count
+    for bi in 0..rig.bone_count {
+        out.bone_offsets[bi] = rig.bone_template[bi]
+    }
+    let n = rig.channels.len()
+    out.channel_count = n
+    for i in 0..ENVELOPE_MAX_CHANNELS {
+        if i >= n {
+            out.channel_values[i] = 0.0
+        }
+    }
+    for i in 0..n {
+        let def = rig.channels[i]
+        let raw_trig = if i < triggers.len && triggers[i].is_finite() { triggers[i] } else { 0.0 }
+        let trig = raw_trig + rig.states[i].pending_trigger
+        rig.states[i].pending_trigger = 0.0
+        let raw: f32 = match def.shape {
+            .Lift { attack_s, hold_s, release_s } => {
+                step_lift(mut rig.states[i], attack_s, hold_s, release_s, trig, dt)
+            }
+            .Beat { freq_hz, duty_cycle, accent_weight, micro_jitter, .. } => {
+                step_beat(mut rig.states[i], freq_hz, duty_cycle, accent_weight, micro_jitter, dt)
+            }
+            .Spring { impulse_scale, .. } => {
+                step_spring_env(mut rig.states[i], impulse_scale, trig, dt)
+            }
+        }
+        let val = raw * def.gain + def.bias
+        let safe_val = if val.is_finite() { val } else { 0.0 }
+        out.channel_values[i] = safe_val
+        match def.target {
+            .Morph { slot } => {
+                let s = slot.to_u64()
+                if s < ENVELOPE_MAX_MORPH_SLOTS {
+                    out.morph_weights[s] += safe_val
+                }
+            }
+            .Bone { translation, rotation_euler, .. } => {
+                let bi = rig.bone_slots[i]
+                if bi >= 0 && bi.to_u64() < rig.bone_count {
+                    let u = bi.to_u64()
+                    out.bone_offsets[u].translation = out.bone_offsets[u].translation.add(translation.scale(safe_val))
+                    out.bone_offsets[u].rotation_euler = out.bone_offsets[u].rotation_euler.add(rotation_euler.scale(safe_val))
+                }
+            }
+        }
+    }
+    for m in 0..rig.morph_count {
+        out.morph_weights[m] = clamp_f32(out.morph_weights[m], rig.config.morph_min, rig.config.morph_max)
+    }
+    rig.tick += 1
+    out.tick = rig.tick
+}
+
+/// Free-function entry point for the warmed zero-allocation envelope evaluation kernel.
+@budget(max_heap_allocs: 0)
+pub fn evaluate_envelopes_warm(mut rig: EnvelopeRig, triggers: [f32], dt_s: f32, mut out: EnvelopeOutput) {
+    EnvelopeRig.step_warm(mut rig, triggers, dt_s, mut out)
+}
+
+/// Evaluates one tick and returns a fresh stack-allocated `EnvelopeOutput` with zero heap allocs.
+@budget(max_heap_allocs: 0)
+pub fn EnvelopeRig.step(mut rig: EnvelopeRig, triggers: [f32], dt_s: f32) -> EnvelopeOutput {
+    let out = EnvelopeOutput {}
+    EnvelopeRig.step_warm(mut rig, triggers, dt_s, mut out)
+    out
+}
+
+/// Applies `out` onto `pose` with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn EnvelopeRig.apply_to_pose(rig: EnvelopeRig, out: EnvelopeOutput, mut pose: LocalPose) {
+    let _ = rig
+    apply_envelopes_to_pose(out, mut pose)
+}
+
+/// Deterministic FNV-1a hash of the rig's internal channel states (including RNG streams).
+@budget(max_heap_allocs: 0)
+pub fn EnvelopeRig.state_hash(rig: EnvelopeRig) -> u64 {
+    let h = core.fnv1a_u64(core.FNV1A_OFFSET_BASIS, rig.config.seed)
+    h = core.fnv1a_u64(h, rig.tick)
+    h = core.fnv1a_u64(h, rig.channels.len())
+    for i in 0..rig.states.len() {
+        let s = rig.states[i]
+        h = core.fnv1a_f32(h, s.phase)
+        h = core.fnv1a_u64(h, s.beat_index)
+        h = core.fnv1a_f32(h, s.jitter)
+        h = core.fnv1a_u64(h, s.rng.state)
+        h = core.fnv1a_u8(h, s.lift_stage)
+        h = core.fnv1a_f32(h, s.lift_time)
+        h = core.fnv1a_f32(h, s.lift_start_val)
+        h = core.fnv1a_f32(h, s.last_val)
+        h = core.fnv1a_f32(h, s.last_trigger)
+        h = core.fnv1a_f32(h, s.pending_trigger)
+        h = core.fnv1a_f32(h, s.spring.xp)
+        h = core.fnv1a_f32(h, s.spring.y)
+        h = core.fnv1a_f32(h, s.spring.yd)
+    }
+    h
+}
