@@ -48,10 +48,13 @@ The two output documents each decode as `TargetShaderManifest`. Pass their
 `.manifest` field to the corresponding main or Studio resolver. Paths inside
 the documents are relative to the game root, under `shaders/cooked/`.
 
-The optional Blood test uses Git and Windows tar to snapshot the committed
-Blood sources at HEAD into a temporary directory. It stages the test fixture
-and DXIL there and checks both inventories, DXBC envelopes and both digests
-with the actual draw package. Populate Blood's dependency cache first.
+By default, the Blood test copies tracked `.blood` files and `package.lock`
+from the working tree, including uncommitted edits. Add new files to Git
+before testing. Use `-WorkingTree` to request this explicitly or `-Ref HEAD`
+to test a committed revision with Git and Windows tar. `-DxilDir` is an alias
+for `-OutDir`. The test stages the fixture and DXIL in a temporary directory
+and checks both inventories, DXBC envelopes and both digests with the actual
+draw package. Populate Blood's dependency cache first.
 
 ## W12a observations on Thor
 

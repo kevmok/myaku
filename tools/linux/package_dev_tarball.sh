@@ -19,7 +19,11 @@ work=$(realpath "$(mktemp -d)")
 trap 'rm -rf "$work"' EXIT
 stage="$work/myaku"
 mkdir "$stage"
-cp "$(tools/sdl3_pin.sh --print-dylib)" "$stage/libSDL3.so.0"
+sdl_dylib=$(tools/sdl3_pin.sh --print-dylib)
+# The native test stub has an absolute SONAME. Link packages against the
+# portable library and also repair any executable reused from the build cache.
+export LIBRARY_PATH="${sdl_dylib%/*}"
+cp "$sdl_dylib" "$stage/libSDL3.so.0"
 cp LICENSE THIRD_PARTY_NOTICES.md "$stage/"
 blood build --frozen --release apps/player -o "$stage/myaku-player"
 blood build --frozen --dev apps/lab -o "$work/packer"
@@ -97,8 +101,11 @@ done
 unset LD_LIBRARY_PATH LIBRARY_PATH
 [[ -z $(patchelf --print-rpath "$stage/libSDL3.so.0") ]] || die "unexpected search path in pinned SDL"
 for exe in "$stage/myaku-player" "$stage/creator-player"; do
+    patchelf --replace-needed "$sdl_dylib" libSDL3.so.0 "$exe"
     patchelf --set-rpath "\$ORIGIN" "$exe"
     [[ $(patchelf --print-rpath "$exe") == "\$ORIGIN" ]] || die "unexpected search path"
+    readelf -d "$exe" | awk '/\(NEEDED\)/ && index($0, "/") { print > "/dev/stderr"; bad = 1 } END { exit bad }' ||
+        die "non-relocatable dependency in $exe"
     readelf -h "$exe" | grep -q 'Advanced Micro Devices X86-64' || die "wrong ELF architecture"
     [[ $(ldd "$exe" | awk '/libSDL3.so.0 =>/{print $3}') == "$stage/libSDL3.so.0" ]] || die "wrong SDL resolution"
     [[ $("$exe" --backend-version) == 3004022 ]] || die "wrong SDL version"

@@ -159,37 +159,32 @@ else
             cp "$built_so" "$tmp/link-libSDL3.so"
             patchelf --set-soname "$dylib" "$tmp/link-libSDL3.so"
         else
-            link_cmd=$(ninja -C "$tmp/build" -t commands libSDL3.so.0 | grep -E -- '-shared([[:space:]]|$)' | tail -n 1)
-            [[ -n "$link_cmd" ]] || die "unable to extract SDL3 shared link command from ninja"
-            python3 - "$tmp/build" "$link_cmd" "$dylib" "$tmp/link-libSDL3.so" <<'PY'
-import shlex, subprocess, sys
-cwd, cmd, soname, out_path = sys.argv[1:5]
-argv = shlex.split(cmd)
-out_argv = []
-i = 0
-replaced_soname = False
-replaced_out = False
-while i < len(argv):
-    tok = argv[i]
-    if tok == "-o" and i + 1 < len(argv):
-        out_argv.extend(["-o", out_path])
-        replaced_out = True
-        i += 2
-        continue
-    if tok.startswith("-Wl,-soname,"):
-        out_argv.append("-Wl,-soname," + soname)
-        replaced_soname = True
-    elif tok == "-soname" and i + 1 < len(argv):
-        out_argv.extend(["-soname", soname])
-        replaced_soname = True
-        i += 2
-        continue
-    else:
-        out_argv.append(tok)
-    i += 1
-if not replaced_out or not replaced_soname:
-    raise SystemExit(f"failed to rewrite SDL3 link command (out={replaced_out}, soname={replaced_soname})")
-subprocess.run(out_argv, cwd=cwd, check=True)
+            python3 - "$tmp/build" "$dylib" "$tmp/link-libSDL3.so" <<'PY'
+import itertools, shlex, subprocess, sys
+
+def link_argv(command, soname, output):
+    # Ninja wraps CMake's link step in ": && ... && :". Never run a shell.
+    lexer = shlex.shlex(command, posix=True, punctuation_chars="&")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    for separator, tokens in itertools.groupby(lexer, lambda token: token == "&&"):
+        argv = list(tokens)
+        if separator or argv[0] == ":" or "-shared" not in argv or "-o" not in argv[:-1]:
+            continue
+        argv[argv.index("-o") + 1] = output
+        for i, token in enumerate(argv):
+            if token == "-Wl,-soname,libSDL3.so.0":
+                argv[i] = "-Wl,-soname," + soname
+                return argv
+            if token == "-soname" and argv[i + 1:i + 2] == ["libSDL3.so.0"]:
+                argv[i + 1] = soname
+                return argv
+    raise SystemExit("cannot find SDL3 shared linker invocation with -o and libSDL3.so.0 SONAME in Ninja command")
+
+cwd, soname, output = sys.argv[1:]
+commands = subprocess.check_output(["ninja", "-t", "commands", "libSDL3.so.0"], cwd=cwd, text=True)
+command = next((line for line in reversed(commands.splitlines()) if "-shared" in line), "")
+subprocess.run(link_argv(command, soname, output), cwd=cwd, check=True)
 PY
         fi
         verify_linux_soname "$tmp/link-libSDL3.so" "$dylib"
