@@ -255,6 +255,20 @@ export class Canvas2D {
     return pixels
   }
 
+  setAtlas(atlas) {
+    const gl = this.gl
+    const limit = gl.getParameter(gl.MAX_TEXTURE_SIZE)
+    if (![atlas?.width, atlas?.height].every(n => validSize(n) && n <= limit)
+        || !(atlas.rgba instanceof Uint8Array) || atlas.rgba.length !== atlas.width * atlas.height * 4) {
+      throw new RangeError('Invalid RGBA8 atlas')
+    }
+    this.#atlas = { width: atlas.width, height: atlas.height, rgba: new Uint8Array(atlas.rgba) }
+    if (this.#gpu) {
+      gl.deleteTexture(this.#gpu.atlas)
+      this.#gpu.atlas = texture(gl, this.#atlas)
+    }
+  }
+
   dispose() {
     this.#events.abort()
     if (!this.#gpu) return

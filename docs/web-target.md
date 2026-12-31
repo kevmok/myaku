@@ -26,10 +26,11 @@ Declare `caps: []` and use path dependencies on the required subset of `core`, `
 
 The default is `web3d` for `dimension: "3d"` and `web2d` otherwise. An explicit tier selects the browser services without changing the game's simulation dimension.
 
-* `--sdk DIR` selects the engine root containing `pkg/{core,assets,project,web_host}`. Otherwise the CLI checks `MYAKU_SDK_DIR`, a detected checkout and the installed SDK store. A desktop-only SDK may lack `web_host`.
+* `--sdk DIR` selects the engine root containing `pkg/{core,assets,project,web_host}`. Otherwise the CLI checks the installation's `share/myaku/web_sdk`, then `MYAKU_SDK_DIR`, a detected checkout and the installed SDK store. A desktop-only SDK may lack `web_host`.
 * `--web-runtime DIR` selects the directory containing the HTML template and browser modules. The default search checks the installation's `share/myaku/web`, then the SDK or checkout's `web/`.
 * `--asset-allow PATH` requires an exact sorted list of shipping paths, one per line, including the cooked assets manifest. See [assets.allow](../tests/creator/arcade_aim2d/assets.allow).
-* Web3D builds `tools/material_cook` from the checkout or uses `material_cook` beside the installed CLI. Supply `--wgsl-dir DIR` to reuse a cooked shipping index and three packs. The cooker still verifies every pack. Pass `--material` and `--material-desc` together to add an ABI 1 Pbr3D creator fragment.
+* Web3D uses the pre-cooked audited shipping WGSL in `share/myaku/web_shaders` (for installed builds) or builds `tools/material_cook` from the checkout. Supply `--wgsl-dir DIR` to reuse a cooked shipping index and three packs; the CLI validates every shipping and creator pack directly via `web_host.verify_web_wgsl_pack_json`. Pass `--material` and `--material-desc` together to add an ABI 1 Pbr3D creator fragment (custom material cooking requires a checkout or neighboring `material_cook` executable).
+* After `bootMyakuWeb()` resolves, a 2D creator can decode packed sprite textures via `app.host.readAssetBytes(assetId)` and upload them directly with `app.renderer.setAtlas({ width, height, rgba })` without booting twice.
 
 ## Publish and verify
 

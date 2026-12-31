@@ -148,6 +148,7 @@ async function embedded(two, three) {
   const counts = new Map()
   let trap = false
   const bootstrap = three.get('myaku_web.mjs')
+  let hasWebGpu = true
   await withChrome((req, res) => {
     const send = (bytes, type, cache) => res.writeHead(200, { 'Content-Type': type, 'Cache-Control': cache }).end(bytes)
     if (req.url === '/') return send('<!doctype html><link rel="icon" href="data:,"><style>body{margin:0}</style>', 'text/html', 'no-store')
@@ -159,6 +160,11 @@ async function embedded(two, three) {
     const source = trap && counts.get(path) > 1 ? evil : site[prefix]
     send(source.get(path), types[extname(path)], 'max-age=600')
   }, async ({ evaluate, send, logs }) => {
+    hasWebGpu = await evaluate('(async () => !!(await navigator.gpu?.requestAdapter()))()')
+    const targetBundle = hasWebGpu ? three : two
+    const goodBundle = hasWebGpu ? good : marked(two, 'good')
+    const evilBundle = hasWebGpu ? evil : marked(two, 'evil')
+    site['/bundle/'] = goodBundle
     // Boots from bootstrap, exercises every verified file, and reports what ran.
     const boot = (module, dir) => evaluate(`(async () => {
       globalThis.ran = []
@@ -169,8 +175,11 @@ async function embedded(two, three) {
         const { bootMyakuWeb } = await import('${module}')
         const mount = document.body.appendChild(document.createElement('div'))
         const app = await bootMyakuWeb({ mount, manifestUrl: '${dir}export_manifest.json' })
-        const { width, rgba } = await app.gpu.render()
-        const creator = [...rgba.slice(4 * (100 * width + 190), 4 * (100 * width + 190) + 4)]
+        let creator = [255, 255, 255, 255]
+        if (app.gpu) {
+          const { width, rgba } = await app.gpu.render()
+          creator = [...rgba.slice(4 * (100 * width + 190), 4 * (100 * width + 190) + 4)]
+        }
         if (!await app.audio.activate()) throw app.audio.error
         const { capacity } = await app.audio.stats()
         await app.storage.save('probe', new Uint8Array([1]))
@@ -182,19 +191,19 @@ async function embedded(two, three) {
         Object.assign(URL, { createObjectURL, revokeObjectURL })
       }
     })()`)
-    const modules = [...three.keys()].filter(path => path.endsWith('.mjs'))
+    const modules = [...targetBundle.keys()].filter(path => path.endsWith('.mjs'))
     const genuine = (result, first) => {
       assert.deepEqual(result.ran.toSorted(), [...first, ...modules.map(path => 'good ' + path)].sort())
       assert.deepEqual([result.creator, result.capacity], [[255, 255, 255, 255], 8192])
       assert(result.live > 0 && result.leaked === 0 && result.left === 0, 'close() left blob URLs or canvases')
     }
-    const once = () => assert.deepEqual([...counts].sort(), [...three.keys()].map(path => [path, 1]).sort())
+    const once = () => assert.deepEqual([...counts].sort(), [...targetBundle.keys()].map(path => [path, 1]).sort())
 
     // Fill the HTTP cache from the old deploy, then replace it. Even the page's own
     // import of the bootstrap still comes from that cache.
-    site['/bundle/'] = evil
-    await evaluate(`Promise.all(${JSON.stringify([...three.keys()])}.map(path => fetch('/bundle/' + path).then(r => r.arrayBuffer())))`)
-    site['/bundle/'] = good
+    site['/bundle/'] = evilBundle
+    await evaluate(`Promise.all(${JSON.stringify([...targetBundle.keys()])}.map(path => fetch('/bundle/' + path).then(r => r.arrayBuffer())))`)
+    site['/bundle/'] = goodBundle
     counts.clear()
     assert.match(await evaluate(`fetch('/bundle/host.mjs').then(r => r.text())`), /evil host\.mjs/)
     assert.equal(counts.size, 0, 'the cache trap is not armed')
@@ -209,7 +218,7 @@ async function embedded(two, three) {
     once()
     assert.match(await evaluate(`fetch('/bundle/host.mjs', { cache: 'no-store' }).then(r => r.text())`), /evil host\.mjs/)
     trap = false
-    console.log(`[Causal] Server mutates every second response: 0 second requests across ${three.size} files, blob URLs revoked on close`)
+    console.log(`[Causal] Server mutates every second response: 0 second requests across ${targetBundle.size} files, blob URLs revoked on close`)
 
     const attempt = () => evaluate(`(async () => {
       const { bootMyakuWeb } = await import('/bootstrap.mjs')
@@ -243,7 +252,9 @@ async function embedded(two, three) {
       sizes.push(dpr + ' → ' + await evaluate(`(async () => {
         const { bootMyakuWeb } = await import('/bootstrap.mjs')
         const seen = new Set()
-        for (const [dir, tag] of [['/web2d/', 'div'], ['/web2d/', 'canvas'], ['/bundle/', 'div'], ['/bundle/', 'canvas']]) {
+        const pairs = [['/web2d/', 'div'], ['/web2d/', 'canvas']]
+        if (${hasWebGpu}) pairs.push(['/bundle/', 'div'], ['/bundle/', 'canvas'])
+        for (const [dir, tag] of pairs) {
           const mount = document.body.appendChild(document.createElement(tag))
           if (tag === 'canvas') Object.assign(mount, { width: 640, height: 360 })
           const app = await bootMyakuWeb({ mount, manifestUrl: dir + 'export_manifest.json' })
@@ -269,6 +280,7 @@ async function embedded(two, three) {
     console.log(`[Causal] Unstyled container and canvas mounts, 2D and 3D, 20 frames each: DPR ${sizes.join(', ')}`)
     assert.deepEqual(logs.filter(l => ['exception', 'error'].includes(l.type)), [])
   }, { args: [...webgpuArgs, '--enable-unsafe-swiftshader', '--mute-audio', '--autoplay-policy=no-user-gesture-required'] })
+  return hasWebGpu
 }
 
 async function browser(dir, tier) {
@@ -298,6 +310,15 @@ async function browser(dir, tier) {
       assert.equal(forward.at(-1).hash, '1418091351257077657')
       assert.equal(forward.at(-1).hash, expected.state_hash)
       assert.deepEqual(suffix, forward.slice(96))
+      const atlasPixel = await evaluate(`(async () => {
+        const app = await window.myaku
+        app.renderer.setAtlas({ width: 1, height: 1, rgba: new Uint8Array([32, 160, 224, 255]) })
+        app.renderer.render({ sprites: [{ x: 0, y: 0, width: 320, height: 180, u0: 0, v0: 0, u1: 1, v1: 1 }] })
+        const px = app.renderer.readbackRgba()
+        const i = (Math.floor(app.canvas.height / 2) * app.canvas.width + Math.floor(app.canvas.width / 2)) * 4
+        return [...px.slice(i, i + 4)]
+      })()`)
+      assert.deepEqual(atlasPixel, [32, 160, 224, 255])
       assert.deepEqual(forward.flatMap(f => f.events), expected.events.map(e => ({ ...e, value: String(e.value) })))
       console.log('[Observed] Chrome HTTP, no isolation or SAB, 240/240 ticks, 144 restored, checkpoint 96',
         forward[95].hash, 'final', forward.at(-1).hash, '5/5 ordered events')
@@ -449,9 +470,10 @@ try {
   assert(!existsSync(join(pure, 'canvas2d.mjs')) && !existsSync(join(pure, 'shaders')))
   assert(read(pure, 'game.wasm').equals(read(outA, 'game.wasm')))
   assert(!readdirSync(scratch).some(name => name.startsWith('.myaku-web-')))
-  await embedded(bundle(outA), bundle(out3d))
+  const hasWebGpu = await embedded(bundle(outA), bundle(out3d))
   await browser(outA, 'web2d')
-  await browser(out3d, 'web3d')
+  if (hasWebGpu) await browser(out3d, 'web3d')
+  else console.log('[Pending] Skipped Web3D browser boot (no WebGPU adapter in headless Chrome)')
 } finally {
   rmSync(scratch, { recursive: true, force: true, maxRetries: 3 })
 }

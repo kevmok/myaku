@@ -156,12 +156,14 @@ export async function mountVerified({ manifest, files, scripts, mount, renderBlo
   const host = await MyakuWebHost.fromBytes(files.get(manifest.entry_wasm), files.get(manifest.entry_mpak))
   const audio = new MyakuWebAudio(renderBlock, { workletUrl: scripts.url('audio_worklet.js') })
   const storage = new MyakuWebStorage()
-  let canvas, renderer = null, input, gpu
+  let canvas, overlayCanvas, renderer = null, input, gpu
+  let restoreMountPosition = null
   async function close() {
     input?.dispose()
     renderer?.dispose()
     gpu?.destroy()
-    for (const created of [canvas, renderer?.canvas]) if (created !== mount) created?.remove()
+    for (const created of [canvas, overlayCanvas, renderer?.canvas]) if (created && created !== mount) created.remove()
+    if (restoreMountPosition !== null) mount.style.position = restoreMountPosition
     host.close()
     await audio.close()
     scripts.revoke()
@@ -193,8 +195,12 @@ export async function mountVerified({ manifest, files, scripts, mount, renderBlo
         // One canvas cannot hold both WebGL2 and WebGPU. gpu.present() gets the visible
         // one, and a container mount also gets a transparent 2D overlay for the HUD.
         if (!mounted) {
-          const overlay = createCanvas({ position: 'absolute', pointerEvents: 'none', margin: 0 })
-          renderer = new Canvas2D(overlay, { atlas, alpha: true })
+          if (getComputedStyle(mount).position === 'static') {
+            restoreMountPosition = mount.style.position
+            mount.style.position = 'relative'
+          }
+          overlayCanvas = createCanvas({ position: 'absolute', pointerEvents: 'none', margin: 0 })
+          renderer = new Canvas2D(overlayCanvas, { atlas, alpha: true })
         }
         input = attachInput2D({
           canvas,
