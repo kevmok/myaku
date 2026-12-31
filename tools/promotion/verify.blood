@@ -1,0 +1,132 @@
+namespace promotion
+
+@derive(std.Json)
+pub struct FileHash {
+    pub name: str
+    pub bytes: u64
+    pub sha256: str
+}
+
+priv fn sha256(text: str) -> str { std.enc.hex_32(std.crypto.sha256(text)) }
+
+priv fn hash_file(path: str, name: str) -> FileHash needs { std.sys.Fs } fails { PromotionError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => fail .MissingTarget }
+    defer std.sys.Fs.close_quiet(move fd)
+    let before = std.sys.Fs.stat_fd(fd) catch { _ => fail .MissingTarget }
+    if before.kind != .File { fail .MissingTarget }
+    let h = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let size: u64 = 0
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_some(fd, mut chunk) catch { _ => fail .ArtifactByteMismatch }
+        if n == 0 { break }
+        h.update(chunk.view_of())
+        size += n
+    }
+    let after = std.sys.Fs.lstat(path) catch { _ => fail .MissingTarget }
+    if after.file_id() != before.file_id() || size != before.len || size != after.len
+        || after.modified != before.modified { fail .ArtifactByteMismatch }
+    FileHash { name: name.clone(), bytes: size, sha256: std.enc.hex_32(h.finish()) }
+}
+
+priv fn walk(dir: str, prefix: str, mut rows: Vec<FileHash>) needs { std.sys.Fs } fails { PromotionError } {
+    let st = std.sys.Fs.lstat(dir) catch { _ => fail .MissingTarget }
+    if st.kind != .Dir { fail .MissingTarget }
+    let entries = std.sys.Fs.list(dir) catch { _ => fail .MissingTarget }
+    for entry in entries {
+        let path = std.path.join(dir, entry.name)
+        let name = "$prefix${entry.name}"
+        match entry.kind {
+            .Dir => walk(path, "$name/", mut rows)?
+            .File => rows.push(hash_file(path, name)?)
+            _ => fail .MissingTarget
+        }
+    }
+}
+
+pub fn hash_dir(dir: str) -> Vec<FileHash> needs { std.sys.Fs } fails { PromotionError } {
+    let rows: Vec<FileHash> = []
+    walk(dir, "", mut rows)?
+    if rows.is_empty() { fail .MissingTarget }
+    rows.sort_by { a, b => a.name.cmp(b.name) }
+    rows
+}
+
+// Each observed file consumes exactly one manifest entry. Paths are diagnostic
+// only. An extra copy of the payload cannot stand in for its enclosing archive.
+priv fn compare_files(m: CandidateManifest, dir: str) -> u64 needs { std.sys.Fs } fails { PromotionError } {
+    let expected: Map<str, u64> = Map.new()
+    for t in m.targets {
+        for a in t.artifacts { expected.insert(a.sha256.clone(), a.bytes) }
+    }
+    let rows = hash_dir(dir)?
+    if rows.len() < expected.len() { fail .MissingTarget }
+    for row in rows {
+        if expected.remove(row.sha256) != .Some(row.bytes) { fail .ArtifactByteMismatch }
+    }
+    rows.len()
+}
+
+priv fn check_soak(s: SoakRecord, digest: str, minimum: u64) needs { std.sys.Clock } fails { PromotionError } {
+    if s.candidate_manifest_sha256 != digest || s.elapsed_hours < minimum
+        || s.hourly_checks < s.elapsed_hours || s.failures != 0 || s.monitoring_gaps != 0
+        || !s.started_utc.ends_with("Z") || !s.completed_utc.ends_with("Z") {
+        fail .PrematurePromotion
+    }
+    let start = std.time.parse_rfc3339(s.started_utc) catch { _ => fail .PrematurePromotion }
+    let end = std.time.parse_rfc3339(s.completed_utc) catch { _ => fail .PrematurePromotion }
+    if start.ns < 0 || end < start || end > std.sys.Clock.wall()
+        || (end.ns - start.ns).to_u64() / 3_600_000_000_000 != s.elapsed_hours {
+        fail .PrematurePromotion
+    }
+}
+
+priv fn read_manifest(path: str) -> (CandidateManifest, str) needs { std.sys.Fs } fails { PromotionError } {
+    let raw = std.sys.Fs.read_text(path) catch { _ => fail .InvalidManifest }
+    let m = std.json.decode<CandidateManifest>(raw) catch { _ => fail .InvalidManifest }
+    (move m, sha256(raw))
+}
+
+pub fn verify(manifest: str, artifacts: str, soak: str, request: PromotionRequest) -> u64
+    needs { std.sys.Fs, std.sys.Clock } fails { PromotionError } {
+    let (m, digest) = read_manifest(manifest)?
+    if m.commit_sha != request.expected_sha { fail .WrongCommitSha }
+    if m.run_id != request.expected_run_id { fail .WrongRunId }
+    if m.version != request.expected_version { fail .WrongVersion }
+    let launch = !request.allow_rehearsal
+    validate(m, launch || request.require_signed, launch || request.require_notarized)?
+    let raw = std.sys.Fs.read_text(soak) catch { _ => fail .PrematurePromotion }
+    let s = std.json.decode<SoakRecord>(raw) catch { _ => fail .PrematurePromotion }
+    let hours = if launch { std.num.max(LAUNCH_HOURS, request.require_soak_hours) } else { request.require_soak_hours }
+    check_soak(s, digest, hours)?
+    compare_files(m, artifacts)?
+}
+
+pub fn verify_downloads(manifest: str, downloads: str) -> u64 needs { std.sys.Fs } fails { PromotionError } {
+    let (m, _) = read_manifest(manifest)?
+    validate(m, true, true)?
+    compare_files(m, downloads)?
+}
+
+priv fn write_new(path: str, text: str) needs { std.sys.Fs } fails { PromotionError } {
+    let fd = std.sys.Fs.open(path, .CreateNew) catch { _ => fail .OutputFailed }
+    defer std.sys.Fs.close(move fd) catch { _ => fail .OutputFailed }
+    std.sys.Fs.write_all(fd, text) catch { _ => fail .OutputFailed }
+}
+
+// CI supplies a schema-v1 draft assembled from hash-dir and protected job
+// receipts. Check the bytes before freezing it, never repair a stale digest.
+pub fn create_manifest(metadata: str, artifacts: str, out: str) -> str needs { std.sys.Fs } fails { PromotionError } {
+    let (m, _) = read_manifest(metadata)?
+    validate(m, true, true)?
+    let _ = compare_files(m, artifacts)?
+    m.targets.sort_by { a, b => a.name.cmp(b.name) }
+    for t in mut m.targets { t.artifacts.sort_by { a, b => a.name.cmp(b.name) } }
+    let text = "${std.json.encode(m)}\n"
+    let digest = sha256(text)
+    std.sys.Fs.make_dir_all(out) catch { _ => fail .OutputFailed }
+    write_new(std.path.join(out, "candidate-manifest.json"), text)?
+    write_new(std.path.join(out, "candidate-manifest.sha256"), "$digest  candidate-manifest.json\n")?
+    digest
+}
