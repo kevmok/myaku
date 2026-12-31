@@ -57,3 +57,200 @@ pub fn InputClock.advance(mut c: InputClock) -> u64 {
 pub fn LeadEstimator.new() -> LeadEstimator { LeadEstimator {} }
 
 pub fn InputClock.new() -> InputClock { InputClock {} }
+
+// All controller state is Q8 ticks in i32. Samples clamp to 256 ticks.
+priv const Q8: i32 = 256
+priv const MAX_SAMPLE_TICKS: i32 = 256
+priv const WARMUP_SAMPLES: i32 = 8
+// Raise once the need clears the target by a quarter tick. Relax one tick
+// only after 128 consecutive samples under the lower target. A 2% nudge moves
+// the clock a tick in 50, so the client always keeps up.
+priv const RAISE_SLACK_Q8: i32 = 64
+priv const RELAX_SLACK_Q8: i32 = 32
+priv const RELAX_SAMPLES: u32 = 128
+// Start correcting a full tick away from the target, stop within a quarter.
+priv const ENGAGE_Q8: i32 = 256
+priv const SETTLE_Q8: i32 = 64
+priv const NUDGE_PPM: i16 = 20000
+
+/// Input lead a seat may be steered to. Equal bounds pin the lead.
+@derive(Copy, Eq)
+pub struct LeadBounds {
+    pub min_ticks: i32 = 2
+    pub max_ticks: i32 = 12
+}
+
+/// Per-seat server controller. Round-trip deviation sets the target lead and
+/// the measured lead is nudged toward it. The two inputs stay separate, so a
+/// nudge can never look like jitter and raise its own target.
+@derive(Copy, Eq)
+pub struct AdaptiveLeadController {
+    pub epoch: ConnEpoch
+    pub target_lead: i32
+    pub rtt_q8: i32 = 0
+    pub jitter_q8: i32 = 0
+    /// Largest recent deviation, fading by 1/64 per sample.
+    pub peak_q8: i32 = 0
+    pub lead_q8: i32 = 0
+    pub nudge: ClockNudge = ClockNudge {}
+    pub frozen: bool = false
+    /// Length of the current outage, or of the last one after a resume.
+    pub outage_ticks: u32 = 0
+    pub dropped_samples: u32 = 0
+    priv bounds: LeadBounds
+    priv warmup: i32 = 0
+    priv calm: u32 = 0
+}
+
+pub fn AdaptiveLeadController.new(epoch: ConnEpoch, bounds: LeadBounds) -> AdaptiveLeadController fails { Error } {
+    if bounds.min_ticks < 1 || bounds.max_ticks < bounds.min_ticks || bounds.max_ticks > MAX_SAMPLE_TICKS {
+        fail .InvalidProfile
+    }
+    AdaptiveLeadController { epoch, target_lead: bounds.min_ticks, bounds }
+}
+
+/// Lead is the newest accepted input tick minus the tick being consumed.
+/// Samples from another epoch, or taken while frozen, are counted and ignored.
+@budget(max_heap_allocs: 0)
+pub fn AdaptiveLeadController.observe_sample(mut c: AdaptiveLeadController, epoch: ConnEpoch,
+    rtt_ticks: u32, lead_ticks: i32) -> ClockNudge {
+    if c.frozen || epoch != c.epoch {
+        if c.dropped_samples < std.u32.MAX { c.dropped_samples += 1 }
+        return c.nudge
+    }
+    let rtt = std.num.min(rtt_ticks, MAX_SAMPLE_TICKS.to_u32()).to_i32() * Q8
+    let lead = std.num.clamp(lead_ticks, -MAX_SAMPLE_TICKS, MAX_SAMPLE_TICKS) * Q8
+    // A plain average until eight samples are in, then an EWMA. The first
+    // sample after a resume therefore replaces everything stale.
+    if c.warmup < WARMUP_SAMPLES { c.warmup += 1 }
+    c.rtt_q8 += (rtt - c.rtt_q8) / c.warmup
+    c.lead_q8 += (lead - c.lead_q8) / c.warmup
+    let deviation = if rtt > c.rtt_q8 { rtt - c.rtt_q8 } else { c.rtt_q8 - rtt }
+    c.jitter_q8 = (7 * c.jitter_q8 + deviation) / 8
+    c.peak_q8 = std.num.max(deviation, c.peak_q8 - (c.peak_q8 + 63) / 64)
+    c.retarget()
+    c.steer()
+    c.nudge
+}
+
+@budget(max_heap_allocs: 0)
+priv fn AdaptiveLeadController.retarget(mut c: AdaptiveLeadController) {
+    let need = c.bounds.min_ticks * Q8 + std.num.max(2 * c.jitter_q8, c.peak_q8)
+    let raised = std.num.min((need - RAISE_SLACK_Q8 + Q8 - 1) / Q8, c.bounds.max_ticks)
+    if raised > c.target_lead {
+        c.target_lead = raised
+        c.calm = 0
+    } else if c.target_lead > c.bounds.min_ticks && need <= (c.target_lead - 1) * Q8 + RELAX_SLACK_Q8 {
+        c.calm += 1
+        if c.calm == RELAX_SAMPLES {
+            c.target_lead -= 1
+            c.calm = 0
+        }
+    } else {
+        c.calm = 0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn AdaptiveLeadController.steer(mut c: AdaptiveLeadController) {
+    let error = c.lead_q8 - c.target_lead * Q8
+    let ppm = c.nudge.delta_ppm
+    if (ppm > 0 && error >= -SETTLE_Q8) || (ppm < 0 && error <= SETTLE_Q8) { ppm = 0 }
+    if error <= -ENGAGE_Q8 { ppm = NUDGE_PPM }
+    if error >= ENGAGE_Q8 { ppm = -NUDGE_PPM }
+    c.nudge = ClockNudge { delta_ppm: ppm }
+}
+
+/// Hold the estimate and release the client clock while the link is down.
+@budget(max_heap_allocs: 0)
+pub fn AdaptiveLeadController.freeze(mut c: AdaptiveLeadController) {
+    if c.frozen { return }
+    c.frozen = true
+    c.outage_ticks = 0
+    c.nudge = ClockNudge {}
+}
+
+/// One tick without a link. Freezes on the first.
+@budget(max_heap_allocs: 0)
+pub fn AdaptiveLeadController.step_disconnect(mut c: AdaptiveLeadController) -> ClockNudge {
+    c.freeze()
+    if c.outage_ticks < std.u32.MAX { c.outage_ticks += 1 }
+    c.nudge
+}
+
+/// Drop the burst and restart both averages. Sustained jitter and the target
+/// carry over as the best guess for the same path.
+@budget(max_heap_allocs: 0)
+pub fn AdaptiveLeadController.resume_epoch(mut c: AdaptiveLeadController, new_epoch: ConnEpoch) fails { Error } {
+    if new_epoch.raw <= c.epoch.raw { fail .StaleEpoch }
+    c.epoch = new_epoch
+    c.frozen = false
+    c.nudge = ClockNudge {}
+    c.peak_q8 = 0
+    c.warmup = 0
+    c.calm = 0
+}
+
+/// One controller per occupied lobby seat, driven by LobbyEvents.
+@derive(Copy, Eq)
+pub struct SeatClockTable {
+    priv bounds: LeadBounds
+    priv seats: [Option<AdaptiveLeadController>; 4] = [.None; 4]
+}
+
+pub fn SeatClockTable.new(bounds: LeadBounds) -> SeatClockTable fails { Error } {
+    let _ = AdaptiveLeadController.new(ConnEpoch { raw: 1 }, bounds)?
+    SeatClockTable { bounds }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SeatClockTable.controller(t: SeatClockTable, seat: core.SeatId) -> Option<AdaptiveLeadController> {
+    if seat.raw.to_u64() >= MAX_LOBBY_SEATS { return .None }
+    t.seats[seat.raw.to_u64()]
+}
+
+/// Apply every lobby event in order. Readiness and match start are ignored.
+@budget(max_heap_allocs: 0)
+pub fn SeatClockTable.apply(mut t: SeatClockTable, event: LobbyEvent) fails { Error } {
+    match event.kind {
+        .SeatJoined { seat, epoch, .. } => {
+            if seat.raw.to_u64() >= MAX_LOBBY_SEATS || t.controller(seat).is_some() { fail .InvalidSeat }
+            t.seats[seat.raw.to_u64()] = .Some(AdaptiveLeadController.new(epoch, t.bounds)?)
+        }
+        .SeatLeft { seat, .. } | .SeatGraceExpired { seat, .. } => {
+            if t.controller(seat).is_none() { fail .InvalidSeat }
+            t.seats[seat.raw.to_u64()] = .None
+        }
+        .SeatDisconnected { seat, .. } => {
+            let .Some(c) = t.controller(seat) else { fail .InvalidSeat }
+            c.freeze()
+            t.seats[seat.raw.to_u64()] = .Some(c)
+        }
+        .SeatReconnected { seat, epoch, .. } => {
+            let .Some(c) = t.controller(seat) else { fail .InvalidSeat }
+            c.resume_epoch(epoch)?
+            t.seats[seat.raw.to_u64()] = .Some(c)
+        }
+        .SeatReadyChanged { .. } | .MatchStarted { .. } => {}
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SeatClockTable.observe_sample(mut t: SeatClockTable, seat: core.SeatId, epoch: ConnEpoch,
+    rtt_ticks: u32, lead_ticks: i32) -> ClockNudge fails { Error } {
+    let .Some(c) = t.controller(seat) else { fail .InvalidSeat }
+    let nudge = c.observe_sample(epoch, rtt_ticks, lead_ticks)
+    t.seats[seat.raw.to_u64()] = .Some(c)
+    nudge
+}
+
+/// Once per tick: advance the outage counter of every frozen seat.
+@budget(max_heap_allocs: 0)
+pub fn SeatClockTable.step_disconnect(mut t: SeatClockTable) {
+    for i in 0..MAX_LOBBY_SEATS {
+        let .Some(c) = t.seats[i] else { continue }
+        if !c.frozen { continue }
+        let _ = c.step_disconnect()
+        t.seats[i] = .Some(c)
+    }
+}

@@ -122,3 +122,274 @@ pub fn CoopSession.accepts(c: CoopSession, source: PeerId, message: WireMessage)
     if message is .CoopPing { ping } { return c.owner(ping.sender) == .Some(source) }
     false
 }
+
+pub const MAX_LOBBY_SEATS: u64 = 4
+/// Five seconds at 60 Hz, counted from the tick the host notices the drop.
+pub const DEFAULT_GRACE_TICKS: u64 = 300
+/// Upper bound for grace and countdown: ten minutes at 60 Hz.
+pub const MAX_LOBBY_WAIT_TICKS: u64 = 36000
+
+@derive(Copy, Eq)
+pub enum LobbyPhase {
+    Open
+    Countdown { start_tick: u64 }
+    InMatch
+    Closed
+}
+
+@derive(Copy, Eq)
+pub enum LobbySeat {
+    Empty
+    Connected { peer: PeerId, epoch: ConnEpoch, ready: bool, reconnect_token: u64 }
+    DisconnectedGrace {
+        peer: PeerId
+        last_epoch: ConnEpoch
+        disconnected_at_tick: u64
+        grace_until_tick: u64
+        reconnect_token: u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn LobbySeat.owner(seat: LobbySeat) -> Option<PeerId> {
+    match seat {
+        .Empty => .None
+        .Connected { peer, .. } | .DisconnectedGrace { peer, .. } => .Some(peer)
+    }
+}
+
+/// What a dropped link does before the match starts. `Reserve` holds the seat
+/// for the grace window and blocks the start until it resolves. A running
+/// match always reserves.
+@derive(Copy, Eq)
+pub enum LobbyDropPolicy { Free, Reserve }
+
+@derive(Copy, Eq)
+pub struct LobbyConfig {
+    pub seat_count: u8 = 4
+    pub min_players: u8 = 2
+    pub grace_ticks: u64 = DEFAULT_GRACE_TICKS
+    /// Zero starts the match in the call that makes the lobby eligible.
+    pub countdown_ticks: u64 = 180
+    pub pre_match_drop: LobbyDropPolicy = .Free
+}
+
+/// Events never carry the reconnect token, so a host can broadcast them.
+/// Exactly one SeatReconnected, SeatGraceExpired or SeatLeft ends each
+/// reservation opened by SeatDisconnected.
+@derive(Copy, Eq)
+pub enum LobbyEventKind {
+    SeatJoined { seat: core.SeatId, peer: PeerId, epoch: ConnEpoch }
+    SeatLeft { seat: core.SeatId, peer: PeerId }
+    SeatReadyChanged { seat: core.SeatId, peer: PeerId, ready: bool }
+    MatchStarted { players: u8 }
+    SeatDisconnected { seat: core.SeatId, peer: PeerId, grace_until_tick: u64 }
+    SeatReconnected { seat: core.SeatId, peer: PeerId, epoch: ConnEpoch }
+    SeatGraceExpired { seat: core.SeatId, peer: PeerId }
+}
+
+@derive(Copy, Eq)
+pub struct LobbyEvent {
+    pub id: core.EventOccurrenceId
+    pub kind: LobbyEventKind
+}
+
+/// Authoritative roster, one seat per peer. Call tick_grace once per tick
+/// before handling that tick's lobby messages, then drain events(). A call
+/// that fails changes nothing. set_ready, leave and close act at the latest
+/// tick the lobby has seen.
+@derive(Eq)
+pub struct LobbyState {
+    priv config: LobbyConfig
+    priv phase: LobbyPhase = .Open
+    priv seats: [LobbySeat; 4] = [.Empty; 4]
+    priv now: u64 = 0
+    priv next_seq: u32 = 0
+    priv events: Vec<LobbyEvent>
+}
+
+pub fn LobbyState.new(config: LobbyConfig) -> LobbyState fails { Error } {
+    if config.seat_count == 0 || config.seat_count.to_u64() > MAX_LOBBY_SEATS { fail .InvalidSeat }
+    if config.min_players == 0 || config.min_players > config.seat_count { fail .InvalidProfile }
+    if config.grace_ticks == 0 || config.grace_ticks > MAX_LOBBY_WAIT_TICKS { fail .InvalidProfile }
+    if config.countdown_ticks > MAX_LOBBY_WAIT_TICKS { fail .InvalidProfile }
+    LobbyState { config, events: Vec.with_capacity<LobbyEvent>(16) }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn LobbyState.phase(l: LobbyState) -> LobbyPhase { l.phase }
+
+@budget(max_heap_allocs: 0)
+pub fn LobbyState.seat(l: LobbyState, seat: core.SeatId) -> LobbySeat {
+    if seat.raw.to_u64() >= MAX_LOBBY_SEATS { return .Empty }
+    l.seats[seat.raw.to_u64()]
+}
+
+/// The seat a peer holds, connected or reserved.
+@budget(max_heap_allocs: 0)
+pub fn LobbyState.seat_of(l: LobbyState, peer: PeerId) -> Option<core.SeatId> {
+    for i in 0..MAX_LOBBY_SEATS {
+        if l.seats[i].owner() == .Some(peer) { return .Some(core.SeatId { raw: i.to_u8() }) }
+    }
+    .None
+}
+
+/// Oldest first, ordered by occurrence ID. Sequences restart at zero per tick.
+pub fn LobbyState.events(l: LobbyState) -> [LobbyEvent] { l.events.view_of() }
+
+pub fn LobbyState.clear_events(mut l: LobbyState) { l.events.clear() }
+
+// Leaves room for every deadline, so grace and countdown sums cannot overflow.
+priv fn LobbyState.check_tick(l: LobbyState, now_tick: u64) fails { Error } {
+    if now_tick < l.now { fail .TickRegression }
+    if now_tick > std.u64.MAX - MAX_LOBBY_WAIT_TICKS { fail .Exhausted }
+}
+
+priv fn LobbyState.advance(mut l: LobbyState, now_tick: u64) {
+    if now_tick != l.now {
+        l.now = now_tick
+        l.next_seq = 0
+    }
+}
+
+priv fn LobbyState.emit(mut l: LobbyState, kind: LobbyEventKind) {
+    l.events.push(LobbyEvent { id: core.EventOccurrenceId { tick: l.now, seq: l.next_seq }, kind })
+    l.next_seq += 1
+}
+
+// Players ready to start, or none while anyone is unready or reserved.
+@budget(max_heap_allocs: 0)
+priv fn LobbyState.ready_players(l: LobbyState) -> u8 {
+    let players: u8 = 0
+    for seat in l.seats {
+        match seat {
+            .Empty => {}
+            .Connected { ready, .. } => {
+                if !ready { return 0 }
+                players += 1
+            }
+            .DisconnectedGrace { .. } => return 0
+        }
+    }
+    players
+}
+
+priv fn LobbyState.settle(mut l: LobbyState) {
+    if l.phase is .InMatch | .Closed { return }
+    let players = l.ready_players()
+    if players < l.config.min_players {
+        l.phase = .Open
+        return
+    }
+    if l.phase is .Open { l.phase = .Countdown { start_tick: l.now + l.config.countdown_ticks } }
+    if l.phase is .Countdown { start_tick } && l.now >= start_tick {
+        l.phase = .InMatch
+        l.emit(.MatchStarted { players })
+    }
+}
+
+/// Takes the lowest free seat. A joiner is unready, so joining cancels a
+/// countdown; a running match accepts late joins. The token is the host's
+/// random per-peer secret. Pass the transport epoch the request arrived on.
+pub fn LobbyState.join(mut l: LobbyState, peer: PeerId, token: u64, now_tick: u64,
+    epoch: ConnEpoch = ConnEpoch { raw: 1 }) -> core.SeatId fails { Error } {
+    l.check_tick(now_tick)?
+    if l.phase is .Closed { fail .NotEligible }
+    if token == 0 { fail .InvalidProfile }
+    if epoch.raw == 0 { fail .StaleEpoch }
+    if l.seat_of(peer).is_some() { fail .InvalidPeer }
+    for i in 0..l.config.seat_count.to_u64() {
+        if l.seats[i] != .Empty { continue }
+        let seat = core.SeatId { raw: i.to_u8() }
+        l.advance(now_tick)
+        l.seats[i] = .Connected { peer, epoch, ready: false, reconnect_token: token }
+        l.emit(.SeatJoined { seat, peer, epoch })
+        l.settle()
+        return seat
+    }
+    fail .InvalidSeat
+}
+
+/// Repeating the current value is accepted and emits nothing.
+pub fn LobbyState.set_ready(mut l: LobbyState, peer: PeerId, ready: bool) fails { Error } {
+    if l.phase is .InMatch | .Closed { fail .NotEligible }
+    let .Some(seat) = l.seat_of(peer) else { fail .InvalidPeer }
+    let i = seat.raw.to_u64()
+    let .Connected { epoch, ready: was, reconnect_token, .. } = l.seats[i] else { fail .Disconnected }
+    if was == ready { return }
+    l.seats[i] = .Connected { peer, epoch, ready, reconnect_token }
+    l.emit(.SeatReadyChanged { seat, peer, ready })
+    l.settle()
+}
+
+/// Frees the seat at once, including one the peer only holds in reserve.
+pub fn LobbyState.leave(mut l: LobbyState, peer: PeerId) fails { Error } {
+    let .Some(seat) = l.seat_of(peer) else { fail .InvalidPeer }
+    l.seats[seat.raw.to_u64()] = .Empty
+    l.emit(.SeatLeft { seat, peer })
+    l.settle()
+}
+
+/// A repeated disconnect fails, so it cannot extend a grace window.
+pub fn LobbyState.disconnect(mut l: LobbyState, peer: PeerId, now_tick: u64) fails { Error } {
+    l.check_tick(now_tick)?
+    let .Some(seat) = l.seat_of(peer) else { fail .InvalidPeer }
+    let i = seat.raw.to_u64()
+    let .Connected { epoch, reconnect_token, .. } = l.seats[i] else { fail .Disconnected }
+    l.advance(now_tick)
+    if l.phase is .InMatch || l.config.pre_match_drop == .Reserve {
+        let grace_until_tick = now_tick + l.config.grace_ticks
+        l.seats[i] = .DisconnectedGrace {
+            peer, last_epoch: epoch, disconnected_at_tick: now_tick, grace_until_tick, reconnect_token
+        }
+        l.emit(.SeatDisconnected { seat, peer, grace_until_tick })
+    } else {
+        l.seats[i] = .Empty
+        l.emit(.SeatLeft { seat, peer })
+    }
+    l.settle()
+}
+
+/// Restores the reserved seat, unready. The token is checked first, so a
+/// caller without it learns nothing about the epoch or the deadline.
+pub fn LobbyState.reconnect(mut l: LobbyState, peer: PeerId, new_epoch: ConnEpoch, token: u64,
+    now_tick: u64) -> core.SeatId fails { Error } {
+    l.check_tick(now_tick)?
+    let .Some(seat) = l.seat_of(peer) else { fail .InvalidPeer }
+    let i = seat.raw.to_u64()
+    let .DisconnectedGrace { last_epoch, grace_until_tick, reconnect_token, .. } = l.seats[i] else {
+        fail .NotEligible
+    }
+    if token != reconnect_token { fail .InvalidProfile }
+    if new_epoch.raw <= last_epoch.raw { fail .StaleEpoch }
+    if now_tick > grace_until_tick { fail .NotEligible }
+    l.advance(now_tick)
+    l.seats[i] = .Connected { peer, epoch: new_epoch, ready: false, reconnect_token }
+    l.emit(.SeatReconnected { seat, peer, epoch: new_epoch })
+    l.settle()
+    seat
+}
+
+/// Advance the lobby clock: expire overdue reservations in seat order, then
+/// start a countdown that has run out. The last grace tick still reconnects.
+pub fn LobbyState.tick_grace(mut l: LobbyState, now_tick: u64) fails { Error } {
+    l.check_tick(now_tick)?
+    l.advance(now_tick)
+    for i in 0..MAX_LOBBY_SEATS {
+        let .DisconnectedGrace { peer, grace_until_tick, .. } = l.seats[i] else { continue }
+        if now_tick <= grace_until_tick { continue }
+        l.seats[i] = .Empty
+        l.emit(.SeatGraceExpired { seat: core.SeatId { raw: i.to_u8() }, peer })
+    }
+    l.settle()
+}
+
+/// Terminal. Empties every seat and refuses later joins and reconnects.
+pub fn LobbyState.close(mut l: LobbyState) {
+    for i in 0..MAX_LOBBY_SEATS {
+        let .Some(peer) = l.seats[i].owner() else { continue }
+        l.seats[i] = .Empty
+        l.emit(.SeatLeft { seat: core.SeatId { raw: i.to_u8() }, peer })
+    }
+    l.phase = .Closed
+}
