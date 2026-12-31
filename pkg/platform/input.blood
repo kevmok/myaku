@@ -18,8 +18,8 @@
 //                Seat n: gamepad n-1. Gamepads past the last seat share the last seat, so
 //                with 2 seats every gamepad drives Seat 1.
 //
-// A gamepad's number is the lowest one free when it connects, and it keeps that number until it
-// disconnects. Unplugging one gamepad therefore never moves another player to a different seat.
+// An identified pad can reclaim its free number for five seconds after disconnect or resume.
+// Otherwise it gets the lowest free number. Connected pads keep their numbers.
 namespace platform
 
 // One bit per physical input, so releasing A while Left is still held keeps moving left.
@@ -113,6 +113,8 @@ pub struct InputState {
     priv window_focused: bool = true
     priv suspended: bool = false
     priv suspended_pads: [u64; 4] = [0; 4]
+    priv pad_grace_ms: u64 = 0
+    priv last_poll: Option<PollTime> = .None
     priv settings: core.AccessibilitySettings = core.AccessibilitySettings {}
     priv paused: bool = false
     priv seat_count: Option<u64> = .None
@@ -277,6 +279,41 @@ priv enum InputRoute {
     Reset
 }
 
+// Feed an inferred sleep through the same lifecycle routing as native
+// events, before draining queued disconnects. An explicit background
+// remains in force until the OS actually restores the app.
+priv struct InputBatch {
+    raw: SdlEvent = SdlEvent { words: [0; 16] }
+    pending_background: Option<bool> = .None
+}
+
+priv fn update_poll_time(mut state: InputState, now: PollTime) -> bool {
+    let prev = state.last_poll
+    state.last_poll = .Some(now)
+    if prev is .Some(t) && !state.suspended {
+        if detect_sleep_gap(t, now) { return true }
+        if state.pad_grace_ms > 0 {
+            let elapsed = std.u64.saturating_sub(now.mono_ms, t.mono_ms)
+            state.pad_grace_ms = std.u64.saturating_sub(state.pad_grace_ms, elapsed)
+            if state.pad_grace_ms == 0 { state.suspended_pads = [0; 4] }
+        }
+    }
+    false
+}
+
+priv fn input_batch(gap: bool) -> InputBatch {
+    InputBatch { pending_background: if gap { .Some(true) } else { .None } }
+}
+
+priv fn next_input_event(mut batch: InputBatch) -> Option<NativeEvent> needs { Native } {
+    if batch.pending_background is .Some(entering) {
+        batch.pending_background = if entering { .Some(false) } else { .None }
+        return .Some(.AppBackground { entering })
+    }
+    if SdlRaw.poll_event(mut batch.raw) { return .Some(decode_event(batch.raw)) }
+    .None
+}
+
 // The existing focus-loss path cancels text/rebinding, stops motors and clears
 // physical levels, trigger hysteresis and toggles. The in-flight frame keeps
 // its previous bits so a published hold gets exactly one release.
@@ -287,9 +324,15 @@ priv fn reset_held_inputs_for_suspend(mut state: InputState) needs { Native } {
 
 priv fn route_input_event(mut state: InputState, event: NativeEvent) -> InputRoute needs { Native } {
     match event {
+        // A USB/Bluetooth disconnect can precede every lifecycle notification.
+        .GamepadRemoved { .. } => {
+            remember_pad_seats(mut state)
+            return .Deliver
+        }
         .AppBackground { entering } => {
             if entering && !state.suspended { remember_pad_seats(mut state) }
             let resuming = state.suspended && !entering
+            if resuming { state.pad_grace_ms = PAD_GRACE_MS }
             state.suspended = entering
             // A foreground event can be the only boundary delivered after sleep.
             reset_held_inputs_for_suspend(mut state)
@@ -334,9 +377,8 @@ pub fn poll_input(
     let changed_window: u32 = 0
     let initial_pointer_held = state.pointer_held
 
-    let raw = SdlEvent { words: [0; 16] }
-    while SdlRaw.poll_event(mut raw) {
-        let event = decode_event(raw)
+    let batch = input_batch(update_poll_time(mut state, poll_time()))
+    while next_input_event(mut batch) is .Some(event) {
         let route = route_input_event(mut state, event)
         if route == .Reset {
             clear_frame(mut frame)
@@ -448,9 +490,8 @@ pub fn poll_input_seats(
     let changed_window: u32 = 0
     let initial_pointer_held = state.pointer_held
 
-    let raw = SdlEvent { words: [0; 16] }
-    while SdlRaw.poll_event(mut raw) {
-        let event = decode_event(raw)
+    let batch = input_batch(update_poll_time(mut state, poll_time()))
+    while next_input_event(mut batch) is .Some(event) {
         let route = route_input_event(mut state, event)
         if route == .Reset {
             focus_lost = true
@@ -580,25 +621,38 @@ priv fn open_gamepad(mut state: InputState, instance: u32) needs { Native } {
     for pad in state.gamepads {
         if pad.instance == instance { return }
     }
-    let handle = SdlRaw.open_gamepad(instance)
-    if handle == 0 { return }
-    attach_gamepad(mut state, instance, handle)
-    let i = state.gamepads.len() - 1
-    let vendor = SdlRaw.gamepad_vendor(handle)
-    let product = SdlRaw.gamepad_product(handle)
-    state.gamepads[i].profile = prompt_profile(SdlRaw.gamepad_type(handle), vendor, product)
-    state.gamepads[i].identity = pad_identity(handle, vendor, product)
-    if state.suspended { restore_pad_seat(mut state, i) }
-    if state.roster.is_some() { set_player(handle, .None) }
+    if read_gamepad(instance) is .Some(pad) { connect_gamepad(mut state, pad) }
 }
 
-/// Gives the gamepad the lowest number no connected gamepad holds.
-priv fn attach_gamepad(mut state: InputState, instance: u32, handle: u64) {
+priv fn read_gamepad(instance: u32) -> Option<GamepadSlot> needs { Native } {
+    let handle = SdlRaw.open_gamepad(instance)
+    if handle == 0 { return .None }
+    let vendor = SdlRaw.gamepad_vendor(handle)
+    let product = SdlRaw.gamepad_product(handle)
+    .Some(GamepadSlot {
+        instance, handle, held: 0
+        profile: prompt_profile(SdlRaw.gamepad_type(handle), vendor, product)
+        identity: pad_identity(handle, vendor, product)
+    })
+}
+
+priv fn connect_gamepad(mut state: InputState, pad: GamepadSlot) needs { Native } {
+    attach_gamepad(mut state, pad.instance, pad.handle, pad.identity, pad.profile)
+    if state.roster.is_some() { set_player(pad.handle, .None) }
+}
+
+/// Reclaim a remembered number when free. Never displace a connected pad.
+priv fn attach_gamepad(
+    mut state: InputState, instance: u32, handle: u64, identity: u64 = 0,
+    profile: core.PromptDevice = core.PromptDevice { device: .GenericPad }
+) {
     let index: u64 = 0
-    while state.gamepads.any({ pad => pad.index == index }) {
-        index += 1
+    while state.gamepads.any({ pad => pad.index == index }) { index += 1 }
+    if reserved_pad_index(state, identity) is .Some(slot) && !state.gamepads.any({ pad => pad.index == slot }) {
+        index = slot
     }
-    state.gamepads.push(GamepadSlot { instance, handle, held: 0, index })
+    if index < MAX_SEATS { state.suspended_pads[index] = 0 }
+    state.gamepads.push(GamepadSlot { instance, handle, held: 0, index, identity, profile })
     state.samples.clear()
     state.samples.reserve(state.gamepads.len())
 }
