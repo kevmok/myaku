@@ -22,7 +22,11 @@ web_payload() (
         for dir in web web_sdk web_shaders web-SHA256SUMS.txt; do
             [[ ! -e "$share/$dir" && ! -L "$share/$dir" ]] || die "web destination already exists: $share/$dir"
         done
-        blood run --frozen tools/material_cook -- --cook-web3d-shipping "$share/web_shaders"
+        if [[ -n "${MYAKU_MATERIAL_COOK_BIN:-}" && -x "$MYAKU_MATERIAL_COOK_BIN" ]]; then
+            "$MYAKU_MATERIAL_COOK_BIN" --cook-web3d-shipping "$share/web_shaders"
+        else
+            blood run --frozen tools/material_cook -- --cook-web3d-shipping "$share/web_shaders"
+        fi
     fi
     python3 - "$mode" "$share" <<'PY'
 from pathlib import Path
