@@ -47,9 +47,10 @@ the receipt to that filename and SHA-256. Only a successful full installed
 creator proof against that CLI and SDK can set `creator_proof_f=true`.
 Rehearsals leave it false. The assembler adds D2 after comparing replays.
 
-**Launch prerequisite** — The current creator-proof harness accepts only
-`macos-arm64` SDKs. Strict builds will fail until it supports the Universal,
-Linux and Windows SDKs. A passing checkout proof cannot satisfy these gates.
+**Launch prerequisite** — Installed creator proof accepts host-matching
+`macos-arm64`, `macos-universal`, `linux-x86_64`, and `windows-x86_64` SDKs;
+a passing checkout proof alone cannot satisfy the per-target `creator_proof_f`
+release gate.
 
 From the matching clean checkout, set `RUN` to that numeric ID. Use an empty
 directory outside the checkout. Run these commands from the repository root.
