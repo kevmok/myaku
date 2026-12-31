@@ -853,11 +853,11 @@ assert r1["result"]["serverInfo"]["version"] == version, r1
 tool_names = [t["name"] for t in r2["result"]["tools"]]
 assert tool_names == ["search", "describe", "execute"], tool_names
 search_hits = json.loads(search_res["result"]["content"][0]["text"])
-assert search_hits["total_ops"] == 116 and len(search_hits["matches"]) == 10, search_hits
+assert search_hits["total_ops"] == 117 and len(search_hits["matches"]) == 10, search_hits
 hits = json.loads(catalog_res["result"]["contents"][0]["text"])
 paths = {op["path"] for op in hits["matches"]}
 namespaces = {op["ns"] for op in hits["matches"]}
-assert len(hits["matches"]) == len(paths) == hits["total_ops"] == 116, (
+assert len(hits["matches"]) == len(paths) == hits["total_ops"] == 117, (
     len(hits["matches"]), len(paths), hits["total_ops"]
 )
 assert len(namespaces) == 23, sorted(namespaces)
