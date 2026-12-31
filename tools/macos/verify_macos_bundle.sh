@@ -46,7 +46,8 @@ verify_signature "$fw/Versions/A/SDL3"
 verify_signature "$fw"
 find "$app" -type f -perm +111 -print > "$scratch/executables"
 [[ $(wc -l < "$scratch/executables") -eq 4 ]] || die "unexpected executable count"
-for asset in sdk/sdk-manifest.json assets.mpak assets/fonts/JetBrainsMono-Regular.ttf notices/LICENSE notices/THIRD_PARTY_NOTICES.md; do
+for asset in sdk/sdk-manifest.json assets.mpak assets/fonts/JetBrainsMono-Regular.ttf \
+    starter/assets/fonts/{JetBrainsMono-Regular.ttf,OFL.txt} notices/LICENSE notices/THIRD_PARTY_NOTICES.md; do
     [[ -s $app/Contents/Resources/$asset ]] || die "missing resource $asset"
 done
 if $adhoc; then
@@ -117,6 +118,31 @@ for cpu in arm64 x86_64; do
     grep -Fq 'device ready (driver=metal' "$scratch/doctor"
     echo "[Observed] $cpu $(head -1 "$scratch/doctor") $(grep 'device ready' "$scratch/doctor")"
 done
+
+# Exercise automatic Resources/sdk and sibling starter discovery on the native
+# creator host. Only the compiler and its locked package cache come from outside.
+mkdir "$scratch/creator"
+cd "$scratch/creator"
+cli="$runtime/Contents/MacOS/myaku"
+env -i PATH=/usr/bin:/bin HOME="$scratch/home" "$cli" new sample --template toy2d
+for file in JetBrainsMono-Regular.ttf OFL.txt; do
+    cmp "sample/assets/fonts/$file" "$runtime/Contents/Resources/starter/assets/fonts/$file"
+done
+compiler=$(command -v blood)
+if [[ -x $HOME/.blood/toolchains/v0.0.28/blood ]]; then compiler=$HOME/.blood/toolchains/v0.0.28/blood; fi
+env -i HOME="$scratch/home" PATH="${compiler%/*}:/usr/bin:/bin" BLOOD_TOOLCHAIN=local \
+    BLOOD_PKG_CACHE="${BLOOD_PKG_CACHE:-$HOME/.cache/blood/v1/pkgs}" \
+    "$cli" play sample --headless --json > "$scratch/play.json" || { cat "$scratch/play.json"; die "toy2d play failed"; }
+python3 - "$runtime/Contents/Resources/sdk/sdk-manifest.json" "$scratch/play.json" <<'PY'
+import json, sys
+sdk, play = [json.load(open(path)) for path in sys.argv[1:]]
+pin = json.load(open("sample/myaku.toolchain.json"))
+if sdk["host_target"] != "macos-universal" or pin["sdk_digest"] != sdk["sdk_digest"]:
+    sys.exit("toy2d did not use the bundled universal SDK")
+if not play["passed"] or not play["checkpoint_matched"]:
+    sys.exit("toy2d checkpoint failed")
+print("[Observed] Foreign CWD, bundled toy2d starter and SDK, headless checkpoint", play["state_hash"])
+PY
 
 damaged="$scratch/Damaged.app"
 ditto "$copy" "$damaged"

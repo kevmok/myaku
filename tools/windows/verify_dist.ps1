@@ -4,6 +4,8 @@ param(
     [Parameter(Mandatory,Position=0)][string]$ZipPath,
     [string]$SumsPath,
     [switch]$RequireSigned,
+    [string]$ExpectedPublisher,
+    [switch]$AllowUntimestampedTestCert,
     [switch]$AllowUnsigned,
     [switch]$StrictOsUcrtOnly,
     [switch]$StructuralOnly,
@@ -11,6 +13,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($RequireSigned -and $AllowUnsigned) { throw 'Conflicting signing policies' }
+if (!$AllowUnsigned -and [string]::IsNullOrWhiteSpace($ExpectedPublisher)) {
+    throw 'Supply -ExpectedPublisher with the trusted subject or thumbprint'
+}
 if ($StructuralOnly -and $RunNegativeControls) { throw 'Negative controls require Windows execution' }
 $zipFile = Get-Item -LiteralPath $ZipPath
 if ($zipFile.Name -cnotmatch '^myaku-v([0-9]+\.[0-9]+\.[0-9]+)-windows-x86_64\.zip$') {
@@ -22,7 +27,10 @@ if (!$SumsPath) { $SumsPath = Join-Path $zipFile.DirectoryName 'SHA256SUMS.txt' 
 $sign = Join-Path $PSScriptRoot 'sign_and_audit.ps1'
 $audit = Join-Path $PSScriptRoot 'audit_pe_crt.ps1'
 $payload = @('myaku.exe','myaku-studio.exe','myaku-player.exe','SDL3.dll')
-$required = @('README.txt','notices/LICENSE','notices/THIRD_PARTY_NOTICES.md','sdk/sdk-manifest.json',
+$required = @('bin/game.mpak','bin/assets.mpak','lib/SDL3.lib',
+    'starter/assets/fonts/JetBrainsMono-Regular.ttf','starter/assets/fonts/OFL.txt',
+    'sdk/shaders/cooked/dxil_manifest.json','sdk/shaders/cooked/studio_dxil_manifest.json',
+    'README.txt','notices/LICENSE','notices/THIRD_PARTY_NOTICES.md','sdk/sdk-manifest.json',
     'sdk/sdk.lock','sdk/LICENSE','sdk/THIRD_PARTY_NOTICES.md','sdk/shaders/cooked/manifest.json')
 foreach ($file in $payload) { $required += "bin/$file" }
 
@@ -54,6 +62,7 @@ function Expand-VerifiedBundle($Zip, $Destination, $Digests) {
                 (!$rel.StartsWith('sdk/',[StringComparison]::Ordinal) -or $rel -match '\.(exe|dll)$')) {
                 throw "Unexpected payload $rel"
             }
+            if (!$entry.Length -and $rel -cin $required) { throw "Empty $rel" }
             $total += $entry.Length
             if ($total -gt 2GB -or $seen.Count -gt 16400) { throw 'Oversized distribution' }
             $dest = Join-Path $Destination $key
@@ -67,6 +76,8 @@ function Expand-VerifiedBundle($Zip, $Destination, $Digests) {
     foreach ($rel in $required) {
         if (!$seen.ContainsKey("$name/$rel")) { throw "Missing $rel" }
     }
+    Assert-Digest "$Destination/$name/lib/SDL3.lib" '80695134c2b3b93d0719cfc4b7bcdc700677e76066d53d5fe1c9922f393751bd'
+    Assert-Digest "$Destination/$name/bin/assets.mpak" $Digests["$name/bin/game.mpak"]
     $sdk = [IO.File]::ReadAllText("$Destination/$name/sdk/sdk-manifest.json") | ConvertFrom-Json
     if ($sdk.engine_version -cne $version -or $sdk.host_target -cne 'windows-x86_64' -or
         $sdk.compiler_version -cne '0.0.28' -or !$sdk.files.Count) { throw 'Unexpected SDK identity' }
@@ -82,6 +93,37 @@ function Expand-VerifiedBundle($Zip, $Destination, $Digests) {
             $key -cne "$name/sdk/sdk-manifest.json" -and !$indexed.ContainsKey($key)) {
             throw "Unindexed SDK file $key"
         }
+    }
+    $cooked = "$Destination/$name/sdk/shaders/cooked"
+    $flat = [IO.File]::ReadAllText("$cooked/manifest.json") | ConvertFrom-Json
+    if ($sdk.shader_manifest_path -cne 'shaders/cooked/manifest.json' -or
+        $sdk.shader_manifest_sha256 -ne $Digests["$name/sdk/shaders/cooked/manifest.json"] -or
+        $flat.shaders.Count -ne 94) { throw 'Wrong SDK shader index' }
+    $blobs = @{}
+    foreach ($doc in 'dxil_manifest.json','studio_dxil_manifest.json') {
+        $record = [IO.File]::ReadAllText("$cooked/$doc") | ConvertFrom-Json
+        $studio = $doc -ceq 'studio_dxil_manifest.json'
+        $count = if ($studio) { 4 } else { 94 }
+        if ($record.format -cne 'dxil' -or $record.manifest.shaders.Count -ne $count) { throw "Invalid $doc" }
+        for ($i=0; $i -lt $count; $i++) {
+            $row = $record.manifest.shaders[$i]
+            $key = "$name/sdk/$($row.cooked)"
+            if ($row.format -cne 'dxil' -or ($row.group -ceq 'StudioDev') -ne $studio -or
+                $row.cooked -cnotmatch '^shaders/cooked/[a-z0-9_]+\.(vert|frag)\.dxil$' -or
+                $blobs.ContainsKey($key) -or !$indexed.ContainsKey($key) -or $Digests[$key] -ne $row.sha256) {
+                throw "Invalid DXIL blob $key"
+            }
+            if (!$studio) {
+                $entry = $flat.shaders[$i]
+                if ($entry.format -cne 'dxil' -or $entry.cooked -cne $row.cooked -or
+                    $entry.id -cne $row.id -or $entry.sha256 -cne $row.sha256) { throw "Wrong main DXIL row $i" }
+            }
+            $blobs[$key] = $true
+        }
+    }
+    foreach ($key in $indexed.Keys) {
+        if ($key -like "$name/sdk/shaders/*" -and !$blobs.ContainsKey($key) -and
+            $key.Substring($name.Length+1) -cnotin $required) { throw "Unexpected shader $key" }
     }
     "[Structural] Archive and $($seen.Count) payload SHA-256 digests verified, SDK $($sdk.sdk_id)"
 }
@@ -144,6 +186,9 @@ function Test-InstalledPrograms {
         if ((Invoke-Probe $exe '--backend-version') -cne '3004022') { throw "Wrong SDL version from $exe" }
     }
     '[Observed] CLI version and CLI/player SDL 3004022 without Blood on PATH'
+    $null = Invoke-Probe "$bin/myaku-player.exe" "--strict-pak --pak `"$bin/game.mpak`" --verify-assets"
+    $null = Invoke-Probe "$bin/myaku-player.exe" '--strict-pak --verify-assets'
+    '[Observed] Strict DXIL player opened game.mpak and the default player pack'
     $doctor = Invoke-Probe $cli 'doctor'
     if (!$doctor.Contains("myaku doctor (v$version)") -or !$doctor.Contains('READY') -or
         !$doctor.Contains('Blood toolchain: not on PATH')) { throw "Unexpected doctor result: $doctor" }
@@ -167,7 +212,32 @@ function Test-InstalledPrograms {
     '[Observed] MCP stdio initialize and tools/list (describe, execute, search)'
 }
 
+function Test-SectionBounds($Dll, $Copy) {
+    # The pinned VC DLL has seven sections. Alter only a second-section
+    # field and require a bounds diagnostic before any checksum failure.
+    $image = & $audit $Dll -PassThru
+    $bytes = [IO.File]::ReadAllBytes($Dll)
+    $first = $image.OptionalHeader + [BitConverter]::ToUInt16($bytes,($image.OptionalHeader-4))
+    foreach ($case in @(
+        @{ Field=12; Value=[BitConverter]::ToUInt32($bytes,($first+12)); Error='Overlapping PE virtual sections*' }
+        @{ Field=20; Value=[BitConverter]::ToUInt32($bytes,($first+20)); Error='Overlapping PE raw sections*' }
+        @{ Field=8; Value=[uint32]::MaxValue; Error='Invalid PE section bounds*' }
+        @{ Field=16; Value=[uint32]::MaxValue; Error='Invalid PE section bounds*' }
+    )) {
+        $bad = $bytes.Clone()
+        [BitConverter]::GetBytes($case.Value).CopyTo($bad,($first+40+$case.Field))
+        [IO.File]::WriteAllBytes($Copy,$bad)
+        try { $null = & $audit $Copy; throw 'Accepted malformed PE section' }
+        catch { if ($_.Exception.Message -notlike $case.Error) { throw } }
+    }
+    '[Causal] Overlapping and out-of-bounds virtual and raw sections rejected'
+}
+
 function Test-NegativeControls {
+    Test-SectionBounds "$bin/SDL3.dll" "$scratch/sections.dll"
+    [IO.File]::WriteAllBytes("$bin/game.mpak",[byte[]]@(0))
+    $null = Invoke-Probe "$bin/myaku-player.exe" "--strict-pak --pak `"$bin/game.mpak`" --verify-assets" '' 3
+    '[Causal] Corrupt explicit pack rejected despite intact default pack'
     $copy = Join-Path $scratch 'test.exe'
     [IO.File]::Copy($cli,$copy)
     & $sign $copy -SelfSignedTestCert -ExpectedSubsystem Console
@@ -214,6 +284,7 @@ try {
     [IO.File]::Copy($zipFile.FullName,$archive)
     Expand-VerifiedBundle $archive $scratch $digests
     $bin = Join-Path $scratch "$name/bin"
+    $bundleSigner = $null
     foreach ($file in $payload) {
         $path = Join-Path $bin $file
         $pe = & $audit $path -PassThru -StrictOsUcrtOnly:$StrictOsUcrtOnly -RequireEmbeddedSignature:(!$AllowUnsigned)
@@ -224,7 +295,14 @@ try {
             if ($pe.Imports -notcontains 'SDL3.dll') { throw "Missing SDL import for $file" }
             $policy.ExpectedSubsystem = if ($file -eq 'myaku.exe') { 'Console' } else { 'WindowsGui' }
         }
+        $policy.ExpectedPublisher = $ExpectedPublisher
+        $policy.AllowUntimestampedTestCert = $AllowUntimestampedTestCert
         & $sign $path @policy
+        if ($policy.RequireSigned) {
+            $thumbprint = (Get-AuthenticodeSignature -LiteralPath $path).SignerCertificate.Thumbprint
+            if (!$thumbprint -or ($bundleSigner -and $thumbprint -ne $bundleSigner)) { throw "Mixed publishers at $file" }
+            $bundleSigner = $thumbprint
+        }
     }
     if (!$StructuralOnly) {
         if ($env:OS -ne 'Windows_NT' -or ![Environment]::Is64BitProcess) { throw 'Native probes need Windows x64' }

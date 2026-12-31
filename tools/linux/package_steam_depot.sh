@@ -22,7 +22,21 @@ mkdir -p "$(dirname "$out")"
 work=$(mktemp -d "$(dirname "$out")/.depot.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 if [[ -z $src ]]; then
-    "$tools/package_dev_tarball.sh" "$work/build.tar.gz"
+    # Rebuild a /tmp cache from its pinned archive. Reusing that SO would
+    # preserve the original absolute __FILE__ paths even with new CFLAGS.
+    if [[ $HOME == */tmp/* || ${MYAKU_SDL3_CACHE:-} == */tmp/* ]]; then
+        seed=${MYAKU_SDL3_CACHE:-$HOME/.cache/myaku/sdl3-3.4.22}
+        build=$(mktemp -d /var/tmp/myaku-build.XXXXXXXX)
+        trap 'rm -rf "$build" "$work"' EXIT
+        mkdir "$build/home" "$build/sdl"
+        cp "$seed/SDL3-3.4.22.tar.gz" "$build/sdl/"
+        env HOME="$build/home" MYAKU_SDL3_CACHE="$build/sdl" TMPDIR="$build" \
+            BLOOD_PKG_CACHE="${BLOOD_PKG_CACHE:-$HOME/.cache/blood/v1/pkgs}" \
+            CFLAGS="${CFLAGS:-} -ffile-prefix-map=$build=." \
+            "$tools/package_dev_tarball.sh" "$work/build.tar.gz"
+    else
+        "$tools/package_dev_tarball.sh" "$work/build.tar.gz"
+    fi
     tar -xzf "$work/build.tar.gz" -C "$work" --no-same-owner
     src="$work/myaku"
 fi

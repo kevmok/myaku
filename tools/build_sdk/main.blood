@@ -1,7 +1,7 @@
 // SDK closure producer CLI (`build_sdk`).
 // Reads `tests/isolation/{packages,sources,shippable.packages,shippable.sources,forbidden.txt,ffi.allow}`
 // as the single source of truth, exports the strictly allowlisted runtime + host + optional
-// shippable closure (zero tests, zero forbidden packages, zero checkout escapes, zero Studio shaders),
+// shippable closure (zero tests, zero forbidden packages, zero checkout escapes, isolated Studio DXIL cook),
 // writes deterministic `sdk-manifest.json` with SHA-256 digests, self-verifies via
 // `project_build.verify_sdk_directory`, and atomically publishes to `--out DIR`.
 namespace build_sdk
@@ -28,6 +28,8 @@ priv struct BuildOptions {
     root_dir: str = "."
     engine_version: str = core.ENGINE_VERSION
     target: str = ""
+    dxil_dir: str = ""
+    structural_no_dxil: bool = false
     compiler_version: Option<str> = .None
     compiler_commit: Option<str> = .None
     stdlib_vintage: Option<str> = .None
@@ -263,12 +265,96 @@ priv fn export_target(opts: BuildOptions) -> str fails { project_build.BuildErro
     target
 }
 
+priv fn verify_shader_policy(shader_manifest_text: str, allowed_shaders: [str]) fails { project_build.BuildError } {
+    let cooked_paths = project_build.extract_shader_cooked_paths(shader_manifest_text)?
+    if cooked_paths != allowed_shaders.to_vec() {
+        fail .ForbiddenContent {
+            path: project_build.SDK_SHADER_MANIFEST_REL
+            detail: "cooked shader inventory disagrees with tests/isolation/shaders.allow (got ${cooked_paths.len()}, expected ${allowed_shaders.len()})"
+        }
+    }
+}
+
+priv fn export_checkout_shaders(root: str, stage_dir: str, allowed_shaders: [str],
+    mut files: Vec<project_build.SdkFileEntry>, mut seen_files: Set<str>)
+    -> project_build.SdkFileEntry needs { std.sys.Fs } fails { project_build.BuildError } {
+    let flavor = std.path.host_flavor()
+    let shader_manifest_abs = std.path.join_in(flavor, root, project_build.SDK_SHADER_MANIFEST_REL)
+    let shader_manifest_bytes = project_build.read_regular_nofollow(shader_manifest_abs, project_build.MAX_MANIFEST_BYTES)?
+    let shader_manifest_text = std.text.from_utf8(shader_manifest_bytes) catch {
+        _ => fail .InvalidManifest { path: project_build.SDK_SHADER_MANIFEST_REL, detail: "invalid UTF-8" }
+    }
+    verify_shader_policy(shader_manifest_text, allowed_shaders)?
+    let index = std.json.decode<draw.ShaderManifest>(shader_manifest_text) catch {
+        e => fail .InvalidManifest { path: project_build.SDK_SHADER_MANIFEST_REL, detail: "shader index: $e" }
+    }
+    let rows = draw.resolve_cooked_index(index, .Main) catch {
+        e => fail .InvalidManifest { path: project_build.SDK_SHADER_MANIFEST_REL, detail: "shader contract: $e" }
+    }
+    let blobs: Map<str, Vec<u8>> = Map.new()
+    let shader_entry = write_indexed_file(
+        stage_dir, project_build.SDK_SHADER_MANIFEST_REL, shader_manifest_bytes.view_of(), mut files, mut seen_files
+    )?
+    for cooked_rel in allowed_shaders {
+        let cooked_bytes = project_build.read_regular_nofollow(std.path.join_in(flavor, root, cooked_rel), project_build.MAX_SDK_FILE_BYTES)?
+        let _ = write_indexed_file(stage_dir, cooked_rel, cooked_bytes.view_of(), mut files, mut seen_files)?
+        blobs.insert(cooked_rel.clone(), move cooked_bytes)
+    }
+    let _ = draw.validate_shader_blobs_strict(rows, move blobs) catch {
+        e => fail .InvalidManifest { path: project_build.SDK_SHADER_MANIFEST_REL, detail: "shader payload: $e" }
+    }
+    shader_entry
+}
+
+// Keep the two cooker records intact. The flat main index is the creator
+// packer's input. Only its 81 shipping rows may enter a game archive.
+priv fn export_dxil(dir: str, stage: str, studio: bool,
+    mut files: Vec<project_build.SdkFileEntry>, mut seen: Set<str>)
+    -> str needs { std.sys.Fs } fails { project_build.BuildError } {
+    let rel = if studio { project_build.SDK_STUDIO_DXIL_MANIFEST_REL } else { project_build.SDK_DXIL_MANIFEST_REL }
+    let path = std.path.join(dir, rel["shaders/cooked/".len()..].clone())
+    let text = project_build.read_text_nofollow(path, project_build.MAX_MANIFEST_BYTES)?
+    let record = std.json.decode<draw.TargetShaderManifest>(text) catch {
+        e => fail .InvalidManifest { path, detail: "DXIL manifest: $e" }
+    }
+    let rows = try {
+        if studio { draw.resolve_studio_index(record.manifest)? }
+        else { draw.resolve_cooked_index(record.manifest, .Main)? }
+    } catch {
+        e => fail .InvalidManifest { path, detail: "DXIL contract: $e" }
+    }
+    if record.format != "dxil" || rows.format() != .Dxil {
+        fail .InvalidManifest { path, detail: "expected DXIL shaders" }
+    }
+    let blobs: Map<str, Vec<u8>> = Map.new()
+    let remaining: u64 = 32 * 1024 * 1024
+    for row in record.manifest.shaders {
+        let src = std.path.join(dir, row.cooked["shaders/cooked/".len()..].clone())
+        let bytes = project_build.read_regular_nofollow(src, remaining)?
+        remaining -= bytes.len()
+        let _ = write_indexed_file(stage, row.cooked, bytes, mut files, mut seen)?
+        blobs.insert(row.cooked.clone(), move bytes)
+    }
+    let _ = draw.validate_shader_blobs_strict(rows, move blobs) catch {
+        e => fail .InvalidManifest { path, detail: "DXIL payload: $e" }
+    }
+    let _ = write_indexed_file(stage, rel, text, mut files, mut seen)?
+    std.json.encode(record.manifest)
+}
+
 priv fn build_sdk_closure(opts: BuildOptions) -> project_build.SdkManifest
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { project_build.BuildError } {
     if !project_build.is_safe_version_tag(opts.engine_version) {
         fail .InvalidPath { path: opts.engine_version.clone(), detail: "invalid --version tag" }
     }
     let host_target = export_target(opts)?
+    if host_target == "windows-x86_64" {
+        if opts.dxil_dir.is_empty() && !opts.structural_no_dxil {
+            fail .InvalidPath { path: "--dxil-dir", detail: "Windows requires --dxil-dir DIR from tools/windows/cook_dxil.ps1" }
+        }
+    } else if !opts.dxil_dir.is_empty() || opts.structural_no_dxil {
+        fail .InvalidPath { path: host_target, detail: "DXIL options require windows-x86_64" }
+    }
     let root = project_build.check_no_symlinks_to_dir(opts.root_dir)?
     let out_checked = project_build.check_parents_no_symlinks(opts.out_dir)?
     if (try std.sys.Fs.lstat(out_checked)).is_ok() {
@@ -427,36 +513,18 @@ priv fn build_sdk_closure(opts: BuildOptions) -> project_build.SdkManifest
     }
     notices.sort_by { a, b => a.path.cmp(b.path) }
 
-    // The SDK carries the full main cook. Game packers select the shipping subset.
-    let shader_manifest_abs = std.path.join_in(flavor, root, project_build.SDK_SHADER_MANIFEST_REL)
-    let shader_manifest_bytes = project_build.read_regular_nofollow(shader_manifest_abs, project_build.MAX_MANIFEST_BYTES)?
-    let shader_manifest_text = std.text.from_utf8(shader_manifest_bytes) catch {
-        _ => fail .InvalidManifest { path: project_build.SDK_SHADER_MANIFEST_REL, detail: "invalid UTF-8" }
-    }
-    let cooked_paths = project_build.extract_shader_cooked_paths(shader_manifest_text)?
-    if cooked_paths != allowed_shaders {
-        fail .ForbiddenContent {
-            path: project_build.SDK_SHADER_MANIFEST_REL
-            detail: "cooked shader inventory disagrees with tests/isolation/shaders.allow (got ${cooked_paths.len()}, expected ${allowed_shaders.len()})"
-        }
-    }
-    let index = std.json.decode<draw.ShaderManifest>(shader_manifest_text) catch {
-        e => fail .InvalidManifest { path: project_build.SDK_SHADER_MANIFEST_REL, detail: "shader index: $e" }
-    }
-    let rows = draw.resolve_cooked_index(index, .Main) catch {
-        e => fail .InvalidManifest { path: project_build.SDK_SHADER_MANIFEST_REL, detail: "shader contract: $e" }
-    }
-    let blobs: Map<str, Vec<u8>> = Map.new()
-    let shader_entry = write_indexed_file(
-        stage_dir, project_build.SDK_SHADER_MANIFEST_REL, shader_manifest_bytes.view_of(), mut files, mut seen_files
-    )?
-    for cooked_rel in cooked_paths {
-        let cooked_bytes = project_build.read_regular_nofollow(std.path.join_in(flavor, root, cooked_rel), project_build.MAX_SDK_FILE_BYTES)?
-        let _ = write_indexed_file(stage_dir, cooked_rel, cooked_bytes.view_of(), mut files, mut seen_files)?
-        blobs.insert(cooked_rel.clone(), move cooked_bytes)
-    }
-    let _ = draw.validate_shader_blobs_strict(rows, move blobs) catch {
-        e => fail .InvalidManifest { path: project_build.SDK_SHADER_MANIFEST_REL, detail: "shader payload: $e" }
+    let shader_entry = if opts.structural_no_dxil {
+        write_indexed_file(stage_dir, project_build.SDK_SHADER_MANIFEST_REL, project_build.STRUCTURAL_NO_DXIL,
+            mut files, mut seen_files)?
+    } else if host_target == "windows-x86_64" {
+        let dir = project_build.check_no_symlinks_to_dir(opts.dxil_dir)?
+        let main = export_dxil(dir, stage_dir, false, mut files, mut seen_files)?
+        let _ = export_dxil(dir, stage_dir, true, mut files, mut seen_files)?
+        let allowed = [path.replace(".metal", ".dxil") for path in allowed_shaders]
+        verify_shader_policy(main, allowed)?
+        write_indexed_file(stage_dir, project_build.SDK_SHADER_MANIFEST_REL, main, mut files, mut seen_files)?
+    } else {
+        export_checkout_shaders(root, stage_dir, allowed_shaders, mut files, mut seen_files)?
     }
 
     // Export filtered sdk.lock from checkout package.lock.
@@ -491,7 +559,7 @@ priv fn build_sdk_closure(opts: BuildOptions) -> project_build.SdkManifest
     )?
 
     // Self-verify the staged SDK completely before publishing atomically to --out.
-    let verified = project_build.verify_sdk_directory(stage_dir, .Some(manifest.sdk_digest))?
+    let verified = project_build.verify_sdk_directory(stage_dir, .Some(manifest.sdk_digest), opts.structural_no_dxil)?
     std.sys.Fs.rename(stage_dir, out_checked) catch { e =>
         fail .Io { path: out_checked, detail: "failed to publish SDK directory: $e" }
     }
@@ -504,6 +572,11 @@ priv fn parse_args(args: [str]) -> BuildOptions fails { project_build.BuildError
     let i: u64 = 0
     while i < args.len() {
         let flag = args[i]
+        if flag == "--allow-structural-no-dxil" {
+            opts.structural_no_dxil = true
+            i += 1
+            continue
+        }
         if flag == "--json" {
             opts.json_output = true
             i += 1
@@ -518,16 +591,20 @@ priv fn parse_args(args: [str]) -> BuildOptions fails { project_build.BuildError
             "--verify" => opts.verify_dir = val
             "--root" => opts.root_dir = val
             "--version" => opts.engine_version = val
+            "--dxil-dir" => opts.dxil_dir = val
             "--target" => opts.target = val
             "--compiler-version" => opts.compiler_version = .Some(val)
             "--compiler-commit" => opts.compiler_commit = .Some(val)
             "--stdlib-vintage" => opts.stdlib_vintage = .Some(val)
             _ => fail .InvalidPath {
                 path: flag.clone()
-                detail: "usage: build_sdk (--out DIR | --verify DIR) [--root DIR] [--version VER] [--target TARGET] [--compiler-version VER] [--compiler-commit HASH] [--stdlib-vintage HASH] [--json]"
+                detail: "usage: build_sdk (--out DIR | --verify DIR) [--root DIR] [--version VER] [--target TARGET] [--dxil-dir DIR] [--compiler-version VER] [--compiler-commit HASH] [--stdlib-vintage HASH] [--json]"
             }
         }
         i += 2
+    }
+    if (!opts.verify_dir.is_empty() || opts.structural_no_dxil) && !opts.dxil_dir.is_empty() {
+        fail .InvalidPath { path: "--dxil-dir", detail: "cannot combine with verification or the test-only structural flag" }
     }
     if opts.out_dir.is_empty() == opts.verify_dir.is_empty() {
         fail .InvalidPath {
@@ -565,8 +642,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
         std.sys.Stdio.eprintln("[Structural] build_sdk: $e")
         return 2
     } }
+    if opts.structural_no_dxil { std.sys.Stdio.eprintln("[Structural] Test only. Windows SDK export omits DXIL and cannot ship.") }
     if !opts.verify_dir.is_empty() {
-        let verified = project_build.verify_sdk_directory(opts.verify_dir, .None) catch { e => {
+        let verified = project_build.verify_sdk_directory(opts.verify_dir, .None, opts.structural_no_dxil) catch { e => {
             std.sys.Stdio.eprintln("[Structural] build_sdk verify failed: $e")
             return 1
         } }

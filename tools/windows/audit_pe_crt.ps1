@@ -97,21 +97,41 @@ foreach ($item in $Path) {
     if ($ExpectedSubsystem -and $ExpectedSubsystem -ne $sub) {
         throw "Expected subsystem $ExpectedSubsystem, found $sub in $file"
     }
-    $end = $table+40*$count
-    $sections = @(
-        for ($i=0; $i -lt $count; $i++) {
-            $at = $table+40*$i
-            $raw = Read-U32 ($at+20)
-            $size = Read-U32 ($at+16)
-            if (!$size) { continue }
-            $rva = Read-U32 ($at+12)
-            if (!$rva -or $raw -lt $table+40*$count -or $raw+$size -gt $bytes.Length) {
-                throw "Invalid PE section in $file"
-            }
-            $end = [Math]::Max([long]$end,$raw+$size)
-            @{ Rva=$rva; Raw=$raw; Size=$size }
+    $headers = Read-U32 ($optional+60)
+    $image = Read-U32 ($optional+56)
+    $fileAlign = Read-U32 ($optional+36)
+    $sectionAlign = Read-U32 ($optional+32)
+    if ($headers -lt $table+40*$count -or $headers -gt $bytes.Length -or
+        $fileAlign -lt 512 -or $fileAlign -gt 65536 -or ($fileAlign -band ($fileAlign-1)) -or
+        $sectionAlign -lt $fileAlign -or ($sectionAlign -band ($sectionAlign-1)) -or
+        $headers%$fileAlign -or $image%$sectionAlign -or $image -le $headers) {
+        throw "Invalid PE image or header alignment in $file"
+    }
+    $end = $headers
+    $sections = [Collections.Generic.List[object]]::new()
+    for ($i=0; $i -lt $count; $i++) {
+        $at = $table+40*$i
+        $virtual = Read-U32 ($at+8)
+        $rva = Read-U32 ($at+12)
+        $size = Read-U32 ($at+16)
+        $raw = Read-U32 ($at+20)
+        # RVAs are bounded by SizeOfImage. Virtual zero-fill (including
+        # .bss) can extend past EOF, but can never supply an import byte.
+        $limit = $rva + [Math]::Max($virtual,$size)
+        if (!$virtual -or $rva -lt $headers -or $rva%$sectionAlign -or $limit -gt $image -or
+            $raw+$size -gt $bytes.Length -or $raw%$fileAlign -or $size%$fileAlign -or
+            ($size -and $raw -lt $headers) -or (!$size -and $raw)) {
+            throw "Invalid PE section bounds in $file"
         }
-    )
+        foreach ($other in $sections) {
+            if ($rva -lt $other.Limit -and $other.Rva -lt $limit) { throw "Overlapping PE virtual sections in $file" }
+            if ($size -and $other.Size -and $raw -lt $other.RawEnd -and $other.Raw -lt $raw+$size) {
+                throw "Overlapping PE raw sections in $file"
+            }
+        }
+        $end = [Math]::Max($end,$raw+$size)
+        $sections.Add(@{ Rva=$rva; Limit=$limit; Raw=$raw; RawEnd=$raw+$size; Size=[Math]::Min($size,$virtual) })
+    }
     $imports = @((Read-Imports 1 20); (Read-Imports 13 32)) | Sort-Object -Unique
     $report = foreach ($name in $imports) {
         $kind = if ($name -eq 'SDL3.dll') { 'stage pinned SDL beside executable' }
@@ -129,10 +149,19 @@ foreach ($item in $Path) {
         $certSize = Read-U32 ($directories+36)
     }
     if ($cert -or $certSize) {
-        if ($cert -lt $end -or $cert%8 -or $certSize -lt 9 -or $cert+$certSize -gt $bytes.Length -or
-            (Read-U32 $cert) -le 8 -or (Read-U32 $cert) -gt $certSize -or
-            (Read-U16 ($cert+4)) -ne 0x200 -or (Read-U16 ($cert+6)) -ne 2) {
-            throw "Invalid WIN_CERTIFICATE in $file"
+        if ($cert -lt $end -or $cert%8 -or $certSize -lt 16 -or $certSize%8 -or $cert+$certSize -ne $bytes.Length) {
+            throw "Invalid certificate table bounds in $file"
+        }
+        for ($at=$cert; $at -lt $bytes.Length; $at=$next) {
+            $length = Read-U32 $at
+            $next = $at + $length + ((8-$length%8)%8)
+            if ($length -le 8 -or $next -gt $bytes.Length -or
+                (Read-U16 ($at+4)) -ne 0x200 -or (Read-U16 ($at+6)) -ne 2) {
+                throw "Invalid WIN_CERTIFICATE in $file"
+            }
+            for ($j=$at+$length; $j -lt $next; $j++) {
+                if ($bytes[$j]) { throw "Nonzero WIN_CERTIFICATE padding in $file" }
+            }
         }
     } elseif ($RequireEmbeddedSignature) { throw "Missing embedded signature in $file" }
     Test-PeChecksum ($optional+64)

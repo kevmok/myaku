@@ -44,27 +44,14 @@ require(digest is None or re.fullmatch(r"sha256:[0-9a-f]{64}", digest), "invalid
 require(manifest == dict(launch="run.sh", player=player, pak="game.mpak", sdk_digest=digest,
                          profile=profile), "manifest does not match the target profile")
 runtime = profile["runtime"]
+require(runtime["rpath"] == "$ORIGIN/lib" and runtime["sdl_soname"] == "libSDL3.so.0", "unexpected loader policy")
 require(runtime["codename"] == "sniper" and runtime["app_id"] == 1628350, "unexpected runtime")
 if not digest:
     print("[Pending] No sniper SDK image digest recorded.")
 ceiling = tuple(map(int, runtime["max_glibc"].split(".")))
 for name in (player, sdl):
-    def elf(flag):
-        return subprocess.check_output(["readelf", "-W", flag, name], text=True)
-    header = elf("-h")
-    require("ELF64" in header and "Advanced Micro Devices X86-64" in header, "wrong architecture " + name)
-    dynamic = elf("-d")
-    needed = re.findall(r"\(NEEDED\).*?\[(.*?)\]", dynamic)
-    require(all(re.fullmatch(r"[a-zA-Z0-9_.+-]+", dep) for dep in needed), "nonportable NEEDED " + name)
-    paths = re.findall(r"\((RPATH|RUNPATH)\).*?\[(.*?)\]", dynamic)
-    if name == player:
-        require(needed.count(runtime["sdl_soname"]) == 1, "missing portable SDL dependency")
-        require(paths == [("RPATH", runtime["rpath"])], "expected only $ORIGIN/lib RPATH")
-        require("[Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]" in elf("-l"), "unexpected interpreter")
-    else:
-        require(not paths and re.findall(r"\(SONAME\).*?\[(.*?)\]", dynamic) == [runtime["sdl_soname"]],
-                "unexpected SDL SONAME or search path")
-    for version in re.findall(r"Name: GLIBC_([\w.]+)", elf("-V")):
+    versions = subprocess.check_output(["readelf", "-W", "-V", name], text=True)
+    for version in re.findall(r"Name: GLIBC_([\w.]+)", versions):
         require(re.fullmatch(r"[0-9.]+", version) and tuple(map(int, version.split("."))) <= ceiling,
                 name + " needs GLIBC_" + version + " beyond sniper")
 
@@ -73,6 +60,7 @@ for name in files - {"SHA256SUMS.txt"}:
     require(not re.search(rb"/(?:Users|home|root|build|workspace|opt/homebrew|var/folders)/[^/\x00\s]+/|/\.cache/myaku/|/tmp/[^/\s\x00]+/", data)
             and (sys.argv[2] + "/").encode() not in data, "embedded developer path in " + name)
 PY
+"$root/tools/linux/verify_appimage.sh" --audit-depot-elf "$depot"
 sha256sum myaku-player lib/libSDL3.so.0 game.mpak run.sh depot_manifest.json |
     cmp -s - SHA256SUMS.txt || die 'checksum inventory mismatch'
 echo "[Structural] Exact inventory, SHA-256, GLIBC version ceiling, private SDL SONAME and \$ORIGIN/lib RPATH passed."
@@ -125,7 +113,7 @@ test "$PWD" = "$XDG_DATA_HOME/myaku"
 test "$1" = --strict-pak
 test "$2" = --pak
 test "$3" = "$(dirname "$0")/game.mpak"
-test -z "${LD_LIBRARY_PATH:-}${LD_PRELOAD:-}${LIBRARY_PATH:-}"
+test -z "${LD_LIBRARY_PATH+x}${LD_PRELOAD+x}${LD_AUDIT+x}${LIBRARY_PATH+x}"
 if test -f slot; then test "$(cat slot)" = "$4"; else printf '%s' "$4" > slot; fi
 PROBE
 chmod 555 "$probe/myaku-player"
@@ -137,7 +125,7 @@ if "${clean[@]}" XDG_DATA_HOME="$work/data/alias" "$probe/run.sh" invalid 2>/dev
 fi
 chmod 555 "$probe"
 for _ in 1 2; do
-    "${clean[@]}" XDG_DATA_HOME="$work/data" LIBRARY_PATH=/invalid LD_LIBRARY_PATH=/invalid "$probe/run.sh" custom
+    "${clean[@]}" XDG_DATA_HOME="$work/data" LIBRARY_PATH=/invalid LD_LIBRARY_PATH=/invalid LD_AUDIT= LD_PRELOAD= "$probe/run.sh" custom
     "${clean[@]}" "$probe/run.sh" fallback
 done
 [[ $(cat "$work/data/myaku/slot") == custom && $(cat "$work/home/.local/share/myaku/slot") == fallback ]] ||

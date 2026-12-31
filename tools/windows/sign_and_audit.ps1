@@ -6,6 +6,8 @@ param(
     [switch]$StrictOsUcrtOnly,
     [switch]$Verify,
     [switch]$RequireSigned,
+    [string]$ExpectedPublisher,
+    [Parameter(ParameterSetName='Audit')][switch]$AllowUntimestampedTestCert,
     [Parameter(Mandatory,ParameterSetName='Store')][ValidatePattern('^[A-Fa-f0-9]{40}$')][string]$CertThumbprint,
     [Parameter(Mandatory,ParameterSetName='Pfx')][ValidateNotNullOrEmpty()][string]$PfxPath,
     [Parameter(ParameterSetName='Pfx')][SecureString]$PfxPassword,
@@ -21,13 +23,49 @@ if ($ExpectedSubsystem) { $policy.ExpectedSubsystem = $ExpectedSubsystem }
 
 function Assert-TrustedSignature($File, $Signer) {
     $sig = Get-AuthenticodeSignature -LiteralPath $File
-    if ($sig.Status -ne 'Valid' -or $sig.SignatureType -ne 'Authenticode') {
+    if ($sig.Status -ne 'Valid' -or $sig.SignatureType -ne 'Authenticode' -or !$sig.SignerCertificate) {
         throw "Authenticode rejected $File ($($sig.Status))"
     }
-    if ($Signer -and ($sig.SignerCertificate.Thumbprint -ne $Signer.Thumbprint -or !$sig.TimeStamperCertificate)) {
-        throw "Wrong signer or missing timestamp on $File"
+    $leaf = $sig.SignerCertificate
+    if ($Signer -and $leaf.Thumbprint -ne $Signer.Thumbprint) { throw "Wrong signing certificate on $File" }
+    if ($RequireSigned -and [string]::IsNullOrWhiteSpace($ExpectedPublisher)) {
+        throw 'Supply -ExpectedPublisher with the trusted subject or thumbprint'
     }
-    "[Structural] Authenticode Valid $File signer=$($sig.SignerCertificate.Thumbprint)"
+    if ($ExpectedPublisher -and $ExpectedPublisher -ne $leaf.Thumbprint -and $ExpectedPublisher -cne $leaf.Subject) {
+        throw "Unexpected publisher on $File"
+    }
+    if ($RequireSigned -or $Signer) {
+        if ($AllowUntimestampedTestCert -and $leaf.Subject -ceq $leaf.Issuer -and
+            $leaf.Subject -cmatch '^CN=Myaku Test [0-9a-f-]{36}$') {
+            Write-Warning "Test-only timestamp exemption for $File"
+        } else {
+            if (!$sig.TimeStamperCertificate) { throw "Missing RFC 3161 timestamp on $File" }
+            # Windows also reports TimeStamperCertificate for legacy countersignatures.
+            # Require SignTool /tr's RFC 3161 unsigned attribute on this signer.
+            $pe = & $audit @policy -RequireEmbeddedSignature -PassThru
+            $bytes = [IO.File]::ReadAllBytes($File)
+            $at = $pe.CertificateOffset
+            $length = [BitConverter]::ToUInt32($bytes,$at)
+            $cms = [Security.Cryptography.Pkcs.SignedCms]::new()
+            $cms.Decode([byte[]]$bytes[($at+8)..($at+$length-1)])
+            $attributes = @($cms.SignerInfos[0].UnsignedAttributes | Where-Object { $_.Oid.Value -eq '1.3.6.1.4.1.311.3.3.1' })
+            if ($cms.SignerInfos.Count -ne 1 -or $cms.SignerInfos[0].Certificate.Thumbprint -ne $leaf.Thumbprint -or
+                $attributes.Count -ne 1 -or $attributes[0].Values.Count -ne 1) {
+                throw "Missing RFC 3161 timestamp on the expected signer of $File"
+            }
+            $encoded = [ReadOnlyMemory[byte]]::new($attributes[0].Values[0].RawData)
+            $token = $tsa = $null
+            $consumed = 0
+            $certificates = [Security.Cryptography.X509Certificates.X509Certificate2Collection]::new($sig.TimeStamperCertificate)
+            if (![Security.Cryptography.Pkcs.Rfc3161TimestampToken]::TryDecode($encoded,[ref]$token,[ref]$consumed) -or
+                $consumed -ne $encoded.Length -or
+                !$token.VerifySignatureForSignerInfo($cms.SignerInfos[0],[ref]$tsa,$certificates) -or
+                $tsa.Thumbprint -ne $sig.TimeStamperCertificate.Thumbprint) {
+                throw "Invalid RFC 3161 timestamp on $File"
+            }
+        }
+    }
+    "[Structural] Authenticode Valid $File signer=$($leaf.Thumbprint)"
 }
 
 # The test certificate is never trusted. Verify the fresh CMS signature and its

@@ -2,6 +2,7 @@
 # Build offline from a pinned Linux checkout. See README.md for provisioning.
 set -euo pipefail
 export LC_ALL=C
+unset BLOOD_TOOLCHAIN_ACTIVE LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT LIBRARY_PATH
 umask 022
 die() { echo "package_appimage: $*" >&2; exit 1; }
 usage() { echo "usage: $0 [--version X.Y.Z] [--out DIR] [--appdir-only] [--verify]"; }
@@ -56,7 +57,6 @@ fi
 cd "$root"
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || echo 0)}
 [[ $SOURCE_DATE_EPOCH =~ ^[0-9]+$ ]] || die 'invalid SOURCE_DATE_EPOCH'
-unset BLOOD_TOOLCHAIN_ACTIVE LD_LIBRARY_PATH LD_PRELOAD LIBRARY_PATH
 # build_sdk probes from a private directory without workspace.blood.
 # Resolve the pin there too, without changing the user's global default.
 export BLOOD_TOOLCHAIN=local
@@ -161,10 +161,10 @@ cp "${compiler%/*}/LICENSE" "$share/notices/Blood-LICENSE"
 cat > "$app/AppRun" <<'RUN'
 #!/bin/sh
 set -eu
+unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT BLOOD_DB BLOOD_PKG_CACHE
 self=$(/usr/bin/readlink -f -- "$0")
 usr=${self%/*}/usr
 case "$usr" in *:*) echo "Unsupported search path separator in AppDir" >&2; exit 1;; esac
-unset LD_LIBRARY_PATH LD_PRELOAD BLOOD_DB BLOOD_PKG_CACHE
 export MYAKU_SDL3_CACHE="$usr"
 export MYAKU_HOME="$usr" MYAKU_SDK_DIR="$usr/share/myaku/sdk" LIBRARY_PATH="$usr/lib"
 name=${ARGV0:-$0}

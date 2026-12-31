@@ -2,23 +2,26 @@
 # Verify only trusted artifacts. --appimage-extract executes the runtime.
 set -euo pipefail
 export LC_ALL=C
-unset LD_LIBRARY_PATH LD_PRELOAD LIBRARY_PATH MYAKU_SDL3_CACHE MYAKU_HOME MYAKU_SDK_DIR
+unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT LIBRARY_PATH MYAKU_SDL3_CACHE MYAKU_HOME MYAKU_SDK_DIR
 here=$(cd "$(dirname "$0")" && pwd -P)
 die() { echo "verify_appimage: $*" >&2; exit 1; }
 usage() { echo "usage: $0 AppDir|FILE.AppImage | --audit-elf FILE|AppDir"; }
 
 # This same parser gates assembly, extraction, and mutated ELF fixtures.
 audit_elf() {
-    python3 - "$here/lib_allowlist.txt" "$1" <<'PY'
+    python3 - "$here/lib_allowlist.txt" "$1" "${2:-appimage}" <<'PY'
 import os, re, subprocess, sys
 from pathlib import Path
 
-policy, root = map(Path, sys.argv[1:])
+policy, root = map(Path, sys.argv[1:3])
 allowed = {s for s in policy.read_text().splitlines() if s and not s.startswith("#")}
 apps = {"usr/bin/" + name for name in ("myaku", "myaku-studio", "myaku-player")}
 lib = "usr/lib/libSDL3.so.0"
 links = {"usr/lib/libSDL3.so": "libSDL3.so.0", ".DirIcon": "myaku.png"}
 loader = "/lib64/ld-linux-x86-64.so.2"
+depot = sys.argv[3] == "depot"
+if depot:
+    apps, lib = {"myaku-player"}, "lib/libSDL3.so.0"
 
 def check(path, name):
     def reject(reason):
@@ -49,6 +52,10 @@ def check(path, name):
     if not tags["NEEDED"]:
         reject("missing dynamic dependencies")
     search = tags["RPATH"] + tags["RUNPATH"]
+    if depot and name in apps:
+        if tags["RPATH"] != ["$ORIGIN/lib"] or tags["RUNPATH"] or tags["NEEDED"].count("libSDL3.so.0") != 1:
+            reject("expected portable SDL and only $ORIGIN/lib RPATH")
+        return
     if any(p not in ("$ORIGIN", "$ORIGIN/../lib") for p in search):
         reject("forbidden RPATH/RUNPATH " + repr(search))
     if name in apps and (search != ["$ORIGIN/../lib"] or "libSDL3.so.0" not in tags["NEEDED"]):
@@ -56,7 +63,10 @@ def check(path, name):
     if name == lib and (interp or search or tags["SONAME"] != ["libSDL3.so.0"]):
         reject("invalid bundled SDL SONAME or search path")
 
-if root.is_dir():
+if depot:
+    for name in (*apps, lib):
+        check(root/name, name)
+elif root.is_dir():
     found = set()
     for path in root.rglob("*"):
         name = path.relative_to(root).as_posix()
@@ -83,6 +93,7 @@ PY
 
 case ${1:-} in
     -h|--help) usage; exit ;;
+    --audit-depot-elf) [[ $# == 2 ]] || die 'expected depot'; audit_elf "$2" depot; exit ;;
     --audit-elf) [[ $# == 2 ]] || die 'expected ELF or AppDir'; audit_elf "$2"; exit ;;
 esac
 [[ $# == 1 && -e $1 ]] || { usage >&2; exit 2; }
@@ -110,7 +121,8 @@ run=$app/AppRun
 bin=$app/usr/bin
 share=$app/usr/share/myaku
 sdk=$share/sdk
-for file in "$run" "$app/myaku.desktop" "$app/myaku.png" "$bin/assets.mpak" "$sdk/sdk.lock"; do
+for file in "$run" "$app/myaku.desktop" "$app/myaku.png" "$bin/assets.mpak" "$sdk/sdk.lock" \
+    "$share/starter/assets/fonts/"{JetBrainsMono-Regular.ttf,OFL.txt}; do
     [[ -s $file ]] || die "missing $file"
 done
 # Rebuild the entire inventory so an extra file or omitted record also fails.
@@ -197,7 +209,7 @@ if (doc["version"] != sys.argv[3] or checks["platform"]["detail"] != "linked SDL
 if failed:
     print("[Pending] headless doctor GPU probe:", checks["gpu"]["detail"])
 PY
-"${clean[@]}" "$run" new demo --template 2d
+"${clean[@]}" "$run" new demo --template toy2d
 cmp demo/package.lock "$sdk/sdk.lock"
 echo '[Observed] compiler-free CLI, Studio version, player assets, non-GPU doctor checks and new passed'
 

@@ -3,6 +3,7 @@
 param(
     [string]$OutDir,
     [string]$Version,
+    [string]$DxilDir,
     [switch]$StrictOsUcrtOnly,
     [Parameter(Mandatory,ParameterSetName='Store')][ValidatePattern('^[a-fA-F0-9]{40}$')][string]$CertThumbprint,
     [Parameter(Mandatory,ParameterSetName='Pfx')][ValidateNotNullOrEmpty()][string]$PfxPath,
@@ -26,6 +27,27 @@ function Set-GuiSubsystem($File) {
     [Array]::Clear($bytes,($pe.OptionalHeader+64),4)
     $bytes[$pe.OptionalHeader+68] = 2
     [IO.File]::WriteAllBytes($File,$bytes)
+}
+
+function Write-ShippingPack($BinDir, $SdkDir, $WorkDir) {
+    # Use the reviewed shipping inventory as the packer's entire working tree.
+    # Its flat index selects 81 DXIL stages from the verified 94-row main cook.
+    foreach ($entry in Get-Content -LiteralPath "$root/tests/isolation/generic.assets.allow") {
+        $relative = $entry -creplace '\.metal$', '.dxil'
+        $source = if ($relative.StartsWith('shaders/')) { $SdkDir } else { $root }
+        $file = Join-Path $WorkDir $relative
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))
+        [IO.File]::Copy((Join-Path $source $relative),$file)
+    }
+    Push-Location -LiteralPath $WorkDir
+    try {
+        & "$BinDir/myaku.exe" asset pack "$BinDir/game.mpak"
+        if ($LASTEXITCODE) { throw 'DXIL asset packing failed' }
+        & "$BinDir/myaku.exe" asset verify "$BinDir/game.mpak" --shipping
+        if ($LASTEXITCODE) { throw 'Shipping asset verification failed' }
+        # The generic player looks for assets.mpak when double-clicked.
+        [IO.File]::Copy("$BinDir/game.mpak","$BinDir/assets.mpak")
+    } finally { Pop-Location }
 }
 
 function Write-Bundle($Stage, $Destination, $Name, $Stamp) {
@@ -76,11 +98,15 @@ $epoch = if ($env:SOURCE_DATE_EPOCH) { [long]$env:SOURCE_DATE_EPOCH } else { 315
 $stamp = [DateTimeOffset]::FromUnixTimeSeconds($epoch)
 if ($stamp.Year -lt 1980 -or $stamp.Year -gt 2107) { throw 'SOURCE_DATE_EPOCH outside ZIP date range' }
 
+if ($DxilDir) { $DxilDir = (Get-Item -LiteralPath $DxilDir).FullName }
+$publisher = $CertThumbprint
 $signing = @{}
 if ($PfxPath) {
     $signing.PfxPath = (Get-Item -LiteralPath $PfxPath).FullName
     if (!$PfxPassword) { $PfxPassword = Read-Host 'PFX password' -AsSecureString }
     $signing.PfxPassword = $PfxPassword
+    $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($signing.PfxPath,$PfxPassword)
+    try { $publisher = $cert.Thumbprint } finally { $cert.Dispose() }
 } elseif ($CertThumbprint) { $signing.CertThumbprint = $CertThumbprint }
 if ($signing.Count) { $signing.TimestampServer = $TimestampServer }
 else { Write-Warning 'Unsigned rehearsal only' }
@@ -99,6 +125,10 @@ try {
     if ($LASTEXITCODE -or "$compiler" -notmatch '^blood 0\.0\.28( |$)') { throw "Expected Blood 0.0.28, got $compiler" }
     & $pin -Verify
     & $pin -Env
+    if (!$DxilDir) {
+        $DxilDir = Join-Path $scratch 'dxil'
+        & "$PSScriptRoot/cook_dxil.ps1" -OutDir $DxilDir -SelfTest
+    }
     $stage = Join-Path $scratch $name
     $bin = [IO.Directory]::CreateDirectory((Join-Path $stage 'bin')).FullName
     $targets = [ordered]@{
@@ -112,17 +142,23 @@ try {
     }
     Copy-Item -LiteralPath (& $pin -PrintDll) -Destination $bin
     & $pin -Verify -StagedDll "$bin/SDL3.dll"
+    $lib = [IO.Directory]::CreateDirectory("$stage/lib").FullName
+    Copy-Item -LiteralPath (Join-Path (& $pin -PrintLibDir) 'SDL3.lib') -Destination $lib
+    $fonts = [IO.Directory]::CreateDirectory("$stage/starter/assets/fonts").FullName
+    Copy-Item -LiteralPath 'assets/fonts/JetBrainsMono-Regular.ttf','assets/fonts/OFL.txt' -Destination $fonts
     foreach ($gui in 'myaku-studio.exe','myaku-player.exe') { Set-GuiSubsystem (Join-Path $bin $gui) }
     $sdk = Join-Path $stage 'sdk'
-    & "$scratch/build_sdk.exe" --root $root --out $sdk --version $engineVersion
+    & "$scratch/build_sdk.exe" --root $root --out $sdk --version $engineVersion --target windows-x86_64 --dxil-dir $DxilDir
     if ($LASTEXITCODE) { throw 'SDK export failed' }
     & "$scratch/shipping_audit.exe" --sdk $sdk
     if ($LASTEXITCODE) { throw 'SDK closure audit failed' }
+    Write-ShippingPack $bin $sdk (Join-Path $scratch 'pack')
     $notices = [IO.Directory]::CreateDirectory((Join-Path $stage 'notices')).FullName
     Copy-Item -LiteralPath 'LICENSE','THIRD_PARTY_NOTICES.md' -Destination $notices
     [IO.File]::WriteAllText("$stage/README.txt",@"
 Myaku v$engineVersion for Windows 10/11 x64
-Keep bin, sdk and notices together. Leave SDL3.dll beside the three programs.
+Keep bin, lib, sdk, starter and notices together. Leave SDL3.dll beside the three programs.
+Run bin\myaku-player.exe --strict-pak --pak bin\game.mpak to play the shipping sandbox.
 Install the x64 Microsoft Visual C++ runtime if VCRUNTIME140.dll is missing.
 Run bin\myaku.exe doctor, or bin\myaku.exe mcp --stdio from your project.
 Prebuilt play requires no compiler. Compiling projects requires Blood 0.0.28.
@@ -136,7 +172,7 @@ Prebuilt play requires no compiler. Compiling projects requires Blood 0.0.28.
     }
     Write-Bundle $stage $scratch $name $stamp
     & "$PSScriptRoot/verify_dist.ps1" -ZipPath "$scratch/$name.zip" -StructuralOnly `
-        -AllowUnsigned:(!$signing.Count) -StrictOsUcrtOnly:$StrictOsUcrtOnly
+        -ExpectedPublisher $publisher -AllowUnsigned:(!$signing.Count) -StrictOsUcrtOnly:$StrictOsUcrtOnly
     foreach ($artifact in $name,"$name.zip",'SHA256SUMS.txt') {
         Move-Item -LiteralPath (Join-Path $scratch $artifact) -Destination $OutDir
     }

@@ -7,7 +7,7 @@ umask 022
 [[ ! -e $app && ! -L $app && ! -e $out/$dmg && ! -e $out/SHA256SUMS.txt ]] || die "use a fresh output directory"
 contents="$scratch/Myaku.app/Contents"
 res="$contents/Resources"
-mkdir -p "$contents/MacOS" "$contents/Frameworks" "$res/notices" "$res/assets/fonts"
+mkdir -p "$contents/MacOS" "$contents/Frameworks" "$res/notices" "$res/assets/fonts" "$res/starter/assets/fonts"
 ditto --noextattr --noqtn "$out/universal/Frameworks/SDL3.framework" "$contents/Frameworks/SDL3.framework"
 for name in "${programs[@]}"; do
     install -m 755 "$out/universal/MacOS/$name" "$contents/MacOS/$name"
@@ -31,6 +31,7 @@ PLIST
 plutil -lint "$contents/Info.plist"
 install -m 644 LICENSE THIRD_PARTY_NOTICES.md assets/fonts/OFL.txt "$res/notices/"
 install -m 644 assets/fonts/JetBrainsMono-Regular.ttf "$res/assets/fonts/"
+install -m 644 assets/fonts/{JetBrainsMono-Regular.ttf,OFL.txt} "$res/starter/assets/fonts/"
 blood run --frozen tools/build_sdk -- --root "$root" --out "$res/sdk" --version "$version"
 "$contents/MacOS/myaku" asset pack "$res/assets.mpak"
 "$contents/MacOS/myaku" asset verify "$res/assets.mpak" --shipping

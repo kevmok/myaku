@@ -3,7 +3,9 @@
 ## Build a portable ZIP
 
 From the checkout root use x64 PowerShell 7.4+, Blood 0.0.28 with its locked
-packages cached, an MSVC-compatible Clang/LLD and the Windows SDK. Use an
+packages cached, an MSVC-compatible Clang/LLD and the Windows SDK. Put
+matching `dxc.exe`, `dxv.exe` and `dxil.dll` on PATH or pass `-DxilDir` with
+the output of `cook_dxil.ps1` to reuse a verified cook. Use an
 empty output directory on a short local path. The version comes from
 `pkg/core/manifest.blood`. Pass `-Version X.Y.Z` to check it against a release.
 
@@ -25,7 +27,7 @@ thumbprint of a trusted code-signing certificate with a private key in
 & "$tools\package_dist.ps1" -OutDir C:\dist\signed `
     -CertThumbprint $thumbprint -TimestampServer $tsa
 $zip = (Get-ChildItem C:\dist\signed\*.zip).FullName
-& "$tools\verify_dist.ps1" $zip -RequireSigned -RunNegativeControls
+& "$tools\verify_dist.ps1" $zip -RequireSigned -ExpectedPublisher $thumbprint -RunNegativeControls
 ```
 
 Alternatively replace `-CertThumbprint $thumbprint` with `-PfxPath $pfx`.
@@ -36,9 +38,19 @@ Each of the three EXEs and SDL3.dll receives a SHA-256 Authenticode signature,
 a SHA-256 timestamp and a Windows trust check. Signing needs network access.
 
 The build exports `myaku-vX.Y.Z-windows-x86_64/`, its ZIP and detached
-`SHA256SUMS.txt`. Keep the four files in `bin/` together alongside `sdk/`,
-`notices/` and `README.txt`. The build runs `build_sdk` and
-`shipping_audit --sdk` before packing. Neither tool ships. ZIP entries are in
+`SHA256SUMS.txt`. Keep `bin/`, `lib/SDL3.lib`, `sdk/`, `starter/assets/fonts/`,
+`notices/` and `README.txt` together. The import library and the original DLL
+are pinned to the x64 VC archive. Creator compilation needs no SDL cache.
+The player opens `bin/assets.mpak` by default. The explicit shipping command
+uses the byte-identical `bin/game.mpak`.
+
+```powershell
+$kit = Join-Path (Split-Path $zip) ([IO.Path]::GetFileNameWithoutExtension($zip))
+& "$kit/bin/myaku-player.exe" --strict-pak --pak "$kit/bin/game.mpak" --verify-assets
+```
+
+The build runs `build_sdk` and `shipping_audit --sdk` before packing.
+Neither tool ships. ZIP entries are in
 ordinal order with UTC timestamps from `SOURCE_DATE_EPOCH` (default 1980-01-01,
 two-second ZIP precision). Repacking identical bytes on the same toolchain is
 repeatable. New signatures and timestamps change the bytes. Promote the exact
@@ -50,8 +62,16 @@ Bring the ZIP, trusted detached manifest and the three verification scripts
 (`verify_dist.ps1`, `sign_and_audit.ps1`, `audit_pe_crt.ps1`). No source tree,
 Blood installation or SDL cache is needed. Authenticate the manifest through
 the release channel before running anything. Use `-SumsPath` if it is separate
-from the ZIP. Signed verification is the default. Use `-AllowUnsigned` only
-for a local rehearsal. It still checks signatures on signed files.
+from the ZIP. Signed verification is the default. Pass `-ExpectedPublisher`
+with an independently trusted certificate thumbprint or exact subject. All
+four PE files must use the same leaf certificate and have a trusted RFC 3161
+timestamp. Verification checks the timestamp token against the CMS signer
+and the timestamp certificate reported by Windows.
+
+`-AllowUnsigned` is for local rehearsals. Signed files still need
+the publisher and timestamp checks. `-AllowUntimestampedTestCert` only exempts
+a self-issued `CN=Myaku Test <GUID>` certificate from the timestamp check.
+It never bypasses Windows trust or publisher verification.
 
 - **[Structural]** Check the ZIP hash before extraction, then inventory,
   payload hashes, SDK index, SDL pin, subsystems, imports and Authenticode.
@@ -59,31 +79,33 @@ for a local rehearsal. It still checks signatures on signed files.
   recovered in memory from the signed DLL by excluding the appended certificate
   and restoring the two original zero header fields.
 - **[Observed]** Run CLI version, CLI and player backend version (`3004022`),
-  live `doctor` and MCP stdio initialization plus `tools/list` from an empty
-  directory with only Windows system directories on PATH. This needs a working
-  GPU driver. The MCP server currently falls back to `/tmp` for artifacts.
-  Record a missing temporary directory as a failed host probe.
+  strict player asset loading, live `doctor` and MCP stdio initialization plus
+  `tools/list` from an empty directory with only Windows system directories on
+  PATH. This needs a working GPU driver.
 - **[Causal]** `-RunNegativeControls` checks a fresh self-signed copy's CMS
   signature and image digest, flips one byte and requires Windows
   `HashMismatch`. The ephemeral certificate and key are removed from
   `CurrentUser\My` in `finally`. No root trust is added. It also requires
-  rejection of a one-byte ZIP edit and loader status `0xc0000135` without SDL.
+  rejection of malformed PE sections, a corrupt pack and a one-byte ZIP edit,
+  plus loader status `0xc0000135` without SDL.
 
 ## Audit a single image
 
 ```powershell
 & "$tools\audit_pe_crt.ps1" "$stage\myaku.exe" -ExpectedSubsystem Console
 & "$tools\audit_pe_crt.ps1" "$stage\myaku-player.exe" -ExpectedSubsystem WindowsGui
-& "$tools\sign_and_audit.ps1" "$stage\myaku.exe" -Verify
+& "$tools\sign_and_audit.ps1" "$stage\myaku.exe" -RequireSigned -ExpectedPublisher $thumbprint
 ```
 
-The pure PowerShell 5.1/7+ reader checks AMD64 PE32+, direct and delay imports
-and nonzero PE checksums. Omit `-ExpectedSubsystem` to report either supported
-subsystem. The CLI keeps CONSOLE (3) for MCP stdio. Before signing, the builder
+The PowerShell reader checks AMD64 PE32+, section bounds and overlaps,
+direct and delay imports, certificate table layout and nonzero PE checksums.
+Omit `-ExpectedSubsystem` to report either supported subsystem. The CLI keeps
+CONSOLE (3) for MCP stdio. Before signing, the builder
 sets the staged Studio and player subsystem field to WINDOWS (2), preserves
 Blood's CRT entry point and clears the optional checksum. The
 `-RequireEmbeddedSignature` check inspects the certificate table only. Use
-`-Verify` or `-RequireSigned` on the signing wrapper for Windows trust.
+`-Verify` for the Windows trust decision alone. Use `-RequireSigned` with
+`-ExpectedPublisher` to enforce release identity and timestamp policy.
 
 Windows 10/11 supply UCRT (`ucrtbase.dll` and `api-ms-win-crt-*-l1-1-0.dll`).
 Blood 0.0.28 also imports **VCRUNTIME140.dll** on Thor. Install the x64
@@ -132,6 +154,12 @@ $out = Join-Path $env:TEMP 'myaku-dxil'
 .\tools\windows\cook_dxil.ps1 -OutDir $out -SelfTest
 .\tools\windows\test_dxil.ps1 -OutDir $out
 ```
+
+`build_sdk --target windows-x86_64 --dxil-dir DIR --out SDK` validates 94
+main and four Studio stages and indexes both DXIL manifests. The creator
+packer reads the flat main index at `shaders/cooked/manifest.json` and selects
+81 shipping stages. The test-only `--allow-structural-no-dxil` flag produces a
+shaderless fixture that normal SDK verification and distribution reject.
 
 The cooker reads the main and Studio JSON inventories generated by
 `tools/cook_shaders.sh`, compiles HLSL directly and validates register type,
