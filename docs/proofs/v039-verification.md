@@ -1,6 +1,6 @@
 # Myaku v0.3.9 verification
 
-The measurements below come from development runs on an Apple M5 Pro with macOS 26.6.2, Blood 0.0.28 and SDL 3.4.22. The [creator trial](../creator-trial.md) and [Studio trace instructions](../studio-history.md#export-a-chrome-or-perfetto-trace) give the commands. Release candidates have their own receipts.
+Unless a section names another system, the measurements come from development runs on an Apple M5 Pro with macOS 26.6.2, Blood 0.0.28 and SDL 3.4.22. The [creator trial](../creator-trial.md) and [Studio trace instructions](../studio-history.md#export-a-chrome-or-perfetto-trace) give the commands. Release candidates have their own receipts.
 
 ## A dodge and a protected revision
 
@@ -51,7 +51,26 @@ These are host intervals. The trace contains no GPU execution timestamps. Each r
 
 **Causal.** Removing the Studio overlay directory from a test copy stopped startup before any trace was written. On this Vulkan stack, a hidden window returned no drawable. A hidden benchmark recorded 60 drops and wrote an incomplete report with an error. The same scene under a visible virtual display completed its benchmark.
 
+**Observed.** On Metal and software Vulkan, Studio opened two external projects outside the checkout with `--external-scenario proof`. Pingpong3D reported three ghost paths on the Mac. Heelguard exposes no position snapshots and opened paused at tick zero. All four sessions recorded three frames with three submissions, zero skips and zero evictions. Every project file had the same SHA-256 before and after opening. When moving Heelguard to Linux, Studio rejected the original Mac SDK pin. We ran `myaku sdk pin` on the Linux copy before checking it for writes.
+
 **Structural.** A fresh `tools/cook_shaders.sh --spirv-cross` run on each side of `4cf00ce0` produced byte-identical outputs for all 98 Metal and 98 Vulkan stages and their indexes. Windows compiles its own DXIL. The [Windows self-test](../../tools/windows/README.md#dxil) checks the raster inputs in addition to validating shader bytes and resource bindings.
+
+### Windows D3D12
+
+**Causal.** On a GeForce RTX 3060 Ti, `d8656b47` reached pipeline creation and failed with `0x80070057`. A diagnostic build that also opened all ten style presets kept the executable fixed and changed only the cooked shaders. Reserving register 0 for `SV_Position` in 16 fragment stages restored the viewport. Moving the position input ahead of the UV in the last two stages made all ten presets link. The previous checks had accepted each shader in isolation.
+
+**Structural.** On Windows 11 with NVIDIA driver 621.47 and DXC 1.10.2611.19, `c23bdbb3` passed compilation, validation and reflection for 98 stages and 25 storage layouts. The self-test rejected all three negative controls, including the missing position input. A separate regression test checks that the VFX recipe loader accepts a native Windows path while still requiring the file directly under `prefabs/vfx`.
+
+**Observed.** An unmodified release build of Studio at `c23bdbb3` ran from a relocated kit with a space in its path. Each run used the project data from the same commit, saved a screenshot and exported three CPU frames with zero skips and zero evictions. The VFX run used a visible window. The others ran hidden.
+
+| View | Trace slices | Screenshot |
+| --- | ---: | --- |
+| 3D scene | 36 | Lit crates, ramp and balls with shadows |
+| 2D scene | 24 | Walls, crates, balls and labels |
+| Model Workbench | 33 | Textured `hero_explorer` |
+| VFX Workbench | 33 | `slash.arc_heavy` on the mannequin at tick 9 |
+
+The 2D scene has no separate Compose, Acquire or Submit spans. Slice counts describe instrumentation coverage only.
 
 ## Simulation and shipping boundaries
 
