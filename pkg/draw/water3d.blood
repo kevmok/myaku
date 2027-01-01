@@ -40,6 +40,28 @@ pub struct WaterParams3D {
     pub ripples: [WaterRipple3D; 8] = [WaterRipple3D {}; 8]
     /// Optional tileable normal map from `upload_texture`.
     pub ripple_normal_tex_index: Option<u64> = .None
+    pub ssr_enabled: bool = false
+    pub ssr_strength: f32 = 0.75
+    pub ssr_max_distance: f32 = 60.0
+    pub ssr_thickness: f32 = 0.35
+    pub ssr_max_steps: u32 = 24
+    pub ssr_edge_fade: f32 = 0.06
+    pub ssr_tint: [f32; 3] = [1.0, 1.0, 1.0]
+    pub ssr_half_res: bool = false
+    pub adaptive_grid: bool = false
+    pub adaptive_density: f32 = 0.65
+    /// Per-axis limit, subject to a combined budget of 32768 adaptive cells.
+    pub adaptive_max_cells: u32 = 160
+    pub displacing_wakes: bool = false
+    pub pulse_count: u32 = 0
+    pub pulse_continuous_mask: u32 = 0
+    /// Eight (world x, world z, amplitude, wavelength) lanes.
+    pub pulse_pos_amp: [f32; 32] = [0.0; 32]
+    /// Eight (age or phase, speed, max radius, crest boost) lanes.
+    pub pulse_phase_decay: [f32; 32] = [0.0; 32]
+    pub wavelet_strength: f32 = 0.0
+    pub wavelet_scale: f32 = 1.0
+    pub wavelet_speed: f32 = 1.0
 }
 
 @budget(max_heap_allocs: 0)
@@ -97,9 +119,27 @@ priv fn water_drawn(w: WaterParams3D) -> bool {
     w.enabled && w.extent_max_x > w.extent_min_x && w.extent_max_z > w.extent_min_z
 }
 
-priv fn water_cells(length: f32, amplitude: f32) -> u32 {
-    if amplitude == 0.0 { return 1 }
+priv fn water_cells(length: f32, amplitude: f32, pulse_count: u32 = 0) -> u32 {
+    if amplitude <= 1e-5 && pulse_count == 0 { return 1 }
     std.f32.ceil(std.num.clamp(length / WATER_CELL, 1.0, MAX_WATER_CELLS)).to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn water_grid_size(w: WaterParams3D, detail: f32, amplitude: f32) -> (u32, u32) {
+    let nx = water_cells((w.extent_max_x - w.extent_min_x) * detail, amplitude, w.pulse_count)
+    let nz = water_cells((w.extent_max_z - w.extent_min_z) * detail, amplitude, w.pulse_count)
+    if !w.adaptive_grid { return (nx, nz) }
+
+    let limit = std.num.max(1u32, w.adaptive_max_cells)
+    nx = std.num.min(nx, limit)
+    nz = std.num.min(nz, limit)
+    // Preserve the aspect ratio for very large lakes.
+    if nx * nz > 32768 {
+        let scale = std.f32.sqrt(32768.0 / (nx * nz).to_f32())
+        nx = (nx.to_f32() * scale).to_u32()
+        nz = (nz.to_f32() * scale).to_u32()
+    }
+    (nx, nz)
 }
 
 priv fn water_pipeline(dev: DeviceHandle, mut tracker: PsoCacheTracker, set: CookedShaderSet)
@@ -121,7 +161,31 @@ priv fn water_depth_pipeline(dev: DeviceHandle, mut tracker: PsoCacheTracker, se
     }, WATER_VS, .Greater)?
 }
 
-priv fn record_water(mut r: PbrRenderer3D, cmd: CmdHandle, desc: PbrSceneDesc, cam: Camera3D, scene: PbrSceneUniform, cascades: [u8], depth_needed: bool)
+// Snapshot opaque HDR before attaching it as the water color target.
+priv fn ensure_water_reflection_src(mut r: PbrRenderer3D, cmd: CmdHandle, half_res: bool)
+    -> TextureHandle needs { Gpu } fails { GpuError } {
+    if !half_res { return ensure_refraction_src(mut r, cmd)? }
+    let width = std.num.max(1u32, r.post.width / 2)
+    let height = std.num.max(1u32, r.post.height / 2)
+    let tex = if r.water_ssr_half is .Some(t) && t.width == width && t.height == height {
+        t.texture
+    } else {
+        let next = Gpu.create_texture(r.dev, TextureDesc {
+            format: .Rgba16Float, width, height
+            usage_sampler: true, usage_color_target: true, usage_depth_target: false
+        })?
+        if r.water_ssr_half is .Some(old) { Gpu.release_texture(r.dev, old.texture) }
+        r.water_ssr_half = .Some(VfxRefractionTarget { texture: next, width, height })
+        next
+    }
+    let copy_u = PostTexelUniform { texel_x: 1.0 / width.to_f32(), texel_y: 1.0 / height.to_f32(), radius: 1.0 }
+    post_pass(r.post, cmd, r.post.programs.downsample, tex, .DontCare, r.post.hdr_texture(), .None, copy_u.to_bytes())?
+    let _ = r.pso_tracker.record_bind(r.post.programs.downsample)
+    tex
+}
+
+priv fn record_water(mut r: PbrRenderer3D, cmd: CmdHandle, desc: PbrSceneDesc, cam: Camera3D, scene: PbrSceneUniform,
+    cascades: [u8], depth_needed: bool, outlined: bool, allow_ssr: bool)
     needs { Gpu } fails { GpuError } {
     let w = desc.water
     if !water_drawn(w) { return }
@@ -134,25 +198,43 @@ priv fn record_water(mut r: PbrRenderer3D, cmd: CmdHandle, desc: PbrSceneDesc, c
     if ripple >= r.textures.len() { fail .TextureCreationFailed }
     let proj = cam.proj_matrix()
     let forward = cam.forward()
-    let nx = water_cells((w.extent_max_x - w.extent_min_x) * detail, amplitude)
-    let nz = water_cells((w.extent_max_z - w.extent_min_z) * detail, amplitude)
+    let (nx, nz) = water_grid_size(w, detail, amplitude)
+    let adaptive = if w.adaptive_grid { w.adaptive_density } else { 0.0 }
+    let focus_x = (nearest.x - w.extent_min_x) / (w.extent_max_x - w.extent_min_x)
+    let focus_z = (nearest.z - w.extent_min_z) / (w.extent_max_z - w.extent_min_z)
+    let ssr_active = allow_ssr && w.ssr_enabled && w.ssr_strength > 0.0 && !outlined && cam.ortho_half_height <= 0.0
+    let scene_copy = if ssr_active {
+        ensure_water_reflection_src(mut r, cmd, w.ssr_half_res)?
+    } else { r.textures[FLAT_NORMAL].texture }
     let v = WaterVertUniform {
         view_proj: columns(r.camera_vp), extent: [w.extent_min_x, w.extent_min_z, w.extent_max_x, w.extent_max_z]
-        level_wave: [w.level_y, amplitude, w.time_s, 0.0]
+        level_wave: [w.level_y, amplitude, w.time_s, adaptive]
         // Without a depth buffer, far cells must come first for near swells to cover them.
         grid: [nx, nz, if forward.x > 0.0 { 1 } else { 0 }, if forward.z > 0.0 { 1 } else { 0 }]
+        adaptive_focus: [focus_x, focus_z, 0.0, 0.0]
+        pulse_meta: [std.num.min(w.pulse_count, 8), w.pulse_continuous_mask, 0, 0]
+        pulse_pos_amp: w.pulse_pos_amp, pulse_phase_decay: w.pulse_phase_decay
     }
     let f = WaterFragUniform {
         shallow_clarity: rgb_lane(w.shallow_color, w.clarity_depth), deep_foam: rgb_lane(w.deep_color, w.foam_width)
         foam_emissive: rgb_lane(w.foam_color, w.emissive_factor)
         ripple: [w.ripple_scale, w.ripple_speed, w.time_s, w.specular_strength * detail]
         depth_wave: [proj.z_axis.z, proj.w_axis.z, if proj.z_axis.w == 0.0 { 1.0 } else { 0.0 }, amplitude]
+        ssr_view_proj: v.view_proj
+        ssr_params: if ssr_active {
+            [outdoor_amount(w.ssr_strength), w.ssr_max_distance, w.ssr_thickness, std.num.clamp(w.ssr_max_steps, 4, 32).to_f32()]
+        } else { [0.0; 4] }
+        ssr_tint_edge: rgb_lane(w.ssr_tint, w.ssr_edge_fade)
+        ssr_rough_blur: [4.0, 0.12, 16.0, if w.ssr_half_res { 1.0 } else { 0.0 }]
+        wavelet_params: [w.wavelet_strength, w.wavelet_scale, w.wavelet_speed, 0.0]
+        pulse_meta: v.pulse_meta, pulse_pos_amp: v.pulse_pos_amp, pulse_phase_decay: v.pulse_phase_decay
     }
     let rings = water_ripples(w, cam, mut r.vfx.bytes)
     if rings > 0 { upload_vfx_page(r, cmd, rings)? }
+    let vertex_bytes = v.to_bytes()
     let pass = Gpu.begin_render_pass(cmd, pbr_target(r.post.hdr_texture(), .Load), .None)?
     bind_pbr(mut r.pso_tracker, pass, r.programs.water)
-    Gpu.push_vertex_uniform(cmd, 0, v.to_bytes())
+    Gpu.push_vertex_uniform(cmd, 0, vertex_bytes)
     Gpu.push_fragment_uniform(cmd, 0, f.to_bytes())
     Gpu.push_fragment_uniform(cmd, 1, scene.to_bytes())
     Gpu.push_fragment_uniform(cmd, 2, cascades)
@@ -161,6 +243,7 @@ priv fn record_water(mut r: PbrRenderer3D, cmd: CmdHandle, desc: PbrSceneDesc, c
     bind_slot(r.ibl.env, pass, 2)
     Gpu.bind_fragment_sampler(pass, 3, r.shadow_sun, r.overlay.nearest)
     Gpu.bind_fragment_sampler(pass, 4, r.shadow_spot, r.overlay.nearest)
+    Gpu.bind_fragment_sampler(pass, 5, scene_copy, r.overlay.linear)
     let vertices = nx * nz * 6
     Gpu.draw_primitives(pass, vertices, 1, 0, 0)
     let draws = 1u32
@@ -181,7 +264,7 @@ priv fn record_water(mut r: PbrRenderer3D, cmd: CmdHandle, desc: PbrSceneDesc, c
         let target = depth_target(r.camera_depth, r.targets.main_depth, .Load, .Store)
         let depth = Gpu.begin_depth_pass(cmd, target)?
         bind_pbr(mut r.pso_tracker, depth, select_depth(r.programs.water_depth, r.camera_depth))
-        Gpu.push_vertex_uniform(cmd, 0, v.to_bytes())
+        Gpu.push_vertex_uniform(cmd, 0, vertex_bytes)
         Gpu.draw_primitives(depth, vertices, 1, 0, 0)
         Gpu.end_render_pass(depth)
         draws += 1
