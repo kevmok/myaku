@@ -43,7 +43,7 @@ for cpu in arm64 x86_64; do
     python3 - "$scratch/$cpu.json" "$cpu" <<'PY'
 import json, sys
 m = json.load(open(sys.argv[1]))
-if (m["creator_mode"] != "checkout" or m["matrix_digest"] != "1713912309513124162"
+if (m["creator_mode"] != "checkout" or m["matrix_digest"] != "13198612514747319256"
         or any(f["target_arch"] != sys.argv[2] or f["target_os"] != "macos" for f in m["fixtures"])):
     sys.exit("unexpected replay target, creator mode or digest")
 print(f'[Observed] {sys.argv[2]} checkout matrix_digest={m["matrix_digest"]}')

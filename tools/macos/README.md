@@ -86,7 +86,7 @@ also require valid staples and Gatekeeper assessments for the app and image.
 `--include-external`. A private Blood wrapper cross-builds the two creator
 simulations' driver for the selected CPU. The comparator checks every tick,
 ordered event and restored suffix across five fixtures, with expected digest
-`1713912309513124162`. The offline launch test mounts the image read-only,
+`13198612514747319256`. The offline launch test mounts the image read-only,
 copies the app, detaches, compares the copy, adds synthetic quarantine and
 assesses it with Gatekeeper. Developer ID verification requires acceptance
 and runs the quarantined copy. When Gatekeeper rejects the ad-hoc copy,
