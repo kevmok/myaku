@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared test shard selector and validator for ci.yml and release.yml.
+# Shared native test targets for push, nightly and release workflows.
 set -euo pipefail
 export LC_ALL=C
 
@@ -7,7 +7,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd -P)
 manifest="$root/tools/ci/test_shards.json"
 
 usage() {
-  echo "usage: tools/ci/test_shards.sh (--verify | --shard N | --run-shard N)" >&2
+  echo "usage: tools/ci/test_shards.sh (--verify | --shard N | --run-shard N | --headless-apps | --run-headless-apps)" >&2
   exit 2
 }
 
@@ -51,7 +51,21 @@ for forbidden in ("pkg/audio", "apps/lab/net_host_join_tests.blood"):
         sys.exit(f"test_shards: '{forbidden}' must remain isolated with BLOOD_JOBS=1")
 
 print(f"[ok] {len(shards)} shards, {len(seen)} unique existing targets verified")
+apps = data.get("headless_apps")
+if not isinstance(apps, list) or not apps:
+    sys.exit("test_shards: missing headless app tests")
+for target in apps:
+    if target in seen or target == "apps/lab/net_host_join_tests.blood":
+        sys.exit(f"test_shards: duplicate or isolated app target '{target}'")
+    if not target.startswith("apps/") or not target.endswith("_tests.blood") or not (root / target).is_file():
+        sys.exit(f"test_shards: invalid app test '{target}'")
+    seen[target] = "headless_apps"
+print(f"[ok] {len(apps)} headless app targets verified")
 PY
+    ;;
+  --headless-apps)
+    [[ $# -eq 1 ]] || usage
+    python3 -c 'import json, sys; print(*json.load(sys.stdin)["headless_apps"], sep="\n")' < "$manifest"
     ;;
   --shard)
     [[ $# -eq 2 && "$2" =~ ^[0-3]$ ]] || usage
@@ -67,15 +81,23 @@ for shard in data["shards"]:
 sys.exit(f"test_shards: unknown shard id {sid}")
 PY
     ;;
-  --run-shard)
-    [[ $# -eq 2 && "$2" =~ ^[0-3]$ ]] || usage
+  --run-shard|--run-headless-apps)
+    if [[ $1 == --run-shard ]]; then
+      [[ $# -eq 2 && "$2" =~ ^[0-3]$ ]] || usage
+      selector=(--shard "$2")
+      skip=fuzz
+    else
+      [[ $# -eq 1 ]] || usage
+      selector=(--headless-apps)
+      skip=gpu
+    fi
     targets=()
     while IFS= read -r target; do
       [[ -n "$target" ]] && targets+=("$target")
-    done < <("$0" --shard "$2")
-    [[ ${#targets[@]} -gt 0 ]] || { echo "test_shards: empty shard $2" >&2; exit 1; }
-    echo "Running shard $2 (${#targets[@]} targets): ${targets[*]}"
-    exec blood test --frozen --release --engine native --skip-tag fuzz "${targets[@]}"
+    done < <("$0" "${selector[@]}")
+    [[ ${#targets[@]} -gt 0 ]] || { echo "test_shards: no targets for ${selector[*]}" >&2; exit 1; }
+    echo "Running ${selector[*]} (${#targets[@]} targets): ${targets[*]}"
+    exec blood test --frozen --release --engine native --skip-tag "$skip" "${targets[@]}"
     ;;
   *)
     usage
