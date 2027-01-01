@@ -87,6 +87,7 @@ If you skip all the technical sections below, here is the whole engine in five i
 | **Bloodshot** (`anomalyco/bloodshot`, MIT) | Source of adaptable pure-Blood modules (procedural meshes, `src/verify/temporal.blood` 4-frame pop/oscillation checks, audio analysis/SFX ideas) + optional offline cinematic replay renderer | **Not a runtime dependency.** Extract/adapt specific MIT routines with attribution and tests; keep offline path tracing separate from the real-time game loop. |
 | **SGL for Blood** (`stevepryde/sgl-blood`, MIT / Apache-2.0) | Source of 5 small (~3.5k LOC total), zero-FFI pure-Blood asset libraries (`font`, `gltf`, `mikktspace`, `ktx2`, `bcdec`) + architectural reference (`sgl.physics` queries, `sgl.net` simulated transport, `sgl.r3d/diagnostics.blood` GPU probes) | **Adopt only the standalone zero-FFI leaf libraries** (with attribution & tests). Do *not* adopt SGL's ~258k-LOC renderer stack (`wgpu`/Slang/Naga/ObjC/C++ + macOS-only host) for Myaku's core; keep `Presentation Snapshot` clean so SGL could plug in later as an optional secondary renderer if desired. |
 | **Tear** (`anomalyco/tear`) | Deterministic multi-node protocol, concurrency, and race-condition testing with shrinking & exact replay tokens | Drives `myaku-lab` (Server + Clients + `MemoryNet`) via explicit scheduler commands; native Blood `tear-host` adapter optional later. |
+| **[PurrNet Cheetah](https://github.com/PurrNet/Cheetah)** | Primary multiplayer architecture reference for deterministic matches, input finality, prediction, rollback and replay diagnostics | Study the [Consensus model](https://purrnet.dev/docs/cheetah/multiplayer/consensus) and hosted alternatives. Myaku owns the Blood simulation and protocol. No Cheetah runtime, wire compatibility or hosted service required. |
 | **Ritmo** (`typeonce-dev/ritmo`) | Design inspiration for agent-first ergonomics | Blood replaces Ritmo's TS-level Effect/lint emulation with native `needs`/`fails`/ownership; we adopt & extend its saved/transient split, schedule lag lints, causal `why()`, mid-tick stepping, `MemoryNetworkLink`, and task playbooks. |
 
 ---
@@ -231,7 +232,21 @@ Builds directly on Blood's `pkg/audio` (`audio.Studio.render_block`, `BeatGrid`,
 
 ### Strategy: Authoritative Server First, Rollback Ready
 - **Build Authoritative Server + Client Prediction + Snapshot Interpolation first** (fixed-tick server sim, ~20 Hz snapshots, adaptive remote interpolation buffer, local player prediction against static terrain + grabbed objects, server reconciliation). Scales naturally to heavy 3D physics sandboxes and cross-OS Steam co-op.
-- **Support Deterministic Rollback later** on the exact same `step(world, inputs)` boundary for small deterministic 2D/action games once D2/D3 determinism and CPU rewind budgets are verified.
+- **Support deterministic rollback for eligible 2D and 3D games** on the same `step(world, inputs)` boundary. Verify checkpoint equivalence (D3), replay parity across supported platforms (D2) and resimulation cost for each game. Keep authoritative snapshots available for games that need them.
+
+### Multiplayer reference — PurrNet Cheetah
+
+Use [Cheetah's match model](https://purrnet.dev/docs/cheetah/how-it-works) as the reference for what creators should get from a deterministic session. They write the rules once, consume inputs by seat and emit typed events. The engine owns timing, prediction, correction and replay. A predicted hit can disappear on replay. A confirmed point must survive it and play its cue once.
+
+Keep three decisions separate when evaluating a design.
+
+- **Authority.** A Consensus coordinator decides which inputs count for each tick. A referee runs the game and decides the official result. One dedicated server can do both from the same finalized inputs. A player host can also referee private games. A packet forwarder alone decides neither.
+- **Response to latency.** Clients can predict ahead and replay from a checkpoint when a decision disagrees with them. Even a player's own submitted input can miss the coordinator's deadline. Distinguish submission, prediction and finality in the trace.
+- **Delivery.** `NetTransport` moves datagrams. Seat ownership, deadlines, ordered decisions and recovery belong to the session above it. Changing network providers must preserve the meaning of a recorded match.
+
+The [v0.4.0 roadmap](roadmap.md#multiplayer-for-creator-games) targets one running client that can switch between compatible sessions with zero gameplay code changes. The [multiplayer plan](multiplayer-consensus-plan.md) uses singles and doubles ping pong to test that requirement. The [current host/join contract](multiplayer.md) still covers the engine sandbox.
+
+The [v0.4.1 creator tools](roadmap.md#multiplayer-creator-tools) use the same session and replay data for project setup, determinism checks and tick-by-tick debugging. Compare finalized states at the same tick before reporting a desync. A prediction that converges after replay is an expected correction.
 
 ### Day-One Invariants (Preventing a Later Rewrite)
 1. **Seat-indexed inputs:** `InputFrame { tick, seat, sequence, actions, movement, aim }`—gameplay never polls SDL directly.

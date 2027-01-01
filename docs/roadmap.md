@@ -11,7 +11,11 @@
 | `v0.3.7` | **Expressive Animation, Live Action Studio & Audio Workbench:** Procedural expression envelopes (`lift`/`beat`/`spring`) over GPU morphs & bones (`Motion 01`), Studio live external-project runner (`Studio 18`), skinned mesh deformation QA (`Observe 01`), Blood gesture scheduling (`Studio 09`) + live animation state/blend inspector, synchronized Animation+Audio+VFX action preview (`Studio 10`), Audio Workbench (`Studio 11`) + Doppler/binaural acoustics, and Studio viewport spatial review pins + semantic `compare` (`Studio 17`: `gameplay_equal` vs. `visual`). |
 | `v0.3.8` | **Procedural Creatures, Secondary Motion & Optional Authoring Bridges:** Live XPBD secondary motion authoring (`Studio 14`), optional local tool connections & Baku rig round trip (`Studio 06–07`), optional Ajian / remote GPU worker / Kimodo CUDA motion generation (`Studio 08`, `Studio 12–13`), and Studio’s pure-Blood SDF auto-rig and auto-skinner using `pkg/procgen` surfaces and `MultiGait` (`Procgen 01`). |
 | `v0.3.9` | **Creator Verification, Hardening & Specialized Workflows:** Blood `pkg/verify` property/model-check tests on core invariants + Perfetto JSON trace export from `ProfRing` (`Verify 01`), hybrid 3D↔2D animation handoff (`Studio 15`), and end-to-end AI creator verification (`Studio 16`). |
-| `v0.4.0` | Reserved for the next major engine milestone once `v0.3.4`–`v0.3.9` are battle-tested by real external games. Cooking, streaming, physics scaling, typography, and pack/marketplace ecosystem work remain demand-driven. |
+| `v0.3.10` | **Blood `0.0.30` Upgrade:** Toolchain upgrade to Blood `0.0.30` and all 26 official packages, updated recovery and web initialization fixes, typed physics revision guards (`NUMERICS_REV_3D`), frozen `v0.3.10` starter compatibility baseline, and CI pin-drift verification ([upgrade report](blood-0.0.30-upgrade-plan.md), [release notes](releases/v0.3.10.md)). |
+| `v0.3.11` | **Interactive Lake & Surface Water:** Generalizes the unshipped Sleeping Island v2 experimental lake patch into opt-in screen-space reflections, adaptive foreground tessellation, displacing ripple emitters, shared CPU/GPU height queries, and optional filtered wavelets with clean fallbacks and real-time budgets (`Water 01–05`). |
+| `v0.3.12` | **Cinematic Lighting & Fire:** Opt-in projected light shafts & scattering, roughness/wetness-masked reflections on opaque wet surfaces, and deterministic traveling ignition cues from *The Cathedral*, verified alongside water rendering and five film regression scenes (*Into the Wild*, *After Midnight*, *Redline*, *The Forgotten Kingdom*, *Beyond the Atmosphere*). |
+| `v0.4.0` | **[Multiplayer for creator games](#multiplayer-for-creator-games).** One game build supports offline play, player hosting and dedicated servers with Consensus and rollback. Prove the full flow with two- and four-player ping pong (`Net 09–13`). |
+| `v0.4.1` | **[Multiplayer creator tools](#multiplayer-creator-tools).** Build a playable match from a starter, diagnose rollback problems before joining and inspect a disputed point tick by tick (`Net 14–16`). |
 
 ## Shipped in `v0.3.3`
 
@@ -200,16 +204,18 @@ Existing browser snapshot exporters (`tools/export_web.sh` and `tools/export_web
 
 ### Part 3 — Authoritative Multiplayer & Optional Native GNS · `Net 01–08` (consolidated in `v0.3.6`)
 
+**Shipped foundation.** Reuse these components for [Net 09–13](#multiplayer-for-creator-games). The [v0.3.6 release](releases/v0.3.6.md) established the two-seat sandbox and transport tests. The [host/join protocol](multiplayer.md#connectivity-model) waits for guest input on each tick. Preserve that behavior while adding the separate Consensus path.
+
 | Internal Step | Shippable outcome & exit evidence |
 | --- | --- |
 | **Net 01** | **Two-seat local authoritative `MemoryNet` session:** versioned v2 inputs (including pointer/aim mapping), bounded state schema, and deterministic multi-seat replay. |
 | **Net 02** | **Protocol chunking, snapshot-ack & Tear regression:** 1,200 B fragmentation, independent ack channel, and Tear shrinking handshake/drop/reorder races over the real session. |
 | **Net 03** | **Multi-seat lobby & reconnect lifecycle:** join/leave/ready/disconnect grace recovery and adaptive jitter/lead estimation on `MemoryNet`. |
-| **Net 04** | **Honest transport capability boundary & secure dev UDP:** NAT port-rebind handling, epoch retry, join token, and explicit unavailable GNS status with zero silent UDP downgrade. |
+| **Net 04** | **Authenticated development UDP.** Join tokens, NAT port rebinding and epoch retries. Payloads are unencrypted. An unavailable GNS request fails explicitly without falling back to UDP. |
 | **Net 05** | **Optional native GNS transport binding:** feature-gated direct Blood FFI to a prebuilt flat GNS API strictly inside `pkg/platform/` (zero handwritten first-party C shim). |
-| **Net 06** | **Native GNS reliability, disconnect & framing checks:** verified reliable/unreliable lanes, clean disconnect, and fault recovery on supported desktop builds. |
-| **Net 07** | **Narrow two-player WAN match & link-cut recovery:** proven remote connection, 5 s link-cut recovery, and matching replay with explicit connectivity model (relay, general replication, rollback, and browser networking stay separate). |
-| **Net 08** | **`myaku net host` / `join` CLI & external-game multiplayer proof:** run an external creator two-player match cleanly from installed binaries without a checkout. |
+| **Net 06** | **Native GNS checks.** Tested reliable and unreliable delivery, framing and disconnects in the [optional binding](multiplayer.md#native-gamenetworkingsockets). The installed host/join commands use UDP. |
+| **Net 07** | **Two-process recovery.** [Loopback UDP tests](../apps/lab/net_host_join_tests.blood) simulated a five-second outage and a port change, then checked replay agreement. Both processes ran on one machine. Real two-machine WAN behavior remains unverified by this test. |
+| **Net 08** | **Installed `myaku net host` and `join`.** An external project's action map, scenario inputs and seed drove the [engine sandbox](multiplayer.md#what-runs) without a source checkout. [Net 09](multiplayer-consensus-plan.md#net-09--offline-singles) adds two independent seats to the creator's own compiled gameplay. |
 
 ---
 
@@ -257,21 +263,99 @@ Asset and motion iteration velocity—combining live XPBD cloth physics, Baku ri
 | **Studio 08** | Ajian Motion import | Convert an editable gesture recipe into a reviewable candidate feeding `Studio 03`/`04`/`05`. Reject a dropped required gesture. |
 | **Studio 12** | Optional remote authoring job | Cancel a request and retry at the same revision (e.g., remote GPU host). A late result cannot replace the retry. |
 | **Studio 13** | Kimodo motion generation | Review a constrained turn on the target rig (CUDA worker or local file exchange; synthetic mocks in hosted CI + live CUDA proof on GPU hosts) and package the result on a machine without inference tools. |
-| **Procgen 01** | Pure-Blood SDF auto-rig and auto-skinner (authoring in `pkg/studio`, surface extraction in `pkg/procgen`) | Optional Blender-free creature sculptor: take an SDF + limb zones + body lines → auto-generate skeleton, skin weights, and `MultiGait`-compatible rigged `.glb` passing `myaku temporal --quality-audit`. |
+| **Procgen 01** | Pure-Blood SDF auto-rig & auto-skinner (`pkg/procgen`) | Optional Blender-free creature sculptor: take an SDF + limb zones + body lines → auto-generate skeleton, skin weights, and `MultiGait`-compatible rigged `.glb` passing `myaku temporal --quality-audit`. |
 
 ### `v0.3.9` — Creator Verification, Hardening & Specialized Workflows
 
 | Internal Step | Shippable outcome | Exit evidence |
 | --- | --- | --- |
-| **Verify 01** | [Bounded invariants](verify-invariants.md) and [Studio CPU traces](studio-history.md#export-a-chrome-or-perfetto-trace) | Add Blood `pkg/verify` property and model-check tests across `pkg/world`, `pkg/phys2`/`phys3`, `pkg/author`, and `pkg/net`; add Chrome/Perfetto JSON trace export from `pkg/observe/prof_ring.blood` (zero player bloat). |
-| **Studio 15** | [Hybrid animation handoff](hybrid-handoff.md) | Match a moving 3D shot to sprite combat and back with stable facing, foot placement, weapon tips, and one contact event (keeping `phys2`/`phys3` cleanly separate). |
-| **Studio 16** | [AI creator verification](creator-trial.md) | Reproduce a requested action, one protected revision, and offline delivery from an installed external project (with and without optional generators). Publish failures, timing, and quality evidence. |
+| **Verify 01** | Formal invariant & profiler hardening | Add Blood `pkg/verify` property and model-check tests across `pkg/world`, `pkg/phys2`/`phys3`, `pkg/author`, and `pkg/net`; add Chrome/Perfetto JSON trace export from `pkg/observe/prof_ring.blood` (zero player bloat). |
+| **Studio 15** | Hybrid animation handoff | Match a moving 3D shot to sprite combat and back with stable facing, foot placement, weapon tips, and one contact event (keeping `phys2`/`phys3` cleanly separate). |
+| **Studio 16** | AI creator verification | Reproduce a requested action, one protected revision, and offline delivery from an installed external project (with and without optional generators). Publish failures, timing, and quality evidence. |
 
 ---
 
-### Demand-driven engine scaling (`v0.4.0+`)
+### `v0.3.11` — Interactive Lake & Surface Water
 
-`v0.4.0` stays reserved until `v0.3.4`–`v0.3.9` are proven by real external games. Additional engine scaling and ecosystem work is scheduled only as real games hit measured triggers:
+Planned after the `v0.3.10` Blood `0.0.30` upgrade patch. Built-in [`water3d`](../pkg/draw/water3d.blood) ([vertex](../shaders/src/water3d.vert.hlsl) and [fragment](../shaders/src/water3d.frag.hlsl)) already ships a flat rectangle [`WaterDef3D`](../pkg/content/outdoor3d.blood) with a uniform grid capped at 256 cells per axis, 4-wave Gerstner displacement and Jacobian crest foam ([`water_waves.hlsli`](../shaders/src/water_waves.hlsli)), two scrolled layers of [`procgen.water_ripples`](../pkg/procgen/coast.blood) or a custom normal map, RGB Beer-Lambert absorption, depth-based shoreline fade and lace foam, backlit crest scattering, sun and local-lamp specular glitter, IBL or hemisphere sky reflections, height fog, up to 8 flat foam-quad splash rings from `world.InteractionField`, optional depth write-back, and cooked Metal/Vulkan stages.
+
+The Sleeping Island v2 lake work in local ignored `.myaku/sleeping-island-v2/lake/` is an experimental film patch on `v0.3.9` commit `ed564c7d`, not a built-in engine feature. It adds a hardcoded 416 × 432 foreground-weighted grid, film-specific analytical wavelets and wake/waterfall ripples, hand-copied CPU wave heights for floating lotus pads (omitting Gerstner horizontal XZ offset), and reciprocal-depth screen-space reflection tracing that reuses [`ensure_refraction_src`](../pkg/draw/vfx_gpu.blood) while overwriting normal-map slot `t1`. It ran as an offline 4K Metal capture with readback (`56.4–57.4 ms` warm mean frame time, `647–660` peak draws, `44.7M–46.3M` peak scene vertices), without interactive benchmarks, DXIL cooking, orthographic tests, or general camera support.
+
+| Internal Step | Shippable outcome | Exit evidence |
+| --- | --- | --- |
+| **Water 01** | Opt-in screen-space reflections with clean bindings | Dedicated scene-color copy binding preserves `ripple_normal_tex` on `t1`. Replace prototype tint, distance, drift, and missing bottom-edge bounds with parameterized controls and `0.002..0.998` clamping on all edges. Update [`shader_targets.blood`](../pkg/draw/shader_targets.blood), cook and reflect Metal and Vulkan via [`cook_shaders.sh`](../tools/cook_shaders.sh), and pass D3D12 via [`cook_dxil.ps1`](../tools/windows/cook_dxil.ps1). Verify reverse-Z and orthographic guards, `style_lines` skip behavior, `myaku compare --toggle`, and IBL fallback in [`outdoor_metal_tests.blood`](../pkg/draw/metal_tests/outdoor_metal_tests.blood). |
+| **Water 02** | Camera-weighted adaptive water grid | Replace the hardcoded 416 × 432 shot-fixed warp with bounded, view-aligned or parameter-driven foreground density that preserves horizon coverage and the 1 × 1 flat fast path when `wave_amplitude` is zero. Keep color and depth-write passes vertex-identical and cap cells well below the prototype's 179,712-cell mesh. |
+| **Water 03** | Displacing wake packets and ripple emitters | Generalize the film's hardcoded wake and feeder coordinates into a bounded emitter and pulse buffer fed by `world.InteractionField` (`.Splash`, `.ImpactShock`, and continuous emitters). Displace vertices, perturb shading normals, and drive crest highlights alongside existing quad rings with zero warmed heap allocations. |
+| **Water 04** | Shared deterministic CPU/GPU surface queries | Provide one IEEE-754 height, horizontal XZ offset, and slope evaluator matching [`water_waves.hlsli`](../shaders/src/water_waves.hlsli) and active pulses so floating props and flora avoid hand-copied constants. Keep visual bobbing presentation-only unless a game opts into a separate `phys3` buoyancy contract. Test CPU-vs-GPU parity and zero warmed allocations. |
+| **Water 05** | Optional filtered breeze wavelet layer | Expose derivative-filtered multi-octave wavelets as an opt-in blend alongside `ripple_normal_tex` rather than replacing authored normal maps. Validate calm-water fast path, grazing shimmer bounds, and `WaterDef3D` schema rejection rules in [`outdoor3d_tests.blood`](../pkg/content/outdoor3d_tests.blood). |
+
+**Limitations and deferred scope.** Screen-space traces cannot reflect offscreen, behind-camera, or occluded objects, and translucent geometry or post-water VFX drawn after `record_water` stay absent from the captured HDR color copy. True planar reflection passes, submerged-geometry refraction distortion, dynamic underwater caustics, foam advection, full fluid simulation, and general waterfall or splash solvers remain deferred. [`tools/material_cook/wgsl.blood`](../tools/material_cook/wgsl.blood) does not translate `water3d` today, so WebGPU water reflection parity stays out of `v0.3.11` unless separately scoped.
+
+**Fallback and performance scope.** Every new feature stays opt-in and off by default on `WaterDef3D` and `RenderSettings` so existing scenes, `v0.3.3` replay hashes, and low-end targets pay zero extra copy or vertex cost. When reflections are disabled, unsupported (such as under `style_lines`, WebGPU, or tight GPU budgets), or miss screen bounds, shading falls back cleanly to the existing IBL cubemap or hemisphere sky. Enforce explicit cell, emitter, and trace-step caps, allow half-resolution scene copies if frame budgets require them, keep `myaku-player` shipping allowlists clean, and measure interactive GPU pass timings at `1280×720` and `1920×1080` across moving cameras (plus `1280×800` on Steam Deck when hardware is available) before shipping.
+
+---
+
+### `v0.3.12` — Cinematic Lighting & Fire
+
+**Observed in The Cathedral.** A local `v0.3.9` lab build at `ed564c7d` replaced the water pass with a depth-aware HDR pass. The film projected a rose window through mist, approximated reflections on wet stone and sent flames down two fixed paths. At 60 Hz the sword touched stone on tick 300 and seven pairs of braziers caught in sequence. The 840-frame 4K Metal capture averaged 52.9 ms per warm frame including readback. Interactive performance and other backends remain unverified.
+
+| Candidate | Reuse and acceptance test |
+| --- | --- |
+| Projected light and scattering | Extend [atmospheric lighting](../pkg/draw/atmosphere.blood) with a world-space light mask and bounded scattering up to visible depth. Move a caster between the light and the floor. Check that shafts stop at opaque geometry, projections stay anchored through camera cuts and the same controls work for a leafy canopy. |
+| Reflections on wet stone | Share the scene-color and depth work from Water 01 where pass order permits. Mask opaque reflections by wetness and roughness, with environment fallback on misses. Test dry and wet tiles beside animated water at grazing angles. Preserve water normals and depth writes. |
+| Traveling ignition | First build a two-path fixture with existing [VFX recipes](../pkg/content/vfx_recipe.blood), trails, flame flipbooks, sparks, delays and impact lights. Add a reusable path control only if those cannot express propagation by distance. Drive visuals and sound from one typed impact occurrence. After seek or replay, each pair must ignite once at the same tick, with no light or flame leaking through foreground geometry. |
+
+**Outdoor regression.** Recreate the leaf crossing from *Into the Wild* in a small test scene. Track a floating leaf from shade into a sunbeam at a grazing camera angle. Check for light leaking through the bank, a stretched copy of the leaf in the water and lost normal detail when shafts and reflections run together. A flat stream suffices for this check. The film used a custom analytical waterfall.
+
+**Night driving regression.** Use the taxi pass from *After Midnight* to test wet asphalt. Track a moving tail light across a puddle and painted lane markings, then raise the camera until the light leaves the frame. Check that the reflection breaks up with the surface roughness, stays behind the tires and fades into the environment fallback without a flash or a duplicate edge.
+
+**Smoke and motion regression.** Recreate the *Redline* slide with two moving tire contacts and a backlit smoke trail. Start with existing VFX emitters. Check that the trail stays where the tires passed, thins as it rises and stops at opaque depth. Compare the rotating spokes with a stationary brake caliper at 30 and 60 fps. Any motion blur should preserve the caliper and fender edges and reset on camera cuts. The film approximated smoke and wheel motion using its own path and shader.
+
+**Falling masonry and dust.** Recreate the first falling stone from *The Forgotten Kingdom* with a rigid body and a shared impact event. Check that the shadow meets the paving at contact, the impact sound plays once and dust passes behind the stone as the camera moves through it. Replay the impact and compare the settled pose and dust timing. The film used a choreographed fall and a depth-limited dust shader.
+
+**Orbital lighting.** Use the pullback from *Beyond the Atmosphere* to test a camera moving from a bright engine to a distant rotating station. Let a scene opt out of ground fog while retaining a planet's atmospheric rim. Check that the hull hides exhaust and sunlight, the horizon stays stable under camera rotation and small windows stay legible as the station recedes. The film used a custom planet shader and a local fog override.
+
+**Release criteria.** Keep film-specific masks, camera cues and glints in scene content. Integrate optional effects through the [HDR pass sequence](../pkg/draw/pbr_renderer3d.blood) with dedicated bindings. Verify water, refraction and effects together, perspective and orthographic depth, and unchanged replay hashes. Check Metal, Vulkan and D3D12 shader layouts. Compare moving-camera GPU times at 720p and 1080p with each effect enabled and disabled. Disabled effects must add no copies or draws.
+
+---
+
+## `v0.4.0` — Planned milestone
+
+### Multiplayer for creator games
+
+**One game, one launch.** Players can practice, host a private match or join a server from the same running game. For compatible deterministic games, switching between sessions requires zero gameplay code changes. The room selects its networking policy before play. Keep the existing release gate that real external games must prove `v0.3.4`–`v0.3.9` before tagging `v0.4.0`.
+
+**Start with [Net 09 in the multiplayer design doc](multiplayer-consensus-plan.md#net-09--offline-singles).** Read the [decisions and scope](multiplayer-consensus-plan.md#decisions-and-scope), [engine architecture](architecture.md#multiplayer-reference--purrnet-cheetah) and [Cheetah references](multiplayer-consensus-plan.md#what-to-borrow-from-cheetah) first. Net 01–08 provide the [current sandbox and host/join protocol](multiplayer.md#what-runs). The v0.4.0 proof must run the creator's compiled Blood game online.
+
+The [Cheetah walkthrough](https://www.youtube.com/watch?v=K68FaBjMdlc&t=192s), [Consensus guide](https://purrnet.dev/docs/cheetah/multiplayer/consensus) and [source](https://github.com/PurrNet/Cheetah) explain the reference design. Myaku implements its own protocol in Blood. One dedicated process can finalize inputs and optionally referee the match. Both configurations must work before we choose the default.
+
+| Step | Outcome and evidence |
+| --- | --- |
+| [**Net 09**](multiplayer-consensus-plan.md#net-09--offline-singles) | **Playable singles.** Step one creator match with independent inputs for each paddle. Verify that the same seed and input history reproduce every tick and event after checkpoint restore. |
+| [**Net 10**](multiplayer-consensus-plan.md#net-10--consensus-and-rollback) | **Consensus and rollback.** A neutral coordinator closes each tick once. Correct local and remote predictions. Use MemoryNet and Tear to distinguish a late swing from a lost confirmation, with no duplicate point cues. |
+| [**Net 11**](multiplayer-consensus-plan.md#net-11--doubles) | **Doubles.** Run four independent seats, enforce serve and return order, and test reconnects. A neutral room keeps its authority when the creator leaves. |
+| [**Net 12**](multiplayer-consensus-plan.md#net-12--hosting-and-fairness) | **Self-hosting and dedicated play.** Run the coordinator on a dedicated server with an optional live referee using the same simulation. Compare player hosting and both server policies on uneven links. Measure reversed hits, latency per seat, replay cost and server cost per room. |
+| [**Net 13**](multiplayer-consensus-plan.md#net-13--one-installed-client) | **One installed client.** Practice, host and join both kinds of server without restarting. Verify cross-platform replay for supported builds and show that no inputs or effects leak between matches. |
+
+The first proof uses a shared public match. Keep hidden state, selective prediction and server sharding as separate follow-ups driven by game requirements. Public matchmaking and managed hosting are outside this milestone.
+
+## `v0.4.1` — Planned follow-up
+
+### Multiplayer creator tools
+
+Use the [v0.4.0 match and replay format](#multiplayer-for-creator-games) to take a creator from a new project to an explained multiplayer bug. These tools follow Net 13 and do not gate the v0.4.0 release.
+
+| Step | Outcome and evidence |
+| --- | --- |
+| [**Net 14**](multiplayer-consensus-plan.md#net-14--creator-workflow) | **Creator workflow.** From an installed SDK, scaffold a two-seat game, edit one gameplay rule and play it locally and online. The creator writes no packet, replication or rollback code. |
+| [**Net 15**](multiplayer-consensus-plan.md#net-15--determinism-diagnostics) | **Determinism diagnostics.** Identify incompatible simulation code before joining. Report source locations and fixes where available. Show which replay and checkpoint checks passed, failed or remain unverified. |
+| [**Net 16**](multiplayer-consensus-plan.md#net-16--multiplayer-debugging) | **Multiplayer debugging.** Rewind a disputed return, compare predicted and finalized inputs, locate the first divergent field and profile rollback cost per seat. Reproduce the finding from a saved trace in the lab and CLI. |
+
+**Release check.** Follow the [creator walkthrough](multiplayer-consensus-plan.md#v041-creator-walkthrough) outside the engine checkout. Keep existing projects playable and debug capture out of the shipping player.
+
+## Demand-driven engine scaling (`v0.4.0+`)
+
+Additional engine scaling and ecosystem work is scheduled only as real games hit measured triggers.
 - Cook-time mesh LODs, vertex-cache reordering, GPU compressed textures (BC5/BC7), mip residency streaming, and transfer memory budgets (gated on real VRAM/bandwidth measurements).
 - Physics scaling upgrades (`MeshBVH` static `.glb` colliders, persistent broadphase, pruned CCD, compound shapes) validated against brute-force deterministic references.
 - Pure-Blood compressed streaming audio codecs, tiled polygon navmesh + additive sub-scene streaming, full Unicode/CJK/RTL shaping & IME, and Studio 2D editor parity.
