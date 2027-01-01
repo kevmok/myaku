@@ -35,8 +35,8 @@ credential set fails the build. All targets require GitHub attestations.
 
 ## 2. Freeze one unpublished build
 
-Dispatch **Release** with `version=0.3.6`. The default rehearsal and `v*`
-tag builds upload immutable candidates only. Only a successful first-attempt
+Dispatch **Release** once with `version` set to the final `ENGINE_VERSION`.
+Version tags no longer trigger builds. Only a successful first-attempt
 dispatch can be promoted. Record the run ID, head SHA, version and manifest
 digest. A new build needs a new run and soak.
 
@@ -140,9 +140,8 @@ authorizing `dry_run=false` on the same inputs.
 
 Publication rechecks the authenticated digest, soak and bytes, creates or
 checks the annotated tag on the exact commit using the repository token,
-then uploads the original files. Never substitute a personal token that
-would trigger another tag build. The final step downloads every asset and
-checks the complete inventory, filenames, sizes and SHA-256 digests.
+then uploads the original files. The final step downloads every asset
+and checks the complete inventory, filenames, sizes and SHA-256 digests.
 
 ## 5. Roll back if needed
 
