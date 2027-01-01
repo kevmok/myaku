@@ -94,7 +94,7 @@ These are host intervals. The trace contains no GPU execution timestamps. Each r
 
 ## Desktop startup
 
-**Observed.** The v0.3.7 and v0.3.8 Linux release candidates both failed to open Studio with `GpuError.ShaderCreationFailed`. The old path selected Metal stages for a Vulkan device. Both drafts retain their original artifacts and carry a warning. An early v0.3.9 build on Windows reproduced the same error on D3D12.
+**Observed.** The v0.3.7 and v0.3.8 Linux release candidates both failed to open Studio with `GpuError.ShaderCreationFailed`. The old path selected Metal stages for a Vulkan device. Both releases retain their original artifacts and carry a warning. An early v0.3.9 build on Windows reproduced the same error on D3D12.
 
 **Observed.** The Linux build from `150cb9f7` used the extracted AppImage layout with the new executable and four additional Studio stages. Ubuntu 24.04 x86-64 ran under emulation on the Mac, with Mesa 25.2.8 software Vulkan and Xvfb. The visible [3D sandbox](v039-vulkan-3d.png) completed 60 warm-up and eight measured frames with zero drops. Perfetto read all 68 frames and 816 slices. The [2D sandbox](v039-vulkan-2d.png), [model turntable](v039-vulkan-model.png) and [VFX floor](v039-vulkan-vfx.png) each exported three frames and a screenshot. This checks functionality under software rendering. It gives no native GPU performance estimate.
 
@@ -137,6 +137,16 @@ The 2D scene has no separate Compose, Acquire or Submit spans. Slice counts desc
 ## Release review
 
 The first round found five major issues. Both reviewers rechecked the fixes at `df5a2370` and reported no remaining major or blocking findings. Competing releases now yield one answering strike, restarting restores all 20 voice starts and trace exports protect review pins and their handoffs. The project opener compares portable entry paths, and a late return captures both rendering passes at the same pose. The reviewers tested these changes on macOS. They inspected the Windows path fix in code and checked audio dispatch without listening to the device.
+
+## Local release gate
+
+The uncached run began at `50d93872` with `BLOOD_NO_VERDICT_CACHE=1` and Metal validation. It ran 4,953 native release tests. One failed. A Lab test still expected 21 sensory operations and appended them to a catalog that already included them. The motion envelope had brought the count to 22. At `182ee4e5` the test checks that the default catalog registers each path exactly once. The package test checks the exact set and definitions. All seven tests in the affected files passed on the uncached rerun. Only tests and comments changed. The remaining gates continued from that revision.
+
+**Structural.** Check and lint passed. The registry verified 80 package targets in four shards and 27 headless app targets. The determinism audit found no forbidden math imports. The shipping audit reported zero findings and player isolation passed. Both Mac archives contained all 368 web SDK sources and the same lockfile.
+
+**Observed.** Seven VM fuzz tests, 42 web target tests, 15 JavaScript player tests and all five browser checks passed. Seven starter kits matched 42 scenarios and 21 codec checks. The installed full hybrid take matched the four recorded 1080p cuts exactly. All 18 automated creator reports passed and their 212 artifacts matched their digests. The manual and generated Heelguard runs took 97.366 seconds together. All 791 file hashes verified and all 640 PNGs matched the development trial byte for byte. Both games rebuilt offline and reproduced all four replay reports. Perfetto imported 2,160 slices from the last 180 frames with zero error counters. Separate-account execution, independent window capture and OS audio loopback remain outside the automated creator gate.
+
+**Causal.** All nine shipping controls detected their injected fault and recovered. The starter kit check caught the changed state at tick 10. The five-fixture replay matrix had digest `1713912309513124162` and flagged the changed combat input at tick 42.
 
 ## Simulation and shipping boundaries
 

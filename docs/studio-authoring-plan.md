@@ -111,7 +111,7 @@ Run the [paired trial](studio-authoring-research.md#trial-protocol) from install
 
 ## Measured
 
-The [v0.3.9](releases/v0.3.9.md) integration is `reviewed`. The [verification record](proofs/v039-verification.md) covers the installed creator trial, the hybrid duel, desktop viewport checks and web physics exports.
+The [v0.3.9](releases/v0.3.9.md) integration is `ready_for_release` after two review rounds and the [local release gate](proofs/v039-verification.md#local-release-gate). The verification record covers the installed creator trial, the hybrid duel, desktop viewport checks and web physics exports.
 
 The release candidates have separate commits and build records. The two macOS gates skipped by the push policy run in the release workflow.
 
@@ -120,7 +120,7 @@ The release candidates have separate commits and build records. The two macOS ga
 | [v0.3.7](releases/v0.3.7.md) | `45f9fab2` | [10 passed, 2 skipped](https://github.com/kevmok/myaku/actions/runs/53057248907) | [12 passed](https://github.com/kevmok/myaku/actions/runs/53057248628) | External game playback, motion, audio, review pins and semantic comparison |
 | [v0.3.8](releases/v0.3.8.md) | `b9f16848` | [10 passed, 2 skipped](https://github.com/kevmok/myaku/actions/runs/53067990890) | [12 passed](https://github.com/kevmok/myaku/actions/runs/53067989545) | Cloth, creature rigs and a [Windows CUDA to Mac handoff](proofs/v038-thor-kimodo-cuda.json) |
 
-Both earlier drafts keep the original downloads. Linux AppImage tests exposed a Studio launch failure that the version check missed. Their draft notes also flag the corresponding risk on Windows. The [v0.3.9 verification record](proofs/v039-verification.md) covers the startup fix, model checks, CPU trace and the installed creator exercise.
+The [v0.3.7](https://github.com/kevmok/myaku/releases/tag/v0.3.7) and [v0.3.8](https://github.com/kevmok/myaku/releases/tag/v0.3.8) releases keep their original downloads. Linux AppImage tests exposed a Studio launch failure that the version check missed. Both releases warn of the corresponding risk on Windows. The [v0.3.9 verification record](proofs/v039-verification.md#desktop-startup) covers the startup fix.
 
 ## Departures from this plan
 
