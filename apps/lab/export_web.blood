@@ -2,11 +2,12 @@ namespace lab_app
 
 priv const WEB_USAGE: str = """
     myaku export web PROJECT_DIR --out OUT_DIR [--tier pure-sim|web2d|web3d]
-        [--sdk SDK_DIR] [--asset-allow PATH] [--web-runtime DIR]
+        [--sdk SDK_DIR] [--fetch] [--asset-allow PATH] [--web-runtime DIR]
         [--material SOURCE.hlsl --material-desc DESC.json] [--wgsl-dir DIR] [--verify] [--json]
     myaku export web --verify OUT_DIR [--json]
 
     Export to a new directory. Default tier follows game.json (web2d unless 3d).
+    Use --fetch to download missing SDK-pinned Blood packages. The default is offline.
     Only Web3D accepts materials and pre-cooked shipping shaders.
     Use --verify OUT_DIR alone to check an existing bundle without writing.
     """
@@ -21,6 +22,7 @@ priv struct WebOptions {
     material: str = ""
     descriptor: str = ""
     wgsl: str = ""
+    fetch: bool = false
     verify: bool = false
     json: bool = false
 }
@@ -43,6 +45,7 @@ priv fn parse_web_options(args: [str]) -> WebOptions fails { project_build.Build
         let key = args[i]
         if !seen.insert(key.clone()) { fail web_invalid(key, "duplicate option") }
         i += 1
+        if key == "--fetch" { opts.fetch = true; continue }
         if key == "--verify" { opts.verify = true; continue }
         if key == "--json" { opts.json = true; continue }
         if i == args.len() || args[i].is_empty() || args[i].starts_with("-") {
@@ -118,7 +121,39 @@ priv fn web_list(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails {
     entries
 }
 
-priv const WEB_PACKAGES: [str; 4] = ["core", "assets", "project", "web_host"]
+// Pure-Blood engine packages (zero std.sys/std.os/Unsafe/FFI except web_host's
+// reviewed myaku_web_v2_* exports) available to external web games via the CLI.
+// Each tuple is (Package.name, directory under pkg/).
+priv const WEB_SDK_PACKAGES: [(str, str); 33] = [
+    ("assets", "assets"), ("content", "content"), ("core", "core"), ("font", "font")
+    ("gameplay", "gameplay"), ("gltf", "gltf"), ("greybox", "greybox"), ("i18n", "i18n")
+    ("light2d", "light2d"), ("mikktspace", "mikktspace"), ("myaku_ai", "ai")
+    ("myaku_anim2", "anim2"), ("myaku_cam", "cam"), ("myaku_char", "char")
+    ("myaku_chem", "chem"), ("myaku_combat", "combat"), ("myaku_feel", "feel")
+    ("myaku_fsm", "fsm"), ("myaku_motion", "motion"), ("myaku_nav", "nav")
+    ("myaku_pcg", "pcg"), ("narrative", "narrative"), ("phys2", "phys2")
+    ("phys3", "phys3"), ("project", "project"), ("quest", "quest")
+    ("sequencer", "sequencer"), ("surface", "surface"), ("tags", "tags")
+    ("tilemap", "tilemap"), ("toys", "toys"), ("web_host", "web_host")
+    ("world", "world")
+]
+
+// Pure-Blood official first-party .Blood dependencies allowed in the web closure.
+priv const WEB_BLOOD_DEPS: [str; 5] = ["abi", "materials", "math", "motion", "noise"]
+
+priv const WEB_TOOLCHAIN: str = "0.0.28"
+priv const BLOOD_OFFICIAL_REPO_URL: str = "https://github.com/anomalyco/blood.git"
+
+priv fn web_sdk_dir(name: str) -> Option<str> {
+    for (pkg_name, dir) in WEB_SDK_PACKAGES {
+        if pkg_name == name { return .Some(dir.clone()) }
+    }
+    .None
+}
+
+priv fn is_web_blood_dep(name: str) -> bool {
+    WEB_BLOOD_DEPS.any { dep => dep == name }
+}
 
 priv struct WebTools {
     sdk: str
@@ -212,30 +247,110 @@ priv fn copy_web_sources(src: str, dest: str) needs { std.sys.Fs } fails { proje
     }
 }
 
-priv fn stage_web_package(src: str, dest: str, game: bool) -> str
+priv struct StagedWebPkg {
+    name: str
+    sdk_deps: Vec<str>
+    blood_deps: Vec<str>
+}
+
+priv fn stage_web_package(src: str, dest: str, game: bool) -> StagedWebPkg
     needs { std.sys.Fs } fails { project_build.BuildError } {
     let dir = project_build.check_no_symlinks_to_dir(src)?
     let path = web_join(dir, "package.blood")
     let manifest = project_build.strip_test_deps_manifest(web_text(path)?, path)?
     let parsed = project_build.parse_package_manifest(manifest, path)?
     let rewrites: Vec<(str, str)> = []
+    let sdk_deps: Vec<str> = []
+    let blood_deps: Vec<str> = []
     for dep in parsed.deps {
-        if dep.is_blood || !WEB_PACKAGES.to_vec().contains(dep.name) || dep.path.is_empty() {
+        if dep.is_blood {
+            if !is_web_blood_dep(dep.name) {
+                fail .ForbiddenContent { path, detail: "unsupported web dependency '${dep.name}' in ${parsed.name}" }
+            }
+            blood_deps.push(dep.name.clone())
+            continue
+        }
+        let .Some(pkg_dir) = web_sdk_dir(dep.name) else {
             fail .ForbiddenContent { path, detail: "unsupported web dependency '${dep.name}' in ${parsed.name}" }
         }
-        let relative = if game { "../pkg/${dep.name}" } else { "../${dep.name}" }
-        rewrites.push((dep.name.clone(), relative))
+        if !dep.path.is_empty() {
+            let relative = if game { "../pkg/$pkg_dir" } else { "../$pkg_dir" }
+            rewrites.push((dep.name.clone(), relative))
+        }
+        sdk_deps.push(dep.name.clone())
     }
     let source = project_build.rewrite_path_deps_manifest(manifest, rewrites, path)?
     copy_web_sources(dir, dest)?
     web_write(web_join(dest, "package.blood"), source)?
-    parsed.name
+    StagedWebPkg { name: parsed.name, sdk_deps, blood_deps }
+}
+
+// The selected SDK is the sole source of pins. Project locks can constrain
+// those pins, but cannot add packages or supply a missing SDK record.
+priv fn stage_web_lockfile(sdk: str, project_dirs: [str], workspace: str, seeds: [str]) -> (Vec<str>, Vec<str>)
+    needs { std.sys.Fs } fails { project_build.BuildError } {
+    let lock = web_join(sdk, "package.lock")
+    let sdk_lock = project_build.parse_lock_file(project_build.read_text_nofollow(lock, project_build.MAX_LOCK_BYTES)?, lock)?
+    let by_name: Map<str, project_build.ParsedLockedDep> = Map.new()
+    for dep in sdk_lock {
+        if by_name.contains(dep.name) {
+            fail .LockConflict { dep: dep.name.clone(), detail: "duplicate LockedDep in web package.lock" }
+        }
+        by_name.insert(dep.name.clone(), dep.clone())
+    }
+    let direct: Set<str> = []
+    for seed in seeds { let _ = direct.insert(seed.clone()) }
+    let seen: Set<str> = []
+    let queue: Vec<str> = seeds.to_vec()
+    let filtered: Vec<project_build.ParsedLockedDep> = []
+    let ordered: Vec<str> = []
+    let transitive_only: Vec<str> = []
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let dep_name = queue[qi].clone()
+        qi += 1
+        if !seen.insert(dep_name.clone()) { continue }
+        if !is_web_blood_dep(dep_name) {
+            fail .ForbiddenContent { path: "package.lock", detail: "unsupported web dependency '$dep_name'" }
+        }
+        let .Some(locked) = by_name.get_cloned(dep_name) else {
+            fail .LockConflict { dep: dep_name, detail: "missing from web SDK package.lock" }
+        }
+        if locked.url != BLOOD_OFFICIAL_REPO_URL || locked.path != "pkg/$dep_name"
+            || locked.git_ref != "refs/tags/v$WEB_TOOLCHAIN" || !locked.caps.is_empty() {
+            fail .ForbiddenContent { path: "package.lock", detail: "untrusted or privileged locked dependency '$dep_name'" }
+        }
+        for sub in locked.deps { queue.push(sub.clone()) }
+        if !direct.contains(dep_name) { transitive_only.push(dep_name.clone()) }
+        filtered.push(move locked)
+        ordered.push(dep_name)
+    }
+    // Native projects and the checkout can have unrelated host dependencies.
+    // Compare only the reachable records, including transitive pins like noise.
+    for dir in project_dirs {
+        let path = web_join(dir, "package.lock")
+        if !web_exists(path)? { continue }
+        let rows = project_build.parse_lock_file(project_build.read_text_nofollow(path, project_build.MAX_LOCK_BYTES)?, path)?
+        let checked: Set<str> = []
+        for dep in rows {
+            if !seen.contains(dep.name) { continue }
+            let .Some(pin) = by_name.get_view(dep.name) else { fail web_invalid(path, "missing web SDK pin") }
+            if !checked.insert(dep.name.clone()) || !project_build.locked_dep_matches(pin, dep) {
+                fail .LockConflict { dep: dep.name.clone(), detail: "duplicate or conflicting web SDK pin in $path" }
+            }
+        }
+    }
+    web_write(web_join(workspace, "package.lock"), project_build.encode_lock_file(filtered))?
+    ordered.sort()
+    transitive_only.sort()
+    (move ordered, move transitive_only)
 }
 
 @derive(std.Json)
 priv struct WebSource {
     kind: str
-    path: str
+    path: str = ""
+    url: str = ""
 }
 
 @derive(std.Json)
@@ -245,28 +360,61 @@ priv struct WebInfo {
     deps: Vec<str>
     caps: Vec<str>
     allow_ffi: bool
+    cached: bool = false
+    cache_path: str = ""
 }
 
-priv fn build_web_wasm(tools: WebTools, root: str, tier: web_host.WebTier, dest: str)
+priv fn build_web_wasm(tools: WebTools, root: str, tier: web_host.WebTier, dest: str, fetch: bool)
     needs { std.sys.Fs, std.sys.Process } fails { project_build.BuildError } {
     let workspace = project_build.make_private_temp_dir(tools.scratch, "workspace")?
     let web = web_join(root, "web")
     let src = if web_exists(web)? && web_exists(web_join(web, "package.blood"))? { web } else { root.clone() }
-    let name = stage_web_package(src, web_join(workspace, "game"), true)?
-    if name.is_empty() || name.starts_with("-") || WEB_PACKAGES.to_vec().contains(name) {
+    let staged_root = stage_web_package(src, web_join(workspace, "game"), true)?
+    let name = staged_root.name
+    if name.is_empty() || name.starts_with("-") || name == "_lock_anchor" || web_sdk_dir(name).is_some() || is_web_blood_dep(name) {
         fail web_invalid("package.blood", "invalid or reserved package name '$name'")
     }
     let members: Vec<str> = ["game"]
     let packages: Vec<str> = [name.clone()]
-    for dep in WEB_PACKAGES {
-        let rel = "pkg/$dep"
-        let actual = stage_web_package(web_join(tools.sdk, rel), web_join(workspace, rel), false)?
-        if actual != dep { fail web_invalid(rel, "expected package $dep") }
+    let staged_sdk: Set<str> = []
+    let sdk_queue: Vec<str> = staged_root.sdk_deps
+    let blood_seeds: Vec<str> = staged_root.blood_deps
+    let sqi: u64 = 0
+    while sqi < sdk_queue.len() {
+        let dep_name = sdk_queue[sqi].clone()
+        sqi += 1
+        if !staged_sdk.insert(dep_name.clone()) { continue }
+        let .Some(pkg_dir) = web_sdk_dir(dep_name) else {
+            fail .ForbiddenContent { path: dep_name.clone(), detail: "unsupported web dependency '$dep_name'" }
+        }
+        let rel = "pkg/$pkg_dir"
+        let staged = stage_web_package(web_join(tools.sdk, rel), web_join(workspace, rel), false)?
+        if staged.name != dep_name { fail web_invalid(rel, "expected package $dep_name") }
         members.push(rel)
-        packages.push(dep.clone())
+        packages.push(dep_name)
+        for next_sdk in staged.sdk_deps { sdk_queue.push(next_sdk.clone()) }
+        for next_blood in staged.blood_deps { blood_seeds.push(next_blood.clone()) }
+    }
+    let (blood_packages, transitive_only): (Vec<str>, Vec<str>) = if blood_seeds.is_empty() {
+        ([], [])
+    } else {
+        let project_dirs: Vec<str> = [root.clone()]
+        if src != root { project_dirs.push(src) }
+        stage_web_lockfile(tools.sdk, project_dirs, workspace, blood_seeds)?
+    }
+    if !transitive_only.is_empty() {
+        let anchor_dir = project_build.ensure_dir_no_symlink(web_join(workspace, "_lock_anchor"))?
+        let anchor_deps = ""
+        for tn in transitive_only {
+            anchor_deps.push("        Dep { name: ${std.json.encode(tn)}, source: .Blood }\n")
+        }
+        web_write(web_join(anchor_dir, "package.blood"),
+            "Package {\n    name: \"_lock_anchor\"\n    caps: []\n    deps: [\n$anchor_deps    ]\n}\n")?
+        web_write(web_join(anchor_dir, "lib.blood"), "namespace _lock_anchor\n")?
+        members.push("_lock_anchor")
     }
     web_write(web_join(workspace, "workspace.blood"),
-        "Workspace { toolchain: \"0.0.28\", members: ${std.json.encode(members)} }\n")?
+        "Workspace { toolchain: \"$WEB_TOOLCHAIN\", members: ${std.json.encode(members)} }\n")?
     let graph: Vec<web_host.WebPackage> = []
     for i in 0..packages.len() {
         let info = web_run(tools, tools.compiler, workspace, ["pkg", "info", "--json", "--frozen", packages[i].clone()])?
@@ -276,6 +424,24 @@ priv fn build_web_wasm(tools: WebTools, root: str, tier: web_host.WebTier, dest:
             fail web_invalid(packages[i], "unexpected package resolution")
         }
         let manifest = web_text(web_join(workspace, "${members[i]}/package.blood"))?
+        graph.push(web_host.WebPackage { name: pkg.name, deps: pkg.deps, caps: pkg.caps, allow_ffi: pkg.allow_ffi, manifest })
+    }
+    if fetch && !blood_packages.is_empty() {
+        let lock = web_join(workspace, "package.lock")
+        let before = web_text(lock)?
+        let _ = web_run(tools, tools.compiler, workspace, ["pkg", "fetch"])?
+        if web_text(lock)? != before { fail web_invalid(lock, "fetch changed the web SDK pins") }
+    }
+    for bname in blood_packages {
+        let info = web_run(tools, tools.compiler, workspace, ["pkg", "info", "--json", "--frozen", bname.clone()])?
+        let pkg = std.json.decode<WebInfo>(info) catch { e => fail web_invalid(bname, "resolver: $e") }
+        if pkg.name != bname || pkg.source.kind != "git" || pkg.source.url != BLOOD_OFFICIAL_REPO_URL {
+            fail web_invalid(bname, "unexpected external package resolution")
+        }
+        if !pkg.cached || pkg.cache_path.is_empty() {
+            fail web_invalid(bname, "locked Blood package '$bname' is not cached. Run myaku export web again with --fetch")
+        }
+        let manifest = web_text(web_join(pkg.cache_path, "package.blood"))?
         graph.push(web_host.WebPackage { name: pkg.name, deps: pkg.deps, caps: pkg.caps, allow_ffi: pkg.allow_ffi, manifest })
     }
     let verdict = web_host.guard_web(name, tier, graph)
@@ -958,7 +1124,7 @@ priv fn write_web_bundle(tools: WebTools, root: str, opts: WebOptions, game: cor
     if tier != .Web3D && (creator || !opts.wgsl.is_empty()) {
         fail web_invalid("--tier", "materials and WGSL require web3d")
     }
-    build_web_wasm(tools, root, tier, web_join(dir, "game.wasm"))?
+    build_web_wasm(tools, root, tier, web_join(dir, "game.wasm"), opts.fetch)?
     cook_web_assets(root, game, opts.allow, web_join(dir, "assets.mpak"))?
     if tier == .Web3D { cook_web_shaders(tools, opts, dir)? }
     let files: Vec<WebFile> = []

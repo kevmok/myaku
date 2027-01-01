@@ -30,21 +30,45 @@ web_payload() (
     fi
     python3 - "$mode" "$share" <<'PY'
 from pathlib import Path
-import hashlib, shutil, sys
+import hashlib, json, re, shutil, sys
 
 stage = sys.argv[1] == "--stage-web"
 share = Path(sys.argv[2])
+web_sdk = json.loads(Path("tools/web_sdk.json").read_text(encoding="utf-8"))
+
+def build_web_lock_bytes() -> bytes:
+    raw = Path("package.lock").read_text(encoding="utf-8").replace("\r\n", "\n")
+    blocks = {}
+    for m in re.finditer(r'(?m)^([ \t]*LockedDep\s*\{[\s\S]*?^\s*\})', raw):
+        blk = m.group(1)
+        nm = re.search(r'name:\s*"([^"]+)"', blk)
+        if not nm:
+            continue
+        name = nm.group(1)
+        if name in web_sdk["blood"]:
+            if name in blocks:
+                sys.exit(f"duplicate LockedDep {name} in package.lock")
+            blocks[name] = blk
+    missing = [d for d in web_sdk["blood"] if d not in blocks]
+    if missing:
+        sys.exit(f"missing web Blood deps in package.lock: {missing}")
+    ordered = [blocks[d] for d in web_sdk["blood"]]
+    return ("Lock {\n  deps: [\n" + "\n".join(ordered) + "\n  ]\n}\n").encode("utf-8")
+
 files = {}
+generated = {}
 for name in ("index.html", "myaku_web.mjs", "host.mjs", "canvas2d.mjs", "input2d.mjs",
              "audio_web.mjs", "audio_worklet.js", "storage_web.mjs", "renderer3d_webgpu.mjs"):
     files["web/" + name] = Path("web", name)
-for pkg in ("core", "assets", "project", "web_host"):
+for pkg in web_sdk["dirs"]:
     src = Path("pkg", pkg)
     for path in src.glob("*.blood"):
         if not path.name.endswith("_tests.blood"):
             files["web_sdk/" + path.as_posix()] = path
     if "web_sdk/pkg/" + pkg + "/package.blood" not in files:
         sys.exit(f"missing package manifest for {pkg}")
+files["web_sdk/package.lock"] = None
+generated["web_sdk/package.lock"] = build_web_lock_bytes()
 for name in ("wgsl_manifest.json", "pbr3d.vert.wgsl.pack.json", "pbr3d.frag.wgsl.pack.json",
              "depth.vert.wgsl.pack.json"):
     files["web_shaders/" + name] = None
@@ -57,11 +81,16 @@ for rel, src in sorted(files.items()):
             sys.exit(f"invalid web source {src}")
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, path)
+    elif stage and rel in generated:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(generated[rel])
     if path.is_symlink() or not path.is_file() or not path.stat().st_size:
         sys.exit(f"invalid web payload {rel}")
     data = path.read_bytes()
     if src and data != src.read_bytes():
         sys.exit(f"stale web payload {rel}")
+    if rel in generated and data != generated[rel]:
+        sys.exit(f"stale generated web payload {rel}")
     rows.append(f"{hashlib.sha256(data).hexdigest()}  {rel}\n")
 allowed = {share / rel for rel in files}
 allowed.update(p for path in files for p in (share / path).parents)

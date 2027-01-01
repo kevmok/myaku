@@ -41,13 +41,15 @@ foreach ($file in 'wgsl_manifest.json','pbr3d.vert.wgsl.pack.json','pbr3d.frag.w
     $required += "share/myaku/web_shaders/$file"
 }
 $root = Split-Path (Split-Path $PSScriptRoot)
-foreach ($pkg in 'core','assets','project','web_host') {
+$webSdk = [IO.File]::ReadAllText("$root/tools/web_sdk.json") | ConvertFrom-Json
+foreach ($pkg in $webSdk.dirs) {
     $required += "share/myaku/web_sdk/pkg/$pkg/package.blood"
     foreach ($src in Get-ChildItem -LiteralPath "$root/pkg/$pkg" -Filter '*.blood' -File) {
         if ($src.Name -eq 'package.blood' -or $src.Name -like '*_tests.blood') { continue }
         $required += "share/myaku/web_sdk/pkg/$pkg/$($src.Name)"
     }
 }
+$required += 'share/myaku/web_sdk/package.lock'
 
 function Assert-Digest($File, $Expected) {
     if ((Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash -ne $Expected) {
