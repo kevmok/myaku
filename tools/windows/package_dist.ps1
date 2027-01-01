@@ -56,7 +56,8 @@ function Write-WebPayload($Share) {
                       'audio_web.mjs','audio_worklet.js','storage_web.mjs','renderer3d_webgpu.mjs') {
         [IO.File]::Copy("$root/web/$file","$runtime/$file")
     }
-    foreach ($pkg in 'core','assets','project','web_host') {
+    $webSdk = [IO.File]::ReadAllText("$root/tools/web_sdk.json") | ConvertFrom-Json
+    foreach ($pkg in $webSdk.dirs) {
         $dest = [IO.Directory]::CreateDirectory("$Share/web_sdk/pkg/$pkg").FullName
         foreach ($src in Get-ChildItem -LiteralPath "$root/pkg/$pkg" -Filter '*.blood' -File) {
             if ($src.Name -like '*_tests.blood') { continue }
@@ -64,6 +65,23 @@ function Write-WebPayload($Share) {
             [IO.File]::Copy($src.FullName,(Join-Path $dest $src.Name))
         }
     }
+    $lockRaw = ([IO.File]::ReadAllText("$root/package.lock")).Replace("`r`n","`n")
+    $blocks = @{}
+    foreach ($m in [regex]::Matches($lockRaw, '(?m)^([ \t]*LockedDep\s*\{[\s\S]*?^\s*\})')) {
+        $blk = $m.Groups[1].Value
+        $nm = [regex]::Match($blk, 'name:\s*"([^"]+)"')
+        if ($nm.Success -and ($webSdk.blood -contains $nm.Groups[1].Value)) {
+            $depName = $nm.Groups[1].Value
+            if ($blocks.ContainsKey($depName)) { throw "Duplicate LockedDep $depName in package.lock" }
+            $blocks[$depName] = $blk
+        }
+    }
+    $ordered = foreach ($depName in $webSdk.blood) {
+        if (-not $blocks.ContainsKey($depName)) { throw "Missing web Blood dep $depName in package.lock" }
+        $blocks[$depName]
+    }
+    $lockText = "Lock {`n  deps: [`n" + ($ordered -join "`n") + "`n  ]`n}`n"
+    [IO.File]::WriteAllBytes("$Share/web_sdk/package.lock", [Text.UTF8Encoding]::new($false).GetBytes($lockText))
     & $blood run --frozen tools/material_cook -- --cook-web3d-shipping "$Share/web_shaders"
     if ($LASTEXITCODE) { throw 'Web3D shader cook failed' }
 }

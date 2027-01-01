@@ -1,9 +1,9 @@
-# Web exports in Myaku v0.3.6
+# Web exports in Myaku
 
-Use the lab CLI with Blood 0.0.28 and `wasm-ld` on `PATH`. Run from the Myaku checkout or supply a web-capable SDK and the runtime directory. The project can live outside the checkout. Choose a fresh output name in an existing directory.
+Use the installed Myaku CLI with Blood 0.0.28 and `wasm-ld` on `PATH`. The project can live anywhere. Choose a fresh output name in an existing directory.
 
 ```sh
-myaku export web ./game --out ./site --verify --json
+myaku export web ./game --out ./site --fetch --verify --json
 myaku export web ./game --out ./site-3d --tier web3d \
   --material tools/material_cook/tint.frag.hlsl \
   --material-desc tools/material_cook/tint.json --verify
@@ -15,7 +15,32 @@ myaku export web --help
 
 Keep `game.json`, the shipping asset graph and the declared entry module in the project root layout. Put the pure simulation and browser ABI in `web/package.blood` and its sibling sources. Without this package, the exporter uses the root `package.blood`. A desktop presenter that imports `project_host` or `project_cli` needs a separate web package.
 
-Declare `caps: []` and use path dependencies on the required subset of `core`, `assets`, `project` and `web_host`. Declare `ffi: Ffi { symbols: ["myaku_web_v2_*"] }` for the exported session functions. The cdylib root owns the exports. Bind them to your game, tape and asset IDs. See the [v2 session implementation](../pkg/web_host/v2_wasm_abi.blood) and the [external creator fixture](../web/test_export_web_chrome.mjs) for a complete binding to Arcade Aim's simulation.
+Declare engine dependencies by package name. Myaku supplies them from the web SDK, so creators can skip cloning the engine and setting up a shared Blood workspace. For example, a 3D project can use this `web/package.blood` alongside its own simulation and session code.
+
+```blood
+Package {
+    name: "town_web"
+    caps: []
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "project" }
+        Dep { name: "assets" }
+        Dep { name: "web_host", allow_ffi: true }
+        Dep { name: "phys3" }
+        Dep { name: "world" }
+        Dep { name: "surface" }
+        Dep { name: "myaku_cam" }
+        Dep { name: "math", source: .Blood }
+    ]
+    ffi: Ffi { symbols: ["myaku_web_v2_*"] }
+}
+```
+
+Declare only the packages your code imports. For 2D games the SDK includes `phys2`, `tilemap` and `myaku_anim2`. Existing `.Path` entries for supported engine packages also resolve by name. Myaku rewrites their paths in a private workspace and leaves the original manifests untouched.
+
+Exports use the local package cache by default. On a new machine, add `--fetch` once to download the required Blood packages at the SDK's locked versions. Subsequent exports can run offline. The exporter checks matching pins in the project's `package.lock` and `web/package.lock`, including transitive dependencies. Unrelated desktop packages stay out of the web build.
+
+The cdylib root owns the exported session functions. Bind them to your game, tape and asset IDs. See the [v2 session implementation](../pkg/web_host/v2_wasm_abi.blood) and the [external creator fixture](../web/test_export_web_chrome.mjs) for a complete binding to Arcade Aim's simulation.
 
 | CLI tier | Declaration | Payload and requirements |
 | --- | --- | --- |
@@ -26,7 +51,7 @@ Declare `caps: []` and use path dependencies on the required subset of `core`, `
 
 The default is `web3d` for `dimension: "3d"` and `web2d` otherwise. An explicit tier selects the browser services without changing the game's simulation dimension.
 
-* `--sdk DIR` selects the engine root containing `pkg/{core,assets,project,web_host}`. Otherwise the CLI checks the installation's `share/myaku/web_sdk`, then `MYAKU_SDK_DIR`, a detected checkout and the installed SDK store. A desktop-only SDK may lack `web_host`.
+* `--sdk DIR` selects a web SDK or engine checkout with `pkg/web_host` and `package.lock`. By default the CLI looks for the installed `share/myaku/web_sdk`, then checks `MYAKU_SDK_DIR` and a detected checkout. A desktop-only SDK may lack `web_host`.
 * `--web-runtime DIR` selects the directory containing the HTML template and browser modules. The default search checks the installation's `share/myaku/web`, then the SDK or checkout's `web/`.
 * `--asset-allow PATH` requires an exact sorted list of shipping paths, one per line, including the cooked assets manifest. See [assets.allow](../tests/creator/arcade_aim2d/assets.allow).
 * Web3D uses the pre-cooked audited shipping WGSL in `share/myaku/web_shaders` (for installed builds) or builds `tools/material_cook` from the checkout. Supply `--wgsl-dir DIR` to reuse a cooked shipping index and three packs; the CLI validates every shipping and creator pack directly via `web_host.verify_web_wgsl_pack_json`. Pass `--material` and `--material-desc` together to add an ABI 1 Pbr3D creator fragment (custom material cooking requires a checkout or neighboring `material_cook` executable).

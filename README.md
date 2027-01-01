@@ -355,6 +355,8 @@ tools/package_dist.sh --verify
 
 ### Export to the Browser (2D &amp; 3D WebAssembly)
 
+For a creator project with a [web package and v2 session bindings](docs/web-target.md), run `myaku export web ./game --out ./site --fetch --verify`. Declare engine packages such as `phys2`, `phys3` and `world` by name. Myaku uses its bundled web SDK. Omit `--fetch` once the required Blood packages are cached.
+
 `tools/export_web.sh` (2D, `phys2`, ~232 KB gzipped) and `tools/export_web3d.sh` (3D, `phys3`, ~534 KB gzipped) compile Myaku's real Pure-Blood simulation packages to zero-import `wasm32-unknown-unknown` (`brew install lld`) and bundle them with zero-dependency browser players.
 
 ```sh
