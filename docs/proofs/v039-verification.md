@@ -12,6 +12,8 @@ Compare the [two unlabelled takes at game speed](v039-heelguard-pair.mp4) or [th
 
 A separate run without `--generate` took 47.747 seconds and created no generated take. All 395 file hashes verified. The five delivered files, both player reports, the saved pose measurements and all 320 captured PNGs were byte-identical to the manual condition above.
 
+For each condition, a fresh directory received only `saved/` and `assets.allow`. With network access denied, the installed SDK and cached compiler rebuilt the project and packaged it without rerunning generation. Each rebuilt five-file bundle matched its own original byte for byte. All four standalone headless reports matched with the compiler removed from the search path.
+
 | Camera-space measurement in pixels | Initial | Manual | Generated |
 | --- | ---: | ---: | ---: |
 | Minimum blade rise | 89.8 | 84.6 | 84.2 |
@@ -45,7 +47,7 @@ These are host intervals. The trace contains no GPU execution timestamps. Each r
 
 **Observed.** The v0.3.7 and v0.3.8 Linux release candidates both failed to open Studio with `GpuError.ShaderCreationFailed`. The old path selected Metal stages for a Vulkan device. Both drafts retain their original artifacts and carry a warning. An early v0.3.9 build on Windows reproduced the same error on D3D12.
 
-**Observed.** The Linux build from `150cb9f7` used the extracted AppImage layout with the new executable and four additional Studio stages. Ubuntu 24.04 x86-64 ran under emulation on the Mac, with Mesa 25.2.8 software Vulkan and Xvfb. The visible 3D sandbox completed 60 warm-up and eight measured frames with zero drops. Perfetto read all 68 frames and 816 slices. The 2D sandbox, model turntable and VFX floor each exported three frames and a screenshot. This checks functionality under software rendering. It gives no native GPU performance estimate.
+**Observed.** The Linux build from `150cb9f7` used the extracted AppImage layout with the new executable and four additional Studio stages. Ubuntu 24.04 x86-64 ran under emulation on the Mac, with Mesa 25.2.8 software Vulkan and Xvfb. The visible [3D sandbox](v039-vulkan-3d.png) completed 60 warm-up and eight measured frames with zero drops. Perfetto read all 68 frames and 816 slices. The [2D sandbox](v039-vulkan-2d.png), [model turntable](v039-vulkan-model.png) and [VFX floor](v039-vulkan-vfx.png) each exported three frames and a screenshot. This checks functionality under software rendering. It gives no native GPU performance estimate.
 
 **Causal.** Removing the Studio overlay directory from a test copy stopped startup before any trace was written. On this Vulkan stack, a hidden window returned no drawable. A hidden benchmark recorded 60 drops and wrote an incomplete report with an error. The same scene under a visible virtual display completed its benchmark.
 
@@ -56,3 +58,18 @@ These are host intervals. The trace contains no GPU execution timestamps. Each r
 **Structural.** The [verification package](../verify-invariants.md) uses test-only dependencies. Five bounded searches visit 36,580 histories including five roots. The seeded property tests run 640 trials with 28,672 operations. The verification package, trace exporter, capture tool and procedural generator stay outside the installed game SDK.
 
 **Causal.** Each suite must catch its corresponding planted defect. The checks cover bounded histories in one model per domain. They do not prove all possible game histories.
+
+### Untouched 2D project
+
+Both installations built `tests/creator/arcade_aim2d` from `b9f16848` for macOS arm64. The v0.3.8 bundle and v0.3.9 development SDK each pinned a fresh copy and packaged it with the fixture's `assets.allow`. The two bundles have the same five filenames and lengths, dependency lists, package lock, seven assets, 81 shaders, asset pack bytes and headless report. The replay hash was `1418091351257077657`. Engine version and build identity differ in the executables.
+
+| Measurement | v0.3.8 | v0.3.9 development |
+| --- | ---: | ---: |
+| Game executable, bytes | 3,270,361 | 3,270,361 |
+| Before the Mach-O signature, bytes | 3,244,864 | 3,244,864 |
+| Asset pack, bytes | 896,349 | 896,349 |
+| Median launch through one presented frame and exit | 0.43 s | 0.43 s |
+| Median maximum resident set | 97.05 MiB | 96.94 MiB |
+| Median peak footprint | 197.00 MiB | 196.94 MiB |
+
+The [raw samples](v039-2d.tsv) alternate the launch order. Pair 0 warmed each build, then nine pairs contributed to the medians. Each process ran from the same empty directory under `/usr/bin/time -l` with an empty search path, network access denied and `--strict-pak --frames 1`. Wall time includes sandbox startup and teardown. The memory differences are too small to support a speed or memory improvement claim.
