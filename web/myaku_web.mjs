@@ -2,7 +2,7 @@
 // module has no static imports, because an import would fetch a runtime file before
 // it could be checked. The page's copy of this file only verifies. It then hands
 // over to mountVerified() in the verified copy.
-const engineVersion = '0.3.7'
+const engineVersion = '0.3.8'
 const shaderIndex = 'shaders/wgsl_manifest.json'
 const shaderPacks = ['pbr3d.vert', 'pbr3d.frag', 'depth.vert'].map(stage => stage + '.wgsl.pack.json')
 const creatorPack = 'shaders/creator.frag.wgsl.pack.json'
