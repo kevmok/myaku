@@ -21,6 +21,8 @@ The control always goes first. Both start with the same working dodge and an eig
 
 ## Read the evidence
 
+The [v0.3.9 run record](proofs/v039-verification.md) includes frame measurements, failure reports and two matched takes for comparison.
+
 `results/trial.json` contains the first failing step and error on a handled trial failure, or the complete artifact SHA-256 index on success. The monotonic elapsed milliseconds include installation checks, setup, edits, deliberate failures, correction, undo, redo, fresh builds, captures and offline playback. Subtract adjacent step offsets to time a step. Preserve a failed directory and charge separate attempts and any manual work separately. A killed process can leave only partial artifacts and the last stderr step. The clock excludes developing this fixture and compiling the harness.
 
 Each condition has a working `game/`, a clean `saved/` copy and a relocated `moved/` bundle.
