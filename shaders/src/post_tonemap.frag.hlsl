@@ -1,3 +1,4 @@
+#include "raster_input.hlsli"
 #include "display.hlsli"
 #include "display_matrix.hlsli"
 #include "tonemap.hlsli"
@@ -16,7 +17,7 @@ cbuffer PostTonemapUniform : register(b0, space3) {
     float4 blue;
 };
 
-float4 fs_main(float2 uv : TEXCOORD0) : SV_Target0 {
+float4 fs_main(MYAKU_RASTER_POSITION float2 uv : TEXCOORD0) : SV_Target0 {
     float3 hdr = scene.Sample(scene_samp, uv).rgb + bloom.Sample(bloom_samp, uv).rgb * bloom_intensity;
     float3 x = max(hdr * exposure, 0.0);
     // Preserve the original off/filmic values in the packed uniform.

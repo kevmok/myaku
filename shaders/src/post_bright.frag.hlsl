@@ -1,3 +1,4 @@
+#include "raster_input.hlsli"
 Texture2D<float4> scene : register(t0, space2);
 SamplerState scene_samp : register(s0, space2);
 cbuffer PostBrightUniform : register(b0, space3) {
@@ -12,7 +13,7 @@ float4 karis(float2 uv) {
     return float4(c * w, w);
 }
 
-float4 fs_main(float2 uv : TEXCOORD0) : SV_Target0 {
+float4 fs_main(MYAKU_RASTER_POSITION float2 uv : TEXCOORD0) : SV_Target0 {
     // Thresholdless path. The normalized 13-tap kernel has unit DC gain.
     if (threshold < 0) {
         float4 total = 0;

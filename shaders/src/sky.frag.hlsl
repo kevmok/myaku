@@ -1,3 +1,4 @@
+#include "raster_input.hlsli"
 #include "camera_depth.hlsli"
 Texture2D<float4> sky_view : register(t0, space2);
 SamplerState sky_sampler : register(s0, space2);
@@ -31,7 +32,7 @@ float sky_fbm2(float2 p) {
     return v;
 }
 
-float4 fs_main(float2 uv : TEXCOORD0) : SV_Target0 {
+float4 fs_main(MYAKU_RASTER_POSITION float2 uv : TEXCOORD0) : SV_Target0 {
     float3 ray = sky_direction(uv, inv_view_proj, (flags.x & 64u) != 0u);
     if ((flags.x & 1u) == 0u) return float4(horizon_color.rgb, 1.0);
     float2 horiz = ray.xz, sun_h = sun_dir_and_intensity.xz;

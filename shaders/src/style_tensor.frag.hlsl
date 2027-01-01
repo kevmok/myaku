@@ -1,3 +1,4 @@
+#include "raster_input.hlsli"
 // RGB Sobel structure tensor. Keep the signed cross term in a floating-point target.
 #include "style_color.hlsli"
 Texture2D<float4> source_tex : register(t0, space2);
@@ -8,7 +9,7 @@ float3 read_rgb(float2 uv) {
     return to_paper(source_tex.SampleLevel(linear_clamp,uv,0).rgb,step_size.z);
 }
 
-float4 fs_main(float2 uv : TEXCOORD0) : SV_Target0 {
+float4 fs_main(MYAKU_RASTER_POSITION float2 uv : TEXCOORD0) : SV_Target0 {
     float2 x = float2(step_size.x,0), y = float2(0,step_size.y);
     float3 a = read_rgb(uv-x-y), b = read_rgb(uv-y), c = read_rgb(uv+x-y);
     float3 d = read_rgb(uv-x), f = read_rgb(uv+x);

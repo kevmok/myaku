@@ -1,3 +1,4 @@
+#include "raster_input.hlsli"
 #include "pbr_material.hlsli"
 
 Texture2D<float4> albedo_tex : register(t0, space2);
@@ -18,7 +19,7 @@ float4 retro_base(float2 uv) {
 
 #ifdef RETRO_DEPTH
 #include "coverage.hlsli"
-void fs_main(noperspective float2 uv : TEXCOORD0, float4 pos : SV_Position) {
+void fs_main(MYAKU_RASTER_INPUTS(noperspective float2 uv : TEXCOORD0, float4 pos : SV_Position)) {
     float alpha = retro_base(transformed_uv(uv)).a;
     clip_coverage(pos.xy, alpha, base_color_factor.a, alpha_mode == 1 ? alpha_cutoff : 0.0, uv_rot.zw);
 }

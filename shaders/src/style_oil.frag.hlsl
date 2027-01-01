@@ -1,3 +1,4 @@
+#include "raster_input.hlsli"
 // Anisotropic Kuwahara with eight overlapping polynomial sectors (Kyprianidis et al.).
 #include "style_color.hlsli"
 Texture2D<float4> source_tex : register(t0, space2);
@@ -12,7 +13,7 @@ float4 sectors(float2 p) {
     return v * v;
 }
 
-float4 fs_main(float2 uv : TEXCOORD0) : SV_Target0 {
+float4 fs_main(MYAKU_RASTER_POSITION float2 uv : TEXCOORD0) : SV_Target0 {
     float3 j = tensor_tex.SampleLevel(tensor_sampler,uv,0).xyz;
     float trace = j.x + j.z;
     if (trace < 1e-6) return float4(source_tex.SampleLevel(color_sampler,uv,0).rgb,1);

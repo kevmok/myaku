@@ -47,9 +47,13 @@ function Invoke-Compile($Row, $Source, $Blob) {
     if ($LASTEXITCODE) { throw "dxv rejected $Blob $log" }
 }
 
-function Get-ReflectedBindings($Blob) {
+function Get-ShaderReflection($Blob) {
     $dump = & $dxc -dumpbin $Blob
     if ($LASTEXITCODE) { throw "DXC reflection failed for $Blob" }
+    $dump
+}
+
+function Get-ReflectedBindings($Blob, $Dump) {
     $start = [array]::IndexOf($dump, '; Resource Bindings:')
     if ($start -lt 0 -or $dump[$start+2] -notmatch 'HLSL Bind\s+Count') {
         throw "Missing resource table in $Blob"
@@ -85,7 +89,28 @@ function Assert-Bindings($Row, [string[]]$Actual) {
     }
 }
 
-function Test-NegativeControls($Row, $Stage) {
+function Assert-RasterLinkage($Row, $Dump) {
+    if ($Row.stage -eq 'vertex') { return }
+    # The vertex shaders put SV_Position in register 0. A pixel shader with
+    # varyings that omits that input shifts their registers and fails at link.
+    $start = [array]::IndexOf($Dump, '; Input signature:')
+    if ($start -lt 0 -or $Dump[$start+2] -notmatch 'Name\s+Index\s+Mask\s+Register') {
+        throw "Missing input signature for $($Row.id)"
+    }
+    $position = $varyings = $false
+    for ($i = $start+4; $i -lt $Dump.Count; $i++) {
+        if ($Dump[$i] -match '^;\s*$') {
+            if ($varyings -and !$position) { throw "D3D12 register mismatch for $($Row.id), SV_Position must come first" }
+            return
+        }
+        $fields = $Dump[$i].Trim(';',' ') -split '\s+'
+        if ($fields[0] -eq 'SV_Position') { $position = $fields[3] -eq '0' }
+        elseif ($fields[0] -notlike 'SV_*' -and $fields[0] -ne 'no') { $varyings = $true }
+    }
+    throw "Truncated input signature for $($Row.id)"
+}
+
+function Test-NegativeControls($Row, $Pixel, $Stage) {
     $bytes = [IO.File]::ReadAllBytes("$Stage\debug_draw.vert.dxil")
     # Find the LLVM bitcode signature inside the DXIL part, past reflection.
     $offset = 0
@@ -105,7 +130,7 @@ function Test-NegativeControls($Row, $Stage) {
     $text = [IO.File]::ReadAllText((Join-Path $root $Row.source))
     [IO.File]::WriteAllText("$Stage\shift.hlsl",$text.Replace('register(t0, space0)','register(t1, space0)'))
     Invoke-Compile $Row "$Stage\shift.hlsl" "$Stage\shift.dxil"
-    $actual = @(Get-ReflectedBindings "$Stage\shift.dxil")
+    $actual = @(Get-ReflectedBindings "$Stage\shift.dxil" @(Get-ShaderReflection "$Stage\shift.dxil"))
     if ($actual -cnotcontains 'storage t1,space0') { throw 'Control did not shift storage' }
     try {
         Assert-Bindings $Row $actual
@@ -113,7 +138,16 @@ function Test-NegativeControls($Row, $Stage) {
     } catch {
         if ($_.Exception.Message -notlike 'SDL binding mismatch*') { throw }
     }
-    '[Causal] 2/2 rejected (one corrupt bitcode byte, storage t0 -> t1)'
+    $source = [IO.File]::ReadAllText((Join-Path $root $Pixel.source))
+    [IO.File]::WriteAllText("$Stage\varying.hlsl",$source.Replace('MYAKU_RASTER_POSITION ', ''))
+    Invoke-Compile $Pixel "$Stage\varying.hlsl" "$Stage\varying.dxil"
+    try {
+        Assert-RasterLinkage $Pixel @(Get-ShaderReflection "$Stage\varying.dxil")
+        throw 'Shifted pixel inputs accepted'
+    } catch {
+        if ($_.Exception.Message -notlike 'D3D12 register mismatch*') { throw }
+    }
+    '[Causal] 3/3 rejected (one corrupt bitcode byte, storage t0 -> t1, omitted SV_Position)'
 }
 
 # Reuse the two inventories emitted by cook_shaders.sh. Keep logical IDs,
@@ -145,7 +179,9 @@ try {
             }
             $blob = "$stageDir\$stem.dxil"
             Invoke-Compile $row "$src\$stem.hlsl" $blob
-            Assert-Bindings $row @(Get-ReflectedBindings $blob)
+            $reflection = @(Get-ShaderReflection $blob)
+            Assert-Bindings $row @(Get-ReflectedBindings $blob $reflection)
+            Assert-RasterLinkage $row $reflection
             $row.format = 'dxil'
             $row.cooked = "shaders/cooked/$stem.dxil"
             $row.sha256 = (Get-FileHash -LiteralPath $blob -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -161,7 +197,7 @@ try {
     if ($vertex -ne 45 -or $storage -ne 25 -or $pbr.num_samplers -ne 10 -or $pbr.num_uniform_buffers -ne 3) {
         throw 'Unexpected vertex, storage or PBR inventory'
     }
-    if ($SelfTest) { Test-NegativeControls $seen['debug_draw.vertex'] $stageDir }
+    if ($SelfTest) { Test-NegativeControls $seen['debug_draw.vertex'] $seen['sky.fragment'] $stageDir }
     foreach ($file in $outputs) {
         Move-Item -LiteralPath "$stageDir\$file" -Destination "$OutDir\$file" -Force
     }

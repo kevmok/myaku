@@ -1,3 +1,4 @@
+#include "raster_input.hlsli"
 // Hillaire-style sky-view table. Kilometres, observer near sea level.
 // Fold azimuth around the sun. Quadratic elevation concentrates rows near the horizon.
 cbuffer Atmosphere : register(b0, space3) {
@@ -26,7 +27,7 @@ float3 transmission(float3 p, float3 l) {
     }
     return exp(-optical);
 }
-float4 fs_main(float2 uv : TEXCOORD0) : SV_Target0 {
+float4 fs_main(MYAKU_RASTER_POSITION float2 uv : TEXCOORD0) : SV_Target0 {
     float az = uv.x * 3.14159265, el = uv.y*uv.y*1.57079633;
     float3 view = float3(cos(el)*cos(az),sin(el),cos(el)*sin(az));
     float3 l = float3(sqrt(saturate(1-sun.x*sun.x)),sun.x,0);

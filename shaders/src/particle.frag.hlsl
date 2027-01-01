@@ -1,4 +1,5 @@
-float4 fs_main(float2 local : TEXCOORD0, float4 color : TEXCOORD1,
+#include "raster_input.hlsli"
+float4 fs_main(MYAKU_RASTER_POSITION float2 local : TEXCOORD0, float4 color : TEXCOORD1,
                float2 emissive_shape : TEXCOORD2) : SV_Target0 {
     float r = length(local);
     float aa = max(fwidth(r), 0.01);

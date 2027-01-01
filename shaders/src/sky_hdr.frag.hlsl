@@ -1,3 +1,4 @@
+#include "raster_input.hlsli"
 #include "camera_depth.hlsli"
 Texture2D<float4> hdr_sky_tex : register(t0, space2);
 SamplerState hdr_sky_samp : register(s0, space2);
@@ -11,7 +12,7 @@ cbuffer SkyHdrFragUniform : register(b0, space3) {
 
 #include "weather_light.hlsli"
 
-float4 fs_main(float2 uv : TEXCOORD0) : SV_Target0 {
+float4 fs_main(MYAKU_RASTER_POSITION float2 uv : TEXCOORD0) : SV_Target0 {
     float3 ray = sky_direction(uv, inv_view_proj, rotation.z > 0.5);
     float3 r = float3(ray.x * rotation.x - ray.z * rotation.y, ray.y, ray.x * rotation.y + ray.z * rotation.x);
     float2 at = float2(frac(0.5 + atan2(r.z, r.x) / 6.28318531), acos(clamp(r.y, -1.0, 1.0)) / 3.14159265);

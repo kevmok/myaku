@@ -1,3 +1,4 @@
+#include "raster_input.hlsli"
 #include "display.hlsli"
 
 // Reconstruct the visible surface from the renderer's opaque depth. This also covers
@@ -41,7 +42,7 @@ float3 same_surface(float2 uv, float2 step_uv, float depth, float3 p) {
                                           : unproject(uv + step_uv, b) - p;
 }
 
-float4 fs_main(float2 uv : TEXCOORD0) : SV_Target0 {
+float4 fs_main(MYAKU_RASTER_POSITION float2 uv : TEXCOORD0) : SV_Target0 {
     float depth = depth_tex.SampleLevel(nearest_depth, uv, 0);
     float3 p = unproject(uv, depth);
     // Drawable Y increases downwards. Take all derivatives before rejecting sky.

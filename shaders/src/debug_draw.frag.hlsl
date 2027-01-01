@@ -1,4 +1,5 @@
-float4 fs_main(noperspective float2 pixel : TEXCOORD0, float2 size : TEXCOORD1,
+#include "raster_input.hlsli"
+float4 fs_main(MYAKU_RASTER_POSITION noperspective float2 pixel : TEXCOORD0, float2 size : TEXCOORD1,
                float4 color : TEXCOORD2) : SV_Target0 {
     float2 nearest = float2(clamp(pixel.x, 0, size.x), 0);
     float distance_to_edge = length(pixel - nearest) - size.y;

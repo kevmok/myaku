@@ -1,6 +1,7 @@
+#include "raster_input.hlsli"
 // Procedural silhouettes for sparkles (0), petals (1) and leaves (2).
 // Outputs premultiplied HDR color; blend state selects additive vs premultiplied.
-float4 fs_main(float2 local : TEXCOORD0, float4 color : TEXCOORD1,
+float4 fs_main(MYAKU_RASTER_POSITION float2 local : TEXCOORD0, float4 color : TEXCOORD1,
                float4 params : TEXCOORD2) : SV_Target0 {
     float emissive = params.x;
     float kind = params.y;

@@ -1,3 +1,4 @@
+#include "raster_input.hlsli"
 #include "camera_depth.hlsli"
 #include "style_color.hlsli"
 Texture2D<float4> image : register(t0, space2);
@@ -118,7 +119,7 @@ float3 reconstruct(float2 uv, float3 rgb) {
     if (options.z < 0.5) return lerp(rgb,next,w);
     return display_rgb(lerp(from_paper(rgb,0.0),from_paper(next,0.0),w),1.0);
 }
-float4 fs_main(float2 uv : TEXCOORD0) : SV_Target0 {
+float4 fs_main(MYAKU_RASTER_POSITION float2 uv : TEXCOORD0) : SV_Target0 {
     float3 rgb = sample_rgb(uv);
     if (options.x > 0) rgb = reconstruct(uv,rgb);
     if (options.y > 0) rgb *= 1-0.85*sobel(uv);

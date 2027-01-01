@@ -1,3 +1,4 @@
+#include "raster_input.hlsli"
 #include "style_ids.hlsli"
 #include "style_color.hlsli"
 
@@ -66,7 +67,7 @@ float3 etched(float2 p, float luma, float contour) {
     return lerp(paper,float3(0.097,0.090,0.109),saturate(ink));
 }
 
-float4 fs_main(float2 uv : TEXCOORD0, float4 pos : SV_Position) : SV_Target0 {
+float4 fs_main(MYAKU_RASTER_INPUTS(float2 uv : TEXCOORD0, float4 pos : SV_Position)) : SV_Target0 {
     int mode = int(look.x);
     float3 c = sample_scene(uv);
     float luma = value_of(c);
