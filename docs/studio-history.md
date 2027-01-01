@@ -1,6 +1,6 @@
 # Studio history, trajectory preview and CPU timings
 
-Build from the repository root with Blood 0.0.28 and the pinned SDL library.
+Build from the repository root with Blood 0.0.30 and the pinned SDL library.
 
 ```sh
 mkdir -p .myaku/bin

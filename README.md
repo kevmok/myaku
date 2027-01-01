@@ -33,6 +33,8 @@
 
 The [v0.3.7](docs/releases/v0.3.7.md) and [v0.3.8](docs/releases/v0.3.8.md) candidates add external project playback, motion and audio workbenches, secondary motion and opt-in authoring tools. For Studio on Linux or Windows, use the [v0.3.9](docs/releases/v0.3.9.md) candidate with the [desktop startup fixes](docs/proofs/v039-verification.md#desktop-startup).
 
+The [v0.3.10 source candidate](docs/releases/v0.3.10.md) uses Blood `0.0.30`. Re-record 2D and 3D sandbox sessions and rebuild multiplayer peers together.
+
 - Play the [hybrid duel](docs/hybrid-handoff.md) with `myaku hybrid --calm`. Step into range, catch the shield with one blade and strike with the other.
 - [Record a CPU trace](docs/studio-history.md#export-a-chrome-or-perfetto-trace) for Perfetto with `myaku studio scenes/sandbox3d.json --trace-out cpu.json`.
 - [Reproduce a dodge and a protected revision](docs/creator-trial.md) in an external game and check both versions offline.
@@ -309,9 +311,9 @@ Prebuilt macOS arm64 users do **not** need Blood unless they want to compile cus
 
 ### Prerequisites
 
-- [**Blood `0.0.28`**](https://github.com/anomalyco/blood/releases) (`blood --version`)
+- [**Blood `0.0.30`**](https://github.com/anomalyco/blood/releases/tag/v0.0.30) (`blood --version`)
 - **SDL 3.4.22** from the verified release archive below (`python3` is required by `tools/sdl3_pin.sh`; Linux builds also need `cmake`, `ninja-build`, `pkg-config`, `binutils` (`readelf`), and X11/Wayland/audio/Vulkan development headers: `libasound2-dev libdbus-1-dev libudev-dev libx11-dev libxext-dev libxrandr-dev libxi-dev libxfixes-dev libxcursor-dev libxss-dev libxtst-dev libwayland-dev libxkbcommon-dev libvulkan-dev`)
-- **Clang 16+** (Xcode Command Line Tools on macOS)
+- **Clang** on non-Windows ARM64 requires Apple Clang 17+ or upstream Clang 18+. Other targets require Clang 16+.
 
 On macOS, checkout binaries load the verified library from the cache. Set `MYAKU_SDL3_CACHE` to an external directory before setup to override its location. Play and packaging scripts never silently download SDL3—run `tools/sdl3_pin.sh --fetch` once to populate and verify the cache, then `eval "$(tools/sdl3_pin.sh --env)"` per shell. The packaging scripts copy the library beside each executable and remove the cache path from its load commands. Use `--backend-version` on the CLI, Studio, or a player to check the loaded version.
 
@@ -374,7 +376,7 @@ tools/export_web3d.sh --scene scenes/sandbox3d.json --out /tmp/box3d   # one Sce
 - **Production scale.** Myaku targets indie 2D and 3D games. AAA open-world streaming and console certification are outside the current scope.
 - **API stability.** Pre-1.0 Blood APIs can change between releases. Check the release notes before upgrading a custom game.
 - **Native platforms.** The `v0.3.5` prebuilt release bundle targets macOS on Apple Silicon with Metal, alongside Linux Vulkan SPIR-V dev packaging (`tools/linux/`) and Windows x64 D3D12/DXIL runtime & tooling (`tools/windows/`). The browser demos use WebAssembly. Signed universal macOS, Linux, Steam Deck and Windows public distribution is planned for `v0.3.6`.
-- **Toolchain.** Blood is a young language. Compiling custom engine or gameplay code requires Blood `0.0.28`. The prebuilt tools can run declarative scenes and sandboxed Lua without the compiler.
+- **Toolchain.** Blood is a young language. Compiling custom engine or gameplay code requires Blood `0.0.30`. The prebuilt tools can run declarative scenes and sandboxed Lua without the compiler.
 
 ---
 

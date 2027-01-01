@@ -1,6 +1,6 @@
 # Studio viewport tools
 
-From the repository root, build Studio with Blood 0.0.25 and open the 3D sandbox.
+From the repository root, build Studio with Blood 0.0.30 and open the 3D sandbox.
 
 ```sh
 mkdir -p .myaku/bin

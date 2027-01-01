@@ -2,7 +2,7 @@
 
 ## Build a portable ZIP
 
-From the checkout root use x64 PowerShell 7.4+, Blood 0.0.28 with its locked
+From the checkout root use x64 PowerShell 7.4+, Blood 0.0.30 with its locked
 packages cached, an MSVC-compatible Clang/LLD and the Windows SDK. Put
 matching `dxc.exe`, `dxv.exe` and `dxil.dll` on PATH or pass `-DxilDir` with
 the output of `cook_dxil.ps1` to reuse a verified cook. Use an

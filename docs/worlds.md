@@ -10,7 +10,7 @@ lab=../bin/myaku
 "$lab" worlds crossing --style anime-cel
 ```
 
-To work from source, build the lab once from the repository root on a Mac with [Blood 0.0.25 and SDL3](../README.md#prerequisites).
+To work from source, build the lab once from the repository root on a Mac with [Blood 0.0.30 and SDL3](../README.md#prerequisites).
 
 ```sh
 mkdir -p .myaku/bin

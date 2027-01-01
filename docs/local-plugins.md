@@ -50,7 +50,7 @@ existing manifests. The command leaves the lock and running sessions alone.
 
 ## Try it in Studio
 
-Run these commands in the project root. With Blood 0.0.25 and SDL3 installed,
+Run these commands in the project root. With Blood 0.0.30 and SDL3 installed,
 build the executables in the same directory so `myaku studio` can find its sibling.
 
 ```sh

@@ -4,7 +4,7 @@ Heelguard is the executable **Integrate** brief from the [trial protocol](studio
 
 ## Run on an Apple silicon Mac
 
-Use a logged-in graphical session with audio, Metal, macOS `sandbox-exec`, the pinned Blood 0.0.28 compiler and its cached packages. Run at the checkout root. Point `app` at a separate installed copy outside the checkout. Each invocation needs a new evidence directory with an existing parent.
+Use a logged-in graphical session with audio, Metal, macOS `sandbox-exec`, the pinned Blood 0.0.30 compiler and its cached packages. Run at the checkout root. Point `app` at a separate installed copy outside the checkout. Each invocation needs a new evidence directory with an existing parent.
 
 ```sh
 eval "$(tools/sdl3_pin.sh --env)"

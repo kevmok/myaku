@@ -1,6 +1,6 @@
 # Creator fragments, ABI 1
 
-Run from the checkout with Blood 0.0.28, glslang, spirv-val and spirv-cross on PATH.
+Run from the checkout with Blood 0.0.30, glslang, spirv-val and spirv-cross on PATH.
 
 ```sh
 unset BLOOD_TOOLCHAIN_ACTIVE && eval "$(tools/sdl3_pin.sh --env)"

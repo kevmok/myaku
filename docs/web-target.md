@@ -1,6 +1,6 @@
 # Web exports in Myaku
 
-Use the installed Myaku CLI with Blood 0.0.28 and `wasm-ld` on `PATH`. The project can live anywhere. Choose a fresh output name in an existing directory.
+Use the installed Myaku CLI with Blood 0.0.30 and `wasm-ld` on `PATH`. The project can live anywhere. Choose a fresh output name in an existing directory.
 
 ```sh
 myaku export web ./game --out ./site --fetch --verify --json

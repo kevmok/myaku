@@ -1,6 +1,6 @@
 # Shipping isolation audit
 
-Run the compiled tool from the engine checkout. Blood 0.0.28 must be on PATH. Build with `blood build --frozen --release tools/shipping_audit -o "$audit"`.
+Run the compiled tool from the engine checkout. Blood 0.0.30 must be on PATH. Build with `blood build --frozen --release tools/shipping_audit -o "$audit"`.
 
 ```sh
 "$audit" --baseline-report

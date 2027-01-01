@@ -1,6 +1,6 @@
 # Myaku (脈) Developer Cheatsheet — v0.3.4
 
-> **100% Pure Blood (`0.0.28`) · SDL3 GPU (Metal on Apple Silicon) · MIT License · 0% Royalties · Zero Telemetry**
+> **100% Pure Blood (`0.0.30`) · SDL3 GPU (Metal on Apple Silicon) · MIT License · 0% Royalties · Zero Telemetry**
 > Seven playable starters · 11 showcase scenes · 13 interactive lab worlds · 116 built-in Code Mode operations · bit-exact rollback (`post_hash == pre_hash`) · isolated `myaku-player`
 
 ---
@@ -19,7 +19,7 @@ myaku mcp --print-client-config vscode --allow-writes
 ```
 
 - **Claude Desktop (zero terminal):** Download `myaku-v0.3.4-macos-arm64.mcpb` → drag into **Settings → Extensions** → accept `~/MyakuGames`.
-- **From source (custom `.blood` gameplay / Linux / contributors):** Use Blood `0.0.28` on `v0.3.4` (`0.0.25` on `v0.3.3`), SDL3 `3.4.22`, and Clang 16+. The [source build](../README.md#build-test--verify) runs native and VM-only tests separately.
+- **From source** use Blood `0.0.30` with SDL3 `3.4.22` and the [required Clang version](../README.md#prerequisites). See the [v0.3.10 migration notes](releases/v0.3.10.md) before opening older recordings.
 
 ### Upgrading existing `v0.3.3` projects to `v0.3.4`
 
@@ -85,6 +85,7 @@ For either upgrade path, review local plugins and refresh `myaku.lock` with `mya
 ### Project contracts in `v0.3.4`
 
 - **Canonical v2 Tick Input Tapes & Action-Map Identity:**
+  - **Sandbox recordings** use schema 2 and carry `numerics_rev` for the active physics dimension. Re-record older sessions. Scripted project inputs use the separate format below.
   - **Wire format (`ProjectTickInputTape`, `schema_version: 2`):** Carries `seed`, `action_map_version` (`1`), fixed-width 16-char lowercase hex `action_map_hash` (must match the project's `actions.json` or `ActionMap.defaults().identity()` when `actions.json` is absent; `"0000000000000000"` is accepted only in explicitly unbound library calls with `expected_map = .None`), `total_ticks`, and `runs` of `{ ticks, input }` with continuous `tick`, strictly increasing `sequence`, per-seat continuous `prev_action_bits`, 32-slot `action_bits`/`action_tap_bits`, `pointer_*`, `wheel_*`, `look_*`, `trigger_*`, `ui_consumed_pointer`, and resolved `aim` (`"none"`, `"world2d"`, or `"ray3d"`).
     ```json
     {
@@ -238,7 +239,7 @@ return { segments = digest.segments, missing = vis.missing_expected, uri = shot.
 
 ## 4. Pure-Blood Core Modules (`pkg/`)
 
-All gameplay and engine modules are 100% pure Blood (`0.0.25`), using `@derive(std.SoA)` pools, explicit schedules, `needs`/`provide` boundaries, and `@budget(max_heap_allocs: 0)` on warmed hot kernels.
+All gameplay and engine modules are 100% pure Blood (`0.0.30`), using `@derive(std.SoA)` pools, explicit schedules, `needs`/`provide` boundaries, and `@budget(max_heap_allocs: 0)` on warmed hot kernels.
 
 | Module | Purpose & Key Primitives |
 |---|---|
@@ -281,4 +282,4 @@ Myaku is **pre-1.0** and intentionally narrow. It is probably **not** the right 
 - **AAA photoreal open-world streaming or console certification:** Out of scope. Myaku targets crisp, deterministic indie 2D/3D worlds.
 - **Guaranteed API stability across minor versions:** Pre-1.0 APIs will break as we learn from real games; every release includes migration notes.
 - **Prebuilt Windows / Linux binaries on day one:** `v0.3.4` prebuilt bundles are macOS Apple Silicon (Metal) only. Non-Mac users can run the zero-import WebAssembly demos in the browser immediately; Vulkan (SPIR-V) and D3D12 (DXIL) cross-platform binaries are next on the roadmap (`v0.3.5`–`v0.3.6`).
-- **A bet that hides the language:** The engine is 100% pure Blood (`0.0.25`), which is a young language. You do **not** need Blood to build games with the Lua 5.1 sandbox or declarative JSON scenes, and the entire repo is MIT-licensed.
+- **A bet that hides the language:** The engine is 100% pure Blood (`0.0.30`), which is a young language. You do **not** need Blood to build games with the Lua 5.1 sandbox or declarative JSON scenes, and the entire repo is MIT-licensed.

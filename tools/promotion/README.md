@@ -9,7 +9,7 @@ Protect the default branch. Configure the GitHub `release` environment to
 require reviewers and allow deployments only from that branch. Keep the
 previous verified release and a pre-upgrade save backup.
 
-The builders use Blood 0.0.28 and SDL 3.4.22. Provision these before dispatch.
+The builders use Blood 0.0.30 and SDL 3.4.22. Provision these before dispatch.
 
 - **macOS** needs Apple Silicon with Rosetta and Metal. Set `MACOS_CERT_P12`
   and `APPLE_NOTARY_KEY` as base64, plus `MACOS_CERT_PASSWORD`,

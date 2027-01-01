@@ -2,7 +2,7 @@
 
 ## Prepare the builder
 
-Use a glibc x86_64 host with Blood 0.0.28 and its matching standard library.
+Use a glibc x86_64 host with Blood 0.0.30 and its matching standard library.
 Put the unpacked toolchain directory on PATH. Install the Linux build
 dependencies from [CI](../../.github/workflows/ci.yml), plus Bash, Git,
 Python 3, GNU coreutils, binutils, curl and `file`. For headless creator

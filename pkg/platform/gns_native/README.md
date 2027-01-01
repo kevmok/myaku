@@ -6,7 +6,7 @@ The feature gate is workspace membership plus an explicit dependency on
 fails with `.InvalidProfile` without acquiring a socket. Only an explicit
 `open_with_udp_fallback` call enables best-effort loopback UDP.
 
-## Check the provider with Blood 0.0.28
+## Check the provider with Blood 0.0.30
 
 Blood requires both ends of a local path dependency to belong to the same
 workspace. From the checkout root, create a temporary opt-in workspace.

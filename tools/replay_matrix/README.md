@@ -1,6 +1,6 @@
 # Cross-OS replay receipts
 
-Run from the Myaku checkout root with Blood 0.0.28 and the locked package cache available.
+Run from the Myaku checkout root with Blood 0.0.30 and the locked package cache available.
 
 ```sh
 blood run --frozen tools/replay_matrix -- --include-external --out native.json

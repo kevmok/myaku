@@ -4,7 +4,7 @@ Myaku v0.3.1 adds reusable Blood packages, an interactive platformer and reprodu
 
 ## Play the shrine
 
-From the repository root on macOS, use Blood 0.0.25 with SDL3. The examples and the voice fixture load from this checkout. Movie recording also needs FFmpeg and FFprobe.
+From the repository root on macOS, use Blood 0.0.30 with SDL3. The examples and the voice fixture load from this checkout. Movie recording also needs FFmpeg and FFprobe.
 
 ```sh
 mkdir -p .myaku/bin .myaku/review

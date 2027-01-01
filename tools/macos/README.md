@@ -1,7 +1,7 @@
 # Universal macOS distribution
 
 Run these commands from the checkout on an Apple Silicon Mac with Rosetta 2,
-Apple developer tools, Python 3 and Blood 0.0.28. Use a fresh directory for
+Apple Clang 17+ or upstream Clang 18+, Python 3 and Blood 0.0.30. Use a fresh directory for
 each build. Without `--out`, all five scripts use `dist/universal`.
 
 ```bash
