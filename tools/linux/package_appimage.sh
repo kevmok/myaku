@@ -142,6 +142,21 @@ manifest.write_text(json.dumps(m, indent=2) + "\n")
 PY
 "$work/build_sdk" --verify "$share/sdk"
 (cd "$view" && "$work/shipping_audit" --sdk "$share/sdk")
+# Studio-only overlays live alongside the SDK. Keep them out of the player pack.
+mkdir "$share/studio"
+cp shaders/cooked/studio_spirv_manifest.json "$share/studio/"
+python3 - "$share/studio" <<'PY'
+import hashlib, json, pathlib, shutil, sys
+dest = pathlib.Path(sys.argv[1])
+stages = json.loads((dest / "studio_spirv_manifest.json").read_bytes())["shaders"]
+for stage in stages:
+    src = pathlib.Path(stage["cooked"])
+    if src.parent != pathlib.Path("shaders/cooked") or src.suffix != ".spv" or stage["group"] != "StudioDev":
+        sys.exit("unexpected Studio stage")
+    if hashlib.sha256(src.read_bytes()).hexdigest() != stage["sha256"]:
+        sys.exit(f"stale Studio shader {src}")
+    shutil.copyfile(src, dest / src.name)
+PY
 tools/package_dist.sh --stage-web "$share"
 cp LICENSE THIRD_PARTY_NOTICES.md "$share/notices/"
 cp assets/fonts/{JetBrainsMono-Regular.ttf,OFL.txt} "$share/starter/assets/fonts/"

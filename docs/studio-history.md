@@ -9,6 +9,12 @@ blood build --release apps/studio -o .myaku/bin/myaku-studio
 .myaku/bin/myaku-studio --scene scenes/sandbox3d.json
 ```
 
+### Windows and Linux
+
+The installed Windows Studio reads the DXIL main and overlay indexes from `sdk/shaders/cooked` next to the installation's `bin` directory. The Linux AppImage reads the SPIR-V main index from its SDK and the four overlay stages from `usr/share/myaku/studio`. Keep each installation together when moving it. A project's working directory is never used for these shader lookups.
+
+For a standalone development build, place the cooked files under `shaders/cooked` beside the executable. On Windows, use [cook_dxil.ps1](../tools/windows/README.md#dxil) with that output directory. On Linux, use the checked-in SPIR-V manifests and stages. Studio checks the stage IDs, layouts, formats and bytes before linking the pipelines. macOS uses its embedded Metal stages.
+
 ## A short tour
 
 Use a 1280 × 720 window for the full controls. This tour uses the 3D physics sandbox.
