@@ -21,6 +21,10 @@ actual_backend="$(cd "$scratch" && ./myaku-player-symbols --backend-version)"
 }
 
 strings "$player" > "$scratch/strings"
+if grep -E 'ProfRing|myaku\.cpu|myaku\.frame|--trace-out|myaku_verify_myaku_verify\.|verify_verify\.' "$scratch/strings"; then
+  echo "isolation: Studio CPU trace or invariant test code leaked into myaku-player" >&2
+  exit 1
+fi
 if grep -E 'ObjectIdFragUniform|ObjectId3DFragUniform|capture_scene_rgba|capture_object_id_rgba|capture_frame_rgba|capture_visibility_|capture_vfx_overdraw|read_object_ids|run_object_id_readback|init_with_diagnostics|record_picking_draws|record_object_id_draws|terrain_id_draws|cook_clip|register_cooked_|cook_impacts|attach_cooked_footsteps|bloodshot_export|TearHost|SandboxInspector|Showcase10|feature_clips_10|sizzle_audio|smoke_10|ArcaneLibrary|showcase/media' "$scratch/strings"; then
   echo "isolation: lab diagnostics strings leaked into myaku-player" >&2
   exit 1
@@ -72,7 +76,7 @@ grep -Eq '^ *player -> gameui -> ui\.authority$' "$scratch/why" || {
   exit 1
 }
 
-for dep in audio_cook author draw_diag inspector lab lab_app observe plugin project_build studio studio_app studio_bloodui studio_sdl_gameui ui ui.app codemode myaku_mcp mcp lua jsonrpc http baku compat_tool; do
+for dep in audio_cook author draw_diag inspector lab lab_app observe plugin project_build studio studio_app studio_bloodui studio_sdl_gameui ui ui.app codemode myaku_mcp mcp lua jsonrpc http baku compat_tool myaku_verify verify; do
   blood pkg why "$dep" > "$scratch/why" 2>&1 || true
   if grep -E '^ *player -> ' "$scratch/why" | grep -Fv -- '-[test]->'; then
     echo "isolation: apps/player unexpectedly depends on $dep" >&2
