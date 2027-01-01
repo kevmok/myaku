@@ -31,6 +31,21 @@ For each condition, a fresh directory received only `saved/` and `assets.allow`.
 
 The two timed failures and the successful run total 100.193 seconds. An earlier sampling-only run took 67.150 seconds and could not establish full-frame coverage. These timings exclude fixture development, a compiler refusal while correcting error handling, compilation of the harness and manual investigation. The exercise covers one external project and a deterministic generator. It gives no productivity estimate or independent artist rating. The [larger pilot](../studio-authoring-research.md#trial-protocol) remains separate.
 
+### Unlabelled comparison
+
+Two AI reviewers rated the left and right takes before reading the project or learning which was generated. A was hand-keyed and B used the local curve generator. One reviewer sampled every fourth frame, inspected frames 16–51 consecutively and enlarged the heel at landing. The other inspected all 64 frames. Both used the stills too. Neither assessed real-time playback or heard audio.
+
+| Criterion | First reviewer | Second reviewer |
+| --- | --- | --- |
+| Intent | Tie. Both read as a forward dodge. | Tie. Both keep the sword raised and counterbalance with the other arm. |
+| Weight | Tie. Similar landing and little compression afterward. | Slightly B. The lean lasts about two frames longer. |
+| Stiffness | Tie. Similar held poses in the air. | Slightly B. The return to guard looks softer. |
+| Spacing | Tie. Similar travel and recovery. | Tie. The paths and landing match closely. |
+| Hand contacts | Tie. Both grips hold under the crossguard. | Tie. Neither loses the hilt. |
+| Camera readability | Tie. Sword and landing stay visible. | Tie. The blade stays in frame. |
+
+Both saw gravel at heel contact. The second reviewer also noted about 16 px of rear-foot slide on both takes. That estimate is a visual observation, separate from the measured blade and hand landmarks above. These ratings describe one pair of clips.
+
 ## Hybrid duel
 
 **Observed.** At `cc1411d6`, a development build of Studio ran from a relocated app layout with an empty working directory and Metal validation enabled. The [three 1920 × 1080 audits](v039-hybrid-metal.json) contain eight cuts. The GPU object-ID pass and painted cels differed by at most 2.06 px at the near blade tip and 2.30 px at the far tip. Both tips were measurable at every cut. Silhouette overlap was at least 82.58%. The [guide](../hybrid-handoff.md) describes the controls and an independent run on an M1 Max.
@@ -49,6 +64,10 @@ The two timed failures and the successful run total 100.193 seconds. An earlier 
 
 **Observed.** The [Linux full take](v039-hybrid-vulkan.json) at 1280 × 720 returned the same hash and contact ID on software Vulkan. The largest projected and rendered errors were 1.209 px and 2.305 px, respectively, and the lowest silhouette overlap was 82.6%. A separate run captured tick 309 and presented four frames under Xvfb.
 
+**Causal.** Releasing both loaded blades at once previously allowed a second strike to hit without a registered answer, leaving Vesper in the duel. The [overlap test](../../pkg/studio/hybrid_tests.blood) now exercises both hand orders with zero to four ticks between releases. Each run has one block, one answering contact and one exit. A separate [playback check](../../apps/lab/commands_hybrid_tests.blood) reaches tick 310 twice with a restart in between. Each pass dispatches 16 events and starts 20 voices. Scrubbing back over the contact produces no repeat.
+
+**Observed.** At `4fc0fa31`, the three default Metal audits matched the original eight measurements exactly. A [late return](v039-hybrid-late.json) with `--enter 11 --leave 600` cut back on tick 368 when the duel ended. The audit now requests each rendering pass directly at the same pose and camera. It rejects identical captures. At 1080p, 3.50% of pixels outside the expanded silhouettes changed at this return, versus 2.21% at the default return. Both blade tips stayed within 2.31 px. The hit hash and ID matched the default take.
+
 ## Installed web export
 
 **Structural.** The [web SDK inventory](../../tools/web_sdk.json) from [461cd259](https://github.com/kevmok/myaku/commit/461cd2597a9b43bd546ebaf2972797c06bcdace7) supplies 33 packages separately from the native SDK. The Mac development payload at `a74d279c` contained 368 Blood files and a `web_sdk/package.lock` for `abi`, `materials`, `math`, `motion` and `noise`. Its lockfile SHA-256 was `0e7b4838fb0f16136f333f040fff1ad448bd6ccd111de34bf6e99472541c566d`.
@@ -56,6 +75,8 @@ The two timed failures and the successful run total 100.193 seconds. An earlier 
 **Observed.** An external Arcade Aim project declared named dependencies on `world`, `phys2` and `phys3`. The WebAssembly session constructor stepped each physics world once and advanced a 3D particle system. It returned a nonzero handle with no host imports. The separate [Chrome check](../../web/test_export_web_chrome.mjs) reproduced all 240 ticks, including 144 after checkpoint restoration. It measured 1,824 depth-sensitive and 3,900 tint-sensitive WebGPU pixels.
 
 **Causal.** With an empty package cache and network access denied, the [exporter](../web-target.md) refused the build and requested `--fetch`. With that flag and network access, the same CLI fetched the pinned dependencies and produced a verified Web3D bundle. Removing the flag and denying network access again produced all 15 payload files and the manifest byte for byte. The bundle SHA-256 was `55d90d75e9350acbf214f085b8c8c84de0295641cbc21ac6daa1d34de60f4f10`. No project file changed.
+
+**Observed.** On Windows 11 at `65801afb`, PowerShell 5.1 and 7.7.1 staged the same 382 files, including the five-package lock above. The 14 web host tests passed. Two of 11 export tests initially failed because the available LLVM-MinGW compiler lacked the WebAssembly backend. All 11 passed with a WebAssembly-capable Clang 23.1.7 and `wasm-ld` on the test process's search path. The clean export environment omits `BLOOD_CC`. A second Mac without the required tools could verify dependency fetching but could not finish the build.
 
 ## Studio CPU capture
 
@@ -93,6 +114,8 @@ These are host intervals. The trace contains no GPU execution timestamps. Each r
 **Causal.** A [controlled test](../../apps/lab/studio_v037_tests.blood) opens a V2 factory with no presenter. Opening the project alone starts no build. Attaching a recording changes the offscreen image, toggling ghosts changes the path pixels, and closing the recording restores the initial image. The same custom data fails the ordinary scene loader. Both paths reject malformed JSON.
 
 ### Windows D3D12
+
+**Structural.** Both earlier Windows ZIPs contain 98 DXIL stages matching their recorded digests. In each archive, 18 fragment stages with user inputs lack `SV_Position` at register 0. This is a check of the actual packaged input signatures. The rendering reproduction below used a development build.
 
 **Causal.** On a GeForce RTX 3060 Ti, `d8656b47` reached pipeline creation and failed with `0x80070057`. A diagnostic build that also opened all ten style presets kept the executable fixed and changed only the cooked shaders. Reserving register 0 for `SV_Position` in 16 fragment stages restored the viewport. Moving the position input ahead of the UV in the last two stages made all ten presets link. The previous checks had accepted each shader in isolation.
 

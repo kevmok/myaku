@@ -97,6 +97,8 @@ on exit, even with the CPU panel closed or frozen. The trace uses the most recen
 180 completed frame records and the 16,384-event ring. In `otherData`,
 `recorded_frames` counts all finished frames, `evicted_frames` counts those
 outside the history, and `skipped_frames` counts unusable records within it.
+
+Give the trace its own file. Studio refuses paths that would replace a benchmark, screenshot, token file, review pin bundle or the bundle's `.handoff.json` companion.
 Incomplete or overwritten intervals are omitted. Timestamps start at the first
 exported frame. The Chrome JSON fields `ts` and `dur` are in microseconds.
 

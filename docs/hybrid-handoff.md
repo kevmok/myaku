@@ -54,11 +54,15 @@ myaku hybrid --sheets art
 
 **One answer lands at most once.** A swing that has met something is resolved. The contact's ID is its tick on the sequencer's 24 kHz grid and its order within the step. In the `hit` take it is always `123600.0`, which is tick 309.
 
+If both blades release on the same tick, the near blade leads. The other blade stays loaded until the shield catches the first swing or the swing misses. Only a blade that answers a block can ring the bell.
+
 **The drawings hold.** Each sheet is an `Anim2Doc` flipbook compiled to a `FlipSheet2D`. The body, each hand, the bell and the shield have separate clocks. Hit windows are markers on exposures. At an impact the fighter's drawings stop.
 
 **The rig follows the drawing.** Both cameras use the same centre and half height. The rig reaches for the sprite anchors through the long lens. It takes ten ticks to go from held poses to smooth motion after a cut back to 3D.
 
 **Scrubbing is silent.** A reel keeps the state of every tick and a compiled `sequencer.Timeline`. Playing forward sends each event once through a `CommitLog`. Scrubbing moves the playhead with `seek` without crossing event boundaries.
+
+Restarting clears the previous performance's voices, queued audio and occurrence history. The next performance can play the same events again.
 
 **2D and 3D stay apart.** The fight tests its blades against circles in the 2D plane. The 3D side has a skeleton and no solver. Neither uses `phys2` or `phys3`.
 
