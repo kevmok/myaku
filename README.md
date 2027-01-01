@@ -29,6 +29,14 @@
 
 ---
 
+## Studio release candidates
+
+The [v0.3.7](docs/releases/v0.3.7.md) and [v0.3.8](docs/releases/v0.3.8.md) candidates add external project playback, motion and audio workbenches, secondary motion and opt-in authoring tools. For Studio on Linux or Windows, use the [v0.3.9](docs/releases/v0.3.9.md) candidate with the [desktop startup fixes](docs/proofs/v039-verification.md#desktop-startup).
+
+- Play the [hybrid duel](docs/hybrid-handoff.md) with `myaku hybrid --calm`. Step into range, catch the shield with one blade and strike with the other.
+- [Record a CPU trace](docs/studio-history.md#export-a-chrome-or-perfetto-trace) for Perfetto with `myaku studio scenes/sandbox3d.json --trace-out cpu.json`.
+- [Reproduce a dodge and a protected revision](docs/creator-trial.md) in an external game and check both versions offline.
+
 ## What shipped in `v0.3.6`
 
 `v0.3.6` unifies **four complete milestones** into a single four-platform release on Blood `0.0.28` and pinned SDL `3.4.22`—keeping all seven `v0.3.3` starter kits bit-exact (`42/42` scenarios, `21/21` codecs), keeping the MCP contract frozen at **3 tools / 116 operations**, and keeping `myaku-player` strictly free of authoring/AI code:

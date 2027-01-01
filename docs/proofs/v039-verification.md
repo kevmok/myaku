@@ -31,6 +31,20 @@ For each condition, a fresh directory received only `saved/` and `assets.allow`.
 
 The two timed failures and the successful run total 100.193 seconds. An earlier sampling-only run took 67.150 seconds and could not establish full-frame coverage. These timings exclude fixture development, a compiler refusal while correcting error handling, compilation of the harness and manual investigation. The exercise covers one external project and a deterministic generator. It gives no productivity estimate or independent artist rating. The [larger pilot](../studio-authoring-research.md#trial-protocol) remains separate.
 
+## Hybrid duel
+
+**Observed.** At `cc1411d6`, a development build of Studio ran from a relocated app layout with an empty working directory and Metal validation enabled. The [three 1920 × 1080 audits](v039-hybrid-metal.json) contain eight cuts. The GPU object-ID pass and painted cels differed by at most 2.06 px at the near blade tip and 2.30 px at the far tip. Both tips were measurable at every cut. Silhouette overlap was at least 82.58%. The [guide](../hybrid-handoff.md) describes the controls and an independent run on an M1 Max.
+
+| Take | Cut ticks | Hits | Misses | Contact ID | Final fight hash |
+| --- | --- | ---: | ---: | --- | --- |
+| Hit | 181, 320 | 1 | 0 | `123600.0` | `2d533952f3a3026e` |
+| Miss | 181, 329 | 0 | 1 | None | `fe64bd6181ca786f` |
+| Full | 181, 329, 486, 625 | 1 | 1 | `245600.0` | `d2aa6c9f30a6e4b6` |
+
+**Structural.** The rig and sprite use shared landmarks. The largest projected error for the planted foot was 0.0017 px rounded up. The facing agreed at every cut and the scale ratio stayed within 0.000002 of one. These checks measure projection consistency. The separate pixel comparison tests the rendered tips.
+
+**Causal.** Replaying the hit with `--enter 11 --leave 18` moved the cuts to ticks 192 and 323. The final fight hash, 17 dispatched events and single hit ID stayed unchanged. The default hit take also produced the same result in a 520-frame window test, including time held after the last recorded tick. The [installed check](../../tools/ci/verify_hybrid.sh) repeats the cut change and checks a miss.
+
 ## Studio CPU capture
 
 **Observed.** Open the [compressed Chrome trace](v039-studio-trace.json.gz) directly in Perfetto. The source recorded in `8b86dd81` ran `scenes/sandbox3d.json` on Metal with validation enabled, immediate presentation, a 960×540 point window and a 1920×1080 drawable. Studio completed 60 warm-up and 126 measured frames with no presentation drops. The ring retained frames 6–185 and skipped none. Perfetto imported 2,160 slices, including 180 frames, with no nonzero error counters.

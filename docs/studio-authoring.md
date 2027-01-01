@@ -10,7 +10,7 @@ These tools answer five questions about a character's motion and its effects:
 | Does a foot slide or a joint snap, and when? | `myaku temporal --quality-audit` |
 | Can I take in regenerated effects and keep the timing I set by hand? | `myaku vfx reimport` |
 
-They ship in `myaku` and `myaku-studio` `v0.3.6`. None of them needs an AI model, a network or another tool.
+These five tools were introduced in `myaku` and `myaku-studio` v0.3.6. None of them needs an AI model, a network or another tool.
 
 Every command here exits 0 on success, 1 when a check fails or a change is refused, and 2 on bad arguments. Add `--json` for one machine-readable report on stdout.
 
@@ -183,20 +183,15 @@ The engine also leaves an empty lock file in `.myaku/project-commit/`. The comma
 | `Observed` | Measured from sampled motion, or read back from disk. | A planted foot slid 1.8 m. |
 | `Causal` | Shown by a controlled change: the same input with and without one difference. | Reserved for tests. These commands never print it. |
 
-## What this release does not include
+## Related Studio workflows
 
-`v0.3.6` covers Studio 01 to 05, the first five outcomes in the [implementation plan](studio-authoring-plan.md). The plan files them under `v0.4.21` to `v0.4.25`. Studio 06 to 16, which it files under `v0.4.26` to `v0.4.36`, are provisional and deferred. They include:
+The [roadmap](roadmap.md) assigns release numbers to the outcomes in the [authoring plan](studio-authoring-plan.md). Use the Studio numbers to match the earlier plan to the current tools.
 
-- connections to Baku, Ajian, Kimodo or any other external tool
-- the Audio Workbench
-- remote authoring jobs
-- gesture scheduling and a synchronized preview of sound, effects and camera
-- secondary motion authoring
-- the hybrid 2D and 3D animation handoff
+- [v0.3.7](releases/v0.3.7.md) adds gesture scheduling, synchronized previews, the Audio Workbench, review pins and the external-project runner (Studio 09–11 and 17–18).
+- [v0.3.8](releases/v0.3.8.md) adds opt-in tool connections, Baku and Ajian exchange, remote jobs, Kimodo candidates and secondary motion (Studio 06–08 and 12–14). Opening a project starts no external tools.
+- v0.3.9 covers the [hybrid animation handoff](hybrid-handoff.md) and [installed creator trial](creator-trial.md) (Studio 15–16). You can [export CPU timings](studio-history.md#export-a-chrome-or-perfetto-trace) from Studio while rehearsing a scene.
 
-Nothing here starts, installs or contacts such a tool. You can still use files that one made, as you would any other `.glb` or library.
-
-These features live in `myaku` and `myaku-studio`. A shipped `myaku-player` contains no AI model, no authoring code and none of these tools. The [shipping audit](../tools/shipping_audit) checks that. Coding agents keep the same 3 MCP tools and 116 operations. The commands on this page are for the command line and have no operation of their own.
+The [shipping audit](../tools/shipping_audit) checks that authoring services stay out of the game player. A packaged game can play accepted takes offline.
 
 ## Run the tests
 

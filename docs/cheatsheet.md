@@ -144,6 +144,8 @@ For the [v0.3.3 showcases](playable-showcases.md) use the lab binary from this c
 | **Scene merge** | `myaku merge-scene BASE OURS THEIRS PATH` | [Semantic Git driver](prefab-variants.md) updates OURS on a clean merge. |
 | **Live Dev** | `myaku dev [DIR] [--mcp-http --allow-writes]` | Live Metal window + hardened `127.0.0.1` MCP HTTP |
 | **Studio** | `myaku studio [PATH]` | [Edit a 2D scene or kit](studio-2d.md), open a 3D scene or use `--mode workbench --model PATH.glb`. |
+| **Hybrid duel (v0.3.9)** | `myaku hybrid --take hit --calm` · `myaku hybrid --take full --audit --out cuts.json` | [Play or scrub the exchange](hybrid-handoff.md) and compare foot placement, facing and blade tips at the cuts. |
+| **CPU trace (v0.3.9)** | `myaku studio scenes/sandbox3d.json --trace-out cpu.json` | Close Studio and [inspect the latest 180 frames](studio-history.md#export-a-chrome-or-perfetto-trace) in Perfetto. |
 | **Doctor** | `myaku doctor` / `myaku --headless` | Toolchain, SDL3, shader cook, workspace health |
 | **Step & Gate** | `myaku step 60` · `myaku expect 'pos-within crate 0 0 0 0.05'` | Headless tick advance + deterministic snapshot assertions |
 | **Why (Causal)** | `myaku why crate --tick 60` · `myaku why --collapse --ticks 120` | `[Structural]` / `[Observed]` / `[Causal]` root-cause proof |

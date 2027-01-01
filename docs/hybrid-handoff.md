@@ -1,10 +1,12 @@
 # The hybrid handoff
 
-`myaku hybrid` plays one fight in two pictures. Vesper, a moth-masked fighter with two scythes, walks in as a solid 3D figure. The camera turns side on and its lens narrows from 36 to 5 degrees. The exchange is then fought in hand-drawn sprites on paper. The blow that answers the sentinel's shield tears the paper, and the solid figures continue from the pose the drawings left.
+`myaku hybrid` lets you play one fight across two animation styles. Vesper, a moth-masked fighter with two scythes, walks in as a 3D figure. The camera turns side on and its field of view narrows from 36 to 5 degrees. Hand-drawn sprites take over for the exchange. The answering blow tears the paper, and the 3D figures continue from the last drawn pose.
 
-The characters, the stage, the drawings and the sounds are original and are authored in Blood. Nothing is loaded from disk except the caption font, so the command works from an installed release without a project.
+The characters, stage, drawings and sound effects are original and authored in Blood. The installed tools supply the caption font and device shaders. You can run the demo outside a project.
 
 ## Play it
+
+**Flashing frames.** Use `--calm` to replace the three black and white impact frames.
 
 ```sh
 myaku hybrid                  # a live fight
@@ -54,9 +56,9 @@ myaku hybrid --sheets art
 
 **The drawings hold.** Each sheet is an `Anim2Doc` flipbook compiled to a `FlipSheet2D`. The body, each hand, the bell and the shield have separate clocks. Hit windows are markers on exposures. At an impact the fighter's drawings stop.
 
-**The solid figure meets the drawing, not the other way round.** Both cameras are built from one centre and one half height. The rig reaches for the sprite anchors through the long lens. At a cut every part stands exactly on its drawn exposure, and it takes ten ticks to go from held poses to smooth motion. A cut in the middle of a swing therefore matches as well as one at rest.
+**The rig follows the drawing.** Both cameras use the same centre and half height. The rig reaches for the sprite anchors through the long lens. It takes ten ticks to go from held poses to smooth motion after a cut back to 3D.
 
-**Scrubbing is an index.** A reel keeps the state of every tick and a compiled `sequencer.Timeline`. Playing forward sends each event once through a `CommitLog`. Scrubbing moves the playhead with `seek`, which crosses no edges, so it plays no sound and sends no event.
+**Scrubbing is silent.** A reel keeps the state of every tick and a compiled `sequencer.Timeline`. Playing forward sends each event once through a `CommitLog`. Scrubbing moves the playhead with `seek` without crossing event boundaries.
 
 **2D and 3D stay apart.** The fight tests its blades against circles in the 2D plane. The 3D side has a skeleton and no solver. Neither uses `phys2` or `phys3`.
 
@@ -64,9 +66,9 @@ myaku hybrid --sheets art
 
 Measured on 31 December 2026 on an Apple M1 Max with macOS 26.7.3, Blood 0.0.28, Metal and `MTL_DEBUG_LAYER=1`, from release builds.
 
-Error between the solid and the drawn picture of the same tick at 1920 x 1080, as the largest value over every cut of the `hit`, `miss` and `full` takes:
+The table compares the solid and drawn pictures at the same tick across the `hit`, `miss` and `full` takes at 1920 × 1080. The [verification record](proofs/v039-verification.md#hybrid-duel) includes a separate run with the integrated Studio renderer.
 
-| Evidence | What | Largest error |
+| Evidence | What | Worst case |
 | --- | --- | --- |
 | Structural | Planted foot, head, both grips, shield | under 0.01 px |
 | Structural | Near tip, far tip | 1.81 px, 1.70 px |
@@ -75,7 +77,7 @@ Error between the solid and the drawn picture of the same tick at 1920 x 1080, a
 | Observed | Backdrop pixels that change by more than 8 of 255 | 2.2% |
 | Observed | Overlap of the two silhouettes | 82.6% at the lowest |
 
-The foot, head, grips and shield agree almost exactly because the rig aims at the same authored points. They show that the cameras and the lens correction agree. They are not independent evidence about the art. The object-ID rows are: they compare the meshes that Metal drew with the pixels of the sprites. The silhouettes differ because the drawings have a looser cloak, rounder limbs and an ink line that the object IDs leave out.
+The foot, head, grips and shield agree almost exactly because the rig aims at the same authored points. This checks the camera and lens correction. The object-ID pass independently compares the meshes that Metal drew with the pixels of the sprites. The drawings have a looser cloak, rounder limbs and an ink outline, so their silhouettes differ from the meshes.
 
 | Run | Result |
 | --- | --- |
@@ -84,7 +86,7 @@ The foot, head, grips and shield agree almost exactly because the rig aims at th
 | Offscreen 1920 x 1080 at double size, with readback | about 26 ms per frame |
 | Peak | 256 draws, 318,930 vertices, no pipelines created during play |
 
-The window figures include waiting for the display, so they show that it keeps up and not how much time is left.
+Window times include the wait for the display.
 
 ## Tests
 
@@ -94,11 +96,11 @@ blood test --engine native --release apps/lab/commands_hybrid_tests.blood
 MTL_DEBUG_LAYER=1 blood test --engine native --release apps/lab/hybrid_gpu_tests.blood
 ```
 
-The first file tries the second cut on each of 44 ticks for a hit and a miss, seven places for the first cut, and ten minutes of arbitrary buttons with the same limit of 2 px at every cut. It also covers one contact or none, separate hand clocks, held impacts, planted feet, reach, scrubbing, replay and the skins. The third needs Metal.
+The first file tries the second cut on each of 44 ticks for a hit and a miss, seven places for the first cut, and ten minutes of arbitrary buttons with the same limit of 2 px at every cut. It also covers one contact or none, separate hand clocks, held impacts, planted feet, reach, scrubbing, replay and the skins. The third test file needs a GPU. On Vulkan and D3D12, use the installed `hybrid --audit` command so the executable can locate the matching shaders.
 
 ## Limits
 
-- The sentinel does not attack. This is one exchange, not a combat system.
+- The sentinel blocks but never attacks.
 - The fight faces right only.
 - A player who never answers the shield returns to 3D when they part, without a blow.
 - The live history keeps between one and two minutes. Older ticks cannot be scrubbed.

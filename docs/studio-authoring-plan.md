@@ -1,8 +1,8 @@
 # Studio authoring implementation plan
 
-[Phase 5 roadmap](roadmap.md#ai-assisted-studio-authoring-v0421v0436-provisional) · [Research, sources and evaluation](studio-authoring-research.md)
+[Release roadmap](roadmap.md) · [Research, sources and evaluation](studio-authoring-research.md)
 
-**Scope.** Proposed work after the Web and multiplayer queue. The independent creator trial can start after desktop launch. Keep the [launch wave plan](creator-path-wave-plan.md) and its pins intact. This plan was checked against the source tree at `bcd97e161f4f9339c3846a2cef7a8e6c6b907ccb` on 2026-12-30. The source references below are starting points. No Studio release in this document has passed its gate.
+**Scope.** The headings below preserve the provisional numbering from the design at `bcd97e16`. The [roadmap](roadmap.md) groups these outcomes into v0.3.6–v0.3.9. Studio 01–16 correspond to the original v0.4.21–v0.4.36 headings in order. See [Studio authoring](studio-authoring.md#related-studio-workflows) for the current entry points. The [launch wave plan](creator-path-wave-plan.md) retains its own gates and pins.
 
 ## Before assigning a release
 
@@ -108,3 +108,20 @@ Use [Anim2Doc](../pkg/anim2/doc.blood) and the sequencer. Move a 3D camera into 
 ### v0.4.36 · AI creator verification
 
 Run the [paired trial](studio-authoring-research.md#trial-protocol) from installed builds with fresh sessions and a no-generator control. Include the first failing step for each unsuccessful attempt. Publish matched replay evidence, anonymized judgments, elapsed time including corrections, package contents and a second-machine playback result. The basic trial must remain runnable without optional hardware. Report each optional integration separately. A successful build alone cannot establish creative quality or productivity.
+
+## Measured
+
+The release candidates have separate commits and build records. The two macOS gates skipped by the push policy run in the release workflow.
+
+| Candidate | Commit | Push CI | Release workflow | Desktop evidence |
+| --- | --- | --- | --- | --- |
+| [v0.3.7](releases/v0.3.7.md) | `45f9fab2` | [10 passed, 2 skipped](https://github.com/kevmok/myaku/actions/runs/53057248907) | [12 passed](https://github.com/kevmok/myaku/actions/runs/53057248628) | External game playback, motion, audio, review pins and semantic comparison |
+| [v0.3.8](releases/v0.3.8.md) | `b9f16848` | [10 passed, 2 skipped](https://github.com/kevmok/myaku/actions/runs/53067990890) | [12 passed](https://github.com/kevmok/myaku/actions/runs/53067989545) | Cloth, creature rigs and a [Windows CUDA to Mac handoff](proofs/v038-thor-kimodo-cuda.json) |
+
+Both earlier drafts keep the original downloads. Linux AppImage tests exposed a Studio launch failure that the version check missed. Their draft notes also flag the corresponding risk on Windows. The [v0.3.9 verification record](proofs/v039-verification.md) covers the startup fix, model checks, CPU trace and the installed creator exercise.
+
+## Departures from this plan
+
+- The roadmap groups the original sixteen steps into v0.3.6–v0.3.9 and adds Studio 17 and 18 in v0.3.7.
+- Creature mesh extraction stays in `pkg/procgen`. The automatic rigging and skinning tools live in `pkg/studio` to keep authoring code out of the player package.
+- The creator exercise covers one fixed-camera project with a hand-keyed control and a deterministic local curve generator. The separate Kimodo run used a three-joint exchange rig. The proposed 12-pair study with independent creators and projects remains open. No productivity claim follows from the automated runs.
