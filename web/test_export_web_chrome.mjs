@@ -65,7 +65,7 @@ function run(args, cwd = root, success = true) {
 
 function build(project, dir, tier, extra = [], cwd = root) {
   const manifest = JSON.parse(run([project, '--out', dir, '--tier', tier, ...extra, '--verify', '--json'], cwd))
-  assert.equal(manifest.engine_version, '0.3.8')
+  assert.equal(manifest.engine_version, '0.3.9')
   assert.equal(manifest.tier, tier)
   assert.equal(manifest.schema_version, 1)
   assert.equal(manifest.bundle_sha256, hash(JSON.stringify(manifest.files)))

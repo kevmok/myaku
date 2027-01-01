@@ -1,9 +1,10 @@
 # Studio history, trajectory preview and CPU timings
 
-Build from the repository root with Blood 0.0.25 and the usual Studio dependencies.
+Build from the repository root with Blood 0.0.28 and the pinned SDL library.
 
 ```sh
 mkdir -p .myaku/bin
+eval "$(tools/sdl3_pin.sh --env)"
 blood build --release apps/studio -o .myaku/bin/myaku-studio
 .myaku/bin/myaku-studio --scene scenes/sandbox3d.json
 ```
@@ -68,6 +69,32 @@ The sparkline shows elapsed time from frame start through finish, less observed 
 
 These are observed host wall times. A swapchain acquire or fence measures how long the host waited. GPU execution timing is unavailable. No GPU duration is inferred from submission or those waits. Only recording is allocation-free after initialization. Building visible labels and retaining a frozen display copy are separate UI work.
 
+## Export a Chrome or Perfetto trace
+
+From the repository root, capture 180 frames. At 60 Hz that covers three seconds.
+
+```sh
+myaku studio scenes/sandbox3d.json --auto-exit-frames 180 --trace-out cpu.json
+```
+
+Open `cpu.json` in [Perfetto](https://ui.perfetto.dev/) or a Chrome trace
+viewer. Pick **Frame**, then expand **Engine** or **Render** to inspect the
+nested CPU work. **Acquire** and **Wait** measure the host's wait time.
+Frame arguments give the absolute frame number, `work_ns` and `wait_ns`.
+The trace contains observed host intervals only. GPU execution time remains unknown.
+
+For an interactive run, omit `--auto-exit-frames`. Studio writes the trace once
+on exit, even with the CPU panel closed or frozen. The trace uses the most recent
+180 completed frame records and the 16,384-event ring. In `otherData`,
+`recorded_frames` counts all finished frames, `evicted_frames` counts those
+outside the history, and `skipped_frames` counts unusable records within it.
+Incomplete or overwritten intervals are omitted. Timestamps start at the first
+exported frame. The Chrome JSON fields `ts` and `dur` are in microseconds.
+
+Use a distinct filename for each output. You can write a benchmark with
+`--bench-out bench.json` in the same run. The trace flag alone leaves the
+camera and playback under your control.
+
 ## Reproduce the checks
 
 Run these from the repository root. The window tests use the native Studio platform and GPU.
@@ -76,6 +103,7 @@ Run these from the repository root. The window tests use the native Studio platf
 blood test pkg/lab/resume_tests.blood pkg/lab/checkpoint_ring_tests.blood pkg/lab/trajectory_tests.blood pkg/observe/prof_ring_tests.blood pkg/studio/playback_tests.blood
 blood test pkg/myaku_mcp/studio_history_tests.blood pkg/myaku_mcp/studio_ops_tests.blood
 blood test apps/lab/studio_history_tests.blood apps/studio/history_tests.blood
+blood test pkg/observe/prof_trace_tests.blood apps/lab/studio_trace_tests.blood
 blood test apps/studio/desk_live_tests.blood -k 'a Studio window'
 ```
 
