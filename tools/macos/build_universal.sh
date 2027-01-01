@@ -3,7 +3,7 @@ set -euo pipefail
 die() { echo "build_universal: $*" >&2; exit 1; }
 source "$(dirname "$0")/../sdl3_macos.sh"
 macos_init "$@"
-[[ $(uname -m) == arm64 && $(blood --version) == "blood 0.0.28 "* ]] || die "requires arm64 Blood 0.0.28"
+[[ $(uname -m) == arm64 && $(blood --version) == "blood 0.0.30 "* ]] || die "requires arm64 Blood 0.0.30"
 [[ ! -e $out/universal ]] || die "use a fresh --out directory"
 
 # Authenticate a private copy before mounting, including on cache hits.

@@ -158,7 +158,7 @@ try {
     $env:BLOOD_TOOLCHAIN_ACTIVE = $null
     $blood = (Get-Command blood.exe -CommandType Application).Source
     $compiler = & $blood --version
-    if ($LASTEXITCODE -or "$compiler" -notmatch '^blood 0\.0\.28( |$)') { throw "Expected Blood 0.0.28, got $compiler" }
+    if ($LASTEXITCODE -or "$compiler" -notmatch '^blood 0\.0\.30( |$)') { throw "Expected Blood 0.0.30, got $compiler" }
     & $pin -Verify
     & $pin -Env
     if (!$DxilDir) {
@@ -198,7 +198,7 @@ Keep bin, lib, sdk, share, starter and notices together. Leave SDL3.dll beside t
 Run bin\myaku-player.exe --strict-pak --pak bin\game.mpak to play the shipping sandbox.
 Install the x64 Microsoft Visual C++ runtime if VCRUNTIME140.dll is missing.
 Run bin\myaku.exe doctor, or bin\myaku.exe mcp --stdio from your project.
-Prebuilt play requires no compiler. Compiling projects requires Blood 0.0.28.
+Prebuilt play requires no compiler. Compiling projects requires Blood 0.0.30.
 "@)
     foreach ($target in 'myaku.exe','myaku-studio.exe','myaku-player.exe','SDL3.dll') {
         $policy = @{ StrictOsUcrtOnly=$StrictOsUcrtOnly }

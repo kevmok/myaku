@@ -97,7 +97,7 @@ function Expand-VerifiedBundle($Zip, $Destination, $Digests) {
     Assert-Digest "$Destination/$name/bin/assets.mpak" $Digests["$name/bin/game.mpak"]
     $sdk = [IO.File]::ReadAllText("$Destination/$name/sdk/sdk-manifest.json") | ConvertFrom-Json
     if ($sdk.engine_version -cne $version -or $sdk.host_target -cne 'windows-x86_64' -or
-        $sdk.compiler_version -cne '0.0.28' -or !$sdk.files.Count) { throw 'Unexpected SDK identity' }
+        $sdk.compiler_version -cne '0.0.30' -or !$sdk.files.Count) { throw 'Unexpected SDK identity' }
     $indexed = @{}
     foreach ($row in $sdk.files) {
         $key = "$name/sdk/$($row.path)"

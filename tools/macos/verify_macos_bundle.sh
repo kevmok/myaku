@@ -130,7 +130,7 @@ for file in JetBrainsMono-Regular.ttf OFL.txt; do
     cmp "sample/assets/fonts/$file" "$runtime/Contents/Resources/starter/assets/fonts/$file"
 done
 compiler=$(command -v blood)
-if [[ -x $HOME/.blood/toolchains/v0.0.28/blood ]]; then compiler=$HOME/.blood/toolchains/v0.0.28/blood; fi
+if [[ -x $HOME/.blood/toolchains/v0.0.30/blood ]]; then compiler=$HOME/.blood/toolchains/v0.0.30/blood; fi
 env -i HOME="$scratch/home" PATH="${compiler%/*}:/usr/bin:/bin" BLOOD_TOOLCHAIN=local \
     BLOOD_PKG_CACHE="${BLOOD_PKG_CACHE:-$HOME/.cache/blood/v1/pkgs}" \
     "$cli" play sample --headless --json > "$scratch/play.json" || { cat "$scratch/play.json"; die "toy2d play failed"; }

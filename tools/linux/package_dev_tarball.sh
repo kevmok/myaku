@@ -13,7 +13,7 @@ root=$PWD
 unset BLOOD_TOOLCHAIN_ACTIVE LD_LIBRARY_PATH LIBRARY_PATH
 pin=$(tools/sdl3_pin.sh --env)
 eval "$pin"
-[[ $(blood --version) == 'blood 0.0.28 '* ]] || die 'expected Blood 0.0.28'
+[[ $(blood --version) == 'blood 0.0.30 '* ]] || die 'expected Blood 0.0.30'
 for tool in python3 patchelf readelf; do command -v "$tool" >/dev/null || die "missing $tool"; done
 work=$(realpath "$(mktemp -d)")
 trap 'rm -rf "$work"' EXIT

@@ -219,8 +219,8 @@ if ! command -v blood >/dev/null; then
     exit 0
 fi
 compiler=$(realpath "$(command -v blood)")
-if [[ $(BLOOD_TOOLCHAIN=local "$compiler" --version) != 'blood 0.0.28 '* && -x $HOME/.blood/toolchains/v0.0.28/blood ]]; then
-    compiler=$HOME/.blood/toolchains/v0.0.28/blood
+if [[ $(BLOOD_TOOLCHAIN=local "$compiler" --version) != 'blood 0.0.30 '* && -x $HOME/.blood/toolchains/v0.0.30/blood ]]; then
+    compiler=$HOME/.blood/toolchains/v0.0.30/blood
 fi
 creator=(env -i HOME="$work/home" LC_ALL=C PATH="${compiler%/*}:/usr/bin:/bin" BLOOD_TOOLCHAIN=local)
 "${creator[@]}" "$run" play demo --headless --json > "$work/play.json" ||

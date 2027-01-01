@@ -60,10 +60,10 @@ export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/n
 # build_sdk probes from a private directory without workspace.blood.
 # Resolve the pin there too, without changing the user's global default.
 export BLOOD_TOOLCHAIN=local
-if [[ $(blood --version) != 'blood 0.0.28 '* && -x $HOME/.blood/toolchains/v0.0.28/blood ]]; then
-    export PATH="$HOME/.blood/toolchains/v0.0.28:$PATH"
+if [[ $(blood --version) != 'blood 0.0.30 '* && -x $HOME/.blood/toolchains/v0.0.30/blood ]]; then
+    export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"
 fi
-[[ $(blood --version) == 'blood 0.0.28 '* ]] || die 'expected Blood 0.0.28'
+[[ $(blood --version) == 'blood 0.0.30 '* ]] || die 'expected Blood 0.0.30'
 sdl=$(tools/sdl3_pin.sh --print-dylib)
 cp "$sdl" "$lib/libSDL3.so.0"
 ln -s libSDL3.so.0 "$lib/libSDL3.so"
