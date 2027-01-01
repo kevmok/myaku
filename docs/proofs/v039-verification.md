@@ -68,6 +68,8 @@ Both saw gravel at heel contact. The second reviewer also noted about 16 px of r
 
 **Observed.** At `4fc0fa31`, the three default Metal audits matched the original eight measurements exactly. A [late return](v039-hybrid-late.json) with `--enter 11 --leave 600` cut back on tick 368 when the duel ended. The audit now requests each rendering pass directly at the same pose and camera. It rejects identical captures. At 1080p, 3.50% of pixels outside the expanded silhouettes changed at this return, versus 2.21% at the default return. Both blade tips stayed within 2.31 px. The hit hash and ID matched the default take.
 
+**Observed.** At 1280×720 on Linux software Vulkan the same late take cut at ticks 192 and 368 with contact `123600.0` and hash `2d533952f3a3026e`. On return, the captured near and far blade tips differed by 1.25 px and 1.50 px. The silhouettes overlapped by 83.18% and the backdrop changed by 3.58%.
+
 ## Installed web export
 
 **Structural.** The [web SDK inventory](../../tools/web_sdk.json) from [461cd259](https://github.com/kevmok/myaku/commit/461cd2597a9b43bd546ebaf2972797c06bcdace7) supplies 33 packages separately from the native SDK. The Mac development payload at `a74d279c` contained 368 Blood files and a `web_sdk/package.lock` for `abi`, `materials`, `math`, `motion` and `noise`. Its lockfile SHA-256 was `0e7b4838fb0f16136f333f040fff1ad448bd6ccd111de34bf6e99472541c566d`.
@@ -131,6 +133,10 @@ These are host intervals. The trace contains no GPU execution timestamps. Each r
 | VFX Workbench | 33 | `slash.arc_heavy` on the mannequin at tick 9 |
 
 The 2D scene has no separate Compose, Acquire or Submit spans. Slice counts describe instrumentation coverage only.
+
+## Release review
+
+The first round found five major issues. Both reviewers rechecked the fixes at `df5a2370` and reported no remaining major or blocking findings. Competing releases now yield one answering strike, restarting restores all 20 voice starts and trace exports protect review pins and their handoffs. The project opener compares portable entry paths, and a late return captures both rendering passes at the same pose. The reviewers tested these changes on macOS. They inspected the Windows path fix in code and checked audio dispatch without listening to the device.
 
 ## Simulation and shipping boundaries
 

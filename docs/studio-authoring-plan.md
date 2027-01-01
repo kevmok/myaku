@@ -111,7 +111,7 @@ Run the [paired trial](studio-authoring-research.md#trial-protocol) from install
 
 ## Measured
 
-The [v0.3.9](releases/v0.3.9.md) integration is `integration_verified`. The [verification record](proofs/v039-verification.md) covers the installed creator trial, the hybrid duel, desktop viewport checks and web physics exports.
+The [v0.3.9](releases/v0.3.9.md) integration is `reviewed`. The [verification record](proofs/v039-verification.md) covers the installed creator trial, the hybrid duel, desktop viewport checks and web physics exports.
 
 The release candidates have separate commits and build records. The two macOS gates skipped by the push policy run in the release workflow.
 
