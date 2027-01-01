@@ -88,6 +88,9 @@ viewer. Pick **Frame**, then expand **Engine** or **Render** to inspect the
 nested CPU work. **Acquire** and **Wait** measure the host's wait time.
 Frame arguments give the absolute frame number, `work_ns` and `wait_ns`.
 The trace contains observed host intervals only. GPU execution time remains unknown.
+The 2D presenter records the whole `Render` interval together. It has no
+separate measurement for acquiring and submitting a frame. A zero `wait_ns`
+there means no wait was separately timed.
 
 For an interactive run, omit `--auto-exit-frames`. Studio writes the trace once
 on exit, even with the CPU panel closed or frozen. The trace uses the most recent
@@ -100,6 +103,14 @@ exported frame. The Chrome JSON fields `ts` and `dur` are in microseconds.
 Use a distinct filename for each output. You can write a benchmark with
 `--bench-out bench.json` in the same run. The trace flag alone leaves the
 camera and playback under your control.
+
+On Linux, run a presentation benchmark under `xvfb-run -a` without `--hidden`
+when you have no desktop. Some Vulkan drivers never present to a hidden
+window. If none of the first 60 attempts presents a frame, Studio writes
+the incomplete benchmark and trace and exits with a diagnostic. Supplying
+`--auto-exit-frames` sets your own limit. CPU traces count completed iterations,
+including attempts dropped by the display. Check the benchmark's
+`completed_target` and `dropped_frames` before interpreting display timings.
 
 ## Reproduce the checks
 
