@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Run frozen v0.3.3 compatibility reference corpus (Gate V) across all 7 kits in parallel.
+# Run frozen v0.3.10 compatibility reference corpus (Gate V) across all 7 kits in parallel.
 # Pre-builds tools/compat and apps/lab once to prevent parallel DB contention.
 set -euo pipefail
 export LC_ALL=C
 
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
-ref_dir="${1:-tests/compat/v033}"
+ref_dir="${1:-tests/compat/v0310}"
 max_jobs="${GATE_V_JOBS:-2}"
 
 if [[ ! "$max_jobs" =~ ^[1-9][0-9]*$ ]]; then

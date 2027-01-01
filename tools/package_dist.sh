@@ -480,7 +480,7 @@ PYEOF
                 MYAKU_HOME="$test_home" "$cli" play "$kit" --headless --json > "$scratch/$kit-cli.json"
             env -u LIBRARY_PATH -u DYLD_LIBRARY_PATH -u LD_LIBRARY_PATH -u MYAKU_SDL3_CACHE -u MYAKU_SDK_DIR -u BLOOD_DB \
                 MYAKU_HOME="$test_home" "$cli" play "$kit" --headless > "$scratch/$kit-headless.log"
-            python3 - "$kit" "$scratch/$kit-cli.json" "$scratch/$kit-headless.log" "$root/tests/compat/v033/untouched_cli_digests.json" "$version" "$kit/myaku.toolchain.json" <<'PYEOF'
+            python3 - "$kit" "$scratch/$kit-cli.json" "$scratch/$kit-headless.log" "$root/tests/compat/v0310/untouched_cli_digests.json" "$version" "$kit/myaku.toolchain.json" <<'PYEOF'
 import json, re, sys
 kit, cli_path, human_path, ref_path, ver, pin_path = sys.argv[1:]
 cli = json.load(open(cli_path))
