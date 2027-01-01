@@ -90,9 +90,11 @@ float3 water_ssr(float3 world_pos, float3 view, float3 n, float water_eye_z, flo
         float back_fade = saturate(1.0 - smoothstep(0.55, 0.92, dot(R, view)));
         float blur = ssr_rough_blur.x * max(rough - ssr_rough_blur.y, 0.0);
         float2 offset = inv_screen * (1.0 + ssr_rough_blur.w) * blur;
+        float2 q_lo = clamp(q - offset, 0.002, 0.998);
+        float2 q_hi = clamp(q + offset, 0.002, 0.998);
         float3 color = 0.5 * scene_color.SampleLevel(scene_color_samp, q, 0).rgb
-                     + 0.25 * scene_color.SampleLevel(scene_color_samp, saturate(q + offset), 0).rgb
-                     + 0.25 * scene_color.SampleLevel(scene_color_samp, saturate(q - offset), 0).rgb;
+                     + 0.25 * scene_color.SampleLevel(scene_color_samp, q_hi, 0).rgb
+                     + 0.25 * scene_color.SampleLevel(scene_color_samp, q_lo, 0).rgb;
         color = clamp(color, 0.0, ssr_rough_blur.z) * ssr_tint_edge.rgb;
         return lerp(env, color, ssr_params.x * edge_fade * dist_fade * back_fade);
     }

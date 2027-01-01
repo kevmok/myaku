@@ -150,7 +150,7 @@ float2 eval_breeze_wavelets(float2 xz, float time_s, float footprint, float4 wav
         float2(2.45, 7.58), float2(-3.12, 12.4), float2(6.85, 17.9), float2(-9.15, 34.8)
     };
     static const float speeds[4] = { 1.97, -2.74, 3.64, -4.01 };
-    static const float weights[4] = { 0.045, 0.032, 0.020, 0.011 };
+    static const float weights[4] = { 0.0035, 0.0020, 0.0010, 0.00045 };
     float2 slope = 0.0;
     for (int i = 0; i < 4; ++i) {
         float2 kv = vectors[i] * max(wavelet_params.y, 0.1);
