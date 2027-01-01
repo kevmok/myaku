@@ -45,6 +45,18 @@ The two timed failures and the successful run total 100.193 seconds. An earlier 
 
 **Causal.** Replaying the hit with `--enter 11 --leave 18` moved the cuts to ticks 192 and 323. The final fight hash, 17 dispatched events and single hit ID stayed unchanged. The default hit take also produced the same result in a 520-frame window test, including time held after the last recorded tick. The [installed check](../../tools/ci/verify_hybrid.sh) repeats the cut change and checks a miss.
 
+**Observed.** On Windows 11, a relocated D3D12 development build at `cc1411d6` returned all three hashes above. Its 1280 × 720 full take had a maximum projected error of 1.209 px and a maximum measured blade-tip error of 2.305 px. The lowest silhouette overlap was 82.6%. A separate run saved the contact at tick 309, and a visible window presented the first twelve frames of the hit take. Five pure tests in Blood's grouped runner exited with code 53 on this machine. All seven CLI tests passed with the standalone runner.
+
+**Observed.** The [Linux full take](v039-hybrid-vulkan.json) at 1280 × 720 returned the same hash and contact ID on software Vulkan. The largest projected and rendered errors were 1.209 px and 2.305 px, respectively, and the lowest silhouette overlap was 82.6%. A separate run captured tick 309 and presented four frames under Xvfb.
+
+## Installed web export
+
+**Structural.** The [web SDK inventory](../../tools/web_sdk.json) from [461cd259](https://github.com/kevmok/myaku/commit/461cd2597a9b43bd546ebaf2972797c06bcdace7) supplies 33 packages separately from the native SDK. The Mac development payload at `a74d279c` contained 368 Blood files and a `web_sdk/package.lock` for `abi`, `materials`, `math`, `motion` and `noise`. Its lockfile SHA-256 was `0e7b4838fb0f16136f333f040fff1ad448bd6ccd111de34bf6e99472541c566d`.
+
+**Observed.** An external Arcade Aim project declared named dependencies on `world`, `phys2` and `phys3`. The WebAssembly session constructor stepped each physics world once and advanced a 3D particle system. It returned a nonzero handle with no host imports. The separate [Chrome check](../../web/test_export_web_chrome.mjs) reproduced all 240 ticks, including 144 after checkpoint restoration. It measured 1,824 depth-sensitive and 3,900 tint-sensitive WebGPU pixels.
+
+**Causal.** With an empty package cache and network access denied, the [exporter](../web-target.md) refused the build and requested `--fetch`. With that flag and network access, the same CLI fetched the pinned dependencies and produced a verified Web3D bundle. Removing the flag and denying network access again produced all 15 payload files and the manifest byte for byte. The bundle SHA-256 was `55d90d75e9350acbf214f085b8c8c84de0295641cbc21ac6daa1d34de60f4f10`. No project file changed.
+
 ## Studio CPU capture
 
 **Observed.** Open the [compressed Chrome trace](v039-studio-trace.json.gz) directly in Perfetto. The source recorded in `8b86dd81` ran `scenes/sandbox3d.json` on Metal with validation enabled, immediate presentation, a 960×540 point window and a 1920×1080 drawable. Studio completed 60 warm-up and 126 measured frames with no presentation drops. The ring retained frames 6–185 and skipped none. Perfetto imported 2,160 slices, including 180 frames, with no nonzero error counters.
@@ -68,6 +80,17 @@ These are host intervals. The trace contains no GPU execution timestamps. Each r
 **Observed.** On Metal and software Vulkan, Studio opened two external projects outside the checkout with `--external-scenario proof`. Pingpong3D reported three ghost paths on the Mac. Heelguard exposes no position snapshots and opened paused at tick zero. All four sessions recorded three frames with three submissions, zero skips and zero evictions. Every project file had the same SHA-256 before and after opening. When moving Heelguard to Linux, Studio rejected the original Mac SDK pin. We ran `myaku sdk pin` on the Linux copy before checking it for writes.
 
 **Structural.** A fresh `tools/cook_shaders.sh --spirv-cross` run on each side of `4cf00ce0` produced byte-identical outputs for all 98 Metal and 98 Vulkan stages and their indexes. Windows compiles its own DXIL. The [Windows self-test](../../tools/windows/README.md#dxil) checks the raster inputs in addition to validating shader bytes and resource bindings.
+
+### Standalone recordings
+
+**Observed.** With an empty working directory, Studio previously required a local scene even when given an explicit external game. From the game's own directory it could open the project but had no viewport to capture. The recording view in `6fcab53a` now works without a sandbox. A relocated Mac app opened both projects from an empty directory and from each project's own directory. Software Vulkan opened each from an empty directory. All six runs captured three frames with no skips or evictions. File lists and SHA-256 hashes stayed identical within each project.
+
+| Metal capture | Recording at tick 0 |
+| --- | --- |
+| [Pingpong3D](v039-studio-pingpong3d.png) | Three ghost paths and a model available in Motion across a 240-tick scenario |
+| [Heelguard](v039-studio-heelguard.png) | A 64-tick timeline and an explicit notice that there are no entity poses |
+
+**Causal.** A [controlled test](../../apps/lab/studio_v037_tests.blood) opens a V2 factory with no presenter. Opening the project alone starts no build. Attaching a recording changes the offscreen image, toggling ghosts changes the path pixels, and closing the recording restores the initial image. The same custom data fails the ordinary scene loader. Both paths reject malformed JSON.
 
 ### Windows D3D12
 

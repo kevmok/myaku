@@ -183,6 +183,14 @@ The engine also leaves an empty lock file in `.myaku/project-commit/`. The comma
 | `Observed` | Measured from sampled motion, or read back from disk. | A planted foot slid 1.8 m. |
 | `Causal` | Shown by a controlled change: the same input with and without one difference. | Reserved for tests. These commands never print it. |
 
+## Open an external game
+
+From an installed SDK, run `myaku studio --project-root /path/to/game` to inspect an Option B project. Studio reads the manifest and offers **Build and play** in the **Game** panel. Choose that action only for a project whose code you trust.
+
+To build and record a trusted project immediately, run `myaku studio --external-project /path/to/game --external-scenario proof`. Replace `proof` with the project's scenario name. This also works in an empty working directory. A project with a pinned SDK needs that version installed.
+
+Use the timeline to scrub the recording. **Ghosts** shows the paths of entities that the game includes in its position snapshots. A game that supplies only events and hashes still has a timeline. **Scene** is available when there is a sandbox behind the recording. [See both kinds of recording](proofs/v039-verification.md#standalone-recordings).
+
 ## Related Studio workflows
 
 The [roadmap](roadmap.md) assigns release numbers to the outcomes in the [authoring plan](studio-authoring-plan.md). Use the Studio numbers to match the earlier plan to the current tools.
