@@ -86,6 +86,11 @@ PY
       [[ $# -eq 2 && "$2" =~ ^[0-3]$ ]] || usage
       selector=(--shard "$2")
       skip=fuzz
+      # Several MCP tests compile whole projects. Limit concurrent builds to
+      # keep them within their per-test deadlines on high-core-count hosts.
+      if [[ $2 == 2 ]]; then
+        export BLOOD_JOBS="${BLOOD_JOBS:-3}"
+      fi
     else
       [[ $# -eq 1 ]] || usage
       selector=(--headless-apps)
