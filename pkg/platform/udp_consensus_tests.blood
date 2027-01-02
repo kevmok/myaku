@@ -1,0 +1,621 @@
+// Consensus over real OS loopback sockets. Every wait blocks on socket readiness and is
+// bounded, so a test fails instead of sleeping or hanging. Ticks are virtual.
+namespace platform
+
+priv const UC_CONTRACT: myaku_net.ClientBuildContract = myaku_net.ClientBuildContract {
+    tick_rate_hz: 60, game_revision: 4, content_hash: 0xC0, action_map_hash: 77, state_schema_hash: 0x5C, rules_hash: 0x21
+}
+priv const UC_POLICY: u64 = 0x90
+priv const UC_ROOM_TOKEN: JoinToken = JoinToken { hi: 0xA11CE, lo: 0xB0B }
+priv const UC_WAITS: u32 = 100
+priv const UC_WAIT_NS: u64 = 50000000
+
+priv fn uc_config(seat_count: u8) -> myaku_net.ConsensusConfig {
+    myaku_net.ConsensusConfig { room_id: 41, seat_count, action_map_hash: 77, adaptive_lead: false }
+}
+
+priv fn uc_any() -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(0) }
+priv fn uc_seat(raw: u8) -> core.SeatId { core.SeatId { raw } }
+
+priv fn uc_token(host: u64, raw: u8) -> JoinToken { JoinToken { hi: host, lo: raw.to_u64() + 1 } }
+
+// Blocks until a datagram can be read, or one bounded interval passes.
+priv fn uc_await(net: UdpNet) needs { std.sys.Poll } fails { myaku_net.Error } {
+    let waited: Result<(), std.sys.IoError> = try {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register_fd(mut poller, net.socket.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(UC_WAIT_NS))?
+    }
+    if waited.is_err() { fail .Disconnected }
+}
+
+priv fn uc_sum(mut a: CoordinatorPollStats, b: CoordinatorPollStats) {
+    a.received += b.received
+    a.malformed += b.malformed
+    a.rejected += b.rejected
+    a.stale_epoch += b.stale_epoch
+    a.joins_accepted += b.joins_accepted
+    a.joins_rejected += b.joins_rejected
+    a.proposals_accepted += b.proposals_accepted
+    a.proposals_ignored += b.proposals_ignored
+    a.proposals_late += b.proposals_late
+    a.acks += b.acks
+    a.decisions_served += b.decisions_served
+    a.lead_feedback_sent += b.lead_feedback_sent
+}
+
+// Serve until the messages handled by this call satisfy `done`.
+priv fn uc_serve(mut coord: UdpConsensusCoordinator, now: u64, done: CoordinatorPollStats -> bool)
+    -> CoordinatorPollStats needs { std.sys.Net, std.sys.Poll } fails { myaku_net.Error } {
+    let total = CoordinatorPollStats {}
+    for _ in 0..UC_WAITS {
+        uc_sum(mut total, coord.poll_and_process(now)?)
+        if done(total) { return total }
+        uc_await(coord.net)?
+    }
+    fail .LoopbackTimeout
+}
+
+priv fn uc_serve_ack(mut coord: UdpConsensusCoordinator, now: u64, seat: core.SeatId, tick: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { myaku_net.Error } {
+    for _ in 0..UC_WAITS {
+        let _ = coord.poll_and_process(now)?
+        if coord.confirmed_tick(seat) == .Some(tick) { return }
+        uc_await(coord.net)?
+    }
+    fail .LoopbackTimeout
+}
+
+priv fn uc_listen(mut client: UdpConsensusClient, now: u64, done: UdpConsensusClient -> bool)
+    -> ClientPollStats needs { std.sys.Net, std.sys.Poll } fails { myaku_net.Error } {
+    let total = ClientPollStats {}
+    for _ in 0..UC_WAITS {
+        let s = client.poll_and_receive(now)?
+        total.received += s.received
+        total.malformed += s.malformed
+        total.decisions_accepted += s.decisions_accepted
+        total.duplicates_ignored += s.duplicates_ignored
+        total.decisions_held += s.decisions_held
+        total.stale_epoch_dropped += s.stale_epoch_dropped
+        total.recovery_requested = total.recovery_requested || s.recovery_requested
+        if done(client) { return total }
+        uc_await(client.net)?
+    }
+    fail .LoopbackTimeout
+}
+
+priv fn uc_open(coord_addr: std.sys.SocketAddr, raw: u8, config: myaku_net.ConsensusConfig, token: JoinToken)
+    -> UdpConsensusClient needs { std.sys.Net } fails { myaku_net.Error } {
+    UdpConsensusClient.connect(uc_any(), coord_addr, myaku_net.PeerId { raw: raw.to_u32() + 1 }, uc_seat(raw), config, token)?
+}
+
+priv fn uc_register(mut coord: UdpConsensusCoordinator, client: UdpConsensusClient, token: JoinToken) fails { myaku_net.Error } {
+    coord.register_seat_peer(client.local_seat, client.local_peer, client.local_addr(), token)?
+}
+
+priv fn uc_join(mut coord: UdpConsensusCoordinator, mut client: UdpConsensusClient, now: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { myaku_net.Error } {
+    client.send_join_request(UC_CONTRACT, UC_POLICY)?
+    let served = uc_serve(mut coord, now) { s => s.joins_accepted + s.joins_rejected > 0 }?
+    assert served.joins_accepted == 1 && coord.seat_admitted(client.local_seat)
+    let _ = uc_listen(mut client, now) { c => c.joined }?
+    assert client.join_rejected_reason.is_none()
+}
+
+// Distinct per seat and tick, so a swapped or shifted input changes the history.
+priv fn uc_input(raw: u8, tick: u64) -> myaku_net.GameplayInputWire {
+    let salt = raw.to_i16() * 300 + (tick % 50).to_i16() * 7
+    myaku_net.GameplayInputWire {
+        seat: uc_seat(raw), seq: tick.to_u32(), action_map_hash: 77, move_x_milli: (salt % 1000)
+        swing_oneshot: if tick % 9 == raw.to_u64() { 1 } else { 0 }
+        aim: myaku_net.QuantizedTableAim { valid: true, x_mm: salt, z_mm: -salt }
+    }
+}
+
+priv fn uc_propose(mut client: UdpConsensusClient) needs { std.sys.Net } fails { myaku_net.Error } {
+    let _ = client.propose_and_send(uc_input(client.local_seat.raw, client.inner.current_tick()))?
+}
+
+// The test's stand-in for a game: a running hash of resolved inputs.
+priv fn uc_fold(state: u64, inputs: [myaku_net.GameplayInputWire]) -> u64 {
+    let h = state
+    for input in inputs { h = core.fnv1a_u64(h, input.hash()) }
+    h
+}
+
+// Advance one confirmed tick and return the new state.
+priv fn uc_step(mut client: UdpConsensusClient, state: u64) -> u64 fails { myaku_net.Error } {
+    let .Advance { inputs, is_confirmed: true, .. } = client.inner.plan_step() else { fail .InvalidSequence }
+    uc_fold(state, inputs)
+}
+
+// One lossless room tick for two clients that are level with the coordinator.
+priv fn uc_round(mut coord: UdpConsensusCoordinator, mut a: UdpConsensusClient, mut b: UdpConsensusClient, now: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { myaku_net.Error } {
+    uc_propose(mut a)?
+    uc_propose(mut b)?
+    let _ = uc_serve(mut coord, now) { s => s.proposals_accepted >= 2 }?
+    let tick = coord.close_tick_and_broadcast()?.tick
+    let _ = uc_listen(mut a, now) { c => c.inner.first_unconfirmed_tick() > tick }?
+    let _ = uc_listen(mut b, now) { c => c.inner.first_unconfirmed_tick() > tick }?
+    let _ = uc_step(mut a, 0)?
+    let _ = uc_step(mut b, 0)?
+}
+
+priv fn uc_all_submitted(records: [myaku_net.TickDecisionRecord], from_tick: u64) -> bool {
+    for record in records {
+        for entry in record.entries {
+            if record.tick >= from_tick && !(entry is .Submitted { .. }) { return false }
+        }
+    }
+    true
+}
+
+test "neutral UDP coordinator refuses incompatible builds then settles 40 identical ticks" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let config = uc_config(2)
+        let bad_rate = myaku_net.ClientBuildContract { tick_rate_hz: 30, ..UC_CONTRACT }
+        match try UdpConsensusCoordinator.bind(uc_any(), config, bad_rate, UC_POLICY, UC_ROOM_TOKEN) {
+            .Ok { value: opened } => {
+                opened.close()
+                assert false
+            }
+            .Err { error } => assert error == .InvalidProfile
+        }
+        let coord = UdpConsensusCoordinator.bind(uc_any(), config, UC_CONTRACT, UC_POLICY, UC_ROOM_TOKEN)?
+        let coord_port = coord.port()
+        {
+            defer coord.close()
+            assert coord_port != 0 && coord.local_addr().port() == coord_port
+            let a = uc_open(coord.local_addr(), 0, config, UC_ROOM_TOKEN)?
+            defer a.close()
+            let b = uc_open(coord.local_addr(), 1, config, UC_ROOM_TOKEN)?
+            defer b.close()
+            coord.register_default_seat(uc_seat(0), a.local_addr())?
+            coord.register_default_seat(uc_seat(1), b.local_addr())?
+            assert (try coord.register_default_seat(uc_seat(1), b.local_addr())).err() == .Some(.InvalidSeat)
+            assert (try coord.register_default_seat(uc_seat(2), b.local_addr())).err() == .Some(.InvalidSeat)
+            uc_join(mut coord, mut a, 0)?
+
+            // No traffic is accepted before admission, and each mismatch names itself.
+            assert (try b.propose_and_send(uc_input(1, 0))).err() == .Some(.NotEligible)
+            assert send_message_to(mut b.net, CONSENSUS_COORDINATOR_PEER, .ProposeInputs { room_id: 41, host_epoch: 1, inputs: [uc_input(1, 0)] })
+            assert uc_serve(mut coord, 0) { s => s.received > 0 }?.rejected == 1
+            let base = UC_CONTRACT
+            let refusals = [
+                (myaku_net.ClientBuildContract { tick_rate_hz: 30, ..base }, UC_POLICY, JOIN_REJECT_TICK_RATE)
+                (myaku_net.ClientBuildContract { game_revision: 5, ..base }, UC_POLICY, JOIN_REJECT_BUILD)
+                (myaku_net.ClientBuildContract { rules_hash: 0, ..base }, UC_POLICY, JOIN_REJECT_BUILD)
+                (myaku_net.ClientBuildContract { content_hash: 0, ..base }, UC_POLICY, JOIN_REJECT_CONTENT)
+                (myaku_net.ClientBuildContract { action_map_hash: 0, ..base }, UC_POLICY, JOIN_REJECT_ACTION_MAP)
+                (myaku_net.ClientBuildContract { state_schema_hash: 0, ..base }, UC_POLICY, JOIN_REJECT_STATE_SCHEMA)
+                (base, UC_POLICY + 1, JOIN_REJECT_POLICY)
+            ]
+            for (contract, policy, code) in refusals {
+                b.send_join_request(contract, policy)?
+                assert uc_serve(mut coord, 0) { s => s.received > 0 }?.joins_rejected == 1
+                let _ = uc_listen(mut b, 0) { c => c.join_rejected_reason.is_some() }?
+                assert b.join_rejected_reason == .Some(code) && !b.joined && !coord.seat_admitted(uc_seat(1))
+                assert (try b.propose_and_send(uc_input(1, 0))).err() == .Some(.NotEligible)
+            }
+            b.config.room_id = 42
+            b.send_join_request(UC_CONTRACT, UC_POLICY)?
+            assert uc_serve(mut coord, 0) { s => s.received > 0 }?.joins_rejected == 1
+            let _ = uc_listen(mut b, 0) { c => c.join_rejected_reason == .Some(JOIN_REJECT_ROOM) }?
+            b.config.room_id = 41
+            uc_join(mut coord, mut b, 0)?
+
+            let state_a: u64 = 0
+            let state_b: u64 = 0
+            for tick in 0..40 {
+                uc_propose(mut a)?
+                uc_propose(mut b)?
+                let served = uc_serve(mut coord, tick) { s => s.proposals_accepted >= 2 }?
+                assert served.rejected == 0 && served.malformed == 0 && served.proposals_late == 0
+                assert coord.close_tick_and_broadcast()?.tick == tick
+                let _ = uc_listen(mut a, tick) { c => c.inner.first_unconfirmed_tick() > tick }?
+                let _ = uc_listen(mut b, tick) { c => c.inner.first_unconfirmed_tick() > tick }?
+                // Still reversible until simulated.
+                assert (try a.report_state_hash(tick, 0)).err() == .Some(.InvalidSequence)
+                state_a = uc_step(mut a, state_a)?
+                state_b = uc_step(mut b, state_b)?
+                assert state_a == state_b
+                a.report_state_hash(tick, state_a)?
+                b.report_state_hash(tick, state_b)?
+            }
+            let _ = uc_serve(mut coord, 40) { s => s.acks >= 4 }?
+            assert a.archive().len() == 40 && a.archive() == b.archive() && a.archive() == coord.inner.archive()
+            assert uc_all_submitted(a.archive(), 2)
+            assert coord.confirmed_tick(uc_seat(0)) == .Some(39) && coord.confirmed_tick(uc_seat(1)) == .Some(39)
+            let hashes = coord.peer_hashes()
+            assert hashes.len() == 80 && hashes[79].tick == 39 && hashes[79].state_hash == state_a
+            for i in 0..40 { assert hashes[2 * i].state_hash == hashes[2 * i + 1].state_hash && hashes[2 * i].seat == 0 }
+            assert coord.failed_sends() == 0 && a.failed_sends() == 0 && b.failed_sends() == 0
+        }
+        // close released the port.
+        let again = UdpNet.bind_localhost(CONSENSUS_COORDINATOR_PEER, coord_port)?
+        again.close()
+    }
+}
+
+test "one UDP process closes, referees and broadcasts a single immutable decision stream" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let config = myaku_net.ConsensusConfig { referee_enabled: true, ..uc_config(2) }
+        let coord = UdpConsensusCoordinator.bind(uc_any(), config, UC_CONTRACT, UC_POLICY, UC_ROOM_TOKEN)?
+        defer coord.close()
+        let a = uc_open(coord.local_addr(), 0, config, uc_token(1, 0))?
+        defer a.close()
+        let b = uc_open(coord.local_addr(), 1, config, uc_token(1, 1))?
+        defer b.close()
+        uc_register(mut coord, a, uc_token(1, 0))?
+        uc_register(mut coord, b, uc_token(1, 1))?
+        uc_join(mut coord, mut a, 0)?
+        uc_join(mut coord, mut b, 0)?
+
+        let referee: u64 = 0
+        let state: u64 = 0
+        let rows: Vec<myaku_net.GameplayInputWire> = []
+        for tick in 0..12 {
+            uc_propose(mut a)?
+            uc_propose(mut b)?
+            let _ = uc_serve(mut coord, tick) { s => s.proposals_accepted >= 2 }?
+            let closed = coord.close_tick_only()?
+            // A client cannot fetch a tick the referee is still working on.
+            assert send_message_to(mut a.net, CONSENSUS_COORDINATOR_PEER, .RequestDecisions {
+                room_id: 41, host_epoch: 1, seat: uc_seat(0), peer_epoch: myaku_net.ConnEpoch { raw: 1 }, from_tick: tick, max_count: 12
+            })
+            assert uc_serve(mut coord, tick) { s => s.received > 0 }?.decisions_served == 0
+            rows = myaku_net.resolve_decision_inputs(rows, closed, 77)?
+            referee = uc_fold(referee, rows)
+            let score = (tick / 5).to_u16()
+            let ruled = coord.stamp_referee_result(tick, referee, score, 1)?
+            assert ruled.entries == closed.entries
+            assert (try coord.broadcast_decision(closed)).err() == .Some(.InvalidSequence)
+            coord.broadcast_decision(ruled)?
+            assert (try coord.stamp_referee_result(tick, 1, 0, 0)).err() == .Some(.InvalidSequence)
+            let _ = uc_listen(mut a, tick) { c => c.inner.first_unconfirmed_tick() > tick }?
+            let _ = uc_listen(mut b, tick) { c => c.inner.first_unconfirmed_tick() > tick }?
+            state = uc_step(mut a, state)?
+            let _ = uc_step(mut b, 0)?
+            assert a.inner.verify_referee(tick, state) == .Settled
+            assert b.inner.verify_referee(tick, 7) == .RefereeHashMismatch { tick, expected: referee, actual: 7 }
+            for got in [a.archive()[tick].clone(), b.archive()[tick].clone()] {
+                assert got.referee_state_hash == .Some(referee) && got.referee_score_a == score && got.referee_score_b == 1
+            }
+        }
+        // Skipping the referee seals the tick unstamped.
+        let plain = coord.close_tick_and_broadcast()?
+        assert plain.referee_state_hash.is_none()
+        assert (try coord.stamp_referee_result(12, 1, 0, 0)).err() == .Some(.InvalidSequence)
+    }
+}
+
+test "four UDP seats settle one history and recover a burst larger than a datagram" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let config = uc_config(4)
+        let coord = UdpConsensusCoordinator.bind(uc_any(), config, UC_CONTRACT, UC_POLICY, UC_ROOM_TOKEN)?
+        defer coord.close()
+        let at = coord.local_addr()
+        let a = uc_open(at, 0, config, uc_token(1, 0))?
+        defer a.close()
+        let b = uc_open(at, 1, config, uc_token(1, 1))?
+        defer b.close()
+        let c = uc_open(at, 2, config, uc_token(1, 2))?
+        defer c.close()
+        let d = uc_open(at, 3, config, uc_token(1, 3))?
+        defer d.close()
+        uc_register(mut coord, a, uc_token(1, 0))?
+        uc_register(mut coord, b, uc_token(1, 1))?
+        uc_register(mut coord, c, uc_token(1, 2))?
+        uc_register(mut coord, d, uc_token(1, 3))?
+        uc_join(mut coord, mut a, 0)?
+        uc_join(mut coord, mut b, 0)?
+        uc_join(mut coord, mut c, 0)?
+        uc_join(mut coord, mut d, 0)?
+
+        for tick in 0..20 {
+            uc_propose(mut a)?
+            uc_propose(mut b)?
+            uc_propose(mut c)?
+            uc_propose(mut d)?
+            let _ = uc_serve(mut coord, tick) { s => s.proposals_accepted >= 4 }?
+            let _ = coord.close_tick_and_broadcast()?
+            let _ = uc_listen(mut a, tick) { x => x.inner.first_unconfirmed_tick() > tick }?
+            let _ = uc_listen(mut b, tick) { x => x.inner.first_unconfirmed_tick() > tick }?
+            let _ = uc_listen(mut c, tick) { x => x.inner.first_unconfirmed_tick() > tick }?
+            let _ = uc_listen(mut d, tick) { x => x.inner.first_unconfirmed_tick() > tick }?
+            let _ = uc_step(mut a, 0)?
+            let _ = uc_step(mut b, 0)?
+            let _ = uc_step(mut c, 0)?
+            let _ = uc_step(mut d, 0)?
+        }
+        // Eleven closed ticks never go out. Every client predicts on, then catches up.
+        for tick in 20..32 {
+            uc_propose(mut a)?
+            uc_propose(mut b)?
+            uc_propose(mut c)?
+            uc_propose(mut d)?
+            let _ = uc_serve(mut coord, tick) { s => s.proposals_accepted >= 4 }?
+            assert a.inner.plan_step() is .Advance { is_confirmed: false, .. }
+            assert b.inner.plan_step() is .Advance { is_confirmed: false, .. }
+            assert c.inner.plan_step() is .Advance { is_confirmed: false, .. }
+            assert d.inner.plan_step() is .Advance { is_confirmed: false, .. }
+            if tick < 31 { let _ = coord.close_tick_only()? } else { let _ = coord.close_tick_and_broadcast()? }
+        }
+        assert uc_listen(mut a, 32) { x => x.requested.is_some() }?.recovery_requested
+        assert uc_listen(mut b, 32) { x => x.requested.is_some() }?.recovery_requested
+        assert uc_listen(mut c, 32) { x => x.requested.is_some() }?.recovery_requested
+        assert uc_listen(mut d, 32) { x => x.requested.is_some() }?.recovery_requested
+        assert uc_serve(mut coord, 32) { s => s.decisions_served >= 48 }?.decisions_served == 48
+        let caught_up = uc_listen(mut a, 33) { x => x.inner.first_unconfirmed_tick() == 32 }?
+        let _ = uc_listen(mut b, 33) { x => x.inner.first_unconfirmed_tick() == 32 }?
+        let _ = uc_listen(mut c, 33) { x => x.inner.first_unconfirmed_tick() == 32 }?
+        let _ = uc_listen(mut d, 33) { x => x.inner.first_unconfirmed_tick() == 32 }?
+        assert caught_up.received > 1 && caught_up.malformed == 0
+        assert a.inner.plan_step() is .RollbackAndResim { .. }
+        let want = coord.inner.archive()
+        assert want.len() == 32 && uc_all_submitted(want, 2)
+        assert a.archive() == want && b.archive() == want && c.archive() == want && d.archive() == want
+        for raw in [0u8, 1, 2, 3] { uc_serve_ack(mut coord, 33, uc_seat(raw), 31)? }
+    }
+}
+
+test "UDP client recovers lost decisions, moves ports and drops stale epochs" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let config = uc_config(2)
+        let coord = UdpConsensusCoordinator.bind(uc_any(), config, UC_CONTRACT, UC_POLICY, UC_ROOM_TOKEN)?
+        defer coord.close()
+        let a = uc_open(coord.local_addr(), 0, config, uc_token(1, 0))?
+        defer a.close()
+        let b = uc_open(coord.local_addr(), 1, config, uc_token(1, 1))?
+        defer b.close()
+        uc_register(mut coord, a, uc_token(1, 0))?
+        uc_register(mut coord, b, uc_token(1, 1))?
+        uc_join(mut coord, mut a, 0)?
+        uc_join(mut coord, mut b, 0)?
+        for tick in 0..5 { uc_round(mut coord, mut a, mut b, tick)? }
+
+        // Withhold tick 5. Tick 6 exposes the gap and waits for the original.
+        let withheld = coord.close_tick_only()?
+        let later = coord.close_tick_and_broadcast()?
+        let seen = uc_listen(mut a, 6) { c => c.requested.is_some() }?
+        assert seen.decisions_held == 1 && seen.decisions_accepted == 0 && seen.recovery_requested
+        assert uc_listen(mut b, 6) { c => c.requested.is_some() }?.recovery_requested
+        assert uc_serve(mut coord, 6) { s => s.decisions_served >= 4 }?.decisions_served == 4
+        let healed = uc_listen(mut a, 6) { c => c.inner.first_unconfirmed_tick() == 7 }?
+        assert healed.decisions_accepted == 2 && healed.duplicates_ignored == 1 && healed.stale_epoch_dropped == 0
+        let _ = uc_listen(mut b, 6) { c => c.inner.first_unconfirmed_tick() == 7 }?
+        assert a.archive()[5] == withheld && a.archive()[6] == later && a.archive() == b.archive()
+        for _ in 5..7 {
+            let _ = uc_step(mut a, 0)?
+            let _ = uc_step(mut b, 0)?
+        }
+
+        // Lose the newest decision. Nothing follows it, so silence triggers recovery.
+        let last = coord.close_tick_and_broadcast()?
+        let _ = uc_listen(mut b, 7) { c => c.inner.first_unconfirmed_tick() == 8 }?
+        uc_await(a.net)?
+        a.net.poll(7)?
+        assert a.net.inbox_len() == 1
+        a.net.inbox.clear()
+        assert !a.poll_and_receive(7)?.recovery_requested
+        assert a.poll_and_receive(6 + IDLE_TICKS)?.recovery_requested
+        let _ = uc_serve(mut coord, 18) { s => s.decisions_served == 1 }?
+        let _ = uc_listen(mut a, 18) { c => c.inner.first_unconfirmed_tick() == 8 }?
+        assert a.archive()[7] == last
+        let _ = uc_step(mut a, 0)?
+        let _ = uc_step(mut b, 0)?
+
+        // Move seat 0 to another port. Keep one authentic packet from each direction.
+        let old_port = a.port()
+        uc_propose(mut a)?
+        uc_propose(mut b)?
+        let from_old_port = a.net.tx_buf.view_of().to_vec()
+        let _ = uc_serve(mut coord, 18) { s => s.proposals_accepted >= 2 }?
+        let _ = send_message_to(mut coord.net, a.local_peer, .DecisionBatch { decisions: [last.clone()] })
+        let to_old_port = coord.net.tx_buf.view_of().to_vec()
+        a.disconnect_and_reconnect_socket(uc_any())?
+        assert a.port() != old_port && a.joined
+        for _ in 0..UC_WAITS {
+            let _ = coord.poll_and_process(18)?
+            if coord.nat_rebinds() == 1 { break }
+            uc_await(coord.net)?
+        }
+        assert coord.nat_rebinds() == 1 && coord.net.peer_addr(a.local_peer)? == a.local_addr()
+        assert coord.net.peer_send_epoch(a.local_peer)?.raw == 3
+        let _ = std.sys.Net.send_to(coord.net.socket, a.local_addr(), to_old_port)?
+        let _ = uc_listen(mut a, 18) { c => c.net.dropped_stale() == 1 }?
+        let rogue = UdpNet.bind_localhost(a.local_peer, 0)?
+        defer rogue.close()
+        let _ = std.sys.Net.send_to(rogue.socket, coord.local_addr(), from_old_port)?
+        for _ in 0..UC_WAITS {
+            let _ = coord.poll_and_process(18)?
+            if coord.net.dropped_stale() == 1 { break }
+            uc_await(coord.net)?
+        }
+        assert coord.net.dropped_stale() == 1 && coord.nat_rebinds() == 1
+        assert coord.net.peer_addr(a.local_peer)? == a.local_addr()
+        let closed = coord.close_tick_and_broadcast()?
+        let _ = uc_listen(mut a, 18) { c => c.inner.first_unconfirmed_tick() == 9 }?
+        let _ = uc_listen(mut b, 18) { c => c.inner.first_unconfirmed_tick() == 9 }?
+        assert closed.tick == 8 && a.archive()[8] == closed
+        let _ = uc_step(mut a, 0)?
+        let _ = uc_step(mut b, 0)?
+
+        // Rotate in place. Proposals under epoch 1 are refused until the notice lands,
+        // and a forged epoch 1 ruling for the new range is fenced.
+        assert (try coord.rotate_host_epoch_and_notify(2, CONSENSUS_COORDINATOR_PEER, 8)).err() == .Some(.InvalidSequence)
+        coord.rotate_host_epoch_and_notify(2, CONSENSUS_COORDINATOR_PEER, 9)?
+        uc_propose(mut a)?
+        let stale = uc_serve(mut coord, 19) { s => s.stale_epoch > 0 }?
+        assert stale.proposals_accepted == 0
+        let _ = uc_listen(mut a, 19) { c => c.host_epoch() == 2 }?
+        let _ = uc_listen(mut b, 19) { c => c.host_epoch() == 2 }?
+        assert a.host_transfer() == .Some(HostTransfer { host_epoch: 2, host_peer: CONSENSUS_COORDINATOR_PEER, resume_from_tick: 9 })
+        let forged = myaku_net.TickDecisionRecord { tick: 9, host_epoch: 1, ..closed.clone() }
+        forged.entries = [.Missing { seat: uc_seat(0) }, .Missing { seat: uc_seat(1) }]
+        assert send_message_to(mut coord.net, a.local_peer, .DecisionBatch { decisions: [move forged] })
+        let fenced: u64 = 0
+        for _ in 0..UC_WAITS {
+            fenced += a.poll_and_receive(19)?.stale_epoch_dropped
+            if fenced > 0 { break }
+            uc_await(a.net)?
+        }
+        assert fenced == 1 && a.archive().len() == 9
+        // The notice made both clients resend, so no scheduled input was lost.
+        uc_propose(mut b)?
+        let _ = uc_serve(mut coord, 19) { s => s.proposals_accepted >= 4 }?
+        let _ = coord.close_tick_and_broadcast()?
+        let _ = uc_listen(mut a, 19) { c => c.inner.first_unconfirmed_tick() == 10 }?
+        let _ = uc_listen(mut b, 19) { c => c.inner.first_unconfirmed_tick() == 10 }?
+        let _ = uc_step(mut a, 0)?
+        let _ = uc_step(mut b, 0)?
+        for tick in 20..25 { uc_round(mut coord, mut a, mut b, tick)? }
+        assert a.archive() == b.archive() && a.archive() == coord.inner.archive()
+        assert a.archive()[9].host_epoch == 2 && a.archive()[9].membership_changes.len() == 1
+        assert a.inner.host_epoch() == 2 && a.archive().len() == 15
+    }
+}
+
+test "UDP clients follow a host transfer and ignore the former host" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let config = uc_config(2)
+        let successor = myaku_net.PeerId { raw: 2 }
+        let first = UdpConsensusCoordinator.bind(uc_any(), config, UC_CONTRACT, UC_POLICY, UC_ROOM_TOKEN)?
+        defer first.close()
+        let a = uc_open(first.local_addr(), 0, config, uc_token(1, 0))?
+        defer a.close()
+        let b = uc_open(first.local_addr(), 1, config, uc_token(1, 1))?
+        defer b.close()
+        uc_register(mut first, a, uc_token(1, 0))?
+        uc_register(mut first, b, uc_token(1, 1))?
+        uc_join(mut first, mut a, 0)?
+        uc_join(mut first, mut b, 0)?
+        for tick in 0..10 { uc_round(mut first, mut a, mut b, tick)? }
+        // Seat 1 never sees the last tick of the old epoch.
+        uc_propose(mut a)?
+        uc_propose(mut b)?
+        let _ = uc_serve(mut first, 10) { s => s.proposals_accepted >= 2 }?
+        let tail = first.close_tick_and_broadcast()?
+        let _ = uc_listen(mut a, 10) { c => c.inner.first_unconfirmed_tick() == 11 }?
+        let _ = uc_step(mut a, 0)?
+        first.hand_off_and_notify(2, successor)?
+        assert (try first.close_tick_and_broadcast()).err() == .Some(.NotEligible)
+        assert (try first.rotate_host_epoch_and_notify(3, successor, 11)).err() == .Some(.NotEligible)
+        let _ = uc_listen(mut a, 10) { c => c.host_transfer().is_some() }?
+        assert a.host_transfer() == .Some(HostTransfer { host_epoch: 2, host_peer: successor, resume_from_tick: 11 })
+
+        // The successor rebuilds the match from a player's own archive.
+        let second = UdpConsensusCoordinator.bind(uc_any(), config, UC_CONTRACT, UC_POLICY, UC_ROOM_TOKEN)?
+        defer second.close()
+        let altered = a.archive().to_vec()
+        altered[6].host_epoch = 2
+        assert (try second.adopt_history(altered)).is_err()
+        assert (try second.adopt_history(a.archive()[1..11])).err() == .Some(.InvalidSequence)
+        assert second.inner.current_tick() == 0
+        second.adopt_history(a.archive())?
+        assert second.inner.archive() == first.inner.archive() && second.inner.current_tick() == 11
+        assert (try second.close_tick_and_broadcast()).err() == .Some(.NotEligible)
+        uc_register(mut second, a, uc_token(2, 0))?
+        uc_register(mut second, b, uc_token(2, 1))?
+        assert second.port() != first.port()
+        second.rotate_host_epoch_and_notify(2, successor, 11)?
+
+        assert (try a.switch_coordinator_endpoint(second.local_addr(), 1, uc_token(2, 0))).err() == .Some(.StaleEpoch)
+        a.switch_coordinator_endpoint(second.local_addr(), 2, uc_token(2, 0))?
+        b.switch_coordinator_endpoint(second.local_addr(), 2, uc_token(2, 1))?
+        assert !a.joined && !b.joined
+        // Inputs made before admission wait for the new host.
+        uc_propose(mut a)?
+        let _ = uc_serve(mut second, 11) { s => s.joins_accepted == 2 }?
+        let _ = uc_listen(mut a, 11) { c => c.joined && c.host_transfer().is_some() }?
+        let _ = uc_listen(mut b, 11) { c => c.joined && c.host_transfer().is_some() && c.requested.is_some() }?
+        let _ = uc_serve(mut second, 11) { s => s.decisions_served >= 1 && s.proposals_accepted >= 5 }?
+        let _ = uc_listen(mut b, 11) { c => c.inner.first_unconfirmed_tick() == 11 }?
+        assert b.archive()[10] == tail
+        let _ = uc_step(mut b, 0)?
+
+        // The former host comes back unaware and rules on tick 11 itself.
+        first.authority = .Active
+        first.transfer = .None
+        let rival = first.close_tick_and_broadcast()?
+        assert rival.tick == 11 && rival.host_epoch == 1
+        let a_drops = a.net.dropped_auth() + a.net.dropped_unknown()
+        let _ = uc_listen(mut a, 12) { c => c.net.dropped_auth() + c.net.dropped_unknown() > a_drops }?
+        assert a.archive().len() == 11
+        let _ = uc_serve(mut second, 12) { _ => true }?
+
+        uc_propose(mut b)?
+        let resumed = uc_serve(mut second, 12) { s => s.proposals_accepted > 0 }?
+        assert resumed.stale_epoch == 0
+        let opening = second.close_tick_and_broadcast()?
+        assert opening.tick == 11 && opening.host_epoch == 2 && opening != rival
+        let _ = uc_listen(mut a, 12) { c => c.inner.first_unconfirmed_tick() == 12 }?
+        let _ = uc_listen(mut b, 12) { c => c.inner.first_unconfirmed_tick() == 12 }?
+        let _ = uc_step(mut a, 0)?
+        let _ = uc_step(mut b, 0)?
+        for tick in 13..21 { uc_round(mut second, mut a, mut b, tick)? }
+        assert a.archive().len() == 20 && a.archive() == b.archive() && a.archive() == second.inner.archive()
+        assert uc_all_submitted(a.archive(), 2)
+        assert a.inner.host_epoch() == 2 && a.inner.stats().rollback_count == 0
+    }
+}
+
+test "late UDP joiner catches up from history or learns that it is gone" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        for history in [256u32, 8] {
+            let config = myaku_net.ConsensusConfig { max_history_ticks: history, ..uc_config(2) }
+            let coord = UdpConsensusCoordinator.bind(uc_any(), config, UC_CONTRACT, UC_POLICY, UC_ROOM_TOKEN, false)?
+            defer coord.close()
+            let client = uc_open(coord.local_addr(), 0, config, uc_token(1, 0))?
+            defer client.close()
+            uc_register(mut coord, client, uc_token(1, 0))?
+            for _ in 0..60 { let _ = coord.close_tick_and_broadcast()? }
+            uc_join(mut coord, mut client, 0)?
+            let rounds: u64 = 0
+            while client.inner.first_unconfirmed_tick() < 60 && !client.history_lost {
+                let before = client.inner.first_unconfirmed_tick()
+                let _ = uc_serve(mut coord, rounds) { s => s.decisions_served > 0 || (history == 8 && s.received > 0) }?
+                let _ = uc_listen(mut client, rounds) { c => c.history_lost || c.inner.first_unconfirmed_tick() > before }?
+                rounds += 1
+                assert rounds < 20
+            }
+            if history == 256 {
+                assert client.archive().len() == 60 && client.archive()[59].tick == 59 && coord.inner.archive().is_empty()
+            } else {
+                assert client.inner.plan_step() is .HistoryExhausted { missing_tick: 0, .. }
+                assert client.archive().is_empty() && !client.poll_and_receive(99)?.recovery_requested
+            }
+        }
+    }
+}
+
+test "UDP lead feedback follows jitter and steers the client within bounds" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let config = myaku_net.ConsensusConfig { adaptive_lead: true, ..uc_config(2) }
+        let coord = UdpConsensusCoordinator.bind(uc_any(), config, UC_CONTRACT, UC_POLICY, UC_ROOM_TOKEN)?
+        defer coord.close()
+        let a = uc_open(coord.local_addr(), 0, config, uc_token(1, 0))?
+        defer a.close()
+        uc_register(mut coord, a, uc_token(1, 0))?
+        uc_join(mut coord, mut a, 0)?
+        let now: u64 = 0
+        let feedback: u64 = 0
+        for tick in 0..200 {
+            uc_propose(mut a)?
+            let _ = coord.close_tick_and_broadcast()?
+            let _ = uc_listen(mut a, now) { c => c.inner.first_unconfirmed_tick() > tick }?
+            let _ = uc_step(mut a, 0)?
+            // Every other acknowledgment takes eight ticks longer.
+            now += if tick % 2 == 0 { 9 } else { 1 }
+            feedback += uc_serve(mut coord, now) { s => s.acks > 0 }?.lead_feedback_sent
+        }
+        let controller = coord.inner.lead_controller(uc_seat(0))?
+        assert feedback > 1 && feedback < 200
+        assert controller.target_lead > 2 && a.inner.stats().lead_adjustments > 0
+        assert a.inner.stats().current_lead_ticks > 2 && a.inner.stats().current_lead_ticks <= 12
+        assert uc_listen(mut a, now) { _ => true }?.stale_epoch_dropped == 0
+    }
+}
