@@ -1,8 +1,6 @@
 # Myaku v0.3.12 Cinematic Lighting, Wet SSR, Motion Blur & Traveling Ignition Verification
 
-All Round 1 fix Metal benchmark measurements, showcase media, and visual checks below come from Phase 1 join commit `066384ab` (joining R1-F1 `5e70b87f`, R1-F2 `42c579dd`, and R1-F3 `8a40c35f` on top of Wave 1 `670cb736` and Wave 2 `73767cea`) plus the R1-F6 harness/media update in [`pkg/draw/metal_tests/cinematic_bench_tests.blood`](../../pkg/draw/metal_tests/cinematic_bench_tests.blood), executed on `Apple M5 Pro` running `macOS 26.6.2` (`BuildVersion 25G83`), `Blood 0.0.30 (#76630ce8, store vintage #0a10e4f8)`, and pinned `SDL 3.4.22`.
-
-> **Pending Phase 2 sync:** Windows 11 D3D12 (`NVIDIA GeForce RTX 3060 Ti`) DXIL re-cook/verification (R1-F4) and updated Metal acceptance tests (R1-F5) against `066384ab` are pending Phase 2 join; historical Wave 1/2 results from `670cb736` / `73767cea` are kept clearly labeled below and are not claimed for the modified `066384ab` shaders.
+All Round 1 fix Metal benchmark measurements, showcase media, acceptance suites, and cross-backend D3D12 checks below come from Phase 1 join commit `066384ab` (joining R1-F1 `5e70b87f`, R1-F2 `42c579dd`, and R1-F3 `8a40c35f` on top of Wave 1 `670cb736` and Wave 2 `73767cea`) plus the Phase 2 tracks R1-F4 (Thor Windows 11 D3D12 re-verification), R1-F5 (`fc83a61e`, hardened Metal acceptance suite in [`pkg/draw/metal_tests/cinematic_lighting_metal_tests.blood`](../../pkg/draw/metal_tests/cinematic_lighting_metal_tests.blood)), and R1-F6 (`e1433f22`, benchmark/media harness in [`pkg/draw/metal_tests/cinematic_bench_tests.blood`](../../pkg/draw/metal_tests/cinematic_bench_tests.blood)). macOS Metal checks executed on `Apple M5 Pro` running `macOS 26.6.2` (`BuildVersion 25G83`), `Blood 0.0.30 (#76630ce8, store vintage #0a10e4f8)`, and pinned `SDL 3.4.22`; Windows D3D12 checks executed on `Windows 11 Pro x64` with `NVIDIA GeForce RTX 3060 Ti` (driver `621.47`), `Blood 0.0.30`, and `SDL 3.4.22`.
 
 ## Opt-in API, Bindings, and Zero Disabled Work
 
@@ -124,16 +122,39 @@ done
 
 ### macOS Metal (`Apple M5 Pro`, `MTL_DEBUG_LAYER=1`)
 
-- **R1-F6 harness verification (`066384ab` + R1-F6 edits):**
-  - `blood lint --frozen pkg/draw/metal_tests/cinematic_bench_tests.blood`: `ok: 0 lint findings`.
-  - `MTL_DEBUG_LAYER=1 blood test --frozen pkg/draw/metal_tests/cinematic_bench_tests.blood`: **`1/1` passed** (`0` Metal validation errors, `0` unexpected PSO creates, exact pass deltas across `m=0..4`, `seek_to_tick` state-hash parity).
-- **Pending Phase 2 join (R1-F5):** Full re-run of [`pkg/draw/metal_tests/cinematic_lighting_metal_tests.blood`](../../pkg/draw/metal_tests/cinematic_lighting_metal_tests.blood) against the updated `066384ab` shaders, plus workspace-wide `blood test` sync for R1-F1/F2/F3 changes.
-- **Prior Wave 2 baseline (`73767cea`, prior to `066384ab` shader/schema edits):** `14/14` cinematic acceptance & bench tests passed and `156/156` `apps/lab/lab_app_tests.blood` passed under `MTL_DEBUG_LAYER=1`.
+- **Hardened Metal acceptance & 5-film regression suite (`R1-F5` `fc83a61e`, joined on `066384ab`):**
+  - `MTL_DEBUG_LAYER=1 blood test --frozen pkg/draw/metal_tests/cinematic_lighting_metal_tests.blood`: **`17/17` passed** (`0` Metal validation errors, `0` unexpected PSO creates, `0` lint findings).
+  - **Causal proof points newly locked in by R1-F5:**
+    - *Distant short-range projector shaft:* camera `~14.2 m` from a `max_distance = 5.0` projector yields causal `RMSE = 0.0706` (sample-region mean luma `0.0 → 0.4199`, full-frame `0.0 → 0.0137`).
+    - *Surface shadow acne & moving caster:* shadow-casting floor under `SunCascades` vs. `.None` yields `RMSE = 0.0`, `max = 0.0` (zero acne bands); moving caster away vs. over beam shifts lit luma `0.9321 → 0.0`.
+    - *Open-spoke annular motion blur:* with no backing disc behind the spokes, open-gap 3×3 sample luma shifts from `0.0011` (off) to `0.3934` (`30 fps`) and `0.1057` (`60 fps`), while foreground caliper/fender body and edge diffs stay `< 1e-4`.
+    - *Wet floor height bounds & tint:* floor `RMSE = 0.2807` while raised slab top at `y = 1.1` stays strictly dry (`RMSE = 0.0`); white vs. red `tint` yields `RMSE = 0.1223` (RGB lift `[0.4714, 0.7835, 0.9382]` → `[0.4714, 0.0328, 0.0385]`).
+    - *`PbrDefault` + `sota.outlines = true` exclusion:* `WetReflections = 0` draws, `MotionBlur = 0` draws, HDR/RGBA8 byte-identical to both switches off.
+    - *The Forgotten Kingdom dust occlusion & typed impact parity:* typed `phys3.PhysicsEvent3D` emits strictly `1` impact at tick `38` (occurrence ID `158913789952`), deduplicated by `core.OccurrenceLedger` (`cue_fires = 1`, `suppressed_duplicates = 1`); tick-0 replay reproduces bit-identical pose, state hash, `282/282` dust vertices, and vertex position/color hash `11119786709126426301`; foreground slab occlusion over `(72,42)–(81,51)` shows uncovered dust `RMSE = 0.2726`, covered `RMSE = 0.0`, and visible dust outside slab (`max_outside = 0.0674`).
+- **Benchmark/capture harness (`R1-F6` `e1433f22`, joined on `066384ab`):**
+  - `MTL_DEBUG_LAYER=1 blood test --frozen pkg/draw/metal_tests/cinematic_bench_tests.blood`: **`1/1` passed** (`0` Metal validation errors, `0` unexpected PSO creates, `0` lint findings, exact pass deltas across `m=0..4`, `seek_to_tick` state-hash parity).
+- **Workspace & Lab/Player tests (joined on `066384ab` + Phase 2):**
+  - `blood check --frozen` passed; workspace `blood lint --frozen` reported `0` findings; `tools/ci/test_shards.sh --verify` and `tools/ci/verify_player_isolation.sh` passed.
+  - `pkg/world/traveling_ignition_tests.blood` (`7/7`, including `64`-node simultaneous tick capacity, invalid `seek_to_tick`, and overflow/unreachable validation), `pkg/myaku_mcp/procgen_ops_tests.blood` (`4/4`, asserting `84` shipping shaders + all `3` new fragments), `apps/player/player_tests.blood` (`56/56`, asserting `84` shipping shaders + all `3` new fragments), and `apps/lab/lab_app_tests.blood` (`156/156`).
 
-### Windows 11 D3D12 (`NVIDIA GeForce RTX 3060 Ti`, driver `621.47`)
+### Windows 11 D3D12 (`NVIDIA GeForce RTX 3060 Ti`, driver `621.47`, commit `066384ab`)
 
-- **Pending Phase 2 join (R1-F4):** DXIL re-cook, reflection check, and live D3D12 verification on `066384ab` shaders are pending Phase 2 join.
-- **Prior Wave 1 baseline (`670cb736`, prior to `066384ab` shader/uniform edits):** `cook_dxil.ps1 -SelfTest` passed `DXC 101/101, dxv 101/101, SDL D3D12 reflection 101/101, storage 25/25 in space0` with `3/3` negative controls rejected; `90/90` Windows unit tests passed; `101/101` native D3D12 shader creations passed (`109` prewarmed PSOs, `0` unexpected gameplay creates); live `320×180` RGB8 causal RMSE checks passed without the D3D12 debug layer (disabled `RMSE = 0.0`, projected+scatter+rim `123.29`, wet SSR `42.54`, motion blur `3.42`).
+- **Structural (`cook_dxil.ps1 -SelfTest` on `066384ab`):** Passed `DXC 101/101, dxv 101/101, SDL D3D12 reflection 101/101, storage 25/25 in space0` with **`[Causal] 3/3 rejected`** (corrupt bitcode, shifted storage binding, omitted `SV_Position`). Confirmed `SV_Position` in register `0` and zero storage buffers on all three new fragments, `WetSsrUniform` exact `224` bytes (`tint_pad` @ `192`, `height_bounds` @ `208`), and exact DXIL digests:
+  - `atmosphere_light.fragment`: `t0..t3`/`s0..s3` (`space2`), `cb0..cb2` (`space3`), SHA-256 `0a5a900beef806f698c77ccfe8921d9c502cb29679b740060391d35475ef8c16`, FNV-1a `ac8afe7893abc179`
+  - `wet_ssr.fragment`: `t0..t3`/`s0..s3` (`space2`), `cb0..cb1` (`space3`), SHA-256 `eee269a2c5e04622818d22aa7f993af24a106c7957584e90fac5ead7cf98a9b1`, FNV-1a `79550ff0561783cd`
+  - `motion_blur.fragment`: `t0..t1`/`s0..s1` (`space2`), `cb0` (`space3`), SHA-256 `80c6180d8d529860ad3c16924e8c149477a6318bb847ac5651f12fcd35831c88`, FNV-1a `2821f7074ca68a7e`
+- **Observed (`066384ab` on RTX 3060 Ti, Blood `0.0.30`, SDL `3.4.22`):**
+  - Strict Blood manifest/blob validation: **`1/1` passed** (all `101` blobs + both manifests).
+  - Windows unit suites: **`84/84` passed** (`cinematic_effects 6`, `traveling_ignition 7`, `content/outdoor3d 31`, `author/outdoor3d 11`, `shader_targets 12`, `shader6 11`, `build_sdk 6`).
+  - Live D3D12 device (`direct3d12`, `dxil=true`): **`101/101` native shader creations**, `139` unique prewarmed PSOs, `156` cache hits, `0` misses, **`0` unexpected gameplay PSO creations** (D3D12 debug layer disabled).
+- **Causal (live `320×180` RTX 3060 Ti GPU readbacks on `066384ab`, RGB8 RMSE on `0..255` scale):**
+  - Disabled repeat (`0/0/0` draws): `RMSE = 0.0000` (byte-exact RGBA8 & HDR16F)
+  - Distant volumetric shaft (nearest distance `18 m` vs. `max_distance = 5 m`): `RMSE = 12.6951`
+  - Wet SSR `tint` white vs. red: `RMSE = 32.6801`
+  - Raised surface height bound included vs. excluded: `RMSE = 32.9173`; height-excluded vs. wet off: `RMSE = 0.0000` (byte-exact)
+  - Wet SSR traced vs. environment-only fallback: `RMSE = 15.5052`
+  - Moving-camera motion blur ON vs. OFF: `RMSE = 10.2001`; camera cut vs. blur OFF: `RMSE = 0.0000` (byte-exact)
+  - `desc.sota.outlines = true` auto-exclusion: `WetReflections` / `MotionBlur` draws dropped `2 / 1 → 0 / 0`
 
 ## Honest caveats / Not proven
 
@@ -142,6 +163,6 @@ done
   - **Single-ray wet & water SSR limits:** Screen-space ray marching only sees the pre-water opaque HDR color buffer (missing offscreen geometry, back-facing surfaces, and post-water transparent VFX flame quads — brazier reflections in the flagstones come from their opaque emissive cores). Without temporal accumulation, broken/sparkly reflection fragments remain visible on the rippled foreground canal in `v0312-cathedral-compare.png`.
   - **Depth-aware motion blur approximations:** `motion_blur.frag.hlsl` supports at most `4` finite annular cylinders with uniform depth-threshold rejection and no per-object velocity G-buffer; fast camera or wheel motion uses `coverage_ign` jittered linear taps along the instantaneous velocity vector.
 - **720p tail & 1080p all-on frame budget:** With the fixed `066384ab` shaders at full resolution (`scatter_steps: 32`, full-res Wet SSR, full-res Water SSR, `10`-tap Motion Blur), `1280×720 m=4` stays under `16.67 ms` on **mean (`14.611 ms`) and `p50` (`15.564 ms`)**, while **`p95` (`17.145 ms`), `p99` (`18.545 ms`), and `max` (`20.386 ms`) exceed `16.67 ms`**. At `1920×1080`, `m=4` averages **`22.253 ms` (`p95 = 27.138 ms`)**. Lowering `scatter_steps` or adding half-res volumetric scattering is the primary lever for strict 720p60/1080p60 headroom.
-- **Pending Phase 2 sync:** D3D12 DXIL re-cook/acceptance (R1-F4) and updated Metal acceptance tests (R1-F5) on `066384ab` have not yet been joined into this branch. Timed 720p/1080p frame-rate curves are Apple M5 Pro Metal only; WebGPU WGSL translation and Steam Deck (`1280×800`) hardware remain untested.
+- **Platform & hardware coverage:** Timed 720p/1080p frame-rate curves are Apple M5 Pro Metal only; Windows 11 D3D12 (`RTX 3060 Ti`) live verification ran without the D3D12 debug layer; WebGPU WGSL translation and Steam Deck (`1280×800`) hardware remain untested.
 - **Single-still `compare --toggle motion_blur` limit:** `myaku compare --toggle motion_blur` renders a single static still with no prior camera pose and no local `MotionBlurRegion3D` volumes in `CourtyardStage`, so static single-still toggles report zero pixel diff; causal 30/60 fps motion blur and camera-cut reset are verified directly in the Metal test suites.
 - **No GPU timestamp or clock queries:** `draw.Gpu` has no hardware timestamp or GPU clock query API; timings measure synchronized host record, submit, and fence wait with zero RGBA/HDR readback.
