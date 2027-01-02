@@ -17,6 +17,7 @@
 | `v0.4.0` | **[Multiplayer for creator games](#multiplayer-for-creator-games).** One game build supports offline play, player hosting and dedicated servers with Consensus and rollback. Prove the full flow with two- and four-player ping pong (`Net 09–13`). |
 | `v0.4.1` | **[Multiplayer creator tools](#multiplayer-creator-tools).** Build a playable match from a starter, diagnose rollback problems before joining and inspect a disputed point tick by tick (`Net 14–16`). |
 | `v0.4.2` | **[Self-hosted multiplayer services](#self-hosted-multiplayer-services).** Run the complete multiplayer stack on one VPS or deploy and replace individual services independently (`Net 17–20`). |
+| After `v0.4.2` · candidate | **[Player-perspective semantic senses](#player-perspective-semantic-senses).** Give agents a spoiler-free, player-POV perception snapshot (bearing, distance, light/occlusion gating, HUD text, heard cues, and declared `state`/`can`/`lacks` affordances) plus semantic play orders compiled into canonical v2 input tapes (`Observe 02–04`). |
 
 ## Shipped in `v0.3.3`
 
@@ -370,6 +371,22 @@ Use the [v0.4.0 match and replay format](#multiplayer-for-creator-games) to take
 | [**Net 18**](multiplayer-consensus-plan.md#net-18--matchmaking) | **Matchmaking.** Ship configurable queues and party matching. Allow game-defined selection rules or a completely custom matchmaker. |
 | [**Net 19**](multiplayer-consensus-plan.md#net-19--standalone-relay) | **Standalone relay.** Forward packets for player hosts and dedicated servers without requiring the other services. Keep authority and routing independent. |
 | [**Net 20**](multiplayer-consensus-plan.md#net-20--complete-self-hosted-deployment) | **Deployment proof.** Run the full flow on one VPS with external providers unavailable, including reconnects, host migration, live refereeing and independent headless verification. Recover pending results after a verifier restart. Move one service to a second machine without editing gameplay. |
+
+---
+
+## Candidate — `Observe 02–04`
+
+### Player-perspective semantic senses
+
+Myaku already provides screenshot-free authoring and debugging observation through [`pkg/observe/visibility.blood`](../pkg/observe/visibility.blood) (`128×72` object-ID + depth readback), [`myaku.scene.digest`](../pkg/myaku_mcp/engine_ops.blood), [`pkg/observe/digest.blood`](../pkg/observe/digest.blood), [`pkg/gameplay/focus.blood`](../pkg/gameplay/focus.blood), [`pkg/gameplay/interact.blood`](../pkg/gameplay/interact.blood), and `myaku qa`. Those surfaces are intentionally **omniscient** for authoring, physics debugging, and causal proofs. This candidate adds a strictly **player-knowledge** view on top so coding agents can playtest discoverability, navigation, and interaction loops without screenshots—and without cheating via god-view scene dumps.
+
+| Internal Step | Shippable outcome | Exit evidence |
+| --- | --- | --- |
+| **Observe 02** | Opt-in affordance & visibility contract (`Senses`) | Pure-Blood opt-in descriptor hook on `project` / `gameplay` exposing per-entity `{ name, state, can: [{ verb, action, reach, near, lacks }], focused, secret }` without mutating simulation state. Keep separate 2D (screen-plane) and 3D (camera-frustum) perception adapters over the `128×72` visibility/depth pass, adding bearing, distance, occlusion, edge-clipping, light/contrast legibility (`dim` / too small without leaking names), HUD text readback from `gameui`, and recently emitted audio cues. Strictly withhold unseen and `secret` items from the player view; expose god-view data only under an explicit `--all` / test-only flag. |
+| **Observe 03** | Semantic play driver & canonical v2 tape emission | Add `myaku sense` (CLI + JSON) and `myaku.observe.senses` (Code Mode MCP) supporting turn-by-turn semantic orders (`look`, `face NAME`, `go NAME`, `<verb> <target>`, `--map` seen-so-far mental map, `--find NAME`, `--try` control probing). Every order drives real player actions through the simulation step and records a deterministic canonical v2 `ProjectTickInputTape` with per-step diffs (`changed`, `newly_seen`, `heard`) and explicit `unknown` disclaimers (colour, materials, animation polish still require `render.shot` / `look compare`). |
+| **Observe 04** | Blind playtest & parity verification | Prove on both a 2D kit and a 3D scene that an agent using only player-POV `sense` discovers a hidden/locked objective, resolves its prerequisite (`lacks`), and emits a v2 tape that replays bit-identically in `myaku play --headless` and `--strict-pak` `myaku-player`. Verify every output tags *Structural* (declared affordances) vs. *Observed* (visibility, legibility, HUD/audio readback) evidence separately, and prove zero `observe`/sense symbols leak into `myaku-player`. |
+
+**Release criteria.** Reading senses must never mutate world state or alter `state_hash()`. Keep 2D and 3D spatial perception adapters cleanly separate, keep all analysis/driver code in `pkg/observe`, `pkg/lab`, and `pkg/myaku_mcp` (excluded from shipping `myaku-player` allowlists), and require recorded tapes to pass standard `ProjectTickInputTape` replay verification.
 
 ## Demand-driven engine scaling (`v0.4.0+`)
 
