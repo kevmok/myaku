@@ -1,108 +1,133 @@
 # Myaku v0.3.11 Interactive Lake & Surface Water Verification
 
-All measurements in this ledger come from source commit `0234072e` on `Apple M5 Pro` running `macOS 26.6.2` (`BuildVersion 25G83`), `Blood 0.0.30 (#76630ce8, store vintage #0a10e4f8)`, and pinned `SDL 3.4.22`.
+All Round 1 Metal measurements, acceptance checks, and showcase media below come from base commit `90ba426a` plus the committed reproducible harness in [`pkg/draw/metal_tests/water_bench_tests.blood`](../../pkg/draw/metal_tests/water_bench_tests.blood), executed on `Apple M5 Pro` running `macOS 26.6.2` (`BuildVersion 25G83`), `Blood 0.0.30 (#76630ce8, store vintage #0a10e4f8)`, and pinned `SDL 3.4.22`. The Windows 11 D3D12 hardware verification section preserves prior run data from commit `0234072e` (not re-run on `90ba426a`).
 
 ## Opt-in API, Bindings, and Cell Caps
 
-**Structural.** `RenderSettings.water_reflections` defaults to `false` in every preset ([`pkg/core/render_settings.blood`](../../pkg/core/render_settings.blood)) and is omitted from JSON wire output while off. Every new field on `WaterDef3D` ([`pkg/content/outdoor3d.blood`](../../pkg/content/outdoor3d.blood)) and `WaterParams3D` ([`pkg/draw/water3d.blood`](../../pkg/draw/water3d.blood)) defaults to off or baseline behavior:
+**Structural.** `RenderSettings.water_reflections` defaults to `false` in every preset ([`pkg/core/render_settings.blood`](../../pkg/core/render_settings.blood)) and is omitted from JSON wire output while off. Enabling SSR requires **both** `water.ssr_enabled: true` on the scene **and** `RenderSettings.water_reflections: true` (`+water_reflections` or `myaku compare --toggle water_reflections --scene <path>`). Every new field on `WaterDef3D` ([`pkg/content/outdoor3d.blood`](../../pkg/content/outdoor3d.blood)) and `WaterParams3D` ([`pkg/draw/water3d.blood`](../../pkg/draw/water3d.blood)) defaults to off or baseline behavior:
 
 - `ssr_enabled: false` (`ssr_strength: 0.75`, `ssr_max_distance: 60.0`, `ssr_thickness: 0.35`, `ssr_max_steps: 24`, `ssr_edge_fade: 0.06`, `ssr_tint: [1.0, 1.0, 1.0]`, `ssr_half_res: false`)
 - `adaptive_grid: false` (`adaptive_density: 0.65`, `adaptive_max_cells: 160`, combined hard cap `MAX_WATER_ADAPTIVE_TOTAL_CELLS = 32768`)
 - `displacing_wakes: false` (`MAX_WATER_PULSES = 8`, `MAX_WATER_CONTINUOUS_EMITTERS = 4`)
 - `wavelet_strength: 0.0` (`wavelet_scale: 1.0`, `wavelet_speed: 1.0`)
 
-**Structural.** In [`shaders/src/water3d.frag.hlsl`](../../shaders/src/water3d.frag.hlsl) and [`pkg/draw/water3d.blood`](../../pkg/draw/water3d.blood), the opaque HDR reflection copy binds to dedicated sampler slot `t5, space2` (`scene_color`), preserving `ripple_normal_tex` on `t1, space2`. Screen-space reflection UV probes clamp all four edges to `[0.002, 0.998]`. `record_water` disables SSR automatically when `!allow_ssr` (`water_reflections == false`), `cam.ortho_half_height > 0.0`, or `style_lines(desc)` is active, falling back to IBL or hemisphere reflection.
+**Structural.** In [`shaders/src/water3d.frag.hlsl`](../../shaders/src/water3d.frag.hlsl) and [`pkg/draw/water3d.blood`](../../pkg/draw/water3d.blood), the opaque HDR reflection copy binds to dedicated sampler slot `t5, space2` (`scene_color`), preserving `ripple_normal_tex` on `t1, space2`. Screen-space ray marching performs a crossing-first march with `6`-step binary refinement on depth crossings before applying thickness, continues past depth discontinuities instead of aborting on the first overshoot, computes per-pixel wake crests, and clamps all four screen-edge probes to `[0.002, 0.998]`. `record_water` disables SSR automatically when `!allow_ssr` (`water_reflections == false`), `cam.ortho_half_height > 0.0`, or `style_lines(desc)` is active, falling back to IBL or hemisphere reflection with **zero** extra draws or texture copies. When `ssr_active == true`, `ensure_water_reflection_src` executes **1** fullscreen triangle reflection-copy (or half-res downsample) pass, and `record_water` accurately accounts for **`+1` draw call and `+3` vertices** in `.Water` pass telemetry.
+
+**Structural.** `InteractionImpulse` ([`pkg/world/interaction_field.blood`](../../pkg/world/interaction_field.blood)) preserves `initial_ttl_ticks` across steps and reinsertions. `pack_water_pulses_from_field` ([`pkg/draw/water_surface.blood`](../../pkg/draw/water_surface.blood)) derives linear `age_s = (elapsed + 1) * dt_s` while `interaction_fade` only fades amplitude over the final `12` ticks, so splash wakes expand continuously without premature attenuation. Dynamic game splashes wire `world.InteractionField` via `WaterParams3D.apply_interactions` / `PbrSceneDesc.apply_interactions`; authored `wake_emitters` work automatically in scene JSON.
 
 **Structural.** `sample_water_surface`, `sample_water_float_pose`, `WaterParams3D.sync_pulses`, `WaterParams3D.apply_interactions`, `water_adaptive_grid_dims`, `water_adaptive_focus_uv`, and `water_adaptive_warp_1d` are all annotated `@budget(max_heap_allocs: 0)` in [`pkg/draw/water3d.blood`](../../pkg/draw/water3d.blood) and [`pkg/draw/water_surface.blood`](../../pkg/draw/water_surface.blood).
 
 ## Grid Cell & Vertex Budget vs. Prototype
 
-| Configuration | Water Extent (m) | Grid Dimensions | Water Cells | Grid Vertices | Total `Water` Pass Vertices¹ | Delta vs. Baseline Cells | Delta vs. Prototype Cells |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Sleeping Island v2 prototype (unshipped, `docs/roadmap.md`) | — | `416 × 432` | `179,712` | `1,078,272` | — | — | `0.0%` |
-| Baseline uniform (`defaults OFF`) | `192 × 192` | `256 × 256` | `65,536` | `393,216` | `393,228` | `0.0%` | `-63.5%` |
-| Adaptive grid (`adaptive_max_cells: 160`) | `192 × 192` | `160 × 160` | `25,600` | `153,600` | `153,612` | `-60.9%` | `-85.8%` |
-| Adaptive hard cap (`MAX_WATER_ADAPTIVE_TOTAL_CELLS`) | any | capped | `≤ 32,768` | `≤ 196,608` | — | — | `-81.8%` |
-| Calm water fast path (`wave_amplitude: 0.0`, no wakes) | `192 × 192` | `1 × 1` | `1` | `6` | `18` | `-100.0%` | `-100.0%` |
+| Configuration | Water Extent (m) | Grid Dimensions | Water Cells | Grid Vertices | Total `Water` Pass Vertices¹ | `Water` Pass Draws² | Delta vs. Baseline Cells | Delta vs. Prototype Cells |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sleeping Island v2 prototype (unshipped, `docs/roadmap.md`) | — | `416 × 432` | `179,712` | `1,078,272` | — | — | — | `0.0%` |
+| `m=0` Baseline uniform (`defaults OFF`) | `192 × 192` | `256 × 256` | `65,536` | `393,216` | `393,228` | `2` | `0.0%` | `-63.5%` |
+| `m=1` SSR Only (single-flag causal control) | `192 × 192` | `256 × 256` | `65,536` | `393,216` | `393,231` | `3` | `0.0%` | `-63.5%` |
+| `m=2` / `m=3` Adaptive grid (`adaptive_max_cells: 160`, SSR ON) | `192 × 192` | `160 × 160` | `25,600` | `153,600` | `153,615` | `3` | `-60.9%` | `-85.8%` |
+| Adaptive hard cap (`MAX_WATER_ADAPTIVE_TOTAL_CELLS`) | any | capped | `≤ 32,768` | `≤ 196,608` | — | — | — | `-81.8%` |
+| `m=4` Calm water fast path (`wave_amplitude: 0.0`, no wakes) | `192 × 192` | `1 × 1` | `1` | `6` | `18` | `2` | `-100.0%` | `-100.0%` |
 
-¹ The benchmark fixture keeps two active `world.InteractionField` splash impulses (`.Splash` and `.ImpactShock`), so `water_ripples` appends two flat foam-quad rings (`12` vertices) on top of the water plane vertices in all four modes.
+¹ The benchmark fixture keeps two active `world.InteractionField` splash impulses (`.Splash` and `.ImpactShock`), so `water_ripples` appends two flat foam-quad rings (`12` vertices) on top of the water plane vertices in all five modes. Modes with `ssr_active == true` (`m=1`, `m=2`, `m=3`) also include `+3` vertices for the fullscreen reflection-copy triangle.
+
+² `Water` pass draws count: `1` water plane draw + `1` splash-ring batch draw (`m=0`, `m=4`), plus `1` fullscreen reflection-copy / half-res downsample draw when `ssr_active == true` (`m=1`, `m=2`, `m=3`).
 
 **Structural.** `water_adaptive_grid_dims` enforces `MAX_WATER_ADAPTIVE_TOTAL_CELLS = 32768` and returns `(1, 1)` whenever `amplitude <= 1e-5 && !has_pulses`.
 
 ## Real-Metal Interactive Moving-Camera Benchmarks
 
-**Observed** (interleaved **Causal** A/B/C/D comparisons across single-flag water configurations on the identical scene, camera path, and frame count).
+**Observed** (40 fresh-process interleaved Latin-square runs from committed [`pkg/draw/metal_tests/water_bench_tests.blood`](../../pkg/draw/metal_tests/water_bench_tests.blood)).
 
 ### Methodology & Exclusions
 
-- **Fixture:** Sculpted `161 × 161` terrain lake basin (`cell_size: 0.95 m`, hex-tiled PBR ground layers with wet-band darkening), `192 × 192 m` water plane (`[-96, 96]` XZ), `assets/outdoor/sky_golden_hour.hdr` IBL + rotated directional sun, `ocean_ripple_normal.png`, hero `arch_stone.glb`, 5 `spire_redrock.glb` pillars, swaying `tree_pine.glb`/`tree_acacia.glb`/`bush_coastal.glb` and shoreline rocks/rubble (instanced into `12` batches, saving `149` draws), 2 glowing stone cairn `LocalLight3D`s, and 4 floating buoys posed each frame via `draw.sample_water_float_pose`.
-- **Camera:** Moving perspective fly camera sweeping smoothly across the foreground lake bay (`fov_y_rad: 0.92`, `y: 2.15–2.55 m`, `x: -5.5..+4.9 m`, `z: 10.2–11.2 m`) over 60 warm frames per trial after 10 untimed warmup frames.
-- **Configurations:**
+- **Fixture:** Sculpted `161 × 161` terrain lake basin (`cell_size: 0.95 m`, hex-tiled PBR ground layers with wet-band darkening), `192 × 192 m` water plane (`[-96, 96]` XZ), `assets/outdoor/sky_golden_hour.hdr` IBL + rotated directional sun, `ocean_ripple_normal.png`, hero `arch_stone.glb` on a sandbar island, 5 `spire_redrock.glb` pillars, swaying `tree_pine.glb`/`tree_acacia.glb`/`bush_coastal.glb` and shoreline rocks/rubble (instanced), 2 glowing stone cairn `LocalLight3D`s (`intensity: 4.5`), and 4 floating buoys posed each frame via `draw.sample_water_float_pose`.
+- **Camera:** Moving perspective fly camera sweeping smoothly across the foreground lake bay (`fov_y_rad: 0.92`, `y: 1.99–2.31 m`, `x: -2.8..+2.4 m`, `z: 10.45–11.35 m`) over `60` warm frames per trial after `10` untimed warmup frames.
+- **Configurations (explicitly separating single-flag causal vs. bundled comparisons):**
   - `m=0` **Baseline (defaults OFF):** `wave_amplitude: 0.036`, Gerstner waves + ripple normal map, `water_reflections: false`, `ssr_enabled: false`, `adaptive_grid: false`, `displacing_wakes: false`, `wavelet_strength: 0.0`.
-  - `m=1` **Full Interactive Lake (Full-Res SSR):** `water_reflections: true`, `ssr_enabled: true`, `ssr_half_res: false`, `ssr_max_steps: 32`, `ssr_max_distance: 75.0`, `ssr_thickness: 0.65`, `adaptive_grid: true`, `adaptive_density: 0.65`, `adaptive_max_cells: 160`, `displacing_wakes: true` (2 continuous emitters + 2 `InteractionField` impulses), `wavelet_strength: 0.85`.
-  - `m=2` **Full Interactive Lake (Half-Res SSR):** Identical to `m=1` with `ssr_half_res: true`.
-  - `m=3` **Calm Water Fast Path:** `wave_amplitude: 0.0`, `adaptive_grid: true`, `displacing_wakes: false`, `water_reflections: false`, `ssr_enabled: false`.
-- **Interleaving:** 32 fresh OS processes (`BLOOD_NO_VERDICT_CACHE=1`), 4 rotated Latin-square rounds per resolution (`0 1 2 3`, `1 2 3 0`, `2 3 0 1`, `3 0 1 2`), alternating `1280×720` and `1920×1080` each round (`n = 4 × 60 = 240` timed frames per config per resolution).
+  - `m=1` **SSR Only (single-flag causal control):** Identical to `m=0` **except** `water_reflections: true, ssr_enabled: true` (`ssr_strength: 0.90`, `ssr_max_distance: 75.0`, `ssr_thickness: 0.65`, `ssr_max_steps: 32`, `ssr_edge_fade: 0.06`, `ssr_half_res: false`). Isolates the exact single-flag cost of full-res SSR + its `+1` fullscreen copy draw (`+3` verts).
+  - `m=2` **Full Lake (Full-Res SSR, bundled comparison):** `m=1` **plus** `adaptive_grid: true` (`adaptive_density: 0.65`, `adaptive_max_cells: 160`), `displacing_wakes: true` (2 seamless 1.0 s-period continuous emitters + 2 `InteractionField` impulses), and `wavelet_strength: 0.45`.
+  - `m=3` **Full Lake (Half-Res SSR, bundled vs. `m=0`; single-flag `ssr_half_res` causal vs. `m=2`):** Identical to `m=2` with `ssr_half_res: true`.
+  - `m=4` **Calm Water Fast Path (`1×1`):** `wave_amplitude: 0.0`, `adaptive_grid: true`, `displacing_wakes: false`, `water_reflections: false`, `ssr_enabled: false`.
+- **Interleaving:** 40 fresh OS processes (`BLOOD_NO_VERDICT_CACHE=1`), 4 rotated Latin-square rounds per resolution (`0 1 2 3 4`, `1 2 3 4 0`, `2 3 4 0 1`, `3 4 0 1 2`), alternating `1280×720` and `1920×1080` each round (`n = 4 × 60 = 240` timed frames per config per resolution).
 - **Measurement:** Wall-clock `std.perf.now_ns()` around `acquire_command_buffer` → `PbrRenderer3D.record_pbr` (rendering to an offscreen `Bgra8UnormSrgb` color target) → `submit_and_acquire_fence` → `wait_for_fence`. `submit_p50` stops immediately after `submit_and_acquire_fence` (before fence wait).
 - **Exclusions:** **Zero RGBA/HDR readback** during timed frames; `Gpu.create_device(false)` (Metal API validation disabled for timing); excludes startup asset I/O, PSO prewarm, window swapchain acquire/vsync, and display presentation. `draw.Gpu` exposes no GPU hardware timestamp counters, so timings represent synchronized host+GPU frame completion.
-- **Reproduce command** (at commit `0234072e` with a temporary harness invoking `w2c_run_bench` in `pkg/draw/metal_tests/`):
+- **Reproduce command** (committed harness at `HEAD` on top of `90ba426a`):
 
 ```bash
+bash -c '
+set -euo pipefail
 eval "$(tools/sdl3_pin.sh --env)"
 BLOOD=/Users/kevin/.blood/toolchains/v0.0.30/blood
-ORDERS=("0 1 2 3" "1 2 3 0" "2 3 0 1" "3 0 1 2")
+ORDERS=("0 1 2 3 4" "1 2 3 4 0" "2 3 4 0 1" "3 4 0 1 2")
 for r in 0 1 2 3; do
   for m in ${ORDERS[$r]}; do
-    BLOOD_NO_VERDICT_CACHE=1 $BLOOD test pkg/draw/metal_tests --exact -k "draw_metal.w2c_bench_720p_m${m}_r${r}" --release --timeout 120
+    BLOOD_NO_VERDICT_CACHE=1 MYAKU_WATER_BENCH=1 MYAKU_WATER_BENCH_MODE=$m MYAKU_WATER_BENCH_RES=720 MYAKU_WATER_BENCH_FRAMES=60 \
+      "$BLOOD" test --frozen pkg/draw/metal_tests/water_bench_tests.blood --release --show-output --timeout 120
   done
   for m in ${ORDERS[$r]}; do
-    BLOOD_NO_VERDICT_CACHE=1 $BLOOD test pkg/draw/metal_tests --exact -k "draw_metal.w2c_bench_1080p_m${m}_r${r}" --release --timeout 120
+    BLOOD_NO_VERDICT_CACHE=1 MYAKU_WATER_BENCH=1 MYAKU_WATER_BENCH_MODE=$m MYAKU_WATER_BENCH_RES=1080 MYAKU_WATER_BENCH_FRAMES=60 \
+      "$BLOOD" test --frozen pkg/draw/metal_tests/water_bench_tests.blood --release --show-output --timeout 120
   done
 done
+'
 ```
 
-### `1280×720` Interactive Moving-Camera Results (`n = 240` per mode)
+### `1280×720` Interactive Moving-Camera Results (`n = 240` per mode, 4 rounds)
 
-| Mode | Mean (ms) | Δ Mean | `p50` (ms) | Δ `p50` | `p95` (ms) | `p99` (ms) | `[min–max]` (ms) | Submit `p50` (ms) | Round Means (ms) | Draws (`water`) | Water Verts | Total Verts | PSO Hitches |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
-| `m=0` Baseline (defaults OFF) | 3.179 | +0.000 | 1.782 | +0.000 | 5.882 | 5.969 | `[1.527–5.982]` | 0.208 | `[3.268, 3.177, 3.157, 3.113]` | 109 (2) | 393,228 | 1,722,507 | 0 |
-| `m=1` Full Lake (Full-Res SSR) | 4.213 | +1.034 | 4.720 | +2.938 | 6.419 | 6.518 | `[2.039–9.524]` | 0.213 | `[4.276, 4.157, 4.186, 4.232]` | 109 (2) | 153,612 | 1,482,891 | 0 |
-| `m=2` Full Lake (Half-Res SSR) | 4.166 | +0.987 | 4.110 | +2.328 | 6.396 | 6.507 | `[2.017–6.582]` | 0.213 | `[4.164, 4.172, 4.171, 4.158]` | 109 (2) | 153,612 | 1,482,891 | 0 |
-| `m=3` Calm Water Fast Path | 2.994 | −0.185 | 1.660 | −0.122 | 5.775 | 5.905 | `[1.455–9.244]` | 0.209 | `[3.039, 2.946, 2.944, 3.046]` | 109 (2) | 18 | 1,329,297 | 0 |
+| Mode | Mean (ms) | Δ Mean | `p50` (ms)¹ | Δ `p50` | `p95` (ms)¹ | `p99` (ms)¹ | `[min–max]` (ms) | Submit `p50` (ms) | Round Means (ms) | Max Dev from Mean | Draws (`water`) | Water Verts | Total Verts | PSO Hitches |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| `m=0` Baseline (defaults OFF) | 3.727 | +0.000 | 3.030 | +0.000 | 6.401 | 6.542 | `[1.552–7.128]` | 0.211 | `[3.060, 3.773, 3.757, 4.317]` | `±0.667` | 105 (2) | 393,228 | 1,546,584 | 0 |
+| `m=1` SSR Only (single-flag) | 4.685 | +0.958 | 5.307 | +2.277 | 6.868 | 8.616 | `[1.919–10.613]` | 0.208 | `[3.907, 4.712, 4.812, 5.309]` | `±0.778` | 106 (3) | 393,231 | 1,546,587 | 0 |
+| `m=2` Full Lake (Full-Res SSR, bundled) | 5.142 | +1.415 | 6.181 | +3.151 | 7.173 | 9.341 | `[2.122–11.575]` | 0.223 | `[4.237, 5.361, 5.172, 5.798]` | `±0.906` | 106 (3) | 153,615 | 1,306,971 | 0 |
+| `m=3` Full Lake (Half-Res SSR, bundled) | 5.045 | +1.318 | 6.243 | +3.213 | 7.636 | 8.829 | `[2.060–11.313]` | 0.219 | `[4.182, 5.510, 5.092, 5.396]` | `±0.863` | 106 (3) | 153,615 | 1,306,971 | 0 |
+| `m=4` Calm Water Fast Path (`1×1`) | 3.600 | −0.127 | 2.374 | −0.656 | 6.382 | 8.201 | `[1.487–10.940]` | 0.213 | `[3.102, 3.653, 3.493, 4.154]` | `±0.553` | 105 (2) | 18 | 1,153,374 | 0 |
 
-### `1920×1080` Interactive Moving-Camera Results (`n = 240` per mode)
+### `1920×1080` Interactive Moving-Camera Results (`n = 240` per mode, 4 rounds)
 
-| Mode | Mean (ms) | Δ Mean | `p50` (ms) | Δ `p50` | `p95` (ms) | `p99` (ms) | `[min–max]` (ms) | Submit `p50` (ms) | Round Means (ms) | Draws (`water`) | Water Verts | Total Verts | PSO Hitches |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
-| `m=0` Baseline (defaults OFF) | 5.157 | +0.000 | 6.369 | +0.000 | 6.979 | 7.085 | `[2.545–9.932]` | 0.213 | `[5.101, 5.215, 5.174, 5.136]` | 109 (2) | 393,228 | 1,722,507 | 0 |
-| `m=1` Full Lake (Full-Res SSR) | 7.259 | +2.102 | 7.716 | +1.346 | 8.067 | 10.878 | `[3.588–11.862]` | 0.217 | `[7.236, 7.368, 7.146, 7.285]` | 109 (2) | 153,612 | 1,482,891 | 0 |
-| `m=2` Full Lake (Half-Res SSR) | 7.115 | +1.958 | 7.582 | +1.212 | 8.000 | 10.846 | `[3.559–11.195]` | 0.217 | `[7.191, 7.197, 6.984, 7.090]` | 109 (2) | 153,612 | 1,482,891 | 0 |
-| `m=3` Calm Water Fast Path | 4.906 | −0.251 | 6.250 | −0.119 | 6.830 | 9.906 | `[2.409–10.626]` | 0.212 | `[4.880, 4.905, 4.952, 4.886]` | 109 (2) | 18 | 1,329,297 | 0 |
+| Mode | Mean (ms) | Δ Mean | `p50` (ms)¹ | Δ `p50` | `p95` (ms)¹ | `p99` (ms)¹ | `[min–max]` (ms) | Submit `p50` (ms) | Round Means (ms) | Max Dev from Mean | Draws (`water`) | Water Verts | Total Verts | PSO Hitches |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| `m=0` Baseline (defaults OFF) | 6.727 | +0.000 | 7.407 | +0.000 | 8.390 | 11.963 | `[2.477–12.917]` | 0.221 | `[5.054, 6.586, 7.755, 7.515]` | `±1.674` | 105 (2) | 393,228 | 1,546,584 | 0 |
+| `m=1` SSR Only (single-flag) | 9.984 | +3.257 | 9.575 | +2.168 | 13.752 | 14.957 | `[3.434–17.239]` | 0.249 | `[7.093, 11.191, 10.892, 10.762]` | `±2.892` | 106 (3) | 393,231 | 1,546,587 | 0 |
+| `m=2` Full Lake (Full-Res SSR, bundled) | 10.972 | +4.245 | 10.736 | +3.329 | 14.159 | 15.758 | `[3.697–18.547]` | 0.248 | `[7.944, 10.040, 11.298, 14.608]` | `±3.635` | 106 (3) | 153,615 | 1,306,971 | 0 |
+| `m=3` Full Lake (Half-Res SSR, bundled) | 9.530 | +2.803 | 9.118 | +1.711 | 12.916 | 13.926 | `[3.776–15.299]` | 0.245 | `[7.809, 9.126, 9.834, 11.351]` | `±1.821` | 106 (3) | 153,615 | 1,306,971 | 0 |
+| `m=4` Calm Water Fast Path (`1×1`) | 6.365 | −0.362 | 7.162 | −0.245 | 8.433 | 9.635 | `[2.445–13.109]` | 0.208 | `[5.406, 6.090, 5.962, 8.001]` | `±1.636` | 105 (2) | 18 | 1,153,374 | 0 |
 
-**Causal.** Flipping only the water options from `m=0` to `m=1` (`Full-Res SSR + Adaptive + Wakes + Wavelets`) adds `+1.034 ms` mean at `720p` and `+2.102 ms` mean at `1080p` while cutting water vertices by `60.9%` (`393,228 → 153,612`) and keeping total draw calls identical (`109`) and gameplay PSO creations at `0`. Switching `ssr_half_res` from `false` to `true` (`m=1 → m=2`) saves `0.047 ms` mean / `0.610 ms` `p50` at `720p` and `0.144 ms` mean / `0.134 ms` `p50` at `1080p`. Zeroing `wave_amplitude` with `adaptive_grid: true` and `displacing_wakes: false` (`m=3`) triggers the `1 × 1` (`6` grid-vertex + `12` splash-ring-vertex) fast path and beats baseline by `−0.185 ms` mean at `720p` and `−0.251 ms` mean at `1080p`.
+¹ `p50`, `p95`, `p99`, and `Submit p50` report the arithmetic mean of the 4 per-round percentiles (`[min–max]` spans all 240 frames).
 
-> **Note on bimodal `p50`:** Because the camera sweeps between open-bay frames and denser island/arch/tree angles across 60 frames with synchronous fence waits, Apple Silicon GPU clock scaling creates a bimodal distribution (especially visible at `720p` where `m=0` `p50=1.782 ms` vs. `mean=3.179 ms`, `p95=5.882 ms`). Both `mean` and `round_means` remain tightly grouped across all 4 rotated rounds (within `±0.11 ms` per mode).
+**Causal.**
+- **Single-flag SSR cost (`m=0 → m=1`):** Enabling only `water_reflections: true, ssr_enabled: true` adds exactly **`+1` fullscreen copy draw** (`105 → 106`, `.Water` `2 → 3`) and **`+3` vertices** (`393,228 → 393,231`), with `0` gameplay PSO creations, costing **`+0.958 ms` mean at `720p`** (`+0.847 ms` in quiet Round 0) and **`+3.257 ms` mean at `1080p`** (`+2.039 ms` in quiet Round 0).
+- **Bundled Full Lake (`m=0 → m=2`):** Turning on full-res SSR + adaptive grid + displacing wakes + `wavelet_strength: 0.45` cuts water vertices by **`60.9%`** (`393,228 → 153,615`), adds `+1` copy draw (`105 → 106`), keeps gameplay PSO creations at `0`, and adds **`+1.415 ms` mean at `720p`** (`+1.177 ms` in Round 0) and **`+4.245 ms` mean at `1080p`** (`+2.890 ms` in Round 0).
+- **Single-flag `ssr_half_res` (`m=2 → m=3`):** Switching only `ssr_half_res` from `false` to `true` saves **`0.097 ms` mean at `720p`** (`0.055 ms` in Round 0) and **`1.442 ms` mean at `1080p`** (`0.135 ms` in Round 0).
+- **Calm Water Fast Path (`m=0 → m=4`):** Zeroing `wave_amplitude` with `adaptive_grid: true` and `displacing_wakes: false` selects the `1 × 1` (`6` grid-vertex + `12` splash-ring-vertex = `18` total) fast path, saving **`−0.127 ms` mean at `720p`** and **`−0.362 ms` mean at `1080p`** across the 4 rounds.
+
+> **Contention & spread note:** Rounds 1–3 climbed monotonically relative to Round 0 (e.g., `1080p` `m=0` rose `5.054 → 6.586 → 7.755 → 7.515 ms`; `m=2` rose `7.944 → 10.040 → 11.298 → 14.608 ms`), yielding max round-mean deviations of **`±0.906 ms` at `720p`** and **`±3.635 ms` at `1080p`**. A follow-up single `1080p m=0` probe immediately afterward measured `13.218 ms` mean (`submit_p50 = 0.580 ms` vs. `0.221 ms`), confirming external host GPU/desktop load rose during Rounds 1–3.
+>
+> **Hypothesis on bimodal `p50`:** Because the camera sweeps between open-bay angles and denser island/arch/tree angles across 60 frames with synchronous fence waits, Apple Silicon GPU clock scaling may contribute to bimodal `p50` vs. `mean` distributions (most visible at `720p`, e.g., `m=0` `p50 = 3.030 ms` vs. `mean = 3.727 ms`, `p95 = 6.401 ms`). This is a **hypothesis** only—no hardware GPU clock telemetry was recorded.
 
 ## Real-Metal Showcase Media & Integrity Checks
 
-**Observed.** Captured with Metal validation enabled (`Gpu.create_device(true)`) from the same lakeside scene and `WaterParams3D` configurations as `m=0` and `m=1` above.
+**Observed.** Recaptured from commit `90ba426a` via `MYAKU_WATER_CAPTURE=/tmp/v0311_cap` in [`pkg/draw/metal_tests/water_bench_tests.blood`](../../pkg/draw/metal_tests/water_bench_tests.blood) with Metal validation enabled (`Gpu.create_device(true)`), `wavelet_strength: 0.45`, `ssr_strength: 0.90`, and `InteractionImpulse` TTL `150` ticks (`2.5 s` at 60 Hz, stepped `3` ticks per `20 fps` GIF frame with two staggered splashes at ticks `0` and `27`).
 
 | Artifact | Dimensions & Timing | Size (bytes) | SHA-256 | Integrity Check |
 | --- | --- | ---: | --- | --- |
-| [`v0311-lake-compare.png`](../releases/media/v0.3.11/v0311-lake-compare.png) | `1920 × 720` RGBA PNG (two `960 × 720` captures) | `1,577,861` | `b54eeec51479bc9c45f802635613d2b917ae53e7e2895b4cac81ef0caa995948` | Decodes cleanly via `ffprobe`; visually inspected. |
-| [`v0311-lake-showcase.gif`](../releases/media/v0.3.11/v0311-lake-showcase.gif) | `640 × 360`, `20 fps`, `60` frames (`3.000 s` loop), palette `96` colors + Bayer dither | `4,648,686` | `f8156e89676640e2d2dc97d6d863037c786392fa7c65edb852dbc128f5e09857` | All 60 frames decode cleanly via `ffmpeg`; `signalstats YAVG` min `130.2`, max `138.2`, mean `134.3` (zero black frames); 4-frame contact sheet visually inspected. |
+| [`v0311-lake-compare.png`](../releases/media/v0.3.11/v0311-lake-compare.png) | `1920 × 720` RGBA PNG (two `960 × 720` captures + caption bar) | `1,685,077` | `2e7a065e4e94a56a40665d9be977a03a14dc6358956c2378e22e17015aa11090` | Decodes cleanly via `ffprobe`; visually inspected at high resolution. |
+| [`v0311-lake-showcase.gif`](../releases/media/v0.3.11/v0311-lake-showcase.gif) | `640 × 360`, `20 fps`, `60` frames (`3.000 s` loop), palette `96` colors + Bayer dither | `5,444,827` | `374c2ce3c22c0f08a0e58d3e39c3179366b545f7fe3757b190905af536341dd2` | All 60 frames decode cleanly via `ffprobe`/`ffmpeg`; `signalstats YAVG` min `142.9`, max `148.6`, mean `145.0` (zero black frames); 4-frame (`0, 15, 30, 45`) and 6-frame wake-progression (`18, 21, 24, 27, 30, 33`) contact sheets visually inspected. |
 
-**Causal.** Side-by-side comparison at identical camera pose (`phase = 0.10`), `time_s = 1.45`, terrain, buoys, and `InteractionField`: `m=0` (`393,228` water vertices, `110` draw calls) vs. `m=1` (`153,612` water vertices, `110` draw calls) produced HDR RGB `RMSE = 0.38503565253601`, introducing upside-down SSR reflections of the redrock pillars, pine silhouettes, stone arch, and floating buoys plus concentric displacing wake rings and crest highlights.
+**Causal.** Side-by-side comparison at identical camera pose (`phase = 0.0`), `time_s = 1.45`, terrain, buoys, and `InteractionField`: `m=0` (`107` total draws, `2` water draws, `393,228` water vertices, `1,454,706` total vertices) vs. `m=2` (`108` total draws, `3` water draws including `+1` SSR copy draw, `153,615` water vertices including `+3` SSR copy vertices, `1,215,093` total vertices) produced HDR RGB `RMSE = 0.19898486667744647` (`0` unexpected gameplay PSO creates). Crossing-first SSR with `6`-step bisection refinement yields continuous, speckle-free upside-down reflections of the stone arch, redrock pillars, pines, lanterns, and all four buoys; the staggered `150`-tick splashes produce smooth, pop-free concentric wake expansion rocking the floating buoys across the 3-second loop. (The compare capture at `phase = 0.0` shows `107/108` draws vs. `105/106` at the final benchmark frame `phase = 59/60` due to camera frustum culling; both show the exact `+1` SSR copy draw and `+3` vertices.)
 
 ## Acceptance Tests & Cross-Backend Verification (Metal + D3D12)
 
-### macOS Metal (`Apple M5 Pro`, `MTL_DEBUG_LAYER=1`, commit `e84fa67a`)
+### macOS Metal (`Apple M5 Pro`, `MTL_DEBUG_LAYER=1`, commit `90ba426a` + harness commit)
 
-- **Observed** (`MTL_DEBUG_LAYER=1 blood test --frozen pkg/draw/metal_tests/outdoor_metal_tests.blood`): `27/27` passed (including 6 new `Water 01–05` GPU acceptance tests covering opt-in zero-copy OFF baseline, `t1` ripple-normal preservation during `t5` SSR, `ssr_half_res` leak-free cleanup under `Counted`, orthographic & `style_lines` guards, edge-miss IBL/hemisphere fallback, `1 × 1` calm adaptive fast path, `≤ 32,768` cell cap + depth-write identity, `InteractionField` displacing wakes + continuous emitters with `@budget(max_heap_allocs: 0)`, CPU `sample_water_surface` vs. GPU depth-write height/XZ parity at `±0.08 m`, and filtered breeze wavelets alongside `ripple_normal_tex` with grazing shimmer bounds).
-- **Observed** (`blood test --frozen apps/lab/lab_app_tests.blood`): `150/150` passed, including `myaku compare --toggle water_reflections` option validation and live Metal `observe.compare_effect_toggle("water_reflections", ...)` with HDR metrics.
-- **Observed** (`blood test --frozen pkg/draw/water_surface_tests.blood pkg/core/render_settings_tests.blood pkg/content/outdoor3d_tests.blood pkg/author/outdoor3d_tests.blood`): `65/65` passed; `blood check --frozen && blood lint --frozen` reported `0` findings.
+- **Structural** (`blood check --frozen`): `ok: check`.
+- **Structural** (`blood lint --frozen pkg/draw/metal_tests/water_bench_tests.blood`): `ok: 0 lint findings`.
+- **Observed** (`MTL_DEBUG_LAYER=1 blood test --frozen pkg/draw/metal_tests/water_bench_tests.blood`): `1/1` passed (fast default mode verifying exact draw/vertex counts across all 5 modes: `393,228` baseline, `+1` copy draw / `+3` verts for SSR-only, `153,615` full/half-res lake, `18` calm fast path = `6` grid + `12` splash rings, `0` unexpected gameplay PSO creates).
+- **Observed** (`blood test --frozen pkg/draw/water_surface_tests.blood pkg/core/render_settings_tests.blood pkg/content/outdoor3d_tests.blood pkg/author/outdoor3d_tests.blood`): `57/57` passed.
+- **Observed** (`blood test --frozen pkg/world/living_world_tests.blood`): `4/4` passed.
+- **Observed** (`blood test --frozen apps/lab/lab_app_tests.blood`): `153/153` passed (including `myaku compare --toggle water_reflections` CLI validation, off→on and on→off toggling, non-SSR scene refusal, and live Metal `observe.compare_effect_toggle("water_reflections", ...)`).
+- **Observed** (`MTL_DEBUG_LAYER=1 blood test --frozen pkg/draw/metal_tests/outdoor_metal_tests.blood`): `26/27` passed on `90ba426a`. The sole failure (`outdoor_metal_tests.blood:1244`, `2 != 1`) is a stale assertion expecting `fb.draw_calls == 1` on an SSR-enabled open-sky fallback check after `3b890ac0` accurately began counting the `+1` fullscreen SSR reflection-copy draw (owned by sibling fix track R1-F3).
 
-### Windows 11 D3D12 (`NVIDIA GeForce RTX 3060 Ti`, driver `621.47`, commit `0234072e`)
+### Windows 11 D3D12 (`NVIDIA GeForce RTX 3060 Ti`, driver `621.47`, prior commit `0234072e` — not re-run on `90ba426a`)
 
 - **Structural** (`tools/windows/cook_dxil.ps1 -SelfTest`): `DXC 98/98, dxv 98/98, SDL D3D12 reflection 98/98, storage 25/25 in space0`. Confirmed `water3d.fragment` reflects `num_samplers: 6` (`t0..t5`/`s0..s5` in `space2`), `num_uniform_buffers: 3` (`cb0..cb2` in `space3`), `num_storage_buffers: 0`, and `SV_Position` in register `0` (`sha256: c4cdd448dd3ac1282c8430829e0206d580b66f4aac9a14bd3345d103a5eefe30`, `fnv1a: 847558698cefc3da`).
 - **Causal** (`cook_dxil.ps1 -SelfTest`): `3/3` negative controls rejected (corrupt bitcode byte, shifted storage `t0 -> t1`, omitted `SV_Position`).
@@ -112,10 +137,12 @@ done
 ## Honest caveats / Not proven
 
 - **SSR scene-space limits:** Screen-space ray marching only sees the opaque HDR color buffer copied before water runs. It cannot reflect offscreen geometry, back-facing/occluded surfaces, or post-water transparents/particles/VFX, and it turns off automatically for orthographic cameras and outlined styles (`style_lines`).
-- **Single-ray SSR aliasing at high wavelet strength:** With `wavelet_strength: 0.85` and no temporal accumulation, single-ray-per-pixel SSR shows faint stippling along steep wavelet facets where adjacent rays straddle high-contrast silhouette boundaries (e.g., dark pines vs. bright sky). Games wanting mirror-smooth lake reflections can lower `wavelet_strength` or `ssr_strength`.
+- **Single-ray SSR without temporal accumulation:** Crossing-first marching with `6`-step binary refinement eliminates the coarse-step depth-crossing gaps and midground speckle seen prior to `3b890ac0`, though single-ray-per-pixel SSR still lacks temporal accumulation and cannot resolve sub-pixel high-frequency geometry below the `scene_depth` buffer resolution.
+- **Host contention during Round 1 benchmark:** Rounds 1–3 of the 40-trial benchmark experienced rising external host GPU load (round-mean deviation up to `±0.906 ms` at `720p` and `±3.635 ms` at `1080p`), confirmed by a follow-up `1080p` baseline probe hitting `13.218 ms` mean. Quiet Round 0 baselines are cited alongside the full 4-round averages; re-running on an idle machine will tighten the spread.
 - **Deferred platforms and hardware:**
   - WebGPU `water3d` WGSL translation is deferred and untested here.
   - Steam Deck (`1280×800`) hardware performance and visual readability are untested.
-  - Windows D3D12 hardware verification ran without the D3D12 debug layer enabled and did not collect timed 720p/1080p frame-rate curves (benchmark curves above are Apple M5 Pro Metal).
-- **No GPU timestamp queries:** `draw.Gpu` has no hardware timestamp query API, so all benchmark timings are wall-clock synchronized host record + submit + fence wait (with zero RGBA readback). Isolated GPU-only shader durations are not measured.
+  - Windows D3D12 hardware verification above was collected at prior commit `0234072e` without the D3D12 debug layer enabled and without timed 720p/1080p frame-rate curves; it has not yet been re-run on `90ba426a`.
+- **No GPU timestamp or clock queries:** `draw.Gpu` has no hardware timestamp or GPU clock query API. All benchmark timings are wall-clock synchronized host record + submit + fence wait (with zero RGBA readback), and the Apple Silicon GPU clock-scaling explanation for bimodal `p50` is an unverified hypothesis.
+- **Pending sibling test assertion update:** On `90ba426a`, `outdoor_metal_tests.blood:1244` still asserts `fb.draw_calls == 1` instead of `2` for the SSR-enabled open-sky fallback check (tracked by R1-F3).
 - **Prototype baseline caveat:** The Sleeping Island v2 `416 × 432` cell count (`179,712`) is cited from [`docs/roadmap.md`](../roadmap.md) (`56.4–57.4 ms` offline 4K capture with readback); it was not re-executed on this branch because it lives outside the engine in local ignored files.
