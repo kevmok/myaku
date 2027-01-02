@@ -18,8 +18,32 @@ test "consensus dispatch rejects unsupported room settings before opening socket
     assert (try parse_consensus_options(["consensus-server", "--seat-token", "0=$MATCH_TOKEN_TEXT"])).is_err()
     assert (try parse_consensus_options(["lease-server", "--bind", "0.0.0.0:0"])).is_err()
     assert (try parse_consensus_options(["lease-server", "--max-requests", "0"])).is_err()
+    for lead in ["0", "17"] {
+        assert (try parse_consensus_options(["consensus-server", "--lead", lead.clone()])).is_err()
+        assert (try parse_consensus_options(["consensus-join", "127.0.0.1:1", "--seat", "0", "--token", MATCH_TOKEN_TEXT, "--lead", lead.clone()])).is_err()
+    }
     let doubles = parse_consensus_options(["consensus-server", "--seats", "4", "--referee", "--profile", "competitive"])?
     assert doubles.ticks == pingpong3d_mp.DOUBLES_TICKS && doubles.bind.port() == 0
+}
+
+test "only casual rooms accept one token for every seat" {
+    for profile in ["consensus", "verified"] {
+        let shared = try parse_consensus_options(["consensus-server", "--profile", profile.clone(), "--token", MATCH_TOKEN_TEXT])
+        assert shared is .Err(e) && e.detail.contains("distinct")
+    }
+    let official = ["consensus-server", "--referee", "--profile", "competitive", "--token", MATCH_TOKEN_TEXT]
+    assert (try parse_consensus_options(official)) is .Err(e) && e.detail.contains("distinct")
+    assert parse_consensus_options(["consensus-server", "--profile", "casual", "--token", MATCH_TOKEN_TEXT])?.token.is_some()
+}
+
+test "both sides derive the same fixed lead and refuse a different one" {
+    let usual = parse_consensus_options(["consensus-server"])?
+    assert usual.lead == 6 && consensus_config(usual).lead_bounds == (myaku_net.LeadBounds { min_ticks: 6, max_ticks: 6 })
+    for lead in ["1", "16"] {
+        let o = parse_consensus_options(["consensus-server", "--lead", lead.clone()])?
+        consensus_config(o).validate()?
+        assert consensus_policy(o) != consensus_policy(usual)
+    }
 }
 
 test "a mismatched referee score blocks the point even when the state hash agrees" {
@@ -108,14 +132,17 @@ priv fn check_room_processes(cli: str, cwd: str, referee: bool) -> u64
         assert c.final_state_hash == c.offline_replay_hash && c.referee_verified == referee
         assert c.duplicate_point_cues == 0 && c.confirmed_point_cues > 0
         assert c.score_team_a == a.score_team_a && c.score_team_b == a.score_team_b
+        assert c.submitted_inputs == 234 && c.accepted_inputs == 234 && c.missing_inputs == 6
     }
+    assert host.missing_seat_inputs == 12 && host.claim_disagreements == 0 && host.malformed_claims == 0
     let record = myaku_net.PortableMatchRecord.parse_json(read_file("$cwd/match.json")?)?
     assert record.source == (if referee { .TrustedReferee } else { .TrustedOperator })
     assert record.record_digest() == host.record_digest && record.claimed_final_hash == a.final_state_hash
     assert record.finalized_ticks.len() == 240 && record.peer_hashes.len() == 480
     for row in record.finalized_ticks {
         assert row.referee_state_hash.is_some() == referee
-        if row.tick >= 2 {
+        // Nobody can send input for the first --lead ticks.
+        if row.tick >= 6 {
             for entry in row.entries { assert entry is .Submitted { .. } }
         }
     }
@@ -277,6 +304,317 @@ priv fn check_player_host(cli: str, cwd: str)
     assert record.peer_hashes.len() == 96
 }
 
+// A player who reports honestly until the last tick, then lies about it. The
+// transport drops its true final hash, so the coordinator asks for the gap.
+priv const FORGED_HASH: u64 = 0xBAD_5EED
+
+priv layer HideFinalHash(last: u64): std.sys.Net needs { std.sys.Net } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let offset = platform.UDP_ENVELOPE_BYTES_V2
+        if bytes.len() > offset {
+            let msg = try myaku_net.ConsensusWire.decode(bytes[offset..])
+            if msg is .Ok(.DecisionAck { confirmed_tick, state_hash: .Some(hash), .. }) {
+                if confirmed_tick == last && hash != FORGED_HASH { return bytes.len() }
+            }
+        }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
+@derive(Copy, Eq)
+priv enum BadClaim { Forged, Garbage }
+
+priv fn play_liar(o: ConsensusOptions, kind: BadClaim, mut report: ConsensusJoinReport,
+    queue: std.sync.Shared<std.sync.Mutex<std.sys.Poller>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { LabError, myaku_net.Error, project.Error } {
+    let (net, client) = enter_room(o, queue)?
+    defer net.close()
+    defer client.close()
+    let (claim, hashes) = play_room(mut client, mut net, o, queue, mut report)?
+    if kind == .Forged {
+        hashes[o.ticks - 1] = FORGED_HASH
+        send_claim(mut client, mut net, o, queue, RoomClaim { final_hash: FORGED_HASH, score_a: 99, score_b: 98, ..claim }, hashes)?
+        return
+    }
+    let epoch = myaku_net.ConnEpoch { raw: 1 }
+    match_send(mut net, CLAIM_HOST, std.bytes.of_str("not a chunk"))?
+    let binary: Vec<u8> = [0xFF, 0xFE]
+    let bodies = [binary, std.bytes.of_str("{\"final_hash\":"), std.bytes.of_str(std.json.encode(
+        RoomClaim { initial_state_json: "{", ..claim }))]
+    for body in bodies {
+        for frame in myaku_net.fragment_v2(epoch, o.ticks, body)? { match_send(mut net, CLAIM_HOST, frame)? }
+    }
+}
+
+priv fn run_liar(o: ConsensusOptions, kind: BadClaim, mut report: ConsensusJoinReport,
+    queue: std.sync.Shared<std.sync.Mutex<std.sys.Poller>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { LabError } {
+    let hidden = if kind == .Forged { o.ticks - 1 } else { std.u64.MAX }
+    provide { RoomSockets(queue) } { provide { HideFinalHash(hidden) } {
+        play_liar(o, kind, mut report, queue) catch {
+            LabError { detail } => fail LabError { detail }
+            _ => fail LabError { detail: "the lying seat could not finish its match" }
+        }
+    } }
+}
+
+// The liar runs in this process. The coordinator and the honest player, if the
+// room has one, are installed processes.
+priv fn room_with_liar(cli: str, cwd: str, mode: str, liar: u8, kind: BadClaim, honest: bool)
+    -> (ConsensusServerReport, Option<ConsensusJoinReport>, ConsensusJoinReport, myaku_net.PortableMatchRecord)
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio }
+    fails { LabError, std.json.Bad, myaku_net.Error } {
+    let tokens = [MATCH_TOKEN_TEXT, SECOND_ROOM_TOKEN]
+    let host = room_spawn(cli, cwd, "net consensus-server $ROOM_CREDENTIALS --ticks 60 $mode --record-out liar.json --json")?
+    let played = try {
+        let addr = announced_addr(mut host)?
+        let profile = mode[mode.find("--profile") ?? 0..]
+        let args = "consensus-join $addr --seat $liar --token ${tokens[liar.to_u64()]} --ticks 60 $profile"
+        let o = parse_consensus_options(args.split(" ")) catch { UsageError { detail } => fail LabError { detail } }
+        let report = ConsensusJoinReport { seat: liar }
+        let queue = room_queue()?
+        defer queue.release_mutex()
+        defer room_close_queue(queue)
+        let seat = 1 - liar
+        let line = "net consensus-join $addr --seat $seat --token ${tokens[seat.to_u64()]} --ticks 60 $profile --json"
+        let peer: Option<str> = .None
+        if honest {
+            let child = room_spawn(cli, cwd, line)?
+            let lied = try run_liar(o, kind, mut report, queue)
+            let output = room_exit(move child)?
+            lied?
+            peer = .Some(room_output(output)?)
+        } else { run_liar(o, kind, mut report, queue)? }
+        (peer, report)
+    }
+    let server = room_exit(move host)?
+    let (peer, report) = played?
+    let survivor: Option<ConsensusJoinReport> = if peer is .Some(text) { .Some(std.json.decode<ConsensusJoinReport>(text)?) } else { .None }
+    let record = myaku_net.PortableMatchRecord.parse_json(read_file("$cwd/liar.json")?)?
+    (std.json.decode<ConsensusServerReport>(room_output(server)?)?, survivor, report, record)
+}
+
+priv fn final_hash_of(record: myaku_net.PortableMatchRecord, seat: u8) -> Option<u64> {
+    for obs in record.peer_hashes { if obs.seat == seat && obs.tick == record.claimed_final_tick { return .Some(obs.state_hash) } }
+    .None
+}
+
+priv fn check_liars(cli: str, cwd: str)
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio }
+    fails { LabError, std.json.Bad, myaku_net.Error } {
+    // A referee's ruling stands, with the lie kept beside it.
+    let (host, honest, _, record) = room_with_liar(cli, cwd, "--referee --profile competitive", 1, .Forged, true)?
+    let .Some(peer) = honest else { fail LabError { detail: "the honest player left no report" } }
+    assert peer.status == "MATCH" && peer.referee_verified && host.claim_disagreements == 1 && host.malformed_claims == 0
+    assert record.claimed_final_hash == peer.final_state_hash && record.claimed_final_hash != FORGED_HASH
+    assert host.referee_state_hash == .Some(peer.final_state_hash) && record.claimed_score_a.to_u32() == peer.score_team_a
+    assert record.claimed_score_b.to_u32() == peer.score_team_b && record.referee_ruling.is_some()
+    assert final_hash_of(record, 0) == .Some(peer.final_state_hash) && final_hash_of(record, 1) == .Some(FORGED_HASH)
+
+    // A neutral room cannot tell who lied, even when it records the lie as the
+    // claim. It keeps both hashes, so verification disputes the match.
+    for (profile, trust) in [("consensus", ""), ("verified", " $TRUST_SERVER")] {
+        let (host, honest, _, record) = room_with_liar(cli, cwd, "--profile $profile", 0, .Forged, true)?
+        let .Some(peer) = honest else { fail LabError { detail: "the honest player left no report" } }
+        assert peer.status == "MATCH" && host.claim_disagreements == 1 && record.claimed_final_hash == FORGED_HASH
+        assert record.peer_hashes.len() == 120 && record.finalized_ticks.len() == 60
+        assert final_hash_of(record, 0) == .Some(FORGED_HASH) && final_hash_of(record, 1) == .Some(peer.final_state_hash)
+        let report = myaku_net.VerificationReport.parse_json(room_run(cli, cwd, "verify-record liar.json$trust", 1)?)?
+        assert report.status == .Disputed && report.first_divergent_tick == .Some(59) && report.official_final_hash.is_none()
+    }
+
+    // Garbage is counted once and costs the honest player nothing.
+    let (host, honest, _, record) = room_with_liar(cli, cwd, "--profile verified", 0, .Garbage, true)?
+    let .Some(peer) = honest else { fail LabError { detail: "the honest player left no report" } }
+    assert peer.status == "MATCH" && host.malformed_claims == 1 && host.claim_disagreements == 1
+    assert record.claimed_final_hash == peer.final_state_hash && record.peer_hashes.len() == 120
+    let accepted = room_run(cli, cwd, "verify-record liar.json $TRUST_SERVER")?
+    assert myaku_net.VerificationReport.parse_json(accepted)?.status == .Accepted
+
+    // With nobody left to make a valid claim, the finalized inputs still decide.
+    let (host, _, alone, record) = room_with_liar(cli, cwd, "--profile verified", 0, .Garbage, false)?
+    assert host.malformed_claims == 1 && record.claimed_final_hash == alone.final_state_hash
+    assert final_hash_of(record, 0) == .Some(alone.final_state_hash) && final_hash_of(record, 1).is_none()
+}
+
+priv fn check_lead_mismatch(cli: str, cwd: str)
+    needs { std.sys.Env, std.sys.Process } fails { LabError } {
+    let host = room_spawn(cli, cwd, "net consensus-server $ROOM_CREDENTIALS --lead 6")?
+    let refused = try {
+        let addr = announced_addr(mut host)?
+        room_run(cli, cwd, "consensus-join $addr --seat 0 --token $MATCH_TOKEN_TEXT --lead 5", 1)?
+    }
+    host.abort()
+    assert refused?.contains("reason ${platform.JOIN_REJECT_POLICY}")
+}
+
+// A UDP router that holds every datagram for LINK_DELAY_NS in each direction.
+// It listens on [::1] with the coordinator's own port numbers, because the
+// coordinator tells players which port to play on. Each player socket gets its
+// own socket towards the coordinator, as behind a real NAT.
+priv const LINK_DELAY_NS: u64 = 50_000_000
+// How often an idle link checks whether the coordinator has exited.
+priv const LINK_IDLE_NS: u64 = 20_000_000
+
+@derive(Copy)
+priv struct LinkRoute {
+    // The socket that talks to the player.
+    front: u64
+    // The coordinator for a front socket, the player for any other.
+    far: std.sys.SocketAddr
+}
+
+priv struct InFlight {
+    release: u64
+    socket: u64
+    to: std.sys.SocketAddr
+    bytes: std.bytes.Bytes
+}
+
+priv linear struct SlowLink {
+    sockets: Vec<std.os.Fd>
+    poller: std.sys.Poller
+    routes: Vec<LinkRoute> = []
+    queue: Vec<InFlight> = []
+    sent: u64 = 0
+}
+
+priv fn SlowLink.open() -> SlowLink needs { std.sys.Poll } fails { std.sys.IoError } {
+    SlowLink { sockets: Vec.new_linear<std.os.Fd>(), poller: std.sys.Poll.open()? }
+}
+
+priv fn SlowLink.close(move link: SlowLink) needs { std.sys.Net, std.sys.Poll } {
+    let SlowLink { sockets, poller, .. } = move link
+    let _ = try std.sys.Poll.close(mut poller)
+    sockets.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn SlowLink.add(mut link: SlowLink, bind: std.sys.SocketAddr, front: Option<u64>, far: std.sys.SocketAddr) -> u64
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(bind)?
+    let index = link.routes.len()
+    link.routes.push(LinkRoute { front: front ?? index, far })
+    link.sockets.push_linear(move fd)
+    std.sys.Net.set_nonblocking(link.sockets.view_linear()[index], true)?
+    std.sys.Poll.register_fd(mut link.poller, link.sockets.view_linear()[index].borrow(), std.sys.Token { raw: index }, std.sys.Interest.of(.Readable))?
+    index
+}
+
+priv fn SlowLink.listen(mut link: SlowLink, server: std.sys.SocketAddr) -> u16
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let front = link.add(std.sys.SocketAddr.localhost_v6(0), .None, server)?
+    std.sys.Net.local_port(link.sockets.view_linear()[front])?
+}
+
+// Queue one datagram that arrived on `at`.
+priv fn SlowLink.carry(mut link: SlowLink, at: u64, from: std.sys.SocketAddr, move bytes: std.bytes.Bytes)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let release = std.sys.Clock.now() + LINK_DELAY_NS
+    let route = link.routes[at]
+    if route.front != at {
+        // The first control reply carries the gameplay port. Listen on it
+        // before the player can learn about it.
+        let body = platform.UDP_ENVELOPE_BYTES_V2
+        if route.front == 0 && bytes.len() == body + 2 {
+            let port = std.bytes.load_u16_le(bytes, body)
+            let known = false
+            for r in link.routes { if r.far == std.sys.SocketAddr.localhost(port) { known = true } }
+            if !known { let _ = link.add(std.sys.SocketAddr.localhost_v6(port), .None, std.sys.SocketAddr.localhost(port))? }
+        }
+        link.queue.push(InFlight { release, socket: route.front, to: route.far, bytes })
+        return
+    }
+    let back: Option<u64> = .None
+    for i in 0..link.routes.len() {
+        if i != at && link.routes[i].front == at && link.routes[i].far == from { back = .Some(i) }
+    }
+    let socket = if back is .Some(i) { i } else { link.add(std.sys.SocketAddr.localhost(0), .Some(at), from)? }
+    link.queue.push(InFlight { release, socket, to: route.far, bytes })
+}
+
+// Deliver what is due, then wait for traffic or the next release. False when idle.
+priv fn SlowLink.pump(mut link: SlowLink, mut events: Vec<std.sys.PollEvent>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    let wait = LINK_IDLE_NS
+    while link.sent < link.queue.len() {
+        let next = link.queue[link.sent].release
+        if next > now {
+            wait = std.num.min(wait, next - now)
+            break
+        }
+        // A player that already left is ordinary packet loss.
+        let _ = try std.sys.Net.send_to(link.sockets.view_linear()[link.queue[link.sent].socket],
+            link.queue[link.sent].to, link.queue[link.sent].bytes)
+        link.sent += 1
+    }
+    if std.sys.Poll.wait(mut link.poller, mut events, .Some(wait))? == 0 { return link.sent < link.queue.len() }
+    for event in events {
+        loop {
+            let bytes = std.bytes.Bytes.new()
+            let got = try std.sys.Net.recv_from(link.sockets.view_linear()[event.token.raw], mut bytes, 65535)
+            let .Ok(info) = got else { break }
+            link.carry(event.token.raw, info.addr, move bytes)?
+        }
+    }
+    true
+}
+
+// The coordinator leaves last, after both players say goodbye.
+priv fn SlowLink.serve(mut link: SlowLink, mut host: std.sys.IoChild)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LabError } {
+    let events: Vec<std.sys.PollEvent> = []
+    let deadline = std.sys.Clock.now() + 45_000_000_000
+    loop {
+        let busy = link.pump(mut events) catch { e => fail LabError { detail: "slow link: $e" } }
+        if std.sys.Clock.now() >= deadline { fail LabError { detail: "the delayed match never finished" } }
+        if busy { continue }
+        let left = host.wait_within(1) catch { e => fail LabError { detail: "cannot watch the coordinator: $e" } }
+        if left.is_some() { return }
+    }
+}
+
+priv fn check_slow_link(cli: str, cwd: str)
+    needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { LabError, std.sys.IoError, std.json.Bad, myaku_net.Error } {
+    let flags = "--ticks 240 --seed 8731 --profile competitive --json"
+    let link = SlowLink.open()?
+    defer link.close()
+    let host = room_spawn(cli, cwd, "net consensus-server --referee $ROOM_CREDENTIALS $flags --record-out slow.json")?
+    let clients = try {
+        let server = std.sys.SocketAddr.parse(announced_addr(mut host)?) catch { _ => fail LabError { detail: "invalid room address" } }
+        let port = link.listen(server) catch { e => fail LabError { detail: "cannot open the slow link: $e" } }
+        let addr = "[::1]:$port"
+        let a = room_spawn(cli, cwd, "net consensus-join $addr --seat 0 --token $MATCH_TOKEN_TEXT $flags")?
+        let b = room_spawn(cli, cwd, "net consensus-join $addr --seat 1 --token $SECOND_ROOM_TOKEN $flags") catch { e => { a.abort(); fail e } }
+        let carried = try link.serve(mut host)
+        let first = try room_exit(move a)
+        let second = room_exit(move b)?
+        carried?
+        (first?, second)
+    }
+    let server = room_exit(move host)?
+    let (first, second) = clients?
+    let report = std.json.decode<ConsensusServerReport>(room_output(server)?)?
+    let a = std.json.decode<ConsensusJoinReport>(room_output(first)?)?
+    let b = std.json.decode<ConsensusJoinReport>(room_output(second)?)?
+    // Two sockets towards the players and two per player towards the coordinator.
+    assert link.routes.len() == 6 && link.sent > 480
+    std.sys.Stdio.eprintln("[Observed] 100 ms RTT: seat 0 landed ${a.accepted_inputs}/240, seat 1 landed ${b.accepted_inputs}/240, score ${a.score_team_a}-${a.score_team_b}, rollbacks ${a.rollbacks}/${b.rollbacks}, datagrams ${link.sent}")
+    for c in [a.clone(), b.clone()] {
+        assert c.status == "MATCH" && c.ticks_confirmed == 240 && c.referee_verified && c.rollbacks > 0
+        assert c.accepted_inputs * 100 >= 240 * 95 && c.accepted_inputs + c.missing_inputs == 240
+        assert c.final_state_hash == c.offline_replay_hash && c.final_state_hash == report.final_state_hash
+        assert c.score_team_a + c.score_team_b > 0 && c.duplicate_point_cues == 0 && c.confirmed_point_cues > 0
+    }
+    assert report.missing_seat_inputs == a.missing_inputs + b.missing_inputs && report.claim_disagreements == 0
+    assert report.score_team_a == .Some(a.score_team_a.to_u16()) && report.score_team_b == .Some(b.score_team_b.to_u16())
+    let verified = myaku_net.VerificationReport.parse_json(room_run(cli, cwd, "verify-record slow.json $TRUST_REFEREE")?)?
+    assert verified.status == .Accepted && verified.publishable && verified.official_final_hash == .Some(a.final_state_hash)
+}
+
 priv fn lease_roundtrip(socket: std.os.Fd, mut poller: std.sys.Poller, addr: std.sys.SocketAddr, op: str,
     peer: u32, epoch: u32, tick: u64) -> LeaseReply needs { std.sys.Net, std.sys.Poll } fails { LabError } {
     let request = LeaseRequest { op: op.clone(), room_id: 77, peer, epoch, tick, now_tick: .Some(40) }
@@ -342,6 +680,9 @@ test "[Causal] installed Net 12 rooms, independent verification, persistent publ
         assert check_room_processes(cli, root, true)? == neutral
         check_disconnect(cli, root)?
         check_player_host(cli, root)?
+        check_lead_mismatch(cli, root)?
+        check_slow_link(cli, root)?
+        check_liars(cli, root)?
         check_leases(cli, root)?
         let json = room_run(cli, root, "fairness-bench")?
         let reports = std.json.decode<Vec<pingpong3d_mp.FairnessScenarioReport>>(json)?
