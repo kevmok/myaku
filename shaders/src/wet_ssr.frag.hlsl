@@ -55,6 +55,8 @@ cbuffer WetSsrUniform : register(b0, space3) {
     float4 ssr_params; // strength, distance, thickness, steps
     float4 gates;      // wetness threshold, max roughness, minimum normal y, authored mask
     float4 trace;      // near, edge fade, blur radius, bump strength
+    float4 tint_pad;
+    float4 height_bounds; // min Y, max Y, outward fade distance, unused
 };
 
 float3 unproject(float2 uv, float depth) {
@@ -155,6 +157,9 @@ float4 fs_main(MYAKU_RASTER_POSITION float2 uv : TEXCOORD0) : SV_Target0 {
     float raw = main_depth.SampleLevel(depth_samp, uv, 0);
     if (raw == 0) return 0;
     float3 p = unproject(uv, raw);
+    float y_gate = smoothstep(height_bounds.x - height_bounds.z, height_bounds.x, p.y)
+                 * (1 - smoothstep(height_bounds.y, height_bounds.y + height_bounds.z, p.y));
+    if (y_gate <= 0) return 0;
     float3 dx = tangent_at(uv, float2(inv_screen.x, 0), trace.x / raw, p);
     float3 dy = tangent_at(uv, float2(0, inv_screen.y), trace.x / raw, p);
     float3 n = cross(dy, dx);
@@ -163,6 +168,7 @@ float4 fs_main(MYAKU_RASTER_POSITION float2 uv : TEXCOORD0) : SV_Target0 {
     if (n.y < gates.z) return 0;
     float pixel_size = max(length(dx), length(dy));
     float3 mask = surface_mask(p, n, pixel_size);
+    mask.r *= y_gate;
     if (mask.r <= gates.x || mask.g >= gates.y) return 0;
     float2 noise = float2(weather_noise(p.xz * 15), weather_noise(p.zx * 19 + 4)) - 0.5;
     float2 slope = noise * (mask.b * mask.g * trace.w) + rain_slope(p.xz, pixel_size);
@@ -173,5 +179,9 @@ float4 fs_main(MYAKU_RASTER_POSITION float2 uv : TEXCOORD0) : SV_Target0 {
     if ((flags & 16u) != 0)
         env = overcast_radiance(env_tex.SampleLevel(env_samp, r, mask.g * max_lod).rgb, weather.w) * ibl_strength;
     float weight = ssr_params.x * smoothstep(gates.x, 1, mask.r) * (1 - smoothstep(0, gates.y, mask.g));
-    return float4(reflection(uv, p, r, view, mask.g, env), weight);
+    // Boost puddles at oblique angles while retaining 4% normal-incidence reflectance.
+    float nv = saturate(dot(n, view));
+    float f = lerp(0.04, 1.0, pow(1.0 - nv, 5.0));
+    f = lerp(f, 1.0, 0.22 * (1 - smoothstep(0.45, 1.0, nv)));
+    return float4(reflection(uv, p, r, view, mask.g, env) * tint_pad.rgb, weight * f);
 }

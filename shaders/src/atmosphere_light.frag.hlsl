@@ -30,7 +30,36 @@ cbuffer AtmosphereLightUniform : register(b0, space3) {
     float4 disc_softness;
 };
 
-float3 projected_light(float3 p, float rotation) {
+// Clip the current ray interval against one pair of projector planes.
+bool clip_slab(float origin, float direction, float lo, float hi, inout float2 interval) {
+    if (abs(direction) < 1e-8) return origin >= lo && origin <= hi;
+    float2 t = (float2(lo, hi) - origin) / direction;
+    interval.x = max(interval.x, min(t.x, t.y));
+    interval.y = min(interval.y, max(t.x, t.y));
+    return interval.y > interval.x;
+}
+
+float3 unproject(float2 uv, float depth) {
+    float4 h = mul(inv_view_proj, float4(camera_ndc(uv), depth, 1));
+    return h.xyz / h.w;
+}
+
+// Compare linear depth deltas as in wet SSR. The common near or far-near
+// scale cancels, and forward orthographic depth is already linear.
+float3 tangent_at(float2 uv, float2 step_uv, float raw, float3 p) {
+    float a = main_depth.SampleLevel(depth_samp, uv - step_uv, 0);
+    float b = main_depth.SampleLevel(depth_samp, uv + step_uv, 0);
+    bool forward = depth_flags.x == 0;
+    bool left = all(uv - step_uv >= 0) && !camera_empty(a, forward);
+    bool right = all(uv + step_uv <= 1) && !camera_empty(b, forward);
+    if (!left && !right) return 0;
+    float da = abs(a - raw), db = abs(b - raw);
+    if (!right || (left && (forward ? da < db : da * b < db * a)))
+        return p - unproject(uv - step_uv, a);
+    return unproject(uv + step_uv, b) - p;
+}
+
+float3 projected_light(float3 p, float rotation, float3 geom, float3 dx, float3 dy) {
     float3 local = p - origin_range.xyz;
     float z = dot(local, dir_surface.xyz);
     if (z <= 0 || z > origin_range.w) return 0;
@@ -49,14 +78,15 @@ float3 projected_light(float3 p, float rotation) {
     }
     float3 mask = saturate(mask_tex.SampleLevel(mask_samp, uv, 0).rgb);
     if (!any(mask > 0)) return 0;
-    // Volume samples have no receiver plane. Avoid a normal offset or screen
-    // derivatives across unrelated depth samples at silhouettes.
+    // Only air samples have no receiver plane or normal offset.
+    bool air = depth_flags.z != 1;
     float visibility = 1;
     if (depth_flags.w == 1 && (flags & 2u) != 0)
-        visibility = sunlight_visibility(p, sun_dir_and_intensity.xyz, 0, 0, rotation);
+        visibility = sunlight_visibility(p, air ? sun_dir_and_intensity.xyz : geom, dx, dy, rotation);
     if (depth_flags.w == 2 && shadow_lamp < lamp_count) {
-        float3 l = -lamp_dir_outer[shadow_lamp].xyz;
-        visibility = shadow_filter(-1, spot_light_vp, p, l, l, 0, 0, rotation);
+        float3 delta = lamp_pos_radius[shadow_lamp].xyz - p;
+        float3 l = delta * rsqrt(max(dot(delta, delta), 1e-6));
+        visibility = shadow_filter(-1, spot_light_vp, p, air ? l : geom, l, dx, dy, rotation);
     }
     return color_scatter.rgb * mask * (edge * visibility);
 }
@@ -76,26 +106,38 @@ float3 planetary_limb(float3 ray) {
 
 float4 fs_main(MYAKU_RASTER_POSITION float2 uv : TEXCOORD0) : SV_Target0 {
     float raw = main_depth.SampleLevel(depth_samp, uv, 0);
-    bool sky = depth_flags.x != 0 ? raw <= 1e-6 : raw >= 1.0 - 1e-6;
+    bool sky = camera_empty(raw, depth_flags.x == 0);
     bool ortho = depth_flags.y != 0;
     float3 ray = sky_direction(uv, orientation_inv_vp, ortho);
-    float4 world = mul(inv_view_proj, float4(camera_ndc(uv), raw, 1));
-    float3 surface = world.xyz / max(world.w, 1e-8);
     float2 pixel = uv / inv_screen;
     float rotation = screen_rotation(pixel);
     if (depth_flags.z == 1) {
         if (sky) return float4(planetary_limb(ray), 0);
         if (dir_surface.w <= 0) return 0;
-        return float4(projected_light(surface, rotation) * dir_surface.w, 0);
+        float3 surface = unproject(uv, raw);
+        float3 dx = tangent_at(uv, float2(inv_screen.x, 0), raw, surface);
+        float3 dy = tangent_at(uv, float2(0, inv_screen.y), raw, surface);
+        float3 geom = cross(dy, dx);
+        if (dot(geom, geom) < 1e-24) return 0;
+        geom = normalize(geom);
+        if (dot(geom, ray) > 0) geom = -geom;
+        return float4(projected_light(surface, rotation, geom, dx, dy) * dir_surface.w, 0);
     }
 
     float3 origin = camera_pos.xyz;
-    if (ortho) {
-        float4 near_point = mul(inv_view_proj, float4(camera_ndc(uv), 0, 1));
-        origin = near_point.xyz / near_point.w;
-    }
-    float end_t = sky ? origin_range.w : min(length(surface - origin), origin_range.w);
-    float step_size = end_t / light_flags.y;
+    if (ortho) origin = unproject(uv, 0);
+    float3 local = origin - origin_range.xyz;
+    // Start with the visible camera segment, then intersect the projector's
+    // far-aperture box. Projector range is measured along its own axis.
+    float2 interval = float2(0, 1e30);
+    if (!sky) interval.y = length(unproject(uv, raw) - origin);
+    if (!clip_slab(dot(local, right_width.xyz), dot(ray, right_width.xyz),
+                   -right_width.w, right_width.w, interval)) return 0;
+    if (!clip_slab(dot(local, up_height.xyz), dot(ray, up_height.xyz),
+                   -up_height.w, up_height.w, interval)) return 0;
+    if (!clip_slab(dot(local, dir_surface.xyz), dot(ray, dir_surface.xyz),
+                   0, origin_range.w, interval)) return 0;
+    float step_size = (interval.y - interval.x) / light_flags.y;
     float jitter = clamp(coverage_ign(pixel), 0.001, 0.999);
     float g = medium.y;
     float mu = dot(-ray, dir_surface.xyz);
@@ -103,11 +145,11 @@ float4 fs_main(MYAKU_RASTER_POSITION float2 uv : TEXCOORD0) : SV_Target0 {
     float3 sum = 0;
     float transmittance = 1;
     for (uint i = 0; i < light_flags.y; ++i) {
-        float t = (float(i) + jitter) * step_size;
+        float t = interval.x + (float(i) + jitter) * step_size;
         float3 p = origin + ray * t;
         float density = medium.x * exp(-max(0, p.y - medium.z) * medium.w);
         float tr = exp(-density * step_size);
-        sum += projected_light(p, rotation) * (transmittance * (1 - tr));
+        sum += projected_light(p, rotation, 0, 0, 0) * (transmittance * (1 - tr));
         transmittance *= tr;
     }
     return float4(sum * (phase * color_scatter.w), 0);

@@ -72,922 +72,1083 @@ struct fs_main_in
     float2 uv [[user(locn0)]];
 };
 
-fragment fs_main_out fs_main(fs_main_in in [[stage_in]], constant AtmosphereLightUniform& _697 [[buffer(0)]], constant PbrSceneUniform& _182 [[buffer(1)]], constant CascadeUniform& _197 [[buffer(2)]], texture2d<float> main_depth [[texture(0)]], texture2d_array<float> sun_depth [[texture(1)]], texture2d<float> spot_depth [[texture(2)]], texture2d<float> mask_tex [[texture(3)]], sampler depth_samp [[sampler(0)]], sampler sun_samp [[sampler(1)]], sampler spot_samp [[sampler(2)]], sampler mask_samp [[sampler(3)]])
+fragment fs_main_out fs_main(fs_main_in in [[stage_in]], constant AtmosphereLightUniform& _788 [[buffer(0)]], constant PbrSceneUniform& _218 [[buffer(1)]], constant CascadeUniform& _233 [[buffer(2)]], texture2d<float> main_depth [[texture(0)]], texture2d_array<float> sun_depth [[texture(1)]], texture2d<float> spot_depth [[texture(2)]], texture2d<float> mask_tex [[texture(3)]], sampler depth_samp [[sampler(0)]], sampler sun_samp [[sampler(1)]], sampler spot_samp [[sampler(2)]], sampler mask_samp [[sampler(3)]])
 {
     fs_main_out out = {};
-    float4 _5202;
+    float4 _6318;
     do
     {
-        float4 _1305 = main_depth.sample(depth_samp, in.uv, level(0.0));
-        float _1306 = _1305.x;
-        bool _1314 = (_697.depth_flags.x != 0u) ? (_1306 <= 9.9999999747524270787835121154785e-07) : (_1306 >= 0.999998986721038818359375);
-        bool _1317 = _697.depth_flags.y != 0u;
-        float3 _1520 = fast::normalize((_697.orientation_inv_vp * select(float4((in.uv * float2(2.0, -2.0)) + float2(-1.0, 1.0), 0.0, 1.0), float4(0.0, 0.0, 1.0, 0.0), bool4(_1317))).xyz);
-        float4 _1331 = _697.inv_view_proj * float4((in.uv * float2(2.0, -2.0)) + float2(-1.0, 1.0), _1306, 1.0);
-        float4 _1270 = _1331;
-        float3 _1338 = _1331.xyz / float3(fast::max(_1270.w, 9.9999999392252902907785028219223e-09));
-        float2 _1342 = in.uv / _182.inv_screen;
-        float _1536 = 6.283185482025146484375 * fract(52.98291778564453125 * fract(dot(floor(_1342), float2(0.067110560834407806396484375, 0.005837149918079376220703125))));
-        if (_697.depth_flags.z == 1u)
+        float4 _1709 = main_depth.sample(depth_samp, in.uv, level(0.0));
+        float _1710 = _1709.x;
+        bool _1995 = (_788.depth_flags.x == 0u) ? (_1710 == 1.0) : (_1710 == 0.0);
+        bool _1718 = _788.depth_flags.y != 0u;
+        float3 _2012 = fast::normalize((_788.orientation_inv_vp * select(float4((in.uv * float2(2.0, -2.0)) + float2(-1.0, 1.0), 0.0, 1.0), float4(0.0, 0.0, 1.0, 0.0), bool4(_1718))).xyz);
+        float2 _1727 = in.uv / _218.inv_screen;
+        float _2023 = 6.283185482025146484375 * fract(52.98291778564453125 * fract(dot(floor(_1727), float2(0.067110560834407806396484375, 0.005837149918079376220703125))));
+        if (_788.depth_flags.z == 1u)
         {
-            if (_1314)
+            if (_1995)
             {
-                float _1560 = fast::clamp(dot(_1520, _697.planet_radius.xyz), -1.0, 1.0);
-                float _1565 = acos(_1560) - _697.planet_radius.w;
-                float3 _1570 = _1520 - (_697.planet_radius.xyz * _1560);
-                float _1582 = fast::clamp(dot(_1570, _182.sun_dir_and_intensity.xyz) * rsqrt(fast::max(9.9999999392252902907785028219223e-09, dot(_1570, _1570))), 0.0, 1.0);
-                float3 _1604 = mix(_697.rim_thickness.xyz, _697.sun_rim_gain.xyz, float3(_1582 * _1582)) * ((1.0 - smoothstep(0.0, _697.rim_thickness.w, abs(_1565))) * _697.sun_rim_gain.w);
-                float3 _5201;
-                if (_697.light_flags.z != 0u)
+                float _2047 = fast::clamp(dot(_2012, _788.planet_radius.xyz), -1.0, 1.0);
+                float _2052 = acos(_2047) - _788.planet_radius.w;
+                float3 _2057 = _2012 - (_788.planet_radius.xyz * _2047);
+                float _2069 = fast::clamp(dot(_2057, _218.sun_dir_and_intensity.xyz) * rsqrt(fast::max(9.9999999392252902907785028219223e-09, dot(_2057, _2057))), 0.0, 1.0);
+                float3 _2091 = mix(_788.rim_thickness.xyz, _788.sun_rim_gain.xyz, float3(_2069 * _2069)) * ((1.0 - smoothstep(0.0, _788.rim_thickness.w, abs(_2052))) * _788.sun_rim_gain.w);
+                float3 _6317;
+                if (_788.light_flags.z != 0u)
                 {
-                    _5201 = _1604 + (_697.disc_softness.xyz * (1.0 - smoothstep(-_697.disc_softness.w, _697.disc_softness.w, _1565)));
+                    _6317 = _2091 + (_788.disc_softness.xyz * (1.0 - smoothstep(-_788.disc_softness.w, _788.disc_softness.w, _2052)));
                 }
                 else
                 {
-                    _5201 = _1604;
+                    _6317 = _2091;
                 }
-                _5202 = float4(_5201, 0.0);
+                _6318 = float4(_6317, 0.0);
                 break;
             }
-            if (_697.dir_surface.w <= 0.0)
+            if (_788.dir_surface.w <= 0.0)
             {
-                _5202 = float4(0.0);
+                _6318 = float4(0.0);
                 break;
             }
-            float3 _5200;
+            float4 _2124 = _788.inv_view_proj * float4((in.uv * float2(2.0, -2.0)) + float2(-1.0, 1.0), _1710, 1.0);
+            float4 _2112 = _2124;
+            float3 _2130 = _2124.xyz / float3(_2112.w);
+            float2 _1753 = float2(_218.inv_screen.x, 0.0);
+            float3 _6207;
             do
             {
-                float3 _1657 = _1338 - _697.origin_range.xyz;
-                float _1662 = dot(_1657, _697.dir_surface.xyz);
-                if ((_1662 <= 0.0) || (_1662 > _697.origin_range.w))
+                float4 _2162 = main_depth.sample(depth_samp, (in.uv - _1753), level(0.0));
+                float _2163 = _2162.x;
+                float4 _2170 = main_depth.sample(depth_samp, (in.uv + _1753), level(0.0));
+                float _2171 = _2170.x;
+                bool _2174 = _788.depth_flags.x == 0u;
+                bool _2184 = all((in.uv - _1753) >= float2(0.0)) && (!(_2174 ? (_2163 == 1.0) : (_2163 == 0.0)));
+                bool _2194 = all((in.uv + _1753) <= float2(1.0)) && (!(_2174 ? (_2171 == 1.0) : (_2171 == 0.0)));
+                if ((!_2184) && (!_2194))
                 {
-                    _5200 = float3(0.0);
+                    _6207 = float3(0.0);
                     break;
                 }
-                float2 _1699 = float2(dot(_1657, _697.right_width.xyz), -dot(_1657, _697.up_height.xyz)) / (float2(_697.right_width.w, _697.up_height.w) * ((_697.light_flags.w != 0u) ? 1.0 : (_1662 / _697.origin_range.w)));
-                float2 _1711 = ((float2(0.5) + (_1699 * 0.5)) * _697.mask_transform.xy) + _697.mask_transform.zw;
-                float2 _5094;
-                float _5167;
-                if (_697.light_flags.x != 0u)
+                float _2205 = abs(_2163 - _1710);
+                float _2209 = abs(_2171 - _1710);
+                if ((!_2194) || (_2184 && (_2174 ? (_2205 < _2209) : ((_2205 * _2171) < (_2209 * _2163)))))
                 {
-                    _5167 = 1.0;
-                    _5094 = fract(_1711);
+                    float4 _2273 = _788.inv_view_proj * float4(((in.uv - _1753) * float2(2.0, -2.0)) + float2(-1.0, 1.0), _2163, 1.0);
+                    float4 _2261 = _2273;
+                    _6207 = _2130 - (_2273.xyz / float3(_2261.w));
+                    break;
+                }
+                float4 _2297 = _788.inv_view_proj * float4(((in.uv + _1753) * float2(2.0, -2.0)) + float2(-1.0, 1.0), _2171, 1.0);
+                float4 _2285 = _2297;
+                _6207 = (_2297.xyz / float3(_2285.w)) - _2130;
+                break;
+            } while(false);
+            float2 _1760 = float2(0.0, _218.inv_screen.y);
+            float3 _6208;
+            do
+            {
+                float4 _2335 = main_depth.sample(depth_samp, (in.uv - _1760), level(0.0));
+                float _2336 = _2335.x;
+                float4 _2343 = main_depth.sample(depth_samp, (in.uv + _1760), level(0.0));
+                float _2344 = _2343.x;
+                bool _2347 = _788.depth_flags.x == 0u;
+                bool _2357 = all((in.uv - _1760) >= float2(0.0)) && (!(_2347 ? (_2336 == 1.0) : (_2336 == 0.0)));
+                bool _2367 = all((in.uv + _1760) <= float2(1.0)) && (!(_2347 ? (_2344 == 1.0) : (_2344 == 0.0)));
+                if ((!_2357) && (!_2367))
+                {
+                    _6208 = float3(0.0);
+                    break;
+                }
+                float _2378 = abs(_2336 - _1710);
+                float _2382 = abs(_2344 - _1710);
+                if ((!_2367) || (_2357 && (_2347 ? (_2378 < _2382) : ((_2378 * _2344) < (_2382 * _2336)))))
+                {
+                    float4 _2446 = _788.inv_view_proj * float4(((in.uv - _1760) * float2(2.0, -2.0)) + float2(-1.0, 1.0), _2336, 1.0);
+                    float4 _2434 = _2446;
+                    _6208 = _2130 - (_2446.xyz / float3(_2434.w));
+                    break;
+                }
+                float4 _2470 = _788.inv_view_proj * float4(((in.uv + _1760) * float2(2.0, -2.0)) + float2(-1.0, 1.0), _2344, 1.0);
+                float4 _2458 = _2470;
+                _6208 = (_2470.xyz / float3(_2458.w)) - _2130;
+                break;
+            } while(false);
+            float3 _1767 = cross(_6208, _6207);
+            if (dot(_1767, _1767) < 1.0000000195414813782625560981111e-24)
+            {
+                _6318 = float4(0.0);
+                break;
+            }
+            float3 _1775 = fast::normalize(_1767);
+            float3 _6209;
+            if (dot(_1775, _2012) > 0.0)
+            {
+                _6209 = -_1775;
+            }
+            else
+            {
+                _6209 = _1775;
+            }
+            float3 _6316;
+            do
+            {
+                float3 _2516 = _2130 - _788.origin_range.xyz;
+                float _2521 = dot(_2516, _788.dir_surface.xyz);
+                if ((_2521 <= 0.0) || (_2521 > _788.origin_range.w))
+                {
+                    _6316 = float3(0.0);
+                    break;
+                }
+                float2 _2558 = float2(dot(_2516, _788.right_width.xyz), -dot(_2516, _788.up_height.xyz)) / (float2(_788.right_width.w, _788.up_height.w) * ((_788.light_flags.w != 0u) ? 1.0 : (_2521 / _788.origin_range.w)));
+                float2 _2570 = ((float2(0.5) + (_2558 * 0.5)) * _788.mask_transform.xy) + _788.mask_transform.zw;
+                float2 _6210;
+                float _6283;
+                if (_788.light_flags.x != 0u)
+                {
+                    _6283 = 1.0;
+                    _6210 = fract(_2570);
                 }
                 else
                 {
-                    float2 _1633 = fast::max(abs(_1699), abs((_1711 * 2.0) - float2(1.0)));
-                    float _1733 = 1.0 - smoothstep(0.939999997615814208984375, 1.0, fast::max(_1633.x, _1633.y));
-                    if (_1733 <= 0.0)
+                    float2 _2490 = fast::max(abs(_2558), abs((_2570 * 2.0) - float2(1.0)));
+                    float _2592 = 1.0 - smoothstep(0.939999997615814208984375, 1.0, fast::max(_2490.x, _2490.y));
+                    if (_2592 <= 0.0)
                     {
-                        _5200 = float3(0.0);
+                        _6316 = float3(0.0);
                         break;
                     }
-                    _5167 = _1733;
-                    _5094 = fast::clamp(_1711, float2(0.0), float2(1.0));
+                    _6283 = _2592;
+                    _6210 = fast::clamp(_2570, float2(0.0), float2(1.0));
                 }
-                float3 _1751 = fast::clamp(mask_tex.sample(mask_samp, _5094, level(0.0)).xyz, float3(0.0), float3(1.0));
-                if (!any(_1751 > float3(0.0)))
+                float3 _2610 = fast::clamp(mask_tex.sample(mask_samp, _6210, level(0.0)).xyz, float3(0.0), float3(1.0));
+                if (!any(_2610 > float3(0.0)))
                 {
-                    _5200 = float3(0.0);
+                    _6316 = float3(0.0);
                     break;
                 }
-                float _5199;
-                if ((_697.depth_flags.w == 1u) && ((_182.flags & 2u) != 0u))
+                bool _2619 = _788.depth_flags.z != 1u;
+                float _6315;
+                if ((_788.depth_flags.w == 1u) && ((_218.flags & 2u) != 0u))
                 {
-                    float _5145;
+                    float3 _2635 = select(_6209, _218.sun_dir_and_intensity.xyz, bool3(_2619));
+                    float _6261;
                     do
                     {
-                        float _1844 = dot(_1338 - _182.camera_pos.xyz, _197.forward_falloff.xyz);
-                        if (_1844 >= _197.splits.w)
+                        float _2726 = dot(_2130 - _218.camera_pos.xyz, _233.forward_falloff.xyz);
+                        if (_2726 >= _233.splits.w)
                         {
-                            _5145 = 1.0;
+                            _6261 = 1.0;
                             break;
                         }
-                        int _1865 = (_1844 > _197.splits.z) ? 3 : ((_1844 > _197.splits.y) ? 2 : int(_1844 > _197.splits.x));
-                        float4x4 _1816 = transpose(_197.cascade_vp[_1865]);
-                        float _5113;
+                        int _2747 = (_2726 > _233.splits.z) ? 3 : ((_2726 > _233.splits.y) ? 2 : int(_2726 > _233.splits.x));
+                        float4x4 _2698 = transpose(_233.cascade_vp[_2747]);
+                        float _6229;
                         do
                         {
-                            float _1962 = (_1865 < 0) ? _182.shadow_texel_bias.z : _182.shadow_texel_bias.x;
-                            float _5095;
-                            if (_1865 < 0)
+                            float _2844 = (_2747 < 0) ? _218.shadow_texel_bias.z : _218.shadow_texel_bias.x;
+                            float _6211;
+                            if (_2747 < 0)
                             {
-                                float _1974 = fast::max(_182.lamp_dir_outer[_182.shadow_lamp].w, 0.001000000047497451305389404296875);
-                                _5095 = (((fast::max(0.0, (_197.cascade_vp[_1865] * float4(_1338, 1.0)).w) * _1962) * 2.0) * sqrt(fast::clamp(1.0 - (_1974 * _1974), 0.0, 1.0))) / _1974;
+                                float _2856 = fast::max(_218.lamp_dir_outer[_218.shadow_lamp].w, 0.001000000047497451305389404296875);
+                                _6211 = (((fast::max(0.0, (_233.cascade_vp[_2747] * float4(_2130, 1.0)).w) * _2844) * 2.0) * sqrt(fast::clamp(1.0 - (_2856 * _2856), 0.0, 1.0))) / _2856;
                             }
                             else
                             {
-                                _5095 = _197.world_texel[max(0, _1865)];
+                                _6211 = _233.world_texel[max(0, _2747)];
                             }
-                            float4 _2021 = _197.cascade_vp[_1865] * float4(_1338 + (_182.sun_dir_and_intensity.xyz * ((_5095 * 0.800000011920928955078125) * sqrt(fast::clamp(1.0 - (dot(_182.sun_dir_and_intensity.xyz, _182.sun_dir_and_intensity.xyz) * dot(_182.sun_dir_and_intensity.xyz, _182.sun_dir_and_intensity.xyz)), 0.0, 1.0)))), 1.0);
-                            float4 _1924 = _2021;
-                            if (_1924.w <= 0.0)
+                            float4 _2903 = _233.cascade_vp[_2747] * float4(_2130 + (_2635 * ((_6211 * 0.800000011920928955078125) * sqrt(fast::clamp(1.0 - (dot(_2635, _218.sun_dir_and_intensity.xyz) * dot(_2635, _218.sun_dir_and_intensity.xyz)), 0.0, 1.0)))), 1.0);
+                            float4 _2806 = _2903;
+                            if (_2806.w <= 0.0)
                             {
-                                _5113 = 1.0;
+                                _6229 = 1.0;
                                 break;
                             }
-                            float3 _2032 = _2021.xyz / float3(_1924.w);
-                            float3 _1925 = _2032;
-                            float2 _2037 = (_2032.xy * float2(0.5, -0.5)) + float2(0.5);
-                            if (((any(_2037 < float2(0.0)) || any(_2037 > float2(1.0))) || (_1925.z < 0.0)) || (_1925.z > 1.0))
+                            float3 _2914 = _2903.xyz / float3(_2806.w);
+                            float3 _2807 = _2914;
+                            float2 _2919 = (_2914.xy * float2(0.5, -0.5)) + float2(0.5);
+                            if (((any(_2919 < float2(0.0)) || any(_2919 > float2(1.0))) || (_2807.z < 0.0)) || (_2807.z > 1.0))
                             {
-                                _5113 = 1.0;
+                                _6229 = 1.0;
                                 break;
                             }
-                            float4 _2061 = _197.cascade_vp[_1865] * float4(0.0);
-                            float4 _1927 = _2061;
-                            float4 _2068 = _197.cascade_vp[_1865] * float4(0.0);
-                            float4 _1928 = _2068;
-                            float3 _1929 = (_2061.xyz - (_2032 * _1927.w)) * float3(0.5, -0.5, 1.0);
-                            float3 _1930 = (_2068.xyz - (_2032 * _1928.w)) * float3(0.5, -0.5, 1.0);
-                            float _2095 = (_1929.x * _1930.y) - (_1929.y * _1930.x);
-                            float2 _2127 = select(fast::clamp(float2((_1929.z * _1930.y) - (_1929.y * _1930.z), (_1929.x * _1930.z) - (_1929.z * _1930.x)) / float2(_2095), float2(-4.0), float2(4.0)), float2(0.0), bool2(abs(_2095) < 9.9999999600419720025001879548654e-13));
-                            float _2144 = (_1925.z - ((_1865 < 0) ? _182.shadow_texel_bias.w : _182.shadow_texel_bias.y)) - dot(abs(_2127), float2(_1962) * 0.550000011920928955078125);
-                            float _5102;
-                            if ((_197.up_pcss.w > 0.0) && (_1865 <= 0))
+                            float4 _2943 = _233.cascade_vp[_2747] * float4(_6207, 0.0);
+                            float4 _2809 = _2943;
+                            float4 _2950 = _233.cascade_vp[_2747] * float4(_6208, 0.0);
+                            float4 _2810 = _2950;
+                            float3 _2811 = (_2943.xyz - (_2914 * _2809.w)) * float3(0.5, -0.5, 1.0);
+                            float3 _2812 = (_2950.xyz - (_2914 * _2810.w)) * float3(0.5, -0.5, 1.0);
+                            float _2977 = (_2811.x * _2812.y) - (_2811.y * _2812.x);
+                            float2 _3009 = select(fast::clamp(float2((_2811.z * _2812.y) - (_2811.y * _2812.z), (_2811.x * _2812.z) - (_2811.z * _2812.x)) / float2(_2977), float2(-4.0), float2(4.0)), float2(0.0), bool2(abs(_2977) < 9.9999999600419720025001879548654e-13));
+                            float _3026 = (_2807.z - ((_2747 < 0) ? _218.shadow_texel_bias.w : _218.shadow_texel_bias.y)) - dot(abs(_3009), float2(_2844) * 0.550000011920928955078125);
+                            float _6218;
+                            if ((_233.up_pcss.w > 0.0) && (_2747 <= 0))
                             {
-                                float _5097;
-                                float _5098;
-                                _5098 = 0.0;
-                                _5097 = 0.0;
-                                float _5252;
-                                float _5253;
-                                for (int _5096 = 0; _5096 < 16; _5098 = _5253, _5097 = _5252, _5096++)
+                                float _6213;
+                                float _6214;
+                                _6214 = 0.0;
+                                _6213 = 0.0;
+                                float _6368;
+                                float _6369;
+                                for (int _6212 = 0; _6212 < 16; _6214 = _6369, _6213 = _6368, _6212++)
                                 {
-                                    float _2273 = (float(_5096) * 2.3999631404876708984375) + _1536;
-                                    float2 _2162 = (float2(cos(_2273), sin(_2273)) * sqrt((float(_5096) + 0.5) * 0.0625)) * (6.0 * _1962);
-                                    float2 _2165 = _2037 + _2162;
-                                    float _5108;
+                                    float _3155 = (float(_6212) * 2.3999631404876708984375) + _2023;
+                                    float2 _3044 = (float2(cos(_3155), sin(_3155)) * sqrt((float(_6212) + 0.5) * 0.0625)) * (6.0 * _2844);
+                                    float2 _3047 = _2919 + _3044;
+                                    float _6224;
                                     do
                                     {
-                                        if (_1865 < 0)
+                                        if (_2747 < 0)
                                         {
-                                            _5108 = spot_depth.sample(spot_samp, _2165, level(0.0)).x;
+                                            _6224 = spot_depth.sample(spot_samp, _3047, level(0.0)).x;
                                             break;
                                         }
-                                        float3 _2308 = float3(_2165, float(_1865));
-                                        _5108 = sun_depth.sample(sun_samp, _2308.xy, uint(rint(_2308.z)), level(0.0)).x;
+                                        float3 _3190 = float3(_3047, float(_2747));
+                                        _6224 = sun_depth.sample(sun_samp, _3190.xy, uint(rint(_3190.z)), level(0.0)).x;
                                         break;
                                     } while(false);
-                                    if (_5108 < (_2144 + dot(_2127, _2162)))
+                                    if (_6224 < (_3026 + dot(_3009, _3044)))
                                     {
-                                        _5253 = _5098 + ((_1865 < 0) ? (0.1500000059604644775390625 / fast::max(9.9999999747524270787835121154785e-07, 1.0 - (_5108 * (1.0 - (0.1500000059604644775390625 / fast::max(0.1500000059604644775390625, _182.lamp_pos_radius[min(5u, _182.shadow_lamp)].w)))))) : _5108);
-                                        _5252 = _5097 + 1.0;
+                                        _6369 = _6214 + ((_2747 < 0) ? (0.1500000059604644775390625 / fast::max(9.9999999747524270787835121154785e-07, 1.0 - (_6224 * (1.0 - (0.1500000059604644775390625 / fast::max(0.1500000059604644775390625, _218.lamp_pos_radius[min(5u, _218.shadow_lamp)].w)))))) : _6224);
+                                        _6368 = _6213 + 1.0;
                                     }
                                     else
                                     {
-                                        _5253 = _5098;
-                                        _5252 = _5097;
+                                        _6369 = _6214;
+                                        _6368 = _6213;
                                     }
                                 }
-                                float _5103;
-                                if (_5097 > 0.0)
+                                float _6219;
+                                if (_6213 > 0.0)
                                 {
-                                    float _2207 = _5098 / _5097;
-                                    _5103 = fast::clamp(0.800000011920928955078125 + (((_1865 < 0) ? ((_1924.w - _2207) / fast::max(_2207, 0.1500000059604644775390625)) : ((_1925.z - _2207) / length(_1816[2].xyz))) * 5.0), 0.800000011920928955078125, 8.0);
+                                    float _3089 = _6214 / _6213;
+                                    _6219 = fast::clamp(0.800000011920928955078125 + (((_2747 < 0) ? ((_2806.w - _3089) / fast::max(_3089, 0.1500000059604644775390625)) : ((_2807.z - _3089) / length(_2698[2].xyz))) * 5.0), 0.800000011920928955078125, 8.0);
                                 }
                                 else
                                 {
-                                    _5103 = 1.7000000476837158203125;
+                                    _6219 = 1.7000000476837158203125;
                                 }
-                                _5102 = _5103;
+                                _6218 = _6219;
                             }
                             else
                             {
-                                _5102 = 1.7000000476837158203125;
+                                _6218 = 1.7000000476837158203125;
                             }
-                            float _5100;
-                            _5100 = 0.0;
-                            float _2257;
-                            for (int _5099 = 0; _5099 < 16; _5100 = _2257, _5099++)
+                            float _6216;
+                            _6216 = 0.0;
+                            float _3139;
+                            for (int _6215 = 0; _6215 < 16; _6216 = _3139, _6215++)
                             {
-                                float _2320 = (float(_5099) * 2.3999631404876708984375) + _1536;
-                                float2 _2244 = (float2(cos(_2320), sin(_2320)) * sqrt((float(_5099) + 0.5) * 0.0625)) * (_1962 * _5102);
-                                float2 _2252 = _2037 + _2244;
-                                float _5105;
+                                float _3202 = (float(_6215) * 2.3999631404876708984375) + _2023;
+                                float2 _3126 = (float2(cos(_3202), sin(_3202)) * sqrt((float(_6215) + 0.5) * 0.0625)) * (_2844 * _6218);
+                                float2 _3134 = _2919 + _3126;
+                                float _6221;
                                 do
                                 {
-                                    if (_1865 < 0)
+                                    if (_2747 < 0)
                                     {
-                                        _5105 = spot_depth.sample(spot_samp, _2252, level(0.0)).x;
+                                        _6221 = spot_depth.sample(spot_samp, _3134, level(0.0)).x;
                                         break;
                                     }
-                                    float3 _2355 = float3(_2252, float(_1865));
-                                    _5105 = sun_depth.sample(sun_samp, _2355.xy, uint(rint(_2355.z)), level(0.0)).x;
+                                    float3 _3237 = float3(_3134, float(_2747));
+                                    _6221 = sun_depth.sample(sun_samp, _3237.xy, uint(rint(_3237.z)), level(0.0)).x;
                                     break;
                                 } while(false);
-                                _2257 = _5100 + step(_2144 + dot(_2127, _2244), _5105);
+                                _3139 = _6216 + step(_3026 + dot(_3009, _3126), _6221);
                             }
-                            _5113 = _5100 * 0.0625;
+                            _6229 = _6216 * 0.0625;
                             break;
                         } while(false);
-                        float _1888 = smoothstep(_197.splits[_1865] * 0.89999997615814208984375, _197.splits[_1865], _1844);
-                        float _5144;
-                        if (_1888 > 0.0)
+                        float _2770 = smoothstep(_233.splits[_2747] * 0.89999997615814208984375, _233.splits[_2747], _2726);
+                        float _6260;
+                        if (_2770 > 0.0)
                         {
-                            float _5143;
-                            if (_1865 < 3)
+                            float _6259;
+                            if (_2747 < 3)
                             {
-                                int _1896 = _1865 + 1;
-                                int _1898 = _1865 + 1;
-                                float4x4 _1826 = transpose(_197.cascade_vp[_1898]);
-                                float _5132;
+                                int _2778 = _2747 + 1;
+                                int _2780 = _2747 + 1;
+                                float4x4 _2708 = transpose(_233.cascade_vp[_2780]);
+                                float _6248;
                                 do
                                 {
-                                    float _2405 = (_1896 < 0) ? _182.shadow_texel_bias.z : _182.shadow_texel_bias.x;
-                                    float _5114;
-                                    if (_1896 < 0)
+                                    float _3287 = (_2778 < 0) ? _218.shadow_texel_bias.z : _218.shadow_texel_bias.x;
+                                    float _6230;
+                                    if (_2778 < 0)
                                     {
-                                        float _2417 = fast::max(_182.lamp_dir_outer[_182.shadow_lamp].w, 0.001000000047497451305389404296875);
-                                        _5114 = (((fast::max(0.0, (_197.cascade_vp[_1898] * float4(_1338, 1.0)).w) * _2405) * 2.0) * sqrt(fast::clamp(1.0 - (_2417 * _2417), 0.0, 1.0))) / _2417;
+                                        float _3299 = fast::max(_218.lamp_dir_outer[_218.shadow_lamp].w, 0.001000000047497451305389404296875);
+                                        _6230 = (((fast::max(0.0, (_233.cascade_vp[_2780] * float4(_2130, 1.0)).w) * _3287) * 2.0) * sqrt(fast::clamp(1.0 - (_3299 * _3299), 0.0, 1.0))) / _3299;
                                     }
                                     else
                                     {
-                                        _5114 = _197.world_texel[max(0, _1896)];
+                                        _6230 = _233.world_texel[max(0, _2778)];
                                     }
-                                    float4 _2464 = _197.cascade_vp[_1898] * float4(_1338 + (_182.sun_dir_and_intensity.xyz * ((_5114 * 0.800000011920928955078125) * sqrt(fast::clamp(1.0 - (dot(_182.sun_dir_and_intensity.xyz, _182.sun_dir_and_intensity.xyz) * dot(_182.sun_dir_and_intensity.xyz, _182.sun_dir_and_intensity.xyz)), 0.0, 1.0)))), 1.0);
-                                    float4 _2367 = _2464;
-                                    if (_2367.w <= 0.0)
+                                    float4 _3346 = _233.cascade_vp[_2780] * float4(_2130 + (_2635 * ((_6230 * 0.800000011920928955078125) * sqrt(fast::clamp(1.0 - (dot(_2635, _218.sun_dir_and_intensity.xyz) * dot(_2635, _218.sun_dir_and_intensity.xyz)), 0.0, 1.0)))), 1.0);
+                                    float4 _3249 = _3346;
+                                    if (_3249.w <= 0.0)
                                     {
-                                        _5132 = 1.0;
+                                        _6248 = 1.0;
                                         break;
                                     }
-                                    float3 _2475 = _2464.xyz / float3(_2367.w);
-                                    float3 _2368 = _2475;
-                                    float2 _2480 = (_2475.xy * float2(0.5, -0.5)) + float2(0.5);
-                                    if (((any(_2480 < float2(0.0)) || any(_2480 > float2(1.0))) || (_2368.z < 0.0)) || (_2368.z > 1.0))
+                                    float3 _3357 = _3346.xyz / float3(_3249.w);
+                                    float3 _3250 = _3357;
+                                    float2 _3362 = (_3357.xy * float2(0.5, -0.5)) + float2(0.5);
+                                    if (((any(_3362 < float2(0.0)) || any(_3362 > float2(1.0))) || (_3250.z < 0.0)) || (_3250.z > 1.0))
                                     {
-                                        _5132 = 1.0;
+                                        _6248 = 1.0;
                                         break;
                                     }
-                                    float4 _2504 = _197.cascade_vp[_1898] * float4(0.0);
-                                    float4 _2370 = _2504;
-                                    float4 _2511 = _197.cascade_vp[_1898] * float4(0.0);
-                                    float4 _2371 = _2511;
-                                    float3 _2372 = (_2504.xyz - (_2475 * _2370.w)) * float3(0.5, -0.5, 1.0);
-                                    float3 _2373 = (_2511.xyz - (_2475 * _2371.w)) * float3(0.5, -0.5, 1.0);
-                                    float _2538 = (_2372.x * _2373.y) - (_2372.y * _2373.x);
-                                    float2 _2570 = select(fast::clamp(float2((_2372.z * _2373.y) - (_2372.y * _2373.z), (_2372.x * _2373.z) - (_2372.z * _2373.x)) / float2(_2538), float2(-4.0), float2(4.0)), float2(0.0), bool2(abs(_2538) < 9.9999999600419720025001879548654e-13));
-                                    float _2587 = (_2368.z - ((_1896 < 0) ? _182.shadow_texel_bias.w : _182.shadow_texel_bias.y)) - dot(abs(_2570), float2(_2405) * 0.550000011920928955078125);
-                                    float _5121;
-                                    if ((_197.up_pcss.w > 0.0) && (_1896 <= 0))
+                                    float4 _3386 = _233.cascade_vp[_2780] * float4(_6207, 0.0);
+                                    float4 _3252 = _3386;
+                                    float4 _3393 = _233.cascade_vp[_2780] * float4(_6208, 0.0);
+                                    float4 _3253 = _3393;
+                                    float3 _3254 = (_3386.xyz - (_3357 * _3252.w)) * float3(0.5, -0.5, 1.0);
+                                    float3 _3255 = (_3393.xyz - (_3357 * _3253.w)) * float3(0.5, -0.5, 1.0);
+                                    float _3420 = (_3254.x * _3255.y) - (_3254.y * _3255.x);
+                                    float2 _3452 = select(fast::clamp(float2((_3254.z * _3255.y) - (_3254.y * _3255.z), (_3254.x * _3255.z) - (_3254.z * _3255.x)) / float2(_3420), float2(-4.0), float2(4.0)), float2(0.0), bool2(abs(_3420) < 9.9999999600419720025001879548654e-13));
+                                    float _3469 = (_3250.z - ((_2778 < 0) ? _218.shadow_texel_bias.w : _218.shadow_texel_bias.y)) - dot(abs(_3452), float2(_3287) * 0.550000011920928955078125);
+                                    float _6237;
+                                    if ((_233.up_pcss.w > 0.0) && (_2778 <= 0))
                                     {
-                                        float _5116;
-                                        float _5117;
-                                        _5117 = 0.0;
-                                        _5116 = 0.0;
-                                        float _5257;
-                                        float _5258;
-                                        for (int _5115 = 0; _5115 < 16; _5117 = _5258, _5116 = _5257, _5115++)
+                                        float _6232;
+                                        float _6233;
+                                        _6233 = 0.0;
+                                        _6232 = 0.0;
+                                        float _6373;
+                                        float _6374;
+                                        for (int _6231 = 0; _6231 < 16; _6233 = _6374, _6232 = _6373, _6231++)
                                         {
-                                            float _2716 = (float(_5115) * 2.3999631404876708984375) + _1536;
-                                            float2 _2605 = (float2(cos(_2716), sin(_2716)) * sqrt((float(_5115) + 0.5) * 0.0625)) * (6.0 * _2405);
-                                            float2 _2608 = _2480 + _2605;
-                                            float _5127;
+                                            float _3598 = (float(_6231) * 2.3999631404876708984375) + _2023;
+                                            float2 _3487 = (float2(cos(_3598), sin(_3598)) * sqrt((float(_6231) + 0.5) * 0.0625)) * (6.0 * _3287);
+                                            float2 _3490 = _3362 + _3487;
+                                            float _6243;
                                             do
                                             {
-                                                if (_1896 < 0)
+                                                if (_2778 < 0)
                                                 {
-                                                    _5127 = spot_depth.sample(spot_samp, _2608, level(0.0)).x;
+                                                    _6243 = spot_depth.sample(spot_samp, _3490, level(0.0)).x;
                                                     break;
                                                 }
-                                                float3 _2751 = float3(_2608, float(_1896));
-                                                _5127 = sun_depth.sample(sun_samp, _2751.xy, uint(rint(_2751.z)), level(0.0)).x;
+                                                float3 _3633 = float3(_3490, float(_2778));
+                                                _6243 = sun_depth.sample(sun_samp, _3633.xy, uint(rint(_3633.z)), level(0.0)).x;
                                                 break;
                                             } while(false);
-                                            if (_5127 < (_2587 + dot(_2570, _2605)))
+                                            if (_6243 < (_3469 + dot(_3452, _3487)))
                                             {
-                                                _5258 = _5117 + ((_1896 < 0) ? (0.1500000059604644775390625 / fast::max(9.9999999747524270787835121154785e-07, 1.0 - (_5127 * (1.0 - (0.1500000059604644775390625 / fast::max(0.1500000059604644775390625, _182.lamp_pos_radius[min(5u, _182.shadow_lamp)].w)))))) : _5127);
-                                                _5257 = _5116 + 1.0;
+                                                _6374 = _6233 + ((_2778 < 0) ? (0.1500000059604644775390625 / fast::max(9.9999999747524270787835121154785e-07, 1.0 - (_6243 * (1.0 - (0.1500000059604644775390625 / fast::max(0.1500000059604644775390625, _218.lamp_pos_radius[min(5u, _218.shadow_lamp)].w)))))) : _6243);
+                                                _6373 = _6232 + 1.0;
                                             }
                                             else
                                             {
-                                                _5258 = _5117;
-                                                _5257 = _5116;
+                                                _6374 = _6233;
+                                                _6373 = _6232;
                                             }
                                         }
-                                        float _5122;
-                                        if (_5116 > 0.0)
+                                        float _6238;
+                                        if (_6232 > 0.0)
                                         {
-                                            float _2650 = _5117 / _5116;
-                                            _5122 = fast::clamp(0.800000011920928955078125 + (((_1896 < 0) ? ((_2367.w - _2650) / fast::max(_2650, 0.1500000059604644775390625)) : ((_2368.z - _2650) / length(_1826[2].xyz))) * 5.0), 0.800000011920928955078125, 8.0);
+                                            float _3532 = _6233 / _6232;
+                                            _6238 = fast::clamp(0.800000011920928955078125 + (((_2778 < 0) ? ((_3249.w - _3532) / fast::max(_3532, 0.1500000059604644775390625)) : ((_3250.z - _3532) / length(_2708[2].xyz))) * 5.0), 0.800000011920928955078125, 8.0);
                                         }
                                         else
                                         {
-                                            _5122 = 1.7000000476837158203125;
+                                            _6238 = 1.7000000476837158203125;
                                         }
-                                        _5121 = _5122;
+                                        _6237 = _6238;
                                     }
                                     else
                                     {
-                                        _5121 = 1.7000000476837158203125;
+                                        _6237 = 1.7000000476837158203125;
                                     }
-                                    float _5119;
-                                    _5119 = 0.0;
-                                    float _2700;
-                                    for (int _5118 = 0; _5118 < 16; _5119 = _2700, _5118++)
+                                    float _6235;
+                                    _6235 = 0.0;
+                                    float _3582;
+                                    for (int _6234 = 0; _6234 < 16; _6235 = _3582, _6234++)
                                     {
-                                        float _2763 = (float(_5118) * 2.3999631404876708984375) + _1536;
-                                        float2 _2687 = (float2(cos(_2763), sin(_2763)) * sqrt((float(_5118) + 0.5) * 0.0625)) * (_2405 * _5121);
-                                        float2 _2695 = _2480 + _2687;
-                                        float _5124;
+                                        float _3645 = (float(_6234) * 2.3999631404876708984375) + _2023;
+                                        float2 _3569 = (float2(cos(_3645), sin(_3645)) * sqrt((float(_6234) + 0.5) * 0.0625)) * (_3287 * _6237);
+                                        float2 _3577 = _3362 + _3569;
+                                        float _6240;
                                         do
                                         {
-                                            if (_1896 < 0)
+                                            if (_2778 < 0)
                                             {
-                                                _5124 = spot_depth.sample(spot_samp, _2695, level(0.0)).x;
+                                                _6240 = spot_depth.sample(spot_samp, _3577, level(0.0)).x;
                                                 break;
                                             }
-                                            float3 _2798 = float3(_2695, float(_1896));
-                                            _5124 = sun_depth.sample(sun_samp, _2798.xy, uint(rint(_2798.z)), level(0.0)).x;
+                                            float3 _3680 = float3(_3577, float(_2778));
+                                            _6240 = sun_depth.sample(sun_samp, _3680.xy, uint(rint(_3680.z)), level(0.0)).x;
                                             break;
                                         } while(false);
-                                        _2700 = _5119 + step(_2587 + dot(_2570, _2687), _5124);
+                                        _3582 = _6235 + step(_3469 + dot(_3452, _3569), _6240);
                                     }
-                                    _5132 = _5119 * 0.0625;
+                                    _6248 = _6235 * 0.0625;
                                     break;
                                 } while(false);
-                                _5143 = _5132;
+                                _6259 = _6248;
                             }
                             else
                             {
-                                _5143 = 1.0;
+                                _6259 = 1.0;
                             }
-                            _5144 = mix(_5113, _5143, _1888);
+                            _6260 = mix(_6229, _6259, _2770);
                         }
                         else
                         {
-                            _5144 = _5113;
+                            _6260 = _6229;
                         }
-                        _5145 = _5144;
+                        _6261 = _6260;
                         break;
                     } while(false);
-                    _5199 = _5145;
+                    _6315 = _6261;
                 }
                 else
                 {
-                    _5199 = 1.0;
+                    _6315 = 1.0;
                 }
-                float _5198;
-                if ((_697.depth_flags.w == 2u) && (_182.shadow_lamp < _182.lamp_count))
+                float _6314;
+                if ((_788.depth_flags.w == 2u) && (_218.shadow_lamp < _218.lamp_count))
                 {
-                    float3 _1789 = -_182.lamp_dir_outer[_182.shadow_lamp].xyz;
-                    float _5164;
+                    float3 _2658 = _218.lamp_pos_radius[_218.shadow_lamp].xyz - _2130;
+                    float3 _2665 = _2658 * rsqrt(fast::max(dot(_2658, _2658), 9.9999999747524270787835121154785e-07));
+                    float3 _2670 = select(_6209, _2665, bool3(_2619));
+                    float _6280;
                     do
                     {
-                        float _2860 = fast::max(_182.lamp_dir_outer[_182.shadow_lamp].w, 0.001000000047497451305389404296875);
-                        float4 _2907 = _182.spot_light_vp * float4(_1338 + (_1789 * ((((((fast::max(0.0, (_182.spot_light_vp * float4(_1338, 1.0)).w) * _182.shadow_texel_bias.z) * 2.0) * sqrt(fast::clamp(1.0 - (_2860 * _2860), 0.0, 1.0))) / _2860) * 0.800000011920928955078125) * sqrt(fast::clamp(1.0 - (dot(_1789, _1789) * dot(_1789, _1789)), 0.0, 1.0)))), 1.0);
-                        float4 _2810 = _2907;
-                        if (_2810.w <= 0.0)
+                        float _3742 = fast::max(_218.lamp_dir_outer[_218.shadow_lamp].w, 0.001000000047497451305389404296875);
+                        float3 _3783 = _2130 + (_2670 * ((((((fast::max(0.0, (_218.spot_light_vp * float4(_2130, 1.0)).w) * _218.shadow_texel_bias.z) * 2.0) * sqrt(fast::clamp(1.0 - (_3742 * _3742), 0.0, 1.0))) / _3742) * 0.800000011920928955078125) * sqrt(fast::clamp(1.0 - (dot(_2670, _2665) * dot(_2670, _2665)), 0.0, 1.0))));
+                        float4 _3789 = _218.spot_light_vp * float4(_3783, 1.0);
+                        float4 _3692 = _3789;
+                        if (_3692.w <= 0.0)
                         {
-                            _5164 = 1.0;
+                            _6280 = 1.0;
                             break;
                         }
-                        float3 _2918 = _2907.xyz / float3(_2810.w);
-                        float3 _2811 = _2918;
-                        float2 _2923 = (_2918.xy * float2(0.5, -0.5)) + float2(0.5);
-                        if (((any(_2923 < float2(0.0)) || any(_2923 > float2(1.0))) || (_2811.z < 0.0)) || (_2811.z > 1.0))
+                        float3 _3800 = _3789.xyz / float3(_3692.w);
+                        float3 _3693 = _3800;
+                        float2 _3805 = (_3800.xy * float2(0.5, -0.5)) + float2(0.5);
+                        if (((any(_3805 < float2(0.0)) || any(_3805 > float2(1.0))) || (_3693.z < 0.0)) || (_3693.z > 1.0))
                         {
-                            _5164 = 1.0;
+                            _6280 = 1.0;
                             break;
                         }
-                        float4 _2947 = _182.spot_light_vp * float4(0.0);
-                        float4 _2813 = _2947;
-                        float4 _2954 = _182.spot_light_vp * float4(0.0);
-                        float4 _2814 = _2954;
-                        float3 _2815 = (_2947.xyz - (_2918 * _2813.w)) * float3(0.5, -0.5, 1.0);
-                        float3 _2816 = (_2954.xyz - (_2918 * _2814.w)) * float3(0.5, -0.5, 1.0);
-                        float _2981 = (_2815.x * _2816.y) - (_2815.y * _2816.x);
-                        float2 _3013 = select(fast::clamp(float2((_2815.z * _2816.y) - (_2815.y * _2816.z), (_2815.x * _2816.z) - (_2815.z * _2816.x)) / float2(_2981), float2(-4.0), float2(4.0)), float2(0.0), bool2(abs(_2981) < 9.9999999600419720025001879548654e-13));
-                        float _3030 = (_2811.z - _182.shadow_texel_bias.w) - dot(abs(_3013), float2(_182.shadow_texel_bias.z) * 0.550000011920928955078125);
-                        float _5153;
-                        if (_197.up_pcss.w > 0.0)
+                        float4 _3829 = _218.spot_light_vp * float4(_6207, 0.0);
+                        float4 _3695 = _3829;
+                        float4 _3836 = _218.spot_light_vp * float4(_6208, 0.0);
+                        float4 _3696 = _3836;
+                        float3 _3697 = (_3829.xyz - (_3800 * _3695.w)) * float3(0.5, -0.5, 1.0);
+                        float3 _3698 = (_3836.xyz - (_3800 * _3696.w)) * float3(0.5, -0.5, 1.0);
+                        float _3863 = (_3697.x * _3698.y) - (_3697.y * _3698.x);
+                        float2 _3895 = select(fast::clamp(float2((_3697.z * _3698.y) - (_3697.y * _3698.z), (_3697.x * _3698.z) - (_3697.z * _3698.x)) / float2(_3863), float2(-4.0), float2(4.0)), float2(0.0), bool2(abs(_3863) < 9.9999999600419720025001879548654e-13));
+                        float _3912 = (_3693.z - _218.shadow_texel_bias.w) - dot(abs(_3895), float2(_218.shadow_texel_bias.z) * 0.550000011920928955078125);
+                        float _6269;
+                        if (_233.up_pcss.w > 0.0)
                         {
-                            float _5148;
-                            float _5149;
-                            _5149 = 0.0;
-                            _5148 = 0.0;
-                            float _5262;
-                            float _5263;
-                            for (int _5147 = 0; _5147 < 16; _5149 = _5263, _5148 = _5262, _5147++)
+                            float _6264;
+                            float _6265;
+                            _6265 = 0.0;
+                            _6264 = 0.0;
+                            float _6378;
+                            float _6379;
+                            for (int _6263 = 0; _6263 < 16; _6265 = _6379, _6264 = _6378, _6263++)
                             {
-                                float _3184;
-                                float _3159 = (float(_5147) * 2.3999631404876708984375) + _1536;
-                                float2 _3048 = (float2(cos(_3159), sin(_3159)) * sqrt((float(_5147) + 0.5) * 0.0625)) * (6.0 * _182.shadow_texel_bias.z);
+                                float _4066;
+                                float _4041 = (float(_6263) * 2.3999631404876708984375) + _2023;
+                                float2 _3930 = (float2(cos(_4041), sin(_4041)) * sqrt((float(_6263) + 0.5) * 0.0625)) * (6.0 * _218.shadow_texel_bias.z);
                                 do
                                 {
-                                    _3184 = spot_depth.sample(spot_samp, (_2923 + _3048), level(0.0)).x;
+                                    _4066 = spot_depth.sample(spot_samp, (_3805 + _3930), level(0.0)).x;
                                     break;
                                 } while(false);
-                                if (_3184 < (_3030 + dot(_3013, _3048)))
+                                if (_4066 < (_3912 + dot(_3895, _3930)))
                                 {
-                                    _5263 = _5149 + (0.1500000059604644775390625 / fast::max(9.9999999747524270787835121154785e-07, 1.0 - (_3184 * (1.0 - (0.1500000059604644775390625 / fast::max(0.1500000059604644775390625, _182.lamp_pos_radius[min(5u, _182.shadow_lamp)].w))))));
-                                    _5262 = _5148 + 1.0;
+                                    _6379 = _6265 + (0.1500000059604644775390625 / fast::max(9.9999999747524270787835121154785e-07, 1.0 - (_4066 * (1.0 - (0.1500000059604644775390625 / fast::max(0.1500000059604644775390625, _218.lamp_pos_radius[min(5u, _218.shadow_lamp)].w))))));
+                                    _6378 = _6264 + 1.0;
                                 }
                                 else
                                 {
-                                    _5263 = _5149;
-                                    _5262 = _5148;
+                                    _6379 = _6265;
+                                    _6378 = _6264;
                                 }
                             }
-                            float _5154;
-                            if (_5148 > 0.0)
+                            float _6270;
+                            if (_6264 > 0.0)
                             {
-                                float _3093 = _5149 / _5148;
-                                _5154 = fast::clamp(0.800000011920928955078125 + (((_2810.w - _3093) / fast::max(_3093, 0.1500000059604644775390625)) * 5.0), 0.800000011920928955078125, 8.0);
+                                float _3975 = _6265 / _6264;
+                                _6270 = fast::clamp(0.800000011920928955078125 + (((_3692.w - _3975) / fast::max(_3975, 0.1500000059604644775390625)) * 5.0), 0.800000011920928955078125, 8.0);
                             }
                             else
                             {
-                                _5154 = 1.7000000476837158203125;
+                                _6270 = 1.7000000476837158203125;
                             }
-                            _5153 = _5154;
+                            _6269 = _6270;
                         }
                         else
                         {
-                            _5153 = 1.7000000476837158203125;
+                            _6269 = 1.7000000476837158203125;
                         }
-                        float _5151;
-                        _5151 = 0.0;
-                        float _3143;
-                        for (int _5150 = 0; _5150 < 16; _5151 = _3143, _5150++)
+                        float _6267;
+                        _6267 = 0.0;
+                        float _4025;
+                        for (int _6266 = 0; _6266 < 16; _6267 = _4025, _6266++)
                         {
-                            float _3231;
-                            float _3206 = (float(_5150) * 2.3999631404876708984375) + _1536;
-                            float2 _3130 = (float2(cos(_3206), sin(_3206)) * sqrt((float(_5150) + 0.5) * 0.0625)) * (_182.shadow_texel_bias.z * _5153);
+                            float _4113;
+                            float _4088 = (float(_6266) * 2.3999631404876708984375) + _2023;
+                            float2 _4012 = (float2(cos(_4088), sin(_4088)) * sqrt((float(_6266) + 0.5) * 0.0625)) * (_218.shadow_texel_bias.z * _6269);
                             do
                             {
-                                _3231 = spot_depth.sample(spot_samp, (_2923 + _3130), level(0.0)).x;
+                                _4113 = spot_depth.sample(spot_samp, (_3805 + _4012), level(0.0)).x;
                                 break;
                             } while(false);
-                            _3143 = _5151 + step(_3030 + dot(_3013, _3130), _3231);
+                            _4025 = _6267 + step(_3912 + dot(_3895, _4012), _4113);
                         }
-                        _5164 = _5151 * 0.0625;
+                        _6280 = _6267 * 0.0625;
                         break;
                     } while(false);
-                    _5198 = _5164;
+                    _6314 = _6280;
                 }
                 else
                 {
-                    _5198 = _5199;
+                    _6314 = _6315;
                 }
-                _5200 = (_697.color_scatter.xyz * _1751) * (_5167 * _5198);
+                _6316 = (_788.color_scatter.xyz * _2610) * (_6283 * _6314);
                 break;
             } while(false);
-            _5202 = float4(_5200 * _697.dir_surface.w, 0.0);
+            _6318 = float4(_6316 * _788.dir_surface.w, 0.0);
             break;
         }
-        float3 _4880;
-        if (_1317)
+        float3 _5986;
+        if (_1718)
         {
-            float4 _1386 = _697.inv_view_proj * float4((in.uv * float2(2.0, -2.0)) + float2(-1.0, 1.0), 0.0, 1.0);
-            float4 _1280 = _1386;
-            _4880 = _1386.xyz / float3(_1280.w);
+            float4 _4140 = _788.inv_view_proj * float4((in.uv * float2(2.0, -2.0)) + float2(-1.0, 1.0), 0.0, 1.0);
+            float4 _4128 = _4140;
+            _5986 = _4140.xyz / float3(_4128.w);
         }
         else
         {
-            _4880 = _182.camera_pos.xyz;
+            _5986 = _218.camera_pos.xyz;
         }
-        float _1409 = (_1314 ? _697.origin_range.w : fast::min(length(_1338 - _4880), _697.origin_range.w)) / float(_697.light_flags.y);
-        float _1412 = fast::clamp(fract(52.98291778564453125 * fract(dot(floor(_1342), float2(0.067110560834407806396484375, 0.005837149918079376220703125)))), 0.001000000047497451305389404296875, 0.999000012874603271484375);
-        float3 _4882;
-        _4882 = float3(0.0);
-        float3 _1484;
-        float _1487;
-        uint _4881 = 0u;
-        float _4992 = 1.0;
-        for (; _4881 < _697.light_flags.y; _4992 = _1487, _4882 = _1484, _4881++)
+        float3 _1810 = _5986 - _788.origin_range.xyz;
+        float2 _1666 = float2(0.0, 1000000015047466219876688855040.0);
+        if (!_1995)
         {
-            float3 _1455 = _4880 + (_1520 * ((float(_4881) + _1412) * _1409));
-            float3 _1293 = _1455;
-            float _1474 = exp((-(_697.medium.x * exp((-fast::max(0.0, _1293.y - _697.medium.z)) * _697.medium.w))) * _1409);
-            float3 _4990;
+            float4 _4164 = _788.inv_view_proj * float4((in.uv * float2(2.0, -2.0)) + float2(-1.0, 1.0), _1710, 1.0);
+            float4 _4152 = _4164;
+            _1666.y = length((_4164.xyz / float3(_4152.w)) - _5986);
+        }
+        float _1826 = dot(_1810, _788.right_width.xyz);
+        float _1831 = dot(_2012, _788.right_width.xyz);
+        float _1834 = -_788.right_width.w;
+        float2 _1673 = _1666;
+        bool _5987;
+        do
+        {
+            if (abs(_1831) < 9.9999999392252902907785028219223e-09)
+            {
+                _5987 = (_1826 >= _1834) && (_1826 <= _788.right_width.w);
+                break;
+            }
+            float2 _4178 = (float2(_1834, _788.right_width.w) - float2(_1826)) / float2(_1831);
+            _1673.x = fast::max(_1673.x, fast::min(_4178.x, _4178.y));
+            _1673.y = fast::min(_1673.y, fast::max(_4178.x, _4178.y));
+            _5987 = _1673.y > _1673.x;
+            break;
+        } while(false);
+        _1666 = _1673;
+        if (!_5987)
+        {
+            _6318 = float4(0.0);
+            break;
+        }
+        float _1847 = dot(_1810, _788.up_height.xyz);
+        float _1852 = dot(_2012, _788.up_height.xyz);
+        float _1855 = -_788.up_height.w;
+        float2 _1678 = _1666;
+        bool _5988;
+        do
+        {
+            if (abs(_1852) < 9.9999999392252902907785028219223e-09)
+            {
+                _5988 = (_1847 >= _1855) && (_1847 <= _788.up_height.w);
+                break;
+            }
+            float2 _4230 = (float2(_1855, _788.up_height.w) - float2(_1847)) / float2(_1852);
+            _1678.x = fast::max(_1678.x, fast::min(_4230.x, _4230.y));
+            _1678.y = fast::min(_1678.y, fast::max(_4230.x, _4230.y));
+            _5988 = _1678.y > _1678.x;
+            break;
+        } while(false);
+        _1666 = _1678;
+        if (!_5988)
+        {
+            _6318 = float4(0.0);
+            break;
+        }
+        float _1868 = dot(_1810, _788.dir_surface.xyz);
+        float _1873 = dot(_2012, _788.dir_surface.xyz);
+        float2 _1683 = _1666;
+        bool _5989;
+        do
+        {
+            if (abs(_1873) < 9.9999999392252902907785028219223e-09)
+            {
+                _5989 = (_1868 >= 0.0) && (_1868 <= _788.origin_range.w);
+                break;
+            }
+            float2 _4282 = (float2(0.0, _788.origin_range.w) - float2(_1868)) / float2(_1873);
+            _1683.x = fast::max(_1683.x, fast::min(_4282.x, _4282.y));
+            _1683.y = fast::min(_1683.y, fast::max(_4282.x, _4282.y));
+            _5989 = _1683.y > _1683.x;
+            break;
+        } while(false);
+        _1666 = _1683;
+        if (!_5989)
+        {
+            _6318 = float4(0.0);
+            break;
+        }
+        float _1890 = (_1666.y - _1666.x) / float(_788.light_flags.y);
+        float _1893 = fast::clamp(fract(52.98291778564453125 * fract(dot(floor(_1727), float2(0.067110560834407806396484375, 0.005837149918079376220703125)))), 0.001000000047497451305389404296875, 0.999000012874603271484375);
+        float3 _5991;
+        _5991 = float3(0.0);
+        float3 _1968;
+        float _1971;
+        uint _5990 = 0u;
+        float _6105 = 1.0;
+        for (; _5990 < _788.light_flags.y; _6105 = _1971, _5991 = _1968, _5990++)
+        {
+            float3 _1939 = _5986 + (_2012 * (_1666.x + ((float(_5990) + _1893) * _1890)));
+            float3 _1694 = _1939;
+            float _1958 = exp((-(_788.medium.x * exp((-fast::max(0.0, _1694.y - _788.medium.z)) * _788.medium.w))) * _1890);
+            float3 _6103;
             do
             {
-                float3 _3291 = _1455 - _697.origin_range.xyz;
-                float _3296 = dot(_3291, _697.dir_surface.xyz);
-                if ((_3296 <= 0.0) || (_3296 > _697.origin_range.w))
+                float3 _4374 = _1939 - _788.origin_range.xyz;
+                float _4379 = dot(_4374, _788.dir_surface.xyz);
+                if ((_4379 <= 0.0) || (_4379 > _788.origin_range.w))
                 {
-                    _4990 = float3(0.0);
+                    _6103 = float3(0.0);
                     break;
                 }
-                float2 _3333 = float2(dot(_3291, _697.right_width.xyz), -dot(_3291, _697.up_height.xyz)) / (float2(_697.right_width.w, _697.up_height.w) * ((_697.light_flags.w != 0u) ? 1.0 : (_3296 / _697.origin_range.w)));
-                float2 _3345 = ((float2(0.5) + (_3333 * 0.5)) * _697.mask_transform.xy) + _697.mask_transform.zw;
-                float2 _4884;
-                float _4957;
-                if (_697.light_flags.x != 0u)
+                float2 _4416 = float2(dot(_4374, _788.right_width.xyz), -dot(_4374, _788.up_height.xyz)) / (float2(_788.right_width.w, _788.up_height.w) * ((_788.light_flags.w != 0u) ? 1.0 : (_4379 / _788.origin_range.w)));
+                float2 _4428 = ((float2(0.5) + (_4416 * 0.5)) * _788.mask_transform.xy) + _788.mask_transform.zw;
+                float2 _5997;
+                float _6070;
+                if (_788.light_flags.x != 0u)
                 {
-                    _4957 = 1.0;
-                    _4884 = fract(_3345);
+                    _6070 = 1.0;
+                    _5997 = fract(_4428);
                 }
                 else
                 {
-                    float2 _3267 = fast::max(abs(_3333), abs((_3345 * 2.0) - float2(1.0)));
-                    float _3367 = 1.0 - smoothstep(0.939999997615814208984375, 1.0, fast::max(_3267.x, _3267.y));
-                    if (_3367 <= 0.0)
+                    float2 _4348 = fast::max(abs(_4416), abs((_4428 * 2.0) - float2(1.0)));
+                    float _4450 = 1.0 - smoothstep(0.939999997615814208984375, 1.0, fast::max(_4348.x, _4348.y));
+                    if (_4450 <= 0.0)
                     {
-                        _4990 = float3(0.0);
+                        _6103 = float3(0.0);
                         break;
                     }
-                    _4957 = _3367;
-                    _4884 = fast::clamp(_3345, float2(0.0), float2(1.0));
+                    _6070 = _4450;
+                    _5997 = fast::clamp(_4428, float2(0.0), float2(1.0));
                 }
-                float3 _3385 = fast::clamp(mask_tex.sample(mask_samp, _4884, level(0.0)).xyz, float3(0.0), float3(1.0));
-                if (!any(_3385 > float3(0.0)))
+                float3 _4468 = fast::clamp(mask_tex.sample(mask_samp, _5997, level(0.0)).xyz, float3(0.0), float3(1.0));
+                if (!any(_4468 > float3(0.0)))
                 {
-                    _4990 = float3(0.0);
+                    _6103 = float3(0.0);
                     break;
                 }
-                float _4989;
-                if ((_697.depth_flags.w == 1u) && ((_182.flags & 2u) != 0u))
+                bool _4477 = _788.depth_flags.z != 1u;
+                float _6102;
+                if ((_788.depth_flags.w == 1u) && ((_218.flags & 2u) != 0u))
                 {
-                    float _4935;
+                    float3 _4493 = select(float3(0.0), _218.sun_dir_and_intensity.xyz, bool3(_4477));
+                    float _6048;
                     do
                     {
-                        float _3478 = dot(_1455 - _182.camera_pos.xyz, _197.forward_falloff.xyz);
-                        if (_3478 >= _197.splits.w)
+                        float _4584 = dot(_1939 - _218.camera_pos.xyz, _233.forward_falloff.xyz);
+                        if (_4584 >= _233.splits.w)
                         {
-                            _4935 = 1.0;
+                            _6048 = 1.0;
                             break;
                         }
-                        int _3499 = (_3478 > _197.splits.z) ? 3 : ((_3478 > _197.splits.y) ? 2 : int(_3478 > _197.splits.x));
-                        float4x4 _3450 = transpose(_197.cascade_vp[_3499]);
-                        float _4903;
+                        int _4605 = (_4584 > _233.splits.z) ? 3 : ((_4584 > _233.splits.y) ? 2 : int(_4584 > _233.splits.x));
+                        float4x4 _4556 = transpose(_233.cascade_vp[_4605]);
+                        float _6016;
                         do
                         {
-                            float _3596 = (_3499 < 0) ? _182.shadow_texel_bias.z : _182.shadow_texel_bias.x;
-                            float _4885;
-                            if (_3499 < 0)
+                            float _4702 = (_4605 < 0) ? _218.shadow_texel_bias.z : _218.shadow_texel_bias.x;
+                            float _5998;
+                            if (_4605 < 0)
                             {
-                                float _3608 = fast::max(_182.lamp_dir_outer[_182.shadow_lamp].w, 0.001000000047497451305389404296875);
-                                _4885 = (((fast::max(0.0, (_197.cascade_vp[_3499] * float4(_1455, 1.0)).w) * _3596) * 2.0) * sqrt(fast::clamp(1.0 - (_3608 * _3608), 0.0, 1.0))) / _3608;
+                                float _4714 = fast::max(_218.lamp_dir_outer[_218.shadow_lamp].w, 0.001000000047497451305389404296875);
+                                _5998 = (((fast::max(0.0, (_233.cascade_vp[_4605] * float4(_1939, 1.0)).w) * _4702) * 2.0) * sqrt(fast::clamp(1.0 - (_4714 * _4714), 0.0, 1.0))) / _4714;
                             }
                             else
                             {
-                                _4885 = _197.world_texel[max(0, _3499)];
+                                _5998 = _233.world_texel[max(0, _4605)];
                             }
-                            float3 _3649 = _1455 + (_182.sun_dir_and_intensity.xyz * ((_4885 * 0.800000011920928955078125) * sqrt(fast::clamp(1.0 - (dot(_182.sun_dir_and_intensity.xyz, _182.sun_dir_and_intensity.xyz) * dot(_182.sun_dir_and_intensity.xyz, _182.sun_dir_and_intensity.xyz)), 0.0, 1.0))));
-                            float4 _3655 = _197.cascade_vp[_3499] * float4(_3649, 1.0);
-                            float4 _3558 = _3655;
-                            if (_3558.w <= 0.0)
+                            float4 _4761 = _233.cascade_vp[_4605] * float4(_1939 + (_4493 * ((_5998 * 0.800000011920928955078125) * sqrt(fast::clamp(1.0 - (dot(_4493, _218.sun_dir_and_intensity.xyz) * dot(_4493, _218.sun_dir_and_intensity.xyz)), 0.0, 1.0)))), 1.0);
+                            float4 _4664 = _4761;
+                            if (_4664.w <= 0.0)
                             {
-                                _4903 = 1.0;
+                                _6016 = 1.0;
                                 break;
                             }
-                            float3 _3666 = _3655.xyz / float3(_3558.w);
-                            float3 _3559 = _3666;
-                            float2 _3671 = (_3666.xy * float2(0.5, -0.5)) + float2(0.5);
-                            if (((any(_3671 < float2(0.0)) || any(_3671 > float2(1.0))) || (_3559.z < 0.0)) || (_3559.z > 1.0))
+                            float3 _4772 = _4761.xyz / float3(_4664.w);
+                            float3 _4665 = _4772;
+                            float2 _4777 = (_4772.xy * float2(0.5, -0.5)) + float2(0.5);
+                            if (((any(_4777 < float2(0.0)) || any(_4777 > float2(1.0))) || (_4665.z < 0.0)) || (_4665.z > 1.0))
                             {
-                                _4903 = 1.0;
+                                _6016 = 1.0;
                                 break;
                             }
-                            float4 _3695 = _197.cascade_vp[_3499] * float4(0.0);
-                            float4 _3561 = _3695;
-                            float4 _3702 = _197.cascade_vp[_3499] * float4(0.0);
-                            float4 _3562 = _3702;
-                            float3 _3563 = (_3695.xyz - (_3666 * _3561.w)) * float3(0.5, -0.5, 1.0);
-                            float3 _3564 = (_3702.xyz - (_3666 * _3562.w)) * float3(0.5, -0.5, 1.0);
-                            float _3729 = (_3563.x * _3564.y) - (_3563.y * _3564.x);
-                            float2 _3761 = select(fast::clamp(float2((_3563.z * _3564.y) - (_3563.y * _3564.z), (_3563.x * _3564.z) - (_3563.z * _3564.x)) / float2(_3729), float2(-4.0), float2(4.0)), float2(0.0), bool2(abs(_3729) < 9.9999999600419720025001879548654e-13));
-                            float _3778 = (_3559.z - ((_3499 < 0) ? _182.shadow_texel_bias.w : _182.shadow_texel_bias.y)) - dot(abs(_3761), float2(_3596) * 0.550000011920928955078125);
-                            float _4892;
-                            if ((_197.up_pcss.w > 0.0) && (_3499 <= 0))
+                            float4 _4801 = _233.cascade_vp[_4605] * float4(0.0);
+                            float4 _4667 = _4801;
+                            float4 _4808 = _233.cascade_vp[_4605] * float4(0.0);
+                            float4 _4668 = _4808;
+                            float3 _4669 = (_4801.xyz - (_4772 * _4667.w)) * float3(0.5, -0.5, 1.0);
+                            float3 _4670 = (_4808.xyz - (_4772 * _4668.w)) * float3(0.5, -0.5, 1.0);
+                            float _4835 = (_4669.x * _4670.y) - (_4669.y * _4670.x);
+                            float2 _4867 = select(fast::clamp(float2((_4669.z * _4670.y) - (_4669.y * _4670.z), (_4669.x * _4670.z) - (_4669.z * _4670.x)) / float2(_4835), float2(-4.0), float2(4.0)), float2(0.0), bool2(abs(_4835) < 9.9999999600419720025001879548654e-13));
+                            float _4884 = (_4665.z - ((_4605 < 0) ? _218.shadow_texel_bias.w : _218.shadow_texel_bias.y)) - dot(abs(_4867), float2(_4702) * 0.550000011920928955078125);
+                            float _6005;
+                            if ((_233.up_pcss.w > 0.0) && (_4605 <= 0))
                             {
-                                float _4887;
-                                float _4888;
-                                _4888 = 0.0;
-                                _4887 = 0.0;
-                                float _5237;
-                                float _5238;
-                                for (int _4886 = 0; _4886 < 16; _4888 = _5238, _4887 = _5237, _4886++)
+                                float _6000;
+                                float _6001;
+                                _6001 = 0.0;
+                                _6000 = 0.0;
+                                float _6353;
+                                float _6354;
+                                for (int _5999 = 0; _5999 < 16; _6001 = _6354, _6000 = _6353, _5999++)
                                 {
-                                    float _3907 = (float(_4886) * 2.3999631404876708984375) + _1536;
-                                    float2 _3796 = (float2(cos(_3907), sin(_3907)) * sqrt((float(_4886) + 0.5) * 0.0625)) * (6.0 * _3596);
-                                    float2 _3799 = _3671 + _3796;
-                                    float _4898;
+                                    float _5013 = (float(_5999) * 2.3999631404876708984375) + _2023;
+                                    float2 _4902 = (float2(cos(_5013), sin(_5013)) * sqrt((float(_5999) + 0.5) * 0.0625)) * (6.0 * _4702);
+                                    float2 _4905 = _4777 + _4902;
+                                    float _6011;
                                     do
                                     {
-                                        if (_3499 < 0)
+                                        if (_4605 < 0)
                                         {
-                                            _4898 = spot_depth.sample(spot_samp, _3799, level(0.0)).x;
+                                            _6011 = spot_depth.sample(spot_samp, _4905, level(0.0)).x;
                                             break;
                                         }
-                                        float3 _3942 = float3(_3799, float(_3499));
-                                        _4898 = sun_depth.sample(sun_samp, _3942.xy, uint(rint(_3942.z)), level(0.0)).x;
+                                        float3 _5048 = float3(_4905, float(_4605));
+                                        _6011 = sun_depth.sample(sun_samp, _5048.xy, uint(rint(_5048.z)), level(0.0)).x;
                                         break;
                                     } while(false);
-                                    if (_4898 < (_3778 + dot(_3761, _3796)))
+                                    if (_6011 < (_4884 + dot(_4867, _4902)))
                                     {
-                                        _5238 = _4888 + ((_3499 < 0) ? (0.1500000059604644775390625 / fast::max(9.9999999747524270787835121154785e-07, 1.0 - (_4898 * (1.0 - (0.1500000059604644775390625 / fast::max(0.1500000059604644775390625, _182.lamp_pos_radius[min(5u, _182.shadow_lamp)].w)))))) : _4898);
-                                        _5237 = _4887 + 1.0;
+                                        _6354 = _6001 + ((_4605 < 0) ? (0.1500000059604644775390625 / fast::max(9.9999999747524270787835121154785e-07, 1.0 - (_6011 * (1.0 - (0.1500000059604644775390625 / fast::max(0.1500000059604644775390625, _218.lamp_pos_radius[min(5u, _218.shadow_lamp)].w)))))) : _6011);
+                                        _6353 = _6000 + 1.0;
                                     }
                                     else
                                     {
-                                        _5238 = _4888;
-                                        _5237 = _4887;
+                                        _6354 = _6001;
+                                        _6353 = _6000;
                                     }
                                 }
-                                float _4893;
-                                if (_4887 > 0.0)
+                                float _6006;
+                                if (_6000 > 0.0)
                                 {
-                                    float _3841 = _4888 / _4887;
-                                    _4893 = fast::clamp(0.800000011920928955078125 + (((_3499 < 0) ? ((_3558.w - _3841) / fast::max(_3841, 0.1500000059604644775390625)) : ((_3559.z - _3841) / length(_3450[2].xyz))) * 5.0), 0.800000011920928955078125, 8.0);
+                                    float _4947 = _6001 / _6000;
+                                    _6006 = fast::clamp(0.800000011920928955078125 + (((_4605 < 0) ? ((_4664.w - _4947) / fast::max(_4947, 0.1500000059604644775390625)) : ((_4665.z - _4947) / length(_4556[2].xyz))) * 5.0), 0.800000011920928955078125, 8.0);
                                 }
                                 else
                                 {
-                                    _4893 = 1.7000000476837158203125;
+                                    _6006 = 1.7000000476837158203125;
                                 }
-                                _4892 = _4893;
+                                _6005 = _6006;
                             }
                             else
                             {
-                                _4892 = 1.7000000476837158203125;
+                                _6005 = 1.7000000476837158203125;
                             }
-                            float _4890;
-                            _4890 = 0.0;
-                            float _3891;
-                            for (int _4889 = 0; _4889 < 16; _4890 = _3891, _4889++)
+                            float _6003;
+                            _6003 = 0.0;
+                            float _4997;
+                            for (int _6002 = 0; _6002 < 16; _6003 = _4997, _6002++)
                             {
-                                float _3954 = (float(_4889) * 2.3999631404876708984375) + _1536;
-                                float2 _3878 = (float2(cos(_3954), sin(_3954)) * sqrt((float(_4889) + 0.5) * 0.0625)) * (_3596 * _4892);
-                                float2 _3886 = _3671 + _3878;
-                                float _4895;
+                                float _5060 = (float(_6002) * 2.3999631404876708984375) + _2023;
+                                float2 _4984 = (float2(cos(_5060), sin(_5060)) * sqrt((float(_6002) + 0.5) * 0.0625)) * (_4702 * _6005);
+                                float2 _4992 = _4777 + _4984;
+                                float _6008;
                                 do
                                 {
-                                    if (_3499 < 0)
+                                    if (_4605 < 0)
                                     {
-                                        _4895 = spot_depth.sample(spot_samp, _3886, level(0.0)).x;
+                                        _6008 = spot_depth.sample(spot_samp, _4992, level(0.0)).x;
                                         break;
                                     }
-                                    float3 _3989 = float3(_3886, float(_3499));
-                                    _4895 = sun_depth.sample(sun_samp, _3989.xy, uint(rint(_3989.z)), level(0.0)).x;
+                                    float3 _5095 = float3(_4992, float(_4605));
+                                    _6008 = sun_depth.sample(sun_samp, _5095.xy, uint(rint(_5095.z)), level(0.0)).x;
                                     break;
                                 } while(false);
-                                _3891 = _4890 + step(_3778 + dot(_3761, _3878), _4895);
+                                _4997 = _6003 + step(_4884 + dot(_4867, _4984), _6008);
                             }
-                            _4903 = _4890 * 0.0625;
+                            _6016 = _6003 * 0.0625;
                             break;
                         } while(false);
-                        float _3522 = smoothstep(_197.splits[_3499] * 0.89999997615814208984375, _197.splits[_3499], _3478);
-                        float _4934;
-                        if (_3522 > 0.0)
+                        float _4628 = smoothstep(_233.splits[_4605] * 0.89999997615814208984375, _233.splits[_4605], _4584);
+                        float _6047;
+                        if (_4628 > 0.0)
                         {
-                            float _4933;
-                            if (_3499 < 3)
+                            float _6046;
+                            if (_4605 < 3)
                             {
-                                int _3530 = _3499 + 1;
-                                int _3532 = _3499 + 1;
-                                float4x4 _3460 = transpose(_197.cascade_vp[_3532]);
-                                float _4922;
+                                int _4636 = _4605 + 1;
+                                int _4638 = _4605 + 1;
+                                float4x4 _4566 = transpose(_233.cascade_vp[_4638]);
+                                float _6035;
                                 do
                                 {
-                                    float _4039 = (_3530 < 0) ? _182.shadow_texel_bias.z : _182.shadow_texel_bias.x;
-                                    float _4904;
-                                    if (_3530 < 0)
+                                    float _5145 = (_4636 < 0) ? _218.shadow_texel_bias.z : _218.shadow_texel_bias.x;
+                                    float _6017;
+                                    if (_4636 < 0)
                                     {
-                                        float _4051 = fast::max(_182.lamp_dir_outer[_182.shadow_lamp].w, 0.001000000047497451305389404296875);
-                                        _4904 = (((fast::max(0.0, (_197.cascade_vp[_3532] * float4(_1455, 1.0)).w) * _4039) * 2.0) * sqrt(fast::clamp(1.0 - (_4051 * _4051), 0.0, 1.0))) / _4051;
+                                        float _5157 = fast::max(_218.lamp_dir_outer[_218.shadow_lamp].w, 0.001000000047497451305389404296875);
+                                        _6017 = (((fast::max(0.0, (_233.cascade_vp[_4638] * float4(_1939, 1.0)).w) * _5145) * 2.0) * sqrt(fast::clamp(1.0 - (_5157 * _5157), 0.0, 1.0))) / _5157;
                                     }
                                     else
                                     {
-                                        _4904 = _197.world_texel[max(0, _3530)];
+                                        _6017 = _233.world_texel[max(0, _4636)];
                                     }
-                                    float3 _4092 = _1455 + (_182.sun_dir_and_intensity.xyz * ((_4904 * 0.800000011920928955078125) * sqrt(fast::clamp(1.0 - (dot(_182.sun_dir_and_intensity.xyz, _182.sun_dir_and_intensity.xyz) * dot(_182.sun_dir_and_intensity.xyz, _182.sun_dir_and_intensity.xyz)), 0.0, 1.0))));
-                                    float4 _4098 = _197.cascade_vp[_3532] * float4(_4092, 1.0);
-                                    float4 _4001 = _4098;
-                                    if (_4001.w <= 0.0)
+                                    float4 _5204 = _233.cascade_vp[_4638] * float4(_1939 + (_4493 * ((_6017 * 0.800000011920928955078125) * sqrt(fast::clamp(1.0 - (dot(_4493, _218.sun_dir_and_intensity.xyz) * dot(_4493, _218.sun_dir_and_intensity.xyz)), 0.0, 1.0)))), 1.0);
+                                    float4 _5107 = _5204;
+                                    if (_5107.w <= 0.0)
                                     {
-                                        _4922 = 1.0;
+                                        _6035 = 1.0;
                                         break;
                                     }
-                                    float3 _4109 = _4098.xyz / float3(_4001.w);
-                                    float3 _4002 = _4109;
-                                    float2 _4114 = (_4109.xy * float2(0.5, -0.5)) + float2(0.5);
-                                    if (((any(_4114 < float2(0.0)) || any(_4114 > float2(1.0))) || (_4002.z < 0.0)) || (_4002.z > 1.0))
+                                    float3 _5215 = _5204.xyz / float3(_5107.w);
+                                    float3 _5108 = _5215;
+                                    float2 _5220 = (_5215.xy * float2(0.5, -0.5)) + float2(0.5);
+                                    if (((any(_5220 < float2(0.0)) || any(_5220 > float2(1.0))) || (_5108.z < 0.0)) || (_5108.z > 1.0))
                                     {
-                                        _4922 = 1.0;
+                                        _6035 = 1.0;
                                         break;
                                     }
-                                    float4 _4138 = _197.cascade_vp[_3532] * float4(0.0);
-                                    float4 _4004 = _4138;
-                                    float4 _4145 = _197.cascade_vp[_3532] * float4(0.0);
-                                    float4 _4005 = _4145;
-                                    float3 _4006 = (_4138.xyz - (_4109 * _4004.w)) * float3(0.5, -0.5, 1.0);
-                                    float3 _4007 = (_4145.xyz - (_4109 * _4005.w)) * float3(0.5, -0.5, 1.0);
-                                    float _4172 = (_4006.x * _4007.y) - (_4006.y * _4007.x);
-                                    float2 _4204 = select(fast::clamp(float2((_4006.z * _4007.y) - (_4006.y * _4007.z), (_4006.x * _4007.z) - (_4006.z * _4007.x)) / float2(_4172), float2(-4.0), float2(4.0)), float2(0.0), bool2(abs(_4172) < 9.9999999600419720025001879548654e-13));
-                                    float _4221 = (_4002.z - ((_3530 < 0) ? _182.shadow_texel_bias.w : _182.shadow_texel_bias.y)) - dot(abs(_4204), float2(_4039) * 0.550000011920928955078125);
-                                    float _4911;
-                                    if ((_197.up_pcss.w > 0.0) && (_3530 <= 0))
+                                    float4 _5244 = _233.cascade_vp[_4638] * float4(0.0);
+                                    float4 _5110 = _5244;
+                                    float4 _5251 = _233.cascade_vp[_4638] * float4(0.0);
+                                    float4 _5111 = _5251;
+                                    float3 _5112 = (_5244.xyz - (_5215 * _5110.w)) * float3(0.5, -0.5, 1.0);
+                                    float3 _5113 = (_5251.xyz - (_5215 * _5111.w)) * float3(0.5, -0.5, 1.0);
+                                    float _5278 = (_5112.x * _5113.y) - (_5112.y * _5113.x);
+                                    float2 _5310 = select(fast::clamp(float2((_5112.z * _5113.y) - (_5112.y * _5113.z), (_5112.x * _5113.z) - (_5112.z * _5113.x)) / float2(_5278), float2(-4.0), float2(4.0)), float2(0.0), bool2(abs(_5278) < 9.9999999600419720025001879548654e-13));
+                                    float _5327 = (_5108.z - ((_4636 < 0) ? _218.shadow_texel_bias.w : _218.shadow_texel_bias.y)) - dot(abs(_5310), float2(_5145) * 0.550000011920928955078125);
+                                    float _6024;
+                                    if ((_233.up_pcss.w > 0.0) && (_4636 <= 0))
                                     {
-                                        float _4906;
-                                        float _4907;
-                                        _4907 = 0.0;
-                                        _4906 = 0.0;
-                                        float _5242;
-                                        float _5243;
-                                        for (int _4905 = 0; _4905 < 16; _4907 = _5243, _4906 = _5242, _4905++)
+                                        float _6019;
+                                        float _6020;
+                                        _6020 = 0.0;
+                                        _6019 = 0.0;
+                                        float _6358;
+                                        float _6359;
+                                        for (int _6018 = 0; _6018 < 16; _6020 = _6359, _6019 = _6358, _6018++)
                                         {
-                                            float _4350 = (float(_4905) * 2.3999631404876708984375) + _1536;
-                                            float2 _4239 = (float2(cos(_4350), sin(_4350)) * sqrt((float(_4905) + 0.5) * 0.0625)) * (6.0 * _4039);
-                                            float2 _4242 = _4114 + _4239;
-                                            float _4917;
+                                            float _5456 = (float(_6018) * 2.3999631404876708984375) + _2023;
+                                            float2 _5345 = (float2(cos(_5456), sin(_5456)) * sqrt((float(_6018) + 0.5) * 0.0625)) * (6.0 * _5145);
+                                            float2 _5348 = _5220 + _5345;
+                                            float _6030;
                                             do
                                             {
-                                                if (_3530 < 0)
+                                                if (_4636 < 0)
                                                 {
-                                                    _4917 = spot_depth.sample(spot_samp, _4242, level(0.0)).x;
+                                                    _6030 = spot_depth.sample(spot_samp, _5348, level(0.0)).x;
                                                     break;
                                                 }
-                                                float3 _4385 = float3(_4242, float(_3530));
-                                                _4917 = sun_depth.sample(sun_samp, _4385.xy, uint(rint(_4385.z)), level(0.0)).x;
+                                                float3 _5491 = float3(_5348, float(_4636));
+                                                _6030 = sun_depth.sample(sun_samp, _5491.xy, uint(rint(_5491.z)), level(0.0)).x;
                                                 break;
                                             } while(false);
-                                            if (_4917 < (_4221 + dot(_4204, _4239)))
+                                            if (_6030 < (_5327 + dot(_5310, _5345)))
                                             {
-                                                _5243 = _4907 + ((_3530 < 0) ? (0.1500000059604644775390625 / fast::max(9.9999999747524270787835121154785e-07, 1.0 - (_4917 * (1.0 - (0.1500000059604644775390625 / fast::max(0.1500000059604644775390625, _182.lamp_pos_radius[min(5u, _182.shadow_lamp)].w)))))) : _4917);
-                                                _5242 = _4906 + 1.0;
+                                                _6359 = _6020 + ((_4636 < 0) ? (0.1500000059604644775390625 / fast::max(9.9999999747524270787835121154785e-07, 1.0 - (_6030 * (1.0 - (0.1500000059604644775390625 / fast::max(0.1500000059604644775390625, _218.lamp_pos_radius[min(5u, _218.shadow_lamp)].w)))))) : _6030);
+                                                _6358 = _6019 + 1.0;
                                             }
                                             else
                                             {
-                                                _5243 = _4907;
-                                                _5242 = _4906;
+                                                _6359 = _6020;
+                                                _6358 = _6019;
                                             }
                                         }
-                                        float _4912;
-                                        if (_4906 > 0.0)
+                                        float _6025;
+                                        if (_6019 > 0.0)
                                         {
-                                            float _4284 = _4907 / _4906;
-                                            _4912 = fast::clamp(0.800000011920928955078125 + (((_3530 < 0) ? ((_4001.w - _4284) / fast::max(_4284, 0.1500000059604644775390625)) : ((_4002.z - _4284) / length(_3460[2].xyz))) * 5.0), 0.800000011920928955078125, 8.0);
+                                            float _5390 = _6020 / _6019;
+                                            _6025 = fast::clamp(0.800000011920928955078125 + (((_4636 < 0) ? ((_5107.w - _5390) / fast::max(_5390, 0.1500000059604644775390625)) : ((_5108.z - _5390) / length(_4566[2].xyz))) * 5.0), 0.800000011920928955078125, 8.0);
                                         }
                                         else
                                         {
-                                            _4912 = 1.7000000476837158203125;
+                                            _6025 = 1.7000000476837158203125;
                                         }
-                                        _4911 = _4912;
+                                        _6024 = _6025;
                                     }
                                     else
                                     {
-                                        _4911 = 1.7000000476837158203125;
+                                        _6024 = 1.7000000476837158203125;
                                     }
-                                    float _4909;
-                                    _4909 = 0.0;
-                                    float _4334;
-                                    for (int _4908 = 0; _4908 < 16; _4909 = _4334, _4908++)
+                                    float _6022;
+                                    _6022 = 0.0;
+                                    float _5440;
+                                    for (int _6021 = 0; _6021 < 16; _6022 = _5440, _6021++)
                                     {
-                                        float _4397 = (float(_4908) * 2.3999631404876708984375) + _1536;
-                                        float2 _4321 = (float2(cos(_4397), sin(_4397)) * sqrt((float(_4908) + 0.5) * 0.0625)) * (_4039 * _4911);
-                                        float2 _4329 = _4114 + _4321;
-                                        float _4914;
+                                        float _5503 = (float(_6021) * 2.3999631404876708984375) + _2023;
+                                        float2 _5427 = (float2(cos(_5503), sin(_5503)) * sqrt((float(_6021) + 0.5) * 0.0625)) * (_5145 * _6024);
+                                        float2 _5435 = _5220 + _5427;
+                                        float _6027;
                                         do
                                         {
-                                            if (_3530 < 0)
+                                            if (_4636 < 0)
                                             {
-                                                _4914 = spot_depth.sample(spot_samp, _4329, level(0.0)).x;
+                                                _6027 = spot_depth.sample(spot_samp, _5435, level(0.0)).x;
                                                 break;
                                             }
-                                            float3 _4432 = float3(_4329, float(_3530));
-                                            _4914 = sun_depth.sample(sun_samp, _4432.xy, uint(rint(_4432.z)), level(0.0)).x;
+                                            float3 _5538 = float3(_5435, float(_4636));
+                                            _6027 = sun_depth.sample(sun_samp, _5538.xy, uint(rint(_5538.z)), level(0.0)).x;
                                             break;
                                         } while(false);
-                                        _4334 = _4909 + step(_4221 + dot(_4204, _4321), _4914);
+                                        _5440 = _6022 + step(_5327 + dot(_5310, _5427), _6027);
                                     }
-                                    _4922 = _4909 * 0.0625;
+                                    _6035 = _6022 * 0.0625;
                                     break;
                                 } while(false);
-                                _4933 = _4922;
+                                _6046 = _6035;
                             }
                             else
                             {
-                                _4933 = 1.0;
+                                _6046 = 1.0;
                             }
-                            _4934 = mix(_4903, _4933, _3522);
+                            _6047 = mix(_6016, _6046, _4628);
                         }
                         else
                         {
-                            _4934 = _4903;
+                            _6047 = _6016;
                         }
-                        _4935 = _4934;
+                        _6048 = _6047;
                         break;
                     } while(false);
-                    _4989 = _4935;
+                    _6102 = _6048;
                 }
                 else
                 {
-                    _4989 = 1.0;
+                    _6102 = 1.0;
                 }
-                float _4988;
-                if ((_697.depth_flags.w == 2u) && (_182.shadow_lamp < _182.lamp_count))
+                float _6101;
+                if ((_788.depth_flags.w == 2u) && (_218.shadow_lamp < _218.lamp_count))
                 {
-                    float3 _3423 = -_182.lamp_dir_outer[_182.shadow_lamp].xyz;
-                    float _4954;
+                    float3 _4516 = _218.lamp_pos_radius[_218.shadow_lamp].xyz - _1939;
+                    float3 _4523 = _4516 * rsqrt(fast::max(dot(_4516, _4516), 9.9999999747524270787835121154785e-07));
+                    float3 _4528 = select(float3(0.0), _4523, bool3(_4477));
+                    float _6067;
                     do
                     {
-                        float _4494 = fast::max(_182.lamp_dir_outer[_182.shadow_lamp].w, 0.001000000047497451305389404296875);
-                        float3 _4535 = _1455 + (_3423 * ((((((fast::max(0.0, (_182.spot_light_vp * float4(_1455, 1.0)).w) * _182.shadow_texel_bias.z) * 2.0) * sqrt(fast::clamp(1.0 - (_4494 * _4494), 0.0, 1.0))) / _4494) * 0.800000011920928955078125) * sqrt(fast::clamp(1.0 - (dot(_3423, _3423) * dot(_3423, _3423)), 0.0, 1.0))));
-                        float4 _4541 = _182.spot_light_vp * float4(_4535, 1.0);
-                        float4 _4444 = _4541;
-                        if (_4444.w <= 0.0)
+                        float _5600 = fast::max(_218.lamp_dir_outer[_218.shadow_lamp].w, 0.001000000047497451305389404296875);
+                        float4 _5647 = _218.spot_light_vp * float4(_1939 + (_4528 * ((((((fast::max(0.0, (_218.spot_light_vp * float4(_1939, 1.0)).w) * _218.shadow_texel_bias.z) * 2.0) * sqrt(fast::clamp(1.0 - (_5600 * _5600), 0.0, 1.0))) / _5600) * 0.800000011920928955078125) * sqrt(fast::clamp(1.0 - (dot(_4528, _4523) * dot(_4528, _4523)), 0.0, 1.0)))), 1.0);
+                        float4 _5550 = _5647;
+                        if (_5550.w <= 0.0)
                         {
-                            _4954 = 1.0;
+                            _6067 = 1.0;
                             break;
                         }
-                        float3 _4552 = _4541.xyz / float3(_4444.w);
-                        float3 _4445 = _4552;
-                        float2 _4557 = (_4552.xy * float2(0.5, -0.5)) + float2(0.5);
-                        if (((any(_4557 < float2(0.0)) || any(_4557 > float2(1.0))) || (_4445.z < 0.0)) || (_4445.z > 1.0))
+                        float3 _5658 = _5647.xyz / float3(_5550.w);
+                        float3 _5551 = _5658;
+                        float2 _5663 = (_5658.xy * float2(0.5, -0.5)) + float2(0.5);
+                        if (((any(_5663 < float2(0.0)) || any(_5663 > float2(1.0))) || (_5551.z < 0.0)) || (_5551.z > 1.0))
                         {
-                            _4954 = 1.0;
+                            _6067 = 1.0;
                             break;
                         }
-                        float4 _4581 = _182.spot_light_vp * float4(0.0);
-                        float4 _4447 = _4581;
-                        float4 _4588 = _182.spot_light_vp * float4(0.0);
-                        float4 _4448 = _4588;
-                        float3 _4449 = (_4581.xyz - (_4552 * _4447.w)) * float3(0.5, -0.5, 1.0);
-                        float3 _4450 = (_4588.xyz - (_4552 * _4448.w)) * float3(0.5, -0.5, 1.0);
-                        float _4615 = (_4449.x * _4450.y) - (_4449.y * _4450.x);
-                        float2 _4647 = select(fast::clamp(float2((_4449.z * _4450.y) - (_4449.y * _4450.z), (_4449.x * _4450.z) - (_4449.z * _4450.x)) / float2(_4615), float2(-4.0), float2(4.0)), float2(0.0), bool2(abs(_4615) < 9.9999999600419720025001879548654e-13));
-                        float _4664 = (_4445.z - _182.shadow_texel_bias.w) - dot(abs(_4647), float2(_182.shadow_texel_bias.z) * 0.550000011920928955078125);
-                        float _4943;
-                        if (_197.up_pcss.w > 0.0)
+                        float4 _5687 = _218.spot_light_vp * float4(0.0);
+                        float4 _5553 = _5687;
+                        float4 _5694 = _218.spot_light_vp * float4(0.0);
+                        float4 _5554 = _5694;
+                        float3 _5555 = (_5687.xyz - (_5658 * _5553.w)) * float3(0.5, -0.5, 1.0);
+                        float3 _5556 = (_5694.xyz - (_5658 * _5554.w)) * float3(0.5, -0.5, 1.0);
+                        float _5721 = (_5555.x * _5556.y) - (_5555.y * _5556.x);
+                        float2 _5753 = select(fast::clamp(float2((_5555.z * _5556.y) - (_5555.y * _5556.z), (_5555.x * _5556.z) - (_5555.z * _5556.x)) / float2(_5721), float2(-4.0), float2(4.0)), float2(0.0), bool2(abs(_5721) < 9.9999999600419720025001879548654e-13));
+                        float _5770 = (_5551.z - _218.shadow_texel_bias.w) - dot(abs(_5753), float2(_218.shadow_texel_bias.z) * 0.550000011920928955078125);
+                        float _6056;
+                        if (_233.up_pcss.w > 0.0)
                         {
-                            float _4938;
-                            float _4939;
-                            _4939 = 0.0;
-                            _4938 = 0.0;
-                            float _5247;
-                            float _5248;
-                            for (int _4937 = 0; _4937 < 16; _4939 = _5248, _4938 = _5247, _4937++)
+                            float _6051;
+                            float _6052;
+                            _6052 = 0.0;
+                            _6051 = 0.0;
+                            float _6363;
+                            float _6364;
+                            for (int _6050 = 0; _6050 < 16; _6052 = _6364, _6051 = _6363, _6050++)
                             {
-                                float _4818;
-                                float _4793 = (float(_4937) * 2.3999631404876708984375) + _1536;
-                                float2 _4682 = (float2(cos(_4793), sin(_4793)) * sqrt((float(_4937) + 0.5) * 0.0625)) * (6.0 * _182.shadow_texel_bias.z);
+                                float _5924;
+                                float _5899 = (float(_6050) * 2.3999631404876708984375) + _2023;
+                                float2 _5788 = (float2(cos(_5899), sin(_5899)) * sqrt((float(_6050) + 0.5) * 0.0625)) * (6.0 * _218.shadow_texel_bias.z);
                                 do
                                 {
-                                    _4818 = spot_depth.sample(spot_samp, (_4557 + _4682), level(0.0)).x;
+                                    _5924 = spot_depth.sample(spot_samp, (_5663 + _5788), level(0.0)).x;
                                     break;
                                 } while(false);
-                                if (_4818 < (_4664 + dot(_4647, _4682)))
+                                if (_5924 < (_5770 + dot(_5753, _5788)))
                                 {
-                                    _5248 = _4939 + (0.1500000059604644775390625 / fast::max(9.9999999747524270787835121154785e-07, 1.0 - (_4818 * (1.0 - (0.1500000059604644775390625 / fast::max(0.1500000059604644775390625, _182.lamp_pos_radius[min(5u, _182.shadow_lamp)].w))))));
-                                    _5247 = _4938 + 1.0;
+                                    _6364 = _6052 + (0.1500000059604644775390625 / fast::max(9.9999999747524270787835121154785e-07, 1.0 - (_5924 * (1.0 - (0.1500000059604644775390625 / fast::max(0.1500000059604644775390625, _218.lamp_pos_radius[min(5u, _218.shadow_lamp)].w))))));
+                                    _6363 = _6051 + 1.0;
                                 }
                                 else
                                 {
-                                    _5248 = _4939;
-                                    _5247 = _4938;
+                                    _6364 = _6052;
+                                    _6363 = _6051;
                                 }
                             }
-                            float _4944;
-                            if (_4938 > 0.0)
+                            float _6057;
+                            if (_6051 > 0.0)
                             {
-                                float _4727 = _4939 / _4938;
-                                _4944 = fast::clamp(0.800000011920928955078125 + (((_4444.w - _4727) / fast::max(_4727, 0.1500000059604644775390625)) * 5.0), 0.800000011920928955078125, 8.0);
+                                float _5833 = _6052 / _6051;
+                                _6057 = fast::clamp(0.800000011920928955078125 + (((_5550.w - _5833) / fast::max(_5833, 0.1500000059604644775390625)) * 5.0), 0.800000011920928955078125, 8.0);
                             }
                             else
                             {
-                                _4944 = 1.7000000476837158203125;
+                                _6057 = 1.7000000476837158203125;
                             }
-                            _4943 = _4944;
+                            _6056 = _6057;
                         }
                         else
                         {
-                            _4943 = 1.7000000476837158203125;
+                            _6056 = 1.7000000476837158203125;
                         }
-                        float _4941;
-                        _4941 = 0.0;
-                        float _4777;
-                        for (int _4940 = 0; _4940 < 16; _4941 = _4777, _4940++)
+                        float _6054;
+                        _6054 = 0.0;
+                        float _5883;
+                        for (int _6053 = 0; _6053 < 16; _6054 = _5883, _6053++)
                         {
-                            float _4865;
-                            float _4840 = (float(_4940) * 2.3999631404876708984375) + _1536;
-                            float2 _4764 = (float2(cos(_4840), sin(_4840)) * sqrt((float(_4940) + 0.5) * 0.0625)) * (_182.shadow_texel_bias.z * _4943);
+                            float _5971;
+                            float _5946 = (float(_6053) * 2.3999631404876708984375) + _2023;
+                            float2 _5870 = (float2(cos(_5946), sin(_5946)) * sqrt((float(_6053) + 0.5) * 0.0625)) * (_218.shadow_texel_bias.z * _6056);
                             do
                             {
-                                _4865 = spot_depth.sample(spot_samp, (_4557 + _4764), level(0.0)).x;
+                                _5971 = spot_depth.sample(spot_samp, (_5663 + _5870), level(0.0)).x;
                                 break;
                             } while(false);
-                            _4777 = _4941 + step(_4664 + dot(_4647, _4764), _4865);
+                            _5883 = _6054 + step(_5770 + dot(_5753, _5870), _5971);
                         }
-                        _4954 = _4941 * 0.0625;
+                        _6067 = _6054 * 0.0625;
                         break;
                     } while(false);
-                    _4988 = _4954;
+                    _6101 = _6067;
                 }
                 else
                 {
-                    _4988 = _4989;
+                    _6101 = _6102;
                 }
-                _4990 = (_697.color_scatter.xyz * _3385) * (_4957 * _4988);
+                _6103 = (_788.color_scatter.xyz * _4468) * (_6070 * _6101);
                 break;
             } while(false);
-            _1484 = _4882 + (_4990 * (_4992 * (1.0 - _1474)));
-            _1487 = _4992 * _1474;
+            _1968 = _5991 + (_6103 * (_6105 * (1.0 - _1958)));
+            _1971 = _6105 * _1958;
         }
-        _5202 = float4(_4882 * (((1.0 - (_697.medium.y * _697.medium.y)) / (12.56637096405029296875 * powr(fast::max(9.9999997473787516355514526367188e-05, (1.0 + (_697.medium.y * _697.medium.y)) - ((2.0 * _697.medium.y) * dot(-_1520, _697.dir_surface.xyz))), 1.5))) * _697.color_scatter.w), 0.0);
+        _6318 = float4(_5991 * (((1.0 - (_788.medium.y * _788.medium.y)) / (12.56637096405029296875 * powr(fast::max(9.9999997473787516355514526367188e-05, (1.0 + (_788.medium.y * _788.medium.y)) - ((2.0 * _788.medium.y) * dot(-_2012, _788.dir_surface.xyz))), 1.5))) * _788.color_scatter.w), 0.0);
         break;
     } while(false);
-    out._entryPointOutput = _5202;
+    out._entryPointOutput = _6318;
     return out;
 }
