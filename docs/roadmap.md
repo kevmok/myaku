@@ -17,7 +17,7 @@
 | `v0.4.0` | **[Multiplayer for creator games](#multiplayer-for-creator-games).** One game build supports offline play, player hosting and dedicated servers with Consensus and rollback. Prove the full flow with two- and four-player ping pong (`Net 09–13`). |
 | `v0.4.1` | **[Multiplayer creator tools](#multiplayer-creator-tools).** Build a playable match from a starter, diagnose rollback problems before joining and inspect a disputed point tick by tick (`Net 14–16`). |
 | `v0.4.2` | **[Self-hosted multiplayer services](#self-hosted-multiplayer-services).** Run the complete multiplayer stack on one VPS or deploy and replace individual services independently (`Net 17–20`). |
-| `v0.4.3` · planned | **[Secure connections and player hosting](#secure-connections-and-player-hosting).** Protect public sessions and prove direct connections and relay fallback across networks (Net 21, 28). |
+| `v0.4.3` | **[Secure connections and player hosting](#secure-connections-and-player-hosting).** Protect public sessions and prove direct connections and relay fallback across networks (`Net 21`, `Net 28`). |
 | `v0.4.4` · planned | **[Lobbies, spectators and compatibility](#lobbies-spectators-and-compatibility).** Watch a match, queue for the next turn and join with compatible builds and content (Net 22, 23, 25). |
 | `v0.4.5` · planned | **[Bandwidth, server capacity and testing](#bandwidth-server-capacity-and-testing).** Manage bandwidth, scale rooms and reproduce multiplayer failures under load (Net 24, 26, 27). |
 | `v0.4.6` · planned | **[Game-defined inputs and larger matches](#game-defined-inputs-and-larger-matches).** Let creators define inputs and commands in Blood. Prove a 12-player race and target 64 active players in one match (Net 29–30). |
@@ -381,7 +381,7 @@ Use the [v0.4.0 match and replay format](#multiplayer-for-creator-games) to take
 | [**Net 19**](multiplayer-consensus-plan.md#net-19--standalone-relay) | **Standalone relay.** Forward packets for player hosts and dedicated servers without requiring the other services. Keep authority and routing independent. |
 | [**Net 20**](multiplayer-consensus-plan.md#net-20--complete-self-hosted-deployment) | **Deployment proof.** Run the full flow on one VPS with external providers unavailable, including reconnects, host migration, live refereeing and independent headless verification. Recover pending results after a verifier restart. Move one service to a second machine without editing gameplay. |
 
-## `v0.4.3` — Planned
+## `v0.4.3` — Released
 
 ### Secure connections and player hosting
 
