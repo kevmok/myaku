@@ -226,6 +226,9 @@ pub enum SecureServiceRequest {
         relay_endpoint: str, auth_token: u64, allocation_id: u64, room_id: u64
         max_bytes: u64, operator_token: str
     }
+    RelayRelease {
+        relay_endpoint: str, auth_token: u64, allocation_id: u64, room_id: u64, operator_token: str
+    }
 }
 
 @derive(std.Json)
@@ -242,6 +245,7 @@ pub enum SecureServiceResponse {
     RelayAllocated { allocation: myaku_net.RelayAllocation }
     RelayProvisioned { allocation_id: u64, peer_id: u32 }
     RelayBudgetSet { allocation_id: u64, max_bytes: u64 }
+    RelayReleased { allocation_id: u64, released: bool }
     Ack
     Failed { code: str, detail: str }
 }
@@ -263,6 +267,7 @@ pub fn SecureServiceRequest.operation_name(r: SecureServiceRequest) -> str {
         .RelayAllocate { .. } => "relay.allocate"
         .RelayProvisionPeerKey { .. } => "relay.provision_peer_key"
         .RelaySetBudget { .. } => "relay.set_budget"
+        .RelayRelease { .. } => "relay.release"
     }
 }
 
@@ -380,14 +385,16 @@ pub fn SecureServiceBackend.dispatch(mut b: SecureServiceBackend, request: Secur
                 .Ok { value } => value
                 .Err { error } => return service_provider_failure(error)
             }
-            SecureServiceResponse.Rooms { rooms: move rooms }
+            let redacted: Vec<myaku_net.RoomDescriptor> = Vec.with_capacity(rooms.len())
+            for room in rooms { redacted.push(myaku_net.redact_room_for_relay_privacy(room)) }
+            SecureServiceResponse.Rooms { rooms: redacted }
         }
         .DirectoryResolveInvite { code } => {
             let invite = match try b.identity.directory.resolve_invite(code, now) {
                 .Ok { value } => value
                 .Err { error } => return service_provider_failure(error)
             }
-            SecureServiceResponse.Invite { resolution: move invite }
+            SecureServiceResponse.Invite { resolution: myaku_net.redact_invite_for_relay_privacy(invite) }
         }
         .DirectoryCreateInvite { room_id, ttl_ticks, proof } => {
             b.dispatch_create_invite(room_id, ttl_ticks, proof, now)
@@ -539,6 +546,21 @@ pub fn SecureServiceBackend.dispatch(mut b: SecureServiceBackend, request: Secur
                 .Err { error } => service_relay_failure(error)
             }
         }
+        .RelayRelease { relay_endpoint, auth_token, allocation_id, room_id, operator_token } => {
+            if !b.require_operator(operator_token) {
+                return SecureServiceResponse.Failed { code: "unauthorized", detail: "operator token refused" }
+            }
+            let endpoint = match try relay_parse_socket_addr(relay_endpoint) {
+                .Ok { value } => value
+                .Err { error } => return service_relay_failure(error)
+            }
+            let provider = SelfHostedRelayProvider.new(endpoint, auth_token)
+            let result = try provider.release_remote(allocation_id, room_id, operator_token)
+            match result {
+                .Ok { value: released } => SecureServiceResponse.RelayReleased { allocation_id, released }
+                .Err { error } => service_relay_failure(error)
+            }
+        }
     }
 }
 
@@ -556,7 +578,7 @@ priv fn SecureServiceBackend.dispatch_create_invite(mut b: SecureServiceBackend,
         .Ok { value } => value
         .Err { error } => return service_provider_failure(error)
     }
-    SecureServiceResponse.Invite { resolution: move invite }
+    SecureServiceResponse.Invite { resolution: myaku_net.redact_invite_for_relay_privacy(invite) }
 }
 
 priv fn SecureServiceBackend.answer(mut b: SecureServiceBackend, plain: [u8], now_tick: u64)
@@ -623,6 +645,14 @@ pub linear struct SecureServiceClient {
 pub fn SecureServiceClient.open(server_addr: std.sys.SocketAddr, mode: myaku_net.SecurityMode,
     identity: SecureServiceIdentity, client_seed: [u8; 32], ticket: platform.SecureSeatTicket,
     entropy: [u8; 32]) -> SecureServiceClient needs { std.sys.Net } fails { platform.SecureUdpError } {
+    SecureServiceClient.open_config(server_addr, mode, identity.session_config(), client_seed, ticket, entropy)?
+}
+
+/// Open with the public session configuration only. A client never needs the
+/// host's private signing seed to seal its own service requests.
+pub fn SecureServiceClient.open_config(server_addr: std.sys.SocketAddr, mode: myaku_net.SecurityMode,
+    cfg: platform.SecureSessionConfig, client_seed: [u8; 32], ticket: platform.SecureSeatTicket,
+    entropy: [u8; 32]) -> SecureServiceClient needs { std.sys.Net } fails { platform.SecureUdpError } {
     if mode is .Custom { .. } { fail platform.SecureUdpError.ProviderUnavailable }
     let transport = secure_service_transport_mode(mode)
     transport.check_address(server_addr)?
@@ -634,7 +664,7 @@ pub fn SecureServiceClient.open(server_addr: std.sys.SocketAddr, mode: myaku_net
     errdefer { std.sys.Net.close_quiet(move socket) }
     std.sys.Net.set_nonblocking(socket, true) catch { _ => fail platform.SecureUdpError.Io }
     let port = std.sys.Net.local_port(socket) catch { _ => fail platform.SecureUdpError.Io }
-    let codec = platform.SecureSessionCodec.client(identity.session_config(), client_seed, ticket, entropy)?
+    let codec = platform.SecureSessionCodec.client(cfg, client_seed, ticket, entropy)?
     SecureServiceClient {
         socket: move socket
         local_addr: bind_addr.with_port(port)
@@ -767,16 +797,126 @@ pub fn SecureServiceClient.close(move c: SecureServiceClient) needs { std.sys.Ne
 // Server
 // ============================================================================
 
+pub const SECURE_SERVICE_MAX_SESSIONS: u64 = 64
+
+priv linear struct SecureServiceSession {
+    addr: std.sys.SocketAddr
+    codec: platform.SecureSessionCodec
+    last_used: u64 = 0
+}
+
+priv fn SecureServiceSession.close(move s: SecureServiceSession) {
+    let SecureServiceSession { codec, .. } = move s
+    codec.close()
+}
+
+priv enum SecureSessionStep {
+    Handshake { reply: Vec<u8> }
+    Data { plain: Vec<u8> }
+}
+
+/// Bounded table of independent encrypted client sessions keyed by UDP source
+/// address. One client reconnecting or timing out never resets another.
+priv linear struct SecureSessionSet {
+    cfg: platform.SecureSessionConfig
+    host_seed: [u8; 32]
+    sessions: Vec<SecureServiceSession>
+    counter: u64 = 0
+}
+
+priv fn SecureSessionSet.new(cfg: platform.SecureSessionConfig, host_seed: [u8; 32]) -> SecureSessionSet {
+    SecureSessionSet { cfg, host_seed, sessions: Vec.new_linear<SecureServiceSession>() }
+}
+
+priv fn SecureSessionSet.close(move set: SecureSessionSet) {
+    let SecureSessionSet { sessions, .. } = move set
+    sessions.drain_with { move session => session.close() }
+}
+
+priv fn SecureSessionSet.find(s: SecureSessionSet, addr: std.sys.SocketAddr) -> Option<u64> {
+    for i in 0..s.sessions.len() {
+        if relay_socket_addr_eq(s.sessions[i].addr, addr) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn SecureSessionSet.touch(mut s: SecureSessionSet, index: u64) {
+    s.counter += 1
+    s.sessions[index].last_used = s.counter
+}
+
+priv fn SecureSessionSet.oldest(s: SecureSessionSet) -> u64 {
+    let oldest: u64 = 0
+    let best = s.sessions[0].last_used
+    for i in 1..s.sessions.len() {
+        if s.sessions[i].last_used < best { oldest = i }
+    }
+    oldest
+}
+
+priv fn SecureSessionSet.install(mut s: SecureSessionSet, src: std.sys.SocketAddr, move codec: platform.SecureSessionCodec) {
+    s.counter += 1
+    if s.sessions.len() >= SECURE_SERVICE_MAX_SESSIONS {
+        let oldest = s.oldest()
+        let fresh = SecureServiceSession { addr: src, codec: move codec, last_used: s.counter }
+        std.mem.replace(mut s.sessions[oldest], fresh).close()
+        return
+    }
+    s.sessions.push_linear(SecureServiceSession { addr: src, codec: move codec, last_used: s.counter })
+}
+
+priv fn SecureSessionSet.receive(mut s: SecureSessionSet, src: std.sys.SocketAddr, frame: [u8], now_tick: u64)
+    -> SecureSessionStep needs { std.sys.Random } fails { platform.SecureUdpError } {
+    let found = s.find(src)
+    if secure_service_is_hello(frame) {
+        if found is .Some(index) {
+            if s.sessions[index].codec.ready() {
+                let fresh = platform.SecureSessionCodec.server_live(s.cfg, s.host_seed)?
+                std.mem.replace(mut s.sessions[index].codec, move fresh).close()
+            }
+            let reply = s.sessions[index].codec.process_handshake_packet(src, frame, now_tick)?
+            s.touch(index)
+            return .Handshake { reply }
+        }
+        let codec = platform.SecureSessionCodec.server_live(s.cfg, s.host_seed)?
+        let reply = codec.process_handshake_packet(src, frame, now_tick) catch {
+            e => {
+                codec.close()
+                fail e
+            }
+        }
+        if reply.is_empty() {
+            codec.close()
+            fail platform.SecureUdpError.Malformed
+        }
+        s.install(src, move codec)
+        return .Handshake { reply }
+    }
+    if found is .None { fail platform.SecureUdpError.WrongPeer }
+    let .Some(index) = found else { fail platform.SecureUdpError.WrongPeer }
+    if secure_service_is_ms_frame(frame, 6) {
+        let plain = s.sessions[index].codec.open_data(frame)?
+        s.touch(index)
+        return .Data { plain }
+    }
+    let reply = s.sessions[index].codec.process_handshake_packet(src, frame, now_tick)?
+    s.touch(index)
+    .Handshake { reply }
+}
+
+priv fn SecureSessionSet.seal(mut s: SecureSessionSet, src: std.sys.SocketAddr, plain: [u8])
+    -> Vec<u8> fails { platform.SecureUdpError } {
+    let .Some(index) = s.find(src) else { fail platform.SecureUdpError.WrongPeer }
+    s.sessions[index].codec.seal_data(plain)?
+}
+
 pub linear struct SecureServiceServer {
     priv socket: std.os.Fd
     priv local_addr: std.sys.SocketAddr
     priv identity: SecureServiceIdentity
-    priv cfg: platform.SecureSessionConfig
-    priv backend: SecureServiceBackend
+    pub backend: SecureServiceBackend
     priv mode: myaku_net.SecurityMode
-    priv codec: platform.SecureSessionCodec
-    priv has_peer: bool = false
-    priv peer: std.sys.SocketAddr = std.sys.SocketAddr.localhost(0)
+    priv channel: SecureSessionSet
     pub audit: SecureServiceAudit
 }
 
@@ -791,20 +931,20 @@ pub fn SecureServiceServer.bind(addr: std.sys.SocketAddr, mode: myaku_net.Securi
     std.sys.Net.set_nonblocking(socket, true) catch { _ => fail platform.SecureUdpError.Io }
     let port = std.sys.Net.local_port(socket) catch { _ => fail platform.SecureUdpError.Io }
     let cfg = identity.session_config()
-    let codec = platform.SecureSessionCodec.server_live(cfg, identity.host_seed)?
+    let channel = SecureSessionSet.new(cfg, identity.host_seed)
     SecureServiceServer {
         socket: move socket
         local_addr: addr.with_port(port)
         identity
-        cfg
         backend: move backend
         mode: mode.clone()
-        codec: move codec
+        channel: move channel
         audit: SecureServiceAudit.new(mode)
     }
 }
 
 pub fn SecureServiceServer.local_addr(s: SecureServiceServer) -> std.sys.SocketAddr { s.local_addr }
+pub fn SecureServiceServer.session_count(s: SecureServiceServer) -> u64 { s.channel.sessions.len() }
 
 pub fn SecureServiceServer.send_frame(mut s: SecureServiceServer, addr: std.sys.SocketAddr, frame: [u8]) -> bool
     needs { std.sys.Net } fails { platform.SecureUdpError } {
@@ -813,12 +953,6 @@ pub fn SecureServiceServer.send_frame(mut s: SecureServiceServer, addr: std.sys.
     if n != frame.len() { fail platform.SecureUdpError.Io }
     s.audit.record_frame(frame)
     true
-}
-
-priv fn SecureServiceServer.reset_session(mut s: SecureServiceServer) needs { std.sys.Random } fails { platform.SecureUdpError } {
-    let fresh = platform.SecureSessionCodec.server_live(s.cfg, s.identity.host_seed)?
-    std.mem.replace(mut s.codec, move fresh).close()
-    s.has_peer = false
 }
 
 priv fn SecureServiceServer.record_log(mut s: SecureServiceServer, operation: str, status: str, bytes: u64) {
@@ -852,40 +986,866 @@ pub fn SecureServiceServer.serve_once(mut s: SecureServiceServer, now_tick: u64,
     let frame = buf.view_of()
     s.audit.record_frame(frame)
 
-    if !s.has_peer || !relay_socket_addr_eq(s.peer, src) {
-        if !secure_service_is_hello(frame) { fail platform.SecureUdpError.WrongPeer }
-        if s.has_peer { s.reset_session()? }
-        let reply = s.codec.process_handshake_packet(src, frame, now_tick)?
-        s.peer = src
-        s.has_peer = true
-        if reply.is_empty() { fail platform.SecureUdpError.Malformed }
-        return s.send_frame(src, reply)?
-    }
-
-    if s.codec.ready() && secure_service_is_ms_frame(frame, 6) {
-        let plain = s.codec.open_data(frame)?
-        let (response, operation, status) = s.backend.answer(plain, now_tick)
-        let json = std.json.encode(response)
-        let bytes = std.bytes.of_str(json)
-        if bytes.len() > SECURE_SERVICE_MAX_PLAIN {
-            let failed = SecureServiceResponse.Failed { code: "too_large", detail: "response exceeds UDP plaintext limit" }
-            let failed_bytes = std.bytes.of_str(std.json.encode(failed))
-            let wire = s.codec.seal_data(failed_bytes)?
-            s.record_log(operation, "failed", frame.len())
-            return s.send_frame(src, wire)?
+    let step = s.channel.receive(src, frame, now_tick)?
+    match step {
+        .Handshake { reply } => {
+            if reply.is_empty() { return true }
+            s.send_frame(src, reply)?
         }
-        let wire = s.codec.seal_data(bytes)?
-        s.record_log(operation, status, frame.len())
-        return s.send_frame(src, wire)?
+        .Data { plain } => {
+            let (response, operation, status) = s.backend.answer(plain, now_tick)
+            let json = std.json.encode(response)
+            let bytes = std.bytes.of_str(json)
+            if bytes.len() > SECURE_SERVICE_MAX_PLAIN {
+                let failed = SecureServiceResponse.Failed { code: "too_large", detail: "response exceeds UDP plaintext limit" }
+                let failed_bytes = std.bytes.of_str(std.json.encode(failed))
+                let wire = s.channel.seal(src, failed_bytes)?
+                s.record_log(operation, "failed", frame.len())
+                return s.send_frame(src, wire)?
+            }
+            let wire = s.channel.seal(src, bytes)?
+            s.record_log(operation, status, frame.len())
+            s.send_frame(src, wire)?
+        }
     }
-    let reply = s.codec.process_handshake_packet(src, frame, now_tick)?
-    if !reply.is_empty() { return s.send_frame(src, reply)? }
     true
 }
 
 pub fn SecureServiceServer.close(move s: SecureServiceServer) needs { std.sys.Net } {
-    let SecureServiceServer { socket, codec, .. } = move s
-    codec.close()
+    let SecureServiceServer { socket, channel, .. } = move s
+    channel.close()
+    std.sys.Net.close_quiet(move socket)
+}
+
+// ============================================================================
+// Encrypted relay with multiplexed MS v3 admin and MR v3 forwarding
+// ============================================================================
+
+@derive(Copy)
+priv struct SecureRelayEndpoint {
+    peer_id: u32
+    is_host: bool
+    connection_epoch: u32
+    peer_secret: u64
+    addr: std.sys.SocketAddr
+}
+
+@derive(Copy)
+priv struct SecureRelayKey {
+    peer_id: u32
+    peer_secret: u64
+}
+
+priv struct SecureRelayAllocation {
+    allocation_id: u64
+    room_id: u64
+    auth_token: u64
+    expires_at_tick: u64
+    endpoints: Vec<SecureRelayEndpoint> = []
+    preprovisioned_keys: Vec<SecureRelayKey> = []
+    require_preprovisioned_peers: bool = false
+    max_forwarded_bytes: u64 = 0
+    bytes_forwarded: u64 = 0
+    packets_forwarded: u64 = 0
+    budget_drops: u64 = 0
+}
+
+priv fn sr_secrets_equal(expected: u64, got: u64) -> bool { (expected ^ got) == 0 }
+
+priv fn sr_tokens_equal(expected: str, got: str) -> bool {
+    let max_len = std.num.max(expected.len(), got.len())
+    let diff: u8 = if expected.len() == got.len() { 0 } else { 1 }
+    for i in 0..max_len {
+        let a: u8 = if i < expected.len() { expected.byte(i) } else { 0 }
+        let b: u8 = if i < got.len() { got.byte(i) } else { 0 }
+        diff = diff | (a ^ b)
+    }
+    diff == 0
+}
+
+priv fn sr_example_token(token: str) -> bool {
+    let trimmed = token.trim()
+    trimmed == "loopback-example" || trimmed == "8731"
+}
+
+priv fn sr_reject_code(error: RelayWireError) -> u8 {
+    match error {
+        .Unauthorized => RELAY_REJECT_UNAUTHORIZED
+        .NotFound => RELAY_REJECT_NOT_FOUND
+        .Full => RELAY_REJECT_FULL
+        .Outage => RELAY_REJECT_OUTAGE
+        .BudgetExceeded => RELAY_REJECT_BUDGET_EXCEEDED
+        _ => RELAY_REJECT_INVALID_REQUEST
+    }
+}
+
+priv fn sr_over_budget(limit: u64, used: u64, next: u64) -> bool {
+    limit != 0 && (used >= limit || next > limit - used)
+}
+
+priv fn SecureRelayAllocation.find_endpoint(a: SecureRelayAllocation, peer_id: u32) -> Option<u64> {
+    for i in 0..a.endpoints.len() { if a.endpoints[i].peer_id == peer_id { return .Some(i) } }
+    .None
+}
+
+priv fn SecureRelayAllocation.find_key(a: SecureRelayAllocation, peer_id: u32) -> Option<u64> {
+    for i in 0..a.preprovisioned_keys.len() { if a.preprovisioned_keys[i].peer_id == peer_id { return .Some(i) } }
+    .None
+}
+
+priv fn SecureRelayAllocation.peers_held(a: SecureRelayAllocation) -> u64 {
+    let held = a.endpoints.len()
+    for key in a.preprovisioned_keys {
+        if a.find_endpoint(key.peer_id) is .None { held += 1 }
+    }
+    held
+}
+
+priv fn SecureRelayAllocation.summary(a: SecureRelayAllocation) -> RelayAllocationSummary {
+    RelayAllocationSummary {
+        allocation_id: a.allocation_id
+        room_id: a.room_id
+        expires_at_tick: a.expires_at_tick
+        bound_peers: a.endpoints.len().to_u32()
+        preprovisioned_peers: a.preprovisioned_keys.len().to_u32()
+        require_preprovisioned_peers: a.require_preprovisioned_peers
+        packets_forwarded: a.packets_forwarded
+        bytes_forwarded: a.bytes_forwarded
+        max_forwarded_bytes: a.max_forwarded_bytes
+        budget_drops: a.budget_drops
+    }
+}
+
+priv struct SecureRelaySession {
+    addr: std.sys.SocketAddr
+    codec: platform.SecureSessionCodec
+    last_used: u64 = 0
+}
+
+priv fn SecureRelaySession.close(move s: SecureRelaySession) { s.codec.close() }
+
+priv enum SecureRelayStep {
+    Handshake { reply: Vec<u8> }
+    Data { plain: Vec<u8> }
+}
+
+pub linear struct SecureRelayServer {
+    priv socket: std.os.Fd
+    priv local_addr: std.sys.SocketAddr
+    priv operator_token: str
+    priv max_allocation_ttl_ticks: u64
+    priv policy: RelayServerPolicy
+    priv next_allocation_id: u64 = 1
+    priv allocations: Vec<SecureRelayAllocation> = []
+    priv stats: RelayStats = RelayStats {}
+    priv now_tick: u64 = 0
+    priv outage: bool = false
+    priv closed: bool = false
+    priv rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RELAY_MAX_FRAME_BYTES)
+    priv tx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RELAY_MAX_FRAME_BYTES)
+    priv cfg: platform.SecureSessionConfig
+    priv host_seed: [u8; 32]
+    priv sessions: Vec<SecureRelaySession>
+    priv counter: u64 = 0
+    priv mode: myaku_net.SecurityMode
+    priv service_id: u64
+    pub audit: SecureServiceAudit
+}
+
+pub fn SecureRelayServer.bind_with_options(addr: std.sys.SocketAddr, mode: myaku_net.SecurityMode,
+    identity: SecureServiceIdentity, operator_token: str, max_allocation_ttl_ticks: u64,
+    initial_tick: u64, policy: RelayServerPolicy)
+    -> SecureRelayServer needs { std.sys.Net, std.sys.Random } fails { RelayWireError } {
+    if mode is .Custom { .. } { fail .InvalidRequest }
+    if max_allocation_ttl_ticks == 0 { fail .InvalidRequest }
+    if operator_token.len() > RELAY_MAX_TOKEN_BYTES { fail .PayloadTooLarge }
+    if !is_loopback_bind_addr(addr) && (policy.development_mode || sr_example_token(operator_token)) {
+        fail .PublicBindRefused
+    }
+    let fd = std.sys.bind_udp(addr) catch { _ => fail .IoError }
+    let setup: Result<u16, std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.local_port(fd)?
+    }
+    let port = match setup {
+        .Ok { value } => value
+        .Err { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            fail .IoError
+        }
+    }
+    SecureRelayServer {
+        socket: move fd
+        local_addr: addr.with_port(port)
+        operator_token: operator_token.clone()
+        max_allocation_ttl_ticks
+        policy
+        now_tick: initial_tick
+        cfg: identity.session_config()
+        host_seed: identity.host_seed
+        sessions: Vec.new_linear<SecureRelaySession>()
+        mode: mode.clone()
+        service_id: identity.service_id
+        audit: SecureServiceAudit.new(mode)
+    }
+}
+
+pub fn SecureRelayServer.local_addr(s: SecureRelayServer) -> std.sys.SocketAddr { s.local_addr }
+pub fn SecureRelayServer.port(s: SecureRelayServer) -> u16 { s.local_addr.port() }
+pub fn SecureRelayServer.endpoint_string(s: SecureRelayServer) -> str { s.local_addr.text() }
+pub fn SecureRelayServer.set_outage(mut s: SecureRelayServer, active: bool) { s.outage = active }
+pub fn SecureRelayServer.is_outage(s: SecureRelayServer) -> bool { s.outage }
+pub fn SecureRelayServer.is_closed(s: SecureRelayServer) -> bool { s.closed }
+pub fn SecureRelayServer.policy(s: SecureRelayServer) -> RelayServerPolicy { s.policy }
+pub fn SecureRelayServer.session_count(s: SecureRelayServer) -> u64 { s.sessions.len() }
+
+pub fn SecureRelayServer.stats(s: SecureRelayServer) -> RelayStats {
+    let out = s.stats
+    out.active_allocations = s.allocations.len().to_u32()
+    out.gameplay_loaded = false
+    out.authority_claimed = false
+    out
+}
+
+pub fn SecureRelayServer.wait_readable(s: SecureRelayServer, timeout_ns: u64 = RELAY_DEFAULT_WAIT_NS)
+    -> bool needs { std.sys.Poll } {
+    if s.closed { return false }
+    let result: Result<bool, std.sys.IoError> = try {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register_fd(mut poller, s.socket.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))? > 0
+    }
+    match result {
+        .Ok { value } => value
+        .Err { .. } => false
+    }
+}
+
+pub fn SecureRelayServer.advance_tick(mut s: SecureRelayServer, now_tick: u64) {
+    if now_tick > s.now_tick { s.now_tick = now_tick }
+    let before = s.allocations.len()
+    s.allocations.retain { a => s.now_tick < a.expires_at_tick }
+    let expired = before - s.allocations.len()
+    s.stats.allocations_expired += expired
+    s.stats.active_allocations = s.allocations.len().to_u32()
+}
+
+priv fn SecureRelayServer.find_alloc(s: SecureRelayServer, allocation_id: u64) -> Option<u64> {
+    for i in 0..s.allocations.len() { if s.allocations[i].allocation_id == allocation_id { return .Some(i) } }
+    .None
+}
+
+pub fn SecureRelayServer.preprovision_peer_secret(mut s: SecureRelayServer, allocation_id: u64,
+    room_id: u64, peer_id: u32, peer_secret: u64) fails { RelayWireError } {
+    if peer_secret == 0 { fail .InvalidRequest }
+    let .Some(index) = s.find_alloc(allocation_id) else { fail .NotFound }
+    if s.allocations[index].room_id != room_id { fail .NotFound }
+    if s.allocations[index].find_key(peer_id) is .Some(ki) {
+        if !sr_secrets_equal(s.allocations[index].preprovisioned_keys[ki].peer_secret, peer_secret) {
+            fail .Unauthorized
+        }
+        return
+    }
+    if s.allocations[index].find_endpoint(peer_id) is .Some(ei) {
+        if !sr_secrets_equal(s.allocations[index].endpoints[ei].peer_secret, peer_secret) {
+            fail .Unauthorized
+        }
+    } else if s.allocations[index].peers_held() >= RELAY_MAX_ENDPOINTS_PER_ALLOC {
+        fail .Full
+    }
+    s.allocations[index].preprovisioned_keys.push(SecureRelayKey { peer_id, peer_secret })
+}
+
+pub fn SecureRelayServer.set_allocation_budget(mut s: SecureRelayServer, allocation_id: u64,
+    max_forwarded_bytes: u64) -> bool {
+    let .Some(index) = s.find_alloc(allocation_id) else { return false }
+    s.allocations[index].max_forwarded_bytes = max_forwarded_bytes
+    true
+}
+
+pub fn SecureRelayServer.allocation_summary(s: SecureRelayServer, allocation_id: u64)
+    -> Option<RelayAllocationSummary> {
+    let .Some(index) = s.find_alloc(allocation_id) else { return .None }
+    .Some(s.allocations[index].summary())
+}
+
+pub fn SecureRelayServer.allocation_summaries(s: SecureRelayServer) -> Vec<RelayAllocationSummary> {
+    let out: Vec<RelayAllocationSummary> = []
+    for a in s.allocations { out.push(a.summary()) }
+    out
+}
+
+priv fn SecureRelayServer.send_relay_frame(mut s: SecureRelayServer, addr: std.sys.SocketAddr,
+    frame: RelayFrame) -> bool needs { std.sys.Net } {
+    let encoded: Result<Vec<u8>, RelayWireError> = try RelayWire.encode(frame)
+    let wire = match encoded {
+        .Ok { value } => value
+        .Err { .. } => return false
+    }
+    let sent: Result<u64, std.sys.IoError> = try std.sys.Net.send_to(s.socket, addr, wire)
+    match sent {
+        .Ok { value: n } => n == wire.len()
+        .Err { .. } => false
+    }
+}
+
+priv fn SecureRelayServer.reply(mut s: SecureRelayServer, addr: std.sys.SocketAddr, frame: RelayFrame)
+    needs { std.sys.Net } {
+    if !s.send_relay_frame(addr, frame) { s.stats.packets_dropped += 1 }
+}
+
+priv fn SecureRelayServer.is_operator(s: SecureRelayServer, token: str) -> bool {
+    !s.operator_token.is_empty() && sr_tokens_equal(s.operator_token, token)
+}
+
+priv fn SecureRelayServer.refuse_operator(mut s: SecureRelayServer, addr: std.sys.SocketAddr,
+    allocation_id: u64, room_id: u64, error: RelayWireError) needs { std.sys.Net } {
+    s.stats.packets_dropped += 1
+    if error == .Unauthorized { s.stats.auth_drops += 1 }
+    s.reply(addr, .Reject { room_id, allocation_id, code: sr_reject_code(error) })
+}
+
+priv fn SecureRelayServer.send_admin_wire(mut s: SecureRelayServer, addr: std.sys.SocketAddr,
+    wire: [u8]) -> bool needs { std.sys.Net } fails { platform.SecureUdpError } {
+    if wire.len() > 1400 { fail platform.SecureUdpError.TooLarge }
+    let n = std.sys.Net.send_to(s.socket, addr, wire) catch { _ => fail platform.SecureUdpError.Io }
+    if n != wire.len() { fail platform.SecureUdpError.Io }
+    s.audit.record_frame(wire)
+    true
+}
+
+priv fn SecureRelayServer.record_log(mut s: SecureRelayServer, operation: str, status: str, bytes: u64) {
+    let entry = SecureServiceLogEntry {
+        service_id: s.service_id
+        mode: secure_service_mode_name(s.mode)
+        operation: operation.clone()
+        status: status.clone()
+        cipher_suite: platform.SECURE_UDP_SUITE
+        datagram_bytes: bytes
+    }
+    s.audit.record_log(std.json.encode(entry))
+}
+
+priv fn SecureRelayServer.admin_dispatch(mut s: SecureRelayServer, request: SecureServiceRequest,
+    now_tick: u64) -> SecureServiceResponse {
+    s.advance_tick(now_tick)
+    match request {
+        .RelayAllocate { relay_endpoint, auth_token, room_id, ttl_ticks, operator_token } => {
+            if !s.is_operator(operator_token) {
+                return SecureServiceResponse.Failed { code: "unauthorized", detail: "operator token refused" }
+            }
+            if room_id == 0 || ttl_ticks == 0 || auth_token == 0 {
+                return SecureServiceResponse.Failed { code: "invalid_request", detail: "invalid relay allocation parameters" }
+            }
+            if s.allocations.len() >= RELAY_MAX_ALLOCATIONS {
+                return SecureServiceResponse.Failed { code: "capacity_full", detail: "relay has no allocation slots" }
+            }
+            let capped = std.num.min(ttl_ticks, s.max_allocation_ttl_ticks)
+            if capped > std.u64.MAX - s.now_tick {
+                return SecureServiceResponse.Failed { code: "invalid_request", detail: "relay allocation deadline overflow" }
+            }
+            let allocation_id = s.next_allocation_id
+            s.next_allocation_id += 1
+            let expires_at_tick = s.now_tick + capped
+            s.allocations.push(SecureRelayAllocation {
+                allocation_id
+                room_id
+                auth_token
+                expires_at_tick
+                require_preprovisioned_peers: s.policy.require_preprovisioned_peers
+                max_forwarded_bytes: s.policy.default_max_bytes_per_allocation
+            })
+            s.stats.allocations_granted += 1
+            s.stats.active_allocations = s.allocations.len().to_u32()
+            SecureServiceResponse.RelayAllocated { allocation: myaku_net.RelayAllocation {
+                allocation_id
+                relay_endpoint: if relay_endpoint.is_empty() { s.local_addr.text() } else { relay_endpoint.clone() }
+                room_id
+                expires_at_tick
+            } }
+        }
+        .RelayProvisionPeerKey { allocation_id, room_id, peer_id, peer_secret, operator_token, .. } => {
+            if !s.is_operator(operator_token) {
+                return SecureServiceResponse.Failed { code: "unauthorized", detail: "operator token refused" }
+            }
+            match try s.preprovision_peer_secret(allocation_id, room_id, peer_id, peer_secret) {
+                .Ok { .. } => SecureServiceResponse.RelayProvisioned { allocation_id, peer_id }
+                .Err { error } => service_relay_failure(error)
+            }
+        }
+        .RelaySetBudget { allocation_id, room_id, max_bytes, operator_token, .. } => {
+            if !s.is_operator(operator_token) {
+                return SecureServiceResponse.Failed { code: "unauthorized", detail: "operator token refused" }
+            }
+            let .Some(index) = s.find_alloc(allocation_id) else {
+                return SecureServiceResponse.Failed { code: "not_found", detail: "relay allocation not found" }
+            }
+            if s.allocations[index].room_id != room_id {
+                return SecureServiceResponse.Failed { code: "not_found", detail: "relay allocation not found" }
+            }
+            let _ = s.set_allocation_budget(allocation_id, max_bytes)
+            SecureServiceResponse.RelayBudgetSet { allocation_id, max_bytes }
+        }
+        .RelayRelease { auth_token, allocation_id, room_id, operator_token, .. } => {
+            if !s.is_operator(operator_token) {
+                return SecureServiceResponse.Failed { code: "unauthorized", detail: "operator token refused" }
+            }
+            let .Some(index) = s.find_alloc(allocation_id) else {
+                return SecureServiceResponse.RelayReleased { allocation_id, released: false }
+            }
+            if s.allocations[index].room_id != room_id {
+                s.stats.cross_room_drops += 1
+                s.stats.packets_dropped += 1
+                return SecureServiceResponse.RelayReleased { allocation_id, released: false }
+            }
+            if !sr_secrets_equal(s.allocations[index].auth_token, auth_token) {
+                s.stats.auth_drops += 1
+                s.stats.packets_dropped += 1
+                return SecureServiceResponse.Failed { code: "unauthorized", detail: "relay room token refused" }
+            }
+            s.allocations.retain { a => a.allocation_id != allocation_id }
+            s.stats.active_allocations = s.allocations.len().to_u32()
+            SecureServiceResponse.RelayReleased { allocation_id, released: true }
+        }
+        _ => SecureServiceResponse.Failed { code: "invalid_request", detail: "operation is not a relay admin request" }
+    }
+}
+
+priv fn SecureRelayServer.find_session(s: SecureRelayServer, addr: std.sys.SocketAddr) -> Option<u64> {
+    for i in 0..s.sessions.len() {
+        if relay_socket_addr_eq(s.sessions[i].addr, addr) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn SecureRelayServer.receive_ms(mut s: SecureRelayServer, src: std.sys.SocketAddr, frame: [u8],
+    now_tick: u64) -> SecureRelayStep needs { std.sys.Random } fails { platform.SecureUdpError } {
+    let found: Option<u64> = .None
+    for i in 0..s.sessions.len() {
+        if relay_socket_addr_eq(s.sessions[i].addr, src) { found = .Some(i) }
+    }
+    if secure_service_is_hello(frame) {
+        if found is .Some(index) {
+            if s.sessions[index].codec.ready() {
+                let fresh = platform.SecureSessionCodec.server_live(s.cfg, s.host_seed)?
+                std.mem.replace(mut s.sessions[index].codec, move fresh).close()
+            }
+            let reply = s.sessions[index].codec.process_handshake_packet(src, frame, now_tick)?
+            s.counter += 1
+            s.sessions[index].last_used = s.counter
+            return .Handshake { reply }
+        }
+        let codec = platform.SecureSessionCodec.server_live(s.cfg, s.host_seed)?
+        let reply = codec.process_handshake_packet(src, frame, now_tick) catch {
+            e => {
+                codec.close()
+                fail e
+            }
+        }
+        if reply.is_empty() {
+            codec.close()
+            fail platform.SecureUdpError.Malformed
+        }
+        s.counter += 1
+        if s.sessions.len() >= SECURE_SERVICE_MAX_SESSIONS {
+            let oldest: u64 = 0
+            let best = s.sessions[0].last_used
+            for i in 1..s.sessions.len() { if s.sessions[i].last_used < best { oldest = i } }
+            let fresh = SecureRelaySession { addr: src, codec: move codec, last_used: s.counter }
+            std.mem.replace(mut s.sessions[oldest], fresh).close()
+        } else {
+            s.sessions.push_linear(SecureRelaySession { addr: src, codec: move codec, last_used: s.counter })
+        }
+        return .Handshake { reply }
+    }
+    let .Some(index) = found else { fail platform.SecureUdpError.WrongPeer }
+    if secure_service_is_ms_frame(frame, 6) {
+        let plain = s.sessions[index].codec.open_data(frame)?
+        s.counter += 1
+        s.sessions[index].last_used = s.counter
+        return .Data { plain }
+    }
+    let reply = s.sessions[index].codec.process_handshake_packet(src, frame, now_tick)?
+    s.counter += 1
+    s.sessions[index].last_used = s.counter
+    .Handshake { reply }
+}
+
+priv fn SecureRelayServer.seal_ms(mut s: SecureRelayServer, src: std.sys.SocketAddr, plain: [u8])
+    -> Vec<u8> fails { platform.SecureUdpError } {
+    let .Some(index) = s.find_session(src) else { fail platform.SecureUdpError.WrongPeer }
+    s.sessions[index].codec.seal_data(plain)?
+}
+
+priv fn SecureRelayServer.handle_ms(mut s: SecureRelayServer, src: std.sys.SocketAddr, frame: [u8], now_tick: u64)
+    -> bool needs { std.sys.Net, std.sys.Random } fails { platform.SecureUdpError } {
+    s.audit.record_frame(frame)
+    let step = s.receive_ms(src, frame, now_tick)?
+    match step {
+        .Handshake { reply } => {
+            if !reply.is_empty() { let _ = s.send_admin_wire(src, reply)?; }
+            true
+        }
+        .Data { plain } => {
+            let text = std.bytes.to_str(plain) catch { _ => fail platform.SecureUdpError.Malformed }
+            let decoded = try std.json.decode<SecureServiceRequest>(text)
+            let (response, operation, status) = match decoded {
+                .Ok { value: request } => {
+                    let operation = request.operation_name()
+                    let response = s.admin_dispatch(request, now_tick)
+                    let status = match response { .Failed { .. } => "failed", _ => "ok" }
+                    (response, operation, status)
+                }
+                .Err { .. } => (SecureServiceResponse.Failed { code: "malformed", detail: "invalid request" }, "malformed", "failed")
+            }
+            let json = std.json.encode(response)
+            let bytes = std.bytes.of_str(json)
+            if bytes.len() > SECURE_SERVICE_MAX_PLAIN {
+                let failed = SecureServiceResponse.Failed { code: "too_large", detail: "response exceeds UDP plaintext limit" }
+                let failed_bytes = std.bytes.of_str(std.json.encode(failed))
+                let wire = s.seal_ms(src, failed_bytes)?
+                s.record_log(operation, "failed", frame.len())
+                let _ = s.send_admin_wire(src, wire)?
+                return true
+            }
+            let wire = s.seal_ms(src, bytes)?
+            s.record_log(operation, status, frame.len())
+            let _ = s.send_admin_wire(src, wire)?
+            true
+        }
+    }
+}
+
+priv fn SecureRelayServer.handle_bind(mut s: SecureRelayServer, from: std.sys.SocketAddr,
+    allocation_id: u64, room_id: u64, peer_id: u32, is_host: bool, auth_token: u64,
+    connection_epoch: u32, peer_secret: u64) needs { std.sys.Net } {
+    if connection_epoch == 0 || peer_secret == 0 {
+        s.stats.binds_rejected += 1
+        s.stats.auth_drops += 1
+        s.stats.packets_dropped += 1
+        s.reply(from, .BindAck { allocation_id, peer_id, accepted: false })
+        return
+    }
+    let .Some(index) = s.find_alloc(allocation_id) else {
+        s.stats.binds_rejected += 1
+        s.stats.auth_drops += 1
+        s.stats.packets_dropped += 1
+        s.reply(from, .BindAck { allocation_id, peer_id, accepted: false })
+        return
+    }
+    if s.now_tick >= s.allocations[index].expires_at_tick || s.allocations[index].room_id != room_id ||
+        !sr_secrets_equal(s.allocations[index].auth_token, auth_token) {
+        s.stats.binds_rejected += 1
+        s.stats.packets_dropped += 1
+        if s.allocations[index].room_id != room_id { s.stats.cross_room_drops += 1 }
+        if !sr_secrets_equal(s.allocations[index].auth_token, auth_token) { s.stats.auth_drops += 1 }
+        s.reply(from, .BindAck { allocation_id, peer_id, accepted: false })
+        return
+    }
+    if s.allocations[index].find_endpoint(peer_id) is .Some(ep_i) {
+        let existing = s.allocations[index].endpoints[ep_i]
+        let moved = !relay_socket_addr_eq(existing.addr, from)
+        if !sr_secrets_equal(existing.peer_secret, peer_secret) || connection_epoch < existing.connection_epoch
+            || (moved && connection_epoch == existing.connection_epoch) {
+            s.stats.binds_rejected += 1
+            s.stats.auth_drops += 1
+            s.stats.packets_dropped += 1
+            s.reply(from, .BindAck { allocation_id, peer_id, accepted: false })
+            return
+        }
+        s.allocations[index].endpoints[ep_i] = SecureRelayEndpoint {
+            peer_id, is_host, connection_epoch, peer_secret, addr: from
+        }
+        s.stats.binds_accepted += 1
+        s.reply(from, .BindAck { allocation_id, peer_id, accepted: true })
+        return
+    }
+    let key = s.allocations[index].find_key(peer_id)
+    let owns = match key {
+        .Some(ki) => sr_secrets_equal(s.allocations[index].preprovisioned_keys[ki].peer_secret, peer_secret)
+        .None => !s.allocations[index].require_preprovisioned_peers
+    }
+    if !owns {
+        s.stats.binds_rejected += 1
+        s.stats.auth_drops += 1
+        s.stats.packets_dropped += 1
+        s.reply(from, .BindAck { allocation_id, peer_id, accepted: false })
+        return
+    }
+    if key.is_none() && s.allocations[index].peers_held() >= RELAY_MAX_ENDPOINTS_PER_ALLOC {
+        s.stats.binds_rejected += 1
+        s.stats.packets_dropped += 1
+        s.reply(from, .BindAck { allocation_id, peer_id, accepted: false })
+        return
+    }
+    s.allocations[index].endpoints.push(SecureRelayEndpoint {
+        peer_id, is_host, connection_epoch, peer_secret, addr: from
+    })
+    s.stats.binds_accepted += 1
+    s.reply(from, .BindAck { allocation_id, peer_id, accepted: true })
+}
+
+priv fn SecureRelayServer.handle_forward(mut s: SecureRelayServer, from: std.sys.SocketAddr,
+    allocation_id: u64, room_id: u64, from_peer: u32, to_peer: u32, payload: Vec<u8>)
+    needs { std.sys.Net } {
+    if payload.len() > RELAY_MAX_FORWARD_PAYLOAD_BYTES {
+        s.stats.mtu_drops += 1
+        s.stats.packets_dropped += 1
+        return
+    }
+    if from_peer == to_peer {
+        s.stats.packets_dropped += 1
+        return
+    }
+    let .Some(index) = s.find_alloc(allocation_id) else {
+        s.stats.auth_drops += 1
+        s.stats.packets_dropped += 1
+        return
+    }
+    if s.now_tick >= s.allocations[index].expires_at_tick {
+        s.stats.packets_dropped += 1
+        return
+    }
+    if s.allocations[index].room_id != room_id {
+        s.stats.cross_room_drops += 1
+        s.stats.packets_dropped += 1
+        return
+    }
+    let .Some(src_i) = s.allocations[index].find_endpoint(from_peer) else {
+        s.stats.auth_drops += 1
+        s.stats.packets_dropped += 1
+        return
+    }
+    if !relay_socket_addr_eq(s.allocations[index].endpoints[src_i].addr, from) {
+        s.stats.auth_drops += 1
+        s.stats.packets_dropped += 1
+        return
+    }
+    let .Some(dst_i) = s.allocations[index].find_endpoint(to_peer) else {
+        s.stats.packets_dropped += 1
+        return
+    }
+    let dst_addr = s.allocations[index].endpoints[dst_i].addr
+    let payload_len = payload.len()
+    if sr_over_budget(s.allocations[index].max_forwarded_bytes, s.allocations[index].bytes_forwarded, payload_len)
+        || sr_over_budget(s.policy.max_total_forwarded_bytes, s.stats.bytes_forwarded, payload_len) {
+        s.allocations[index].budget_drops += 1
+        s.stats.budget_drops += 1
+        s.stats.packets_dropped += 1
+        s.reply(from, .Reject { room_id, allocation_id, code: RELAY_REJECT_BUDGET_EXCEEDED })
+        return
+    }
+    let forward = RelayFrame.Forward { allocation_id, room_id, from_peer, to_peer, payload: payload.clone() }
+    if s.send_relay_frame(dst_addr, forward) {
+        s.stats.packets_forwarded += 1
+        s.stats.bytes_forwarded += payload_len
+        s.allocations[index].packets_forwarded += 1
+        s.allocations[index].bytes_forwarded += payload_len
+    } else {
+        s.stats.packets_dropped += 1
+    }
+}
+
+/// Drain up to `max_packets` datagrams. "MS" frames are encrypted admin RPCs;
+/// "MR" frames are relay protocol. Plaintext admin frames from non-loopback
+/// peers are refused while secure mode is active. Returns total frames handled.
+pub fn SecureRelayServer.poll_once(mut s: SecureRelayServer, now_tick: u64,
+    max_packets: u64 = RELAY_DEFAULT_MAX_PACKETS_PER_POLL)
+    -> u64 needs { std.sys.Net, std.sys.Random } {
+    if s.closed || max_packets == 0 { return 0 }
+    s.advance_tick(now_tick)
+    let handled: u64 = 0
+    let errors: u32 = 0
+    while handled < max_packets {
+        s.rx_buf.clear()
+        let got: Option<std.sys.DatagramInfo> = try {
+            Option.Some(std.sys.Net.recv_from(s.socket, mut s.rx_buf, RELAY_MAX_FRAME_BYTES)?)
+        } catch {
+            err => {
+                if err.kind == .WouldBlock { Option.None }
+                else if err.is_interrupted() {
+                    errors += 1
+                    if errors >= 64 { break }
+                    continue
+                } else {
+                    s.stats.packets_dropped += 1
+                    s.stats.mtu_drops += 1
+                    errors += 1
+                    if errors >= 64 { break }
+                    continue
+                }
+            }
+        }
+        let .Some(info) = got else { break }
+        errors = 0
+        handled += 1
+        if s.rx_buf.len() > RELAY_MAX_FRAME_BYTES {
+            s.stats.mtu_drops += 1
+            s.stats.packets_dropped += 1
+            continue
+        }
+        let frame = s.rx_buf.view_of()
+        if frame.len() >= 2 && frame[0] == 0x4D && frame[1] == 0x53 {
+            let _ = s.handle_ms(info.addr, frame, now_tick) catch { error => {
+                s.stats.packets_dropped += 1
+                let _ = error
+                false
+            }}
+            continue
+        }
+        let decoded = match try RelayWire.decode(frame) {
+            .Ok { value } => value
+            .Err { error } => {
+                s.stats.packets_dropped += 1
+                if error == .Unauthorized {
+                    s.stats.binds_rejected += 1
+                    s.stats.auth_drops += 1
+                }
+                continue
+            }
+        }
+        if s.mode is .Secure && !is_loopback_bind_addr(info.addr) {
+            let refused = match decoded {
+                .AllocateReq { .. } | .ReleaseAllocation { .. } | .ProvisionPeerKey { .. } | .SetBudget { .. } => true
+                _ => false
+            }
+            if refused {
+                let (allocation_id, room_id) = match decoded {
+                    .AllocateReq { room_id, .. } => (0u64, room_id)
+                    .ReleaseAllocation { allocation_id, room_id, .. } => (allocation_id, room_id)
+                    .ProvisionPeerKey { allocation_id, room_id, .. } => (allocation_id, room_id)
+                    .SetBudget { allocation_id, room_id, .. } => (allocation_id, room_id)
+                    _ => (0u64, 0u64)
+                }
+                s.refuse_operator(info.addr, allocation_id, room_id, .Unauthorized)
+                continue
+            }
+        }
+        if s.outage {
+            match decoded {
+                .HealthReq => {
+                    s.reply(info.addr, .HealthAck {
+                        ok: false
+                        active_allocations: s.allocations.len().to_u32()
+                        packets_forwarded: s.stats.packets_forwarded
+                        bytes_forwarded: s.stats.bytes_forwarded
+                        packets_dropped: s.stats.packets_dropped
+                    })
+                }
+                _ => s.stats.packets_dropped += 1
+            }
+            continue
+        }
+        match decoded {
+            .AllocateReq { room_id, ttl_ticks, auth_token, operator_token } => {
+                if !s.is_operator(operator_token) {
+                    s.refuse_operator(info.addr, 0, room_id, .Unauthorized)
+                } else if room_id == 0 || ttl_ticks == 0 || auth_token == 0 {
+                    s.refuse_operator(info.addr, 0, room_id, .InvalidRequest)
+                } else if s.allocations.len() >= RELAY_MAX_ALLOCATIONS {
+                    s.refuse_operator(info.addr, 0, room_id, .Full)
+                } else {
+                    let capped = std.num.min(ttl_ticks, s.max_allocation_ttl_ticks)
+                    if capped > std.u64.MAX - s.now_tick {
+                        s.refuse_operator(info.addr, 0, room_id, .InvalidRequest)
+                    } else {
+                        let allocation_id = s.next_allocation_id
+                        s.next_allocation_id += 1
+                        let expires = s.now_tick + capped
+                        s.allocations.push(SecureRelayAllocation {
+                            allocation_id, room_id, auth_token, expires_at_tick: expires
+                            require_preprovisioned_peers: s.policy.require_preprovisioned_peers
+                            max_forwarded_bytes: s.policy.default_max_bytes_per_allocation
+                        })
+                        s.stats.allocations_granted += 1
+                        s.stats.active_allocations = s.allocations.len().to_u32()
+                        s.reply(info.addr, .AllocateAck {
+                            allocation_id, room_id, data_port: s.local_addr.port(), expires_at_tick: expires
+                        })
+                    }
+                }
+            }
+            .ReleaseAllocation { allocation_id, room_id, auth_token, operator_token } => {
+                if !s.is_operator(operator_token) {
+                    s.refuse_operator(info.addr, allocation_id, room_id, .Unauthorized)
+                } else if s.find_alloc(allocation_id) is .Some(index) {
+                    if s.allocations[index].room_id != room_id {
+                        s.stats.cross_room_drops += 1
+                        s.stats.packets_dropped += 1
+                        s.reply(info.addr, .ReleaseAck { allocation_id, released: false })
+                    } else if !sr_secrets_equal(s.allocations[index].auth_token, auth_token) {
+                        s.stats.auth_drops += 1
+                        s.stats.packets_dropped += 1
+                        s.reply(info.addr, .Reject { room_id, allocation_id, code: RELAY_REJECT_UNAUTHORIZED })
+                    } else {
+                        s.allocations.retain { a => a.allocation_id != allocation_id }
+                        s.stats.active_allocations = s.allocations.len().to_u32()
+                        s.reply(info.addr, .ReleaseAck { allocation_id, released: true })
+                    }
+                } else {
+                    s.reply(info.addr, .ReleaseAck { allocation_id, released: false })
+                }
+            }
+            .BindEndpoint { allocation_id, room_id, peer_id, is_host, auth_token, connection_epoch, peer_secret } => {
+                s.handle_bind(info.addr, allocation_id, room_id, peer_id, is_host, auth_token, connection_epoch, peer_secret)
+            }
+            .Forward { allocation_id, room_id, from_peer, to_peer, payload } => {
+                s.handle_forward(info.addr, allocation_id, room_id, from_peer, to_peer, payload)
+            }
+            .ProvisionPeerKey { allocation_id, room_id, peer_id, expected_peer_secret, operator_token } => {
+                if !s.is_operator(operator_token) {
+                    s.refuse_operator(info.addr, allocation_id, room_id, .Unauthorized)
+                } else {
+                    match try s.preprovision_peer_secret(allocation_id, room_id, peer_id, expected_peer_secret) {
+                        .Ok { .. } => s.reply(info.addr, .ProvisionPeerKeyAck { allocation_id, peer_id })
+                        .Err { error } => s.refuse_operator(info.addr, allocation_id, room_id, error)
+                    }
+                }
+            }
+            .SetBudget { allocation_id, room_id, max_forwarded_bytes, operator_token } => {
+                if !s.is_operator(operator_token) {
+                    s.refuse_operator(info.addr, allocation_id, room_id, .Unauthorized)
+                } else {
+                    let found = s.find_alloc(allocation_id) is .Some(index) && s.allocations[index].room_id == room_id
+                    if !found {
+                        s.refuse_operator(info.addr, allocation_id, room_id, .NotFound)
+                    } else {
+                        let _ = s.set_allocation_budget(allocation_id, max_forwarded_bytes)
+                        s.reply(info.addr, .SetBudgetAck { allocation_id, max_forwarded_bytes })
+                    }
+                }
+            }
+            .HealthReq => {
+                let healthy = s.allocations.len() < RELAY_MAX_ALLOCATIONS
+                s.reply(info.addr, .HealthAck {
+                    ok: healthy
+                    active_allocations: s.allocations.len().to_u32()
+                    packets_forwarded: s.stats.packets_forwarded
+                    bytes_forwarded: s.stats.bytes_forwarded
+                    packets_dropped: s.stats.packets_dropped
+                })
+            }
+            _ => s.stats.packets_dropped += 1
+        }
+    }
+    handled
+}
+
+pub fn SecureRelayServer.serve_once(mut s: SecureRelayServer, now_tick: u64, timeout_ns: u64 = RELAY_DEFAULT_WAIT_NS,
+    max_packets: u64 = RELAY_DEFAULT_MAX_PACKETS_PER_POLL)
+    -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if s.closed || max_packets == 0 { return 0 }
+    let drained = s.poll_once(now_tick, max_packets)
+    if drained > 0 || timeout_ns == 0 { return drained }
+    if !s.wait_readable(timeout_ns) { return 0 }
+    s.poll_once(now_tick, max_packets)
+}
+
+pub fn SecureRelayServer.close(move s: SecureRelayServer) needs { std.sys.Net } {
+    let SecureRelayServer { socket, sessions, .. } = move s
+    sessions.drain_with { move session => session.close() }
     std.sys.Net.close_quiet(move socket)
 }
 
