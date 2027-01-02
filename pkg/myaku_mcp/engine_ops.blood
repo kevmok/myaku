@@ -4605,9 +4605,29 @@ priv const NET_ANALYZE_OPTIONS: [str; 14] = [
     "budgets", "fixed_measurements", "seed"
 ]
 
-/// The analyzer behind `myaku net analyze`. Options other than project_dir are fields of
-/// `lab.NetAnalysisIntent`, so both callers fill in the same type and get the same report.
-priv fn net_analyze(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+/// A private stage and the filtered environment of `myaku.project.run` for one analysis. Running a
+/// project needs the same permission here as there. Without it the report says what was not run.
+priv fn net_analyze_host(st: EngineState, root: str) -> lab.NetProjectHost needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
+    if (try require_project_exec(st)) is .Err(e) { return lab.NetProjectHost { refused: "this server may not run projects. ${e.message}" } }
+    let canon = canonical_root(root) catch { e => fail path_error(e) }
+    let scratch = open_stage(st, canon) catch { e => fail path_error(e) }
+    let env = read_host_project_env()
+    let host = lab.NetProjectHost { scratch: scratch.clone(), env: .Some(env.env.clone()) }
+    try {
+        if resolve_mcp_project_toolchain(st, canon, env)? is .Some(sdk) {
+            let .Some(manifest) = sdk.manifest else { fail op_error("project_invalid", "the pinned SDK has no manifest") }
+            let ws = project_build.materialize_project_stage(manifest, sdk.sdk_dir, canon, host_join(scratch, "ws")) catch { e => fail build_error_to_bridge(e) }
+            host.build_dir = ws.stage_dir.clone()
+            host.build_target = "project_pkg"
+            if sdk.compiler_path is .Some(path) { host.compiler = path.clone() }
+        }
+    } catch { e => { host.refused = "the pinned SDK cannot be used: ${e.message}" } }
+    host
+}
+
+/// Options other than project_dir are fields of `lab.NetAnalysisIntent`, so the CLI and MCP fill in
+/// the same type and get the same report.
+priv fn net_analyze_intent(st: EngineState, args: codemode.CodeValue) -> lab.NetAnalysisIntent needs { std.sys.Fs } fails { codemode.BridgeError } {
     let code = "invalid_intent"
     let opts = arg_opts(args, 0, NET_ANALYZE_OPTIONS, code)?
     let root: Option<str> = .None
@@ -4629,9 +4649,53 @@ priv fn net_analyze(st: EngineState, args: codemode.CodeValue) -> codemode.Bridg
         fail op_error(code, "the options do not describe a game: $e")
     }
     intent.project_root = base.project_root.clone()
-    let report = lab.analyze_net_compatibility(intent) catch { e => fail op_error(code, e.detail) }
-    let value = codemode.CodeValue.parse_json(report.encode_json()) catch { e => fail op_error(code, e.message) }
+    intent.source_digest = base.source_digest.clone()
+    intent
+}
+
+/// Lua has one empty table, so a script that returns the report turns its empty lists into `{}`. The
+/// `report_json` string keeps them for a strict reader.
+priv fn net_analyze_reply(report: lab.NetAnalysisReport) -> codemode.BridgeReply fails { codemode.BridgeError } {
+    let code = "invalid_intent"
+    let json = report.encode_json()
+    let value = codemode.CodeValue.parse_json(json) catch { e => fail op_error(code, e.message) }
+    if value is .Object(pairs) {
+        let fields = pairs.clone()
+        fields.push(("report_json", text(json)))
+        value = codemode.obj(move fields)
+    }
     reply_of(value)
+}
+
+/// `myaku net analyze` on a host that holds no process service. The reference game is still timed,
+/// on the clock `std.sys.Clock.Live` reads. A creator's project is not run, and the report says so.
+priv fn net_analyze(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply needs { std.sys.Fs } fails { codemode.BridgeError } {
+    let intent = net_analyze_intent(st, args)?
+    let why = "this engine host cannot start processes. Run `myaku net analyze PROJECT_DIR` to build and check the project"
+    let report = lab.analyze_net_without_run(intent, why) { => std.perf.now_ns() } catch { e => fail op_error("invalid_intent", e.detail) }
+    net_analyze_reply(report)?
+}
+
+/// The same analysis on a host that holds processes, which also builds and runs a creator's project.
+priv fn net_analyze_project(st: EngineState, args: codemode.CodeValue) -> codemode.BridgeReply
+    needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
+    let intent = net_analyze_intent(st, args)?
+    let host = if lab.net_project_runs(intent) { net_analyze_host(st, intent.project_root ?? st.config.workspace_root)? } else { lab.NetProjectHost {} }
+    defer { if !host.scratch.is_empty() { let _ = try std.sys.Fs.remove_tree(host.scratch) } }
+    let report = lab.analyze_net_project(intent, host) { => std.perf.now_ns() } catch { e => fail op_error("invalid_intent", e.detail) }
+    net_analyze_reply(report)?
+}
+
+/// Operations that `engine_invoke` can only answer in part, because it holds no process service. A
+/// host that holds one asks here first.
+priv fn process_op_dispatch(mut st: EngineState, op: str, args: codemode.CodeValue) -> Option<codemode.BridgeReply>
+    needs { std.sys.Fs, std.sys.Process } fails { codemode.BridgeError } {
+    if op != "myaku.net.analyze" { return .None }
+    let level = catalog_evidence(st, op)?
+    fail_if_session_pending_journal(st) catch { e => fail explained(st, op, e) }
+    let reply = net_analyze_project(st, args) catch { e => fail explained(st, op, e) }
+    reply.evidence_level = cap_evidence(reply.evidence_level, level)
+    .Some(move reply)
 }
 
 /// A server and two clients over the in-memory network, driven by scripted input.
@@ -5723,9 +5787,12 @@ pub layer MyakuEngineHost(session: view EngineSession): codemode.EngineBridge ne
             provide { NoStudio, NoVfxGrid, PureAudioBankPort, UnavailableCliBridgePort, NoAnim2Port } {
                 try {
                     check_host_op(session, st, op)?
-                    match project_op_dispatch(mut st, op, args, session.cooperative)? {
+                    match process_op_dispatch(mut st, op, args)? {
                         .Some(reply) => move reply
-                        .None => engine_invoke(mut st, op, args)?
+                        .None => match project_op_dispatch(mut st, op, args, session.cooperative)? {
+                            .Some(reply) => move reply
+                            .None => engine_invoke(mut st, op, args)?
+                        }
                     }
                 }
             }
@@ -5768,9 +5835,12 @@ pub layer StudioEngineHost(session: view EngineSession): codemode.EngineBridge n
             provide { NoVfxGrid, PureAudioBankPort, UnavailableCliBridgePort, NoAnim2Port } {
                 try {
                     check_host_op(session, st, op)?
-                    match project_op_dispatch(mut st, op, args, session.cooperative)? {
+                    match process_op_dispatch(mut st, op, args)? {
                         .Some(reply) => move reply
-                        .None => engine_invoke(mut st, op, args)?
+                        .None => match project_op_dispatch(mut st, op, args, session.cooperative)? {
+                            .Some(reply) => move reply
+                            .None => engine_invoke(mut st, op, args)?
+                        }
                     }
                 }
             }
