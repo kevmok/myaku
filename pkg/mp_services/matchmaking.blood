@@ -1,0 +1,1619 @@
+// Self-hosted matchmaking: named queues with party support and search widening, a
+// selection rule the game can replace, the join gate every matchmaker passes through,
+// and a UDP/JSON daemon with a client.
+//
+// A route ID here is the endpoint a player probed. `matchmaking_route_id` names the one
+// a room uses, so rooms on one server share a measurement. Everything runs at the
+// session boundary. Gameplay sees seats, never tickets.
+namespace mp_services
+
+pub const MATCHMAKING_SCHEMA_VERSION: u32 = 1
+/// How long a chosen room holds seats for a matched group: 30 seconds at 60 Hz.
+pub const MATCHMAKING_HOLD_TICKS: u64 = 1800
+/// JSON datagrams larger than this are refused in both directions.
+pub const MATCHMAKING_MAX_DATAGRAM_BYTES: u64 = 8192
+
+priv const MM_MAX_QUEUES: u64 = 64
+priv const MM_MAX_SERVERS: u64 = 1024
+priv const MM_MAX_TICKETS: u64 = 4096
+// Partial and complete groups examined per poll. Singles need one step per opponent.
+priv const MM_GROUP_BUDGET: u64 = 4096
+priv const MM_MAX_DATAGRAMS_PER_SERVE: u64 = 256
+priv const MM_MAX_RECV_ERRORS: u32 = 64
+priv const MM_MAX_OWNER_KEY_BYTES: u64 = 64
+priv const MM_RETRY_TICKS: u64 = 30
+priv const MM_MAX_ATTEMPTS: u32 = 5
+priv const MM_POLL_INTERVAL_TICKS: u64 = 6
+
+// ---------------------------------------------------------------------------
+// Queues
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MatchTeam {
+    A
+    B
+}
+
+/// Which seats each team takes. Singles comes out the same under both.
+@derive(Copy, Eq, Show, std.Json)
+pub enum QueueTeamSeats {
+    /// Team A has seats 0 and 2, team B has seats 1 and 3.
+    Alternating
+    /// Team A has seats 0 and 1, team B has seats 2 and 3.
+    Contiguous
+}
+
+/// One named queue, keyed by `playlist.playlist_id`. Two teams of `team_size` must fill
+/// the playlist's seats. The queue only picks a room whose route every player has probed.
+@derive(Eq, Show, std.Json)
+pub struct QueueConfig {
+    pub playlist: myaku_net.PlaylistRequirements
+    pub team_size: u8
+    pub max_party_size: u8
+    /// Preferences for a new search. Waiting relaxes them by one step for every
+    /// `widen_step_ticks`, up to the playlist's latency policy and never past it.
+    pub initial_max_rtt_ms: u32
+    pub initial_max_spread_ms: u32
+    /// 0 never widens.
+    pub widen_step_ticks: u64
+    pub widen_rtt_step_ms: u32
+    pub widen_spread_step_ms: u32
+    /// A search expires once it has waited this long.
+    pub max_wait_ticks: u64
+    pub team_seats: QueueTeamSeats = .Alternating
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MatchmakingSearchLimits {
+    pub max_rtt_ms: u32
+    pub max_spread_ms: u32
+}
+
+priv fn mm_widened(initial: u32, step_ms: u32, steps: u64, ceiling: u32) -> u32 {
+    let bounded_steps = std.num.min(steps, std.u32.MAX.to_u64())
+    std.num.min(initial.to_u64() + bounded_steps * step_ms.to_u64(), ceiling.to_u64()).to_u32()
+}
+
+/// What one ticket accepts after waiting `waited_ticks`.
+pub fn QueueConfig.limits_after(q: QueueConfig, waited_ticks: u64) -> MatchmakingSearchLimits {
+    let steps = if q.widen_step_ticks == 0 { 0 } else { waited_ticks / q.widen_step_ticks }
+    let ceiling = q.playlist.latency_policy.thresholds
+    MatchmakingSearchLimits {
+        max_rtt_ms: mm_widened(q.initial_max_rtt_ms, q.widen_rtt_step_ms, steps, ceiling.max_rtt_ms)
+        max_spread_ms: mm_widened(q.initial_max_spread_ms, q.widen_spread_step_ms, steps, ceiling.max_rtt_spread_ms)
+    }
+}
+
+pub fn QueueConfig.validate(q: QueueConfig) fails { myaku_net.ProviderError } {
+    let name = q.playlist.playlist_id
+    if name.is_empty() { fail .InvalidRequest { detail: "a queue needs a playlist ID" } }
+    if q.team_size == 0 || q.playlist.seat_count.to_u64() != q.team_size.to_u64() * 2 {
+        fail .InvalidRequest {
+            detail: "queue $name: two teams of ${q.team_size} cannot fill ${q.playlist.seat_count} seats"
+        }
+    }
+    if q.max_party_size == 0 || q.max_party_size > q.team_size {
+        fail .InvalidRequest { detail: "queue $name: party size ${q.max_party_size} must be from 1 to ${q.team_size}" }
+    }
+    if q.max_wait_ticks == 0 { fail .InvalidRequest { detail: "queue $name: max_wait_ticks must be positive" } }
+    if (try q.playlist.latency_policy.thresholds.validate()).is_err() {
+        fail .InvalidRequest { detail: "queue $name: the playlist's latency thresholds are invalid" }
+    }
+}
+
+/// The installed build this service matches for, and its queues.
+@derive(Eq, Show, std.Json)
+pub struct MatchmakingQueueConfig {
+    pub client_build: myaku_net.ClientBuildContract
+    pub queues: Vec<QueueConfig>
+}
+
+// ---------------------------------------------------------------------------
+// Selection rules
+
+/// The route ID a room's players must have probed.
+pub fn matchmaking_route_id(room: myaku_net.RoomDescriptor) -> str {
+    if room.routing == .Relayed { (room.relay_endpoint ?? "").clone() } else { room.endpoint.clone() }
+}
+
+/// One probe per player for the room's route, `unknown` for anyone who has not measured it.
+priv fn mm_room_probes(players: [str], probes: [myaku_net.PlayerRouteProbe],
+    room: myaku_net.RoomDescriptor) -> Vec<myaku_net.PlayerRouteProbe> {
+    let route_id = matchmaking_route_id(room)
+    let found: Vec<myaku_net.PlayerRouteProbe> = []
+    for player in players {
+        let sample = myaku_net.RouteProbeSample.unknown()
+        for p in probes {
+            if p.player_id == player && p.route_id == route_id { sample = p.sample }
+        }
+        found.push(myaku_net.PlayerRouteProbe { player_id: player.clone(), route_id: route_id.clone(), sample })
+    }
+    found
+}
+
+priv fn mm_group_probes(group: [myaku_net.MatchmakingTicket], room: myaku_net.RoomDescriptor)
+    -> Vec<myaku_net.PlayerRouteProbe> {
+    let all: Vec<myaku_net.PlayerRouteProbe> = []
+    for ticket in group {
+        for probe in mm_room_probes(ticket.party_members, ticket.probes, room) { all.push(probe.clone()) }
+    }
+    all
+}
+
+/// The group's measurements to each room, in the form Net 12's `RouteSelector` takes.
+/// Candidate `i` describes `rooms[i]`.
+pub fn matchmaking_route_candidates(rooms: [myaku_net.RoomDescriptor], group: [myaku_net.MatchmakingTicket])
+    -> Vec<myaku_net.RouteCandidate> {
+    let candidates: Vec<myaku_net.RouteCandidate> = []
+    for room in rooms {
+        candidates.push(myaku_net.RouteCandidate {
+            route_id: matchmaking_route_id(room)
+            r#region: room.r#region.clone()
+            endpoint: room.endpoint.clone()
+            operator: room.operator.clone()
+            probes: mm_group_probes(group, room)
+        })
+    }
+    candidates
+}
+
+/// The game's say in the built-in queue. The queue only offers complete groups and rooms
+/// that already pass compatibility, latency admission and the current search limits, so a
+/// rule cannot relax them. `group` is oldest first and its probe ages include the wait.
+pub trait MatchSelectionRule {
+    fn rule_name(r: Self) -> str
+    /// `.None` refuses the group. Among the groups a ticket can join, the highest score is
+    /// tried first and ties go to the longest-waiting opponents.
+    fn pair_score(r: Self, group: [myaku_net.MatchmakingTicket], now_tick: u64) -> Option<i64>
+    /// The `room_id` of one candidate, or `.None` to keep the group searching.
+    fn select_server(r: Self, candidates: [myaku_net.RoomDescriptor], group: [myaku_net.MatchmakingTicket],
+        effective_max_rtt_ms: u32, effective_max_spread_ms: u32, now_tick: u64) -> Option<u64>
+    /// One team per party, each team exactly `team_size` players. `.None` refuses the group.
+    fn assign_teams(r: Self, group: [myaku_net.MatchmakingTicket], team_size: u8) -> Option<Vec<MatchTeam>> {
+        matchmaking_pack_teams(group, team_size)
+    }
+}
+
+priv fn mm_pack_from(sizes: [u64], i: u64, room_a: u64, room_b: u64, mut teams: Vec<MatchTeam>) -> bool {
+    if i == sizes.len() { return room_a == 0 && room_b == 0 }
+    if sizes[i] <= room_a {
+        teams.push(.A)
+        if mm_pack_from(sizes, i + 1, room_a - sizes[i], room_b, mut teams) { return true }
+        let _ = teams.pop() ?? .A
+    }
+    if sizes[i] <= room_b {
+        teams.push(.B)
+        if mm_pack_from(sizes, i + 1, room_a, room_b - sizes[i], mut teams) { return true }
+        let _ = teams.pop() ?? .B
+    }
+    false
+}
+
+/// The first way to fill both teams without splitting a party, preferring team A for
+/// earlier parties.
+pub fn matchmaking_pack_teams(group: [myaku_net.MatchmakingTicket], team_size: u8) -> Option<Vec<MatchTeam>> {
+    let sizes: Vec<u64> = []
+    for ticket in group { sizes.push(ticket.party_members.len()) }
+    let teams: Vec<MatchTeam> = []
+    if mm_pack_from(sizes, 0, team_size.to_u64(), team_size.to_u64(), mut teams) { .Some(teams) } else { .None }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MatchRouteChoice {
+    /// The room whose slowest player is fastest.
+    MinWorstRtt
+    /// The room with the smallest gap between players.
+    MinSpread
+}
+
+/// Accepts any opponents, longest wait first, and picks the room with a Net 12 selector.
+@derive(Copy, Eq, Show)
+pub struct DefaultRouteSelectionRule {
+    pub route_choice: MatchRouteChoice = .MinWorstRtt
+}
+
+impl MatchSelectionRule for DefaultRouteSelectionRule {
+    fn rule_name(r: DefaultRouteSelectionRule) -> str {
+        match r.route_choice {
+            .MinWorstRtt => "min-worst-rtt"
+            .MinSpread => "min-spread"
+        }
+    }
+
+    fn pair_score(_r: DefaultRouteSelectionRule, _group: [myaku_net.MatchmakingTicket], _now_tick: u64) -> Option<i64> {
+        .Some(0)
+    }
+
+    fn select_server(r: DefaultRouteSelectionRule, candidates: [myaku_net.RoomDescriptor],
+        group: [myaku_net.MatchmakingTicket], effective_max_rtt_ms: u32, _effective_max_spread_ms: u32,
+        _now_tick: u64) -> Option<u64> {
+        let routes = matchmaking_route_candidates(candidates, group)
+        let chosen = match r.route_choice {
+            .MinWorstRtt => myaku_net.MinWorstRttSelector {}.choose_route(routes)
+            .MinSpread => myaku_net.MinSpreadSelector { max_worst_rtt_ms: effective_max_rtt_ms }.choose_route(routes)
+        }
+        let .Some(i) = chosen else { return .None }
+        .Some(candidates[i].room_id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Service state
+
+/// `seat` is the raw `core.SeatId` the simulation uses.
+@derive(Eq, Show, std.Json)
+pub struct MatchedSeatAssignment {
+    pub guest_id: str
+    pub seat: u8
+    pub team: MatchTeam
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MatchmakingMatch {
+    pub match_id: u64
+    pub playlist_id: str
+    pub rule_name: str
+    /// The room before this group's seats were reserved, so the group's own hold does not
+    /// make it look full.
+    pub room: myaku_net.RoomDescriptor
+    /// In seat order.
+    pub seats: Vec<MatchedSeatAssignment>
+    pub ticket_ids: Vec<u64>
+    pub matched_at_tick: u64
+    /// The room keeps the group's seats strictly before this tick.
+    pub held_until_tick: u64
+}
+
+
+@derive(Eq, Show, std.Json)
+priv struct MmServer {
+    room: myaku_net.RoomDescriptor
+    /// Seats promised to a match whose players have not arrived yet.
+    held_seats: u8 = 0
+    held_until_tick: u64 = 0
+    held_match_id: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum MmPhase {
+    Searching
+    Canceled
+    Matched { match_id: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct MmEntry {
+    ticket: myaku_net.MatchmakingTicket
+    probed_at_tick: u64
+    phase: MmPhase = .Searching
+    /// Forgotten from this tick on.
+    retire_at_tick: u64
+    /// Set for tickets that arrived over UDP. Together they identify a retried request.
+    owner_key: str = ""
+    request_id: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+priv struct MmState {
+    schema_version: u32 = MATCHMAKING_SCHEMA_VERSION
+    client_build: myaku_net.ClientBuildContract
+    queues: Vec<QueueConfig> = []
+    servers: Vec<MmServer> = []
+    entries: Vec<MmEntry> = []
+    matches: Vec<MatchmakingMatch> = []
+    next_ticket_id: u64 = 1
+    next_match_id: u64 = 1
+    last_tick: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MatchmakingStatus {
+    pub queues: u64
+    pub servers: u64
+    /// Servers with a free seat that no match is holding.
+    pub open_servers: u64
+    pub searching_tickets: u64
+    pub active_matches: u64
+}
+
+/// In-process matchmaker with configurable queues. `R` chooses opponents, teams and
+/// servers. Callers supply ticks; ticket IDs and choices follow from the call order.
+pub struct MatchmakingQueueService<R: MatchSelectionRule> {
+    priv state: MmState
+    priv rule: R
+    /// Counts changes worth persisting.
+    priv revision: u64 = 0
+}
+
+pub fn MatchmakingQueueService.new<R: MatchSelectionRule>(config: MatchmakingQueueConfig, move rule: R)
+    -> MatchmakingQueueService<R> fails { myaku_net.ProviderError } {
+    let s = MatchmakingQueueService { state: MmState { client_build: config.client_build }, rule }
+    for queue in config.queues { s.register_queue(queue)? }
+    s
+}
+
+priv fn MmState.queue_index(s: MmState, playlist_id: str) -> Option<u64> {
+    for i in 0..s.queues.len() {
+        if s.queues[i].playlist.playlist_id == playlist_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn MmState.server_index(s: MmState, room_id: u64) -> Option<u64> {
+    for i in 0..s.servers.len() {
+        if s.servers[i].room.room_id == room_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn MmState.entry_index(s: MmState, ticket_id: u64) -> Option<u64> {
+    for i in 0..s.entries.len() {
+        if s.entries[i].ticket.ticket_id == ticket_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn MmState.match_index(s: MmState, match_id: u64) -> Option<u64> {
+    for i in 0..s.matches.len() {
+        if s.matches[i].match_id == match_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mm_waited(ticket: myaku_net.MatchmakingTicket, now_tick: u64) -> u64 {
+    now_tick.saturating_sub(ticket.created_at_tick)
+}
+
+priv fn MmState.is_searching(s: MmState, entry: MmEntry, now_tick: u64) -> bool {
+    if entry.phase != .Searching { return false }
+    let .Some(q) = s.queue_index(entry.ticket.playlist_id) else { return false }
+    mm_waited(entry.ticket, now_tick) < s.queues[q].max_wait_ticks
+}
+
+// Searching, or matched with seats still held. Once the players arrive, or the hold
+// lapses, they may queue again.
+priv fn MmState.is_active(s: MmState, entry: MmEntry, now_tick: u64) -> bool {
+    match entry.phase {
+        .Searching => s.is_searching(entry, now_tick)
+        .Canceled => false
+        .Matched(match_id) => {
+            for server in s.servers {
+                if server.held_match_id == match_id && server.held_at(now_tick) > 0 { return true }
+            }
+            false
+        }
+    }
+}
+
+priv fn MmServer.held_at(s: MmServer, now_tick: u64) -> u8 {
+    if now_tick < s.held_until_tick { s.held_seats } else { 0 }
+}
+
+// New arrivals take up the seats held for them. A report that no one has arrived yet
+// leaves the hold in place, so a heartbeat cannot give a matched group's seats away.
+priv fn MmServer.report(mut s: MmServer, room: myaku_net.RoomDescriptor) {
+    let before = s.room.occupied_seats
+    let arrived = if room.occupied_seats > before { room.occupied_seats - before } else { 0 }
+    let waiting = if s.held_seats > arrived { s.held_seats - arrived } else { 0 }
+    s.held_seats = std.num.min(waiting, room.seat_count - room.occupied_seats)
+    s.room = room.clone()
+}
+
+/// Add a queue, or replace the one with the same playlist ID.
+pub fn MatchmakingQueueService.register_queue<R: MatchSelectionRule>(mut s: MatchmakingQueueService<R>,
+    config: QueueConfig) fails { myaku_net.ProviderError } {
+    config.validate()?
+    let name = config.playlist.playlist_id
+    let .Some(i) = s.state.queue_index(name) else {
+        if s.state.queues.len() >= MM_MAX_QUEUES { fail .CapacityFull { detail: "at most $MM_MAX_QUEUES queues" } }
+        s.state.queues.push(config.clone())
+        s.revision += 1
+        return
+    }
+    if s.state.queues[i] == config { return }
+    for entry in s.state.entries {
+        if entry.phase == .Searching && entry.ticket.playlist_id == name
+            && entry.ticket.party_members.len() > config.max_party_size.to_u64() {
+            fail .InvalidRequest { detail: "queue $name still holds a party larger than ${config.max_party_size}" }
+        }
+    }
+    s.state.queues[i] = config.clone()
+    s.revision += 1
+}
+
+priv fn mm_check_room(room: myaku_net.RoomDescriptor) fails { myaku_net.ProviderError } {
+    if room.seat_count == 0 || room.occupied_seats > room.seat_count {
+        fail .InvalidRequest {
+            detail: "room ${room.room_id} reports ${room.occupied_seats} of ${room.seat_count} seats taken"
+        }
+    }
+    if matchmaking_route_id(room).is_empty() {
+        fail .InvalidRequest { detail: "room ${room.room_id} has no endpoint to probe" }
+    }
+}
+
+/// Offer a room to every queue it is compatible with, or refresh the one with the same ID.
+/// The room also has to carry its playlist's latency policy, as the session requires.
+pub fn MatchmakingQueueService.register_server_capacity<R: MatchSelectionRule>(mut s: MatchmakingQueueService<R>,
+    room: myaku_net.RoomDescriptor) fails { myaku_net.ProviderError } {
+    mm_check_room(room)?
+    if s.state.server_index(room.room_id) is .Some(i) {
+        if s.state.servers[i].room == room { return }
+        s.state.servers[i].report(room)
+    } else {
+        if s.state.servers.len() >= MM_MAX_SERVERS { fail .CapacityFull { detail: "at most $MM_MAX_SERVERS servers" } }
+        s.state.servers.push(MmServer { room: room.clone() })
+    }
+    s.revision += 1
+}
+
+/// Report how many players a room really has. Seats held for a match that has not arrived
+/// stay held until `MATCHMAKING_HOLD_TICKS` pass.
+pub fn MatchmakingQueueService.update_server_occupancy<R: MatchSelectionRule>(mut s: MatchmakingQueueService<R>,
+    room_id: u64, occupied_seats: u8) fails { myaku_net.ProviderError } {
+    let .Some(i) = s.state.server_index(room_id) else { fail .NotFound { detail: "room $room_id is not registered" } }
+    let room = myaku_net.RoomDescriptor { occupied_seats, ..s.state.servers[i].room.clone() }
+    s.register_server_capacity(room)?
+}
+
+/// Stop offering a room. Matches already made keep their descriptor.
+pub fn MatchmakingQueueService.unregister_server<R: MatchSelectionRule>(mut s: MatchmakingQueueService<R>,
+    room_id: u64) fails { myaku_net.ProviderError } {
+    let .Some(i) = s.state.server_index(room_id) else { fail .NotFound { detail: "room $room_id is not registered" } }
+    let _ = s.state.servers.try_remove(i)
+    s.revision += 1
+}
+
+priv fn mm_check_probes(members: Vec<str>, probes: [myaku_net.PlayerRouteProbe]) fails { myaku_net.ProviderError } {
+    for i in 0..probes.len() {
+        let probe = probes[i]
+        if (try probe.sample.validate()).is_err() || !members.contains(probe.player_id) {
+            fail .InvalidRequest { detail: "invalid probe for player '${probe.player_id}' on route '${probe.route_id}'" }
+        }
+        for j in 0..i {
+            if probes[j].player_id == probe.player_id && probes[j].route_id == probe.route_id {
+                fail .InvalidRequest { detail: "player '${probe.player_id}' has two probes for route '${probe.route_id}'" }
+            }
+        }
+    }
+}
+
+priv fn MmState.check_ticket(s: MmState, ticket: myaku_net.MatchmakingTicket) -> u64 fails { myaku_net.ProviderError } {
+    let .Some(q) = s.queue_index(ticket.playlist_id) else {
+        fail .NotFound { detail: "no queue serves playlist '${ticket.playlist_id}'" }
+    }
+    let members = ticket.party_members
+    if members.is_empty() { fail .InvalidRequest { detail: "a ticket needs at least one party member" } }
+    let largest = s.queues[q].max_party_size.to_u64()
+    if members.len() > largest {
+        fail .InvalidRequest {
+            detail: "a party of ${members.len()} is too large for queue '${ticket.playlist_id}', which takes up to $largest"
+        }
+    }
+    for i in 0..members.len() {
+        if members[i].is_empty() { fail .InvalidRequest { detail: "a party member has no guest ID" } }
+        for j in 0..i {
+            if members[i] == members[j] { fail .InvalidRequest { detail: "guest '${members[i]}' is listed twice" } }
+        }
+    }
+    for entry in s.entries {
+        for member in members {
+            if entry.ticket.party_members.contains(member) && s.is_active(entry, ticket.created_at_tick) {
+                fail .InvalidRequest { detail: "guest '$member' is already in ticket ${entry.ticket.ticket_id}" }
+            }
+        }
+    }
+    mm_check_probes(members, ticket.probes)?
+    if s.entries.len() >= MM_MAX_TICKETS { fail .CapacityFull { detail: "at most $MM_MAX_TICKETS tickets" } }
+    s.queues[q].max_wait_ticks
+}
+
+priv fn MatchmakingQueueService.enqueue_owned<R: MatchSelectionRule>(mut s: MatchmakingQueueService<R>,
+    ticket: myaku_net.MatchmakingTicket, owner_key: str, request_id: u64) -> u64 fails { myaku_net.ProviderError } {
+    let max_wait = s.state.check_ticket(ticket)?
+    let ticket_id = s.state.next_ticket_id
+    s.state.next_ticket_id += 1
+    s.state.entries.push(MmEntry {
+        ticket: myaku_net.MatchmakingTicket { ticket_id, ..ticket.clone() }
+        probed_at_tick: ticket.created_at_tick
+        retire_at_tick: ticket.created_at_tick.saturating_add(max_wait).saturating_add(MATCHMAKING_HOLD_TICKS)
+        owner_key: owner_key.clone()
+        request_id
+    })
+    s.revision += 1
+    ticket_id
+}
+
+/// Replace a searching ticket's measurements. Probe ages keep growing while a ticket waits,
+/// so a Strict or Competitive search has to refresh them to stay admissible.
+pub fn MatchmakingQueueService.refresh_probes<R: MatchSelectionRule>(mut s: MatchmakingQueueService<R>, ticket_id: u64,
+    probes: [myaku_net.PlayerRouteProbe], now_tick: u64) fails { myaku_net.ProviderError } {
+    let i = s.state.searching_index(ticket_id)?
+    mm_check_probes(s.state.entries[i].ticket.party_members, probes)?
+    s.state.entries[i].ticket.probes = probes.to_vec()
+    s.state.entries[i].probed_at_tick = now_tick
+    s.revision += 1
+}
+
+priv fn MmState.searching_index(s: MmState, ticket_id: u64) -> u64 fails { myaku_net.ProviderError } {
+    let .Some(i) = s.entry_index(ticket_id) else { fail .NotFound { detail: "no ticket $ticket_id" } }
+    match s.entries[i].phase {
+        .Searching => i
+        .Canceled => fail .NotFound { detail: "ticket $ticket_id was canceled" }
+        .Matched(_) => fail .InvalidRequest { detail: "ticket $ticket_id is already matched" }
+    }
+}
+
+/// The match a ticket belongs to, with every player's seat and team.
+pub fn MatchmakingQueueService.match_for_ticket<R: MatchSelectionRule>(s: MatchmakingQueueService<R>,
+    ticket_id: u64) -> Option<MatchmakingMatch> {
+    let .Some(i) = s.state.entry_index(ticket_id) else { return .None }
+    let .Matched(match_id) = s.state.entries[i].phase else { return .None }
+    let .Some(m) = s.state.match_index(match_id) else { return .None }
+    .Some(s.state.matches[m].clone())
+}
+
+pub fn MatchmakingQueueService.status<R: MatchSelectionRule>(s: MatchmakingQueueService<R>,
+    now_tick: u64) -> MatchmakingStatus {
+    let status = MatchmakingStatus {
+        queues: s.state.queues.len(), servers: s.state.servers.len()
+        open_servers: 0, searching_tickets: 0, active_matches: 0
+    }
+    for server in s.state.servers {
+        let held = server.held_at(now_tick)
+        if held > 0 { status.active_matches += 1 }
+        if server.room.occupied_seats + held < server.room.seat_count { status.open_servers += 1 }
+    }
+    for entry in s.state.entries {
+        if s.state.is_searching(entry, now_tick) { status.searching_tickets += 1 }
+    }
+    status
+}
+
+/// Forget tickets and matches that ended at least `MATCHMAKING_HOLD_TICKS` ago. They report
+/// `NotFound` afterwards. `poll_match` also does this.
+pub fn MatchmakingQueueService.prune<R: MatchSelectionRule>(mut s: MatchmakingQueueService<R>, now_tick: u64) {
+    let before = s.state.entries.len() + s.state.matches.len()
+    s.state.entries.retain { e => now_tick < e.retire_at_tick }
+    s.state.matches.retain { m => now_tick < m.held_until_tick.saturating_add(MATCHMAKING_HOLD_TICKS) }
+    if s.state.entries.len() + s.state.matches.len() != before { s.revision += 1 }
+}
+
+// ---------------------------------------------------------------------------
+// Matching
+
+// The joining session refuses a room whose latency policy differs from the playlist's and a
+// practice room, neither of which `check_room_compatibility` covers.
+priv fn mm_room_serves(build: myaku_net.ClientBuildContract, playlist: myaku_net.PlaylistRequirements,
+    room: myaku_net.RoomDescriptor) -> bool {
+    room.authority != .OfflinePractice && room.latency_policy == playlist.latency_policy
+        && myaku_net.check_room_compatibility(build, playlist, room).is_empty()
+}
+
+priv fn mm_within_limits(playlist: myaku_net.PlaylistRequirements, probes: [myaku_net.PlayerRouteProbe],
+    limits: MatchmakingSearchLimits) -> bool {
+    let fastest = std.u32.MAX
+    let slowest: u32 = 0
+    for p in probes {
+        if !p.sample.known { return false }
+        fastest = std.num.min(fastest, p.sample.rtt_ms)
+        slowest = std.num.max(slowest, p.sample.rtt_ms)
+    }
+    if probes.is_empty() || slowest > limits.max_rtt_ms || slowest - fastest > limits.max_spread_ms { return false }
+    match try myaku_net.evaluate_route_admission(playlist.latency_policy, probes) {
+        .Ok(verdict) => !(verdict is .Refused { .. })
+        .Err(_) => false
+    }
+}
+
+// Every way to add tickets from `next` on until `seats_left` is filled, oldest first.
+priv fn mm_collect_groups(ready: [myaku_net.MatchmakingTicket], anchor: u64, next: u64, seats_left: u64,
+    mut picked: Vec<u64>, mut groups: Vec<Vec<u64>>, mut budget: u64) {
+    if seats_left == 0 {
+        groups.push(picked.clone())
+        return
+    }
+    for i in next..ready.len() {
+        let size = ready[i].party_members.len()
+        if i == anchor || size > seats_left { continue }
+        if budget == 0 { return }
+        budget -= 1
+        picked.push(i)
+        mm_collect_groups(ready, anchor, i + 1, seats_left - size, mut picked, mut groups, mut budget)
+        let _ = picked.pop() ?? 0
+    }
+}
+
+priv fn mm_teams_fit(group: [myaku_net.MatchmakingTicket], teams: [MatchTeam], team_size: u8) -> bool {
+    if teams.len() != group.len() { return false }
+    let a: u64 = 0
+    let b: u64 = 0
+    for i in 0..group.len() {
+        if teams[i] == .A { a += group[i].party_members.len() } else { b += group[i].party_members.len() }
+    }
+    a == team_size.to_u64() && b == team_size.to_u64()
+}
+
+priv fn mm_assign_seats(queue: QueueConfig, group: [myaku_net.MatchmakingTicket], teams: [MatchTeam])
+    -> Vec<MatchedSeatAssignment> {
+    let taken_a: u8 = 0
+    let taken_b: u8 = 0
+    let seats: Vec<MatchedSeatAssignment> = []
+    for i in 0..group.len() {
+        for member in group[i].party_members {
+            let team = teams[i]
+            let nth = if team == .A { taken_a } else { taken_b }
+            if team == .A { taken_a += 1 } else { taken_b += 1 }
+            let seat = match queue.team_seats {
+                .Alternating => if team == .A { nth * 2 } else { nth * 2 + 1 }
+                .Contiguous => if team == .A { nth } else { queue.team_size + nth }
+            }
+            seats.push(MatchedSeatAssignment { guest_id: member.clone(), seat, team })
+        }
+    }
+    seats.sort_by { a, b => a.seat.cmp(b.seat) }
+    seats
+}
+
+priv struct MmProposal {
+    score: i64
+    /// Longest-waiting opponents first.
+    order: u64
+    group: Vec<myaku_net.MatchmakingTicket>
+    teams: Vec<MatchTeam>
+}
+
+priv fn MatchmakingQueueService.proposals<R: MatchSelectionRule>(s: MatchmakingQueueService<R>, queue: QueueConfig,
+    ticket_id: u64, now_tick: u64) -> Vec<MmProposal> {
+    let ready: Vec<myaku_net.MatchmakingTicket> = []
+    let anchor: u64 = 0
+    for entry in s.state.entries {
+        if entry.ticket.playlist_id != queue.playlist.playlist_id || !s.state.is_searching(entry, now_tick) { continue }
+        if entry.ticket.ticket_id == ticket_id { anchor = ready.len() }
+        let ticket = entry.ticket.clone()
+        let waited = now_tick.saturating_sub(entry.probed_at_tick)
+        for i in 0..ticket.probes.len() {
+            if !ticket.probes[i].sample.known { continue }
+            ticket.probes[i].sample.age_ticks = ticket.probes[i].sample.age_ticks.saturating_add(waited)
+        }
+        ready.push(move ticket)
+    }
+    let groups: Vec<Vec<u64>> = []
+    let picked: Vec<u64> = []
+    let budget = MM_GROUP_BUDGET
+    let seats_left = queue.playlist.seat_count.to_u64() - ready[anchor].party_members.len()
+    mm_collect_groups(ready, anchor, 0, seats_left, mut picked, mut groups, mut budget)
+
+    let proposals: Vec<MmProposal> = []
+    for others in groups {
+        let members = others.clone()
+        members.push(anchor)
+        members.sort()
+        let group: Vec<myaku_net.MatchmakingTicket> = []
+        for i in members { group.push(ready[i].clone()) }
+        let .Some(teams) = s.rule.assign_teams(group, queue.team_size) else { continue }
+        if !mm_teams_fit(group, teams, queue.team_size) { continue }
+        let .Some(score) = s.rule.pair_score(group, now_tick) else { continue }
+        proposals.push(MmProposal { score, order: proposals.len(), group, teams })
+    }
+    proposals.sort_by { a, b => if a.score == b.score { a.order.cmp(b.order) } else { b.score.cmp(a.score) } }
+    proposals
+}
+
+priv fn MatchmakingQueueService.find_match<R: MatchSelectionRule>(mut s: MatchmakingQueueService<R>, queue: QueueConfig,
+    ticket_id: u64, now_tick: u64) -> Option<myaku_net.RoomDescriptor> {
+    let open: Vec<myaku_net.RoomDescriptor> = []
+    for server in s.state.servers {
+        let taken = server.room.occupied_seats.to_u64() + server.held_at(now_tick).to_u64()
+        if taken + queue.playlist.seat_count.to_u64() > server.room.seat_count.to_u64() { continue }
+        if mm_room_serves(s.state.client_build, queue.playlist, server.room) { open.push(server.room.clone()) }
+    }
+    if open.is_empty() { return .None }
+    for proposal in s.proposals(queue, ticket_id, now_tick) {
+        // Everyone in the group has to accept the connection, so the shortest wait decides.
+        let limits = MatchmakingSearchLimits { max_rtt_ms: std.u32.MAX, max_spread_ms: std.u32.MAX }
+        for ticket in proposal.group {
+            let own = queue.limits_after(mm_waited(ticket, now_tick))
+            limits.max_rtt_ms = std.num.min(limits.max_rtt_ms, own.max_rtt_ms)
+            limits.max_spread_ms = std.num.min(limits.max_spread_ms, own.max_spread_ms)
+        }
+        let candidates: Vec<myaku_net.RoomDescriptor> = []
+        for room in open {
+            if mm_within_limits(queue.playlist, mm_group_probes(proposal.group, room), limits) {
+                candidates.push(room.clone())
+            }
+        }
+        if candidates.is_empty() { continue }
+        let .Some(room_id) = s.rule.select_server(candidates, proposal.group, limits.max_rtt_ms,
+            limits.max_spread_ms, now_tick) else { continue }
+        for room in candidates {
+            if room.room_id == room_id {
+                s.reserve(queue, proposal, room, now_tick)
+                return .Some(room.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn MatchmakingQueueService.reserve<R: MatchSelectionRule>(mut s: MatchmakingQueueService<R>, queue: QueueConfig,
+    proposal: MmProposal, room: myaku_net.RoomDescriptor, now_tick: u64) {
+    let match_id = s.state.next_match_id
+    s.state.next_match_id += 1
+    let held_until_tick = now_tick.saturating_add(MATCHMAKING_HOLD_TICKS)
+    let ticket_ids: Vec<u64> = []
+    for ticket in proposal.group { ticket_ids.push(ticket.ticket_id) }
+    for i in 0..s.state.entries.len() {
+        if !ticket_ids.contains(s.state.entries[i].ticket.ticket_id) { continue }
+        s.state.entries[i].phase = .Matched(match_id)
+        s.state.entries[i].retire_at_tick = held_until_tick.saturating_add(MATCHMAKING_HOLD_TICKS)
+    }
+    for i in 0..s.state.servers.len() {
+        if s.state.servers[i].room.room_id != room.room_id { continue }
+        s.state.servers[i].held_seats = queue.playlist.seat_count
+        s.state.servers[i].held_until_tick = held_until_tick
+        s.state.servers[i].held_match_id = match_id
+    }
+    s.state.matches.push(MatchmakingMatch {
+        match_id
+        playlist_id: queue.playlist.playlist_id.clone()
+        rule_name: s.rule.rule_name()
+        room: room.clone()
+        seats: mm_assign_seats(queue, proposal.group, proposal.teams)
+        ticket_ids
+        matched_at_tick: now_tick
+        held_until_tick
+    })
+    s.revision += 1
+}
+
+impl<R: MatchSelectionRule> myaku_net.MatchmakingProvider for MatchmakingQueueService<R> {
+    fn provider_name(_p: MatchmakingQueueService<R>) -> str { "self-hosted-matchmaking" }
+
+    /// Assigns the next ticket ID. The caller's `ticket_id` is ignored.
+    fn enqueue(mut p: MatchmakingQueueService<R>, ticket: myaku_net.MatchmakingTicket) -> u64
+        fails { myaku_net.ProviderError } {
+        p.enqueue_owned(ticket, "", 0)?
+    }
+
+    /// Ends a search. A matched ticket can no longer be canceled.
+    fn cancel(mut p: MatchmakingQueueService<R>, ticket_id: u64) fails { myaku_net.ProviderError } {
+        let i = p.state.searching_index(ticket_id)?
+        p.state.entries[i].phase = .Canceled
+        p.revision += 1
+    }
+
+    /// Tries every group this ticket can complete and keeps returning the room once matched.
+    fn poll_match(mut p: MatchmakingQueueService<R>, ticket_id: u64, now_tick: u64) -> Option<myaku_net.RoomDescriptor>
+        fails { myaku_net.ProviderError } {
+        p.prune(now_tick)
+        if p.match_for_ticket(ticket_id) is .Some(m) {
+            if now_tick >= m.held_until_tick {
+                fail .Expired { detail: "seats for ticket $ticket_id were held until tick ${m.held_until_tick}" }
+            }
+            return .Some(m.room.clone())
+        }
+        let i = p.state.searching_index(ticket_id)?
+        let ticket = p.state.entries[i].ticket.clone()
+        let .Some(q) = p.state.queue_index(ticket.playlist_id) else {
+            fail .NotFound { detail: "no queue serves playlist '${ticket.playlist_id}'" }
+        }
+        let queue = p.state.queues[q].clone()
+        if mm_waited(ticket, now_tick) >= queue.max_wait_ticks {
+            fail .Expired { detail: "ticket $ticket_id found no match in ${queue.max_wait_ticks} ticks" }
+        }
+        p.find_match(queue, ticket_id, now_tick)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistence
+
+/// The whole service except its rule, as JSON. It contains ticket ownership keys.
+pub fn MatchmakingQueueService.encode_json<R: MatchSelectionRule>(s: MatchmakingQueueService<R>) -> str {
+    std.json.encode(s.state)
+}
+
+priv fn MmState.validate(s: MmState) fails { myaku_net.ProviderError } {
+    if s.schema_version != MATCHMAKING_SCHEMA_VERSION {
+        fail .InvalidRequest {
+            detail: "matchmaking state has schema ${s.schema_version}, expected $MATCHMAKING_SCHEMA_VERSION"
+        }
+    }
+    for i in 0..s.queues.len() {
+        s.queues[i].validate()?
+        if s.queue_index(s.queues[i].playlist.playlist_id) != .Some(i) {
+            fail .InvalidRequest { detail: "matchmaking state repeats queue '${s.queues[i].playlist.playlist_id}'" }
+        }
+    }
+    for i in 0..s.servers.len() {
+        let server = s.servers[i]
+        mm_check_room(server.room)?
+        if s.server_index(server.room.room_id) != .Some(i)
+            || server.held_seats > server.room.seat_count - server.room.occupied_seats {
+            fail .InvalidRequest { detail: "matchmaking state has inconsistent seats for room ${server.room.room_id}" }
+        }
+    }
+    for i in 0..s.matches.len() {
+        if s.matches[i].match_id >= s.next_match_id || s.match_index(s.matches[i].match_id) != .Some(i) {
+            fail .InvalidRequest { detail: "matchmaking state has an invalid match ${s.matches[i].match_id}" }
+        }
+    }
+    for i in 0..s.entries.len() {
+        let ticket = s.entries[i].ticket
+        let linked = match s.entries[i].phase {
+            .Matched(match_id) => s.match_index(match_id).is_some()
+            _ => true
+        }
+        let fits = match s.queue_index(ticket.playlist_id) {
+            .Some(q) => !ticket.party_members.is_empty()
+                && ticket.party_members.len() <= s.queues[q].team_size.to_u64()
+            .None => false
+        }
+        if !linked || !fits || ticket.ticket_id >= s.next_ticket_id || s.entry_index(ticket.ticket_id) != .Some(i) {
+            fail .InvalidRequest { detail: "matchmaking state has an invalid ticket ${ticket.ticket_id}" }
+        }
+    }
+}
+
+priv fn mm_decode_state(text: str) -> MmState fails { myaku_net.ProviderError } {
+    let state = try { std.json.decode<MmState>(text)? } catch {
+        bad => fail myaku_net.ProviderError.InvalidRequest { detail: "matchmaking state is not readable: $bad" }
+    }
+    state.validate()?
+    state
+}
+
+/// Restore a service from `encode_json`. Refuses an inconsistent file instead of dropping
+/// parts of it.
+pub fn MatchmakingQueueService.parse_json<R: MatchSelectionRule>(text: str, move rule: R)
+    -> MatchmakingQueueService<R> fails { myaku_net.ProviderError } {
+    MatchmakingQueueService { state: mm_decode_state(text)?, rule }
+}
+
+// ---------------------------------------------------------------------------
+// Joining
+
+@derive(Eq, Show)
+pub struct MatchmadeJoin {
+    pub room: myaku_net.RoomDescriptor
+    /// `Accepted` or `AcceptedWithWarning`.
+    pub admission: myaku_net.AdmissionVerdict
+    pub provider_name: str
+}
+
+@derive(Eq, Show)
+pub enum MatchmadeJoinError {
+    Provider { provider: str, error: myaku_net.ProviderError }
+    RoomRefused { provider: str, reasons: Vec<myaku_net.RoomCompatibilityError> }
+    LatencyPolicyMismatch { provider: str }
+    RouteRefused { provider: str, reasons: Vec<myaku_net.AdmissionReason> }
+    InvalidMeasurements { provider: str }
+}
+
+// The one gate for rooms from a queue, a game's own matchmaker or an invite. Measurements
+// cover the local party only. The room admits the whole group when everyone connects.
+priv fn mm_admit_room(provider: str, room: myaku_net.RoomDescriptor, party: [str],
+    client_build: myaku_net.ClientBuildContract, playlist: myaku_net.PlaylistRequirements,
+    probes: [myaku_net.PlayerRouteProbe]) -> MatchmadeJoin fails { MatchmadeJoinError } {
+    let reasons = myaku_net.check_room_compatibility(client_build, playlist, room)
+    if room.authority == .OfflinePractice { reasons.push(.MissingCapability { capability: "online_authority" }) }
+    if room.occupied_seats < room.seat_count
+        && room.occupied_seats.to_u64() + party.len() > room.seat_count.to_u64() {
+        reasons.push(.RoomFull)
+    }
+    if !reasons.is_empty() { fail .RoomRefused { provider: provider.clone(), reasons } }
+    if room.latency_policy != playlist.latency_policy { fail .LatencyPolicyMismatch { provider: provider.clone() } }
+    let admission = try {
+        myaku_net.evaluate_route_admission(playlist.latency_policy, mm_room_probes(party, probes, room))?
+    } catch {
+        _ => fail MatchmadeJoinError.InvalidMeasurements { provider: provider.clone() }
+    }
+    if admission is .Refused(why) {
+        fail .RouteRefused { provider: provider.clone(), reasons: why.clone() }
+    }
+    MatchmadeJoin { room: room.clone(), admission, provider_name: provider.clone() }
+}
+
+/// Poll any matchmaker for a ticket the caller already enqueued. `.None` while it searches.
+/// The returned room passes the same compatibility and latency checks whichever provider
+/// chose it. `party` names every local player who will be seated and `probes` holds their
+/// current measurements.
+pub fn run_matchmade_join<M: ?Discard + myaku_net.MatchmakingProvider>(mut matchmaker: M, ticket_id: u64, party: [str],
+    client_build: myaku_net.ClientBuildContract, playlist: myaku_net.PlaylistRequirements,
+    probes: [myaku_net.PlayerRouteProbe], now_tick: u64) -> Option<MatchmadeJoin> fails { MatchmadeJoinError } {
+    let provider = matchmaker.provider_name()
+    let found = try { matchmaker.poll_match(ticket_id, now_tick)? } catch {
+        error => fail MatchmadeJoinError.Provider { provider: provider.clone(), error }
+    }
+    let .Some(room) = found else { return .None }
+    .Some(mm_admit_room(provider, room, party, client_build, playlist, probes)?)
+}
+
+/// Resolve a private invite without touching any queue, then apply the same checks as a
+/// matchmade room. Every player named in `probes` must have measured the room's route.
+pub fn join_private_invite_bypassing_queue<I: myaku_net.InviteProvider>(invite_provider: I, code: str,
+    client_build: myaku_net.ClientBuildContract, playlist: myaku_net.PlaylistRequirements,
+    probes: [myaku_net.PlayerRouteProbe], now_tick: u64) -> MatchmadeJoin fails { MatchmadeJoinError } {
+    let provider = invite_provider.provider_name()
+    let invite = try { invite_provider.resolve_invite(code, now_tick)? } catch {
+        error => fail MatchmadeJoinError.Provider { provider: provider.clone(), error }
+    }
+    let party: Vec<str> = []
+    for p in probes {
+        if !party.contains(p.player_id) { party.push(p.player_id.clone()) }
+    }
+    mm_admit_room(provider, invite.room, party, client_build, playlist, probes)?
+}
+
+// ---------------------------------------------------------------------------
+// UDP/JSON protocol
+//
+// One JSON object per datagram. Tokens travel in clear text, so keep operator traffic on a
+// private network. The daemon does not verify guest IDs.
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "op", rename_all: "snake_case")
+pub enum MatchmakingRequest {
+    Health
+    Status
+    /// This and the three server requests need the operator token.
+    RegisterQueue { config: QueueConfig }
+    RegisterServer { room: myaku_net.RoomDescriptor }
+    UpdateServer { room_id: u64, occupied_seats: u8 }
+    UnregisterServer { room_id: u64 }
+    /// The daemon stamps `created_at_tick` with its own clock.
+    Enqueue { ticket: myaku_net.MatchmakingTicket }
+    RefreshProbes { ticket_id: u64, probes: Vec<myaku_net.PlayerRouteProbe> }
+    Cancel { ticket_id: u64 }
+    PollMatch { ticket_id: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "reply", rename_all: "snake_case")
+pub enum MatchmakingReply {
+    Done
+    Health { service: str, schema_version: u32, tick: u64, persistent: bool }
+    Status { status: MatchmakingStatus }
+    TicketAccepted { ticket_id: u64 }
+    Searching
+    Matched { found: MatchmakingMatch }
+    Failed { error: myaku_net.ProviderError }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct MmRequestFrame {
+    schema_version: u32
+    request_id: u64
+    /// Names the client that owns a ticket. Nobody else can poll or cancel it.
+    @std.Json(omit_empty)
+    owner_key: str = ""
+    @std.Json(omit_empty)
+    operator_token: str = ""
+    request: MatchmakingRequest
+}
+
+@derive(Eq, Show, std.Json)
+priv struct MmReplyFrame {
+    schema_version: u32
+    request_id: u64
+    reply: MatchmakingReply
+}
+
+priv fn mm_open_socket(bind_addr: std.sys.SocketAddr) -> (std.os.Fd, std.sys.SocketAddr)
+    needs { std.sys.Net } fails { myaku_net.ProviderError } {
+    let fd = try { std.sys.bind_udp(bind_addr)? } catch {
+        e => fail myaku_net.ProviderError.Unavailable {
+            provider: "udp-matchmaking"
+            detail: "cannot bind ${bind_addr.text()}: ${e.kind}"
+        }
+    }
+    let port: Result<u16, std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.local_port(fd)?
+    }
+    match port {
+        .Ok(p) => (move fd, bind_addr.with_port(p))
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Unavailable { provider: "udp-matchmaking", detail: "cannot prepare the socket: ${e.kind}" }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum MmReceived {
+    Datagram { from_addr: std.sys.SocketAddr }
+    /// The OS reported an error for one datagram. Others may follow.
+    Skipped
+    Empty
+}
+
+priv fn mm_receive(fd: std.os.Fd, mut into: std.bytes.Bytes) -> MmReceived
+    needs { std.sys.Net } fails { myaku_net.ProviderError } {
+    into.clear()
+    let received = try std.sys.Net.recv_from(fd, mut into, MATCHMAKING_MAX_DATAGRAM_BYTES)
+    match received {
+        .Ok(info) => .Datagram(info.addr)
+        .Err(e) => match e.kind {
+            .WouldBlock => .Empty
+            .Other { code } if code == std.os.EINTR || code == std.os.EMSGSIZE || code == std.os.ECONNRESET
+                || code == std.os.ECONNREFUSED || code == std.os.EHOSTUNREACH || code == std.os.ENETUNREACH => .Skipped
+            _ => fail .Unavailable { provider: "udp-matchmaking", detail: "cannot receive: ${e.kind}" }
+        }
+    }
+}
+
+// Returns early when the socket is readable. An interrupted wait counts as a timeout.
+priv fn mm_wait_readable(fd: std.os.Fd, timeout_ns: u64) -> bool
+    needs { std.sys.Poll } fails { myaku_net.ProviderError } {
+    let waited: Result<u64, std.sys.IoError> = try {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))?
+    }
+    match waited {
+        .Ok(ready) => ready > 0
+        .Err(e) => fail .Unavailable { provider: "udp-matchmaking", detail: "cannot wait for the socket: ${e.kind}" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Daemon
+
+pub struct MatchmakingUdpOptions {
+    /// Port 0 picks a free port.
+    pub bind_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(0)
+    /// Required by requests that change queues or servers. Empty disables them.
+    pub operator_token: str = ""
+    /// Where to keep state across restarts. `.None` keeps it in memory.
+    pub state_path: Option<str> = .None
+}
+
+/// One matchmaking service on one UDP socket. Alternate `wait_readable` and `serve_ready`.
+/// Replies go out only after the changes they report are on disk.
+pub linear struct MatchmakingUdpServer<R: MatchSelectionRule> {
+    priv socket: std.os.Fd
+    priv local_addr: std.sys.SocketAddr
+    priv service: MatchmakingQueueService<R>
+    priv operator_token: str
+    priv state_path: Option<str>
+    /// The last state known to be on disk.
+    priv saved: str = ""
+    priv saved_revision: u64 = 0
+    priv tick_base: u64 = 0
+    priv tick: u64 = 0
+    priv dropped_malformed: u64 = 0
+    priv failed_saves: u64 = 0
+    priv failed_sends: u64 = 0
+}
+
+priv fn mm_load_or_create<R: MatchSelectionRule>(config: MatchmakingQueueConfig, move rule: R, state_path: Option<str>)
+    -> MatchmakingQueueService<R> needs { std.sys.Fs } fails { myaku_net.ProviderError } {
+    let .Some(path) = state_path else { return MatchmakingQueueService.new(config, move rule)? }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return MatchmakingQueueService.new(config, move rule)?
+        _ => fail myaku_net.ProviderError.Unavailable { provider: "udp-matchmaking", detail: "cannot read state file $path" }
+    }
+    let service = MatchmakingQueueService.parse_json(text, move rule)?
+    // The configured build wins, so rooms from before an upgrade stop matching.
+    service.state.client_build = config.client_build
+    for queue in config.queues { service.register_queue(queue)? }
+    service
+}
+
+/// Restore the state file if there is one, apply `config` over it, then open the socket.
+pub fn MatchmakingUdpServer.open<R: MatchSelectionRule>(config: MatchmakingQueueConfig, move rule: R,
+    options: MatchmakingUdpOptions) -> MatchmakingUdpServer<R>
+    needs { std.sys.Net, std.sys.Fs } fails { myaku_net.ProviderError } {
+    let service = mm_load_or_create(config, move rule, options.state_path)?
+    let tick = service.state.last_tick
+    let saved = service.encode_json()
+    if options.state_path is .Some(path) { mm_write_state(path, saved)? }
+    let (socket, local_addr) = mm_open_socket(options.bind_addr)?
+    MatchmakingUdpServer {
+        socket, local_addr, saved
+        saved_revision: service.revision
+        service: move service
+        operator_token: options.operator_token.clone()
+        state_path: options.state_path.clone()
+        tick_base: tick, tick
+    }
+}
+
+pub fn MatchmakingUdpServer.close<R: MatchSelectionRule>(move s: MatchmakingUdpServer<R>) needs { std.sys.Net } {
+    let MatchmakingUdpServer { socket, .. } = move s
+    std.sys.Net.close_quiet(move socket)
+}
+
+pub fn MatchmakingUdpServer.local_addr<R: MatchSelectionRule>(s: MatchmakingUdpServer<R>) -> std.sys.SocketAddr {
+    s.local_addr
+}
+pub fn MatchmakingUdpServer.dropped_malformed<R: MatchSelectionRule>(s: MatchmakingUdpServer<R>) -> u64 {
+    s.dropped_malformed
+}
+pub fn MatchmakingUdpServer.failed_saves<R: MatchSelectionRule>(s: MatchmakingUdpServer<R>) -> u64 { s.failed_saves }
+pub fn MatchmakingUdpServer.failed_sends<R: MatchSelectionRule>(s: MatchmakingUdpServer<R>) -> u64 { s.failed_sends }
+
+pub fn MatchmakingUdpServer.wait_readable<R: MatchSelectionRule>(s: MatchmakingUdpServer<R>, timeout_ns: u64) -> bool
+    needs { std.sys.Poll } fails { myaku_net.ProviderError } {
+    mm_wait_readable(s.socket, timeout_ns)?
+}
+
+// `Fs.write` syncs a private temporary file and renames it over the old one.
+priv fn mm_write_state(path: str, text: str) needs { std.sys.Fs } fails { myaku_net.ProviderError } {
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch {
+        e => fail myaku_net.ProviderError.Unavailable {
+            provider: "udp-matchmaking"
+            detail: "cannot write state file $path: ${e.kind}"
+        }
+    }
+}
+
+priv fn MatchmakingUdpServer.check_operator<R: MatchSelectionRule>(s: MatchmakingUdpServer<R>, token: str)
+    fails { myaku_net.ProviderError } {
+    if s.operator_token.is_empty() || !std.crypto.ct_eq(std.bytes.of_str(token), std.bytes.of_str(s.operator_token)) {
+        fail .Unauthorized { detail: "this request needs the operator token" }
+    }
+}
+
+// Someone else's ticket looks the same as one that does not exist.
+priv fn MatchmakingUdpServer.check_owner<R: MatchSelectionRule>(s: MatchmakingUdpServer<R>, ticket_id: u64, owner_key: str)
+    fails { myaku_net.ProviderError } {
+    if s.service.state.entry_index(ticket_id) is .Some(i) {
+        let key = s.service.state.entries[i].owner_key
+        if !key.is_empty() && std.crypto.ct_eq(std.bytes.of_str(owner_key), std.bytes.of_str(key)) { return }
+    }
+    fail .NotFound { detail: "no ticket $ticket_id" }
+}
+
+priv fn MatchmakingUdpServer.enqueue_once<R: MatchSelectionRule>(mut s: MatchmakingUdpServer<R>,
+    ticket: myaku_net.MatchmakingTicket, owner_key: str, request_id: u64) -> u64 fails { myaku_net.ProviderError } {
+    if owner_key.is_empty() || owner_key.len() > MM_MAX_OWNER_KEY_BYTES {
+        fail .Unauthorized { detail: "a ticket needs an owner key of at most $MM_MAX_OWNER_KEY_BYTES bytes" }
+    }
+    // A repeated datagram gets its first answer, even after a cancel or a restart.
+    for entry in s.service.state.entries {
+        if entry.owner_key == owner_key && entry.request_id == request_id { return entry.ticket.ticket_id }
+    }
+    let stamped = myaku_net.MatchmakingTicket { created_at_tick: s.tick, ..ticket.clone() }
+    s.service.enqueue_owned(stamped, owner_key, request_id)?
+}
+
+priv fn MatchmakingUdpServer.answer<R: MatchSelectionRule>(mut s: MatchmakingUdpServer<R>, frame: MmRequestFrame)
+    -> MatchmakingReply fails { myaku_net.ProviderError } {
+    if frame.schema_version != MATCHMAKING_SCHEMA_VERSION {
+        fail .InvalidRequest { detail: "request uses schema ${frame.schema_version}, expected $MATCHMAKING_SCHEMA_VERSION" }
+    }
+    match frame.request {
+        .Health => .Health {
+            service: s.service.provider_name(), schema_version: MATCHMAKING_SCHEMA_VERSION
+            tick: s.tick, persistent: s.state_path.is_some()
+        }
+        .Status => .Status(s.service.status(s.tick))
+        .RegisterQueue(config) => {
+            s.check_operator(frame.operator_token)?
+            s.service.register_queue(config)?
+            .Done
+        }
+        .RegisterServer(room) => {
+            s.check_operator(frame.operator_token)?
+            s.service.register_server_capacity(room)?
+            .Done
+        }
+        .UpdateServer { room_id, occupied_seats } => {
+            s.check_operator(frame.operator_token)?
+            s.service.update_server_occupancy(room_id, occupied_seats)?
+            .Done
+        }
+        .UnregisterServer(room_id) => {
+            s.check_operator(frame.operator_token)?
+            s.service.unregister_server(room_id)?
+            .Done
+        }
+        .Enqueue(ticket) => .TicketAccepted(s.enqueue_once(ticket, frame.owner_key, frame.request_id)?)
+        .RefreshProbes { ticket_id, probes } => {
+            s.check_owner(ticket_id, frame.owner_key)?
+            s.service.refresh_probes(ticket_id, probes, s.tick)?
+            .Done
+        }
+        .Cancel(ticket_id) => {
+            s.check_owner(ticket_id, frame.owner_key)?
+            s.service.cancel(ticket_id)?
+            .Done
+        }
+        .PollMatch(ticket_id) => {
+            s.check_owner(ticket_id, frame.owner_key)?
+            if s.service.poll_match(ticket_id, s.tick)?.is_none() { return .Searching }
+            let .Some(found) = s.service.match_for_ticket(ticket_id) else { return .Searching }
+            .Matched(found)
+        }
+    }
+}
+
+// Returns false after undoing every change since the last save.
+priv fn MatchmakingUdpServer.save<R: MatchSelectionRule>(mut s: MatchmakingUdpServer<R>) -> bool needs { std.sys.Fs } {
+    let .Some(path) = s.state_path else { return true }
+    if s.service.revision == s.saved_revision { return true }
+    s.service.state.last_tick = s.tick
+    let text = s.service.encode_json()
+    if (try mm_write_state(path, text)).is_ok() {
+        s.saved = text
+        s.saved_revision = s.service.revision
+        return true
+    }
+    s.failed_saves += 1
+    // `saved` came from this process, so it always decodes.
+    if (try mm_decode_state(s.saved)) is .Ok(state) { s.service.state = state.clone() }
+    s.saved_revision = s.service.revision
+    false
+}
+
+/// Answer the requests already waiting and return how many there were. `now_tick` counts
+/// from this process's start. Restored state continues from its last saved tick, so time
+/// spent offline does not expire a search.
+pub fn MatchmakingUdpServer.serve_ready<R: MatchSelectionRule>(mut s: MatchmakingUdpServer<R>, now_tick: u64) -> u64
+    needs { std.sys.Net, std.sys.Fs } fails { myaku_net.ProviderError } {
+    s.tick = std.num.max(s.tick, s.tick_base.saturating_add(now_tick))
+    s.service.prune(s.tick)
+    let rx = std.bytes.Bytes.with_capacity(MATCHMAKING_MAX_DATAGRAM_BYTES)
+    let replies: Vec<(std.sys.SocketAddr, MmReplyFrame)> = []
+    let errors: u32 = 0
+    while replies.len() < MM_MAX_DATAGRAMS_PER_SERVE && errors < MM_MAX_RECV_ERRORS {
+        let from_addr = match mm_receive(s.socket, mut rx)? {
+            .Empty => break
+            .Skipped => {
+                errors += 1
+                continue
+            }
+            .Datagram(addr) => addr
+        }
+        let decoded: Option<MmRequestFrame> = match try rx.to_str() {
+            .Ok(text) => (try std.json.decode<MmRequestFrame>(text)).ok()
+            .Err(_) => .None
+        }
+        let .Some(frame) = decoded else {
+            s.dropped_malformed += 1
+            errors += 1
+            continue
+        }
+        let reply = match try s.answer(frame) {
+            .Ok(r) => r
+            .Err(error) => MatchmakingReply.Failed(error)
+        }
+        replies.push((from_addr, MmReplyFrame {
+            schema_version: MATCHMAKING_SCHEMA_VERSION, request_id: frame.request_id, reply
+        }))
+    }
+    let saved = s.save()
+    for (addr, frame) in replies { s.send_reply(addr, frame, saved) }
+    replies.len()
+}
+
+priv fn MatchmakingUdpServer.send_reply<R: MatchSelectionRule>(mut s: MatchmakingUdpServer<R>, addr: std.sys.SocketAddr,
+    frame: MmReplyFrame, saved: bool) needs { std.sys.Net } {
+    let text = std.json.encode(frame)
+    let problem: Option<myaku_net.ProviderError> = if !saved && !(frame.reply is .Failed(_)) {
+        .Some(.Unavailable { provider: s.service.provider_name(), detail: "the state file cannot be written; retry" })
+    } else if text.len() > MATCHMAKING_MAX_DATAGRAM_BYTES {
+        .Some(.InvalidRequest { detail: "the reply exceeds $MATCHMAKING_MAX_DATAGRAM_BYTES bytes" })
+    } else { .None }
+    if problem is .Some(error) {
+        text = std.json.encode(MmReplyFrame {
+            schema_version: frame.schema_version, request_id: frame.request_id, reply: .Failed(error.clone())
+        })
+    }
+    // A lost reply is the same as a lost datagram: the client asks again.
+    if (try std.sys.Net.send_to(s.socket, addr, std.bytes.of_str(text))).is_err() { s.failed_sends += 1 }
+}
+
+// ---------------------------------------------------------------------------
+// Client
+
+priv struct MmClientTicket {
+    local_id: u64
+    ticket: myaku_net.MatchmakingTicket
+    remote_id: Option<u64> = .None
+    canceled: bool = false
+    /// New probes the daemon has not received yet.
+    stale_probes: bool = false
+    found: Option<MatchmakingMatch> = .None
+    failure: Option<myaku_net.ProviderError> = .None
+    busy: bool = false
+    next_request_tick: u64 = 0
+}
+
+priv struct MmPendingRequest {
+    request_id: u64
+    /// `.None` for a request made with `submit`.
+    local_id: Option<u64>
+    request: MatchmakingRequest
+    text: str
+    sent_at_tick: u64
+    attempts: u32 = 1
+}
+
+/// A `MatchmakingProvider` backed by a remote daemon. Provider calls never touch the
+/// network: they queue work and read the last answer. Call `pump` once per frame to
+/// exchange datagrams without blocking.
+///
+/// While the daemon is unreachable `poll_match` fails with `Unavailable` and the client
+/// keeps retrying, so a search survives a daemon restart.
+pub linear struct UdpMatchmakingClient {
+    priv socket: std.os.Fd
+    priv server: std.sys.SocketAddr
+    priv owner_key: str
+    priv operator_token: str
+    priv next_request_id: u64 = 1
+    priv next_local_id: u64 = 1
+    priv tickets: Vec<MmClientTicket> = []
+    priv pending: Vec<MmPendingRequest> = []
+    priv replies: Vec<(u64, MatchmakingReply)> = []
+    priv contacted: Vec<str> = []
+}
+
+/// Opens a socket for one daemon. `operator_token` is only needed to manage queues and
+/// servers.
+pub fn UdpMatchmakingClient.open(server: std.sys.SocketAddr, operator_token: str = "") -> UdpMatchmakingClient
+    needs { std.sys.Net, std.sys.Random } fails { myaku_net.ProviderError } {
+    let secret = try { std.sys.Random.bytes(16)? } catch {
+        _ => fail myaku_net.ProviderError.Unavailable {
+            provider: "udp-matchmaking"
+            detail: "the operating system has no randomness for an owner key"
+        }
+    }
+    let any = if server.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
+    let (socket, _) = mm_open_socket(any)?
+    UdpMatchmakingClient {
+        socket, server
+        owner_key: std.enc.hex_str(secret)
+        operator_token: operator_token.clone()
+    }
+}
+
+pub fn UdpMatchmakingClient.close(move c: UdpMatchmakingClient) needs { std.sys.Net } {
+    let UdpMatchmakingClient { socket, .. } = move c
+    std.sys.Net.close_quiet(move socket)
+}
+
+/// Every endpoint this client has sent a datagram to, as `ip:port`.
+pub fn UdpMatchmakingClient.contacted_endpoints(c: UdpMatchmakingClient) -> Vec<str> { c.contacted.clone() }
+
+/// Requests still waiting for an answer.
+pub fn UdpMatchmakingClient.pending_requests(c: UdpMatchmakingClient) -> u64 { c.pending.len() }
+
+pub fn UdpMatchmakingClient.wait_readable(c: UdpMatchmakingClient, timeout_ns: u64) -> bool
+    needs { std.sys.Poll } fails { myaku_net.ProviderError } {
+    mm_wait_readable(c.socket, timeout_ns)?
+}
+
+priv fn UdpMatchmakingClient.ticket_index(c: UdpMatchmakingClient, local_id: u64) -> Option<u64> {
+    for i in 0..c.tickets.len() {
+        if c.tickets[i].local_id == local_id { return .Some(i) }
+    }
+    .None
+}
+
+// A failed send is retried like a lost datagram.
+priv fn UdpMatchmakingClient.transmit(mut c: UdpMatchmakingClient, text: str) needs { std.sys.Net } {
+    if (try std.sys.Net.send_to(c.socket, c.server, std.bytes.of_str(text))).is_err() { return }
+    let endpoint = c.server.text()
+    if !c.contacted.contains(endpoint) { c.contacted.push(endpoint) }
+}
+
+priv fn UdpMatchmakingClient.post(mut c: UdpMatchmakingClient, request: MatchmakingRequest, local_id: Option<u64>,
+    now_tick: u64) -> u64 needs { std.sys.Net } fails { myaku_net.ProviderError } {
+    let request_id = c.next_request_id
+    let text = std.json.encode(MmRequestFrame {
+        schema_version: MATCHMAKING_SCHEMA_VERSION
+        request_id
+        owner_key: if local_id.is_some() { c.owner_key.clone() } else { "" }
+        operator_token: if local_id.is_some() { "" } else { c.operator_token.clone() }
+        request: request.clone()
+    })
+    if text.len() > MATCHMAKING_MAX_DATAGRAM_BYTES {
+        fail .InvalidRequest { detail: "the request exceeds $MATCHMAKING_MAX_DATAGRAM_BYTES bytes" }
+    }
+    c.next_request_id += 1
+    c.transmit(text)
+    c.pending.push(MmPendingRequest { request_id, local_id, request: request.clone(), text, sent_at_tick: now_tick })
+    request_id
+}
+
+/// Send a health, status or operator request. Collect the answer with `take_reply`. Tickets
+/// go through the provider calls instead.
+pub fn UdpMatchmakingClient.submit(mut c: UdpMatchmakingClient, request: MatchmakingRequest, now_tick: u64) -> u64
+    needs { std.sys.Net } fails { myaku_net.ProviderError } {
+    if request is .Enqueue(_) | .Cancel(_) | .PollMatch(_) | .RefreshProbes { .. } {
+        fail .InvalidRequest { detail: "use the matchmaking provider calls for tickets" }
+    }
+    c.post(request, .None, now_tick)?
+}
+
+/// The answer to a submitted request, once. `Failed` with `Unavailable` after
+/// five unanswered attempts.
+pub fn UdpMatchmakingClient.take_reply(mut c: UdpMatchmakingClient, request_id: u64) -> Option<MatchmakingReply> {
+    for i in 0..c.replies.len() {
+        if c.replies[i].0 != request_id { continue }
+        let .Some(answer) = c.replies.try_remove(i) else { return .None }
+        return .Some(answer.1.clone())
+    }
+    .None
+}
+
+/// Send new measurements for a search with the next `pump`.
+pub fn UdpMatchmakingClient.refresh_probes(mut c: UdpMatchmakingClient, ticket_id: u64,
+    probes: [myaku_net.PlayerRouteProbe]) fails { myaku_net.ProviderError } {
+    let i = c.searching_index(ticket_id)?
+    mm_check_probes(c.tickets[i].ticket.party_members, probes)?
+    c.tickets[i].ticket.probes = probes.to_vec()
+    c.tickets[i].stale_probes = true
+}
+
+/// The ticket's match with seats and teams, once the daemon has reported one.
+pub fn UdpMatchmakingClient.match_for_ticket(c: UdpMatchmakingClient, ticket_id: u64) -> Option<MatchmakingMatch> {
+    let .Some(i) = c.ticket_index(ticket_id) else { return .None }
+    c.tickets[i].found.clone()
+}
+
+priv fn UdpMatchmakingClient.searching_index(c: UdpMatchmakingClient, ticket_id: u64) -> u64
+    fails { myaku_net.ProviderError } {
+    let .Some(i) = c.ticket_index(ticket_id) else { fail .NotFound { detail: "no ticket $ticket_id" } }
+    if c.tickets[i].canceled { fail .NotFound { detail: "ticket $ticket_id was canceled" } }
+    if c.tickets[i].found.is_some() { fail .InvalidRequest { detail: "ticket $ticket_id is already matched" } }
+    i
+}
+
+impl myaku_net.MatchmakingProvider for UdpMatchmakingClient {
+    fn provider_name(_p: UdpMatchmakingClient) -> str { "udp-matchmaking" }
+
+    /// Returns this client's own ticket ID. The daemon checks the ticket during `pump`, and
+    /// `poll_match` reports a refusal.
+    fn enqueue(mut p: UdpMatchmakingClient, ticket: myaku_net.MatchmakingTicket) -> u64
+        fails { myaku_net.ProviderError } {
+        if ticket.party_members.is_empty() { fail .InvalidRequest { detail: "a ticket needs at least one party member" } }
+        let local_id = p.next_local_id
+        p.next_local_id += 1
+        p.tickets.push(MmClientTicket { local_id, ticket: ticket.clone() })
+        local_id
+    }
+
+    /// Takes effect here at once. Keep calling `pump` so the daemon hears about it.
+    fn cancel(mut p: UdpMatchmakingClient, ticket_id: u64) fails { myaku_net.ProviderError } {
+        let i = p.searching_index(ticket_id)?
+        p.tickets[i].canceled = true
+        p.tickets[i].next_request_tick = 0
+    }
+
+    fn poll_match(mut p: UdpMatchmakingClient, ticket_id: u64, _now_tick: u64) -> Option<myaku_net.RoomDescriptor>
+        fails { myaku_net.ProviderError } {
+        let .Some(i) = p.ticket_index(ticket_id) else { fail .NotFound { detail: "no ticket $ticket_id" } }
+        if p.tickets[i].canceled { fail .NotFound { detail: "ticket $ticket_id was canceled" } }
+        if p.tickets[i].failure is .Some(error) { fail error.clone() }
+        if p.tickets[i].found is .Some(m) { .Some(m.room.clone()) } else { .None }
+    }
+}
+
+priv fn mm_is_retryable(failure: Option<myaku_net.ProviderError>) -> bool {
+    match failure {
+        .Some(error) => error is .Unavailable { .. }
+        .None => true
+    }
+}
+
+priv fn UdpMatchmakingClient.apply(mut c: UdpMatchmakingClient, done: MmPendingRequest, reply: MatchmakingReply,
+    now_tick: u64) {
+    let .Some(local_id) = done.local_id else {
+        c.replies.push((done.request_id, reply.clone()))
+        return
+    }
+    let .Some(i) = c.ticket_index(local_id) else { return }
+    c.tickets[i].busy = false
+    c.tickets[i].next_request_tick = now_tick.saturating_add(MM_POLL_INTERVAL_TICKS)
+    c.tickets[i].failure = .None
+    if reply is .Failed(error) {
+        let retry = error is .Unavailable { .. }
+        if done.request is .Cancel(_) && !retry {
+            // Already gone, or matched first. Either way the daemon is done with it.
+            let _ = c.tickets.try_remove(i)
+            return
+        }
+        if done.request is .RefreshProbes { .. } {
+            // The opponent's poll may have matched this ticket first. The next poll finds out.
+            if !retry { return }
+            c.tickets[i].stale_probes = true
+        }
+        c.tickets[i].failure = .Some(error.clone())
+        return
+    }
+    match reply {
+        .TicketAccepted(ticket_id) => c.tickets[i].remote_id = .Some(ticket_id)
+        .Matched(found) => c.tickets[i].found = .Some(found.clone())
+        _ => {
+            if done.request is .Cancel(_) { let _ = c.tickets.try_remove(i) }
+        }
+    }
+}
+
+priv fn UdpMatchmakingClient.receive_ready(mut c: UdpMatchmakingClient, now_tick: u64)
+    needs { std.sys.Net } fails { myaku_net.ProviderError } {
+    let rx = std.bytes.Bytes.with_capacity(MATCHMAKING_MAX_DATAGRAM_BYTES)
+    for _ in 0..MM_MAX_DATAGRAMS_PER_SERVE {
+        let from_addr = match mm_receive(c.socket, mut rx)? {
+            .Empty => return
+            .Skipped => continue
+            .Datagram(addr) => addr
+        }
+        if from_addr.text() != c.server.text() { continue }
+        let .Ok(text) = (try rx.to_str()) else { continue }
+        let .Ok(frame) = (try std.json.decode<MmReplyFrame>(text)) else { continue }
+        for i in 0..c.pending.len() {
+            if c.pending[i].request_id != frame.request_id { continue }
+            if c.pending.try_remove(i) is .Some(done) { c.apply(done, frame.reply, now_tick) }
+            break
+        }
+    }
+}
+
+priv fn UdpMatchmakingClient.resend_overdue(mut c: UdpMatchmakingClient, now_tick: u64) needs { std.sys.Net } {
+    let unreachable_error = myaku_net.ProviderError.Unavailable {
+        provider: "udp-matchmaking"
+        detail: "${c.server.text()} does not answer"
+    }
+    let i: u64 = 0
+    while i < c.pending.len() {
+        if now_tick.saturating_sub(c.pending[i].sent_at_tick) < MM_RETRY_TICKS {
+            i += 1
+            continue
+        }
+        if c.pending[i].attempts >= MM_MAX_ATTEMPTS {
+            if c.pending[i].local_id is .Some(local_id) {
+                if c.ticket_index(local_id) is .Some(t) { c.tickets[t].failure = .Some(unreachable_error.clone()) }
+            } else {
+                c.replies.push((c.pending[i].request_id, .Failed(unreachable_error.clone())))
+                let _ = c.pending.try_remove(i)
+                continue
+            }
+        } else {
+            c.pending[i].attempts += 1
+        }
+        c.pending[i].sent_at_tick = now_tick
+        let text = c.pending[i].text.clone()
+        c.transmit(text)
+        i += 1
+    }
+}
+
+priv fn MmClientTicket.next_request(t: MmClientTicket, now_tick: u64) -> Option<MatchmakingRequest> {
+    if t.busy || now_tick < t.next_request_tick { return .None }
+    let .Some(ticket_id) = t.remote_id else {
+        return if mm_is_retryable(t.failure) { .Some(.Enqueue(t.ticket.clone())) } else { .None }
+    }
+    if t.canceled { return .Some(.Cancel(ticket_id)) }
+    if t.found.is_some() || !mm_is_retryable(t.failure) { return .None }
+    if t.stale_probes { return .Some(.RefreshProbes { ticket_id, probes: t.ticket.probes.clone() }) }
+    .Some(.PollMatch(ticket_id))
+}
+
+/// Read answers, resend unanswered requests and send whatever each ticket needs next. Never
+/// blocks. Each ticket has one request in flight, so its requests cannot overtake each other.
+pub fn UdpMatchmakingClient.pump(mut c: UdpMatchmakingClient, now_tick: u64)
+    needs { std.sys.Net } fails { myaku_net.ProviderError } {
+    c.receive_ready(now_tick)?
+    c.resend_overdue(now_tick)
+    // Canceled before the daemon ever accepted it: nothing to undo.
+    c.tickets.retain { t => !(t.canceled && t.remote_id.is_none() && !t.busy) }
+    for i in 0..c.tickets.len() {
+        let .Some(request) = c.tickets[i].next_request(now_tick) else { continue }
+        let local_id = c.tickets[i].local_id
+        match try c.post(request, .Some(local_id), now_tick) {
+            .Ok(_) => {
+                c.tickets[i].busy = true
+                if request is .RefreshProbes { .. } { c.tickets[i].stale_probes = false }
+            }
+            .Err(error) => c.tickets[i].failure = .Some(error)
+        }
+    }
+}
