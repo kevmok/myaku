@@ -16,6 +16,7 @@
 | `v0.3.12` | **Cinematic Lighting & Fire:** Opt-in projected light shafts & scattering, roughness/wetness-masked reflections on opaque wet surfaces, and deterministic traveling ignition cues from *The Cathedral*, verified alongside water rendering and five film regression scenes (*Into the Wild*, *After Midnight*, *Redline*, *The Forgotten Kingdom*, *Beyond the Atmosphere*). |
 | `v0.4.0` | **[Multiplayer for creator games](#multiplayer-for-creator-games).** One game build supports offline play, player hosting and dedicated servers with Consensus and rollback. Prove the full flow with two- and four-player ping pong (`Net 09–13`). |
 | `v0.4.1` | **[Multiplayer creator tools](#multiplayer-creator-tools).** Build a playable match from a starter, diagnose rollback problems before joining and inspect a disputed point tick by tick (`Net 14–16`). |
+| `v0.4.2` | **[Self-hosted multiplayer services](#self-hosted-multiplayer-services).** Run the complete multiplayer stack on one VPS or deploy and replace individual services independently (`Net 17–20`). |
 
 ## Shipped in `v0.3.3`
 
@@ -327,17 +328,21 @@ The Sleeping Island v2 lake work in local ignored `.myaku/sleeping-island-v2/lak
 
 **Start with [Net 09 in the multiplayer design doc](multiplayer-consensus-plan.md#net-09--offline-singles).** Read the [decisions and scope](multiplayer-consensus-plan.md#decisions-and-scope), [engine architecture](architecture.md#multiplayer-reference--purrnet-cheetah) and [Cheetah references](multiplayer-consensus-plan.md#what-to-borrow-from-cheetah) first. Net 01–08 provide the [current sandbox and host/join protocol](multiplayer.md#what-runs). The v0.4.0 proof must run the creator's compiled Blood game online.
 
-The [Cheetah walkthrough](https://www.youtube.com/watch?v=K68FaBjMdlc&t=192s), [Consensus guide](https://purrnet.dev/docs/cheetah/multiplayer/consensus) and [source](https://github.com/PurrNet/Cheetah) explain the reference design. Myaku implements its own protocol in Blood. One dedicated process can finalize inputs and optionally referee the match. Both configurations must work before we choose the default.
+The [Cheetah walkthrough](https://www.youtube.com/watch?v=K68FaBjMdlc&t=192s), [Consensus guide](https://purrnet.dev/docs/cheetah/multiplayer/consensus) and [source](https://github.com/PurrNet/Cheetah) explain the reference design. Myaku implements its own protocol in Blood. One dedicated process can finalize inputs and optionally referee the match. Prefer **Authoritative Consensus** (coordinator plus live referee) for eligible games. Measure both configurations in Net 12 and keep the room operator's choice explicit.
 
 | Step | Outcome and evidence |
 | --- | --- |
-| [**Net 09**](multiplayer-consensus-plan.md#net-09--offline-singles) | **Playable singles.** Step one creator match with independent inputs for each paddle. Verify that the same seed and input history reproduce every tick and event after checkpoint restore. |
-| [**Net 10**](multiplayer-consensus-plan.md#net-10--consensus-and-rollback) | **Consensus and rollback.** A neutral coordinator closes each tick once. Correct local and remote predictions. Use MemoryNet and Tear to distinguish a late swing from a lost confirmation, with no duplicate point cues. |
-| [**Net 11**](multiplayer-consensus-plan.md#net-11--doubles) | **Doubles.** Run four independent seats, enforce serve and return order, and test reconnects. A neutral room keeps its authority when the creator leaves. |
-| [**Net 12**](multiplayer-consensus-plan.md#net-12--hosting-and-fairness) | **Self-hosting and dedicated play.** Run the coordinator on a dedicated server with an optional live referee using the same simulation. Compare player hosting and both server policies on uneven links. Measure reversed hits, latency per seat, replay cost and server cost per room. |
-| [**Net 13**](multiplayer-consensus-plan.md#net-13--one-installed-client) | **One installed client.** Practice, host and join both kinds of server without restarting. Verify cross-platform replay for supported builds and show that no inputs or effects leak between matches. |
+| [**Net 09**](multiplayer-consensus-plan.md#net-09--offline-singles) | **Playable singles and [automatic state management](multiplayer-consensus-plan.md#automatic-state-management).** Give each paddle an independent input. Swap a controller for a recording without editing gameplay. Derive checkpoints, restore and hashes from declared match state. Verify every tick and event after restoring a spinning ball. |
+| [**Net 10**](multiplayer-consensus-plan.md#net-10--consensus-and-rollback) | **Consensus and rollback.** Predict locally, adapt input lead per seat within bounds and close each tick once at a shared deadline. Use MemoryNet and Tear to distinguish a late swing from a lost confirmation, with no duplicate point cues. |
+| [**Net 11**](multiplayer-consensus-plan.md#net-11--doubles) | **Doubles and [developer-controlled recovery](multiplayer-consensus-plan.md#recovery-and-host-migration).** Enforce serve and return order across four seats. Test pausing, continued play, bot takeover, reconnects, replacement and forfeit. A neutral room keeps its authority when the creator leaves. |
+| [**Net 12**](multiplayer-consensus-plan.md#net-12--hosting-and-fairness) | **Self-hosting, fairness and host migration.** Compare player hosting and dedicated Consensus with the referee on and off. Measure disputed returns and costs on uneven links. Expose connection measurements to custom matchmakers and enforce the room's [latency policy](multiplayer-consensus-plan.md#latency-and-matchmaking). After Net 11, prove planned handoff and recovery from sudden host loss. |
+| [**Net 13**](multiplayer-consensus-plan.md#net-13--one-installed-client) | **One installed client.** Practice, host and join both kinds of server without restarting. Show reconnects, host transfer and the configured fallback in game. Verify cross-platform replay for supported builds and show that no inputs or effects leak between matches. |
 
-The first proof uses a shared public match. Keep hidden state, selective prediction and server sharding as separate follow-ups driven by game requirements. Public matchmaking and managed hosting are outside this milestone.
+The game sets [separate policies for seat loss and host loss](multiplayer-consensus-plan.md#recovery-and-host-migration), including grace periods, eligible successors and what happens if migration fails. Myaku handles catch-up and transfer. Resume only with one host and the complete confirmed history.
+
+**[Match verification and anti-cheat](multiplayer-consensus-plan.md#match-verification-and-anti-cheat).** Developers choose Casual, Consensus, Verified, Competitive or Custom per playlist. Net 12 tests all five against one rally, exports a match record and compares independent headless replay with a live referee. Net 13 must reject incompatible rooms before play and preserve the chosen checks through host migration.
+
+Games can pair players and select servers using their own rules. Private matches warn about poor links and let friends play. Ranked rooms can enforce stricter limits. Define the [replaceable service interfaces](multiplayer-consensus-plan.md#self-hosted-multiplayer-services) in Net 12–13. Keep direct joins available without a directory or queue. The first proof uses a shared public match. Keep hidden state, selective prediction and server sharding as separate follow-ups driven by game requirements.
 
 ## `v0.4.1` — Planned follow-up
 
@@ -347,11 +352,24 @@ Use the [v0.4.0 match and replay format](#multiplayer-for-creator-games) to take
 
 | Step | Outcome and evidence |
 | --- | --- |
-| [**Net 14**](multiplayer-consensus-plan.md#net-14--creator-workflow) | **Creator workflow.** From an installed SDK, scaffold a two-seat game, edit one gameplay rule and play it locally and online. The creator writes no packet, replication or rollback code. |
-| [**Net 15**](multiplayer-consensus-plan.md#net-15--determinism-diagnostics) | **Determinism diagnostics.** Identify incompatible simulation code before joining. Report source locations and fixes where available. Show which replay and checkpoint checks passed, failed or remain unverified. |
-| [**Net 16**](multiplayer-consensus-plan.md#net-16--multiplayer-debugging) | **Multiplayer debugging.** Rewind a disputed return, compare predicted and finalized inputs, locate the first divergent field and profile rollback cost per seat. Reproduce the finding from a saved trace in the lab and CLI. |
+| [**Net 14**](multiplayer-consensus-plan.md#net-14--creator-workflow) | **[Automatic multiplayer with optional controls](multiplayer-consensus-plan.md#automatic-multiplayer-with-optional-controls).** From an installed SDK, scaffold a two-seat game. Add ball spin and play locally and online without writing serialization, replication or rollback code. Override prediction and verify the same final score and events for the same confirmed inputs. |
+| [**Net 15**](multiplayer-consensus-plan.md#net-15--determinism-diagnostics) | **Determinism diagnostics and recommendations.** A native offline analyzer combines creator requirements, replay checks, measured costs and network fault tests. Recommend a session model and a verification profile per playlist. Explain alternatives, blockers and fixes through CLI, JSON and MCP. Preserve explicit choices and never switch silently. |
+| [**Net 16**](multiplayer-consensus-plan.md#net-16--multiplayer-debugging) | **Multiplayer debugging.** Rewind a disputed return, compare predicted and finalized inputs, locate the first divergent field and profile rollback cost per seat. Reproduce findings from a saved trace in the lab and CLI. Inspect exported match records and verification reports without a lab trace. |
 
 **Release check.** Follow the [creator walkthrough](multiplayer-consensus-plan.md#v041-creator-walkthrough) outside the engine checkout. Keep existing projects playable and debug capture out of the shipping player.
+
+## `v0.4.2` — Planned follow-up
+
+### Self-hosted multiplayer services
+
+**Full self-hosting is required.** Net 17–20 builds on the [v0.4.0 session interfaces](#multiplayer-for-creator-games) and [v0.4.1 creator tools](#multiplayer-creator-tools). Ship first-party implementations that work together on a single VPS without a Myaku account, platform login or managed backend. Developers can deploy each service separately or substitute a platform or custom provider without changing gameplay.
+
+| Step | Outcome and evidence |
+| --- | --- |
+| [**Net 17**](multiplayer-consensus-plan.md#net-17--guest-identity-discovery-and-rooms) | **Identity, discovery, lobbies and invites.** Browse servers as a guest, join a private room by code and replace the invitation provider independently. |
+| [**Net 18**](multiplayer-consensus-plan.md#net-18--matchmaking) | **Matchmaking.** Ship configurable queues and party matching. Allow game-defined selection rules or a completely custom matchmaker. |
+| [**Net 19**](multiplayer-consensus-plan.md#net-19--standalone-relay) | **Standalone relay.** Forward packets for player hosts and dedicated servers without requiring the other services. Keep authority and routing independent. |
+| [**Net 20**](multiplayer-consensus-plan.md#net-20--complete-self-hosted-deployment) | **Deployment proof.** Run the full flow on one VPS with external providers unavailable, including reconnects, host migration, live refereeing and independent headless verification. Recover pending results after a verifier restart. Move one service to a second machine without editing gameplay. |
 
 ## Demand-driven engine scaling (`v0.4.0+`)
 

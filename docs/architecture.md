@@ -248,6 +248,8 @@ The [v0.4.0 roadmap](roadmap.md#multiplayer-for-creator-games) targets one runni
 
 The [v0.4.1 creator tools](roadmap.md#multiplayer-creator-tools) use the same session and replay data for project setup, determinism checks and tick-by-tick debugging. Compare finalized states at the same tick before reporting a desync. A prediction that converges after replay is an expected correction.
 
+The [v0.4.2 multiplayer services](roadmap.md#self-hosted-multiplayer-services) let developers run identity, discovery, lobbies, invitations, matchmaking and relay on one VPS or deploy each separately. Keep provider choices outside the simulation so replacing a service preserves gameplay and replay behavior.
+
 ### Day-One Invariants (Preventing a Later Rewrite)
 1. **Seat-indexed inputs:** `InputFrame { tick, seat, sequence, actions, movement, aim }`—gameplay never polls SDL directly.
 2. **Local handles ≠ network identity:** Separate `Entity { slot, gen }` from session-scoped `NetId` and explicit authority policy.

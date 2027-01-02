@@ -1,28 +1,50 @@
-# Multiplayer for creator games — v0.4.0 and v0.4.1
+# Multiplayer for creator games
 
-**[v0.4.0](roadmap.md#multiplayer-for-creator-games) · Net 09–13** delivers the playable match. **[v0.4.1](roadmap.md#multiplayer-creator-tools) · Net 14–16** makes it easier to author, verify and debug. Start with [offline singles](#net-09--offline-singles). Read [AGENTS.md](../AGENTS.md) and [the architecture](architecture.md#multiplayer-reference--purrnet-cheetah).
+**[v0.4.0](roadmap.md#multiplayer-for-creator-games) · Net 09–13** delivers the playable match. **[v0.4.1](roadmap.md#multiplayer-creator-tools) · Net 14–16** makes it easier to author, verify and debug. **[v0.4.2](roadmap.md#self-hosted-multiplayer-services) · Net 17–20** delivers the independently deployable services. Start with [offline singles](#net-09--offline-singles). Read [AGENTS.md](../AGENTS.md) and [the architecture](architecture.md#multiplayer-reference--purrnet-cheetah).
 
 **Reuse Net 01–08 from [v0.3.6](releases/v0.3.6.md).** Net 01–03 cover the in-memory session, snapshots, Tear, lobby and reconnects. Net 04–06 cover development UDP and the optional GameNetworkingSockets binding. Net 07–08 prove two-process recovery and [installed host/join](multiplayer.md#what-runs) with external project inputs. Keep those tests passing. The sandbox runs engine code, so its `MATCH` result cannot prove the creator's simulation ran.
 
 ## Decisions and scope
 
-| Decided for v0.4.0 | Consequence for implementation |
+| Architecture decision | Consequence for implementation |
 |---|---|
-| One running game, one set of rules | Use the same compiled creator simulation for practice, private hosting, Consensus, dedicated refereeing and replay. Change sessions in the menu. No live authority migration. |
+| One running game, one set of rules | Use the same compiled creator simulation for practice, private hosting, Consensus, dedicated refereeing and replay. Change session models in the menu. A private room can transfer the host role during a match. |
+| [Developer-controlled recovery and host migration](#recovery-and-host-migration) | The game chooses what happens to a disconnected seat and who can take over hosting. Myaku handles reconnection, catch-up and safe transfer of the match. |
+| [Automatic multiplayer with optional controls](#automatic-multiplayer-with-optional-controls) | Creators write deterministic rules and supply inputs by seat. Myaku handles synchronization and rollback. Keep advanced settings outside the gameplay step. |
+| [Automatic state management](#automatic-state-management) | Creators declare the authoritative state once. Myaku derives checkpoints, restoration, tick hashes and field diagnostics for supported types. Allow custom codecs for specialized storage. |
 | Native Blood netcode | Study Cheetah as a primary reference. Keep Myaku's pure step, typed events, checkpoint format and observability. No Cheetah runtime, compiler, protocol or hosted account required. |
 | Independent transport and authority | Keep packet delivery behind `NetTransport`. The session owns the clock, input deadlines, seat membership and recovery. Players choose a room. The room supplies its policy. |
+| Developer-controlled matchmaking | Myaku measures connection quality and enforces the room's [latency policy](#latency-and-matchmaking). The game or its backend chooses opponents, teams and server. |
+| [Match verification per playlist](#match-verification-and-anti-cheat) | Developers choose Casual, Consensus, Verified, Competitive or Custom for each playlist. The game decides which evidence it requires before accepting a result. |
+| [Self-hosting for every service](#self-hosted-multiplayer-services) | Define independent provider interfaces as the room and join flows take shape. Every required role must have a first-party, self-hostable implementation. Keep third-party accounts and hosted services optional. |
 | Self-hostable server | Run a neutral coordinator alone or with a live referee in the same process. Both consume one immutable input history. Player hosting remains available for private matches. |
 | A real creator game proves the engine | Use 3D ping-pong singles and doubles. Keep paddles, alternating hitters and scoring in the example. Keep engine contracts reusable across 2D and 3D games. Preserve the existing snapshot path and single-seat projects. |
 
-**Open for measurement.** Compare the two server configurations before choosing a default. Measure the effects of input lead, prediction depth and history storage on latency, corrections, CPU and memory. The initial timing and missed-input policies below are testable starting points. Record changes against the same rally and network schedule.
+**Preferred default.** Recommend Authoritative Consensus for eligible games. One self-hosted process closes inputs and runs the live referee. Keep coordinator-only rooms and player hosting available. [Net 15](#net-15--determinism-diagnostics) explains when another supported model fits better. A recommendation never changes an existing project's settings or a running room.
 
-**Outside this milestone.** Public matchmaking, managed regional infrastructure, spectators, sharding, hidden-state replication and partial prediction can follow game demand. A local list, direct joins and a private invite are sufficient to prove the session flow. The example menu below illustrates the player experience.
+**Open for measurement.** Measure the effects of input lead, prediction depth and history storage on latency, corrections, CPU and memory. The initial timing and missed-input policies below are testable starting points. Record changes against the same rally and network schedule.
+
+**Scope.** A local list, direct joins and a private invite are sufficient for the first session proof. The complete self-hosted service set is planned for v0.4.2. Myaku-operated hosting, managed regional infrastructure, spectators, sharding, hidden-state replication and partial prediction can follow game demand.
 
 ## Requirement — one game, zero gameplay changes between sessions
 
-For a compatible deterministic game, **switching between offline play, player hosting, Consensus and a dedicated referee must require zero gameplay code changes**. Ship one client build. Players can leave a match and join a differently hosted one without restarting, rebuilding or changing launch flags. Choose the policy when creating the room and keep it fixed through the match. Moving a live rally between authorities is outside this requirement.
+For a compatible deterministic game, **switching between offline play, player hosting, Consensus and a dedicated referee must require zero gameplay code changes**. Ship one client build. Players can leave a match and join a differently hosted one without restarting, rebuilding or changing launch flags. Choose the room's authority model and recovery rules before play. Host migration changes who runs a player-hosted room while preserving those rules and the match history.
 
 The creator writes one Blood simulation for movement, spin, contact, scoring and events. The session supplies ordered seat inputs and handles prediction, corrections and confirmation. Keep hosting checks out of gameplay. A headless server can package that same simulation separately. Games that require secret state can omit full-world Consensus. Reject incompatible sessions before play and explain why.
+
+### Automatic multiplayer with optional controls
+
+**Default workflow.** Start with a local game that takes one input per seat. To play online, connect those seats to a session. For a deterministic match with public, restorable state, Myaku encodes and exchanges inputs, predicts pending ticks, schedules checkpoints, rolls back and deduplicates confirmed effects. The creator can add spin to a ball without registering a networked object, marking fields for replication or sending a remote call.
+
+**Optional controls.** Expose typed settings for room authority, input prediction and performance limits. Keep replication and per-player visibility controls on session models that support them. Full-world Consensus still requires public state. Validate shared rules and encoding choices before play. A local prediction override can change what a player sees while waiting, but it cannot change a finalized input or the rule for a missing submission.
+
+### Automatic state management
+
+**The creator defines what affects the next tick.** Declare one typed Blood state for the match, including nested gameplay data, random generator state, timers and any solver history that affects future contacts. Follow the [state categories](architecture.md#three-explicit-state-categories). Keep camera shake, HUD animations and audio handles local. Reconcile sounds and effects through event occurrence IDs.
+
+**Myaku derives what it needs from that declaration.** Use the same stable field order and identities for exact checkpoint capture and restore, authoritative hashes and field comparisons. Every supported field participates automatically, including new fields. Report an unsupported type at build time with its field path and a remedy. A creator can supply a custom codec for that type or optimize storage for a supported type. Require the same fresh-instance restore and replay checks for both paths.
+
+**Keep synchronization specific to the session.** Consensus peers reproduce the state from finalized inputs. Adding a field does not send it over the network every tick. Keep [exact checkpoints, network snapshots and presentation snapshots](architecture.md#day-one-invariants-preventing-a-later-rewrite) separate. Record the state schema version with checkpoints and replays. Reject incompatible data before mutating a running match.
 
 ## What the player chooses
 
@@ -35,7 +57,43 @@ The game decides which actions to offer. A ping-pong menu could be this small.
 | **Join a server** | Browse or enter an address for a community or dedicated server. Show region, ping and who runs it. |
 | **Practice** | Start locally with a bot or another player. |
 
-An invite or server listing identifies the room. Joining clients automatically adopt its supported policy. They never need to choose a transport, understand Consensus or agree on a protocol in chat. If a player hosts, warn friends that the room may end when that player leaves.
+An invite or server listing identifies the room. Joining clients automatically adopt its supported policy. They never need to choose a transport, understand Consensus or agree on a protocol in chat. Tell players whether the match can survive the host leaving. During recovery, show who is reconnecting, whether play continues, any remaining time and the outcome.
+
+## Recovery and host migration
+
+**Treat the player seat and the host role independently.** In doubles, a bot could cover the departing host's paddle while a teammate takes over the room. On a dedicated server, the player who created the room can leave without triggering any transfer.
+
+Expose typed presets and a game-defined policy for each scenario. Agree on the policy before play. Myaku detects connection changes, reserves seats, restores a checkpoint and catches players up. The game chooses the response, timing and fallback for each event.
+
+| Event | What the developer can choose |
+|---|---|
+| A player drops or leaves deliberately | Set separate rules for each case. Pause, continue with defined inputs, use a game-supplied bot, open the seat to a replacement or end the match. Choose whether to reserve the seat and for how long. |
+| The player reconnects | Return control immediately after catch-up or at a safe point such as the next serve. Define what happens if a replacement already owns the seat. |
+| The grace period expires | Forfeit, keep the bot, admit a replacement, continue short-handed or end without a result. |
+| The player host leaves or becomes unreachable | Configure planned handoff and unexpected loss separately. Allow automatic migration, wait for the host or end the match. Choose eligible successors, how to rank them, a timeout and the fallback if transfer fails. |
+| A dedicated coordinator or referee disappears | Choose how long to wait for the service to recover and how to end an unrecoverable match. Preserve the room's trust requirements. A player cannot silently become the server. |
+
+**Seat recovery.** Use a room clock for grace periods even when gameplay pauses. Resume a returning player from an exact checkpoint plus the missing finalized inputs and membership decisions. Verify the caught-up state before accepting control. Change the seat's controller at a tick boundary and reject old connections. Record bot inputs, replacements and policy outcomes so replay never has to rerun a timer, a bot or a matchmaking request. Only one controller can submit for a seat at a time.
+
+**Host migration.** For a planned handoff, the outgoing host closes its last tick and relinquishes authority. For a sudden loss, stop confirming new ticks until the room can establish one successor with the complete finalized history. Restore a verified checkpoint, replay through the last confirmed tick and resume at the next tick under a new host epoch. Preserve the room, seat reservations, grace deadlines, score and confirmed cue IDs. Reject decisions from the old epoch, including when the former host reconnects.
+
+**A timeout alone cannot establish who owns the room.** A migration-enabled room must have a way to prevent two disconnected groups from confirming competing results and to recover every confirmed tick. For example, a self-hosted service could record the active host and finalized decisions. Direct two-player rooms can hand off deliberately. If the link drops and neither player can establish exclusive authority, use the agreed wait or end policy. Explain unsupported configurations before play.
+
+## Latency and matchmaking
+
+**Before a match, the game chooses who plays where.** Give creators a typed way to probe candidate hosts or regions and read per-player round-trip time (RTT), jitter, packet loss, sample count and age. Mark stale or missing data as unknown. The game can pass those measurements to its own backend and combine them with skill, party size, region or time in queue. Keep matching and live network measurements outside the pure simulation step.
+
+For example, two friends measure 20 and 100 ms RTT to one server and 55 and 60 ms to another. A game minimizing the worst connection picks the second server. A ranked queue could also limit the gap between players, widen its skill range as the wait grows or keep searching. The game chooses that tradeoff.
+
+**At join, the host or coordinator checks the actual route.** Use fresh measurements for admission, including for direct joins and invites. Return an actionable reason when a limit is exceeded. Let developers configure the measurement window and thresholds per playlist. Tune the defaults with Net 12 data.
+
+| Preset | Before the first serve | During play |
+|---|---|---|
+| Casual / private | Warn about poor or uncertain quality and let friends continue if the connection works. | Allow more scheduling slack within the room's limits. |
+| Competitive | Apply the game's configured latency, jitter, loss and player-to-player RTT spread limits. Warn or decline as configured. | Bound lead adjustments more tightly and report sustained degradation. |
+| Strict | Require fresh measurements within all configured limits. Retry incomplete probes or refuse the match with a reason. | Keep the agreed timing bounds. Never silently downgrade a ranked match. |
+
+**During play, Myaku owns timing.** Predict local actions immediately. Use one shared input buffer and one deadline per tick. Adjust how far ahead each client submits inputs within the agreed bounds. A slow link never extends a closed tick. Monitor quality continuously and handle an actual disconnect through the room's reconnect policy. Record timing changes for diagnostics. Replay uses the finalized decisions without rerunning probes or matchmaking.
 
 ## What players would experience
 
@@ -54,6 +112,22 @@ In the proposed Myaku design, **Consensus decides which inputs count. A referee 
 The operator can enable the referee per room without a second server or a second connection. A community server can run either policy. Ranked play should use an operator the game trusts. Running either policy beside one participant can reintroduce a network advantage.
 
 **One way to compare them cheaply.** Have the coordinator write the finalized inputs. Feed that record to a headless copy of the game after the match, then try feeding it live. Measure the extra work per room. In the live referee variant, the server publishes the official score and a state hash at each point. A mismatch stops the prototype for inspection. A production server would also need a way to repair the client's state.
+
+## Match verification and anti-cheat
+
+Choose a game-wide default and allow each playlist to override it. A ping-pong game could use Casual with friends, Verified for a ladder and Competitive for live tournaments, all with the same simulation. Keep verification separate from connection quality and hosting. A room using Consensus to finalize inputs can still require a live referee or an independent replay.
+
+| Profile | Required checks | What the game can report |
+|---|---|---|
+| Casual | Validate seat, tick, input format and allowed values. Apply basic consistency checks. | The room accepted the result under its local rules. |
+| Consensus | Compare participant state hashes for the same finalized ticks and history. Report missing comparisons and disagreements. | Which participants agreed, and through which tick. |
+| Verified | An independent headless server replays the operator's match record using the matching game build. Hold the result pending until it reproduces the score and required state hashes. | The verifier reproduced the recorded outcome. |
+| Competitive | A trusted live referee validates play as the match runs and issues the official result. | The referee ruled on the match in real time. |
+| Custom | The developer names the required checks and adds versioned, game-specific validation rules. Preserve core input checks and any required referee or replay. | Which rules ran, who evaluated them and why each passed or failed. |
+
+**Result handling.** Record the agreed profile and rule versions before play. The developer chooses how to handle missing evidence, disagreement or an unavailable verifier, including retry, review or ending without a result. Keep the result pending or disputed until its requirements are met. Never silently lower the required checks. Publish an accepted outcome once per match. A disagreement can indicate a simulation bug. Matching hashes or a successful replay cannot establish whether a human supplied the inputs.
+
+**Portable match record.** Export a versioned record with match ID and source, gameplay and content revisions, schemas, rules, initial state, seed, tick rate, finalized inputs and missing markers, seat and authority changes, comparison hashes and claimed result. Exclude credentials and lab traces. Run the verifier against a separately installed matching build. Report the first divergent tick when available. A player-supplied recording can reproduce a rally for inspection. Official verification requires a record from a source the game trusts.
 
 ## What to borrow from Cheetah
 
@@ -92,12 +166,12 @@ The distinction between the last two cases is essential. Compare each run to an 
 
 ## Proposed session rules
 
-1. **Agree before serving.** Match the room's authority policy, game revision, simulation content, action map, input schema, rules, tick rate and seed. Assign stable seats independently of connections. Start at the fixture's 60 Hz. Use one table coordinate system for both sides and map local camera aim into it before prediction or transmission.
-2. **Submit for a target tick.** Estimate the room clock, send ahead and predict locally using exactly the input representation peers will decode. Start with a common lead and the same cutoff for every seat. Test adaptive lead separately. Keep unclosed opponent inputs private in the first experiment.
+1. **Agree before serving.** Match the room's authority, recovery and verification policies, game revision, simulation content, action map, input and state schemas, rules, tick rate and seed. Assign stable seats independently of connections. Start at the fixture's 60 Hz. Use one table coordinate system for both sides and map local camera aim into it before prediction or transmission.
+2. **Submit for a target tick.** Estimate the room clock, send ahead and predict locally using exactly the input representation peers will decode. Adapt each seat's lead within the room's bounds while preserving one cutoff for everyone. Keep unclosed opponent inputs private in the first experiment.
 3. **Close once.** On each deadline, the coordinator records the first valid submission per active seat or an explicit missing marker, in seat order. Reject stale epochs and out-of-window submissions. Repeated packets are harmless. Include membership changes at tick boundaries. Closing inputs requires no game code, even when the same server also referees.
 4. **Resolve missing input identically.** Initially hold the last paddle target, clear motion deltas and never synthesize a swing. Use an explicit one-shot swing so the next held sample cannot recreate a lost press. Cheetah can [carry a late tap into a later tick](https://github.com/PurrNet/Cheetah/blob/2fa11b3c2f49d66ea737f0a3bd201f190febeb7c/docs/pages/input.md#L12-L19). Test that separately for buffered actions. A swing that crosses a point boundary must never hit the next serve.
 5. **Reconcile all seats.** Advance confirmation only through consecutive decisions. Restore the checkpoint before the first disagreement and replay to the predicted present. Deduplicate effects by occurrence ID. Commit scores and point cues once. If history runs out, stop predicting and request the missing record. End the test match explicitly if recovery fails.
-6. **Separate room survival from match rules.** In a neutral room, losing the creator should behave like losing any other seat. For the prototype, pause play on a confirmed departure, keep the room clock running for a bounded reconnect period, then forfeit. Losing the coordinator or a private match's player host stops finality. No silent promotion of a player.
+6. **Apply the [room's recovery policy](#recovery-and-host-migration).** For the first ping-pong fixture, pause on disconnect and forfeit after the grace period. Exercise a second policy that continues with a bot. Record each decision with its effective tick. A host change must preserve every closed tick.
 
 ## Where Myaku needs work
 
@@ -111,11 +185,15 @@ The distinction between the last two cases is essential. Compare each run to an 
 
 ## Work order and review gates
 
-Net 09 establishes the input and replay contract. Net 10 uses it to settle a disputed return. Net 11 and Net 12 can proceed in parallel once Net 10 passes. Net 13 integrates both. Use the same recorded rallies across steps so regressions can be reproduced.
+Net 09 establishes the input and replay contract. Net 10 uses it to settle a disputed return. Net 11 and the hosting comparisons in Net 12 can start in parallel after Net 10. Prove Net 11 reconnection before tackling Net 12 host migration. Net 13 integrates both. Use the same recorded rallies across steps so regressions can be reproduced.
 
 ### Net 09 — Offline singles
 
 Start in [the creator step guard](../pkg/project/verify.blood), [input validation](../pkg/project/input_v2.blood) and [typed events](../pkg/project/lib.blood). Add an opt-in multi-seat path beside `ProjectGameV2`. For each tick validate one sample per active seat, order by seat, advance the world once and produce one event batch. Reject duplicate seats, mismatched ticks and incompatible action maps before mutating the world.
+
+Keep the source of each input outside the step. Replace the second local controller with a recording of its inputs and verify identical per-tick hashes and events without changing the game rules.
+
+Implement [automatic state management](#automatic-state-management) alongside the existing manual `ProjectGameV2` methods. Checkpoint a spinning ball before a bounce. Restore into a fresh match and compare every subsequent tick with uninterrupted play. Changing only `ball.spin` must change the authoritative hash. Changing only camera shake must leave it unchanged.
 
 **Exit evidence.** Two independent human controls drive a separate compiled creator game offline. Demonstrate opposing movement and simultaneous input without merging the paddles. Save the seed, rules, action map, per-seat tape, checkpoint and expected hashes and events. Compare a fresh replay, a fresh restore from checkpoint 96 and a pass through the input codec. Changing just the aim must turn the test hit into a miss. Keep the [pinned creator proof](../tools/creator_proof/main.blood) passing unchanged.
 
@@ -123,31 +201,49 @@ Start in [the creator step guard](../pkg/project/verify.blood), [input validatio
 
 Use [MemoryNet](../pkg/net/memory.blood), the [existing rollback tests](../pkg/net/rollback_tests.blood) and [Tear](multiplayer.md#find-and-keep-a-netcode-race). Separate a client's proposed input from the coordinator's decision, including for its own seat. Record the room, tick, active seats, accepted inputs or missing markers and membership changes. Derive the resolved samples identically on replay. Verify the earliest disagreement, restored checkpoint, replayed range and final state.
 
+Compare fixed lead against the existing [per-seat lead controller](../pkg/net/clock_nudge.blood) under identical link schedules. Verify that lead stays bounded as jitter rises and falls, that adjustments never duplicate a swing and that a lagging seat cannot stall tick closure. Keep rollback bounded independently of lead.
+
+Force a correction across the spinning ball's bounce. After rollback, compare spin, trajectory and score with an uninterrupted replay of the finalized inputs.
+
 **Exit evidence.** Pass [all three swing schedules](#the-first-experiment--one-disputed-swing) under a virtual clock. Inject reordering, duplicates, burst loss, stale epochs and history exhaustion. Delivering a decision twice must do nothing. A conflicting decision must fail explicitly. Include a reproducible fault schedule, the first divergent tick if any, and a count of confirmed cues. A corrected miss must never announce a point for the wrong player.
 
 ### Net 11 — Doubles
 
 Extend the local proof to two teams of two. Model the eligible hitter and serve rotation in the game. Include them, player cooldowns, spin and score in checkpoints. Extend the [scheduler](../pkg/net/scheduler.blood) and [Tear scenarios](../pkg/net/tear_tests.blood) to four seats while retaining the previous replay format for existing cases.
 
-**Exit evidence.** Swap seats independently of teams and connections. Show simultaneous contact, a creator disconnect, a timely reconnect, a stale packet after reconnect and a forfeit after grace expires. Replay membership decisions alongside inputs. All clients must agree on the eligible hitter and score.
+Extend the [lobby's seat reservations and events](../pkg/net/coop.blood) with the [developer's recovery choices](#recovery-and-host-migration). Keep detection and catch-up in the session. Feed only resolved seat inputs and gameplay decisions into the simulation.
+
+**Exit evidence.** Swap seats independently of teams and connections. Show simultaneous contact and a creator disconnect in a neutral room. Test pause and forfeit, uninterrupted play with a bot, a timely reconnect at the next serve and a replacement followed by a late return. Exercise the exact grace deadline and stale packets. Verify one controller per seat, unchanged server authority and identical hitters, scores and events on replay.
 
 ### Net 12 — Hosting and fairness
 
 Run the same game and scripted rallies across processes with a player host, then a self-hosted neutral server with its referee off and on. Use the existing [transport boundary](../pkg/net/transport.blood) and [directed link faults](../pkg/net/faulty_transport.blood). Hold deadlines and prediction settings constant. Compare controlled schedules first, then real machines and routes.
 
+Keep the route, matchmaking provider and room authority independent. Any service needed for [host migration](#recovery-and-host-migration) must be runnable by the game operator from the first migration test.
+
 **Exit evidence.** Provide reproducible server and join instructions for both neutral policies. The coordinator alone must work without loading gameplay. With refereeing enabled, verify that replaying the finalized record offline yields the referee's score and state hashes. A disagreement must be visible before the client commits the point. Compare both to player hosting using the measurements below.
 
-**Fairness test.** Try equal round-trip times, then 20 ms versus 100 ms, then a four-player room with one jittery connection. Swap the bad link independently of who created the room, which side serves and who hosts. Choose a region by the worst player's measured route, then by the spread. A neutral machine removes the host's local shortcut. Distance and jitter still matter.
+**Fairness test.** Try equal round-trip times, then 20 ms versus 100 ms, then a four-player room with one jittery connection. Swap the bad link independently of who created the room, which side serves and who hosts. A neutral machine removes the host's local shortcut. Distance and jitter still matter.
+
+**Custom matchmaking test.** Give a game-owned selector the [two candidate routes](#latency-and-matchmaking) and verify it can choose the more balanced server without changing engine code. Use the same impaired link to demonstrate a private warning with successful play and a strict refusal before the first serve. Test a stale probe, a direct join and a mid-rally spike. Verify the admission reason, unchanged room policy and identical replay for the same finalized inputs.
+
+**Verification test.** Run the same rally under [all five profiles](#match-verification-and-anti-cheat). Reject an invalid seat input, detect a peer hash mismatch, replay a completed match on a separate headless process, compare the live referee's ruling and exercise a custom tournament rule. Change only the claimed score and verify that replay disputes it. A repeated verifier response must leave a single recorded outcome.
+
+**Host migration test after Net 11.** Hand off a two-player room deliberately. Then drop the host mid-rally in a four-player room with migration enabled. Demonstrate one eligible successor, catch-up from a checkpoint and the former host returning as a player. Inject a partition, delayed decisions from the old host, a missing history segment and no eligible successor. Verify the configured fallback whenever safe transfer is impossible. Test migration disabled and a dedicated server outage separately. Require one history, no repeated point cues and the same score and state hashes as offline replay.
 
 **Review by seat.** Report input-to-paddle delay, late swings per 100 attempts, predicted hits reversed per 100 predicted hits, visible ball correction, time to a confirmed point and p99 replay cost. Compare bytes and CPU per room. Require zero mismatched finalized hashes, duplicate point cues or changed closed ticks. Show a replay of the worst disputed return alongside the numbers.
 
-**Decision before release.** Is the feel acceptable on uneven links? If a referee costs little and feels as responsive, prefer it by default. Record the measurements and tradeoff behind the recommendation. Keep both policies selectable by the room operator.
+**Evidence for Net 15.** Compare both configurations on the same machines and routes. Report where the live referee exceeds the project's cost or latency budget. Keep both policies selectable by the room operator.
 
 ### Net 13 — One installed client
 
-In one running client, practice, host a private match, join a Consensus room by invite, then join a refereed server. Return to the menu between matches. Use the installed player outside the checkout, without a compiler, extra launch flags or lab tools.
+In one running client, practice, host a private match, join a Consensus room by invite, then join a refereed server. During the private match, show a reconnect and a host transfer without restarting or returning to the menu. Show the configured outcome if transfer fails. Return to the menu between matches. Use the installed player outside the checkout, without a compiler, extra launch flags or lab tools.
 
-**Exit evidence.** Verify the same gameplay revision throughout, fresh seats and prediction history on every join, and no stray packets or cues from the previous match. Given identical rules, seed and finalized inputs, require identical per-tick state hashes and gameplay events across policies. Verify [D2 and D3](architecture.md#progressive-determinism-guarantees) for supported builds. Try an incompatible room and show a clear refusal before the first serve.
+Use the [provider interfaces](#self-hosted-multiplayer-services) for local listings and private invites. Resolve each entry to the same room description used by direct joins. Keep direct connections usable with discovery, queues and relay disabled.
+
+Change playlists without relaunching. Refuse a Competitive playlist on a room without a trusted live referee. Verify that reconnecting or transferring the host preserves the chosen verification policy and that players can see when a score is awaiting review.
+
+**Exit evidence.** Preserve the match and seat assignments across host transfer. Start each new match with fresh seats and prediction history, the same gameplay revision and no stray packets or cues from the previous match. Given identical rules, seed, finalized inputs and seat decisions, require identical per-tick state hashes and gameplay events across hosting models. Verify [D2 and D3](architecture.md#progressive-determinism-guarantees) for supported builds. Try an incompatible room and show a clear refusal before the first serve.
 
 ## v0.4.1 creator walkthrough
 
@@ -157,21 +253,77 @@ After Net 13, use a fresh external project to prove that another creator can bui
 
 Extend the [installed starter workflow](cheatsheet.md) with a minimal two-seat game and a short guide. Demonstrate the boundary between shared rules, seat inputs and local presentation. Use the [creator project contract](../pkg/project_build/contract.blood) and the Net 09 step. Provide a local two-client test with simulated latency. Let the game choose a room through the Net 13 menu without exposing protocol settings to players.
 
-**Exit evidence.** From a clean directory, generate the project with the installed SDK, play a rally and change the bounce speed in one place. Show the change in practice, player hosting and both dedicated server policies using the same gameplay revision. Verify that the starter needs no handwritten serialization, remote calls, prediction or rollback loop. Existing single-seat starters still build and play.
+Show how to choose a [recovery preset](#recovery-and-host-migration), override the reconnect deadline and pick a successor for a planned handoff. Change those settings without editing the rally simulation.
+
+Set Casual as the starter's default and override it with Verified for a ladder. Demonstrate how a game can add a Custom rule for tournament eligibility without changing the rally simulation.
+
+Demonstrate [one optional prediction override](#automatic-multiplayer-with-optional-controls). During a delayed return, compare holding the opponent's last paddle target with extrapolating it for one tick. Use a moving paddle so the two predictions visibly differ. Replay the same finalized inputs and verify identical hashes, scores and confirmed events with one cue per point. Removing the override must restore the default without a gameplay edit.
+
+**Exit evidence.** From a clean directory, generate the project with the installed SDK, play a rally and change the bounce speed in one place. Add `ball.spin` to the starter's state and use it in the bounce rule. Repeat the Net 09 restore and Net 10 rollback checks without editing any field list, serializer, hash or debugger. Show the change in practice, player hosting and both dedicated server policies using the same gameplay revision. Verify that the starter needs no handwritten serialization, remote calls, prediction or rollback loop. Existing single-seat starters still build and play.
 
 ### Net 15 — Determinism diagnostics
 
-Use compiler diagnostics and the [determinism audit](../tools/audit_determinism.sh) to flag forbidden effects in shared simulation code. Allow a presentation clock in the local view. Report the offending call, source location when available and a concrete fix, such as replacing a wall-clock timer with a tick counter. Offer readable output and structured results for agents.
+Build a native Blood compatibility analyzer that runs offline without an AI model, account or network service. Expose one versioned report through the proposed `myaku net analyze` command, its `--json` output and MCP. An agent can explain findings and propose edits. The engine computes the recommendation from explicit rules. Identical requirements, evidence and rule versions must yield the same ranking and reasons.
 
-Run the same tape twice, then restore an interior checkpoint in a fresh instance. Report same-build repeatability, checkpoint equivalence and [cross-platform evidence](../tools/replay_matrix/README.md) separately. Block a known incompatible rollback session before joining. Missing evidence stays unverified. A local pass cannot establish cross-platform parity.
+**Start with creator intent.** Read the seat count, target platforms, tick rate, hosting constraints, performance budgets and whether private state or a trusted referee is required. Surface unknown requirements. A scan cannot establish whether everyone should see another player's hand.
 
-**Exit evidence.** Introduce a clock read in the simulation and omit a future-affecting field from a checkpoint in separate tests. Diagnose the first at build time and the second at the first mismatched replay tick. Verify that each fix clears its finding, that a presentation-only clock passes and that an unavailable second platform never produces a false pass.
+| Evidence | What the analyzer checks |
+|---|---|
+| Structural | Use Blood effects, compiler diagnostics and the [determinism audit](../tools/audit_determinism.sh) to flag wall clocks, unseeded randomness and external I/O in shared simulation. Allow clocks in presentation. Give the offending call, location when available and a fix such as a tick counter. |
+| Observed | Replay a representative tape twice and restore from an interior checkpoint in a fresh instance. Report repeatability, checkpoint equivalence and [cross-platform evidence](../tools/replay_matrix/README.md) separately. Measure p99 simulation and resimulation time, checkpoint memory, bandwidth and corrections per seat against declared budgets. Include the build, hardware, scenario and seed. |
+| Causal | Use MemoryNet and Tear to vary one delivery or disconnect at a time. Compare with the control run and each run's own finalized replay. Identify which change caused a correction, persistent divergence or duplicate cue. Save the reproducing schedule. |
+
+**Recommend, then let the creator choose.** List each model's availability, compatibility, supporting evidence, tradeoffs and fixes. Separate hard blockers from budget warnings and mark missing or stale results unverified. A local pass cannot establish cross-platform parity.
+
+Recommend a [verification profile](#match-verification-and-anti-cheat) separately for each playlist. Ask whether the result must be official immediately, whether delayed review is acceptable and which record sources and validators the game trusts. Explain missing requirements and measured replay or referee costs. Test a ranked queue that can wait for replay and a tournament requiring a live ruling. Preserve an explicit compatible Custom policy.
+
+1. Prefer Authoritative Consensus when the game can share the full match and replay it within budget. Suggest coordinator-only Consensus when server cost matters and the game can forgo an independent referee.
+2. For secret state or expensive full-world replay, consider authoritative snapshots only if the game supports the required replication and visibility rules. Report unmet requirements if no available model qualifies. Adding a referee alone cannot hide shared inputs.
+3. Preserve explicit compatible overrides. Explain and block a known incompatible choice before joining. Never silently fall back. Even automatic analysis leaves the saved model and room policy untouched until explicitly set.
+
+**Exit evidence.** Run the Net 14 starter offline and compare CLI, JSON and MCP findings. Verify the preferred default, a compatible override, an unknown platform and a private-state case with no eligible model. Reuse fixed measurements to test a budget overrun. Flag a simulation clock read and an unsupported state field at build time. Separately, make a custom codec omit `ball.spin` and locate the first mismatch after restore. Each fix must clear its finding. A presentation-only clock must pass. Verify that analysis leaves project files and the room policy unchanged.
 
 ### Net 16 — Multiplayer debugging
 
+Load the [portable match record](#match-verification-and-anti-cheat) and its verification report without a lab trace. Show the selected profile, checks, result status and reasons. Check an incomplete recording, an incompatible build and a client-only recording. None can satisfy a requirement for independent verification from a trusted source.
+
 Build on the [network trace](net-play.md#record-both-clients-and-inspect-the-network-trace), [field digests](../pkg/net/diagnostics.blood) and [CPU profiler](../pkg/observe/prof_ring.blood). Let the lab pause, rewind and step through a captured match by seat. Align proposed inputs, deadlines, finalized decisions, restored checkpoints and presentation events. Expose the same evidence through a machine-readable CLI report. Show prediction errors, rollback depth, replay time and visible correction by seat.
 
-**Exit evidence.** Replay the [three disputed swings](#the-first-experiment--one-disputed-swing). Explain why a late swing loses the point while a lost confirmation leaves the ruling intact. Treat a corrected prediction as normal. In a separate test, change a simulation field on one client while keeping the finalized history identical. Identify the first divergent tick and field. Claim causality only after replaying the intervention. Verify that tracing leaves state hashes, event counts and cue playback unchanged and that the shipping player contains no inspector or trace capture.
+**Exit evidence.** Replay the [three disputed swings](#the-first-experiment--one-disputed-swing). Explain why a late swing loses the point while a lost confirmation leaves the ruling intact. Treat a corrected prediction as normal. In a separate test, change only `ball.spin` on one client while keeping the finalized history identical. Identify the first divergent tick and name `ball.spin` without adding a manual trace probe. Claim causality only after replaying the intervention. Verify that tracing leaves state hashes, event counts and cue playback unchanged and that the shipping player contains no inspector or trace capture.
+
+## Self-hosted multiplayer services
+
+For [v0.4.2](roadmap.md#self-hosted-multiplayer-services), use the Net 14 starter to prove the full deployment in Net 20. Keep the same gameplay code as the v0.4.1 walkthrough.
+
+**The developer can run the entire game on infrastructure they control.** Ship first-party Blood implementations for every service below. A small operator can run them together on one VPS. A studio can move, disable or replace each service independently. The built-in path must work without a Myaku account, platform login, vendor API key or call to a managed service.
+
+Define narrow, typed providers for identity, discovery, lobbies, invitations, matchmaking and relay. Bind them at the session boundary. Keep provider IDs out of gameplay and use stable seats for simulation. A game can combine platform invitations with a self-hosted directory and a custom matchmaker. Report missing capabilities before joining. Never silently route traffic to another provider.
+
+### Net 17 — Guest identity, discovery and rooms
+
+Give players a guest identity scoped to the operator. Let servers register and refresh listings in a self-hosted directory. Support public browsing, private lobbies, ready state, join codes and invitations. Keep unlisted rooms out of public results. Resolve a code or platform invite to a room and apply the same admission checks as a direct join.
+
+**Exit evidence.** Browse and join a public server, fill a private doubles lobby by code, reconnect a guest to the reserved seat and expire stale listings and invites. Replace only the invitation provider with a test adapter. Verify identical room, seat and admission behavior without changing the game.
+
+### Net 18 — Matchmaking
+
+Provide configurable queues for singles and doubles. Accept parties, use the [connection measurements](#latency-and-matchmaking) and let games choose opponents, teams, servers and when to widen the search. Support a custom selection rule inside the built-in queue or replacement of the entire matchmaker. Private invitations bypass the queue and still follow room policy.
+
+**Exit evidence.** Match two players and two pairs, cancel a pending search and handle a full server. Reuse the Net 12 route comparison. Replace the matchmaker with a game-owned provider, keep the other services running and verify the chosen room still enforces its latency and authority rules.
+
+### Net 19 — Standalone relay
+
+Ship a forwarding relay that an operator can run alone. Allow direct, relayed or game-selected routing with both player hosts and dedicated rooms. Keep transport separate from the process that finalizes inputs or referees a match. A relay may share a machine with either role. Start this work from Net 12 independently of discovery and queues.
+
+**Exit evidence.** With direct connectivity unavailable, join by an explicit relay route with the directory and matchmaker stopped. Run a player-hosted game and a dedicated game. Compare each with direct replay of its finalized inputs. Verify the relay never awards points or takes authority, and a relay outage triggers the configured recovery policy.
+
+### Net 20 — Complete self-hosted deployment
+
+Ship a documented single-machine configuration and instructions for starting each role separately. Include required endpoints, persistent data, health checks, upgrades and recovery. Cover the coordinator, optional referee and any service required for host migration alongside Net 17–19.
+
+Deploy the [headless verifier](#match-verification-and-anti-cheat) independently. Stop it after a Verified match is queued, confirm the result stays pending, then restart and process the same record twice. Require one accepted result and no dependency on a managed service.
+
+**Exit evidence.** On a clean VPS, restrict clients and services to operator-controlled endpoints. From installed clients, use guest identities, find a server, queue for singles, invite friends to doubles, play through the relay, reconnect and migrate a player host. Complete a dedicated match with the referee enabled. Record contacted endpoints and verify the entire flow with external providers unavailable. Move the relay to a second machine and replace one provider without changing gameplay. Publish the reproducible configuration and measured operating costs for the test load.
 
 ## Verification for each step
 
@@ -182,4 +334,4 @@ blood test --frozen --release --engine native pkg/project pkg/net
 tools/ci/test_shards.sh --verify
 ```
 
-Register new targets in [the shard manifest](../tools/ci/test_shards.json). Follow [the repository's CI rules](../AGENTS.md#ci-discipline) for event-driven tests. Report the scenario, seed, build, commands, observations and remaining gaps. Separate structural checks, observed outcomes and causal interventions. Each step from Net 09 through Net 16 needs its own exit evidence.
+Register new targets in [the shard manifest](../tools/ci/test_shards.json). Follow [the repository's CI rules](../AGENTS.md#ci-discipline) for event-driven tests. Report the scenario, seed, build, commands, observations and remaining gaps. Separate structural checks, observed outcomes and causal interventions. Each step from Net 09 through Net 20 needs its own exit evidence.
