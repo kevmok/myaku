@@ -1,0 +1,576 @@
+namespace lab_app
+
+priv const CONSENSUS_HELP: str = """
+    myaku net consensus-server [--referee] [--token HEX32] [--record-out PATH]
+    myaku net consensus-join ADDR:PORT --seat N --token HEX32
+    Both accept [--bind ADDR:PORT] [--port-file PATH] [--seats 2|4] [--ticks N] [--seed N].
+    Use matching settings on all processes. Seats start at 0. The server prints a generated token to stderr.
+    myaku net verify-record PATH [--ledger PATH]
+    All three accept [--profile casual|consensus|verified|competitive] (default verified).
+    myaku net fairness-bench
+    Add --json for machine-readable output.
+    """
+
+priv struct ConsensusOptions {
+    command: str
+    bind: std.sys.SocketAddr = std.sys.SocketAddr.localhost(0)
+    remote: std.sys.SocketAddr = std.sys.SocketAddr.localhost(0)
+    token: Option<platform.JoinToken> = .None
+    seats: u8 = 2
+    seat: u8 = 0
+    ticks: u64 = pingpong3d_mp.SINGLES_TICKS
+    seed: u64 = pingpong3d_mp.PROOF_SEED
+    referee: bool = false
+    profile: myaku_net.VerificationProfile = .Verified
+    port_file: str = ""
+    record: str = ""
+    ledger: str = ""
+    json: bool = false
+}
+
+priv fn parse_consensus_options(args: [str]) -> ConsensusOptions fails { UsageError } {
+    let o = ConsensusOptions { command: args[0].clone() }
+    let server = o.command == "consensus-server"
+    let join = o.command == "consensus-join"
+    let verify = o.command == "verify-record"
+    let i: u64 = 1
+    if join || verify {
+        let path = flag_value(args, 0)?
+        if verify { o.record = path } else {
+            o.remote = parse_match_addr("consensus-join", path, false)?
+            if names_no_host(o.remote) { fail UsageError { detail: "join needs a server address" } }
+            o.bind = local_side(o.remote)
+        }
+        i += 1
+    }
+    let seen: Vec<str> = []
+    while i < args.len() {
+        let flag = args[i]
+        if seen.contains(flag) { fail UsageError { detail: "duplicate option $flag" } }
+        seen.push(flag.clone())
+        match flag {
+            "--json" => o.json = true
+            "--referee" if server => o.referee = true
+            _ => {
+                let v = flag_value(args, i)?
+                match flag {
+                    "--bind" if server || join => o.bind = parse_match_addr(flag, v, true)?
+                    "--seats" if server || join => o.seats = parse_count(flag, v, 2, 4)?.to_u8()
+                    "--seat" if join => o.seat = parse_count(flag, v, 0, 3)?.to_u8()
+                    "--ticks" if server || join => o.ticks = parse_count(flag, v, 1, MATCH_MAX_TICKS)?
+                    "--seed" if server || join => o.seed = parse_count(flag, v, 0, std.u64.MAX)?
+                    "--token" if server || join => o.token = .Some(parse_join_token(v)?)
+                    "--port-file" if server || join => o.port_file = v
+                    "--record-out" if server => o.record = v
+                    "--ledger" if verify => o.ledger = v
+                    "--profile" if server || join || verify => o.profile = match v {
+                        "casual" => .Casual
+                        "consensus" => .Consensus
+                        "verified" => .Verified
+                        "competitive" => .Competitive
+                        _ => fail UsageError { detail: "unknown verification profile '$v'" }
+                    }
+                    _ => fail UsageError { detail: "unknown ${o.command} option '$flag'" }
+                }
+                i += 1
+            }
+        }
+        i += 1
+    }
+    if o.seats == 3 { fail UsageError { detail: "--seats wants 2 or 4" } }
+    if o.seats == 4 && !seen.contains("--ticks") { o.ticks = pingpong3d_mp.DOUBLES_TICKS }
+    if join && (!seen.contains("--seat") || o.seat >= o.seats || o.token.is_none()) {
+        fail UsageError { detail: "consensus-join needs --token and --seat from 0 to ${o.seats - 1}" }
+    }
+    if server && o.profile == .Competitive && !o.referee { fail UsageError { detail: "competitive requires --referee" } }
+    if !o.record.is_empty() && (o.record == o.port_file || o.record == o.ledger) {
+        fail UsageError { detail: "use separate paths for the record, port and ledger" }
+    }
+    o
+}
+
+priv fn consensus_write(path: str, text: str) needs { std.sys.Fs } fails { LabError } {
+    std.sys.Fs.write_atomic(path, text) catch { _ => fail LabError { detail: "cannot write $path" } }
+}
+
+priv fn consensus_port(o: ConsensusOptions, addr: std.sys.SocketAddr) needs { std.sys.Fs, std.sys.Stdio } fails { LabError } {
+    if !o.port_file.is_empty() { consensus_write(o.port_file, "${addr.port()}\n")? }
+    std.sys.Stdio.eprintln("myaku net ${o.command}: listening on ${addr.text()}")
+}
+
+priv fn consensus_config(o: ConsensusOptions) -> myaku_net.ConsensusConfig {
+    myaku_net.ConsensusConfig {
+        seat_count: o.seats, tick_rate_hz: pingpong3d_mp.TICK_RATE, action_map_hash: pingpong3d_mp.E2E_MAP_HASH
+        adaptive_lead: false, lead_bounds: myaku_net.LeadBounds { min_ticks: 1, max_ticks: 1 }
+        referee_enabled: o.referee
+    }
+}
+
+priv fn consensus_policy(o: ConsensusOptions) -> u64 {
+    core.fnv1a_str(core.FNV1A_OFFSET_BASIS, "net12/${o.seats}/${o.seed}/${o.ticks}/${o.profile}")
+}
+
+priv fn consensus_verify(o: ConsensusOptions) -> (str, bool) needs { std.sys.Fs } fails { LabError } {
+    let input = read_file(o.record)?
+    let record = myaku_net.PortableMatchRecord.parse_json(input) catch {
+        e => fail LabError { detail: "invalid match record: $e" }
+    }
+    let contract = pingpong3d_mp.build_contract()
+    let replay = pingpong3d_mp.replay_match_record_headless(record) catch { e => fail LabError { detail: "replay: $e" } }
+    let report = match o.profile {
+        .Casual => myaku_net.verify_match_casual(record, contract)
+        .Consensus => myaku_net.verify_match_consensus(record, contract)
+        .Verified => myaku_net.verify_match_verified(record, contract, .Some(replay))
+        .Competitive => myaku_net.verify_match_competitive(record, contract)
+        .Custom => fail LabError { detail: "a custom rule is required" }
+    }
+    if !o.ledger.is_empty() {
+        let exists = std.sys.Fs.exists(o.ledger) catch { _ => fail LabError { detail: "cannot inspect ${o.ledger}" } }
+        let ledger = if exists {
+            let text = read_file(o.ledger)?
+            myaku_net.VerificationResultLedger.parse_json(text) catch { _ => fail LabError { detail: "invalid verification ledger" } }
+        } else { myaku_net.VerificationResultLedger.new() }
+        let outcome = ledger.submit_report(report)
+        consensus_write(o.ledger, ledger.encode_json())?
+        if outcome == .ConflictDisputed && report.status == .Accepted {
+            report.status = .Disputed
+            report.official_final_hash = .None
+            report.official_score_a = .None
+            report.official_score_b = .None
+            report.reasons.push("a different result is already published for this match")
+        }
+        report.checks.push(myaku_net.VerificationCheckResult {
+            check_name: "ledger", evaluator: "VerificationResultLedger", passed: outcome != .ConflictDisputed, detail: match outcome {
+                .PublishedOnce => "PublishedOnce"
+                .DuplicateIgnored => "DuplicateIgnored"
+                .ConflictDisputed => "ConflictDisputed"
+                .QueuedPending => "QueuedPending"
+            }
+        })
+    }
+    ("${report.encode_json()}\n", report.status == .Accepted)
+}
+
+priv fn consensus_fairness(json: bool) -> (str, bool) fails { LabError } {
+    let reports = pingpong3d_mp.run_net12_fairness_matrix() catch { _ => fail LabError { detail: "failed to simulate fairness matrix" } }
+    let table = "[Observed] scenario\tbytes\tsteps\thash mismatches\tduplicate points\tchanged ticks\n"
+    let ok = true
+    for r in reports {
+        table.push("${r.scenario_name}\t${r.bytes_per_room}\t${r.sim_steps_per_room}\t${r.mismatched_finalized_hashes}\t${r.duplicate_point_cues}\t${r.changed_closed_ticks}\n")
+        if r.mismatched_finalized_hashes + r.duplicate_point_cues + r.changed_closed_ticks != 0 { ok = false }
+    }
+    (if json { "${pingpong3d_mp.format_fairness_matrix_json(reports)}\n" } else { table }, ok)
+}
+
+priv fn net_consensus_command(args: [str]) -> u8
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    if wants_help(args) { return emit(CONSENSUS_HELP, true) }
+    let o = parse_consensus_options(args) catch {
+        UsageError { detail } => { std.sys.Stdio.eprintln("myaku net ${args[0]}: $detail"); return 2 }
+    }
+    match o.command {
+        "verify-record" => finish_command(try consensus_verify(o))
+        "fairness-bench" => finish_command(try consensus_fairness(o.json))
+        "consensus-server" => finish_command(try consensus_server(o))
+        "consensus-join" => consensus_join(o)
+        _ => 2
+    }
+}
+
+// One outstanding proposal per seat. The script predicts one row, then samples
+// one row ahead of that. Like the fairness tape, the first two rows are empty.
+// Every waiting loop uses a monotonic progress deadline. Network retries use
+// elapsed milliseconds, independent of the simulation clock.
+priv const ROOM_IDLE_NS: u64 = 20_000_000_000
+priv const ROOM_RETRY_MS: u64 = 12
+
+priv fn room_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn room_wait(deadline: u64, phase: str) needs { std.sys.Clock } fails { LabError } {
+    if std.sys.Clock.now() >= deadline { fail LabError { detail: "consensus timed out waiting for $phase" } }
+}
+
+@derive(Eq, std.Json)
+priv struct RoomClaim {
+    initial_state_json: str
+    final_hash: u64
+    score_a: u16
+    score_b: u16
+}
+
+// DecisionAck has a hash but no score or initial snapshot. After the last
+// hash, reuse the listening port for authenticated, fragmented claims. Separate
+// peer IDs keep late simulation traffic out of this exchange. The neutral
+// operator stores the agreed snapshot as opaque JSON and never loads a world.
+priv const CLAIM_HOST: myaku_net.PeerId = myaku_net.PeerId { raw: 100 }
+
+priv fn claim_peer(raw: u8) -> myaku_net.PeerId { myaku_net.PeerId { raw: 101 + raw.to_u32() } }
+
+priv fn send_claim(mut client: platform.UdpConsensusClient, o: ConsensusOptions, token: platform.JoinToken, claim: RoomClaim)
+    needs { std.sys.Net, std.sys.Clock } fails { myaku_net.Error, LabError } {
+    let peer = claim_peer(o.seat)
+    let frames = myaku_net.fragment_v2(myaku_net.ConnEpoch { raw: 1 }, o.ticks, std.bytes.of_str(std.json.encode(claim)))?
+    let net = platform.UdpNet.bind(peer, o.bind.with_port(0))?
+    defer net.close()
+    net.register_authenticated_peer(CLAIM_HOST, o.remote, token)?
+    let deadline = std.sys.Clock.now() + ROOM_IDLE_NS
+    let retry: u64 = 0
+    loop {
+        let now = room_ms()
+        if now >= retry {
+            client.report_state_hash(o.ticks - 1, claim.final_hash)?
+            for frame in frames { match_send(mut net, CLAIM_HOST, frame)? }
+            retry = now + ROOM_RETRY_MS
+        }
+        match_poll(mut net, now)?
+        while net.recv(peer)? is .Some(d) {
+            if d.payload == std.bytes.of_str("recorded") { return }
+        }
+        room_wait(deadline, "neutral result receipt")?
+    }
+}
+
+priv fn collect_claims(o: ConsensusOptions, addr: std.sys.SocketAddr, token: platform.JoinToken, final_hash: u64)
+    -> RoomClaim needs { std.sys.Net, std.sys.Clock } fails { myaku_net.Error, LabError } {
+    let net = platform.UdpNet.bind(CLAIM_HOST, addr)?
+    defer net.close()
+    net.set_auth_policy(platform.UdpAuthPolicy { allow_nat_rebind: true })?
+    let chunks: Vec<myaku_net.ChunkReassembly> = []
+    for raw in 0..o.seats {
+        net.register_authenticated_peer(claim_peer(raw), std.sys.SocketAddr.unspecified(raw.to_u16()), token)?
+        chunks.push(myaku_net.ChunkReassembly.new(myaku_net.ConnEpoch { raw: 1 }))
+    }
+    let deadline = std.sys.Clock.now() + ROOM_IDLE_NS
+    let agreed: Option<RoomClaim> = .None
+    let received = [false; 4]
+    let count: u8 = 0
+    while count < o.seats {
+        match_poll(mut net, room_ms())?
+        while net.recv(CLAIM_HOST)? is .Some(d) {
+            let i = (d.src.raw - 101).to_u64()
+            if received[i] { continue }
+            let header = myaku_net.ChunkHeader.parse(d.payload)?
+            if header.msg_id != o.ticks { continue }
+            let .Some(bytes) = chunks[i].push(d.payload)? else { continue }
+            received[i] = true
+            let text = std.bytes.to_str(bytes) catch { _ => fail .DecodeError }
+            let claim = std.json.decode<RoomClaim>(text) catch { _ => fail .DecodeError }
+            if claim.final_hash != final_hash || (agreed is .Some(first) && first != claim) {
+                fail LabError { detail: "neutral clients disagree on the match result" }
+            }
+            agreed = .Some(claim)
+            count += 1
+        }
+        room_wait(deadline, "neutral client claims")?
+    }
+    for _ in 0..MATCH_GOODBYES {
+        for raw in 0..o.seats { match_send(mut net, claim_peer(raw), std.bytes.of_str("recorded"))? }
+    }
+    let .Some(claim) = agreed else { fail .InvalidSequence }
+    claim
+}
+
+@derive(std.Json)
+priv struct ConsensusServerReport {
+    authority_model: str
+    gameplay_loaded: bool
+    ticks_closed: u64
+    bytes_sent: u64
+    referee_state_hash: Option<u64>
+    score_team_a: Option<u16>
+    score_team_b: Option<u16>
+    record_digest: u64
+}
+
+priv fn room_record(o: ConsensusOptions, id: str, rows: [myaku_net.TickDecisionRecord],
+    move observations: Vec<myaku_net.PeerHashObservation>, claim: RoomClaim, move points: Vec<(u64, u64)>)
+    -> myaku_net.PortableMatchRecord {
+    let contract = pingpong3d_mp.build_contract()
+    let history: Vec<myaku_net.RecordedTickDecision> = Vec.with_capacity(rows.len())
+    for row in rows { history.push(myaku_net.RecordedTickDecision.from_decision(row)) }
+    let winner: u8 = if claim.score_a >= claim.score_b { 0 } else { 1 }
+    let ruling: Option<myaku_net.RefereeRuling> = if o.referee {
+        .Some(myaku_net.RefereeRuling {
+            referee_id: "myaku-live-referee", trusted: true, final_tick: o.ticks - 1
+            final_state_hash: claim.final_hash, score_a: claim.score_a, score_b: claim.score_b
+            winner_team: winner, per_point_hashes: move points
+        })
+    } else { .None }
+    myaku_net.PortableMatchRecord {
+        match_id: id.clone(), source: if o.referee { .TrustedReferee } else { .TrustedOperator }
+        operator_id: "myaku-consensus-server", verification_profile: o.profile
+        game_revision: contract.game_revision, content_hash: contract.content_hash
+        action_map_hash: contract.action_map_hash, state_schema_hash: contract.state_schema_hash
+        rules_hash: contract.rules_hash, seed: o.seed, tick_rate_hz: contract.tick_rate_hz, seat_count: o.seats
+        initial_state_json: claim.initial_state_json.clone(), finalized_ticks: move history, peer_hashes: move observations
+        claimed_final_tick: o.ticks - 1, claimed_final_hash: claim.final_hash, claimed_score_a: claim.score_a
+        claimed_score_b: claim.score_b, claimed_winner_team: winner, referee_ruling: ruling
+    }
+}
+
+priv struct RoomArchive {
+    addr: std.sys.SocketAddr
+    ruling: Option<RoomClaim>
+    points: Vec<(u64, u64)>
+    bytes: u64
+    observations: Vec<myaku_net.PeerHashObservation>
+    history: Vec<myaku_net.TickDecisionRecord>
+}
+
+priv fn close_room(o: ConsensusOptions, token: platform.JoinToken)
+    -> RoomArchive needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { LabError, myaku_net.Error, project.Error } {
+    let coord = platform.UdpConsensusCoordinator.bind(o.bind, consensus_config(o), pingpong3d_mp.build_contract(), consensus_policy(o), token)?
+    defer coord.close()
+    let addr = coord.local_addr()
+    for raw in 0..o.seats {
+        // Each authenticated peer replaces its distinct placeholder on first contact.
+        coord.register_default_seat(core.SeatId { raw }, std.sys.SocketAddr.unspecified(raw.to_u16()))?
+    }
+    consensus_port(o, addr)?
+    let referee: Option<pingpong3d_mp.PingPongMp> = .None
+    let initial = ""
+    if o.referee {
+        let game = pingpong3d_mp.PingPongMp.new(o.seed, o.seats)?
+        initial = std.json.encode(game.state)
+        referee = .Some(game)
+    }
+    let previous: Vec<myaku_net.GameplayInputWire> = []
+    let points: Vec<(u64, u64)> = []
+    let bytes: u64 = 0
+    for tick in 0..o.ticks {
+        let deadline = std.sys.Clock.now() + ROOM_IDLE_NS
+        let proposals: u64 = 0
+        while proposals < o.seats.to_u64() {
+            let poll = coord.poll_and_process(room_ms())?
+            proposals += poll.proposals_accepted
+            room_wait(deadline, "seat proposals")?
+        }
+        let row = coord.close_tick_only()?
+        if o.referee {
+            let .Some(game) = referee.take() else { fail .InvalidSequence }
+            previous = myaku_net.resolve_decision_inputs(previous, row, pingpong3d_mp.E2E_MAP_HASH)?
+            let events = project.TypedEvents.new()
+            pingpong3d_mp.step_with_wire_inputs(mut game, previous, .Some(pingpong3d_mp.e2e_map_id()), mut events)?
+            let hash = game.state_hash()
+            for i in 0..events.len() {
+                if events.items[i].kind_id == pingpong3d_mp.EV_KIND_POINT_SCORED { points.push((tick, hash)) }
+            }
+            row = coord.stamp_referee_result(tick, hash, game.state.score_team_a.to_u16(), game.state.score_team_b.to_u16())?
+            referee = .Some(game)
+        }
+        coord.broadcast_decision(row)?
+        // Application payload accounting, like the controlled fairness driver.
+        bytes += myaku_net.ConsensusWire.encode(.DecisionBatch { decisions: [row] })?.len() * o.seats.to_u64()
+    }
+    let deadline = std.sys.Clock.now() + ROOM_IDLE_NS
+    let observations: Vec<myaku_net.PeerHashObservation> = []
+    loop {
+        let poll = coord.poll_and_process(room_ms())?
+        if poll.acks > 0 {
+            observations = coord.peer_hashes()
+            if observations.len() == o.ticks * o.seats.to_u64() { break }
+        }
+        room_wait(deadline, "finalized client hashes")?
+    }
+    let ruling: Option<RoomClaim> = if referee is .Some(game) {
+        .Some(RoomClaim {
+            initial_state_json: initial, final_hash: game.state_hash()
+            score_a: game.state.score_team_a.to_u16(), score_b: game.state.score_team_b.to_u16()
+        })
+    } else { .None }
+    RoomArchive { addr, ruling, points, bytes, observations, history: coord.inner.archive().to_vec() }
+}
+
+priv fn run_coordinator(o: ConsensusOptions, token: platform.JoinToken, id: str)
+    -> (str, bool) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { LabError, myaku_net.Error, project.Error } {
+    let RoomArchive { addr, ruling, points, bytes, observations, history } = close_room(o, token)?
+    let claim = if ruling is .Some(result) { result.clone() }
+        else { collect_claims(o, addr, token, observations[observations.len() - 1].state_hash)? }
+    let record = room_record(o, id, history, move observations, claim, move points)
+    record.validate()?
+    if !o.record.is_empty() { consensus_write(o.record, record.encode_json())? }
+    let report = ConsensusServerReport {
+        authority_model: if o.referee { "AuthoritativeConsensus" } else { "NeutralConsensus" }
+        gameplay_loaded: ruling.is_some(), ticks_closed: history.len(), bytes_sent: bytes
+        referee_state_hash: if o.referee { .Some(claim.final_hash) } else { .None }
+        score_team_a: if o.referee { .Some(claim.score_a) } else { .None }
+        score_team_b: if o.referee { .Some(claim.score_b) } else { .None }
+        record_digest: record.record_digest()
+    }
+    if o.json { return ("${std.json.encode(report)}\n", true) }
+    ("[Observed] ${report.authority_model} closed ${report.ticks_closed} ticks, decision bytes=$bytes record=${report.record_digest}\n", true)
+}
+
+priv fn consensus_server(o: ConsensusOptions) -> (str, bool)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { LabError } {
+    let token = if o.token is .Some(t) { t } else {
+        let t = mint_join_token()?
+        std.sys.Stdio.eprintln("myaku net consensus-server: token ${hash_text(t.hi)}${hash_text(t.lo)}")
+        t
+    }
+    let id = std.sys.Random.bytes(16) catch { _ => fail LabError { detail: "cannot create match ID" } }
+    let match_id = "net12-${hash_text(std.bytes.load_u64_le(id, 0))}${hash_text(std.bytes.load_u64_le(id, 8))}"
+    run_coordinator(o, token, match_id) catch {
+        LabError { detail } => fail LabError { detail }
+        project.Error.Validation { detail } => fail LabError { detail }
+        _ => fail LabError { detail: "consensus coordinator failed" }
+    }
+}
+
+@derive(std.Json)
+priv struct ConsensusJoinReport {
+    status: str = "FAILED"
+    seat: u8
+    ticks_confirmed: u64 = 0
+    final_state_hash: u64 = 0
+    offline_replay_hash: u64 = 0
+    score_team_a: u32 = 0
+    score_team_b: u32 = 0
+    confirmed_point_cues: u64 = 0
+    duplicate_point_cues: u64 = 0
+    rollbacks: u64 = 0
+    referee_verified: bool = false
+    detail: str = ""
+}
+
+priv fn await_decision(mut client: platform.UdpConsensusClient, o: ConsensusOptions, tick: u64)
+    needs { std.sys.Clock, std.sys.Net } fails { LabError, project.Error, myaku_net.Error } {
+    let target = client.inner.current_tick() + client.inner.stats().current_lead_ticks.to_u64()
+    let map = pingpong3d_mp.e2e_map_id()
+    let sample = if o.seats == 2 { pingpong3d_mp.singles_seat_input(o.seat, target, map) }
+        else { pingpong3d_mp.doubles_seat_input(o.seat, target, map) }
+    let wire = pingpong3d_mp.tick_input_to_gameplay_wire(sample)?
+    let retry: u64 = 0
+    let deadline = std.sys.Clock.now() + ROOM_IDLE_NS
+    while client.inner.first_unconfirmed_tick() == tick {
+        let now = room_ms()
+        if now >= retry {
+            let _ = client.propose_and_send(wire)?
+            retry = now + ROOM_RETRY_MS
+        }
+        let _ = client.poll_and_receive(now)?
+        room_wait(deadline, "a finalized decision")?
+    }
+}
+
+// Hash agreement alone does not authorize a point. Check both scores before
+// touching the cue ledger, even on a row without a point event.
+priv fn commit_room_points(client: myaku_net.ConsensusClient, decision: myaku_net.TickDecisionRecord,
+    hash: u64, score_a: u16, score_b: u16, events: project.TypedEvents, mut cues: myaku_net.ConsensusCueReconciler)
+    -> u64 fails { LabError } {
+    if decision.referee_state_hash is .Some(expected) {
+        if myaku_net.check_referee_point_agreement(decision.tick, hash, score_a, score_b,
+            expected, decision.referee_score_a, decision.referee_score_b) is .Some(reason) {
+            fail LabError { detail: reason.clone() }
+        }
+    }
+    let duplicates: u64 = 0
+    for i in 0..events.len() {
+        let event = events.items[i]
+        if event.kind_id == pingpong3d_mp.EV_KIND_POINT_SCORED && !cues.confirm_point(client, event.id, hash) {
+            duplicates += 1
+        }
+    }
+    duplicates
+}
+
+priv fn play_consensus_seat(o: ConsensusOptions, mut report: ConsensusJoinReport)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { LabError, myaku_net.Error, project.Error } {
+    let .Some(token) = o.token else { fail LabError { detail: "missing token" } }
+    let peer = myaku_net.PeerId { raw: o.seat.to_u32() + 1 }
+    let config = consensus_config(o)
+    let client = platform.UdpConsensusClient.connect(o.bind, o.remote, peer, core.SeatId { raw: o.seat }, config, token)?
+    defer client.close()
+    consensus_port(o, client.local_addr())?
+    client.send_join_request(pingpong3d_mp.build_contract(), consensus_policy(o))?
+    let deadline = std.sys.Clock.now() + ROOM_IDLE_NS
+    while !client.joined {
+        let _ = client.poll_and_receive(room_ms())?
+        if client.join_rejected_reason is .Some(code) { fail LabError { detail: "room rejected join (reason $code)" } }
+        room_wait(deadline, "authenticated join")?
+    }
+    let game = pingpong3d_mp.PingPongMp.new(o.seed, o.seats)?
+    let initial = std.json.encode(game.state)
+    let checkpoints = myaku_net.CheckpointRing.new<pingpong3d_mp.MpMatchState>(config.max_rollback_ticks)?
+    let cues = myaku_net.ConsensusCueReconciler.new(peer.raw)
+    let hashes: Vec<u64> = Vec.with_capacity(o.ticks)
+    let events = project.TypedEvents.new()
+    let map = pingpong3d_mp.e2e_map_id()
+    let stamped: u64 = 0
+    for tick in 0..o.ticks {
+        checkpoints.save(tick, game.state.clone(), game.state_hash(), client.inner.safe_prune_before_tick())?
+        let .Advance { inputs, .. } = client.inner.plan_step() else { fail LabError { detail: "cannot predict tick $tick" } }
+        pingpong3d_mp.step_with_wire_inputs(mut game, inputs, .Some(map), mut events)?
+        await_decision(mut client, o, tick)?
+        // Only one speculative row is ever outstanding. Discard its event
+        // buffer on correction and commit only the settled version below.
+        if client.inner.pending_rollback_tick().is_some() {
+            let .RollbackAndResim { restore_tick, per_tick_inputs, .. } = client.inner.plan_step()
+                else { fail LabError { detail: "cannot correct tick $tick" } }
+            game.state = checkpoints.restore_cloned(restore_tick)?
+            for row in per_tick_inputs { pingpong3d_mp.step_with_wire_inputs(mut game, row, .Some(map), mut events)? }
+        }
+        let h = game.state_hash()
+        let decision = client.archive()[tick]
+        if decision.referee_state_hash.is_some() { stamped += 1 }
+        if (stamped != 0 && stamped != tick + 1) || (o.profile == .Competitive && stamped == 0) {
+            fail LabError { detail: "inconsistent referee evidence at tick $tick" }
+        }
+        report.duplicate_point_cues += commit_room_points(client.inner, decision, h,
+            game.state.score_team_a.to_u16(), game.state.score_team_b.to_u16(), events, mut cues)?
+        hashes.push(h)
+        // Repeat the previous hash in case a UDP acknowledgment was lost.
+        // Neutral clients reserve their result socket before the final hash
+        // lets the coordinator release and reopen the listening port.
+        if tick > 0 { client.report_state_hash(tick - 1, hashes[tick - 1])? }
+        if tick + 1 < o.ticks || stamped > 0 { client.report_state_hash(tick, h)? }
+        report.ticks_confirmed += 1
+    }
+    report.final_state_hash = game.state_hash()
+    report.score_team_a = game.state.score_team_a
+    report.score_team_b = game.state.score_team_b
+    report.confirmed_point_cues = cues.confirmed_points()
+    report.rollbacks = client.inner.stats().rollback_count
+    report.referee_verified = stamped == o.ticks
+    let offline = pingpong3d_mp.replay_decisions_offline(o.seed, o.seats, [0, 1, 0, 1], client.archive())?
+    report.offline_replay_hash = offline.final_state_hash
+    for tick in 0..o.ticks {
+        if hashes[tick] != offline.tick_hashes[tick] { fail LabError { detail: "offline replay mismatch at tick $tick" } }
+    }
+    if report.duplicate_point_cues != 0 || report.confirmed_point_cues != offline.point_winners.len() {
+        fail LabError { detail: "point cue count differs from replay" }
+    }
+    if stamped == 0 {
+        send_claim(mut client, o, token, RoomClaim {
+            initial_state_json: initial, final_hash: game.state_hash()
+            score_a: game.state.score_team_a.to_u16(), score_b: game.state.score_team_b.to_u16()
+        })?
+    } else {
+        for _ in 1..MATCH_GOODBYES { client.report_state_hash(o.ticks - 1, game.state_hash())? }
+    }
+    report.status = "MATCH"
+}
+
+priv fn run_consensus_join(o: ConsensusOptions, mut report: ConsensusJoinReport)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { LabError } {
+    play_consensus_seat(o, mut report) catch {
+        LabError { detail } => fail LabError { detail }
+        project.Error.Validation { detail } => fail LabError { detail }
+        myaku_net.Error.InvalidSequence => fail LabError { detail: "unexpected decision sequence" }
+        myaku_net.Error.Disconnected => fail LabError { detail: "consensus client disconnected" }
+        _ => fail LabError { detail: "consensus client transport or simulation failed" }
+    }
+}
+
+priv fn consensus_join(o: ConsensusOptions) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let report = ConsensusJoinReport { seat: o.seat }
+    if (try run_consensus_join(o, mut report)) is .Err(e) {
+        report.detail = e.detail.clone()
+        std.sys.Stdio.eprintln(report.detail)
+    }
+    let summary = "[Observed] ${report.status} seat=${o.seat} ticks=${report.ticks_confirmed} hash=${report.final_state_hash} score=${report.score_team_a}-${report.score_team_b}"
+    emit(if o.json { "${std.json.encode(report)}\n" } else { "$summary\n" }, report.status == "MATCH")
+}
