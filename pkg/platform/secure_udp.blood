@@ -1,0 +1,843 @@
+// MS v3. Fixed-width little-endian fields, except the nonce counter (big-endian).
+// One codec per authorized peer. The transport owns no simulation state.
+namespace platform
+
+pub const SECURE_UDP_VERSION: u8 = 3
+pub const SECURE_UDP_MAX_PLAIN: u64 = 1356
+pub const SECURE_UDP_RELAY_MAX_PLAIN: u64 = 1325
+pub const SECURE_UDP_SUITE: str = "X25519-Ed25519-ChaCha20Poly1305"
+
+@derive(Copy, Eq, Show)
+pub enum SecureUdpError {
+    Malformed
+    TooLarge
+    BadCookie
+    BadSignature
+    InvalidTicket
+    ExpiredTicket
+    BadCiphertext
+    NotReady
+    WrongPeer
+    StaleEpoch
+    Replayed
+    Exhausted
+    DevelopmentRequiresLoopback
+    ProviderUnavailable
+    EncryptionRequired
+    AuthenticationRequired
+    SeatAuthorizationRequired
+    Io
+    Timeout
+    RelayRejected
+    BudgetExceeded
+}
+
+@derive(Eq)
+pub enum TransportSecurityMode {
+    Secure
+    Development
+    Custom { provider_name: str }
+}
+
+pub fn TransportSecurityMode.default() -> TransportSecurityMode { .Secure }
+
+pub fn is_loopback_socket_addr(addr: std.sys.SocketAddr) -> bool {
+    match addr {
+        .V4 { ip, .. } => ip.bits() == std.sys.Ipv4Addr.LOCALHOST.bits()
+        .V6 { ip, .. } => ip.octets() == std.sys.Ipv6Addr.LOCALHOST.octets()
+    }
+}
+
+pub fn TransportSecurityMode.check_address(mode: TransportSecurityMode, addr: std.sys.SocketAddr) fails { SecureUdpError } {
+    if mode is .Development && !is_loopback_socket_addr(addr) { fail .DevelopmentRequiresLoopback }
+}
+
+pub trait CustomSecureTransportAdapter {
+    fn provider_name(a: Self) -> str
+    fn is_encrypted(a: Self) -> bool
+    fn is_authenticated(a: Self) -> bool
+    fn per_seat_authorized(a: Self) -> bool
+    fn handshake_ready(a: Self) -> bool
+    fn seal_frame(mut a: Self, plain: [u8]) -> Vec<u8> fails { SecureUdpError }
+    fn open_frame(mut a: Self, wire: [u8]) -> Vec<u8> fails { SecureUdpError }
+}
+
+pub fn TransportSecurityMode.require_custom<T: CustomSecureTransportAdapter + ?Discard>(
+    mode: TransportSecurityMode, adapter: T
+) fails { SecureUdpError } {
+    let .Custom { provider_name } = mode else { fail .ProviderUnavailable }
+    if provider_name.is_empty() || adapter.provider_name() != provider_name || !adapter.handshake_ready() {
+        fail .ProviderUnavailable
+    }
+    if !adapter.is_encrypted() { fail .EncryptionRequired }
+    if !adapter.is_authenticated() { fail .AuthenticationRequired }
+    if !adapter.per_seat_authorized() { fail .SeatAuthorizationRequired }
+}
+
+pub fn TransportSecurityMode.seal_custom<T: CustomSecureTransportAdapter + ?Discard>(
+    mode: TransportSecurityMode, mut adapter: T, plain: [u8]
+) -> Vec<u8> fails { SecureUdpError } {
+    mode.require_custom(adapter)?
+    adapter.seal_frame(plain)?
+}
+
+pub fn TransportSecurityMode.open_custom<T: CustomSecureTransportAdapter + ?Discard>(
+    mode: TransportSecurityMode, mut adapter: T, wire: [u8]
+) -> Vec<u8> fails { SecureUdpError } {
+    mode.require_custom(adapter)?
+    adapter.open_frame(wire)?
+}
+
+priv const MS_CLIENT_HELLO: u8 = 1
+priv const MS_COOKIE: u8 = 2
+priv const MS_SERVER_HELLO: u8 = 3
+priv const MS_CLIENT_AUTH: u8 = 4
+priv const MS_ACK: u8 = 5
+priv const MS_DATA: u8 = 6
+priv const MS_REKEY: u8 = 7
+priv const MS_CHALLENGE: u8 = 8
+priv const MS_RESPONSE: u8 = 9
+
+priv fn ms_header(kind: u8) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("MS")
+    b.push_byte(SECURE_UDP_VERSION)
+    b.push_byte(kind)
+    b
+}
+
+priv fn ms_kind(frame: [u8]) -> u8 fails { SecureUdpError } {
+    if frame.len() > 1400 { fail .TooLarge }
+    if frame.len() < 4 || frame[0] != 0x4D || frame[1] != 0x53 || frame[2] != SECURE_UDP_VERSION { fail .Malformed }
+    frame[3]
+}
+
+priv fn ms_key(bytes: [u8], off: u64) -> [u8; 32] {
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = bytes[off + i] }
+    key
+}
+
+pub fn secure_udp_entropy_live() -> [u8; 32] needs { std.sys.Random } fails { SecureUdpError } {
+    let bytes = std.sys.Random.bytes(32) catch { _ => fail SecureUdpError.Io }
+    defer { std.crypto.Wipe.wipe_in_place(mut bytes) }
+    ms_key(bytes, 0)
+}
+
+@derive(Copy)
+pub struct SecureSeatTicket {
+    pub room_id: u64
+    pub seat: u8
+    pub host_epoch: u32
+    pub guest_id_hash: u64
+    pub client_id_pub: [u8; 32]
+    pub issued_at_tick: u64
+    pub expires_at_tick: u64
+    pub nonce: u64
+    pub authority_sig: [u8; 64] = [0; 64]
+}
+
+priv fn SecureSeatTicket.body(t: SecureSeatTicket) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(t.room_id)
+    b.push_byte(t.seat)
+    b.push_u32_le(t.host_epoch)
+    b.push_u64_le(t.guest_id_hash)
+    b.push_bytes(t.client_id_pub)
+    b.push_u64_le(t.issued_at_tick)
+    b.push_u64_le(t.expires_at_tick)
+    b.push_u64_le(t.nonce)
+    b
+}
+
+priv fn ms_digest(domain: str, transcript: [u8], extra: [u8]) -> [u8; 32] {
+    let b = std.bytes.Bytes.new()
+    b.push_str(domain)
+    b.push_bytes(transcript)
+    b.push_bytes(extra)
+    std.crypto.sha256(b)
+}
+
+pub fn SecureSeatTicket.sign(mut t: SecureSeatTicket, authority_seed: [u8; 32]) {
+    t.authority_sig = std.crypto.ed25519_sign_bytes(authority_seed, ms_digest("myaku.secudp.v3.ticket", t.body(), []))
+}
+
+@derive(Copy)
+pub struct SecureSessionConfig {
+    pub room_id: u64
+    pub seat: u8
+    pub host_epoch: u32
+    pub conn_epoch: u32 = 1
+    pub client_peer: u32
+    pub host_peer: u32 = 0
+    pub host_pub: [u8; 32]
+    pub authority_pub: [u8; 32]
+}
+
+priv fn SecureSessionConfig.verify_ticket(cfg: SecureSessionConfig, ticket: [u8], client: [u8; 32], tick: u64)
+    fails { SecureUdpError } {
+    if ticket.len() != 141 || std.bytes.load_u64_le(ticket, 0) != cfg.room_id || ticket[8] != cfg.seat ||
+        std.bytes.load_u32_le(ticket, 9) != cfg.host_epoch || !std.crypto.ct_eq(ticket[21..53], client) {
+        fail .InvalidTicket
+    }
+    if tick < std.bytes.load_u64_le(ticket, 53) || tick >= std.bytes.load_u64_le(ticket, 61) { fail .ExpiredTicket }
+    let digest = ms_digest("myaku.secudp.v3.ticket", ticket[0..77], [])
+    if std.crypto.ed25519_verify_bytes(cfg.authority_pub, digest, ticket[77..141]) != .Valid { fail .BadSignature }
+}
+
+@derive(std.Json)
+pub struct SecureHandshakeSummary {
+    pub cipher_suite: str
+    pub peer_fingerprint: str
+    pub host_fingerprint: str
+    pub conn_epoch: u32
+    pub host_epoch: u32
+    pub packets_sent: u64
+    pub packets_received: u64
+}
+
+pub linear struct SecureCipherState {
+    priv key: std.crypto.Secret<[u8; 32]>
+    priv iv: std.crypto.Secret<[u8; 12]>
+}
+
+priv fn SecureCipherState.blank() -> SecureCipherState {
+    let k: [u8; 32] = [0; 32]
+    let iv: [u8; 12] = [0; 12]
+    SecureCipherState { key: std.crypto.Secret.from_mut(mut k), iv: std.crypto.Secret.from_mut(mut iv) }
+}
+
+priv fn SecureCipherState.close(move s: SecureCipherState) {
+    let SecureCipherState { key, iv } = move s
+    key.wipe()
+    iv.wipe()
+}
+
+priv fn SecureCipherState.derive(mut s: SecureCipherState, prk: [u8], label: str) fails { SecureUdpError } {
+    let k: [u8; 32] = [0; 32]
+    let iv: [u8; 12] = [0; 12]
+    std.crypto.hkdf_sha256_expand_into(prk, "$label.key", mut k) catch { _ => fail SecureUdpError.BadCiphertext }
+    std.crypto.hkdf_sha256_expand_into(prk, "$label.iv", mut iv) catch { _ => fail SecureUdpError.BadCiphertext }
+    std.mem.replace(mut s.key, std.crypto.Secret.from_mut(mut k)).wipe()
+    std.mem.replace(mut s.iv, std.crypto.Secret.from_mut(mut iv)).wipe()
+}
+
+priv fn SecureCipherState.nonce(s: SecureCipherState, epoch: u32, seq: u64) -> [u8; 12] {
+    let n: [u8; 12] = [0; 12]
+    let iv = s.iv.expose_bytes()
+    for i in 0..4 { n[i] = iv[i] ^ ((epoch >> ((3 - i) * 8).to_u32()) & 255).to_u8() }
+    for i in 0..8 { n[i + 4] = iv[i + 4] ^ ((seq >> ((7 - i) * 8)) & 255).to_u8() }
+    n
+}
+
+priv fn SecureCipherState.seal(s: SecureCipherState, epoch: u32, seq: u64, header: [u8], plain: [u8])
+    -> Vec<u8> fails { SecureUdpError } {
+    let key = ms_key(s.key.expose_bytes(), 0)
+    defer { std.crypto.Wipe.wipe_in_place(mut key) }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(header)
+    std.crypto.chacha20_poly1305_seal(key, s.nonce(epoch, seq), header, plain, mut out) catch { _ => fail SecureUdpError.BadCiphertext }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn SecureCipherState.open(s: SecureCipherState, epoch: u32, seq: u64, frame: [u8], offset: u64)
+    -> Vec<u8> fails { SecureUdpError } {
+    let key = ms_key(s.key.expose_bytes(), 0)
+    defer { std.crypto.Wipe.wipe_in_place(mut key) }
+    let out = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_open(key, s.nonce(epoch, seq), frame[0..offset], frame[offset..frame.len()], mut out) catch { _ => fail SecureUdpError.BadCiphertext }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(Copy, Eq)
+priv enum MsPhase { Initial, Cookie, Hello, Auth, Ack, Ready }
+
+pub linear struct SecureSessionCodec {
+    priv cfg: SecureSessionConfig
+    priv server: bool
+    priv phase: MsPhase = .Initial
+    priv id: std.crypto.Secret<[u8; 32]>
+    priv eph: std.crypto.Secret<[u8; 32]>
+    priv cookie: std.crypto.Secret<[u8; 32]>
+    priv ticket: Option<SecureSeatTicket>
+    priv client_pub: [u8; 32]
+    priv transcript: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv tx: SecureCipherState
+    priv rx: SecureCipherState
+    priv auth: SecureCipherState
+    priv tx_seq: u64 = 0
+    priv rx_seq: u64 = 0
+    priv rx_mask: u64 = 0
+    priv received: u64 = 0
+    priv flight: Vec<u8> = []
+    priv previous_digest: Option<[u8; 32]> = .None
+    priv handshake_peer: Option<std.sys.SocketAddr> = .None
+}
+
+priv fn ms_new(cfg: SecureSessionConfig, identity_seed: [u8; 32], entropy: [u8; 32], ticket: Option<SecureSeatTicket>)
+    -> SecureSessionCodec fails { SecureUdpError } {
+    let server = ticket.is_none()
+    let identity = std.crypto.ed25519_public(identity_seed)
+    if cfg.conn_epoch == 0 || cfg.host_peer == cfg.client_peer { fail .Malformed }
+    if !std.crypto.ed25519_public_key_valid(cfg.host_pub) || !std.crypto.ed25519_public_key_valid(cfg.authority_pub) ||
+        (server && identity != cfg.host_pub) { fail .BadSignature }
+    let ctx = std.bytes.Bytes.new()
+    ctx.push_str(if server { "myaku.secudp.v3.server" } else { "myaku.secudp.v3.client" })
+    ctx.push_u64_le(cfg.room_id)
+    ctx.push_byte(cfg.seat)
+    ctx.push_u32_le(cfg.host_epoch)
+    ctx.push_u32_le(cfg.conn_epoch)
+    let eph = std.crypto.hmac_sha256(entropy, ctx)
+    ctx.push_str(".cookie")
+    let cookie = std.crypto.hmac_sha256(entropy, ctx)
+    let seed = identity_seed
+    SecureSessionCodec {
+        cfg, server, ticket, client_pub: if server { [0; 32] } else { identity }
+        id: std.crypto.Secret.from_mut(mut seed)
+        eph: std.crypto.Secret.from_mut(mut eph)
+        cookie: std.crypto.Secret.from_mut(mut cookie)
+        tx: SecureCipherState.blank(), rx: SecureCipherState.blank(), auth: SecureCipherState.blank()
+    }
+}
+
+/// Entropy must be fresh and independent of the long-lived signing seed on every attempt.
+pub fn SecureSessionCodec.client(cfg: SecureSessionConfig, seed: [u8; 32], ticket: SecureSeatTicket, entropy: [u8; 32])
+    -> SecureSessionCodec fails { SecureUdpError } {
+    ms_new(cfg, seed, entropy, .Some(ticket))?
+}
+
+pub fn SecureSessionCodec.server(cfg: SecureSessionConfig, seed: [u8; 32], entropy: [u8; 32])
+    -> SecureSessionCodec fails { SecureUdpError } {
+    ms_new(cfg, seed, entropy, .None)?
+}
+
+/// For a multiplexed listener, answer secure_udp_cookie first. Allocate a peer
+/// only after the retry validates against the listener's current cookie secret.
+/// Pass the same retry to process_handshake_packet to emit ServerHello.
+pub fn SecureSessionCodec.server_after_cookie(cfg: SecureSessionConfig, seed: [u8; 32], entropy: [u8; 32],
+    src: std.sys.SocketAddr, hello: [u8], cookie_secret: [u8; 32]) -> SecureSessionCodec fails { SecureUdpError } {
+    if secure_udp_cookie(src, hello, cookie_secret)?.is_some() { fail .BadCookie }
+    let server = SecureSessionCodec.server(cfg, seed, entropy)?
+    let secret = cookie_secret
+    std.mem.replace(mut server.cookie, std.crypto.Secret.from_mut(mut secret)).wipe()
+    move server
+}
+
+pub fn SecureSessionCodec.client_live(cfg: SecureSessionConfig, seed: [u8; 32], ticket: SecureSeatTicket)
+    -> SecureSessionCodec needs { std.sys.Random } fails { SecureUdpError } {
+    let entropy = secure_udp_entropy_live()?
+    defer { std.crypto.Wipe.wipe_in_place(mut entropy) }
+    SecureSessionCodec.client(cfg, seed, ticket, entropy)?
+}
+
+pub fn SecureSessionCodec.server_live(cfg: SecureSessionConfig, seed: [u8; 32])
+    -> SecureSessionCodec needs { std.sys.Random } fails { SecureUdpError } {
+    let entropy = secure_udp_entropy_live()?
+    defer { std.crypto.Wipe.wipe_in_place(mut entropy) }
+    SecureSessionCodec.server(cfg, seed, entropy)?
+}
+
+pub fn SecureSessionCodec.close(move c: SecureSessionCodec) {
+    let SecureSessionCodec { id, eph, cookie, tx, rx, auth, .. } = move c
+    id.wipe()
+    eph.wipe()
+    cookie.wipe()
+    tx.close()
+    rx.close()
+    auth.close()
+}
+
+pub fn SecureSessionCodec.ready(c: SecureSessionCodec) -> bool { c.phase == .Ready }
+pub fn SecureSessionCodec.config(c: SecureSessionCodec) -> SecureSessionConfig { c.cfg }
+pub fn SecureSessionCodec.local_peer(c: SecureSessionCodec) -> u32 { if c.server { c.cfg.host_peer } else { c.cfg.client_peer } }
+pub fn SecureSessionCodec.remote_peer(c: SecureSessionCodec) -> u32 { if c.server { c.cfg.client_peer } else { c.cfg.host_peer } }
+
+priv fn ms_fingerprint(key: [u8]) -> str {
+    let hex = std.enc.hex_32(std.crypto.sha256(key))
+    hex[0..16].clone()
+}
+
+pub fn SecureSessionCodec.summary(c: SecureSessionCodec) -> SecureHandshakeSummary fails { SecureUdpError } {
+    if !c.ready() { fail .NotReady }
+    SecureHandshakeSummary {
+        cipher_suite: SECURE_UDP_SUITE
+        peer_fingerprint: ms_fingerprint(if c.server { c.client_pub } else { c.cfg.host_pub })
+        host_fingerprint: ms_fingerprint(c.cfg.host_pub)
+        conn_epoch: c.cfg.conn_epoch, host_epoch: c.cfg.host_epoch
+        packets_sent: c.tx_seq, packets_received: c.received
+    }
+}
+
+priv fn ms_addr(mut b: std.bytes.Bytes, addr: std.sys.SocketAddr) {
+    match addr {
+        .V4 { ip, .. } => {
+            b.push_byte(4)
+            b.push_bytes(ip.octets())
+        }
+        .V6 { ip, scope_id, .. } => {
+            b.push_byte(6)
+            b.push_bytes(ip.octets())
+            b.push_u32_le(scope_id)
+        }
+    }
+    b.push_u16_le(addr.port())
+}
+
+/// Stateless preflight. A listener can reply without constructing a codec or storing a source.
+pub fn secure_udp_cookie(src: std.sys.SocketAddr, hello: [u8], secret: [u8]) -> Option<Vec<u8>> fails { SecureUdpError } {
+    if ms_kind(hello)? != MS_CLIENT_HELLO || (hello.len() != 97 && hello.len() != 129) || secret.len() != 32 {
+        fail .Malformed
+    }
+    let b = std.bytes.Bytes.new()
+    ms_addr(mut b, src)
+    b.push_bytes(hello[17..49])
+    b.push_bytes(hello[4..13])
+    let mac = std.crypto.hmac_sha256(secret, b)
+    if hello.len() == 129 {
+        if !std.crypto.ct_eq(mac, hello[97..129]) { fail .BadCookie }
+        return .None
+    }
+    let packet = ms_header(MS_COOKIE)
+    packet.push_bytes(mac)
+    .Some(std.bytes.Bytes.into_vec(move packet))
+}
+
+priv fn SecureSessionCodec.write_identity(c: SecureSessionCodec, mut b: std.bytes.Bytes) {
+    let k = ms_key(c.eph.expose_bytes(), 0)
+    defer { std.crypto.Wipe.wipe_in_place(mut k) }
+    b.push_bytes(std.crypto.x25519_public(k))
+    b.push_bytes(c.id.ed25519_public())
+    let nonce = std.crypto.hmac_sha256(k, "myaku.secudp.v3.nonce")
+    b.push_bytes(nonce[0..16])
+}
+
+priv fn SecureSessionCodec.hello(c: SecureSessionCodec) -> std.bytes.Bytes {
+    let b = ms_header(MS_CLIENT_HELLO)
+    b.push_u64_le(c.cfg.room_id)
+    b.push_byte(c.cfg.seat)
+    b.push_u32_le(c.cfg.host_epoch)
+    c.write_identity(mut b)
+    b
+}
+
+pub fn SecureSessionCodec.start(mut c: SecureSessionCodec) -> Vec<u8> fails { SecureUdpError } {
+    if c.server || c.phase != .Initial { fail .NotReady }
+    c.phase = .Cookie
+    c.flight = std.bytes.Bytes.into_vec(c.hello())
+    c.flight.clone()
+}
+
+priv fn SecureSessionCodec.derive(mut c: SecureSessionCodec, peer: [u8; 32]) fails { SecureUdpError } {
+    let eph = ms_key(c.eph.expose_bytes(), 0)
+    defer { std.crypto.Wipe.wipe_in_place(mut eph) }
+    let shared = std.crypto.x25519_shared(eph, peer) catch { _ => fail SecureUdpError.BadCiphertext }
+    defer { std.crypto.Wipe.wipe_in_place(mut shared) }
+    let prk = std.crypto.hkdf_sha256_extract(std.crypto.sha256(c.transcript), shared)
+    defer { std.crypto.Wipe.wipe_in_place(mut prk) }
+    c.auth.derive(prk, "myaku.secudp.v3.auth")?
+    c.tx.derive(prk, if c.server { "myaku.secudp.v3.s2c" } else { "myaku.secudp.v3.c2s" })?
+    c.rx.derive(prk, if c.server { "myaku.secudp.v3.c2s" } else { "myaku.secudp.v3.s2c" })?
+    c.eph.zeroize()
+    c.id.zeroize()
+    c.cookie.zeroize()
+}
+
+priv fn SecureSessionCodec.transcribe(mut c: SecureSessionCodec, unsigned_hello: [u8]) {
+    c.transcript.push_bytes(unsigned_hello)
+    c.transcript.push_u32_le(c.cfg.client_peer)
+    c.transcript.push_u32_le(c.cfg.host_peer)
+}
+
+priv fn SecureSessionCodec.accept_hello(mut c: SecureSessionCodec, src: std.sys.SocketAddr, f: [u8])
+    -> Vec<u8> fails { SecureUdpError } {
+    if secure_udp_cookie(src, f, c.cookie.expose_bytes())? is .Some(reply) { return reply }
+    if std.bytes.load_u64_le(f, 4) != c.cfg.room_id || f[12] != c.cfg.seat || std.bytes.load_u32_le(f, 13) != c.cfg.host_epoch {
+        fail .InvalidTicket
+    }
+    let client = ms_key(f, 49)
+    if !std.crypto.ed25519_public_key_valid(client) { fail .BadSignature }
+    let response = ms_header(MS_SERVER_HELLO)
+    c.write_identity(mut response)
+    response.push_u32_le(c.cfg.conn_epoch)
+    c.transcript.clear()
+    c.transcript.push_bytes(f)
+    c.transcribe(response)
+    response.push_bytes(c.id.ed25519_sign_bytes(ms_digest("myaku.secudp.v3.sh", c.transcript, [])))
+    c.derive(ms_key(f, 17))?
+    c.client_pub = client
+    c.phase = .Auth
+    std.bytes.Bytes.into_vec(move response)
+}
+
+priv fn SecureSessionCodec.authenticate_host(mut c: SecureSessionCodec, f: [u8]) -> Vec<u8> fails { SecureUdpError } {
+    if f.len() != 152 { fail .Malformed }
+    if !std.crypto.ct_eq(c.cfg.host_pub, f[36..68]) { fail .BadSignature }
+    if std.bytes.load_u32_le(f, 84) != c.cfg.conn_epoch { fail .StaleEpoch }
+    let .Some(ticket) = c.ticket else { fail .InvalidTicket }
+    // A rejected signature must not append attacker-controlled bytes to the transcript.
+    let original = std.mem.replace(mut c.transcript, std.bytes.Bytes.new())
+    c.transcript.push_bytes(original)
+    errdefer { c.transcript = move original }
+    c.transcribe(f[0..88])
+    let digest = ms_digest("myaku.secudp.v3.sh", c.transcript, [])
+    if std.crypto.ed25519_verify_bytes(c.cfg.host_pub, digest, f[88..152]) != .Valid { fail .BadSignature }
+    let b = ticket.body()
+    b.push_bytes(ticket.authority_sig)
+    let sig = c.id.ed25519_sign_bytes(ms_digest("myaku.secudp.v3.ca", c.transcript, b))
+    b.push_bytes(sig)
+    c.derive(ms_key(f, 4))?
+    defer { std.crypto.Wipe.wipe_in_place(mut b) }
+    let auth = c.auth.seal(c.cfg.conn_epoch, 0, ms_header(MS_CLIENT_AUTH), b)?
+    c.auth.key.zeroize()
+    c.auth.iv.zeroize()
+    c.ticket = .None
+    c.phase = .Ack
+    auth
+}
+
+priv fn SecureSessionCodec.ack_body(c: SecureSessionCodec) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(SECURE_UDP_SUITE)
+    b.push_u64_le(c.cfg.room_id)
+    b.push_byte(c.cfg.seat)
+    b.push_u32_le(c.cfg.host_epoch)
+    b.push_u32_le(c.cfg.conn_epoch)
+    b
+}
+
+/// Duplicate flights get the exact cached ciphertext, never a second seal at nonce zero.
+/// The first cookie exchange stores nothing on the server.
+pub fn SecureSessionCodec.process_handshake_packet(mut c: SecureSessionCodec, src: std.sys.SocketAddr, frame: [u8], tick: u64)
+    -> Vec<u8> fails { SecureUdpError } {
+    let kind = ms_kind(frame)?
+    if c.handshake_peer is .Some(peer) && !socket_addr_eq(src, peer) { fail .WrongPeer }
+    if c.phase == .Initial && c.server && kind == MS_CLIENT_HELLO && frame.len() == 97 {
+        return c.accept_hello(src, frame)?
+    }
+    let digest = std.crypto.sha256(frame)
+    if c.previous_digest is .Some(prev) && std.crypto.ct_eq(prev, digest) { return c.flight.clone() }
+    let next = c.advance_handshake(src, frame, tick, kind)?
+    c.handshake_peer = .Some(src)
+    c.previous_digest = .Some(digest)
+    c.flight = move next
+    c.flight.clone()
+}
+
+priv fn SecureSessionCodec.advance_handshake(mut c: SecureSessionCodec, src: std.sys.SocketAddr, frame: [u8], tick: u64, kind: u8)
+    -> Vec<u8> fails { SecureUdpError } {
+    if c.server && c.phase == .Initial { return c.accept_hello(src, frame)? }
+    if c.phase == .Cookie && kind == MS_COOKIE && frame.len() == 36 {
+        let b = c.hello()
+        b.push_bytes(frame[4..36])
+        c.transcript.push_bytes(b)
+        c.phase = .Hello
+        return std.bytes.Bytes.into_vec(move b)
+    }
+    if c.phase == .Hello && kind == MS_SERVER_HELLO { return c.authenticate_host(frame)? }
+    if c.phase == .Auth && kind == MS_CLIENT_AUTH && frame.len() == 225 {
+        let plain = c.auth.open(c.cfg.conn_epoch, 0, frame, 4)?
+        defer { std.crypto.Wipe.wipe_in_place(mut plain) }
+        c.cfg.verify_ticket(plain[0..141], c.client_pub, tick)?
+        let digest = ms_digest("myaku.secudp.v3.ca", c.transcript, plain[0..141])
+        if std.crypto.ed25519_verify_bytes(c.client_pub, digest, plain[141..205]) != .Valid { fail .BadSignature }
+        let reply = c.tx.seal(c.cfg.conn_epoch, 0, ms_header(MS_ACK), c.ack_body())?
+        c.auth.key.zeroize()
+        c.auth.iv.zeroize()
+        c.phase = .Ready
+        return reply
+    }
+    if c.phase == .Ack && kind == MS_ACK && frame.len() >= 20 {
+        let plain = c.rx.open(c.cfg.conn_epoch, 0, frame, 4)?
+        if !std.crypto.ct_eq(plain, c.ack_body()) { fail .BadCiphertext }
+        c.phase = .Ready
+        return []
+    }
+    fail .NotReady
+}
+
+priv fn ms_seal_kind(mut c: SecureSessionCodec, kind: u8, plain: [u8]) -> Vec<u8> fails { SecureUdpError } {
+    if !c.ready() { fail .NotReady }
+    if plain.len() > SECURE_UDP_MAX_PLAIN { fail .TooLarge }
+    if c.tx_seq == std.u64.MAX { fail .Exhausted }
+    c.tx_seq += 1
+    let b = ms_header(kind)
+    b.push_u64_le(c.cfg.room_id)
+    b.push_u32_le(c.local_peer())
+    b.push_u32_le(c.cfg.conn_epoch)
+    b.push_u64_le(c.tx_seq)
+    c.tx.seal(c.cfg.conn_epoch, c.tx_seq, b, plain)?
+}
+
+pub fn SecureSessionCodec.seal_data(mut c: SecureSessionCodec, plain: [u8]) -> Vec<u8> fails { SecureUdpError } {
+    ms_seal_kind(mut c, MS_DATA, plain)?
+}
+
+priv fn ms_open_kind(mut c: SecureSessionCodec, kind: u8, wire: [u8], moving: bool)
+    -> Vec<u8> fails { SecureUdpError } {
+    if !c.ready() { fail .NotReady }
+    if ms_kind(wire)? != kind || wire.len() < 44 { fail .Malformed }
+    if std.bytes.load_u64_le(wire, 4) != c.cfg.room_id || std.bytes.load_u32_le(wire, 12) != c.remote_peer() { fail .WrongPeer }
+    if std.bytes.load_u32_le(wire, 16) != c.cfg.conn_epoch { fail .StaleEpoch }
+    let seq = std.bytes.load_u64_le(wire, 20)
+    let bit: u64 = 1
+    if seq == 0 { fail .Replayed }
+    if seq <= c.rx_seq {
+        let behind = c.rx_seq - seq
+        if moving || behind >= 64 || (c.rx_mask & (bit << behind)) != 0 { fail .Replayed }
+    }
+    let plain = c.rx.open(c.cfg.conn_epoch, seq, wire, 28)?
+    // Never advance the receive window until the header and ciphertext authenticate.
+    if seq > c.rx_seq {
+        let ahead = seq - c.rx_seq
+        c.rx_mask = if ahead >= 64 { bit } else { (c.rx_mask << ahead) | bit }
+        c.rx_seq = seq
+    } else {
+        c.rx_mask = c.rx_mask | (bit << (c.rx_seq - seq))
+    }
+    c.received += 1
+    plain
+}
+
+/// Authenticated rotation request. Both peers must still run reconnect_peer with
+/// fresh ephemerals and a verified seat ticket before entering the next epoch.
+pub fn SecureSessionCodec.seal_rekey(mut c: SecureSessionCodec, next_epoch: u32) -> Vec<u8> fails { SecureUdpError } {
+    if next_epoch <= c.cfg.conn_epoch { fail .StaleEpoch }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(next_epoch)
+    ms_seal_kind(mut c, MS_REKEY, b)?
+}
+
+pub fn SecureSessionCodec.open_rekey(mut c: SecureSessionCodec, frame: [u8]) -> u32 fails { SecureUdpError } {
+    let b = ms_open_kind(mut c, MS_REKEY, frame, true)?
+    if b.len() != 4 { fail .Malformed }
+    let next = std.bytes.load_u32_le(b, 0)
+    if next <= c.cfg.conn_epoch { fail .StaleEpoch }
+    next
+}
+
+pub fn SecureSessionCodec.open_data(mut c: SecureSessionCodec, wire: [u8]) -> Vec<u8> fails { SecureUdpError } {
+    ms_open_kind(mut c, MS_DATA, wire, false)?
+}
+
+// NativeGns reports availability and connection state, not seat or cipher guarantees.
+// Carry an authenticated MS session over its message channel.
+pub linear struct GnsSecureAdapter {
+    priv codec: SecureSessionCodec
+    priv connected: bool
+}
+
+pub fn GnsSecureAdapter.wrap(session: GnsNativeSession, move codec: SecureSessionCodec) -> GnsSecureAdapter {
+    let live = session.capabilities().available && session.connection != 0 &&
+        (session.connection_metrics() ?? GnsConnectionMetrics {}).state == GNS_STATE_CONNECTED
+    GnsSecureAdapter { codec: move codec, connected: live }
+}
+
+pub fn GnsSecureAdapter.close(move a: GnsSecureAdapter) {
+    let GnsSecureAdapter { codec, .. } = move a
+    codec.close()
+}
+
+impl CustomSecureTransportAdapter for GnsSecureAdapter {
+    fn provider_name(_a: GnsSecureAdapter) -> str { "NativeGns" }
+    fn is_encrypted(a: GnsSecureAdapter) -> bool { a.codec.ready() }
+    fn is_authenticated(a: GnsSecureAdapter) -> bool { a.codec.ready() }
+    fn per_seat_authorized(a: GnsSecureAdapter) -> bool { a.codec.ready() }
+    fn handshake_ready(a: GnsSecureAdapter) -> bool { a.connected && a.codec.ready() }
+    fn seal_frame(mut a: GnsSecureAdapter, plain: [u8]) -> Vec<u8> fails { SecureUdpError } {
+        if !a.connected { fail .ProviderUnavailable }
+        a.codec.seal_data(plain)?
+    }
+    fn open_frame(mut a: GnsSecureAdapter, wire: [u8]) -> Vec<u8> fails { SecureUdpError } {
+        if !a.connected { fail .ProviderUnavailable }
+        a.codec.open_data(wire)?
+    }
+}
+
+/// Nonblocking socket shared by the direct and relay paths. Raw I/O stays inside platform.
+pub linear struct SecureUdpSocket {
+    priv fd: std.os.Fd
+    priv addr: std.sys.SocketAddr
+    priv mode: TransportSecurityMode
+    priv peer: Option<std.sys.SocketAddr> = .None
+}
+
+pub fn SecureUdpSocket.bind(addr: std.sys.SocketAddr, mode: TransportSecurityMode = .Secure)
+    -> SecureUdpSocket needs { std.sys.Net } fails { SecureUdpError } {
+    mode.check_address(addr)?
+    if mode is .Custom { .. } { fail .ProviderUnavailable }
+    let fd = std.sys.bind_udp(addr) catch { _ => fail SecureUdpError.Io }
+    errdefer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => fail SecureUdpError.Io }
+    let port = std.sys.Net.local_port(fd) catch { _ => fail SecureUdpError.Io }
+    SecureUdpSocket { fd: move fd, addr: addr.with_port(port), mode: if mode is .Development { .Development } else { .Secure } }
+}
+
+pub fn SecureUdpSocket.local_addr(s: SecureUdpSocket) -> std.sys.SocketAddr { s.addr }
+
+pub fn SecureUdpSocket.register_peer(mut s: SecureUdpSocket, remote: std.sys.SocketAddr) fails { SecureUdpError } {
+    s.mode.check_address(remote)?
+    if remote.port() == 0 { fail .WrongPeer }
+    s.peer = .Some(remote)
+}
+
+pub fn SecureUdpSocket.wait_readable(s: SecureUdpSocket, timeout_ns: u64) -> bool needs { std.sys.Poll } fails { SecureUdpError } {
+    let poller = std.sys.Poll.open() catch { _ => fail SecureUdpError.Io }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, s.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { _ => fail SecureUdpError.Io }
+    let events: Vec<std.sys.PollEvent> = []
+    let n = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) catch { _ => fail SecureUdpError.Io }
+    n > 0
+}
+
+priv fn ms_send(s: SecureUdpSocket, addr: std.sys.SocketAddr, wire: [u8]) needs { std.sys.Net } fails { SecureUdpError } {
+    s.mode.check_address(addr)?
+    if wire.len() > 1400 { fail .TooLarge }
+    let n = std.sys.Net.send_to(s.fd, addr, wire) catch { _ => fail SecureUdpError.Io }
+    if n != wire.len() { fail .Io }
+}
+
+priv fn ms_recv(s: SecureUdpSocket, mut b: std.bytes.Bytes) -> Option<std.sys.SocketAddr>
+    needs { std.sys.Net } fails { SecureUdpError } {
+    b.clear()
+    let info = std.sys.Net.recv_from(s.fd, mut b, 1401) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return .None
+        _ => fail SecureUdpError.Io
+    }
+    if info.len > 1400 { fail .TooLarge }
+    s.mode.check_address(info.addr)?
+    .Some(info.addr)
+}
+
+pub fn SecureUdpSocket.send_development(s: SecureUdpSocket, payload: [u8]) needs { std.sys.Net } fails { SecureUdpError } {
+    if s.mode != .Development { fail .EncryptionRequired }
+    let .Some(peer) = s.peer else { fail .WrongPeer }
+    ms_send(s, peer, payload)?
+}
+
+pub fn SecureUdpSocket.recv_development(s: SecureUdpSocket) -> Option<Vec<u8>> needs { std.sys.Net } fails { SecureUdpError } {
+    if s.mode != .Development { fail .EncryptionRequired }
+    let .Some(peer) = s.peer else { fail .WrongPeer }
+    let b = std.bytes.Bytes.new()
+    let .Some(src) = ms_recv(s, mut b)? else { return .None }
+    if !socket_addr_eq(src, peer) { fail .WrongPeer }
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+pub fn SecureUdpSocket.close(move s: SecureUdpSocket) needs { std.sys.Net } {
+    let SecureUdpSocket { fd, .. } = move s
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub linear struct SecureUdpEndpoint {
+    priv socket: SecureUdpSocket
+    priv codec: SecureSessionCodec
+}
+
+pub fn SecureUdpEndpoint.bind(addr: std.sys.SocketAddr, move codec: SecureSessionCodec)
+    -> SecureUdpEndpoint needs { std.sys.Net } fails { SecureUdpError } {
+    errdefer { codec.close() }
+    SecureUdpEndpoint { socket: SecureUdpSocket.bind(addr)?, codec: move codec }
+}
+
+pub fn SecureUdpEndpoint.from_socket(move socket: SecureUdpSocket, move codec: SecureSessionCodec)
+    -> SecureUdpEndpoint needs { std.sys.Net } fails { SecureUdpError } {
+    if socket.mode != .Secure || codec.phase != .Initial {
+        socket.close()
+        codec.close()
+        fail .NotReady
+    }
+    SecureUdpEndpoint { socket: move socket, codec: move codec }
+}
+
+pub fn SecureUdpEndpoint.local_addr(e: SecureUdpEndpoint) -> std.sys.SocketAddr { e.socket.local_addr() }
+pub fn SecureUdpEndpoint.ready(e: SecureUdpEndpoint) -> bool { e.codec.ready() }
+pub fn SecureUdpEndpoint.summary(e: SecureUdpEndpoint) -> SecureHandshakeSummary fails { SecureUdpError } { e.codec.summary()? }
+
+pub fn SecureUdpEndpoint.connect(mut e: SecureUdpEndpoint, remote: std.sys.SocketAddr)
+    needs { std.sys.Net } fails { SecureUdpError } {
+    if e.codec.server || e.codec.phase != .Initial { fail .NotReady }
+    e.socket.register_peer(remote)?
+    ms_send(e.socket, remote, e.codec.start()?)?
+}
+
+pub fn SecureUdpEndpoint.retry_handshake(e: SecureUdpEndpoint) needs { std.sys.Net } fails { SecureUdpError } {
+    let .Some(peer) = e.socket.peer else { fail .NotReady }
+    if e.ready() || e.codec.flight.is_empty() { fail .NotReady }
+    ms_send(e.socket, peer, e.codec.flight)?
+}
+
+pub fn SecureUdpEndpoint.poll(mut e: SecureUdpEndpoint, now_tick: u64) -> Option<Vec<u8>>
+    needs { std.sys.Net } fails { SecureUdpError } {
+    let b = std.bytes.Bytes.new()
+    let .Some(src) = ms_recv(e.socket, mut b)? else { return .None }
+    if e.codec.ready() && ms_kind(b)? == MS_DATA {
+        let .Some(peer) = e.socket.peer else { fail .WrongPeer }
+        let moving = !socket_addr_eq(peer, src)
+        let plain = ms_open_kind(mut e.codec, MS_DATA, b, moving)?
+        if moving { e.socket.register_peer(src)? }
+        return .Some(plain)
+    }
+    if e.socket.peer is .Some(expected) && !socket_addr_eq(src, expected) { fail .WrongPeer }
+    let response = e.codec.process_handshake_packet(src, b, now_tick)?
+    if e.codec.phase != .Initial { e.socket.register_peer(src)? }
+    if !response.is_empty() { ms_send(e.socket, src, response)? }
+    .None
+}
+
+pub fn SecureUdpEndpoint.send(mut e: SecureUdpEndpoint, plain: [u8]) needs { std.sys.Net } fails { SecureUdpError } {
+    let .Some(remote) = e.socket.peer else { fail .NotReady }
+    ms_send(e.socket, remote, e.codec.seal_data(plain)?)?
+}
+
+priv fn SecureUdpEndpoint.replace_session(mut e: SecureUdpEndpoint, move fresh: SecureSessionCodec)
+    fails { SecureUdpError } {
+    errdefer { fresh.close() }
+    let old = e.codec.cfg
+    let next = fresh.cfg
+    if !e.ready() || fresh.phase != .Initial || fresh.server != e.codec.server || next.conn_epoch <= old.conn_epoch ||
+        next.room_id != old.room_id || next.seat != old.seat || next.client_peer != old.client_peer ||
+        next.authority_pub != old.authority_pub || (!fresh.server && fresh.client_pub != e.codec.client_pub) {
+        fail .StaleEpoch
+    }
+    std.mem.replace(mut e.codec, move fresh).close()
+    e.socket.peer = .None
+}
+
+pub fn SecureUdpEndpoint.reconnect_peer(mut e: SecureUdpEndpoint, move fresh: SecureSessionCodec) fails { SecureUdpError } {
+    if fresh.cfg.host_epoch != e.codec.cfg.host_epoch || fresh.cfg.host_pub != e.codec.cfg.host_pub ||
+        fresh.cfg.host_peer != e.codec.cfg.host_peer {
+        fresh.close()
+        fail .StaleEpoch
+    }
+    e.replace_session(move fresh)?
+}
+
+/// Authority approval pins the successor's key and peer to this room and host epoch.
+pub fn secure_host_digest(cfg: SecureSessionConfig) -> [u8; 32] {
+    let b = std.bytes.Bytes.new()
+    b.push_str("myaku.secudp.v3.host")
+    b.push_u64_le(cfg.room_id)
+    b.push_u32_le(cfg.host_epoch)
+    b.push_u32_le(cfg.host_peer)
+    b.push_bytes(cfg.host_pub)
+    std.crypto.sha256(b)
+}
+
+pub fn SecureUdpEndpoint.migrate_host_epoch(mut e: SecureUdpEndpoint, move fresh: SecureSessionCodec, approval: [u8; 64])
+    fails { SecureUdpError } {
+    if fresh.cfg.host_epoch <= e.codec.cfg.host_epoch || fresh.cfg.host_pub == e.codec.cfg.host_pub {
+        fresh.close()
+        fail .StaleEpoch
+    }
+    if std.crypto.ed25519_verify_bytes(e.codec.cfg.authority_pub, secure_host_digest(fresh.cfg), approval) != .Valid {
+        fresh.close()
+        fail .BadSignature
+    }
+    e.replace_session(move fresh)?
+}
+
+pub fn SecureUdpEndpoint.close(move e: SecureUdpEndpoint) needs { std.sys.Net } {
+    let SecureUdpEndpoint { socket, codec } = move e
+    codec.close()
+    socket.close()
+}

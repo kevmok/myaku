@@ -1,0 +1,635 @@
+// Route measurements and transport changes stay outside the simulation.
+namespace platform
+
+@derive(Copy, Eq, Show)
+pub enum LiveProbeStatus { Reachable, Unreachable, SkippedForPrivacy }
+
+@derive(Copy)
+pub struct LiveRouteProbeResult {
+    pub status: LiveProbeStatus = .Unreachable
+    pub reachable: bool = false
+    pub probes_sent: u32 = 0
+    pub sample_count: u32 = 0
+    pub rtt_ms: u32 = 0
+    pub jitter_ms: u32 = 0
+    pub loss_ppm: u32 = 0
+    pub observed_reflexive_addr: Option<std.sys.SocketAddr> = .None
+    pub measured_at_tick: u64
+}
+
+pub fn LiveRouteProbeResult.to_sample(r: LiveRouteProbeResult, now_tick: u64) -> myaku_net.RouteProbeSample {
+    if !r.reachable || now_tick < r.measured_at_tick { return myaku_net.RouteProbeSample.unknown() }
+    myaku_net.RouteProbeSample {
+        known: true, rtt_ms: r.rtt_ms, jitter_ms: r.jitter_ms, loss_ppm: r.loss_ppm
+        sample_count: r.sample_count, age_ticks: now_tick - r.measured_at_tick
+    }
+}
+
+// Ping is padded to the longest pong. A spoofed source cannot amplify traffic.
+priv fn probe_ping(id: u64, seq: u32, nonce: [u8], sent_at_ns: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("MP")
+    b.push_byte(1)
+    b.push_byte(1)
+    b.push_u64_le(id)
+    b.push_u32_le(seq)
+    b.push_bytes(nonce[0..16])
+    b.push_u64_le(sent_at_ns)
+    for _ in 0..23 { b.push_byte(0) }
+    b
+}
+
+priv fn probe_is_ping(f: [u8]) -> bool {
+    f.len() == 63 && f[0] == 0x4D && f[1] == 0x50 && f[2] == 1 && f[3] == 1
+}
+
+priv fn probe_respond(s: SecureUdpSocket, src: std.sys.SocketAddr, f: [u8]) needs { std.sys.Net } fails { SecureUdpError } {
+    if !probe_is_ping(f) { fail .Malformed }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(f[0..3])
+    b.push_byte(2)
+    b.push_bytes(f[4..40])
+    ms_addr(mut b, src)
+    ms_send(s, src, b)?
+}
+
+priv fn probe_echo(f: [u8], ping: [u8]) -> Option<std.sys.SocketAddr> {
+    if f.len() < 47 || f[3] != 2 || !std.crypto.ct_eq(f[0..3], ping[0..3]) || !std.crypto.ct_eq(f[4..40], ping[4..40]) {
+        return .None
+    }
+    if f[40] == 4 && f.len() == 47 {
+        let ip = std.sys.Ipv4Addr.from_octets([f[41], f[42], f[43], f[44]])
+        return .Some(std.sys.SocketAddr.v4(ip, std.bytes.load_u16_le(f, 45)))
+    }
+    if f[40] == 6 && f.len() == 63 {
+        let octets: [u8; 16] = [0; 16]
+        for i in 0..16 { octets[i] = f[41 + i] }
+        return .Some(std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr.from_octets(octets),
+            std.bytes.load_u16_le(f, 61), std.bytes.load_u32_le(f, 57)))
+    }
+    .None
+}
+
+pub linear struct UdpProbeResponder {
+    priv socket: SecureUdpSocket
+}
+
+pub fn UdpProbeResponder.bind(addr: std.sys.SocketAddr) -> UdpProbeResponder needs { std.sys.Net } fails { SecureUdpError } {
+    UdpProbeResponder { socket: SecureUdpSocket.bind(addr)? }
+}
+
+pub fn UdpProbeResponder.local_addr(r: UdpProbeResponder) -> std.sys.SocketAddr { r.socket.local_addr() }
+
+pub fn UdpProbeResponder.respond_once(r: UdpProbeResponder, timeout_ns: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { SecureUdpError } {
+    if !r.socket.wait_readable(timeout_ns)? { return false }
+    let buf = std.bytes.Bytes.new()
+    let .Some(src) = ms_recv(r.socket, mut buf)? else { return false }
+    if !probe_is_ping(buf) { return false }
+    probe_respond(r.socket, src, buf)?
+    true
+}
+
+pub fn UdpProbeResponder.close(move r: UdpProbeResponder) needs { std.sys.Net } {
+    let UdpProbeResponder { socket } = move r
+    socket.close()
+}
+
+pub linear struct UdpRouteProber {
+    priv socket: SecureUdpSocket
+    priv privacy_relay_only: bool
+    priv entropy: std.crypto.Secret<[u8; 32]>
+    priv id: u64 = 0
+    priv sent: u64 = 0
+}
+
+pub fn UdpRouteProber.bind(addr: std.sys.SocketAddr, privacy_relay_only: bool, entropy: [u8; 32])
+    -> UdpRouteProber needs { std.sys.Net } fails { SecureUdpError } {
+    let socket = SecureUdpSocket.bind(addr)?
+    let seed = entropy
+    UdpRouteProber { socket: move socket, privacy_relay_only, entropy: std.crypto.Secret.from_mut(mut seed) }
+}
+
+pub fn UdpRouteProber.bind_live(addr: std.sys.SocketAddr, privacy_relay_only: bool)
+    -> UdpRouteProber needs { std.sys.Net, std.sys.Random } fails { SecureUdpError } {
+    UdpRouteProber.bind(addr, privacy_relay_only, secure_udp_entropy_live()?)?
+}
+
+pub fn UdpRouteProber.local_addr(p: UdpRouteProber) -> std.sys.SocketAddr { p.socket.local_addr() }
+pub fn UdpRouteProber.probes_sent(p: UdpRouteProber) -> u64 { p.sent }
+
+/// Reuse the NAT mapping for the handshake.
+pub fn UdpRouteProber.into_socket(move p: UdpRouteProber) -> SecureUdpSocket {
+    let UdpRouteProber { socket, entropy, .. } = move p
+    entropy.wipe()
+    move socket
+}
+
+pub fn UdpRouteProber.close(move p: UdpRouteProber) needs { std.sys.Net } { p.into_socket().close() }
+
+priv fn UdpRouteProber.ping(mut p: UdpRouteProber, addr: std.sys.SocketAddr, seq: u32, at: u64)
+    -> std.bytes.Bytes needs { std.sys.Net } fails { SecureUdpError } {
+    if p.privacy_relay_only { fail .WrongPeer }
+    if p.id == std.u64.MAX { fail .Exhausted }
+    p.id += 1
+    let nonce = std.crypto.hmac_sha256(p.entropy.expose_bytes(), "myaku.probe.v1.${p.id}")
+    let b = probe_ping(p.id, seq, nonce, at)
+    ms_send(p.socket, addr, b)?
+    p.sent += 1
+    b
+}
+
+/// Call on each peer on the same scheduled tick. Reply to a simultaneous peer ping.
+pub fn UdpRouteProber.attempt_hole_punch_step(mut p: UdpRouteProber, target: std.sys.SocketAddr)
+    -> bool needs { std.sys.Net, std.sys.Clock } fails { SecureUdpError } {
+    if p.privacy_relay_only { return false }
+    let _ = p.ping(target, 0, std.sys.Clock.now())?
+    let b = std.bytes.Bytes.new()
+    if ms_recv(p.socket, mut b)? is .Some(src) && socket_addr_eq(src, target) && probe_is_ping(b) {
+        probe_respond(p.socket, src, b)?
+        return true
+    }
+    false
+}
+
+pub fn UdpRouteProber.probe_endpoint(mut p: UdpRouteProber, target_addr: std.sys.SocketAddr, samples: u32,
+    timeout_ms: u32, now_tick: u64) -> LiveRouteProbeResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SecureUdpError } {
+    p.probe_with(target_addr, samples, timeout_ms, now_tick) {}?
+}
+
+/// An optional event pump allows a local responder on the same event loop.
+/// The timeout is one total budget split between samples.
+pub fn UdpRouteProber.probe_with(mut p: UdpRouteProber, target_addr: std.sys.SocketAddr, samples: u32,
+    timeout_ms: u32, now_tick: u64, pump: () -> ()) -> LiveRouteProbeResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SecureUdpError } {
+    let result = LiveRouteProbeResult { measured_at_tick: now_tick }
+    if p.privacy_relay_only {
+        result.status = .SkippedForPrivacy
+        return result
+    }
+    if samples == 0 || samples > 64 || timeout_ms == 0 || timeout_ms > 60000 { fail .Malformed }
+    let start = std.sys.Clock.now()
+    let budget = timeout_ms.to_u64() * 1000000
+    let total: u64 = 0
+    let jitter: u64 = 0
+    let prev: u64 = 0
+    let b = std.bytes.Bytes.new()
+    for i in 0..samples.to_u64() {
+        let sent = std.sys.Clock.now()
+        if sent - start >= budget { break }
+        let ping = p.ping(target_addr, i.to_u32(), sent)?
+        result.probes_sent += 1
+        pump()
+        let deadline = budget * (i + 1) / samples.to_u64()
+        for _ in 0..128 {
+            let elapsed = std.sys.Clock.now() - start
+            if elapsed >= deadline || !p.socket.wait_readable(deadline - elapsed)? { break }
+            let .Some(src) = ms_recv(p.socket, mut b)? else { continue }
+            if !socket_addr_eq(src, target_addr) { continue }
+            if probe_is_ping(b) {
+                probe_respond(p.socket, src, b)?
+                continue
+            }
+            let .Some(observed) = probe_echo(b, ping) else { continue }
+            let dt = std.sys.Clock.now() - sent
+            if result.sample_count > 0 { jitter += std.num.max(dt, prev) - std.num.min(dt, prev) }
+            prev = dt
+            total += dt
+            result.sample_count += 1
+            result.observed_reflexive_addr = .Some(observed)
+            break
+        }
+    }
+    let count = result.sample_count.to_u64()
+    let sent_count = result.probes_sent.to_u64()
+    if sent_count > 0 { result.loss_ppm = ((sent_count - count) * 1000000 / sent_count).to_u32() }
+    if count > 0 {
+        result.reachable = true
+        result.status = .Reachable
+        result.rtt_ms = ((total / count + 500000) / 1000000).to_u32()
+        if count > 1 { result.jitter_ms = ((jitter / (count - 1) + 500000) / 1000000).to_u32() }
+    }
+    result
+}
+
+// Relay v3 client. Only the routing prefix is visible to the relay.
+pub const RELAY_CLIENT_MAX_PAYLOAD: u64 = 1369
+
+pub enum RelayClientReply {
+    AllocateAck { allocation_id: u64, room_id: u64, data_port: u16, expires_at_tick: u64 }
+    BindAck { allocation_id: u64, peer_id: u32, accepted: bool }
+    Forward { allocation_id: u64, room_id: u64, from_peer: u32, to_peer: u32, payload: Vec<u8> }
+    HealthAck { ok: bool, active_allocations: u32, packets_forwarded: u64, bytes_forwarded: u64, packets_dropped: u64 }
+    ReleaseAck { allocation_id: u64, released: bool }
+    Reject { room_id: u64, allocation_id: u64, code: u8 }
+}
+
+priv fn relay_prefix(tag: u8) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_le(0x4D52)
+    b.push_u16_le(3)
+    b.push_byte(tag)
+    b
+}
+
+priv fn relay_client_token(mut b: std.bytes.Bytes, token: u64, operator_token: str) fails { SecureUdpError } {
+    if operator_token.len() > 256 { fail .TooLarge }
+    b.push_u64_le(token)
+    b.push_u16_le(operator_token.len().to_u16())
+    b.push_str(operator_token)
+}
+
+pub fn decode_relay_reply(f: [u8]) -> RelayClientReply fails { SecureUdpError } {
+    if f.len() < 5 || f.len() > 1400 || std.bytes.load_u16_le(f, 0) != 0x4D52 || std.bytes.load_u16_le(f, 2) != 3 {
+        fail .Malformed
+    }
+    match f[4] {
+        2 if f.len() == 31 => .AllocateAck {
+            allocation_id: std.bytes.load_u64_le(f, 5), room_id: std.bytes.load_u64_le(f, 13)
+            data_port: std.bytes.load_u16_le(f, 21), expires_at_tick: std.bytes.load_u64_le(f, 23)
+        }
+        4 if f.len() == 18 && f[17] <= 1 => .BindAck {
+            allocation_id: std.bytes.load_u64_le(f, 5), peer_id: std.bytes.load_u32_le(f, 13), accepted: f[17] == 1
+        }
+        5 if f.len() >= 31 && std.bytes.load_u16_le(f, 29).to_u64() == f.len() - 31 => {
+            let payload = Vec.with_capacity<u8>(f.len() - 31)
+            for i in 31..f.len() { payload.push(f[i]) }
+            .Forward {
+                allocation_id: std.bytes.load_u64_le(f, 5), room_id: std.bytes.load_u64_le(f, 13)
+                from_peer: std.bytes.load_u32_le(f, 21), to_peer: std.bytes.load_u32_le(f, 25), payload
+            }
+        }
+        7 if f.len() == 34 && f[5] <= 1 => .HealthAck {
+            ok: f[5] == 1, active_allocations: std.bytes.load_u32_le(f, 6)
+            packets_forwarded: std.bytes.load_u64_le(f, 10), bytes_forwarded: std.bytes.load_u64_le(f, 18)
+            packets_dropped: std.bytes.load_u64_le(f, 26)
+        }
+        9 if f.len() == 14 && f[13] <= 1 => .ReleaseAck { allocation_id: std.bytes.load_u64_le(f, 5), released: f[13] == 1 }
+        10 if f.len() == 22 => .Reject {
+            room_id: std.bytes.load_u64_le(f, 5), allocation_id: std.bytes.load_u64_le(f, 13), code: f[21]
+        }
+        _ => fail SecureUdpError.Malformed
+    }
+}
+
+pub fn relay_client_secret_live() -> u64 needs { std.sys.Random } fails { SecureUdpError } {
+    loop {
+        let seed = secure_udp_entropy_live()?
+        defer { std.crypto.Wipe.wipe_in_place(mut seed) }
+        let secret = std.bytes.load_u64_le(seed, 0)
+        if secret != 0 { return secret }
+    }
+}
+
+pub struct RelayClientChannel {
+    priv relay_addr: std.sys.SocketAddr
+    priv relay_client_secret: u64
+    priv remaining: u64
+    priv sent: u64 = 0
+    priv received: u64 = 0
+    priv forwarded: u64 = 0
+}
+
+pub fn RelayClientChannel.new(approved: std.sys.SocketAddr, relay_client_secret: u64, byte_budget: u64)
+    -> RelayClientChannel fails { SecureUdpError } {
+    if approved.port() == 0 || relay_client_secret == 0 { fail .RelayRejected }
+    RelayClientChannel { relay_addr: approved, relay_client_secret, remaining: byte_budget }
+}
+
+pub fn RelayClientChannel.new_live(approved: std.sys.SocketAddr, byte_budget: u64)
+    -> RelayClientChannel needs { std.sys.Random } fails { SecureUdpError } {
+    RelayClientChannel.new(approved, relay_client_secret_live()?, byte_budget)?
+}
+
+pub fn RelayClientChannel.bytes_sent(c: RelayClientChannel) -> u64 { c.sent }
+pub fn RelayClientChannel.bytes_received(c: RelayClientChannel) -> u64 { c.received }
+pub fn RelayClientChannel.packets_forwarded(c: RelayClientChannel) -> u64 { c.forwarded }
+pub fn RelayClientChannel.contacted_endpoints(c: RelayClientChannel) -> Vec<std.sys.SocketAddr> {
+    if c.sent == 0 { [] } else { [c.relay_addr] }
+}
+
+priv fn RelayClientChannel.write(mut c: RelayClientChannel, s: SecureUdpSocket, b: [u8])
+    needs { std.sys.Net } fails { SecureUdpError } {
+    if b.len() > c.remaining { fail .BudgetExceeded }
+    ms_send(s, c.relay_addr, b)?
+    c.sent += b.len()
+    c.remaining -= b.len()
+}
+
+pub fn RelayClientChannel.allocate(mut c: RelayClientChannel, s: SecureUdpSocket, room_id: u64, ttl_ticks: u64,
+    token: u64, operator_token: str = "") needs { std.sys.Net } fails { SecureUdpError } {
+    let b = relay_prefix(1)
+    b.push_u64_le(room_id)
+    b.push_u64_le(ttl_ticks)
+    relay_client_token(mut b, token, operator_token)?
+    c.write(s, b)?
+}
+
+pub fn RelayClientChannel.bind_endpoint(mut c: RelayClientChannel, s: SecureUdpSocket, allocation_id: u64,
+    room_id: u64, peer_id: u32, is_host: bool, auth_token: u64, connection_epoch: u32)
+    needs { std.sys.Net } fails { SecureUdpError } {
+    if connection_epoch == 0 { fail .StaleEpoch }
+    let b = relay_prefix(3)
+    b.push_u64_le(allocation_id)
+    b.push_u64_le(room_id)
+    b.push_u32_le(peer_id)
+    b.push_byte(if is_host { 1 } else { 0 })
+    b.push_u64_le(auth_token)
+    b.push_u32_le(connection_epoch)
+    b.push_u64_le(c.relay_client_secret)
+    c.write(s, b)?
+}
+
+pub fn RelayClientChannel.forward(mut c: RelayClientChannel, s: SecureUdpSocket, allocation_id: u64, room_id: u64,
+    from_peer: u32, to_peer: u32, wire: [u8]) needs { std.sys.Net } fails { SecureUdpError } {
+    if wire.len() > RELAY_CLIENT_MAX_PAYLOAD { fail .TooLarge }
+    let b = relay_prefix(5)
+    b.push_u64_le(allocation_id)
+    b.push_u64_le(room_id)
+    b.push_u32_le(from_peer)
+    b.push_u32_le(to_peer)
+    b.push_u16_le(wire.len().to_u16())
+    b.push_bytes(wire)
+    c.write(s, b)?
+    c.forwarded += 1
+}
+
+pub fn RelayClientChannel.health(mut c: RelayClientChannel, s: SecureUdpSocket) needs { std.sys.Net } fails { SecureUdpError } {
+    c.write(s, relay_prefix(6))?
+}
+
+pub fn RelayClientChannel.release(mut c: RelayClientChannel, s: SecureUdpSocket, allocation_id: u64, room_id: u64,
+    token: u64, operator_token: str = "") needs { std.sys.Net } fails { SecureUdpError } {
+    let b = relay_prefix(8)
+    b.push_u64_le(allocation_id)
+    b.push_u64_le(room_id)
+    relay_client_token(mut b, token, operator_token)?
+    c.write(s, b)?
+}
+
+priv fn RelayClientChannel.accept(mut c: RelayClientChannel, src: std.sys.SocketAddr, b: [u8])
+    -> RelayClientReply fails { SecureUdpError } {
+    if !socket_addr_eq(src, c.relay_addr) { fail .WrongPeer }
+    if b.len() > c.remaining { fail .BudgetExceeded }
+    c.received += b.len()
+    c.remaining -= b.len()
+    decode_relay_reply(b)?
+}
+
+pub fn RelayClientChannel.poll(mut c: RelayClientChannel, s: SecureUdpSocket) -> Option<RelayClientReply>
+    needs { std.sys.Net } fails { SecureUdpError } {
+    let b = std.bytes.Bytes.new()
+    let .Some(src) = ms_recv(s, mut b)? else { return .None }
+    .Some(c.accept(src, b)?)
+}
+
+@derive(Copy)
+pub enum ActiveRoutePath {
+    Direct { remote_addr: std.sys.SocketAddr }
+    Relayed {
+        relay_addr: std.sys.SocketAddr
+        allocation_id: u64
+        room_id: u64
+        local_peer: u32
+        remote_peer: u32
+        peer_secret: u64
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum RoutePathKind { Direct, Relayed }
+
+@derive(Copy, std.Json)
+pub struct RouteSwitchAudit {
+    pub from_path: RoutePathKind
+    pub to_path: RoutePathKind
+    pub switch_duration_ms: u64
+    pub preserved_host_epoch: bool
+    pub preserved_cipher_suite: bool
+    pub preserved_seat_auth: bool
+    pub packets_after_switch: u64 = 0
+}
+
+pub linear struct SwitchableSecureLink {
+    priv socket: SecureUdpSocket
+    priv codec: SecureSessionCodec
+    priv active: ActiveRoutePath
+    priv relay: Option<RelayClientChannel> = .None
+    priv allocation: u64 = 0
+    priv bound: bool = false
+    priv challenge: Option<[u8; 32]> = .None
+    priv started: u64 = 0
+    priv before: Option<SecureHandshakeSummary> = .None
+    priv authorized_seat: u8 = 0
+    priv floor: u64 = 0
+    priv audit: Option<RouteSwitchAudit> = .None
+}
+
+pub fn SwitchableSecureLink.direct(move endpoint: SecureUdpEndpoint) -> SwitchableSecureLink
+    needs { std.sys.Net } fails { SecureUdpError } {
+    let .Some(remote_addr) = endpoint.socket.peer else {
+        endpoint.close()
+        fail .NotReady
+    }
+    if !endpoint.ready() {
+        endpoint.close()
+        fail .NotReady
+    }
+    let SecureUdpEndpoint { socket, codec } = move endpoint
+    SwitchableSecureLink { socket: move socket, codec: move codec, active: .Direct { remote_addr } }
+}
+
+pub fn SwitchableSecureLink.path(link: SwitchableSecureLink) -> RoutePathKind {
+    if link.active is .Direct { .. } { .Direct } else { .Relayed }
+}
+
+pub fn SwitchableSecureLink.switch_audit(link: SwitchableSecureLink) -> Option<RouteSwitchAudit> { link.audit }
+
+pub fn SwitchableSecureLink.summary(link: SwitchableSecureLink) -> SecureHandshakeSummary fails { SecureUdpError } {
+    link.codec.summary()?
+}
+
+pub fn SwitchableSecureLink.relay_usage(link: SwitchableSecureLink) -> (u64, u64, u64) {
+    let .Some(c) = link.relay else { return (0, 0, 0) }
+    (c.bytes_sent(), c.bytes_received(), c.packets_forwarded())
+}
+
+/// Start on both peers with the room-approved channel. Direct stays active until
+/// an authenticated response to this peer's challenge arrives via that channel.
+pub fn SwitchableSecureLink.switch_to_relay(mut link: SwitchableSecureLink, move approved: RelayClientChannel,
+    allocation_id: u64, auth_token: u64) needs { std.sys.Net, std.sys.Clock } fails { SecureUdpError } {
+    let .Direct { remote_addr } = link.active else { fail .NotReady }
+    if link.relay.is_some() || allocation_id == 0 || socket_addr_eq(remote_addr, approved.relay_addr) { fail .RelayRejected }
+    let cfg = link.codec.config()
+    let before = link.codec.summary()?
+    link.started = std.sys.Clock.now()
+    let channel = move approved
+    channel.bind_endpoint(link.socket, allocation_id, cfg.room_id, link.codec.local_peer(), link.codec.server,
+        auth_token, cfg.conn_epoch)?
+    link.relay = .Some(move channel)
+    link.before = .Some(move before)
+    link.authorized_seat = cfg.seat
+    link.allocation = allocation_id
+}
+
+priv fn SwitchableSecureLink.relay_send(mut link: SwitchableSecureLink, wire: [u8]) needs { std.sys.Net } fails { SecureUdpError } {
+    let .Some(c) = std.mem.replace(mut link.relay, .None) else { fail .NotReady }
+    defer { link.relay = .Some(move c) }
+    c.forward(link.socket, link.allocation, link.codec.cfg.room_id, link.codec.local_peer(), link.codec.remote_peer(), wire)?
+}
+
+priv fn SwitchableSecureLink.challenge_path(mut link: SwitchableSecureLink) needs { std.sys.Net } fails { SecureUdpError } {
+    let context = std.bytes.Bytes.new()
+    context.push_str("myaku.secudp.v3.path")
+    context.push_u64_le(link.allocation)
+    context.push_u64_le(link.codec.tx_seq)
+    let challenge = std.crypto.hmac_sha256(link.codec.tx.key.expose_bytes(), context)
+    let wire = ms_seal_kind(mut link.codec, MS_CHALLENGE, challenge)?
+    link.relay_send(wire)?
+    link.challenge = .Some(challenge)
+}
+
+/// The connection owner's recovery timer drives retries. Never reset the data sequence.
+pub fn SwitchableSecureLink.retry_switch(mut link: SwitchableSecureLink, auth_token: u64)
+    needs { std.sys.Net } fails { SecureUdpError } {
+    if link.path() != .Direct { fail .NotReady }
+    if link.bound { return link.challenge_path()? }
+    let .Some(c) = std.mem.replace(mut link.relay, .None) else { fail .NotReady }
+    defer { link.relay = .Some(move c) }
+    c.bind_endpoint(link.socket, link.allocation, link.codec.cfg.room_id, link.codec.local_peer(), link.codec.server,
+        auth_token, link.codec.cfg.conn_epoch)?
+}
+
+pub fn SwitchableSecureLink.cancel_switch(mut link: SwitchableSecureLink) -> Option<RelayClientChannel> {
+    if link.path() != .Direct { return .None }
+    link.bound = false
+    link.challenge = .None
+    link.allocation = 0
+    link.before = .None
+    std.mem.replace(mut link.relay, .None)
+}
+
+pub fn SwitchableSecureLink.send(mut link: SwitchableSecureLink, plain: [u8]) needs { std.sys.Net } fails { SecureUdpError } {
+    if link.path() == .Relayed && plain.len() > SECURE_UDP_RELAY_MAX_PLAIN { fail .TooLarge }
+    let wire = link.codec.seal_data(plain)?
+    match link.active {
+        .Direct { remote_addr } => ms_send(link.socket, remote_addr, wire)?
+        .Relayed { .. } => link.relay_send(wire)?
+    }
+}
+
+priv fn SwitchableSecureLink.finish_switch(mut link: SwitchableSecureLink, wire: [u8])
+    needs { std.sys.Clock } fails { SecureUdpError } {
+    let .Some(expected) = link.challenge else { fail .NotReady }
+    let .Some(channel) = link.relay else { fail .NotReady }
+    let response = ms_open_kind(mut link.codec, MS_RESPONSE, wire, true)?
+    if !std.crypto.ct_eq(expected, response) { fail .WrongPeer }
+    let .Some(before) = link.before else { fail .NotReady }
+    let after = link.codec.summary()?
+    let preserved_host_epoch = before.host_epoch == after.host_epoch && before.host_fingerprint == after.host_fingerprint
+    let preserved_cipher_suite = before.cipher_suite == after.cipher_suite
+    let preserved_seat_auth = before.peer_fingerprint == after.peer_fingerprint && link.authorized_seat == link.codec.cfg.seat
+    if !preserved_host_epoch || !preserved_cipher_suite || !preserved_seat_auth || before.conn_epoch != after.conn_epoch {
+        fail .StaleEpoch
+    }
+    link.before = .None
+    link.floor = link.codec.rx_seq
+    link.active = .Relayed {
+        relay_addr: channel.relay_addr, allocation_id: link.allocation, room_id: link.codec.cfg.room_id
+        local_peer: link.codec.local_peer(), remote_peer: link.codec.remote_peer(), peer_secret: channel.relay_client_secret
+    }
+    link.challenge = .None
+    link.socket.peer = .None
+    link.audit = .Some(RouteSwitchAudit {
+        from_path: .Direct, to_path: .Relayed, switch_duration_ms: (std.sys.Clock.now() - link.started) / 1000000
+        preserved_host_epoch, preserved_cipher_suite, preserved_seat_auth
+    })
+}
+
+priv fn SwitchableSecureLink.read_relay(mut link: SwitchableSecureLink, src: std.sys.SocketAddr, frame: [u8])
+    -> RelayClientReply fails { SecureUdpError } {
+    let .Some(c) = std.mem.replace(mut link.relay, .None) else { fail .WrongPeer }
+    defer { link.relay = .Some(move c) }
+    c.accept(src, frame)?
+}
+
+pub fn SwitchableSecureLink.poll(mut link: SwitchableSecureLink) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Clock } fails { SecureUdpError } {
+    let b = std.bytes.Bytes.new()
+    let .Some(src) = ms_recv(link.socket, mut b)? else { return .None }
+    if link.active is .Direct { remote_addr } && socket_addr_eq(src, remote_addr) {
+        return .Some(link.codec.open_data(b)?)
+    }
+    let .Some(channel) = link.relay else { return .None }
+    if !socket_addr_eq(src, channel.relay_addr) { return .None }
+    let reply = link.read_relay(src, b)?
+    match reply {
+        .Reject { .. } => fail SecureUdpError.RelayRejected
+        .BindAck { allocation_id, peer_id, accepted } => {
+            if allocation_id != link.allocation || peer_id != link.codec.local_peer() || !accepted { fail .RelayRejected }
+            if !link.bound {
+                link.bound = true
+                link.challenge_path()?
+            }
+        }
+        .Forward { allocation_id, room_id, from_peer, to_peer, payload } => {
+            if !link.bound || allocation_id != link.allocation || room_id != link.codec.cfg.room_id ||
+                from_peer != link.codec.remote_peer() || to_peer != link.codec.local_peer() { fail .WrongPeer }
+            let kind = ms_kind(payload)?
+            if kind == MS_CHALLENGE {
+                let token = ms_open_kind(mut link.codec, MS_CHALLENGE, payload, true)?
+                if token.len() != 32 { fail .Malformed }
+                let response = ms_seal_kind(mut link.codec, MS_RESPONSE, token)?
+                link.relay_send(response)?
+            } else if kind == MS_RESPONSE {
+                link.finish_switch(payload)?
+            } else if link.path() == .Relayed {
+                if payload.len() < 44 || std.bytes.load_u64_le(payload, 20) <= link.floor { fail .Replayed }
+                let plain = link.codec.open_data(payload)?
+                if link.audit is .Some(a) {
+                    link.audit = .Some(RouteSwitchAudit { packets_after_switch: a.packets_after_switch + 1, ..a })
+                }
+                return .Some(plain)
+            }
+        }
+        _ => fail SecureUdpError.Malformed
+    }
+    .None
+}
+
+pub fn SwitchableSecureLink.close(move link: SwitchableSecureLink) needs { std.sys.Net } {
+    let SwitchableSecureLink { socket, codec, .. } = move link
+    codec.close()
+    socket.close()
+}
+
+/// Process a relay-only join on a bound channel. The codec sees the relay
+/// socket address, never the other player's private or public IP.
+pub fn RelayClientChannel.poll_handshake(mut channel: RelayClientChannel, s: SecureUdpSocket, mut codec: SecureSessionCodec,
+    allocation: u64, tick: u64) -> bool needs { std.sys.Net } fails { SecureUdpError } {
+    let .Some(frame) = channel.poll(s)? else { return false }
+    let .Forward { allocation_id, room_id, from_peer, to_peer, payload } = frame else { fail .RelayRejected }
+    if allocation_id != allocation || room_id != codec.cfg.room_id || from_peer != codec.remote_peer() ||
+        to_peer != codec.local_peer() { fail .WrongPeer }
+    let response = codec.process_handshake_packet(channel.relay_addr, payload, tick)?
+    if !response.is_empty() { channel.forward(s, allocation, room_id, to_peer, from_peer, response)? }
+    codec.ready()
+}
+
+pub fn SwitchableSecureLink.relayed(move socket: SecureUdpSocket, move codec: SecureSessionCodec,
+    move channel: RelayClientChannel, allocation_id: u64) -> SwitchableSecureLink needs { std.sys.Net } fails { SecureUdpError } {
+    if !codec.ready() || socket.mode != .Secure || allocation_id == 0 ||
+        !socket_addr_eq(codec.handshake_peer ?? std.sys.SocketAddr.localhost(0), channel.relay_addr) {
+        socket.close()
+        codec.close()
+        fail .NotReady
+    }
+    let active = ActiveRoutePath.Relayed {
+        relay_addr: channel.relay_addr, allocation_id, room_id: codec.cfg.room_id
+        local_peer: codec.local_peer(), remote_peer: codec.remote_peer(), peer_secret: channel.relay_client_secret
+    }
+    SwitchableSecureLink {
+        socket: move socket, codec: move codec, active, relay: .Some(move channel), allocation: allocation_id, bound: true
+    }
+}
