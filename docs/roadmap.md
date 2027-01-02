@@ -17,6 +17,9 @@
 | `v0.4.0` | **[Multiplayer for creator games](#multiplayer-for-creator-games).** One game build supports offline play, player hosting and dedicated servers with Consensus and rollback. Prove the full flow with two- and four-player ping pong (`Net 09–13`). |
 | `v0.4.1` | **[Multiplayer creator tools](#multiplayer-creator-tools).** Build a playable match from a starter, diagnose rollback problems before joining and inspect a disputed point tick by tick (`Net 14–16`). |
 | `v0.4.2` | **[Self-hosted multiplayer services](#self-hosted-multiplayer-services).** Run the complete multiplayer stack on one VPS or deploy and replace individual services independently (`Net 17–20`). |
+| `v0.4.3` · planned | **[Secure connections and player hosting](#secure-connections-and-player-hosting).** Protect public sessions and prove direct connections and relay fallback across networks (Net 21, 28). |
+| `v0.4.4` · planned | **[Lobbies, spectators and compatibility](#lobbies-spectators-and-compatibility).** Watch a match, queue for the next turn and join with compatible builds and content (Net 22, 23, 25). |
+| `v0.4.5` · planned | **[Bandwidth, server capacity and testing](#bandwidth-server-capacity-and-testing).** Manage bandwidth, scale rooms and reproduce multiplayer failures under load (Net 24, 26, 27). |
 | After `v0.4.2` · candidate | **[Player-perspective semantic senses](#player-perspective-semantic-senses).** Give agents a spoiler-free, player-POV perception snapshot (bearing, distance, light/occlusion gating, HUD text, heard cues, and declared `state`/`can`/`lacks` affordances) plus semantic play orders compiled into canonical v2 input tapes (`Observe 02–04`). |
 
 ## Shipped in `v0.3.3`
@@ -321,11 +324,11 @@ The Sleeping Island v2 lake work in local ignored `.myaku/sleeping-island-v2/lak
 
 ---
 
-## `v0.4.0` — Planned milestone
+## `v0.4.0` — Released
 
 ### Multiplayer for creator games
 
-**One game, one launch.** Players can practice, host a private match or join a server from the same running game. For compatible deterministic games, switching between sessions requires zero gameplay code changes. The room selects its networking policy before play. Keep the existing release gate that real external games must prove `v0.3.4`–`v0.3.9` before tagging `v0.4.0`.
+**One game, one launch.** A game can offer practice, private player hosting and server joins from the same running client. For compatible deterministic games, switching between sessions requires zero gameplay code changes. The room selects its networking policy before play. The [v0.4.0 release notes](https://github.com/kevmok/myaku/releases/tag/v0.4.0) describe the tested modes and limits.
 
 **Start with [Net 09 in the multiplayer design doc](multiplayer-consensus-plan.md#net-09--offline-singles).** Read the [decisions and scope](multiplayer-consensus-plan.md#decisions-and-scope), [engine architecture](architecture.md#multiplayer-reference--purrnet-cheetah) and [Cheetah references](multiplayer-consensus-plan.md#what-to-borrow-from-cheetah) first. Net 01–08 provide the [current sandbox and host/join protocol](multiplayer.md#what-runs). The v0.4.0 proof must run the creator's compiled Blood game online.
 
@@ -345,7 +348,7 @@ The game sets [separate policies for seat loss and host loss](multiplayer-consen
 
 Games can pair players and select servers using their own rules. Private matches warn about poor links and let friends play. Ranked rooms can enforce stricter limits. Define the [replaceable service interfaces](multiplayer-consensus-plan.md#self-hosted-multiplayer-services) in Net 12–13. Keep direct joins available without a directory or queue. The first proof uses a shared public match. Keep hidden state, selective prediction and server sharding as separate follow-ups driven by game requirements.
 
-## `v0.4.1` — Planned follow-up
+## `v0.4.1` — Released
 
 ### Multiplayer creator tools
 
@@ -359,9 +362,11 @@ Use the [v0.4.0 match and replay format](#multiplayer-for-creator-games) to take
 
 **Release check.** Follow the [creator walkthrough](multiplayer-consensus-plan.md#v041-creator-walkthrough) outside the engine checkout. Keep existing projects playable and debug capture out of the shipping player.
 
-## `v0.4.2` — Planned follow-up
+## `v0.4.2` — Released
 
 ### Self-hosted multiplayer services
+
+**Current deployment limit.** Use loopback or a protected network with v0.4.2. The [release notes](https://github.com/kevmok/myaku/releases/tag/v0.4.2) describe the single-machine proof and remaining limits. Public internet support is planned for [v0.4.3](#secure-connections-and-player-hosting).
 
 **Full self-hosting is required.** Net 17–20 builds on the [v0.4.0 session interfaces](#multiplayer-for-creator-games) and [v0.4.1 creator tools](#multiplayer-creator-tools). Ship first-party implementations that work together on a single VPS without a Myaku account, platform login or managed backend. Developers can deploy each service separately or substitute a platform or custom provider without changing gameplay.
 
@@ -371,6 +376,43 @@ Use the [v0.4.0 match and replay format](#multiplayer-for-creator-games) to take
 | [**Net 18**](multiplayer-consensus-plan.md#net-18--matchmaking) | **Matchmaking.** Ship configurable queues and party matching. Allow game-defined selection rules or a completely custom matchmaker. |
 | [**Net 19**](multiplayer-consensus-plan.md#net-19--standalone-relay) | **Standalone relay.** Forward packets for player hosts and dedicated servers without requiring the other services. Keep authority and routing independent. |
 | [**Net 20**](multiplayer-consensus-plan.md#net-20--complete-self-hosted-deployment) | **Deployment proof.** Run the full flow on one VPS with external providers unavailable, including reconnects, host migration, live refereeing and independent headless verification. Recover pending results after a verifier restart. Move one service to a second machine without editing gameplay. |
+
+## `v0.4.3` — Planned
+
+### Secure connections and player hosting
+
+Developers can allow [hosting on a player's device or running a community server](multiplayer-consensus-plan.md#who-can-host) independently per playlist. A game can allow both for friends and reserve ranked play for trusted servers. Direct and relayed connections follow the same hosting rules.
+
+| Step | Outcome and evidence |
+| --- | --- |
+| [**Net 21**](multiplayer-consensus-plan.md#net-21--secure-multiplayer-by-default) | **Secure multiplayer by default.** Require encrypted, authenticated connections and individual seat authorization for public play. Support self-hosted and custom providers. Keep Development local. Prove direct and relayed play, reconnects and host migration without a downgrade. |
+| [**Net 28**](multiplayer-consensus-plan.md#net-28--automatic-connectivity) | **Automatic connectivity.** Default new projects to Auto. Offer Direct only, Relay only and Custom. Prove that two friends on separate networks can join by invite without port forwarding, then recover from a route change mid-match with the same seats and score. |
+
+**Release check.** Connect two installed clients on different networks by invite. Test player hosting and community servers separately, together and with both disabled. Confirm that an invite or direct address cannot bypass a ranked playlist's server rules. Switch to a self-hosted relay during a rally and preserve the host, seats and finalized history.
+
+## `v0.4.4` — Planned
+
+### Lobbies, spectators and compatibility
+
+| Step | Outcome and evidence |
+| --- | --- |
+| [**Net 22**](multiplayer-consensus-plan.md#net-22--dynamic-joining-and-lobby-queues) | **Dynamic joining and lobby queues.** Let games switch among Closed, Immediate, Safe point, Replacement and Custom during play. Prove [King of the Court](multiplayer-consensus-plan.md#king-of-the-court) in one persistent room. Spectators can queue while watching, take the next turn and return to watching without reconnecting. |
+| [**Net 23**](multiplayer-consensus-plan.md#net-23--spectator-modes-and-permissions) | **Spectator modes and permissions.** Combine Live, Delayed, Restricted, Free camera, Director and Custom views. Let games set capacity, camera access and rewind rules. Prove that a queued viewer can take a turn without exposing hidden or delayed play. |
+| [**Net 25**](multiplayer-consensus-plan.md#net-25--version-and-content-compatibility) | **Version and content compatibility.** Developers choose Strict, Gameplay compatible (default) or Custom per playlist and decide whether to offer approved community downloads. Explain mismatches before play and preserve each replay's original requirements. |
+
+**Release check.** Run King of the Court across compatible builds. Let a queued spectator take the next turn without reconnecting. Explain an incompatible content pack before the seat changes hands.
+
+## `v0.4.5` — Planned
+
+### Bandwidth, server capacity and testing
+
+| Step | Outcome and evidence |
+| --- | --- |
+| [**Net 24**](multiplayer-consensus-plan.md#net-24--bandwidth-management) | **Bandwidth management.** Default to Hybrid with Automatic and Manual options. Set budgets per player, spectator and room. Use `myaku net bandwidth` to explain traffic, recommend changes and estimate hosting costs. Test congestion and recovery without altering finalized gameplay. |
+| [**Net 26**](multiplayer-consensus-plan.md#net-26--server-lifecycle-and-autoscaling) | **Server lifecycle and autoscaling.** Support Persistent, On-demand (default), Match-based and Custom rooms in one process. Prove independent recovery, optional autoscaling on self-hosted or provider infrastructure and graceful shutdown without interrupting active matches. |
+| [**Net 27**](multiplayer-consensus-plan.md#net-27--network-testing-and-load-testing) | **Network testing and load testing.** Run the same creator game scenario in memory, in local processes and across machines. Give developers, CI and agents one CLI and MCP workflow for reproducing failures. Measure hundreds of concurrent headless players across rooms. |
+
+**Release check.** Run the same doubles scenario in memory, in local processes and across machines. Measure concurrent players, room costs and replay correctness while adding and retiring servers.
 
 ---
 

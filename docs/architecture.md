@@ -242,7 +242,7 @@ Keep three decisions separate when evaluating a design.
 
 - **Authority.** A Consensus coordinator decides which inputs count for each tick. A referee runs the game and decides the official result. One dedicated server can do both from the same finalized inputs. A player host can also referee private games. A packet forwarder alone decides neither.
 - **Response to latency.** Clients can predict ahead and replay from a checkpoint when a decision disagrees with them. Even a player's own submitted input can miss the coordinator's deadline. Distinguish submission, prediction and finality in the trace.
-- **Delivery.** `NetTransport` moves datagrams. Seat ownership, deadlines, ordered decisions and recovery belong to the session above it. Changing network providers must preserve the meaning of a recorded match.
+- **Delivery.** `NetTransport` moves datagrams. The [routing policy](multiplayer-consensus-plan.md#net-28--automatic-connectivity) selects an allowed path to the room. Switching between a direct path and a relay preserves session identity, seat ownership, authority, deadlines and finalized inputs. Keep route measurements outside the simulation.
 
 The [v0.4.0 roadmap](roadmap.md#multiplayer-for-creator-games) targets one running client that can switch between compatible sessions with zero gameplay code changes. The [multiplayer plan](multiplayer-consensus-plan.md) uses singles and doubles ping pong to test that requirement. The [current host/join contract](multiplayer.md) still covers the engine sandbox.
 
@@ -250,15 +250,26 @@ The [v0.4.1 creator tools](roadmap.md#multiplayer-creator-tools) use the same se
 
 The [v0.4.2 multiplayer services](roadmap.md#self-hosted-multiplayer-services) let developers run identity, discovery, lobbies, invitations, matchmaking and relay on one VPS or deploy each separately. Keep provider choices outside the simulation so replacing a service preserves gameplay and replay behavior.
 
+The [v0.4.3 hosting plan](roadmap.md#secure-connections-and-player-hosting) gives each game control over [who may host](multiplayer-consensus-plan.md#who-can-host). Treat hosting on a player's device and operating a community server as independent playlist permissions. A relay changes the route. It grants no hosting or refereeing privileges.
+
+For [dynamic joining and lobby queues](multiplayer-consensus-plan.md#net-22--dynamic-joining-and-lobby-queues), separate room membership, viewing permission, queue position and control of a gameplay seat. A room can outlive a match. The game chooses who plays next. The session records when control changes, and the simulation consumes inputs only from active seats.
+
+For [spectators](multiplayer-consensus-plan.md#net-23--spectator-modes-and-permissions), the session controls which confirmed ticks and game data reach each viewer. Cameras, broadcast cuts and rewind operate on that permitted history. They cannot advance the match, submit player inputs or hold up confirmation.
+
+Keep [bandwidth management](multiplayer-consensus-plan.md#net-24--bandwidth-management) in the session and transport layers. Preserve the agreed tick rate, canonical inputs and exact recovery state. Adapt optional replication and spectator updates within the game's limits. Keep bandwidth measurements and hosting prices outside the simulation.
+
+Separate the [room lifecycle](multiplayer-consensus-plan.md#net-26--server-lifecycle-and-autoscaling) from the server process that runs it. One process can host multiple independent rooms. The operator controls capacity and placement outside the simulation. Adding or retiring servers must preserve each active room's authority, history and recovery policy.
+
 ### Day-One Invariants (Preventing a Later Rewrite)
 1. **Seat-indexed inputs:** `InputFrame { tick, seat, sequence, actions, movement, aim }`—gameplay never polls SDL directly.
 2. **Local handles ≠ network identity:** Separate `Entity { slot, gen }` from session-scoped `NetId` and explicit authority policy.
 3. **Simulation emits typed `Events`, never side effects:** Deterministic occurrence IDs let presentation deduplicate/cancel predicted audio & VFX during rollback or reconciliation.
 4. **Three distinct schemas:** `Checkpoint` (exact sim resume, incl. solver warm-start) ≠ `Network Snapshot` (quantized client-relevant state) ≠ `Presentation Snapshot` (interpolated draw/audio state).
 5. **Thin `service NetTransport`:** `MemoryNet` (seeded latency, jitter, drop, duplicate, reorder) → dev UDP → **Valve `GameNetworkingSockets` / Steam Datagram Relay** for Steam shipping. *(Do not rely on Blood's early/unaudited `pkg/quic`/`pkg/tls` for untrusted internet security.)*
-6. **Session versioning:** Handshake checks protocol, build, tick rate, asset manifest, and physics config; live dev patches synchronize at an agreed tick.
+6. **Session versioning.** Check protocol, gameplay revision, inputs, state schema, tick rate, rules, physics and required content at admission. The [developer's compatibility policy](multiplayer-consensus-plan.md#net-25--version-and-content-compatibility) determines which build and presentation differences are allowed. Record the agreed requirements for replay. Synchronize live development patches at an agreed tick.
 
 ### Multiplayer Observation & `Tear` Fault Injection
+- **[Network testing](multiplayer-consensus-plan.md#net-27--network-testing-and-load-testing).** The lab drives the creator's compiled game through its normal seat inputs and session interfaces. Share scenarios and assertions across in-memory, local process and distributed runs. Capture the actual delivery schedule for replay. Keep orchestration and fault injection out of the shipping player.
 - **Hierarchical state hashes** (`World → System → Pool → Entity → Field`) enable token-cheap `myaku compare server client.2` and `myaku desync peer.a peer.b` diffs.
 - **`Tear` integration:** Expose a deterministic Blood `myaku-lab` process running `Server + Client A + Client B + MemoryNet` with explicit scheduler operations (`SubmitInput`, `AdvanceNode`, `DeliverPacket`, `DropPacket`, `DuplicatePacket`, `Disconnect`, `Reconnect`, `ApplyRevision`, `CheckInvariants`), driven by a thin Tear wrapper first (native Blood v4 JSON-lines `tear-host` package later). Tear shrinks 10,000-step packet/disconnect races down to 5 steps; our Observer pinpoints the exact offending system and tick.
 

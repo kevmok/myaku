@@ -1,6 +1,6 @@
 # Multiplayer for creator games
 
-**[v0.4.0](roadmap.md#multiplayer-for-creator-games) · Net 09–13** delivers the playable match. **[v0.4.1](roadmap.md#multiplayer-creator-tools) · Net 14–16** makes it easier to author, verify and debug. **[v0.4.2](roadmap.md#self-hosted-multiplayer-services) · Net 17–20** delivers the independently deployable services. Start with [offline singles](#net-09--offline-singles). Read [AGENTS.md](../AGENTS.md) and [the architecture](architecture.md#multiplayer-reference--purrnet-cheetah).
+**[v0.4.0](roadmap.md#multiplayer-for-creator-games) · Net 09–13** introduced the playable match. **[v0.4.1](roadmap.md#multiplayer-creator-tools) · Net 14–16** added creator tools. **[v0.4.2](roadmap.md#self-hosted-multiplayer-services) · Net 17–20** added self-hosted services. See the [next three releases](#multiplayer-follow-up) for Net 21–28. Read [AGENTS.md](../AGENTS.md) and [the architecture](architecture.md#multiplayer-reference--purrnet-cheetah).
 
 **Reuse Net 01–08 from [v0.3.6](releases/v0.3.6.md).** Net 01–03 cover the in-memory session, snapshots, Tear, lobby and reconnects. Net 04–06 cover development UDP and the optional GameNetworkingSockets binding. Net 07–08 prove two-process recovery and [installed host/join](multiplayer.md#what-runs) with external project inputs. Keep those tests passing. The sandbox runs engine code, so its `MATCH` result cannot prove the creator's simulation ran.
 
@@ -14,17 +14,25 @@
 | [Automatic state management](#automatic-state-management) | Creators declare the authoritative state once. Myaku derives checkpoints, restoration, tick hashes and field diagnostics for supported types. Allow custom codecs for specialized storage. |
 | Native Blood netcode | Study Cheetah as a primary reference. Keep Myaku's pure step, typed events, checkpoint format and observability. No Cheetah runtime, compiler, protocol or hosted account required. |
 | Independent transport and authority | Keep packet delivery behind `NetTransport`. The session owns the clock, input deadlines, seat membership and recovery. Players choose a room. The room supplies its policy. |
+| [Secure multiplayer by default](#net-21--secure-multiplayer-by-default) | Require authenticated, encrypted public connections with individual seat authorization. Developers can supply trusted providers while keeping the game fully self-hostable. |
 | Developer-controlled matchmaking | Myaku measures connection quality and enforces the room's [latency policy](#latency-and-matchmaking). The game or its backend chooses opponents, teams and server. |
+| [Dynamic joining and lobby queues](#net-22--dynamic-joining-and-lobby-queues) | Games can change admission rules during play. A spectator can watch and queue for the next turn while every gameplay seat is occupied. |
+| [Spectator modes and permissions](#net-23--spectator-modes-and-permissions) | Games choose who can watch, what they can see, how far behind play they are and which cameras they can control. |
+| [Bandwidth management](#net-24--bandwidth-management) | Hybrid is the default. Creators can pin individual settings, leave all supported optimizations to Myaku or manage them manually. |
+| [Version and content compatibility](#net-25--version-and-content-compatibility) | The developer decides which builds, mods and maps can play together and whether a room can offer missing content. |
+| [Server lifecycle and autoscaling](#net-26--server-lifecycle-and-autoscaling) | Developers choose how rooms start, persist and stop. Operators can run a fixed pool or opt into automatic scaling on their own machines or through a provider. |
+| [Network testing and load testing](#net-27--network-testing-and-load-testing) | Creators commit reusable multiplayer scenarios alongside their game. Developers, CI and agents run them headlessly through the CLI or MCP. |
+| [Automatic connectivity](#net-28--automatic-connectivity) | Developers choose routing, privacy and relay budgets. Players follow an invite. Myaku finds an allowed route and recovers the session if the path changes. |
 | [Match verification per playlist](#match-verification-and-anti-cheat) | Developers choose Casual, Consensus, Verified, Competitive or Custom for each playlist. The game decides which evidence it requires before accepting a result. |
 | [Self-hosting for every service](#self-hosted-multiplayer-services) | Define independent provider interfaces as the room and join flows take shape. Every required role must have a first-party, self-hostable implementation. Keep third-party accounts and hosted services optional. |
-| Self-hostable server | Run a neutral coordinator alone or with a live referee in the same process. Both consume one immutable input history. Player hosting remains available for private matches. |
+| [Who can host](#who-can-host) | Developers can allow player hosting, community servers or both per playlist. A dedicated server can run a neutral coordinator alone or with a live referee. |
 | A real creator game proves the engine | Use 3D ping-pong singles and doubles. Keep paddles, alternating hitters and scoring in the example. Keep engine contracts reusable across 2D and 3D games. Preserve the existing snapshot path and single-seat projects. |
 
 **Preferred default.** Recommend Authoritative Consensus for eligible games. One self-hosted process closes inputs and runs the live referee. Keep coordinator-only rooms and player hosting available. [Net 15](#net-15--determinism-diagnostics) explains when another supported model fits better. A recommendation never changes an existing project's settings or a running room.
 
 **Open for measurement.** Measure the effects of input lead, prediction depth and history storage on latency, corrections, CPU and memory. The initial timing and missed-input policies below are testable starting points. Record changes against the same rally and network schedule.
 
-**Scope.** A local list, direct joins and a private invite are sufficient for the first session proof. The complete self-hosted service set is planned for v0.4.2. Myaku-operated hosting, managed regional infrastructure, spectators, sharding, hidden-state replication and partial prediction can follow game demand.
+**Scope.** A local list, direct joins and a private invite are sufficient for the first session proof. The v0.4.2 services support self-hosting. Net 22 adds live viewing for a public match in a persistent lobby. Net 23 adds configurable spectator and broadcast controls. Myaku-operated hosting, managed regional infrastructure, sharding, hidden-state replication and partial prediction remain separate decisions.
 
 ## Requirement — one game, zero gameplay changes between sessions
 
@@ -46,6 +54,20 @@ The creator writes one Blood simulation for movement, spin, contact, scoring and
 
 **Keep synchronization specific to the session.** Consensus peers reproduce the state from finalized inputs. Adding a field does not send it over the network every tick. Keep [exact checkpoints, network snapshots and presentation snapshots](architecture.md#day-one-invariants-preventing-a-later-rewrite) separate. Record the state schema version with checkpoints and replays. Reject incompatible data before mutating a running match.
 
+## Who can host
+
+The developer can enable player hosting and community servers independently for each playlist. For example, friends can host a private match while ranked play requires an approved dedicated server. Enforce the same policy at room creation and on every join through an invite, direct address, listing or matchmaker.
+
+| Option | What a player can do when enabled |
+|---|---|
+| Host on this device | Play and host the match on the same machine. Friends can connect directly or through an approved relay. The player remains the host on either route. |
+| Run a community server | Run the server package supplied by the game on a home machine or VPS. The operator can join as a player or leave the server running without occupying a seat. |
+| Join a developer-approved server | Play on a trusted server with the playlist's required referee and result checks. |
+
+Self-hosting needs no Myaku account or managed backend. A relay forwards traffic and leaves any local timing advantage with the player host. Choose a separate coordinator when both sides should connect as remote players.
+
+Private matches over the internet must meet the same [connection requirements](#net-21--secure-multiplayer-by-default) as public matches. Keep v0.4.2 deployments on loopback or a protected network as described in the [release notes](https://github.com/kevmok/myaku/releases/tag/v0.4.2).
+
 ## What the player chooses
 
 The game decides which actions to offer. A ping-pong menu could be this small.
@@ -54,6 +76,7 @@ The game decides which actions to offer. A ping-pong menu could be this small.
 |---|---|
 | **Play online** | Find a suitable room for singles or doubles. The playlist sets the hosting policy. |
 | **Play with friends** | Create a private room or join by code. Offer **Host on this device** for players who want to run the match themselves. Creating an invite alone gives no hosting privilege. |
+| **Watch and play next** | Watch the current match, join or leave the room's queue and accept or pass when a turn opens. Stay in the room between matches. |
 | **Join a server** | Browse or enter an address for a community or dedicated server. Show region, ping and who runs it. |
 | **Practice** | Start locally with a bot or another player. |
 
@@ -166,7 +189,7 @@ The distinction between the last two cases is essential. Compare each run to an 
 
 ## Proposed session rules
 
-1. **Agree before serving.** Match the room's authority, recovery and verification policies, game revision, simulation content, action map, input and state schemas, rules, tick rate and seed. Assign stable seats independently of connections. Start at the fixture's 60 Hz. Use one table coordinate system for both sides and map local camera aim into it before prediction or transmission.
+1. **Agree before serving.** Apply the [compatibility policy](#net-25--version-and-content-compatibility) to the client build and content. Agree on the room's authority, recovery and verification policies, gameplay revision, simulation content, action map, input and state schemas, rules, tick rate and seed. Assign stable seats independently of connections. Start at the fixture's 60 Hz. Use one table coordinate system for both sides and map local camera aim into it before prediction or transmission.
 2. **Submit for a target tick.** Estimate the room clock, send ahead and predict locally using exactly the input representation peers will decode. Adapt each seat's lead within the room's bounds while preserving one cutoff for everyone. Keep unclosed opponent inputs private in the first experiment.
 3. **Close once.** On each deadline, the coordinator records the first valid submission per active seat or an explicit missing marker, in seat order. Reject stale epochs and out-of-window submissions. Repeated packets are harmless. Include membership changes at tick boundaries. Closing inputs requires no game code, even when the same server also referees.
 4. **Resolve missing input identically.** Initially hold the last paddle target, clear motion deltas and never synthesize a swing. Use an explicit one-shot swing so the next held sample cannot recreate a lost press. Cheetah can [carry a late tap into a later tick](https://github.com/PurrNet/Cheetah/blob/2fa11b3c2f49d66ea737f0a3bd201f190febeb7c/docs/pages/input.md#L12-L19). Test that separately for buffered actions. A swing that crosses a point boundary must never hit the next serve.
@@ -325,6 +348,181 @@ Deploy the [headless verifier](#match-verification-and-anti-cheat) independently
 
 **Exit evidence.** On a clean VPS, restrict clients and services to operator-controlled endpoints. From installed clients, use guest identities, find a server, queue for singles, invite friends to doubles, play through the relay, reconnect and migrate a player host. Complete a dedicated match with the referee enabled. Record contacted endpoints and verify the entire flow with external providers unavailable. Move the relay to a second machine and replace one provider without changing gameplay. Publish the reproducible configuration and measured operating costs for the test load.
 
+## Multiplayer follow-up
+
+The step numbers identify work items. Use this release order to plan implementation.
+
+| Planned release | Steps | What must work together |
+|---|---|---|
+| [v0.4.3](roadmap.md#secure-connections-and-player-hosting) | Net 21, 28 | Prove secure player and community hosting across two networks. Enforce the developer's hosting choices on every join path. |
+| [v0.4.4](roadmap.md#lobbies-spectators-and-compatibility) | Net 22, 23, 25 | Check compatibility before admission and seat changes. Run King of the Court across multiple matches in one lobby. |
+| [v0.4.5](roadmap.md#bandwidth-server-capacity-and-testing) | Net 24, 26, 27 | Measure traffic and capacity, scale independent rooms and reproduce failures from a saved scenario. |
+
+For v0.4.3, use a configured relay spending limit and a focused two-client test. Save the inputs, route changes and results so v0.4.5 can reuse the scenario in the general test runner. The full bandwidth manager and load-testing tools ship in v0.4.5.
+
+### Net 21 — Secure multiplayer by default
+
+**Decision 9.** New projects default to Secure. The developer chooses the provider outside the simulation. The same public connection requirements apply to every playlist, including Casual, and to private invites over the internet. Match verification separately determines who can certify the result.
+
+| Mode | Contract |
+|---|---|
+| Secure | Provide authenticated, encrypted transport and operator-issued guest identities on infrastructure the developer controls. Require no Myaku account or external identity service. |
+| Development | Explicitly opt in for in-memory simulation and local loopback testing. Refuse public listeners and remote joins in this mode. |
+| Custom | Accept an established transport or identity provider through a typed adapter. Enforce the same public requirements as Secure. Keep platform bindings behind the platform boundary. |
+
+**Admission.** Protect gameplay and service traffic on direct and relayed routes. Authorize each seat individually before its first input. A room code can locate a match but cannot grant control of a seat. Recheck ownership on reconnect and host migration. If the provider cannot meet the requirements, explain why and refuse the connection. Never fall back to plaintext or Development.
+
+**Deployment.** Keep the [v0.4.2 services](https://github.com/kevmok/myaku/releases/tag/v0.4.2) on loopback or a protected network until this work ships. Use an established implementation following the [IETF UDP security guidance](https://www.rfc-editor.org/rfc/rfc8085.html#section-6). Keep credentials out of logs, traces and portable match records.
+
+**Exit evidence.** Run two live installed clients on separate networks against a self-hosted room, first directly and then through the relay. Repeat with a custom provider. Verify the negotiated protections, correct seat ownership through reconnect and host transfer, and identical replay for the same finalized inputs. Verify that a missing provider, a failed admission check and a remote Development request each stop before gameplay with a clear reason.
+
+### Net 22 — Dynamic joining and lobby queues
+
+**Decision 10.** Developers choose a default for each playlist and can change it while a room is running. Joining the room, watching, entering the queue and getting a seat are independent permissions. A game can close the court during a rally, keep the line open and allow spectators to watch the whole time.
+
+| Policy | When a new player can take control |
+|---|---|
+| Closed | Block new seat assignments. Preserve existing players and apply the separate [reconnect policy](#recovery-and-host-migration) to reserved seats. |
+| Immediate | Take an available seat on the first eligible tick after synchronization. |
+| Safe point | Wait for a game-defined event such as the next serve, round or checkpoint. |
+| Replacement | Take over an eligible bot or vacated seat. The game can require a safe point for the handoff. |
+| Custom | Let the game or its backend choose eligibility, order, teams, timing and spawn rules. Support deferring or rejecting a request with a reason. |
+
+**Give the game control.** Expose typed operations to change admission, accept or cancel queue entries, offer a turn and transfer a seat. Expose queue position, readiness, offer expiry and outcomes so games can build their own menus. Let developers use a built-in queue or supply their own selection rules, including rotating teams or prioritizing a challenger. Keep this room queue independent of the [matchmaker](#net-18--matchmaking) that found the room.
+
+**Keep the room alive.** Extend the Net 17 lobby so a member can have no seat. Track room and spectator limits separately from playable seats. A full court can still accept viewers. Count only active players for match readiness, tick deadlines and inputs. Start each new match with its own score, input history and result while preserving room membership and the waiting order.
+
+**Watch while waiting.** For the public ping-pong match, give viewers a read-only view of confirmed play. A spectator can join or leave the queue without interrupting that view. Key entries by participant so reconnecting restores one place in line. Preserve the order and pending offers across a successful host transfer. The game decides how long to hold a disconnected challenger's place.
+
+**Apply changes once.** The room authority confirms policy changes and seat transfers at explicit ticks. Recheck outstanding offers when rules change. Before granting control, verify compatibility, [seat authorization](#net-21--secure-multiplayer-by-default) and readiness. For a match in progress, restore a checkpoint and replay finalized decisions through the handoff. Retire the previous controller and activate the new one at the same boundary. Replay recorded decisions without querying a live queue or backend. Keep the agreed authority and verification requirements intact.
+
+#### King of the Court
+
+Use this as a configurable ping-pong example. Two players compete while two others watch and join the line. Show **You're next** to the first challenger. After the winning point is confirmed, the winner stays and the other player can watch or rejoin the line. Offer the free paddle to the first waiting challenger. If they pass or time out, offer it to the next eligible player. Keep everyone connected. Let the creator change the rotation rule without editing paddle physics or networking code.
+
+**Exit evidence.** Exercise all five policies. Close admission with an offer pending, reopen at the next serve and replace a bot. Run three matches in the same room with four installed clients. Test a declined offer, a queued reconnect and a host transfer during rotation. Verify one queue entry per participant, one controller per active seat, no spectator input and no duplicate promotions or results. Replay the recorded transitions and compare each match's score, events and state hashes.
+
+### Net 23 — Spectator modes and permissions
+
+**Decision 11.** Let creators set spectator defaults per game and override them per playlist and room. Combine modes where useful. A tournament can give viewers a delayed broadcast, let a director switch cameras and restrict coaches to their own team's perspective.
+
+| Mode | What it allows |
+|---|---|
+| Live | Join a match in progress and follow the latest confirmed play. |
+| Delayed | Watch confirmed play after a configurable delay. Apply the same delay to scores, cues and match events. |
+| Restricted | Follow only an authorized player, team or subset of the world. |
+| Free camera | Move independently within the game's permitted area and visible state. |
+| Director | Select shots, cut between cameras and control transitions for an audience. |
+| Custom | Build game-specific views, controls and overlays using the same permitted data. |
+
+**Joining and playback.** Expose typed controls for spectator capacity, admission during play, permitted cameras, delay and rewind duration. Let creators build their own interface. Start late viewers from an allowed snapshot and catch up to their permitted tick. Bound retained history. Returning to live after a rewind takes a delayed viewer to the newest tick they may see. Seeking affects only that viewer.
+
+**Visibility.** Enforce timing and visibility before sending data, including on reconnect, camera switches and rewind. A director's permissions never expand the audience's view. If a room cannot produce a filtered feed, decline restricted viewing with a reason. Full-world Consensus exposes the whole simulation to its participants, so a camera lock alone cannot hide a team's private state.
+
+**From viewer to player.** Keep [queue offers](#king-of-the-court) separate from playback. A spectator can receive a turn offer while rewound. Announce availability without disclosing a delayed result. On acceptance, verify eligibility and seat ownership before switching to the player feed. If the viewer saw information that would compromise the current match, defer entry to the next eligible round. Passing keeps the viewer in the room.
+
+**Larger audiences.** Keep the read-only feed independent of the game host so a dedicated, self-hosted spectator server can distribute it later. Net 23 can prove the experience with viewers connected directly to the room.
+
+**Exit evidence.** Exercise all six modes with installed clients. Join mid-rally, enforce a spectator limit independently of seat count and record a director switching cameras. In a delayed, team-restricted feed, verify that private events and newer scores never reach the viewer through live delivery, rewind or reconnect. Run King of the Court with a challenger watching a replay when their offer arrives. Verify one handoff, no duplicated point cues and identical finalized inputs, scores and hashes with and without spectators for the same seat decisions.
+
+### Net 24 — Bandwidth management
+
+**Decision 12.** Extend the room budget in `myaku net analyze` with separate budgets for each player and spectator. Measure traffic in both directions over a stated interval. Apply the room limit across all recipients even when every individual connection is within budget.
+
+| Mode | Who controls delivery |
+|---|---|
+| Hybrid (default) | The creator pins settings that matter to the game. Myaku adapts the remaining settings within the declared limits. |
+| Automatic | Myaku chooses supported compression and delivery settings from measured traffic and connection quality. |
+| Manual | The creator sets compression, update rates, precision and priorities. Myaku reports overruns and leaves those settings unchanged. |
+
+**Protect gameplay.** Prioritize inputs, finalized decisions and recovery traffic. In Consensus, players derive the ball's movement from the same inputs. Never omit a decision or change gameplay precision to fit a budget. For snapshot replication, let the game set per-object update frequency, precision, priority and relevance where supported. Keep [spectator visibility and delay](#net-23--spectator-modes-and-permissions) in force at every quality level.
+
+**Adapt and recover.** During a crowded ping-pong match, reduce optional spectator snapshot frequency before affecting players. Restore quality gradually when capacity returns. If required traffic or pinned settings exceed the budget, report the shortfall and follow the room's configured admission or recovery policy. Show which settings changed, when and why.
+
+**Explain the cost.** Add `myaku net bandwidth` with text and `--json` reports. Break down bytes and rates by room, recipient, direction, route and traffic type. Show payload, protocol overhead and retransmissions separately. Identify the largest contributors and recommend specific changes. Estimate hosting costs from measured outbound traffic, expected usage and operator-supplied rates. Show relay traffic separately, count each billable transmission once and report usage alone when prices are unknown.
+
+**Exit evidence.** Replay the same rally under all three modes with a slow spectator, a saturated room and a recovered link. Show that Hybrid preserves a pinned rate, Automatic adapts and Manual only reports. Test an impossible budget. Compare each run with its own finalized replay for identical scores, hashes and events. Check direct and relayed reports against transport counters and verify the cost calculation with a fixed sample rate card.
+
+### Net 25 — Version and content compatibility
+
+**Decision 13.** Give developers a game-wide default, playlist overrides and control over which settings community hosts can change. Keep download preferences independent of compatibility. A tournament can require a specific build while a friends' room accepts a new paddle skin.
+
+| Policy | What the room accepts |
+|---|---|
+| Gameplay compatible (default) | Allow different release builds and developer-approved cosmetic changes when the protocol and simulation requirements match. |
+| Strict | Require the same build identifier and complete content manifest, including cosmetics. |
+| Custom | Let the game or its backend define supported build combinations, allowed mods and additional admission rules. Return a reason for each refusal. |
+
+**Compare what affects play.** Extend `ClientBuildContract` to distinguish the release build from the gameplay revision. Separate presentation assets from the required gameplay manifest. Check protocol compatibility, input and state schemas, action map, tick rate, physics, rules and gameplay content under every policy. Include gameplay mods, dependencies and load order. A paddle texture can be cosmetic. A paddle that changes the collision shape must match. Treat unclassified content as required until the developer establishes otherwise.
+
+**Community downloads.** The developer can disable downloads, offer them on request or allow automatic downloads from approved sources, including a self-hosted service. Respect the player's download preference. Show the source, size and required version. Verify each content pack against the approved manifest before activation and rerun admission. Keep executable updates outside this flow. If a player declines, skip optional content or explain which required pack prevents joining. Leave the existing installation usable after a failed download.
+
+**Consistent decisions.** Apply the same checks to direct joins, invites, matchmaking, reconnects and [queued seat offers](#net-22--dynamic-joining-and-lobby-queues). Show the expected and installed values, the reason and the smallest corrective action. Save the original gameplay revision, protocol, policy version and required manifest with the [match record](#match-verification-and-anti-cheat). Identify missing replay dependencies before playback.
+
+**Exit evidence.** Run the same rally across a cosmetic update. Verify that Gameplay compatible accepts it with identical finalized hashes and Strict refuses it. Demonstrate a Custom tournament rule. Refuse a protocol mismatch and a physics-changing mod mismatch. Test an approved automatic map download, a declined required map, a declined optional skin and a failed content check. Reproduce the original match after an update using its recorded requirements.
+
+### Net 26 — Server lifecycle and autoscaling
+
+**Decision 14.** Let the developer choose a lifecycle per game, playlist or room. A single server process can run several rooms with independent clocks, seats, state, replay histories and saves. Ending a match, closing a room and stopping a server are separate operations.
+
+| Model | When the room runs |
+|---|---|
+| On-demand (default) | Start on the first request. Once the room is empty and reconnect reservations have expired, save as configured and close after the idle timeout. |
+| Persistent | Keep the room available between matches and while empty. Restore its saved state after a restart. |
+| Match-based | Allocate one room for a match. Store its result and hand off any pending verification before releasing the room. |
+| Custom | Let game-defined rules or an external scheduler control creation, admission, saving, recovery and shutdown through typed commands and lifecycle events. |
+
+**Room controls.** Configure room capacity, player and spectator limits, what counts as idle, checkpoint frequency, retention and cleanup. Expose start, ready, save, restore, drain, stop and failure events with room IDs and reasons. A [King of the Court](#king-of-the-court) lobby can keep its waiting order across matches while a private practice room on the same process closes independently.
+
+**Optional autoscaling.** Use available capacity on a single VPS or a self-hosted pool without a cloud account. Let operators plug in an infrastructure provider to start or retire additional machines. Set minimum and maximum capacity, spare room targets, queue thresholds and cooldowns. Allow custom placement rules. Keep provisioning opt-in and report the demand, limits and reason for each decision.
+
+**Adding capacity.** Count both ready and starting servers when deciding how many to request. Route players only to healthy servers that satisfy the room's [compatibility requirements](#net-25--version-and-content-compatibility). If capacity is exhausted or a provider fails, follow the configured queue or refusal policy. A retried request must allocate at most one room.
+
+**Retiring capacity.** Stop assigning new rooms to a draining server. Keep existing sessions and reconnects working. Release the server only after its matches finish and required saves and results are durable. A persistent room keeps the server in use unless the operator completes a supported handoff. On unexpected loss, apply the room's [recovery policy](#recovery-and-host-migration).
+
+**Exit evidence.** Run all four models in one process with no external provider. Close an idle practice room, finish a ranked match and save and restore a persistent lobby without disturbing the other rooms. Repeat a demand spike and decline on a self-hosted pool and with a test provider. Exercise delayed startup, duplicate requests, the capacity ceiling and provider failure. Verify that only ready servers accept rooms, no active match is interrupted by scale-down and each result is recorded once.
+
+### Net 27 — Network testing and load testing
+
+**Decision 15.** Run a creator's compiled simulation, action map and room rules without opening game windows. Build on the [sandbox network tests](net-play.md), MemoryNet, Tear and the [multiplayer debugger](#net-16--multiplayer-debugging). Use one versioned scenario format across three environments.
+
+| Environment | What the run establishes |
+|---|---|
+| In-memory | Drive MemoryNet with a seeded virtual clock. Repeat a fault schedule exactly and use Tear to reduce a failure to a short reproducer. |
+| Local processes | Run separate clients and servers on one machine. Exercise the actual transport, startup, reconnects and shutdown over local sockets. |
+| Distributed | Run clients and services on explicitly configured test machines or regions. Record the actual routes, machines and link conditions separately from injected faults. |
+
+**One scenario, three ways to run it.** Save player and spectator counts, room layout, seed, scripted actions, link profiles, fault triggers, assertions and performance budgets in the game project. Trigger changes on ticks or events. In a doubles example, disconnect the host after the first confirmed point, promote a queued spectator at the next serve and verify one controller per seat and one cue per point.
+
+**Proposed CLI and MCP.** A quick run could use `myaku net test --players 4 --spectators 8 --profile bad-wifi`. Let `myaku net test` and `myaku.net.test` also run a saved scenario, inspect a failure and replay it from saved evidence. Return the same versioned report through `--json` and MCP. Include the build, scenario, seed, environment, requested and observed faults, first failed assertion, relevant tick and seat, trace and replay command. Fail CI on a failed assertion or required budget. Mark unavailable environments explicitly.
+
+**Coverage.** Exercise latency, jitter, loss, reordering, bandwidth limits, disconnects, [host migration](#recovery-and-host-migration), late joining, [spectator queues](#king-of-the-court), relay fallback, service outages and [autoscaling](#net-26--server-lifecycle-and-autoscaling). Measure corrections, rollback depth, resimulation time and the first divergent field. Compare each run against its own finalized input and membership history. A seed alone cannot reproduce real network timing.
+
+**Headless load tests.** Let developers set concurrency, rooms, ramp-up, duration and resource limits. Count players and spectators separately. Report requested, joined and sustained concurrent players, failed joins, disconnects, tick overruns, p95 and p99 latency, CPU, memory and bandwidth. Separate client load from server load. Keep small deterministic checks suitable for routine CI. Make large and distributed runs opt-in and clean up their clients and rooms on cancellation.
+
+**Exit evidence.** Run the same doubles scenario in all three environments. Reproduce a known mismatch through the CLI and MCP, identify the same tick and field, then show that the corrected game passes. Demonstrate hundreds of concurrent headless players, for example 256 players across 64 doubles rooms. Publish the measured concurrency, hardware, duration and limits. Report single-room capacity separately.
+
+### Net 28 — Automatic connectivity
+
+**Decision 16.** Default new projects to Auto. Preserve existing projects' explicit routing choices. Let developers set policies per game, playlist or room. A player choosing **Play with friends** should only need to share or accept an invite when a permitted path is available.
+
+**Starting point.** The v0.4.2 resolver takes a caller-supplied `direct_reachable` flag and supports `Direct`, `Relayed` and `AutoPreferredDirect`. The [deployment proof](#net-20--complete-self-hosted-deployment) uses a preset relay route on loopback. Net 28 connects route selection to live reachability checks, automatic NAT traversal and recovery in the installed client.
+
+| Policy | Connection and recovery behavior |
+|---|---|
+| Auto (default) | Try a direct connection within a bounded window. If the path is unavailable or fails the room's quality requirements, try an approved relay. |
+| Direct only | Use a direct route or explain why the connection failed. Never allocate a relay. |
+| Relay only | Use approved relays from the start. Skip direct peer probes and keep player addresses out of peer-facing listings, invites and diagnostics. If all approved relays fail, stay within this policy. |
+| Custom | Give a game-defined selector the eligible routes, measurements, provider and cost information. Validate its choice against the room's requirements before connecting. |
+
+**Find a route.** Support a self-hosted relay and optional platform networking providers. Respect the developer's provider list, address privacy settings and [relay budget](#net-24--bandwidth-management) before probing or allocating a route. Measure round-trip time, jitter and loss on permitted paths. Recheck [admission](#latency-and-matchmaking) on the selected path. A route change cannot weaken [connection security](#net-21--secure-multiplayer-by-default) or override a room refusal.
+
+**Keep the match.** When a path fails, establish and verify an allowed replacement to the same authority within the recovery window. Resume from the last confirmed tick, recover missing decisions and ignore stale or duplicate deliveries. Preserve the room, seat, score and input history. A route change alone never elects a new host. If no path works, apply the [room's recovery policy](#recovery-and-host-migration).
+
+**Explain the outcome.** Show players a short reason and a useful next step. Give developers a structured record of paths considered, measurements, selection reasons, switching time and relay usage. Distinguish unreachable peers, missing relay configuration, policy refusals and exhausted budgets.
+
+**Exit evidence.** Test all four policies in v0.4.3 with two live installed ping-pong clients on separate networks. Join by invite without manual port forwarding. Demonstrate a direct connection, an initial relay fallback and a lost direct path mid-rally. Verify the same authority and seats, one cue per point and replay parity with finalized inputs. Confirm zero relay allocations under Direct only and zero direct peer probes or address disclosure under Relay only. Test a custom selector, a relay outage and a denied budget. Record actual routes separately from injected faults. Repeat through [Net 27](#net-27--network-testing-and-load-testing) in v0.4.5.
+
 ## Verification for each step
 
 Start with the relevant existing package tests from the repository root. Add coverage for the new behavior in each step.
@@ -334,4 +532,4 @@ blood test --frozen --release --engine native pkg/project pkg/net
 tools/ci/test_shards.sh --verify
 ```
 
-Register new targets in [the shard manifest](../tools/ci/test_shards.json). Follow [the repository's CI rules](../AGENTS.md#ci-discipline) for event-driven tests. Report the scenario, seed, build, commands, observations and remaining gaps. Separate structural checks, observed outcomes and causal interventions. Each step from Net 09 through Net 20 needs its own exit evidence.
+Register new targets in [the shard manifest](../tools/ci/test_shards.json). Follow [the repository's CI rules](../AGENTS.md#ci-discipline) for event-driven tests. Report the scenario, seed, build, commands, observations and remaining gaps. Separate structural checks, observed outcomes and causal interventions. Each step from Net 09 through Net 28 needs its own exit evidence.
