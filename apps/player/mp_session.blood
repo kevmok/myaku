@@ -1,0 +1,1509 @@
+// Net 13: one installed client. `--mp-tour` plays every hosting model from one menu controller
+// in one process, and `--mp-d2-receipt` records the replay hashes two machines compare.
+//
+// Online matches use real loopback UDP sockets. Both seats, the coordinator and any referee run
+// here in lockstep, each with its own socket and its own copy of the match. Ticks are virtual and
+// every wait ends on a received datagram, so the reports do not depend on machine speed.
+namespace player
+
+pub const MP_TOUR_SCHEMA: u32 = 1
+pub const MP_RECEIPT_SCHEMA: u32 = 1
+/// A player's sample takes effect this many ticks later. The first ticks therefore have no
+/// sample, offline too, so every hosting model finalizes the same inputs.
+priv const INPUT_LEAD_TICKS: u64 = 2
+priv const RECONNECT_TICK: u64 = 80
+// Team A scores on tick 185, so the transfer has a score to keep.
+priv const TRANSFER_TICK: u64 = 200
+priv const FALLBACK_TICKS: u64 = 24
+// A client asks for what it missed after twelve ticks without a decision.
+priv const SILENT_TICKS: u64 = 13
+priv const LOCAL_PEER: myaku_net.PeerId = myaku_net.PeerId { raw: 1 }
+priv const OPPONENT_PEER: myaku_net.PeerId = myaku_net.PeerId { raw: 2 }
+priv const SEATS: u8 = 2
+priv const TEAMS: [u8; 4] = [0, 1, 0, 1]
+priv const PUMP_ROUNDS: u64 = 20000
+priv const MAIL_WAIT_NS: u64 = 50_000_000
+priv const PROBE_SAMPLES: u64 = 15
+priv const MAX_DATAGRAM: u64 = 2048
+
+@derive(Eq, Show)
+pub struct PlayerMpError {
+    pub detail: str
+}
+
+priv fn ensure(ok: bool, detail: str) fails { PlayerMpError } {
+    if !ok { fail PlayerMpError { detail: detail.clone() } }
+}
+
+// ---- Traces and digests ----
+
+priv fn hex(value: u64) -> str { std.text.fmt_hex_u64(value, 16) }
+
+priv fn fold(values: [u64]) -> u64 {
+    let h = core.fnv1a_u64(core.FNV1A_OFFSET_BASIS, values.len())
+    for v in values { h = core.fnv1a_u64(h, v) }
+    h
+}
+
+priv fn event_digest(ev: project.TypedEvent) -> u64 {
+    let h = core.fnv1a_u64(core.FNV1A_OFFSET_BASIS, ev.id.tick)
+    h = core.fnv1a_u64(h, ev.id.seq.to_u64())
+    h = core.fnv1a_u64(h, ev.kind_id.to_u64())
+    core.fnv1a_i64(core.fnv1a_u64(h, ev.subject_id), ev.value)
+}
+
+priv fn events_digest(events: project.TypedEvents) -> u64 {
+    let h = core.fnv1a_u64(core.FNV1A_OFFSET_BASIS, events.len())
+    for i in 0..events.len() { h = core.fnv1a_u64(h, event_digest(events.items[i])) }
+    h
+}
+
+/// What one copy of the match did on each tick. A resimulated tick replaces its old row.
+@derive(Eq)
+priv struct RallyTrace {
+    hashes: Vec<u64> = []
+    events: Vec<u64> = []
+    event_counts: Vec<u64> = []
+    inputs: Vec<u64> = []
+    hits: Vec<u64> = []
+    points: Vec<u64> = []
+}
+
+priv fn put(mut row: Vec<u64>, tick: u64, value: u64) {
+    if tick < row.len() { row[tick] = value } else { row.push(value) }
+}
+
+priv fn RallyTrace.record(mut t: RallyTrace, tick: u64, state_hash: u64, inputs: [myaku_net.GameplayInputWire],
+    events: project.TypedEvents) {
+    let inputs_hash = [input.hash() for input in inputs]
+    put(mut t.hashes, tick, state_hash)
+    put(mut t.events, tick, events_digest(events))
+    put(mut t.event_counts, tick, events.len())
+    put(mut t.inputs, tick, fold(inputs_hash))
+    put(mut t.hits, tick, count_kind(events, pingpong3d_mp.EV_KIND_PADDLE_HIT))
+    put(mut t.points, tick, count_kind(events, pingpong3d_mp.EV_KIND_POINT_SCORED))
+}
+
+priv fn sum(values: [u64]) -> u64 {
+    let n: u64 = 0
+    for v in values { n += v }
+    n
+}
+
+priv fn count_kind(events: project.TypedEvents, kind: u32) -> u64 {
+    let n: u64 = 0
+    for i in 0..events.len() { if events.items[i].kind_id == kind { n += 1 } }
+    n
+}
+
+// The same inputs, states and gameplay events as `want` on every one of the first `ticks` ticks.
+priv fn RallyTrace.same_as(t: RallyTrace, want: RallyTrace, ticks: u64) -> bool {
+    if t.hashes.len() != ticks || t.events.len() != ticks || t.inputs.len() != ticks || want.hashes.len() < ticks { return false }
+    for i in 0..ticks {
+        if t.hashes[i] != want.hashes[i] || t.events[i] != want.events[i] || t.inputs[i] != want.inputs[i] { return false }
+    }
+    true
+}
+
+// ---- Gameplay ----
+
+priv fn game_error(e: project.Error) -> PlayerMpError { PlayerMpError { detail: "gameplay: $e" } }
+
+priv fn new_match(seed: u64) -> pingpong3d_mp.PingPongMp fails { PlayerMpError } {
+    pingpong3d_mp.PingPongMp.new(seed, SEATS, TEAMS) catch { e => fail game_error(e) }
+}
+
+priv fn step_match(mut game: pingpong3d_mp.PingPongMp, inputs: [myaku_net.GameplayInputWire], mut events: project.TypedEvents)
+    fails { PlayerMpError } {
+    pingpong3d_mp.step_with_wire_inputs(mut game, inputs, .Some(pingpong3d_mp.e2e_map_id()), mut events) catch {
+        e => fail game_error(e)
+    }
+}
+
+// The scripted singles rally both seats play in every match.
+priv fn rally_rows() -> Vec<Vec<myaku_net.GameplayInputWire>> fails { PlayerMpError } {
+    let rows: Result<Vec<Vec<myaku_net.GameplayInputWire>>, project.Error> = try {
+        let tape = pingpong3d_mp.singles_rally_tape(pingpong3d_mp.PROOF_SEED, pingpong3d_mp.e2e_map_id())?
+        pingpong3d_mp.tape_to_wire_rows(tape)?
+    }
+    match rows {
+        .Ok { value } => value
+        .Err { error } => fail game_error(error)
+    }
+}
+
+// ---- Reports ----
+
+/// One match, as the local player's client saw it. Both seats had to agree for `passed`.
+@derive(Eq, Show, std.Json)
+pub struct PlayerMpMatchReport {
+    pub name: str
+    pub authority_model: myaku_net.RoomAuthorityModel
+    pub playlist_id: str
+    pub verification_profile: myaku_net.VerificationProfile
+    pub session_generation: u64
+    pub ticks_confirmed: u64
+    pub final_state_hash: str
+    pub per_tick_digest: str
+    pub events_digest: str
+    pub finalized_inputs_digest: str
+    pub events_count: u64
+    pub score_team_a: u32
+    pub score_team_b: u32
+    /// Inputs, state hashes and events equal offline practice on every tick, for both seats.
+    pub matches_offline: bool
+    pub rollbacks: u64 = 0
+    /// Gameplay steps run by the room's operator. Zero unless a live referee is seated.
+    pub coordinator_sim_steps: u64 = 0
+    pub confirmed_contact_cues: u64 = 0
+    pub confirmed_point_cues: u64 = 0
+    pub repeated_cues: u64 = 0
+    /// Cues still speculative when the match ended, on either seat.
+    pub leaked_cues: u64 = 0
+    pub stray_packets_sent: u64 = 0
+    pub stray_packets_accepted: u64 = 0
+    /// Absent when nothing was submitted for verification.
+    pub result_status: Option<myaku_net.VerificationStatus> = .None
+    pub teardown: myaku_net.SessionTeardownAudit
+    pub passed: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlayerMpReconnectReport {
+    pub seat: u8
+    pub tick: u64
+    pub nat_rebinds: u64
+    pub recovering_banner: str
+    pub same_match: bool
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PlayerMpTransferReport {
+    pub tick: u64
+    pub host_epoch_before: u32
+    pub host_epoch_after: u32
+    pub former_host_fenced: bool
+    pub seats_preserved: bool
+    pub score_a_at_transfer: u32
+    pub score_b_at_transfer: u32
+    pub score_preserved: bool
+    pub verification_profile_preserved: bool
+    pub same_match: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlayerMpPrivateHostReport {
+    pub discovery_disabled: bool
+    pub invites_disabled: bool
+    pub relay_disabled: bool
+    pub reconnect: PlayerMpReconnectReport
+    pub transfer: PlayerMpTransferReport
+    pub fallback_outcome: str
+    pub fallback_banner: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlayerMpInviteReport {
+    pub provider: str
+    pub code: str
+    pub same_room_as_direct_join: bool
+    pub coordinator_loaded_gameplay: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlayerMpReviewReport {
+    pub provider: str
+    pub awaiting_review_shown: bool
+    pub banner: str
+    pub status_after_replay: myaku_net.VerificationStatus
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlayerMpRefereeReport {
+    /// Ticks on which both clients confirmed the referee's state hash.
+    pub ticks_settled: u64
+    pub referee_matches_offline: bool
+    pub official_final_hash: str
+}
+
+/// A room the client turned down. Its coordinator was listening the whole time.
+@derive(Eq, Show, std.Json)
+pub struct PlayerMpRefusalReport {
+    pub room: str
+    pub reasons: Vec<str>
+    pub datagrams_at_room: u64
+    pub ticks_served: u64
+    /// JOIN_REJECT_* answer when a client skips the menu check. Zero when that was not tried.
+    pub wire_reject_code: u16 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlayerMpStageResult {
+    pub stage: u8
+    pub name: str
+    pub passed: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlayerMultiplayerTourReport {
+    pub schema_version: u32 = MP_TOUR_SCHEMA
+    pub player_version: str = PLAYER_VERSION
+    pub game: str
+    pub game_revision: u64
+    pub seed: u64
+    pub stages: Vec<PlayerMpStageResult>
+    pub matches: Vec<PlayerMpMatchReport>
+    pub private_host: PlayerMpPrivateHostReport
+    pub invite: PlayerMpInviteReport
+    pub review: PlayerMpReviewReport
+    pub untrusted_refusal: PlayerMpRefusalReport
+    pub referee: PlayerMpRefereeReport
+    pub incompatible_refusal: PlayerMpRefusalReport
+    pub all_hosting_hashes_identical: bool
+    pub zero_leaked_cues: bool
+    pub zero_stray_packets_accepted: bool
+    pub teardown_audits_all_clean: bool
+    pub passed: bool
+}
+
+// ---- Loopback sockets ----
+
+// A plain UDP socket. Loopback keeps datagrams in order, so once a ping to itself arrives,
+// whatever this process sent earlier has arrived too. That is the only thing the tour waits on.
+priv linear struct Mailbox {
+    socket: std.os.Fd
+    poller: std.sys.Poller
+    addr: std.sys.SocketAddr
+}
+
+priv fn io_error(what: str, e: std.sys.IoError) -> PlayerMpError { PlayerMpError { detail: "$what: $e" } }
+
+priv fn Mailbox.bind(port: u16) -> Mailbox needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError } {
+    let socket = std.sys.bind_udp(std.sys.SocketAddr.localhost(port)) catch { e => fail io_error("bind loopback port $port", e) }
+    let opened: Result<(std.sys.Poller, u16), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(socket, true)?
+        let poller = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut poller, socket.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        (poller, std.sys.Net.local_port(socket)?)
+    }
+    match opened {
+        .Ok { value: (poller, bound) } => Mailbox { socket: move socket, poller, addr: std.sys.SocketAddr.localhost(bound) }
+        .Err { error } => {
+            std.sys.Net.close_quiet(move socket)
+            fail io_error("open loopback mailbox", error)
+        }
+    }
+}
+
+priv fn Mailbox.close(move m: Mailbox) needs { std.sys.Net, std.sys.Poll } {
+    let Mailbox { socket, poller, .. } = move m
+    // The poller only watched this socket, so nothing depends on a clean close.
+    let _ = try std.sys.Poll.close(mut poller)
+    std.sys.Net.close_quiet(move socket)
+}
+
+priv fn Mailbox.send(m: Mailbox, addr: std.sys.SocketAddr, bytes: [u8]) needs { std.sys.Net } fails { PlayerMpError } {
+    let _ = std.sys.Net.send_to(m.socket, addr, bytes) catch { e => fail io_error("send loopback datagram", e) }
+}
+
+// The next datagram, or nothing after one bounded wait.
+priv fn Mailbox.receive(mut m: Mailbox) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError } {
+    let got: Result<Option<Vec<u8>>, std.sys.IoError> = try {
+        let ready: Vec<std.sys.PollEvent> = []
+        if std.sys.Poll.wait(mut m.poller, mut ready, .Some(MAIL_WAIT_NS))? == 0 { .None } else {
+            let bytes = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_from(m.socket, mut bytes, MAX_DATAGRAM)?
+            .Some(std.bytes.Bytes.into_vec(move bytes))
+        }
+    }
+    match got {
+        .Ok { value } => value
+        .Err { error } => fail io_error("receive loopback datagram", error)
+    }
+}
+
+priv fn Mailbox.ping(mut m: Mailbox) -> bool needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError } {
+    m.send(m.addr, [0x4D])?
+    m.receive()?.is_some()
+}
+
+// The route both seats use, measured now. Medians keep one scheduling stall from refusing a match.
+priv fn Mailbox.probe_route(mut m: Mailbox) -> Vec<myaku_net.PlayerRouteProbe> needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError } {
+    let times: Vec<u64> = []
+    for _ in 0..PROBE_SAMPLES {
+        let start = std.perf.now_ns()
+        if m.ping()? { times.push((std.perf.now_ns() - start) / 1_000_000) }
+    }
+    let sample = myaku_net.RouteProbeSample.unknown()
+    if !times.is_empty() {
+        times.sort()
+        let median = times[times.len() / 2]
+        let spread = [if t > median { t - median } else { median - t } for t in times]
+        spread.sort()
+        sample = myaku_net.RouteProbeSample {
+            known: true, rtt_ms: median.to_u32(), jitter_ms: spread[spread.len() / 2].to_u32()
+            loss_ppm: ((PROBE_SAMPLES - times.len()) * 1_000_000 / PROBE_SAMPLES).to_u32()
+            sample_count: times.len().to_u32()
+        }
+    }
+    [
+        myaku_net.PlayerRouteProbe { player_id: "local", route_id: "loopback", sample }
+        myaku_net.PlayerRouteProbe { player_id: "opponent", route_id: "loopback", sample }
+    ]
+}
+
+// ---- Rooms ----
+
+priv fn playlist(id: str, profile: myaku_net.VerificationProfile) -> myaku_net.PlaylistRequirements {
+    let competitive = profile == .Competitive
+    myaku_net.PlaylistRequirements {
+        playlist_id: id.clone(), seat_count: SEATS, verification_profile: profile
+        latency_policy: myaku_net.LatencyPolicy.from_preset(if competitive { .Competitive } else { .Casual })
+        require_trusted_referee: competitive
+    }
+}
+
+priv fn room_for(room_id: u64, title: str, authority: myaku_net.RoomAuthorityModel,
+    profile: myaku_net.VerificationProfile) -> myaku_net.RoomDescriptor {
+    let build = pingpong3d_mp.build_contract()
+    myaku_net.RoomDescriptor {
+        room_id, title: title.clone(), operator: "self-hosted", r#region: "loopback", endpoint: ""
+        authority, verification_profile: profile, trusted_referee: authority == .AuthoritativeConsensus
+        supports_host_migration: authority == .PlayerHosted, public_listed: false, seat_count: SEATS
+        tick_rate_hz: build.tick_rate_hz, game_revision: build.game_revision, content_hash: build.content_hash
+        action_map_hash: build.action_map_hash, state_schema_hash: build.state_schema_hash
+        rules_hash: build.rules_hash, seed: pingpong3d_mp.PROOF_SEED
+    }
+}
+
+priv fn room_contract(room: myaku_net.RoomDescriptor) -> myaku_net.ClientBuildContract {
+    myaku_net.ClientBuildContract {
+        tick_rate_hz: room.tick_rate_hz, game_revision: room.game_revision, content_hash: room.content_hash
+        action_map_hash: room.action_map_hash, state_schema_hash: room.state_schema_hash, rules_hash: room.rules_hash
+    }
+}
+
+priv fn room_config(room: myaku_net.RoomDescriptor) -> myaku_net.ConsensusConfig {
+    myaku_net.ConsensusConfig {
+        room_id: room.room_id, seat_count: room.seat_count, tick_rate_hz: room.tick_rate_hz
+        action_map_hash: room.action_map_hash, referee_enabled: room.trusted_referee, adaptive_lead: false
+        lead_bounds: myaku_net.LeadBounds { min_ticks: INPUT_LEAD_TICKS.to_i32(), max_ticks: 12 }
+    }
+}
+
+// Both ends hash the verification profile they agreed to, so a room cannot weaken it at a transfer.
+priv fn room_policy_hash(room: myaku_net.RoomDescriptor) -> u64 {
+    let h = core.fnv1a_str(core.FNV1A_OFFSET_BASIS, std.json.encode(room.verification_profile))
+    core.fnv1a_u64(h, room.custom_rule_version.to_u64())
+}
+
+// Fresh for every match, host and seat. Both ends live in this process, so it need not be secret.
+priv fn seat_token(generation: u64, host_epoch: u32, seat: u8) -> platform.JoinToken {
+    let h = core.fnv1a_str(core.FNV1A_OFFSET_BASIS, "myaku.player.tour.seat")
+    h = core.fnv1a_u64(core.fnv1a_u64(h, generation), host_epoch.to_u64())
+    platform.JoinToken { hi: h | 1, lo: core.fnv1a_u64(h, seat.to_u64()) }
+}
+
+priv struct Referee {
+    game: pingpong3d_mp.PingPongMp
+    rows: Vec<myaku_net.GameplayInputWire> = []
+    trace: RallyTrace = RallyTrace {}
+    point_hashes: Vec<(u64, u64)> = []
+}
+
+// A coordinator and, in a refereed room only, the live match beside it.
+priv linear struct RoomHost {
+    net: platform.UdpConsensusCoordinator
+    referee: Option<Referee> = .None
+    sim_steps: u64 = 0
+    // First input row this host must collect, and how many it has so far.
+    first_row: u64 = INPUT_LEAD_TICKS
+    accepted: u64 = 0
+}
+
+priv fn RoomHost.open(room: myaku_net.RoomDescriptor) -> RoomHost
+    needs { std.sys.Net } fails { PlayerMpError, myaku_net.Error } {
+    let referee: Option<Referee> = if room.trusted_referee {
+        .Some(Referee { game: new_match(room.seed)? })
+    } else { .None }
+    let token = seat_token(room.room_id, 0, 0)
+    let net = platform.UdpConsensusCoordinator.bind(
+        std.sys.SocketAddr.localhost(0), room_config(room), room_contract(room), room_policy_hash(room), token)?
+    RoomHost { net: move net, referee }
+}
+
+priv fn RoomHost.close(move h: RoomHost) needs { std.sys.Net } {
+    let RoomHost { net, .. } = move h
+    net.close()
+}
+
+// The room as a player would find it: the same description at this host's address.
+priv fn RoomHost.advertise(h: RoomHost, room: myaku_net.RoomDescriptor) -> myaku_net.RoomDescriptor {
+    myaku_net.RoomDescriptor { endpoint: h.net.local_addr().text(), ..room.clone() }
+}
+
+// Close one tick and send it. A referee rules on the closed inputs before anyone sees them.
+priv fn RoomHost.serve_tick(mut h: RoomHost) needs { std.sys.Net } fails { PlayerMpError, myaku_net.Error } {
+    let record = h.net.close_tick_only()?
+    if h.referee.take() is .Some(r) {
+        let events = project.TypedEvents.new()
+        r.rows = myaku_net.resolve_decision_inputs(r.rows, record, pingpong3d_mp.E2E_MAP_HASH)?
+        step_match(mut r.game, r.rows, mut events)?
+        let hash = r.game.state_hash()
+        r.trace.record(record.tick, hash, r.rows, events)
+        if r.trace.points[record.tick] > 0 { r.point_hashes.push((record.tick, hash)) }
+        let (a, b) = (r.game.state.score_team_a.to_u16(), r.game.state.score_team_b.to_u16())
+        record = h.net.stamp_referee_result(record.tick, hash, a, b)?
+        h.sim_steps += 1
+        h.referee = .Some(move r)
+    }
+    h.net.broadcast_decision(record)?
+}
+
+// ---- Seats ----
+
+// One player's installed client: a socket, a predicted match and the cues it has played.
+priv linear struct SeatPlayer {
+    seat: u8
+    client: platform.UdpConsensusClient
+    world: pingpong3d_mp.PingPongMp
+    checkpoints: myaku_net.CheckpointRing<pingpong3d_mp.MpMatchState>
+    cues: myaku_net.ConsensusCueReconciler
+    trace: RallyTrace = RallyTrace {}
+    open_contacts: Vec<project.TypedEvent> = []
+    open_points: Vec<(core.EventOccurrenceId, u64)> = []
+    contacts: u64 = 0
+    points: u64 = 0
+    repeated: u64 = 0
+    referee_settled: u64 = 0
+}
+
+priv fn SeatPlayer.connect(room: myaku_net.RoomDescriptor, generation: u64, seat: u8) -> SeatPlayer
+    needs { std.sys.Net } fails { PlayerMpError, myaku_net.Error } {
+    let addr = std.sys.SocketAddr.parse(room.endpoint) catch {
+        _ => fail PlayerMpError { detail: "room ${room.room_id} has no usable address '${room.endpoint}'" }
+    }
+    let world = new_match(room.seed)?
+    let config = room_config(room)
+    let checkpoints = myaku_net.CheckpointRing.new<pingpong3d_mp.MpMatchState>(config.max_rollback_ticks)?
+    let client = platform.UdpConsensusClient.connect(
+        std.sys.SocketAddr.localhost(0), addr, myaku_net.PeerId { raw: seat.to_u32() + 1 }, core.SeatId { raw: seat }
+        config, seat_token(generation, 1, seat))?
+    SeatPlayer {
+        seat, client: move client, world, checkpoints
+        cues: myaku_net.ConsensusCueReconciler.new(generation.to_u32())
+    }
+}
+
+priv fn SeatPlayer.close(move p: SeatPlayer) needs { std.sys.Net } {
+    let SeatPlayer { client, .. } = move p
+    client.close()
+}
+
+priv fn SeatPlayer.step(mut p: SeatPlayer, tick: u64, inputs: [myaku_net.GameplayInputWire])
+    fails { PlayerMpError, myaku_net.Error } {
+    ensure(p.world.state.tick == tick, "seat ${p.seat} is on tick ${p.world.state.tick}, not $tick")?
+    p.checkpoints.save(tick, p.world.state.clone(), p.world.state_hash(), p.client.inner.safe_prune_before_tick())?
+    let events = project.TypedEvents.new()
+    step_match(mut p.world, inputs, mut events)?
+    let hash = p.world.state_hash()
+    p.trace.record(tick, hash, inputs, events)
+    for i in 0..events.len() {
+        let ev = events.items[i]
+        if ev.kind_id == pingpong3d_mp.EV_KIND_PADDLE_HIT {
+            let _ = p.cues.record_predicted(ev.id, ev.id.tick * 64 + ev.id.seq.to_u64(), event_digest(ev))
+            p.open_contacts.push(ev)
+        } else if ev.kind_id == pingpong3d_mp.EV_KIND_POINT_SCORED { p.open_points.push((ev.id, hash)) }
+    }
+}
+
+// Simulate the next tick before its decision arrives, holding the opponent's last input.
+priv fn SeatPlayer.predict(mut p: SeatPlayer, tick: u64) fails { PlayerMpError, myaku_net.Error } {
+    let .Advance { tick: at, inputs, .. } = p.client.inner.plan_step() else {
+        fail PlayerMpError { detail: "seat ${p.seat} could not advance to tick $tick" }
+    }
+    ensure(at == tick, "seat ${p.seat} planned tick $at, not $tick")?
+    p.step(tick, inputs)?
+}
+
+// Rewind a wrong prediction, then settle every cue whose tick can no longer change.
+priv fn SeatPlayer.settle(mut p: SeatPlayer) fails { PlayerMpError, myaku_net.Error } {
+    if p.client.inner.pending_rollback_tick().is_some() {
+        let .RollbackAndResim { restore_tick, per_tick_inputs, .. } = p.client.inner.plan_step() else {
+            fail PlayerMpError { detail: "seat ${p.seat} lost the history it must replay" }
+        }
+        let handles: Vec<u64> = []
+        let _ = p.cues.cancel_predicted_from_tick(restore_tick + 1, [], mut handles)
+        p.open_contacts.retain { ev => ev.id.tick <= restore_tick }
+        p.open_points.retain { point => point.0.tick <= restore_tick }
+        p.world.state = p.checkpoints.restore_cloned(restore_tick)?
+        for i in 0..per_tick_inputs.len() { p.step(restore_tick + i, per_tick_inputs[i])? }
+    }
+    let settled = p.client.inner.safe_prune_before_tick()
+    for ev in std.mem.take(mut p.open_contacts) {
+        if ev.id.tick > settled { p.open_contacts.push(ev) }
+        else if p.cues.confirm_contact(ev.id, event_digest(ev)) == .AlreadyConfirmed { p.repeated += 1 }
+        else { p.contacts += 1 }
+    }
+    for point in std.mem.take(mut p.open_points) {
+        if p.cues.confirm_point(p.client.inner, point.0, point.1) { p.points += 1 } else { p.open_points.push(point) }
+    }
+}
+
+// Contacts and points confirmed, cues confirmed twice, and cues still waiting.
+priv fn SeatPlayer.cue_totals(p: SeatPlayer) -> (u64, u64, u64, u64) {
+    (p.contacts, p.points, p.repeated, p.open_contacts.len() + p.open_points.len())
+}
+
+priv fn SeatPlayer.joined_or_refused(p: SeatPlayer) -> bool { p.client.joined || p.client.join_rejected_reason.is_some() }
+
+priv linear struct Seats {
+    local: SeatPlayer
+    opponent: SeatPlayer
+    opponent_online: bool = true
+    // Room clock. It keeps running while play is paused.
+    now: u64 = 0
+}
+
+priv fn Seats.close(move s: Seats) needs { std.sys.Net } {
+    let Seats { local, opponent, .. } = move s
+    local.close()
+    opponent.close()
+}
+
+priv fn exchange(mut host: RoomHost, mut seats: Seats) needs { std.sys.Net } fails { myaku_net.Error } {
+    let served = host.net.poll_and_process(seats.now)?
+    host.accepted += served.proposals_accepted
+    let _ = seats.local.client.poll_and_receive(seats.now)?
+    if seats.opponent_online { let _ = seats.opponent.client.poll_and_receive(seats.now)? }
+}
+
+// Move datagrams until `done`. A lost one is repaired by the clients' own retries.
+priv fn pump(mut host: RoomHost, mut seats: Seats, mut mail: Mailbox, what: str, done: (RoomHost, Seats) -> bool)
+    needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError, myaku_net.Error } {
+    for round in 0..PUMP_ROUNDS {
+        exchange(mut host, mut seats)?
+        if done(host, seats) { return }
+        let _ = mail.ping()?
+        // Let the retry timers run only once the datagrams have clearly gone missing.
+        if round % 64 == 63 { seats.now += 1 }
+    }
+    fail PlayerMpError { detail: "timed out waiting for $what" }
+}
+
+priv fn join_room(mut host: RoomHost, mut seats: Seats, mut mail: Mailbox, room: myaku_net.RoomDescriptor)
+    needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError, myaku_net.Error } {
+    let (build, policy) = (pingpong3d_mp.build_contract(), room_policy_hash(room))
+    seats.local.client.send_join_request(build, policy)?
+    seats.opponent.client.send_join_request(build, policy)?
+    pump(mut host, mut seats, mut mail, "the room to answer both seats") { _, s =>
+        s.local.joined_or_refused() && s.opponent.joined_or_refused()
+    }?
+    ensure(seats.local.client.joined && seats.opponent.client.joined, "room ${room.room_id} refused an installed client")?
+}
+
+priv fn propose(mut p: SeatPlayer, rows: [Vec<myaku_net.GameplayInputWire>], tick: u64)
+    needs { std.sys.Net } fails { myaku_net.Error } {
+    if tick + INPUT_LEAD_TICKS >= rows.len() { return }
+    let _ = p.client.propose_and_send(rows[tick + INPUT_LEAD_TICKS][p.seat.to_u64()])?
+}
+
+// Sample, predict and close one tick. The decision is then on its way to both seats.
+priv fn open_tick(mut host: RoomHost, mut seats: Seats, mut mail: Mailbox, rows: [Vec<myaku_net.GameplayInputWire>], tick: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError, myaku_net.Error } {
+    propose(mut seats.local, rows, tick)?
+    propose(mut seats.opponent, rows, tick)?
+    let last_row = std.num.min(tick + INPUT_LEAD_TICKS + 1, rows.len())
+    let wanted = SEATS.to_u64() * (last_row - host.first_row)
+    pump(mut host, mut seats, mut mail, "inputs for tick $tick") { h, _ => h.accepted >= wanted }?
+    seats.local.predict(tick)?
+    seats.opponent.predict(tick)?
+    host.serve_tick()?
+}
+
+priv fn finish_seat(mut p: SeatPlayer, tick: u64, refereed: bool)
+    needs { std.sys.Net } fails { PlayerMpError, myaku_net.Error } {
+    p.settle()?
+    let hash = p.trace.hashes[tick]
+    if refereed {
+        ensure(p.client.inner.verify_referee(tick, hash) == .Settled, "seat ${p.seat} disagrees with the referee on tick $tick")?
+        p.referee_settled += 1
+    }
+    p.client.report_state_hash(tick, hash)?
+}
+
+priv fn finish_tick(mut host: RoomHost, mut seats: Seats, mut mail: Mailbox, mut menu: myaku_net.ClientSessionController, tick: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError, myaku_net.Error } {
+    pump(mut host, mut seats, mut mail, "the decision for tick $tick") { _, s =>
+        s.local.client.inner.first_unconfirmed_tick() > tick && s.opponent.client.inner.first_unconfirmed_tick() > tick
+    }?
+    let refereed = host.referee.is_some()
+    finish_seat(mut seats.local, tick, refereed)?
+    finish_seat(mut seats.opponent, tick, refereed)?
+    let (.Some(active_host), .Some(epoch)) = (menu.active_host(), menu.host_epoch()) else {
+        fail PlayerMpError { detail: "the menu lost the running match" }
+    }
+    ensure(epoch == seats.local.client.inner.host_epoch(), "the menu and the room disagree on the host on tick $tick")?
+    ensure(menu.confirm_host_tick(active_host, epoch, tick), "the menu refused confirmed tick $tick")?
+    seats.now += 1
+}
+
+// Every state hash both seats reported to this host since it took over.
+priv fn collect_hashes(mut host: RoomHost, mut seats: Seats, mut mail: Mailbox, from_tick: u64)
+    -> Vec<myaku_net.PeerHashObservation> needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError, myaku_net.Error } {
+    let ticks = seats.local.trace.hashes.len()
+    let wanted = SEATS.to_u64() * (ticks - from_tick)
+    for round in 0..PUMP_ROUNDS {
+        exchange(mut host, mut seats)?
+        // A seat repeats its last report to a new host, which the former host already has.
+        let hashes = host.net.peer_hashes().filter { seen => seen.tick >= from_tick }
+        if hashes.len() == wanted { return hashes }
+        let _ = mail.ping()?
+        // Reports have no retry of their own, so repeat them if one went missing.
+        if round % 64 == 63 {
+            for tick in from_tick..ticks {
+                seats.local.client.report_state_hash(tick, seats.local.trace.hashes[tick])?
+                seats.opponent.client.report_state_hash(tick, seats.opponent.trace.hashes[tick])?
+            }
+        }
+    }
+    fail PlayerMpError { detail: "the room is missing state hashes for ticks $from_tick to $ticks" }
+}
+
+// ---- Playing a match ----
+
+@derive(Copy)
+priv struct Drills {
+    ticks: u64 = pingpong3d_mp.SINGLES_TICKS
+    reconnect: bool = false
+    transfer: bool = false
+}
+
+// Everything left of a match after its sockets close.
+priv struct MatchOutcome {
+    local: RallyTrace
+    opponent: RallyTrace
+    decisions: Vec<myaku_net.TickDecisionRecord> = []
+    peer_hashes: Vec<myaku_net.PeerHashObservation> = []
+    score_a: u32
+    score_b: u32
+    rollbacks: u64 = 0
+    sim_steps: u64 = 0
+    contacts: u64
+    points: u64
+    repeated: u64 = 0
+    leaked: u64 = 0
+    cues_complete: bool
+    late_packet: Vec<u8> = []
+    strays_sent: u64 = 0
+    strays_accepted: u64 = 0
+    referee_settled: u64 = 0
+    reconnect: Option<PlayerMpReconnectReport> = .None
+    transfer: Option<PlayerMpTransferReport> = .None
+}
+
+// A match the client has left. Its host still has a packet addressed to the old seat.
+priv struct PastMatch {
+    generation: u64
+    room_id: u64
+    host_epoch: u32
+    packet: Vec<u8>
+}
+
+priv linear struct Tour {
+    menu: myaku_net.ClientSessionController
+    mail: Mailbox
+    rows: Vec<Vec<myaku_net.GameplayInputWire>>
+    offline: RallyTrace = RallyTrace {}
+    past: Vec<PastMatch> = []
+    matches: Vec<PlayerMpMatchReport> = []
+}
+
+priv fn Tour.open() -> Tour needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError } {
+    let rows = rally_rows()?
+    let menu = myaku_net.ClientSessionController.new(pingpong3d_mp.build_contract(), playlist("practice", .Casual))
+    Tour { menu, rows, mail: Mailbox.bind(0)? }
+}
+
+priv fn Tour.close(move t: Tour) needs { std.sys.Net, std.sys.Poll } {
+    let Tour { mail, .. } = move t
+    mail.close()
+}
+
+priv fn Tour.generation(t: Tour) -> u64 fails { PlayerMpError } {
+    let .Some(generation) = t.menu.active_session_generation() else { fail PlayerMpError { detail: "no match is running" } }
+    generation
+}
+
+priv fn in_match(menu: myaku_net.ClientSessionController, room_id: u64) -> bool {
+    menu.state() is .InMatch { room_id: shown, .. } && shown == room_id
+}
+
+priv fn expect_match(t: Tour, room: myaku_net.RoomDescriptor) fails { PlayerMpError } {
+    if in_match(t.menu, room.room_id) { return }
+    let detail = "the client did not enter '${room.title}'"
+    if t.menu.state() is .RefusedBeforeServe { reasons } { detail = "$detail: ${std.text.join(reasons, "; ")}" }
+    fail PlayerMpError { detail }
+}
+
+// Replay packets from earlier matches at the new seat before its first serve.
+priv fn inject_strays(mut t: Tour, mut seats: Seats, room_id: u64) -> (u64, u64)
+    needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError, myaku_net.Error } {
+    let (sent, accepted): (u64, u64) = (0, 0)
+    for old in t.past {
+        if t.menu.accept_packet_for_active_session(old.generation, old.room_id, old.host_epoch) { accepted += 1 }
+        // Practice opened no socket, so it left nothing to replay.
+        if old.packet.is_empty() { continue }
+        sent += 1
+        t.mail.send(seats.local.client.local_addr(), old.packet)?
+        ensure(t.mail.ping()?, "loopback stopped delivering")?
+        // The room has closed no tick yet, so any decision here came from an earlier match.
+        let got = seats.local.client.poll_and_receive(seats.now)?
+        if got.decisions_accepted + got.decisions_held + got.malformed > 0 { accepted += 1 }
+    }
+    let generation = t.generation()?
+    ensure(t.menu.accept_packet_for_active_session(generation, room_id, 1), "the client refused its own match")?
+    (sent, accepted)
+}
+
+// Cut the opponent's line with a decision in flight, pause, then bring them back from a new port.
+priv fn reconnect_drill(mut t: Tour, mut host: RoomHost, mut seats: Seats, tick: u64) -> PlayerMpReconnectReport
+    needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError, myaku_net.Error } {
+    let generation = t.generation()?
+    let seat = core.SeatId { raw: seats.opponent.seat }
+    let old_port = seats.opponent.client.port()
+    seats.opponent_online = false
+    ensure(t.menu.handle_seat_disconnect(seat.raw, OPPONENT_PEER, false, seats.now), "the menu ignored a dropped seat")?
+    let .Recovering { reconnecting_seats, play_continues, outcome_banner, .. } = t.menu.state() else {
+        fail PlayerMpError { detail: "a dropped seat is not shown to the player" }
+    }
+    ensure(reconnecting_seats == [seat.raw] && !play_continues, "the dropped seat did not pause play")?
+
+    seats.opponent.client.disconnect_and_reconnect_socket(std.sys.SocketAddr.localhost(0))?
+    seats.opponent_online = true
+    seats.now += SILENT_TICKS
+    pump(mut host, mut seats, mut t.mail, "the dropped seat to catch up") { h, s =>
+        h.net.nat_rebinds() == 1 && s.opponent.client.inner.first_unconfirmed_tick() > tick
+    }?
+    let .Some(token) = t.menu.seat_reconnect_token(seat.raw) else { fail PlayerMpError { detail: "the dropped seat has no reservation" } }
+    let returned = t.menu.handle_seat_reconnect(seat.raw, OPPONENT_PEER, myaku_net.ConnEpoch { raw: 2 }, token, tick, seats.now)
+    PlayerMpReconnectReport {
+        seat: seat.raw, tick, nat_rebinds: host.net.nat_rebinds(), recovering_banner: outcome_banner.clone()
+        same_match: returned && t.menu.state() is .InMatch { .. } && t.generation()? == generation
+            && seats.opponent.client.port() != old_port
+    }
+}
+
+// The next host, rebuilt from the opponent's own copy of the finalized history.
+priv fn successor_host(room: myaku_net.RoomDescriptor, generation: u64, seats: Seats, tick: u64) -> RoomHost
+    needs { std.sys.Net } fails { PlayerMpError, myaku_net.Error } {
+    let next = RoomHost.open(room)?
+    next.first_row = tick
+    let ready: Result<(), myaku_net.Error> = try {
+        next.net.adopt_history(seats.opponent.client.archive())?
+        next.net.register_seat_peer(core.SeatId { raw: 0 }, LOCAL_PEER, seats.local.client.local_addr(), seat_token(generation, 2, 0))?
+        next.net.register_seat_peer(core.SeatId { raw: 1 }, OPPONENT_PEER, seats.opponent.client.local_addr(), seat_token(generation, 2, 1))?
+        next.net.rotate_host_epoch_and_notify(2, OPPONENT_PEER, tick)?
+    }
+    if ready is .Err { error } {
+        next.close()
+        fail error
+    }
+    next
+}
+
+// Hand the room to the opponent between two ticks. Returns the hashes the former host collected.
+priv fn transfer_drill(mut t: Tour, mut host: RoomHost, mut seats: Seats, room: myaku_net.RoomDescriptor, tick: u64)
+    -> (PlayerMpTransferReport, Vec<myaku_net.PeerHashObservation>)
+    needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError, myaku_net.Error } {
+    let generation = t.generation()?
+    let .Some(before) = t.menu.host_epoch() else { fail PlayerMpError { detail: "no host to transfer" } }
+    let seat_owners = [t.menu.seat_controller(0), t.menu.seat_controller(1)]
+    let score = (seats.local.world.state.score_team_a, seats.local.world.state.score_team_b)
+    let hashes = collect_hashes(mut host, mut seats, mut t.mail, 0)?
+
+    host.net.hand_off_and_notify(2, OPPONENT_PEER)?
+    pump(mut host, mut seats, mut t.mail, "the host transfer notice") { _, s =>
+        s.local.client.host_transfer().is_some() && s.opponent.client.host_transfer().is_some()
+    }?
+    let notice = platform.HostTransfer { host_epoch: 2, host_peer: OPPONENT_PEER, resume_from_tick: tick }
+    ensure(seats.local.client.host_transfer() == .Some(notice) && seats.opponent.client.host_transfer() == .Some(notice),
+        "the seats heard different transfer notices")?
+
+    let former = std.mem.replace(mut host, successor_host(room, generation, seats, tick)?)
+    let fenced = (try former.net.close_tick_only()).err() == .Some(.NotEligible)
+    former.close()
+    seats.local.client.switch_coordinator_endpoint(host.net.local_addr(), 2, seat_token(generation, 2, 0))?
+    seats.opponent.client.switch_coordinator_endpoint(host.net.local_addr(), 2, seat_token(generation, 2, 1))?
+    // The successor admits a seat only under the same verification profile.
+    pump(mut host, mut seats, mut t.mail, "both seats to follow the host") { _, s =>
+        s.local.joined_or_refused() && s.opponent.joined_or_refused()
+    }?
+    ensure(seats.local.client.joined && seats.opponent.client.joined, "the new host refused a seat")?
+    ensure(t.menu.handle_planned_host_transfer(LOCAL_PEER, OPPONENT_PEER, tick - 1, seats.now), "the menu refused the host transfer")?
+
+    let .InMatch { verification_profile, host_epoch, is_local_host, .. } = t.menu.state() else {
+        fail PlayerMpError { detail: "the client left the match during the host transfer" }
+    }
+    let late = t.menu.accept_packet_for_active_session(generation, room.room_id, before)
+    let report = PlayerMpTransferReport {
+        tick, host_epoch_before: before, host_epoch_after: host_epoch
+        former_host_fenced: fenced && !late && !is_local_host
+        seats_preserved: seat_owners == [t.menu.seat_controller(0), t.menu.seat_controller(1)]
+        score_a_at_transfer: score.0, score_b_at_transfer: score.1
+        score_preserved: score == (seats.opponent.world.state.score_team_a, seats.opponent.world.state.score_team_b)
+        verification_profile_preserved: verification_profile == room.verification_profile
+        same_match: in_match(t.menu, room.room_id) && t.generation()? == generation
+    }
+    (report, hashes)
+}
+
+// Seat both players at the room the menu entered and play it to the last tick.
+priv fn play_match(mut t: Tour, mut host: RoomHost, drills: Drills) -> MatchOutcome
+    needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError, myaku_net.Error } {
+    let generation = t.generation()?
+    let .Some(room) = t.menu.active_room() else { fail PlayerMpError { detail: "no room is active" } }
+    let local = SeatPlayer.connect(room, generation, 0)?
+    let opponent = SeatPlayer.connect(room, generation, 1) catch {
+        e => {
+            local.close()
+            fail e
+        }
+    }
+    let seats = Seats { local: move local, opponent: move opponent }
+    defer seats.close()
+    host.net.register_seat_peer(core.SeatId { raw: 0 }, LOCAL_PEER, seats.local.client.local_addr(), seat_token(generation, 1, 0))?
+    host.net.register_seat_peer(core.SeatId { raw: 1 }, OPPONENT_PEER, seats.opponent.client.local_addr(), seat_token(generation, 1, 1))?
+    join_room(mut host, mut seats, mut t.mail, room)?
+    let (strays_sent, strays_accepted) = inject_strays(mut t, mut seats, room.room_id)?
+
+    let rows = t.rows.slice(0, drills.ticks)
+    let reconnect: Option<PlayerMpReconnectReport> = .None
+    let transfer: Option<PlayerMpTransferReport> = .None
+    let peer_hashes: Vec<myaku_net.PeerHashObservation> = []
+    let hosted_from: u64 = 0
+    for tick in 0..drills.ticks {
+        if drills.transfer && tick == TRANSFER_TICK {
+            let (report, earlier) = transfer_drill(mut t, mut host, mut seats, room, tick)?
+            transfer = .Some(report)
+            peer_hashes = earlier
+            hosted_from = tick
+        }
+        open_tick(mut host, mut seats, mut t.mail, rows, tick)?
+        if drills.reconnect && tick == RECONNECT_TICK { reconnect = .Some(reconnect_drill(mut t, mut host, mut seats, tick)?) }
+        finish_tick(mut host, mut seats, mut t.mail, mut t.menu, tick)?
+    }
+    for seen in collect_hashes(mut host, mut seats, mut t.mail, hosted_from)? { peer_hashes.push(seen) }
+
+    let late_packet = capture_late_packet(mut host, mut seats)?
+
+    let hits = sum(t.offline.hits.slice(0, drills.ticks))
+    let points = sum(t.offline.points.slice(0, drills.ticks))
+    let complete = true
+    let (repeated, leaked): (u64, u64) = (0, 0)
+    for (contacts, scored, again, open) in [seats.local.cue_totals(), seats.opponent.cue_totals()] {
+        complete = complete && contacts == hits && scored == points
+        repeated += again
+        leaked += open
+    }
+    let agreed = seats.local.world.state.score_team_a == seats.opponent.world.state.score_team_a
+        && seats.local.world.state.score_team_b == seats.opponent.world.state.score_team_b
+    ensure(agreed, "the seats disagree on the score")?
+    MatchOutcome {
+        local: seats.local.trace.clone(), opponent: seats.opponent.trace.clone()
+        decisions: seats.local.client.archive().to_vec(), peer_hashes
+        score_a: seats.local.world.state.score_team_a, score_b: seats.local.world.state.score_team_b
+        rollbacks: seats.local.client.inner.stats().rollback_count + seats.opponent.client.inner.stats().rollback_count
+        sim_steps: host.sim_steps, contacts: seats.local.contacts, points: seats.local.points
+        repeated, leaked, cues_complete: complete, late_packet, strays_sent, strays_accepted
+        referee_settled: seats.local.referee_settled, reconnect, transfer
+    }
+}
+
+// Move the local seat off its port, then let the host send its last decision to the old address.
+// What arrives there is the packet a player leaves behind in flight.
+priv fn capture_late_packet(mut host: RoomHost, mut seats: Seats) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError, myaku_net.Error } {
+    let port = seats.local.client.port()
+    let history = seats.local.client.archive()
+    let last = history[history.len() - 1].clone()
+    seats.local.client.disconnect_and_reconnect_socket(std.sys.SocketAddr.localhost(0))?
+    let old_seat = Mailbox.bind(port)?
+    defer old_seat.close()
+    host.net.broadcast_decision(last)?
+    let .Some(packet) = old_seat.receive()? else { fail PlayerMpError { detail: "no packet reached the seat's old port" } }
+    packet
+}
+
+// ---- Leaving a match ----
+
+priv fn match_id(room: myaku_net.RoomDescriptor, generation: u64) -> str { "room-${room.room_id}-session-$generation" }
+
+// The match record any verifier can replay. It holds inputs, hashes and scores, and no addresses or tokens.
+priv fn match_record(room: myaku_net.RoomDescriptor, generation: u64, o: MatchOutcome, source: myaku_net.MatchRecordSource,
+    move ruling: Option<myaku_net.RefereeRuling> = .None) -> myaku_net.PortableMatchRecord fails { PlayerMpError } {
+    let start = new_match(room.seed)?
+    let last = o.local.hashes.len() - 1
+    myaku_net.PortableMatchRecord {
+        match_id: match_id(room, generation), source, operator_id: room.operator.clone()
+        verification_profile: room.verification_profile, custom_rule_version: room.custom_rule_version
+        game_revision: room.game_revision, content_hash: room.content_hash, action_map_hash: room.action_map_hash
+        state_schema_hash: room.state_schema_hash, rules_hash: room.rules_hash, seed: room.seed
+        tick_rate_hz: room.tick_rate_hz, seat_count: room.seat_count, initial_state_json: std.json.encode(start.state)
+        finalized_ticks: [myaku_net.RecordedTickDecision.from_decision(d) for d in o.decisions]
+        peer_hashes: o.peer_hashes.clone(), claimed_final_tick: last, claimed_final_hash: o.local.hashes[last]
+        claimed_score_a: o.score_a.to_u16(), claimed_score_b: o.score_b.to_u16(), claimed_winner_team: winner(o.score_a, o.score_b)
+        referee_ruling: ruling
+    }
+}
+
+priv fn winner(score_a: u32, score_b: u32) -> u8 {
+    if score_a >= score_b { pingpong3d_mp.TEAM_A } else { pingpong3d_mp.TEAM_B }
+}
+
+// Return to the menu, keep the match's late packet for later stages and file its report.
+priv fn leave_match(mut t: Tour, name: str, room: myaku_net.RoomDescriptor, o: MatchOutcome, ticks: u64,
+    status: Option<myaku_net.VerificationStatus>) -> bool fails { PlayerMpError } {
+    let generation = t.generation()?
+    let host_epoch = t.menu.host_epoch() ?? 1
+    let playlist_id = t.menu.playlist().playlist_id
+    let teardown = t.menu.return_to_menu()
+    // The audit describes the reset. These look at what is actually left.
+    let empty = t.menu.state() is .Menu && !t.menu.has_active_session() && t.menu.active_room().is_none()
+        && t.menu.consensus_client_stats().is_none() && t.menu.host_epoch().is_none()
+        && t.menu.seat_controller(0).is_none() && t.menu.seat_reconnect_token(1).is_none()
+    let accepted = o.strays_accepted
+    if t.menu.accept_packet_for_active_session(generation, room.room_id, host_epoch) { accepted += 1 }
+    t.past.push(PastMatch { generation, room_id: room.room_id, host_epoch, packet: o.late_packet.clone() })
+
+    let matches_offline = o.local.same_as(t.offline, ticks) && o.opponent.same_as(t.offline, ticks)
+    let passed = matches_offline && o.cues_complete && o.repeated == 0 && o.leaked == 0 && accepted == 0
+        && teardown.clean && teardown.session_generation == generation && empty
+    t.matches.push(PlayerMpMatchReport {
+        name: name.clone(), authority_model: room.authority, playlist_id, verification_profile: room.verification_profile
+        session_generation: generation, ticks_confirmed: o.local.hashes.len()
+        final_state_hash: hex(o.local.hashes[o.local.hashes.len() - 1]), per_tick_digest: hex(fold(o.local.hashes))
+        events_digest: hex(fold(o.local.events)), finalized_inputs_digest: hex(fold(o.local.inputs))
+        events_count: sum(o.local.event_counts), score_team_a: o.score_a, score_team_b: o.score_b, matches_offline
+        rollbacks: o.rollbacks, coordinator_sim_steps: o.sim_steps, confirmed_contact_cues: o.contacts
+        confirmed_point_cues: o.points, repeated_cues: o.repeated, leaked_cues: o.leaked, stray_packets_sent: o.strays_sent
+        stray_packets_accepted: accepted, result_status: status, teardown, passed
+    })
+    passed
+}
+
+// ---- Stages ----
+
+priv fn Tour.enter<I: myaku_net.InviteProvider, D: myaku_net.DiscoveryProvider>(mut t: Tour,
+    action: myaku_net.ClientMenuAction, invites: I, listings: D, room: myaku_net.RoomDescriptor) fails { PlayerMpError } {
+    let _ = t.menu.perform_menu_action(action, invites, listings)
+    expect_match(t, room)?
+}
+
+priv fn Tour.pick_playlist(mut t: Tour, wanted: myaku_net.PlaylistRequirements) fails { PlayerMpError } {
+    ensure(t.menu.switch_playlist(wanted) && t.menu.playlist() == wanted, "the menu could not switch to '${wanted.playlist_id}'")?
+}
+
+// Stage 1. No sockets, no session services: this is the match every room must reproduce.
+priv fn practice_stage(mut t: Tour) -> bool fails { PlayerMpError } {
+    let build = pingpong3d_mp.build_contract()
+    let practice = playlist("practice", .Casual)
+    let _ = t.menu.perform_menu_action(.PracticeOffline { playlist: practice, seed: pingpong3d_mp.PROOF_SEED },
+        myaku_net.DisabledInviteProvider {}, myaku_net.DisabledDiscoveryProvider {})
+    let .Some(room) = t.menu.active_room() else { fail PlayerMpError { detail: "offline practice did not start" } }
+    expect_match(t, room)?
+
+    let game = new_match(pingpong3d_mp.PROOF_SEED)?
+    let events = project.TypedEvents.new()
+    for tick in 0..t.rows.len() {
+        for seat in 0..SEATS {
+            if tick < INPUT_LEAD_TICKS {
+                t.rows[tick][seat.to_u64()] = myaku_net.GameplayInputWire.resolve_missing_from(
+                    .None, core.SeatId { raw: seat }, tick, build.action_map_hash)
+            }
+        }
+        step_match(mut game, t.rows[tick], mut events)?
+        t.offline.record(tick, game.state_hash(), t.rows[tick], events)
+    }
+    let o = MatchOutcome {
+        local: t.offline.clone(), opponent: t.offline.clone()
+        score_a: game.state.score_team_a, score_b: game.state.score_team_b
+        contacts: sum(t.offline.hits), points: sum(t.offline.points), cues_complete: true
+    }
+    leave_match(mut t, "offline_practice", room, o, t.rows.len(), .None)?
+}
+
+// Stage 2. Direct UDP with every service switched off.
+priv fn private_host_stage(mut t: Tour) -> (bool, PlayerMpPrivateHostReport)
+    needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError, myaku_net.Error } {
+    let invites = myaku_net.DisabledInviteProvider {}
+    let listings = myaku_net.DisabledDiscoveryProvider {}
+    let relay = myaku_net.DisabledRelayProvider {}
+    let wanted = playlist("private", .Consensus)
+    t.pick_playlist(wanted)?
+
+    let host = RoomHost.open(room_for(2001, "Private table", .PlayerHosted, .Consensus))?
+    defer host.close()
+    let room = host.advertise(room_for(2001, "Private table", .PlayerHosted, .Consensus))
+    let invites_disabled = (try invites.create_invite(room, 600, 0)).is_err()
+    let discovery_disabled = (try listings.resolve_room(room.room_id, 0)).is_err()
+    let relay_disabled = (try relay.allocate_route(room.room_id, 600, 0)).is_err()
+    t.enter(.HostPrivateMatch {
+        playlist: wanted.clone(), room: room.clone(), recovery: myaku_net.SeatRecoveryPolicy.pause_and_forfeit(600)
+        host_policy: myaku_net.HostLossPolicy.direct_two_player(.DisabledEndMatch), probes: t.mail.probe_route()?
+    }, invites, listings, room)?
+    let o = play_match(mut t, mut host, Drills { reconnect: true, transfer: true })?
+    let (.Some(reconnect), .Some(transfer)) = (o.reconnect.clone(), o.transfer) else {
+        fail PlayerMpError { detail: "the private match skipped a drill" }
+    }
+    let generation = t.generation()?
+    let verdict = myaku_net.verify_match_consensus(
+        match_record(room, generation, o, .PlayerSupplied)?, pingpong3d_mp.build_contract())
+    ensure(t.menu.mark_match_completed(verdict.match_id, verdict), "the menu lost the finished private match")?
+    let played = leave_match(mut t, "private_host", room, o, pingpong3d_mp.SINGLES_TICKS, .Some(verdict.status))?
+
+    let (fell_back, outcome, banner) = failed_transfer_check(mut t, wanted)?
+    let ok = played && fell_back && verdict.status == .Accepted && invites_disabled && discovery_disabled && relay_disabled
+        && reconnect.nat_rebinds == 1 && reconnect.same_match
+        && transfer.host_epoch_before == 1 && transfer.host_epoch_after == 2 && transfer.former_host_fenced
+        && transfer.seats_preserved && transfer.score_preserved && transfer.score_a_at_transfer + transfer.score_b_at_transfer > 0
+        && transfer.verification_profile_preserved && transfer.same_match
+    (ok, PlayerMpPrivateHostReport {
+        discovery_disabled, invites_disabled, relay_disabled, reconnect, transfer
+        fallback_outcome: outcome, fallback_banner: banner
+    })
+}
+
+// The host vanishes when nobody is left to take over, so the room's configured fallback applies.
+priv fn failed_transfer_check(mut t: Tour, wanted: myaku_net.PlaylistRequirements) -> (bool, str, str)
+    needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError, myaku_net.Error } {
+    let plain = room_for(2002, "Private table with no successor", .PlayerHosted, .Consensus)
+    let host = RoomHost.open(plain)?
+    defer host.close()
+    let room = host.advertise(plain)
+    let (invites, listings) = (myaku_net.DisabledInviteProvider {}, myaku_net.DisabledDiscoveryProvider {})
+    t.enter(.HostPrivateMatch {
+        playlist: wanted.clone(), room: room.clone(), recovery: myaku_net.SeatRecoveryPolicy.pause_and_forfeit(600)
+        host_policy: myaku_net.HostLossPolicy.coordinated_player_host(.LowestSeatIndex, 180, .EndNoResult)
+        probes: t.mail.probe_route()?
+    }, invites, listings, room)?
+    let o = play_match(mut t, mut host, Drills { ticks: FALLBACK_TICKS })?
+    let last = FALLBACK_TICKS - 1
+    let successor = myaku_net.MigrationCandidate {
+        peer: OPPONENT_PEER, seat: core.SeatId { raw: 1 }, rtt_ms: 0, explicit_rank: 0, history_tick: last, connected: false
+    }
+    let lease = myaku_net.ExclusivityAuthorityRecord {
+        room_id: room.room_id, claimed_host_epoch: 2, owner: OPPONENT_PEER, lease_granted: true, successor_history_tick: last
+    }
+    ensure(t.menu.handle_seat_disconnect(1, OPPONENT_PEER, false, FALLBACK_TICKS), "the menu ignored a dropped seat")?
+    let .Some(outcome) = t.menu.handle_sudden_host_migration(LOCAL_PEER, [successor], lease, FALLBACK_TICKS) else {
+        fail PlayerMpError { detail: "the menu ignored the lost host" }
+    }
+    let .Recovering { outcome_banner, .. } = t.menu.state() else {
+        fail PlayerMpError { detail: "the player was not told that the host was lost" }
+    }
+    let told = outcome_banner.contains("no eligible successor") && outcome_banner.contains("EndNoResult")
+    let left = leave_match(mut t, "private_host_without_successor", room, o, FALLBACK_TICKS, .None)?
+    let label = match outcome {
+        .Migrated { .. } => "Migrated"
+        .FallbackWaitForHost => "FallbackWaitForHost"
+        .FallbackEndedNoResult => "FallbackEndedNoResult"
+        .FallbackHostForfeited => "FallbackHostForfeited"
+    }
+    (left && told && outcome == .FallbackEndedNoResult, label, outcome_banner.clone())
+}
+
+// Stage 3. The invite must lead to the same room as its address, on a host with no game loaded.
+priv fn invite_stage(mut t: Tour) -> (bool, PlayerMpInviteReport)
+    needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError, myaku_net.Error } {
+    let wanted = playlist("community", .Consensus)
+    t.pick_playlist(wanted)?
+    let plain = room_for(3001, "Neutral table", .NeutralConsensus, .Consensus)
+    let host = RoomHost.open(plain)?
+    defer host.close()
+    let room = host.advertise(plain)
+    let direct = room.clone()
+    let invites = myaku_net.LocalInviteProvider.new(3001)
+    let invite = invites.create_invite(room, 3600, 0) catch { e => fail PlayerMpError { detail: "create invite: $e" } }
+    t.enter(.JoinByInviteCode {
+        playlist: wanted, code: invite.code.clone(), recovery: myaku_net.SeatRecoveryPolicy.pause_and_forfeit(600)
+        host_policy: myaku_net.HostLossPolicy.dedicated_server(300), probes: t.mail.probe_route()?
+    }, invites, myaku_net.DisabledDiscoveryProvider {}, room)?
+    let same_room = t.menu.active_room() == .Some(direct)
+    let o = play_match(mut t, mut host, Drills {})?
+    let loaded = host.referee.is_some() || host.sim_steps > 0
+    let verdict = myaku_net.verify_match_consensus(
+        match_record(room, t.generation()?, o, .TrustedOperator)?, pingpong3d_mp.build_contract())
+    ensure(t.menu.mark_match_completed(verdict.match_id, verdict), "the menu lost the finished neutral match")?
+    let played = leave_match(mut t, "neutral_by_invite", room, o, pingpong3d_mp.SINGLES_TICKS, .Some(verdict.status))?
+    (played && same_room && !loaded && verdict.status == .Accepted, PlayerMpInviteReport {
+        provider: invite.provider_name.clone(), code: invite.code.clone()
+        same_room_as_direct_join: same_room, coordinator_loaded_gameplay: loaded
+    })
+}
+
+// Stage 4. The score stays provisional until someone else replays the record.
+priv fn verified_stage(mut t: Tour) -> (bool, PlayerMpReviewReport)
+    needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError, myaku_net.Error } {
+    let build = pingpong3d_mp.build_contract()
+    let wanted = playlist("verified", .Verified)
+    t.pick_playlist(wanted)?
+    let plain = myaku_net.RoomDescriptor { public_listed: true, ..room_for(4001, "Verified table", .NeutralConsensus, .Verified) }
+    let host = RoomHost.open(plain)?
+    defer host.close()
+    let room = host.advertise(plain)
+    let listings = myaku_net.LocalDirectoryProvider.new()
+    let _ = listings.register(room, 3600, 0) catch { e => fail PlayerMpError { detail: "list room: $e" } }
+    t.enter(.JoinListedRoom {
+        playlist: wanted, room_id: room.room_id, recovery: myaku_net.SeatRecoveryPolicy.pause_and_forfeit(600)
+        host_policy: myaku_net.HostLossPolicy.dedicated_server(300), probes: t.mail.probe_route()?
+    }, myaku_net.DisabledInviteProvider {}, listings, room)?
+    let o = play_match(mut t, mut host, Drills {})?
+    let record = match_record(room, t.generation()?, o, .TrustedOperator)?
+    let pending = myaku_net.verify_match_verified(record, build, .None)
+    ensure(t.menu.mark_match_completed(pending.match_id, pending), "the menu lost the finished verified match")?
+    let .AwaitingReview { match_id: shown_id, banner, .. } = t.menu.state() else {
+        fail PlayerMpError { detail: "an unreviewed result was shown as final" }
+    }
+    let shown = shown_id == record.match_id && banner.contains("pending independent review")
+    let played = leave_match(mut t, "verified_by_listing", room, o, pingpong3d_mp.SINGLES_TICKS, .Some(pending.status))?
+
+    // A reviewer works from the exported file alone.
+    let received = myaku_net.PortableMatchRecord.parse_json(record.encode_json())?
+    let replay = pingpong3d_mp.replay_match_record_headless(received) catch { e => fail game_error(e) }
+    let reviewed = myaku_net.verify_match_verified(received, build, .Some(replay))
+    (played && shown && pending.status == .Pending && reviewed.status == .Accepted, PlayerMpReviewReport {
+        provider: listings.provider_name(), awaiting_review_shown: shown, banner: banner.clone(), status_after_replay: reviewed.status
+    })
+}
+
+// Try to join a listening room that must be turned down in the menu, and confirm it heard nothing.
+priv fn refuse_room(mut t: Tour, mut host: RoomHost, wanted: myaku_net.PlaylistRequirements, room: myaku_net.RoomDescriptor,
+    expected: [str]) -> (bool, PlayerMpRefusalReport)
+    needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError, myaku_net.Error } {
+    let probes = t.mail.probe_route()?
+    let state = t.menu.perform_menu_action(.JoinDirect {
+        playlist: wanted.clone(), room: room.clone(), recovery: myaku_net.SeatRecoveryPolicy.pause_and_forfeit(600)
+        host_policy: myaku_net.HostLossPolicy.dedicated_server(300), probes
+    }, myaku_net.DisabledInviteProvider {}, myaku_net.DisabledDiscoveryProvider {})
+    let .RefusedBeforeServe { reasons } = state else {
+        fail PlayerMpError { detail: "the client entered '${room.title}'" }
+    }
+    let explained = reasons.len() == expected.len()
+    for i in 0..std.num.min(reasons.len(), expected.len()) { explained = explained && reasons[i].starts_with(expected[i]) }
+    let idle = !t.menu.has_active_session()
+    let _ = t.menu.return_to_menu()
+    ensure(t.mail.ping()?, "loopback stopped delivering")?
+    let heard = host.net.poll_and_process(0)?.received
+    let served = host.net.inner.current_tick()
+    (explained && idle && heard == 0 && served == 0 && t.menu.state() is .Menu, PlayerMpRefusalReport {
+        room: room.title.clone(), reasons: reasons.clone(), datagrams_at_room: heard, ticks_served: served
+    })
+}
+
+// Stage 5. Competitive play needs a live referee, and says so before the first serve.
+priv fn competitive_stage(mut t: Tour) -> (bool, PlayerMpRefusalReport, PlayerMpRefereeReport)
+    needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError, myaku_net.Error } {
+    let wanted = playlist("competitive", .Competitive)
+    t.pick_playlist(wanted)?
+    let untrusted = room_for(5001, "Ranked table with no referee", .NeutralConsensus, .Competitive)
+    let lonely = RoomHost.open(untrusted)?
+    defer lonely.close()
+    let (refused, refusal) = refuse_room(mut t, mut lonely, wanted, lonely.advertise(untrusted), ["MissingTrustedReferee"])?
+
+    let plain = myaku_net.RoomDescriptor { public_listed: true, ..room_for(5002, "Refereed table", .AuthoritativeConsensus, .Competitive) }
+    let host = RoomHost.open(plain)?
+    defer host.close()
+    let room = host.advertise(plain)
+    let listings = myaku_net.LocalDirectoryProvider.new()
+    let _ = listings.register(room, 3600, 0) catch { e => fail PlayerMpError { detail: "list room: $e" } }
+    t.enter(.JoinListedRoom {
+        playlist: wanted, room_id: room.room_id, recovery: myaku_net.SeatRecoveryPolicy.pause_and_forfeit(600)
+        host_policy: myaku_net.HostLossPolicy.dedicated_server(300), probes: t.mail.probe_route()?
+    }, myaku_net.DisabledInviteProvider {}, listings, room)?
+    let o = play_match(mut t, mut host, Drills {})?
+    let ticks = pingpong3d_mp.SINGLES_TICKS
+    let .Some(referee) = host.referee.take() else { fail PlayerMpError { detail: "the refereed room has no referee" } }
+    let score = (referee.game.state.score_team_a, referee.game.state.score_team_b)
+    let ruling = myaku_net.RefereeRuling {
+        referee_id: room.operator.clone(), trusted: true, final_tick: ticks - 1, final_state_hash: referee.game.state_hash()
+        score_a: score.0.to_u16(), score_b: score.1.to_u16(), winner_team: winner(score.0, score.1)
+        per_point_hashes: referee.point_hashes.clone()
+    }
+    let verdict = myaku_net.verify_match_competitive(
+        match_record(room, t.generation()?, o, .TrustedReferee, .Some(ruling))?, pingpong3d_mp.build_contract())
+    ensure(t.menu.mark_match_completed(verdict.match_id, verdict), "the menu lost the finished refereed match")?
+    let played = leave_match(mut t, "competitive_refereed", room, o, ticks, .Some(verdict.status))?
+    let agrees = referee.trace.same_as(t.offline, ticks)
+    let ok = refused && played && agrees && o.referee_settled == ticks && o.sim_steps == ticks && verdict.status == .Accepted
+    (ok, refusal, PlayerMpRefereeReport {
+        ticks_settled: o.referee_settled, referee_matches_offline: agrees
+        official_final_hash: hex(verdict.official_final_hash ?? 0)
+    })
+}
+
+// Stage 6. A room built from another version of the game. The menu explains, and the room itself also refuses.
+priv fn incompatible_stage(mut t: Tour) -> (bool, PlayerMpRefusalReport)
+    needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError, myaku_net.Error } {
+    let wanted = playlist("community", .Consensus)
+    t.pick_playlist(wanted)?
+    let ours = room_for(6001, "Table from another build", .NeutralConsensus, .Consensus)
+    let foreign = myaku_net.RoomDescriptor {
+        game_revision: ours.game_revision + 1, action_map_hash: ours.action_map_hash ^ 1
+        state_schema_hash: ours.state_schema_hash ^ 1, ..ours.clone()
+    }
+    let host = RoomHost.open(foreign)?
+    defer host.close()
+    let room = host.advertise(foreign)
+    let (refused, report) = refuse_room(mut t, mut host, wanted, room,
+        ["IncompatibleRevision", "IncompatibleActionMap", "IncompatibleStateSchema"])?
+
+    // A client that skipped the menu check still gets a coded answer, and the room still serves nothing.
+    let intruder = SeatPlayer.connect(room, t.menu.generation_guard() + 1, 0)?
+    defer intruder.close()
+    host.net.register_seat_peer(core.SeatId { raw: 0 }, LOCAL_PEER, intruder.client.local_addr(),
+        seat_token(t.menu.generation_guard() + 1, 1, 0))?
+    intruder.client.send_join_request(pingpong3d_mp.build_contract(), room_policy_hash(room))?
+    for now in 0..PUMP_ROUNDS {
+        let _ = host.net.poll_and_process(now / 64)?
+        let _ = intruder.client.poll_and_receive(now / 64)?
+        if intruder.joined_or_refused() { break }
+        let _ = t.mail.ping()?
+    }
+    report.wire_reject_code = intruder.client.join_rejected_reason ?? 0
+    report.ticks_served = host.net.inner.current_tick()
+    (refused && !intruder.client.joined && report.wire_reject_code == platform.JOIN_REJECT_BUILD && report.ticks_served == 0, report)
+}
+
+// `stage` names the stage being played, for the caller's error message.
+priv fn play_tour(mut stage: u8) -> PlayerMultiplayerTourReport
+    needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError, myaku_net.Error } {
+    let t = Tour.open()?
+    defer t.close()
+    stage = 1
+    let practice = practice_stage(mut t)?
+    stage = 2
+    let (hosted, private_host) = private_host_stage(mut t)?
+    stage = 3
+    let (invited, invite) = invite_stage(mut t)?
+    stage = 4
+    let (reviewed, review) = verified_stage(mut t)?
+    stage = 5
+    let (refereed, untrusted_refusal, referee) = competitive_stage(mut t)?
+    stage = 6
+    let (refused, incompatible_refusal) = incompatible_stage(mut t)?
+
+    let stages: Vec<PlayerMpStageResult> = [
+        PlayerMpStageResult { stage: 1, name: "offline practice", passed: practice }
+        PlayerMpStageResult { stage: 2, name: "host private match", passed: hosted }
+        PlayerMpStageResult { stage: 3, name: "join neutral room by invite", passed: invited }
+        PlayerMpStageResult { stage: 4, name: "verified room awaiting review", passed: reviewed }
+        PlayerMpStageResult { stage: 5, name: "competitive room with referee", passed: refereed }
+        PlayerMpStageResult { stage: 6, name: "incompatible room refused", passed: refused }
+    ]
+    let report = PlayerMultiplayerTourReport {
+        game: pingpong3d_mp.PROJECT_NAME, game_revision: pingpong3d_mp.PROJECT_REVISION, seed: pingpong3d_mp.PROOF_SEED
+        stages, matches: t.matches.clone(), private_host, invite, review, untrusted_refusal, referee, incompatible_refusal
+        all_hosting_hashes_identical: true, zero_leaked_cues: true, zero_stray_packets_accepted: true
+        teardown_audits_all_clean: true, passed: true
+    }
+    let generation: u64 = 0
+    for m in report.matches {
+        report.all_hosting_hashes_identical = report.all_hosting_hashes_identical && m.matches_offline
+        report.zero_leaked_cues = report.zero_leaked_cues && m.leaked_cues == 0
+        report.zero_stray_packets_accepted = report.zero_stray_packets_accepted && m.stray_packets_accepted == 0
+        report.teardown_audits_all_clean = report.teardown_audits_all_clean && m.teardown.clean
+        report.passed = report.passed && m.passed && m.session_generation > generation
+        generation = m.session_generation
+    }
+    for s in report.stages { report.passed = report.passed && s.passed }
+    report
+}
+
+// A stage's own explanation goes to `problem`. Network errors only have a name.
+priv fn attempt_tour(mut stage: u8, mut problem: str) -> Option<PlayerMultiplayerTourReport>
+    needs { std.sys.Net, std.sys.Poll } fails { myaku_net.Error } {
+    let report = play_tour(mut stage) catch {
+        PlayerMpError { detail } => {
+            problem = detail
+            return .None
+        }
+        e => fail e
+    }
+    .Some(report)
+}
+
+/// Play the whole Net 13 tour on one menu controller. Fails only when a stage cannot finish.
+/// A stage that finishes with the wrong result is reported with `passed: false`.
+pub fn run_player_mp_tour() -> PlayerMultiplayerTourReport needs { std.sys.Net, std.sys.Poll } fails { PlayerMpError } {
+    let stage: u8 = 0
+    let problem = ""
+    let played = attempt_tour(mut stage, mut problem) catch { e => fail PlayerMpError { detail: "stage $stage: $e" } }
+    let .Some(report) = played else { fail PlayerMpError { detail: "stage $stage: $problem" } }
+    report
+}
+
+/// The report as a few lines for a person.
+pub fn PlayerMultiplayerTourReport.text(r: PlayerMultiplayerTourReport) -> str {
+    let out = "myaku-player ${r.player_version} multiplayer tour: ${if r.passed { "PASS" } else { "FAIL" }}\n"
+    for s in r.stages { out.push("  ${s.stage}. ${if s.passed { "pass" } else { "FAIL" }}  ${s.name}\n") }
+    for m in r.matches {
+        out.push("  ${m.name}: ${m.ticks_confirmed} ticks, final hash ${m.final_state_hash}, ${m.events_count} events\n")
+    }
+    out
+}
+
+// ---- D2/D3 receipt ----
+
+/// Replay hashes of the two scripted rallies. Two machines running the same build agree on
+/// `receipt_digest`, which covers everything except the machine itself.
+@derive(Eq, Show, std.Json)
+pub struct PlayerMpD2Receipt {
+    pub schema_version: u32 = MP_RECEIPT_SCHEMA
+    pub game: str = pingpong3d_mp.PROJECT_NAME
+    pub game_revision: u64 = pingpong3d_mp.PROJECT_REVISION
+    pub seed: u64 = pingpong3d_mp.PROOF_SEED
+    pub target_os: str
+    pub target_arch: str
+    pub singles_ticks: u64
+    pub singles_checkpoint_tick: u64
+    pub singles_final_hash: str
+    pub singles_checkpoint_hash: str
+    pub singles_per_tick_digest: str
+    pub singles_events_digest: str
+    pub singles_events_count: u64
+    pub singles_d3_matched: bool
+    pub doubles_ticks: u64
+    pub doubles_checkpoint_tick: u64
+    pub doubles_final_hash: str
+    pub doubles_checkpoint_hash: str
+    pub doubles_per_tick_digest: str
+    pub doubles_events_digest: str
+    pub doubles_events_count: u64
+    pub doubles_d3_matched: bool
+    pub receipt_digest: str = ""
+}
+
+pub fn PlayerMpD2Receipt.digest(r: PlayerMpD2Receipt) -> str {
+    let machine_free = PlayerMpD2Receipt { target_os: "", target_arch: "", receipt_digest: "", ..r.clone() }
+    hex(core.fnv1a_str(core.FNV1A_OFFSET_BASIS, std.json.encode(machine_free)))
+}
+
+pub fn PlayerMpD2Receipt.passed(r: PlayerMpD2Receipt) -> bool {
+    r.singles_d3_matched && r.doubles_d3_matched && r.receipt_digest == r.digest()
+}
+
+pub fn PlayerMpD2Receipt.text(r: PlayerMpD2Receipt) -> str {
+    let out = "multiplayer D2/D3 receipt ${r.receipt_digest} (${r.target_os} ${r.target_arch}): ${if r.passed() { "PASS" } else { "FAIL" }}\n"
+    out.push("  singles: ${r.singles_ticks} ticks, final hash ${r.singles_final_hash}, ${r.singles_events_count} events\n")
+    out.push("  doubles: ${r.doubles_ticks} ticks, final hash ${r.doubles_final_hash}, ${r.doubles_events_count} events\n")
+    out
+}
+
+priv struct TapeProof {
+    checkpoint_tick: u64
+    checkpoint_hash: u64
+    hashes: Vec<u64> = []
+    events: Vec<u64> = []
+    events_count: u64 = 0
+    d3_matched: bool = false
+}
+
+priv fn step_frame(mut game: pingpong3d_mp.PingPongMp, tape: project.MultiSeatInputTape, tick: u64) -> (u64, u64, u64)
+    fails { project.Error } {
+    let events = project.TypedEvents.new()
+    project.checked_step_seats(mut game, tape.frames[tick].inputs, .Some(tape.action_map_id()), mut events)?
+    (game.state_hash(), events_digest(events), events.len())
+}
+
+// D1 is two runs in this process. D3 restores the checkpoint's JSON into a match that started from
+// another seed, so only what the file carries can make the remaining ticks agree.
+priv fn prove_tape(tape: project.MultiSeatInputTape) -> TapeProof fails { project.Error } {
+    let checkpoint_tick = tape.resolved_checkpoint_tick()
+    let proof = TapeProof { checkpoint_tick, checkpoint_hash: 0 }
+    let game = pingpong3d_mp.PingPongMp.new(tape.seed, tape.seat_count, TEAMS)?
+    let saved = ""
+    for tick in 0..tape.total_ticks {
+        if tick == checkpoint_tick {
+            proof.checkpoint_hash = game.state_hash()
+            saved = game.checkpoint()?.encode_json()
+        }
+        let (hash, events, count) = step_frame(mut game, tape, tick)?
+        proof.hashes.push(hash)
+        proof.events.push(events)
+        proof.events_count += count
+    }
+    let twice = pingpong3d_mp.verify_tape(tape, TEAMS)?
+    proof.d3_matched = twice.passed && twice.checkpoint_matched && twice.tick_hashes == proof.hashes
+
+    let fresh = pingpong3d_mp.PingPongMp.new(tape.seed + 1, tape.seat_count, TEAMS)?
+    project.restore_multi_seat_game(mut fresh, project.ProjectCheckpoint.parse_json(saved)?)?
+    proof.d3_matched = proof.d3_matched && fresh.state_hash() == proof.checkpoint_hash
+    for tick in checkpoint_tick..tape.total_ticks {
+        let (hash, events, _) = step_frame(mut fresh, tape, tick)?
+        proof.d3_matched = proof.d3_matched && hash == proof.hashes[tick] && events == proof.events[tick]
+    }
+    proof
+}
+
+priv fn host_os() -> str {
+    if std.os.macos() { "macos" } else if std.os.windows() { "windows" } else if std.os.linux() { "linux" } else { "unknown" }
+}
+
+priv fn host_arch() -> str {
+    match std.os.host_cpu() {
+        .Aarch64 => "arm64"
+        .X86_64 => "x86_64"
+    }
+}
+
+priv fn build_receipt() -> PlayerMpD2Receipt fails { project.Error } {
+    let map = pingpong3d_mp.e2e_map_id()
+    let singles = prove_tape(pingpong3d_mp.singles_rally_tape(pingpong3d_mp.PROOF_SEED, map)?)?
+    let doubles = prove_tape(pingpong3d_mp.doubles_rally_tape(pingpong3d_mp.PROOF_SEED, map)?)?
+    let receipt = PlayerMpD2Receipt {
+        target_os: host_os(), target_arch: host_arch()
+        singles_ticks: singles.hashes.len(), singles_checkpoint_tick: singles.checkpoint_tick
+        singles_final_hash: hex(singles.hashes[singles.hashes.len() - 1]), singles_checkpoint_hash: hex(singles.checkpoint_hash)
+        singles_per_tick_digest: hex(fold(singles.hashes)), singles_events_digest: hex(fold(singles.events))
+        singles_events_count: singles.events_count, singles_d3_matched: singles.d3_matched
+        doubles_ticks: doubles.hashes.len(), doubles_checkpoint_tick: doubles.checkpoint_tick
+        doubles_final_hash: hex(doubles.hashes[doubles.hashes.len() - 1]), doubles_checkpoint_hash: hex(doubles.checkpoint_hash)
+        doubles_per_tick_digest: hex(fold(doubles.hashes)), doubles_events_digest: hex(fold(doubles.events))
+        doubles_events_count: doubles.events_count, doubles_d3_matched: doubles.d3_matched
+    }
+    receipt.receipt_digest = receipt.digest()
+    receipt
+}
+
+/// Replay both scripted rallies here, and restore each from its checkpoint into a fresh match.
+pub fn generate_mp_d2_receipt() -> PlayerMpD2Receipt fails { PlayerMpError } {
+    build_receipt() catch { e => fail PlayerMpError { detail: "multiplayer receipt: $e" } }
+}
+
+// ---- Command line ----
+
+// Run the tour or the receipt and print it. Returns the process exit status.
+priv fn run_mp_check(opts: Options) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll } {
+    let (text, passed) = try {
+        if opts.mp_tour {
+            let report = run_player_mp_tour()?
+            (if opts.json { "${std.json.encode(report)}\n" } else { report.text() }, report.passed)
+        } else {
+            let receipt = generate_mp_d2_receipt()?
+            (if opts.json { "${std.json.encode(receipt)}\n" } else { receipt.text() }, receipt.passed())
+        }
+    } catch {
+        PlayerMpError { detail } => {
+            std.sys.Stdio.eprintln("myaku-player: $detail")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out(text) catch {
+        e => {
+            std.sys.Stdio.eprintln("myaku-player: $e")
+            return 1
+        }
+    }
+    if passed { 0 } else { EXIT_VERIFY_FAIL }
+}
