@@ -94,15 +94,28 @@ done
 
 **Causal.** Side-by-side comparison at identical camera pose (`phase = 0.10`), `time_s = 1.45`, terrain, buoys, and `InteractionField`: `m=0` (`393,228` water vertices, `110` draw calls) vs. `m=1` (`153,612` water vertices, `110` draw calls) produced HDR RGB `RMSE = 0.38503565253601`, introducing upside-down SSR reflections of the redrock pillars, pine silhouettes, stone arch, and floating buoys plus concentric displacing wake rings and crest highlights.
 
+## Acceptance Tests & Cross-Backend Verification (Metal + D3D12)
+
+### macOS Metal (`Apple M5 Pro`, `MTL_DEBUG_LAYER=1`, commit `e84fa67a`)
+
+- **Observed** (`MTL_DEBUG_LAYER=1 blood test --frozen pkg/draw/metal_tests/outdoor_metal_tests.blood`): `27/27` passed (including 6 new `Water 01–05` GPU acceptance tests covering opt-in zero-copy OFF baseline, `t1` ripple-normal preservation during `t5` SSR, `ssr_half_res` leak-free cleanup under `Counted`, orthographic & `style_lines` guards, edge-miss IBL/hemisphere fallback, `1 × 1` calm adaptive fast path, `≤ 32,768` cell cap + depth-write identity, `InteractionField` displacing wakes + continuous emitters with `@budget(max_heap_allocs: 0)`, CPU `sample_water_surface` vs. GPU depth-write height/XZ parity at `±0.08 m`, and filtered breeze wavelets alongside `ripple_normal_tex` with grazing shimmer bounds).
+- **Observed** (`blood test --frozen apps/lab/lab_app_tests.blood`): `150/150` passed, including `myaku compare --toggle water_reflections` option validation and live Metal `observe.compare_effect_toggle("water_reflections", ...)` with HDR metrics.
+- **Observed** (`blood test --frozen pkg/draw/water_surface_tests.blood pkg/core/render_settings_tests.blood pkg/content/outdoor3d_tests.blood pkg/author/outdoor3d_tests.blood`): `65/65` passed; `blood check --frozen && blood lint --frozen` reported `0` findings.
+
+### Windows 11 D3D12 (`NVIDIA GeForce RTX 3060 Ti`, driver `621.47`, commit `0234072e`)
+
+- **Structural** (`tools/windows/cook_dxil.ps1 -SelfTest`): `DXC 98/98, dxv 98/98, SDL D3D12 reflection 98/98, storage 25/25 in space0`. Confirmed `water3d.fragment` reflects `num_samplers: 6` (`t0..t5`/`s0..s5` in `space2`), `num_uniform_buffers: 3` (`cb0..cb2` in `space3`), `num_storage_buffers: 0`, and `SV_Position` in register `0` (`sha256: c4cdd448dd3ac1282c8430829e0206d580b66f4aac9a14bd3345d103a5eefe30`, `fnv1a: 847558698cefc3da`).
+- **Causal** (`cook_dxil.ps1 -SelfTest`): `3/3` negative controls rejected (corrupt bitcode byte, shifted storage `t0 -> t1`, omitted `SV_Position`).
+- **Observed** (`Blood 0.0.30` Windows x86_64): `47/47` unit tests passed, `1/1` staged DXIL manifest+blob test passed, and `5/5` live D3D12 water rendering checks passed on `RTX 3060 Ti` (`136` prewarmed PSOs, `1,390/0` cache hits/misses, `0` unexpected gameplay pipeline creations).
+- **Causal** (live RTX 3060 Ti D3D12): full-res SSR shifted water pixels by `RMSE = 0.039279`, changing `ssr_tint` to `[0, 0, 0]` produced `RMSE = 0.009557` (exercising the sixth sampler `t5`), half-res SSR rendered cleanly, and repeating the disabled baseline matched bit-for-bit.
+
 ## Honest caveats / Not proven
 
 - **SSR scene-space limits:** Screen-space ray marching only sees the opaque HDR color buffer copied before water runs. It cannot reflect offscreen geometry, back-facing/occluded surfaces, or post-water transparents/particles/VFX, and it turns off automatically for orthographic cameras and outlined styles (`style_lines`).
 - **Single-ray SSR aliasing at high wavelet strength:** With `wavelet_strength: 0.85` and no temporal accumulation, single-ray-per-pixel SSR shows faint stippling along steep wavelet facets where adjacent rays straddle high-contrast silhouette boundaries (e.g., dark pines vs. bright sky). Games wanting mirror-smooth lake reflections can lower `wavelet_strength` or `ssr_strength`.
-- **No cross-family visual critique in this branch:** The showcase PNG and 4-frame GIF contact sheet were inspected directly by the authoring agent. An independent cross-family review pass (`proof-ledger` Step 2.3) has not been logged on this branch.
 - **Deferred platforms and hardware:**
   - WebGPU `water3d` WGSL translation is deferred and untested here.
   - Steam Deck (`1280×800`) hardware performance and visual readability are untested.
-  - Windows D3D12 / Thor DXIL validation and timings are tracked separately.
+  - Windows D3D12 hardware verification ran without the D3D12 debug layer enabled and did not collect timed 720p/1080p frame-rate curves (benchmark curves above are Apple M5 Pro Metal).
 - **No GPU timestamp queries:** `draw.Gpu` has no hardware timestamp query API, so all benchmark timings are wall-clock synchronized host record + submit + fence wait (with zero RGBA readback). Isolated GPU-only shader durations are not measured.
-- **Acceptance test suite coverage:** Functional `Water 01–05` Metal unit/acceptance assertions (orthographic/reverse-Z guards, `t1` normal preservation, CPU-vs-GPU height parity, `@budget(max_heap_allocs: 0)` checks) are tracked in Track W2-A, not duplicated in this docs-only track.
 - **Prototype baseline caveat:** The Sleeping Island v2 `416 × 432` cell count (`179,712`) is cited from [`docs/roadmap.md`](../roadmap.md) (`56.4–57.4 ms` offline 4K capture with readback); it was not re-executed on this branch because it lives outside the engine in local ignored files.
