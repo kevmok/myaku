@@ -88,26 +88,33 @@ priv fn route_test_forward(s: SecureUdpSocket, guest: std.sys.SocketAddr, host: 
     ms_send(s, if peer == 0 { guest } else { host }, f)?
 }
 
+priv fn route_test_pair(addr: std.sys.SocketAddr) -> (SwitchableSecureLink, SwitchableSecureLink)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SecureUdpError } {
+    let client = SecureUdpEndpoint.bind(addr, SecureSessionCodec.client(ms_config(), [1; 32], ms_ticket(), [4; 32])?)?
+    let server = {
+        errdefer { client.close() }
+        let endpoint = SecureUdpEndpoint.bind(addr, SecureSessionCodec.server(ms_config(), [2; 32], [5; 32])?)?
+        errdefer { endpoint.close() }
+        ms_live_handshake(mut client, mut endpoint)?
+        move endpoint
+    }
+    let a = {
+        errdefer { server.close() }
+        SwitchableSecureLink.direct(move client)?
+    }
+    errdefer { a.close() }
+    let b = SwitchableSecureLink.direct(move server)?
+    (move a, move b)
+}
+
 test "MSv3 mid-rally route switch requires fresh authenticated relay responses on both sockets" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         let addr = std.sys.SocketAddr.localhost(0)
-        let client = SecureUdpEndpoint.bind(addr, SecureSessionCodec.client(ms_config(), [1; 32], ms_ticket(), [4; 32])?)?
-        let server = {
-            errdefer { client.close() }
-            let endpoint = SecureUdpEndpoint.bind(addr, SecureSessionCodec.server(ms_config(), [2; 32], [5; 32])?)?
-            errdefer { endpoint.close() }
-            ms_live_handshake(mut client, mut endpoint)?
-            move endpoint
-        }
-        let guest = client.local_addr()
-        let host = server.local_addr()
-        let a = {
-            errdefer { server.close() }
-            SwitchableSecureLink.direct(move client)?
-        }
+        let (a, b) = route_test_pair(addr)?
         defer { a.close() }
-        let b = SwitchableSecureLink.direct(move server)?
         defer { b.close() }
+        let guest = a.socket.local_addr()
+        let host = b.socket.local_addr()
         let relay = SecureUdpSocket.bind(addr)?
         defer { relay.close() }
         let before = a.summary()?
@@ -149,6 +156,98 @@ test "MSv3 mid-rally route switch requires fresh authenticated relay responses o
         assert audit.packets_after_switch == 1 && audit.from_path == .Direct && audit.to_path == .Relayed
         let (sent, received, forwarded) = a.relay_usage()
         assert sent > 0 && received > 1400 && forwarded == 3
+    }
+}
+
+test "MSv3 a delayed response to the first challenge survives a retry and newer direct data" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let addr = std.sys.SocketAddr.localhost(0)
+        let (a, b) = route_test_pair(addr)?
+        defer { a.close() }
+        defer { b.close() }
+        let relay = SecureUdpSocket.bind(addr)?
+        defer { relay.close() }
+        let guest = a.socket.local_addr()
+        let host = b.socket.local_addr()
+        a.switch_to_relay(RelayClientChannel.new(relay.local_addr(), 9003, 5000)?, 42, 555)?
+        b.switch_to_relay(RelayClientChannel.new(relay.local_addr(), 9000, 5000)?, 42, 555)?
+        let tags: [u8; 2] = [0, MS_CHALLENGE]
+        for tag in tags {
+            for _ in 0..2 { route_test_forward(relay, guest, host, tag)? }
+            assert a.socket.wait_readable(500000000)? && b.socket.wait_readable(500000000)?
+            assert a.poll()?.is_none() && b.poll()?.is_none()
+        }
+        // Leave the first responses at the relay while another challenge goes out.
+        a.retry_switch(555)?
+        assert a.pending_challenges.len() == 2
+        b.send("overtook response")?
+        assert a.socket.wait_readable(500000000)?
+        let .Some(data) = a.poll()? else { fail SecureUdpError.Timeout }
+        assert std.crypto.ct_eq(data, "overtook response")
+        for _ in 0..2 { route_test_forward(relay, guest, host, MS_RESPONSE)? }
+        assert a.socket.wait_readable(500000000)? && b.socket.wait_readable(500000000)?
+        assert a.poll()?.is_none() && b.poll()?.is_none()
+        assert a.path() == .Relayed && b.path() == .Relayed && a.pending_challenges.is_empty()
+        route_test_forward(relay, guest, host, MS_CHALLENGE)?
+        assert b.socket.wait_readable(500000000)? && b.poll()?.is_none()
+        route_test_forward(relay, guest, host, MS_RESPONSE)?
+        assert a.socket.wait_readable(500000000)? && a.poll()?.is_none()
+        assert a.path() == .Relayed
+    }
+}
+
+test "MSv3 unanswered challenges stay bounded and timeout leaves the direct path live" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let addr = std.sys.SocketAddr.localhost(0)
+        let (a, b) = route_test_pair(addr)?
+        defer { a.close() }
+        defer { b.close() }
+        let relay = SecureUdpSocket.bind(addr)?
+        defer { relay.close() }
+        a.switch_to_relay(RelayClientChannel.new(relay.local_addr(), 9003, 5000)?, 42, 555)?
+        route_test_forward(relay, a.socket.local_addr(), b.socket.local_addr(), 0)?
+        assert a.socket.wait_readable(500000000)? && a.poll()?.is_none()
+        let first = a.pending_challenges[0]
+        for _ in 0..8 { a.retry_switch(555)? }
+        assert a.pending_challenges.len() == 8 && !a.pending_challenges.contains(first)
+        assert a.recovery_window_ms == 5000
+        a.recovery_window_ms = 0
+        assert (try a.poll()) is .Err { error: .Timeout }
+        assert a.path() == .Direct && a.pending_challenges.is_empty() && a.relay.is_none()
+        assert (try a.retry_switch(555)) is .Err { error: .NotReady }
+        b.send("still direct")?
+        assert a.socket.wait_readable(500000000)? && a.poll()?.is_some()
+    }
+}
+
+test "MSv3 relay rejects a forwarded challenge with a specific budget error and raw code" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let addr = std.sys.SocketAddr.localhost(0)
+        let (a, b) = route_test_pair(addr)?
+        defer { a.close() }
+        defer { b.close() }
+        let relay = SecureUdpSocket.bind(addr)?
+        defer { relay.close() }
+        a.switch_to_relay(RelayClientChannel.new(relay.local_addr(), 9003, 5000)?, 42, 555)?
+        route_test_forward(relay, a.socket.local_addr(), b.socket.local_addr(), 0)?
+        assert a.socket.wait_readable(500000000)? && a.poll()?.is_none()
+        let buf = std.bytes.Bytes.new()
+        let src = route_test_receive(relay, mut buf)?
+        assert decode_relay_reply(buf)? is .Forward { .. } && a.last_relay_reject_code().is_none()
+        let codes: [u8; 3] = [6, 5, 1]
+        let errors: [SecureUdpError; 3] = [.BudgetExceeded, .RelayRejected, .AuthenticationRequired]
+        for i in 0..3 {
+            let reject = relay_prefix(10)
+            reject.push_u64_le(99)
+            reject.push_u64_le(42)
+            reject.push_byte(codes[i])
+            ms_send(relay, src, reject)?
+            assert a.socket.wait_readable(500000000)?
+            assert (try a.poll()) is .Err { error } && error == errors[i]
+            assert a.last_relay_reject_code() == .Some(codes[i])
+        }
+        let .Some(channel) = a.cancel_switch() else { fail SecureUdpError.NotReady }
+        assert channel.last_reject_code() == .Some(RELAY_REJECT_UNAUTHORIZED)
     }
 }
 

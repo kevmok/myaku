@@ -12,6 +12,9 @@ pub struct LiveConnectivity {
     pub decision: myaku_net.ConnectivityDecision
     pub candidates: Vec<myaku_net.ConnectivityCandidate>
     pub direct_probes_sent: u64
+    pub relay_probes_sent: u64
+    priv authority_pubkey_hex: str
+    priv recovery_window_ms: u32
     priv local_addr: std.sys.SocketAddr
     priv direct_addr: Option<std.sys.SocketAddr>
     priv approved_path: Option<myaku_net.RoutePathKind>
@@ -24,7 +27,7 @@ pub struct LiveConnectivity {
 // Relays speak MR v3 Health, not the peer's MP echo protocol. Measure only
 // approved endpoints. No room credential or allocation is needed for Health.
 priv fn probe_relay(socket: SecureUdpSocket, addr: std.sys.SocketAddr, samples: u32, window_ms: u32,
-    pump: () -> ()) -> myaku_net.RouteProbeSample needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    mut probes_sent: u64, pump: () -> ()) -> myaku_net.RouteProbeSample needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { SecureUdpError } {
     let start = std.sys.Clock.now()
     let total: u64 = 0
@@ -37,6 +40,7 @@ priv fn probe_relay(socket: SecureUdpSocket, addr: std.sys.SocketAddr, samples: 
         let sent = std.sys.Clock.now()
         if sent - start >= until { continue }
         ms_send(socket, addr, relay_prefix(6))?
+        probes_sent += 1
         pump()
         for _ in 0..128 {
             let elapsed = std.sys.Clock.now() - start
@@ -96,13 +100,19 @@ pub fn resolve_live_connectivity<S: myaku_net.ConnectivityRouteSelector>(
     }
     let prefer_direct = policy.routing_mode == .AutoPreferredDirect &&
         myaku_net.evaluate_connectivity(policy, visible, candidates, usage).accepted
+    let relay_probes_sent: u64 = 0
+    let blocked_by_budget = false
     if policy.routing_mode != .Direct && !prefer_direct {
         for relay in relays {
             let endpoint = relay.addr.text()
             if !policy.approved_relays.contains(endpoint) && !policy.approved_relays.contains(relay.provider) { continue }
             if room.relay_endpoint is .Some(pinned) && !pinned.is_empty() && pinned != endpoint { continue }
             if dev && !is_loopback_socket_addr(relay.addr) { fail .DevelopmentRequiresLoopback }
-            let probe = probe_relay(prober.socket, relay.addr, samples, window, pump)?
+            if !policy.relay_budget.can_allocate(usage, 1) {
+                blocked_by_budget = true
+                continue
+            }
+            let probe = probe_relay(prober.socket, relay.addr, samples, window, mut relay_probes_sent, pump)?
             candidates.push(myaku_net.ConnectivityCandidate {
                 route_id: "relay-${candidates.len()}", path: .Relay { provider: relay.provider.clone(), relay_endpoint: endpoint }
                 reachable: probe.known, probe, security_caps: caps.clone()
@@ -115,16 +125,14 @@ pub fn resolve_live_connectivity<S: myaku_net.ConnectivityRouteSelector>(
     decision.trace.injected_fault_summary = "none"
     decision.trace.direct_probes_skipped = private_room
     decision.trace.addresses_redacted = private_room
-    if decision.selected_path is .Some(.Relay { .. }) && !policy.relay_budget.can_allocate(usage, 1) {
-        decision = myaku_net.ConnectivityDecision {
-            failure: .Some(.RelayBudgetExceeded), failure_kind: .Some(.RelayBudgetExceeded)
-            reason: "relay byte budget exhausted"
-            trace: myaku_net.ConnectivityTrace {
-                failure_kind: .Some(.RelayBudgetExceeded), selection_reason: "relay byte budget exhausted"
-                direct_probes_skipped: private_room, addresses_redacted: private_room
-                relay_usage_after: usage, relay_allocations_used: usage.allocations_used, relay_bytes_used: usage.bytes_relayed
-            }
-        }
+    // The pure selector sees only measured candidates. Distinguish an approved
+    // but unaffordable fallback from a missing relay without inventing a probe.
+    if blocked_by_budget && !decision.accepted {
+        decision.failure = .Some(.RelayBudgetExceeded)
+        decision.failure_kind = decision.failure
+        decision.reason = "relay allocation, byte or cost budget exhausted"
+        decision.trace.failure_kind = decision.failure
+        decision.trace.selection_reason = decision.reason.clone()
     }
     // Bind subsequent relay use to the verified result rather than the
     // public, editable diagnostic copy.
@@ -134,7 +142,8 @@ pub fn resolve_live_connectivity<S: myaku_net.ConnectivityRouteSelector>(
     LiveConnectivity {
         local_addr: prober.local_addr(), direct_addr, approved_path, room_id: room.room_id, routing_mode: policy.routing_mode
         room: visible, decision, candidates, direct_probes_sent: prober.probes_sent() - before
-        budget: policy.relay_budget, prior: usage
+        relay_probes_sent, authority_pubkey_hex: room.authority_pubkey_hex.clone()
+        recovery_window_ms: policy.recovery_window_ms, budget: policy.relay_budget, prior: usage
     }
 }
 
@@ -147,6 +156,7 @@ pub struct ConsensusRelay {
     priv allocation: u64
     priv token: u64
     priv secret: u64
+    priv recovery_window_ms: u32
     priv budget: myaku_net.RelayBudgetConfig
     priv prior: myaku_net.RelayBudgetUsage
 }
@@ -156,7 +166,14 @@ pub fn LiveConnectivity.approved_relay(r: LiveConnectivity, allocation: u64, tok
     let .Some(.Relay { provider, relay_endpoint }) = r.approved_path else { fail .RelayRejected }
     if !r.decision.accepted || allocation == 0 || secret == 0 || !r.budget.can_allocate(r.prior, 1) { fail .RelayRejected }
     let addr = std.sys.SocketAddr.parse(relay_endpoint) catch { _ => fail SecureUdpError.RelayRejected }
-    ConsensusRelay { addr, provider: provider.clone(), room_id: r.room_id, allocation, token, secret, budget: r.budget, prior: r.prior }
+    ConsensusRelay {
+        addr, provider: provider.clone(), room_id: r.room_id, allocation, token, secret
+        recovery_window_ms: r.recovery_window_ms, budget: r.budget, prior: r.prior
+    }
+}
+
+priv fn authority_matches(pin: str, cfg: SecureSessionConfig) -> bool {
+    pin.is_empty() || pin == std.enc.hex_32(cfg.authority_pub)
 }
 
 /// Start the selected client path on the exact UDP mapping used for probes.
@@ -167,6 +184,11 @@ pub fn LiveConnectivity.connect(r: LiveConnectivity, move prober: UdpRouteProber
         prober.close()
         codec.close()
         fail .WrongPeer
+    }
+    if !authority_matches(r.authority_pubkey_hex, codec.cfg) || !authority_matches(r.room.authority_pubkey_hex, codec.cfg) {
+        prober.close()
+        codec.close()
+        fail .AuthenticationRequired
     }
     if r.approved_path is .Some(.Direct) && !prober.privacy_relay_only {
         return SecureConsensusPeer.direct(prober.into_socket(), move codec, r.direct_addr)?
@@ -208,6 +230,7 @@ pub linear struct SecureConsensusPeer {
     priv last_rx_ms: u64 = 0
     priv retry_at: Option<u64> = .None
     priv switching: bool = false
+    priv switch_started_ms: u64 = 0
     priv switch_tick: u64 = 0
     priv switches: Vec<myaku_net.ConnectivitySwitchRecord> = []
 }
@@ -285,19 +308,12 @@ pub fn SecureConsensusPeer.switch_to_relay(mut p: SecureConsensusPeer, relay: Co
     let channel = relay.channel(p.config().room_id, prior)?
     if p.link.active is .Relayed { relay_addr, .. } {
         if socket_addr_eq(relay_addr, relay.addr) { fail .RelayRejected }
-        let before = p.link.summary()?
-        let cfg = p.config()
-        channel.bind_endpoint(p.link.socket, relay.allocation, cfg.room_id, p.link.codec.local_peer(),
-            p.link.codec.server, relay.token, cfg.conn_epoch)?
-        p.link.started = std.sys.Clock.now()
-        p.link.before = .Some(move before)
-        p.link.authorized_seat = cfg.seat
-        p.link.relay = .Some(move channel)
-        p.link.allocation = relay.allocation
-        p.link.bound = false
+        begin_relay_switch(mut p.link, move channel, relay.allocation, relay.token)?
     } else {
         p.link.switch_to_relay(move channel, relay.allocation, relay.token)?
     }
+    p.link.recovery_window_ms = relay.recovery_window_ms
+    p.switch_started_ms = now_ms
     p.budget = relay.budget
     p.usage_before = prior
     p.bind_token = relay.token
@@ -330,19 +346,14 @@ priv fn SecureConsensusPeer.timer(mut p: SecureConsensusPeer, tick: u64, now_ms:
         return
     }
     p.retry_at = .Some(now_ms)
-    if p.link.relay.is_some() && !p.link.bound {
+    if p.switching {
+        p.link.retry_switch(p.bind_token)?
+    } else if p.link.relay.is_some() && !p.link.bound {
         let .Some(c) = std.mem.replace(mut p.link.relay, .None) else { fail .NotReady }
         defer { p.link.relay = .Some(move c) }
         let cfg = p.config()
         c.bind_endpoint(p.link.socket, p.link.allocation, cfg.room_id, p.link.codec.local_peer(),
             p.link.codec.server, p.bind_token, cfg.conn_epoch)?
-    } else if p.switching {
-        // retry_switch operates on an uncommitted path. While rotating
-        // relays it only sends the encrypted challenge to the new channel.
-        let active = p.link.active
-        defer { p.link.active = active }
-        if active is .Relayed { relay_addr, .. } { p.link.active = .Direct { remote_addr: relay_addr } }
-        p.link.retry_switch(p.bind_token)?
     } else if !p.link.codec.server && !p.link.codec.flight.is_empty() {
         let flight = p.link.codec.flight.clone()
         if p.path() == .Relayed { p.send_flight(flight)? }
@@ -358,11 +369,35 @@ priv fn SecureConsensusPeer.send_flight(mut p: SecureConsensusPeer, wire: [u8])
         p.link.codec.remote_peer(), wire)?
 }
 
-priv fn SecureConsensusPeer.read(mut p: SecureConsensusPeer, tick: u64)
+priv fn SecureConsensusPeer.abort_switch(mut p: SecureConsensusPeer) {
+    // Charge the failed attempt. A restored relay continues to account for
+    // its own traffic, so exclude its live counters from the carried usage.
+    let usage = p.usage()
+    let _ = p.link.cancel_switch()
+    if p.link.relay is .Some(old) {
+        let bytes = old.bytes_sent() + old.bytes_received()
+        let remaining = p.budget.max_relay_bytes_per_match.saturating_sub(usage.bytes_relayed)
+        p.link.relay = .Some(RelayClientChannel { remaining: std.num.min(old.remaining, remaining), ..old })
+        usage.allocations_used -= 1
+        usage.bytes_relayed -= bytes
+        usage.estimated_cost_cents = usage.estimated_cost_cents.saturating_sub(myaku_net.estimate_relay_cost_cents(p.budget, bytes))
+    }
+    p.usage_before = usage
+    p.switching = false
+    p.retry_at = .None
+    p.fallback = .None
+}
+
+priv fn SecureConsensusPeer.read(mut p: SecureConsensusPeer, tick: u64, now_ms: u64)
     -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Clock } fails { SecureUdpError } {
     if p.switching || !p.switches.is_empty() {
+        if p.switching && (relay_switch_expired(p.link) ||
+            now_ms.saturating_sub(p.switch_started_ms) >= p.link.recovery_window_ms.to_u64()) {
+            p.abort_switch()
+            fail .Timeout
+        }
         let from_path = p.link.path()
-        let packet = p.link.poll()?
+        let packet = poll_link_packet(mut p.link)?
         if !p.switching { return packet }
         if p.link.before.is_some() {
             if from_path == .Relayed { return .None }
@@ -401,6 +436,10 @@ priv fn SecureConsensusPeer.read(mut p: SecureConsensusPeer, tick: u64)
                 let response = p.link.codec.process_handshake_packet(c.relay_addr, payload, tick)?
                 if !response.is_empty() { c.forward(p.link.socket, allocation_id, room_id, to_peer, from_peer, response)? }
             }
+            .Reject { room_id, allocation_id, code } => {
+                if room_id != p.config().room_id || allocation_id != p.link.allocation { fail .WrongPeer }
+                fail relay_reject_error(code)
+            }
             _ => fail SecureUdpError.RelayRejected
         }
         return .None
@@ -434,7 +473,7 @@ priv fn SecureConsensusPeer.read(mut p: SecureConsensusPeer, tick: u64)
 pub fn SecureConsensusPeer.poll_handshake(mut p: SecureConsensusPeer, tick: u64, now_ms: u64)
     -> bool needs { std.sys.Net, std.sys.Clock } fails { SecureUdpError } {
     if !p.ready() {
-        let _ = p.read(tick)?
+        let _ = p.read(tick, now_ms)?
         p.timer(tick, now_ms)?
     }
     p.ready()
@@ -443,7 +482,7 @@ pub fn SecureConsensusPeer.poll_handshake(mut p: SecureConsensusPeer, tick: u64,
 priv fn SecureConsensusPeer.poll(mut p: SecureConsensusPeer, tick: u64, now_ms: u64)
     -> Option<myaku_net.ConsensusWireMessage> needs { std.sys.Net, std.sys.Clock }
     fails { SecureUdpError, myaku_net.Error } {
-    let packet = p.read(tick)?
+    let packet = p.read(tick, now_ms)?
     if packet.is_some() { p.last_rx_ms = now_ms }
     p.timer(tick, now_ms)?
     let .Some(plain) = packet else { return .None }
@@ -671,14 +710,19 @@ pub linear struct SecureConsensusClient {
     priv pending: Map<u64, myaku_net.TickDecisionRecord> = Map.new()
     priv requested: Option<(u64, u64)> = .None
     priv last_decision_ms: u64 = 0
-    priv epoch_start: u64 = 0
+    priv prior_epochs: Vec<(u64, u32)> = []
 }
 
-pub fn SecureConsensusClient.connect(config: myaku_net.ConsensusConfig, move peer: SecureConsensusPeer)
+pub fn SecureConsensusClient.connect(config: myaku_net.ConsensusConfig, move peer: SecureConsensusPeer,
+    room: Option<myaku_net.RoomDescriptor> = .None)
     -> SecureConsensusClient needs { std.sys.Net } fails { SecureUdpError, myaku_net.Error } {
     errdefer { peer.close() }
     if !peer.ready() || peer.link.codec.server { fail SecureUdpError.NotReady }
     let cfg = peer.config()
+    if room is .Some(descriptor) {
+        if descriptor.room_id != cfg.room_id { fail SecureUdpError.WrongPeer }
+        if !authority_matches(descriptor.authority_pubkey_hex, cfg) { fail SecureUdpError.AuthenticationRequired }
+    }
     validate_seat(cfg, config)?
     let inner = myaku_net.ConsensusClient.new(config, core.SeatId { raw: cfg.seat })?
     let peers = Vec.new_linear<SecureConsensusPeer>()
@@ -726,12 +770,16 @@ pub fn SecureConsensusClient.arm_recovery(mut c: SecureConsensusClient, relay: C
 }
 
 priv fn SecureConsensusClient.replace_peer(mut c: SecureConsensusClient, move fresh: SecureConsensusPeer,
-    approval: Option<[u8; 64]>) needs { std.sys.Net } fails { SecureUdpError } {
+    approval: Option<[u8; 64]>, resume_from_tick: u64 = std.u64.MAX) needs { std.sys.Net } fails { SecureUdpError } {
     errdefer { fresh.close() }
     if c.mode != .Secure { fail .ProviderUnavailable }
     validate_replacement(c.peers[0], fresh, approval)?
     if approval.is_some() {
-        c.epoch_start = c.inner.first_unconfirmed_tick()
+        let next = c.inner.first_unconfirmed_tick()
+        let boundary = if resume_from_tick == std.u64.MAX { next } else { resume_from_tick }
+        if boundary < next { fail .StaleEpoch }
+        if !c.prior_epochs.is_empty() && boundary < c.prior_epochs[c.prior_epochs.len() - 1].0 { fail .StaleEpoch }
+        c.prior_epochs.push((boundary, c.cfg.host_epoch))
         c.pending = Map.new()
     }
     c.cfg = fresh.config()
@@ -742,8 +790,11 @@ priv fn SecureConsensusClient.replace_peer(mut c: SecureConsensusClient, move fr
 pub fn SecureConsensusClient.reconnect_seat_secure(mut c: SecureConsensusClient, move fresh: SecureConsensusPeer)
     needs { std.sys.Net } fails { SecureUdpError } { c.replace_peer(move fresh, .None)? }
 
+/// Pass the agreed first tick of the successor. Omit only for a fully caught-up client.
 pub fn SecureConsensusClient.migrate_host_secure(mut c: SecureConsensusClient, move fresh: SecureConsensusPeer,
-    approval: [u8; 64]) needs { std.sys.Net } fails { SecureUdpError } { c.replace_peer(move fresh, .Some(approval))? }
+    approval: [u8; 64], resume_from_tick: u64 = std.u64.MAX) needs { std.sys.Net } fails { SecureUdpError } {
+    c.replace_peer(move fresh, .Some(approval), resume_from_tick)?
+}
 
 priv fn SecureConsensusClient.proposal(c: SecureConsensusClient, input: myaku_net.GameplayInputWire)
     -> myaku_net.ConsensusWireMessage fails { myaku_net.Error } {
@@ -785,8 +836,14 @@ priv fn SecureConsensusClient.receive(mut c: SecureConsensusClient, msg: myaku_n
     fails { myaku_net.Error } {
     let .DecisionBatch { decisions } = msg else { fail .InvalidPacket }
     for row in decisions {
-        if row.room_id != c.cfg.room_id || row.host_epoch > c.cfg.host_epoch ||
-            (row.tick >= c.epoch_start && row.host_epoch != c.cfg.host_epoch) { fail .StaleEpoch }
+        let expected_epoch = c.cfg.host_epoch
+        for (boundary, epoch) in c.prior_epochs {
+            if row.tick < boundary {
+                expected_epoch = epoch
+                break
+            }
+        }
+        if row.room_id != c.cfg.room_id || row.host_epoch != expected_epoch { fail .StaleEpoch }
         if row.tick < c.archive.len() {
             if c.archive[row.tick] != row { fail .InvalidSequence }
             continue
