@@ -78,6 +78,8 @@ pub fn secure_service_mode_name(mode: myaku_net.SecurityMode) -> str {
 pub struct SecureServiceAudit {
     pub mode: myaku_net.SecurityMode = .Secure
     pub datagrams_observed: u64 = 0
+    pub dropped_datagrams: u64 = 0
+    pub dispatched_requests: u64 = 0
     pub bytes_observed: u64 = 0
     pub logs: Vec<str> = []
     priv frames: Vec<Vec<u8>> = []
@@ -214,7 +216,13 @@ pub enum SecureServiceRequest {
         operator_token: str, record: myaku_net.PortableMatchRecord
         provenance: myaku_net.TrustedProvenance
     }
+    VerifierProcessNext { operator_token: str, job_id: u64, expected_build: myaku_net.ClientBuildContract }
+    VerifierApplyReplay {
+        operator_token: str, job_id: u64, expected_record_digest: u64
+        replay_result: myaku_net.ReplayVerificationResult, expected_build: myaku_net.ClientBuildContract
+    }
     VerifierGetEntry { match_id: str }
+    Health
     RelayAllocate {
         relay_endpoint: str, auth_token: u64, room_id: u64, ttl_ticks: u64, operator_token: str
     }
@@ -241,6 +249,8 @@ pub enum SecureServiceResponse {
     Matched { room: Option<myaku_net.RoomDescriptor> }
     Lease { reply: LeaseReply }
     VerifierQueued { job: QueuedVerificationSummary }
+    VerifierProcessed { job: Option<VerifierJobOutcome> }
+    VerifierHealth { health: VerifierHealth }
     VerifierEntry { entry: Option<myaku_net.VerificationReport> }
     RelayAllocated { allocation: myaku_net.RelayAllocation }
     RelayProvisioned { allocation_id: u64, peer_id: u32 }
@@ -264,6 +274,9 @@ pub fn SecureServiceRequest.operation_name(r: SecureServiceRequest) -> str {
         .LeaseGrant { .. } => "lease.grant"
         .VerifierSubmit { .. } => "verifier.submit"
         .VerifierGetEntry { .. } => "verifier.get_entry"
+        .VerifierProcessNext { .. } => "verifier.process"
+        .VerifierApplyReplay { .. } => "verifier.replay"
+        .Health => "verifier.health"
         .RelayAllocate { .. } => "relay.allocate"
         .RelayProvisionPeerKey { .. } => "relay.provision_peer_key"
         .RelaySetBudget { .. } => "relay.set_budget"
@@ -322,7 +335,16 @@ priv fn service_vps_failure(e: VpsError) -> SecureServiceResponse {
 // Backend dispatch
 // ============================================================================
 
+@derive(Copy)
+pub enum SecureHealthRole {
+    Directory
+    Matchmaker { persistent: bool }
+    Lease
+    Verifier
+}
+
 pub struct SecureServiceBackend {
+    pub health_role: SecureHealthRole = .Directory
     pub operator_scope: str
     pub operator_token: str
     pub identity: IdentityDirectoryState
@@ -352,6 +374,7 @@ pub fn SecureServiceBackend.enable_verifier(mut b: SecureServiceBackend, queue_p
     match opened {
         .Ok { value: service } => {
             b.verifier = .Some(move service)
+            b.health_role = .Verifier
             true
         }
         .Err { .. } => false
@@ -361,6 +384,15 @@ pub fn SecureServiceBackend.enable_verifier(mut b: SecureServiceBackend, queue_p
 pub fn SecureServiceBackend.enable_matchmaking(mut b: SecureServiceBackend,
     config: MatchmakingQueueConfig) fails { myaku_net.ProviderError } {
     b.matchmaking = .Some(MatchmakingQueueService.new(config, DefaultRouteSelectionRule {})?)
+    b.health_role = .Matchmaker { persistent: false }
+}
+
+// The service backend can proxy to a local development relay. A remote
+// relay must terminate the encrypted admin channel itself.
+priv fn local_relay_endpoint(text: str) -> std.sys.SocketAddr fails { RelayWireError } {
+    let addr = relay_parse_socket_addr(text)?
+    if !platform.is_loopback_socket_addr(addr) { fail .Unauthorized }
+    addr
 }
 
 priv fn SecureServiceBackend.require_operator(b: SecureServiceBackend, provided: str) -> bool {
@@ -487,6 +519,42 @@ pub fn SecureServiceBackend.dispatch(mut b: SecureServiceBackend, request: Secur
             b.verifier = .Some(move service)
             reply
         }
+        .VerifierProcessNext { operator_token, job_id, expected_build } => {
+            if !b.require_operator(operator_token) {
+                return .Failed { code: "unauthorized", detail: "operator token refused" }
+            }
+            let .Some(service) = b.verifier.take() else {
+                return .Failed { code: "unavailable", detail: "verifier is not configured" }
+            }
+            let result = try service.process_pending_pingpong(expected_build, now)
+            b.verifier = .Some(move service)
+            match result {
+                .Ok(jobs) => .VerifierProcessed { job: jobs.find { j => j.job_id == job_id } }
+                .Err(error) => service_vps_failure(error)
+            }
+        }
+        .VerifierApplyReplay { operator_token, job_id, expected_record_digest, replay_result, expected_build } => {
+            if !b.require_operator(operator_token) {
+                return .Failed { code: "unauthorized", detail: "operator token refused" }
+            }
+            let .Some(service) = b.verifier.take() else {
+                return .Failed { code: "unavailable", detail: "verifier is not configured" }
+            }
+            let result = try service.process_pending_with_replay(job_id, expected_record_digest, replay_result, expected_build, now)
+            b.verifier = .Some(move service)
+            match result {
+                .Ok(job) => .VerifierProcessed { job: .Some(job) }
+                .Err(error) => service_vps_failure(error)
+            }
+        }
+        .Health => {
+            let .Some(service) = b.verifier.take() else {
+                return .Failed { code: "unavailable", detail: "verifier is not configured" }
+            }
+            let health = service.health()
+            b.verifier = .Some(move service)
+            .VerifierHealth { health }
+        }
         .VerifierGetEntry { match_id } => {
             let verifier = b.verifier.take()
             let .Some(service) = verifier else {
@@ -500,7 +568,7 @@ pub fn SecureServiceBackend.dispatch(mut b: SecureServiceBackend, request: Secur
             if !b.require_operator(operator_token) {
                 return SecureServiceResponse.Failed { code: "unauthorized", detail: "operator token refused" }
             }
-            let endpoint = match try relay_parse_socket_addr(relay_endpoint) {
+            let endpoint = match try local_relay_endpoint(relay_endpoint) {
                 .Ok { value } => value
                 .Err { error } => return service_relay_failure(error)
             }
@@ -517,7 +585,7 @@ pub fn SecureServiceBackend.dispatch(mut b: SecureServiceBackend, request: Secur
             if !b.require_operator(operator_token) {
                 return SecureServiceResponse.Failed { code: "unauthorized", detail: "operator token refused" }
             }
-            let endpoint = match try relay_parse_socket_addr(relay_endpoint) {
+            let endpoint = match try local_relay_endpoint(relay_endpoint) {
                 .Ok { value } => value
                 .Err { error } => return service_relay_failure(error)
             }
@@ -535,7 +603,7 @@ pub fn SecureServiceBackend.dispatch(mut b: SecureServiceBackend, request: Secur
             if !b.require_operator(operator_token) {
                 return SecureServiceResponse.Failed { code: "unauthorized", detail: "operator token refused" }
             }
-            let endpoint = match try relay_parse_socket_addr(relay_endpoint) {
+            let endpoint = match try local_relay_endpoint(relay_endpoint) {
                 .Ok { value } => value
                 .Err { error } => return service_relay_failure(error)
             }
@@ -550,7 +618,7 @@ pub fn SecureServiceBackend.dispatch(mut b: SecureServiceBackend, request: Secur
             if !b.require_operator(operator_token) {
                 return SecureServiceResponse.Failed { code: "unauthorized", detail: "operator token refused" }
             }
-            let endpoint = match try relay_parse_socket_addr(relay_endpoint) {
+            let endpoint = match try local_relay_endpoint(relay_endpoint) {
                 .Ok { value } => value
                 .Err { error } => return service_relay_failure(error)
             }
@@ -581,7 +649,7 @@ priv fn SecureServiceBackend.dispatch_create_invite(mut b: SecureServiceBackend,
     SecureServiceResponse.Invite { resolution: myaku_net.redact_invite_for_relay_privacy(invite) }
 }
 
-priv fn SecureServiceBackend.answer(mut b: SecureServiceBackend, plain: [u8], now_tick: u64)
+priv fn SecureServiceBackend.answer(mut b: SecureServiceBackend, plain: [u8], now_tick: u64, uploaded: bool)
     -> (SecureServiceResponse, str, str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     let decoded_text = try std.bytes.to_str(plain)
@@ -592,6 +660,9 @@ priv fn SecureServiceBackend.answer(mut b: SecureServiceBackend, plain: [u8], no
     let request = match try std.json.decode<SecureServiceRequest>(text) {
         .Ok { value } => value
         .Err { .. } => return (SecureServiceResponse.Failed { code: "malformed", detail: "invalid request" }, "malformed", "failed")
+    }
+    if uploaded && !(request is .VerifierSubmit { .. } | .VerifierApplyReplay { .. }) {
+        return (.Failed { code: "invalid_request", detail: "unexpected verifier upload" }, "malformed", "failed")
     }
     let operation = request.operation_name()
     let response = b.dispatch(request, now_tick)
@@ -773,12 +844,52 @@ pub fn SecureServiceClient.call_pump(mut c: SecureServiceClient, request: [u8], 
     fail platform.SecureUdpError.Timeout
 }
 
+// Inside MS v3, ordinary RPCs are JSON. Only large verifier transfers
+// use a binary tag followed by a little-endian offset or response length.
+priv const UPLOAD_MORE: u8 = 0
+priv const UPLOAD_LAST: u8 = 1
+priv const DOWNLOAD: u8 = 2
+priv const MAX_VERIFIER_REPLY: u64 = 65507
+
 pub fn SecureServiceClient.call_request(mut c: SecureServiceClient, request: SecureServiceRequest,
     now_tick: u64, timeout_ns: u64, pump: () -> bool) -> SecureServiceResponse
     needs { std.sys.Net, std.sys.Poll } fails { platform.SecureUdpError } {
     let encoded = std.json.encode(request)
     let bytes = std.bytes.of_str(encoded)
-    let reply = c.call_pump(bytes, now_tick, timeout_ns, pump)?
+    let reply = if bytes.len() <= SECURE_SERVICE_MAX_PLAIN {
+        c.call_pump(bytes, now_tick, timeout_ns, pump)?
+    } else {
+        if !(request is .VerifierSubmit { .. } | .VerifierApplyReplay { .. }) || bytes.len() > VPS_MAX_UPLOAD {
+            fail platform.SecureUdpError.TooLarge
+        }
+        // Stop and wait for each encrypted chunk. The first byte (0 or 1)
+        // distinguishes these frames from a single JSON request.
+        let offset: u64 = 0
+        loop {
+            let end = std.num.min(offset + SECURE_SERVICE_MAX_PLAIN - 5, bytes.len())
+            let part = std.bytes.Bytes.new()
+            part.push_byte(if end == bytes.len() { UPLOAD_LAST } else { UPLOAD_MORE })
+            part.push_u32_le(offset.to_u32())
+            part.push_bytes(bytes[offset..end])
+            let ack = c.call_pump(part, now_tick, timeout_ns, pump)?
+            if end == bytes.len() || ack.len() != 1 || ack[0] != UPLOAD_MORE { break ack }
+            offset = end
+        }
+    }
+    if reply.len() == 5 && reply[0] == DOWNLOAD {
+        let size = std.bytes.load_u32_le(reply, 1).to_u64()
+        if size > MAX_VERIFIER_REPLY || !(request is .VerifierGetEntry { .. }) { fail platform.SecureUdpError.TooLarge }
+        let data = std.bytes.Bytes.with_capacity(size)
+        while data.len() < size {
+            let fetch = std.bytes.Bytes.new()
+            fetch.push_byte(DOWNLOAD)
+            fetch.push_u32_le(data.len().to_u32())
+            let chunk = c.call_pump(fetch, now_tick, timeout_ns, pump)?
+            if chunk.len() != std.num.min(size - data.len(), SECURE_SERVICE_MAX_PLAIN) { fail platform.SecureUdpError.Malformed }
+            data.push_bytes(chunk)
+        }
+        reply = std.bytes.Bytes.into_vec(move data)
+    }
     let text = std.bytes.to_str(reply) catch { _ => fail platform.SecureUdpError.Malformed }
     let decoded = try std.json.decode<SecureServiceResponse>(text)
     match decoded {
@@ -800,6 +911,9 @@ pub fn SecureServiceClient.close(move c: SecureServiceClient) needs { std.sys.Ne
 pub const SECURE_SERVICE_MAX_SESSIONS: u64 = 64
 
 priv linear struct SecureServiceSession {
+    upload: std.bytes.Bytes = std.bytes.Bytes.new()
+    upload_tick: u64 = 0
+    download: Vec<u8> = []
     addr: std.sys.SocketAddr
     codec: platform.SecureSessionCodec
     last_used: u64 = 0
@@ -872,7 +986,14 @@ priv fn SecureSessionSet.receive(mut s: SecureSessionSet, src: std.sys.SocketAdd
         if found is .Some(index) {
             if s.sessions[index].codec.ready() {
                 let fresh = platform.SecureSessionCodec.server_live(s.cfg, s.host_seed)?
+                let reply = fresh.process_handshake_packet(src, frame, now_tick) catch {
+                    e => { fresh.close(); fail e }
+                }
                 std.mem.replace(mut s.sessions[index].codec, move fresh).close()
+                s.sessions[index].upload = std.bytes.Bytes.new()
+                s.sessions[index].download = []
+                s.touch(index)
+                return .Handshake { reply }
             }
             let reply = s.sessions[index].codec.process_handshake_packet(src, frame, now_tick)?
             s.touch(index)
@@ -892,7 +1013,6 @@ priv fn SecureSessionSet.receive(mut s: SecureSessionSet, src: std.sys.SocketAdd
         s.install(src, move codec)
         return .Handshake { reply }
     }
-    if found is .None { fail platform.SecureUdpError.WrongPeer }
     let .Some(index) = found else { fail platform.SecureUdpError.WrongPeer }
     if secure_service_is_ms_frame(frame, 6) {
         let plain = s.sessions[index].codec.open_data(frame)?
@@ -967,6 +1087,66 @@ priv fn SecureServiceServer.record_log(mut s: SecureServiceServer, operation: st
     s.audit.record_log(std.json.encode(entry))
 }
 
+// Match only the canonical, credential-free probes emitted by vps-health.
+// No plaintext request enters the authenticated dispatcher or session table.
+priv fn SecureServiceBackend.probe(mut b: SecureServiceBackend, text: str, tick: u64) -> Option<str> {
+    match b.health_role {
+        .Directory => {
+            if text != std.json.encode(DirectoryRequest { op: "health" }) { return .None }
+            .Some(std.json.encode(b.identity.health(tick)))
+        }
+        .Matchmaker { persistent } => {
+            let frame = std.json.decode<MmRequestFrame>(text) catch { std.json.Bad { .. } => return .None }
+            if text != std.json.encode(MmRequestFrame {
+                schema_version: MATCHMAKING_SCHEMA_VERSION, request_id: frame.request_id, request: .Health
+            }) { return .None }
+            .Some(std.json.encode(MmReplyFrame {
+                server_now_tick: tick, schema_version: MATCHMAKING_SCHEMA_VERSION, request_id: frame.request_id
+                reply: .Health { service: "self-hosted-matchmaking", schema_version: MATCHMAKING_SCHEMA_VERSION, tick, persistent }
+            }))
+        }
+        .Lease => {
+            if text != std.json.encode(RpcRequest { request: LeaseRequest.Health }) { return .None }
+            .Some(std.json.encode(LeaseReply.Health { ok: true }))
+        }
+        .Verifier => {
+            if text != std.json.encode(RpcRequest { request: VerifierRequest.Health }) { return .None }
+            let .Some(service) = b.verifier.take() else { return .None }
+            let reply = std.json.encode(VerifierReply.Health(service.health()))
+            b.verifier = .Some(move service)
+            .Some(reply)
+        }
+    }
+}
+
+// Staging is scoped to an authenticated session. Limit both bytes and
+// simultaneous uploads, and discard unfinished transfers on expiry or rekey.
+priv fn SecureSessionSet.stage(mut s: SecureSessionSet, src: std.sys.SocketAddr, part: [u8], tick: u64)
+    -> Option<Vec<u8>> fails { platform.SecureUdpError } {
+    if part.len() <= 5 { fail .Malformed }
+    let .Some(index) = s.find(src) else { fail .WrongPeer }
+    let offset = std.bytes.load_u32_le(part, 1).to_u64()
+    let active: u64 = 0
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].upload.is_empty() { continue }
+        if (i == index && offset == 0) || tick.saturating_sub(s.sessions[i].upload_tick) >= VERIFIER_UPLOAD_TTL_TICKS {
+            s.sessions[i].upload = std.bytes.Bytes.new()
+        } else { active += 1 }
+    }
+    if offset == 0 && active >= VERIFIER_UPLOAD_SLOTS { fail .BudgetExceeded }
+    if offset != s.sessions[index].upload.len() || offset + part.len() - 5 > VPS_MAX_UPLOAD { fail .Malformed }
+    s.sessions[index].upload.push_bytes(part[5..])
+    s.sessions[index].upload_tick = tick
+    if part[0] == UPLOAD_MORE { return .None }
+    let data = std.mem.replace(mut s.sessions[index].upload, std.bytes.Bytes.new())
+    .Some(std.bytes.Bytes.into_vec(move data))
+}
+
+priv fn SecureServiceServer.drop_datagram(mut s: SecureServiceServer) -> bool {
+    s.audit.dropped_datagrams += 1
+    true
+}
+
 pub fn SecureServiceServer.serve_once(mut s: SecureServiceServer, now_tick: u64, timeout_ns: u64 = 50_000_000)
     -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs } fails { platform.SecureUdpError } {
     if !service_wait_readable(s.socket, timeout_ns)? { return false }
@@ -975,27 +1155,78 @@ pub fn SecureServiceServer.serve_once(mut s: SecureServiceServer, now_tick: u64,
         Option.Some(std.sys.Net.recv_from(s.socket, mut buf, 1401)?)
     } catch {
         err => {
+            if err.kind is .Other { code } && code == std.os.EMSGSIZE { return s.drop_datagram() }
             if err.kind == .WouldBlock { Option.None } else { fail platform.SecureUdpError.Io }
         }
     }
     let .Some(info) = got else { return false }
     let src = info.addr
-    if info.len > 1400 { fail platform.SecureUdpError.TooLarge }
+    if info.len > 1400 { return s.drop_datagram() }
     let transport = secure_service_transport_mode(s.mode)
-    transport.check_address(src)?
+    transport.check_address(src) catch { platform.SecureUdpError.DevelopmentRequiresLoopback => return s.drop_datagram(), _ => ? }
     let frame = buf.view_of()
+    if !frame.is_empty() && frame[0] == '{' {
+        let text = buf.to_str() catch { std.Malformed { .. } => return s.drop_datagram() }
+        let .Some(reply) = s.backend.probe(text, now_tick) else { return s.drop_datagram() }
+        s.audit.record_frame(frame)
+        return s.send_frame(src, std.bytes.of_str(reply))?
+    }
+    let step = s.channel.receive(src, frame, now_tick) catch {
+        e => {
+            if e is .Io | .ProviderUnavailable | .Exhausted { fail e }
+            return s.drop_datagram()
+        }
+    }
     s.audit.record_frame(frame)
-
-    let step = s.channel.receive(src, frame, now_tick)?
     match step {
         .Handshake { reply } => {
             if reply.is_empty() { return true }
             s.send_frame(src, reply)?
         }
         .Data { plain } => {
-            let (response, operation, status) = s.backend.answer(plain, now_tick)
+            let .Some(index) = s.channel.find(src) else { return s.drop_datagram() }
+            if plain.len() == 5 && plain[0] == DOWNLOAD {
+                let offset = std.bytes.load_u32_le(plain, 1).to_u64()
+                let size = s.channel.sessions[index].download.len()
+                if offset >= size { return s.drop_datagram() }
+                let end = std.num.min(offset + SECURE_SERVICE_MAX_PLAIN, size)
+                let chunk = s.channel.sessions[index].download.slice(offset, end)
+                if end == size { s.channel.sessions[index].download = [] }
+                let wire = s.channel.seal(src, chunk)?
+                return s.send_frame(src, wire)?
+            }
+            s.channel.sessions[index].download = []
+            let uploaded = !plain.is_empty() && plain[0] <= UPLOAD_LAST
+            if uploaded {
+                if s.backend.verifier.is_none() { return s.drop_datagram() }
+                let staged = s.channel.stage(src, plain, now_tick) catch {
+                    platform.SecureUdpError.BudgetExceeded => {
+                        let busy = SecureServiceResponse.Failed { code: "busy", detail: "verifier upload slots full" }
+                        let wire = s.channel.seal(src, std.bytes.of_str(std.json.encode(busy)))?
+                        return s.send_frame(src, wire)?
+                    }
+                    platform.SecureUdpError.Malformed | platform.SecureUdpError.WrongPeer => return s.drop_datagram()
+                    _ => ?
+                }
+                let .Some(data) = staged else {
+                    let wire = s.channel.seal(src, [UPLOAD_MORE])?
+                    return s.send_frame(src, wire)?
+                }
+                plain = move data
+            }
+            let (response, operation, status) = s.backend.answer(plain, now_tick, uploaded)
+            s.audit.dispatched_requests += 1
             let json = std.json.encode(response)
             let bytes = std.bytes.of_str(json)
+            if bytes.len() > SECURE_SERVICE_MAX_PLAIN && bytes.len() <= MAX_VERIFIER_REPLY && response is .VerifierEntry { .. } {
+                let header = std.bytes.Bytes.new()
+                header.push_byte(DOWNLOAD)
+                header.push_u32_le(bytes.len().to_u32())
+                s.channel.sessions[index].download = move bytes
+                let wire = s.channel.seal(src, header)?
+                s.record_log(operation, status, frame.len())
+                return s.send_frame(src, wire)?
+            }
             if bytes.len() > SECURE_SERVICE_MAX_PLAIN {
                 let failed = SecureServiceResponse.Failed { code: "too_large", detail: "response exceeds UDP plaintext limit" }
                 let failed_bytes = std.bytes.of_str(std.json.encode(failed))

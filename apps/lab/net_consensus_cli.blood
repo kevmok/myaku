@@ -280,7 +280,11 @@ priv fn consensus_port(o: ConsensusOptions, addr: std.sys.SocketAddr) needs { st
 
 priv fn consensus_config(o: ConsensusOptions) -> myaku_net.ConsensusConfig {
     let lead = o.lead.to_i32()
+    // The signed ticket and authenticated handshake bind both ends to the
+    // same seed, profile, seat count, match length and input lead.
+    let secure = consensus_server_is_secure(o) || consensus_join_is_secure(o)
     myaku_net.ConsensusConfig {
+        room_id: if secure { consensus_policy(o) } else { 1 }
         seat_count: o.seats, tick_rate_hz: pingpong3d_mp.TICK_RATE, action_map_hash: pingpong3d_mp.E2E_MAP_HASH
         adaptive_lead: false, lead_bounds: myaku_net.LeadBounds { min_ticks: lead, max_ticks: lead }
         referee_enabled: o.referee
@@ -649,9 +653,10 @@ priv struct ConsensusServerReport {
     record_digest: u64
     // Seat ticks that closed without that seat's input.
     missing_seat_inputs: u64 = 0
-    // Seats whose claim or final hash differs from the recorded result.
+    // Distinct seats with a claim or reported state hash that disagrees.
     claim_disagreements: u64 = 0
     malformed_claims: u64 = 0
+    dropped_datagrams: u64 = 0
     authority_pub: str = ""
     host_pub: str = ""
 }
@@ -919,7 +924,7 @@ priv fn consensus_secure_u64_hex(bytes: [u8]) -> [u8; 32] {
 
 priv fn consensus_drain_secure_discovery(fd: std.os.Fd, keys: ConsensusSecureServerKeys,
     config: myaku_net.ConsensusConfig, ports: [u16; 4]) needs { std.sys.Net } {
-    loop {
+    for _ in 0..32 {
         let buf = std.bytes.Bytes.new()
         let got_res: Result<Option<std.sys.DatagramInfo>, std.sys.IoError> = try {
             Option.Some(std.sys.Net.recv_from(fd, mut buf, 512)?)
@@ -990,6 +995,54 @@ priv fn consensus_secure_discover(o: ConsensusOptions) -> (std.sys.SocketAddr, p
     }
 }
 
+// recv_from consumes oversized packets and reports EMSGSIZE. Preserve
+// WouldBlock semantics here before the secure codec maps every OS error to Io.
+priv layer SecureRoomDatagrams: std.sys.Net needs { std.sys.Net } {
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        std.sys.Net.recv_from(fd, mut into, max) catch {
+            std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EMSGSIZE =>
+                fail std.sys.IoError { kind: .WouldBlock, path: "" }
+            _ => ?
+        }
+    }
+    ..
+}
+
+// A bad frame belongs to its sender. Socket failures and local state errors
+// still escape the receive loop.
+priv fn invalid_room_frame(e: platform.SecureUdpError) -> bool {
+    e is .Malformed | .TooLarge | .BadCookie | .BadSignature | .BadCiphertext | .NotReady |
+        .AuthenticationRequired | .SeatAuthorizationRequired | .EncryptionRequired | .Replayed |
+        .WrongPeer | .InvalidTicket | .ExpiredTicket | .StaleEpoch
+}
+
+priv fn poll_secure_seats(mut coord: platform.SecureConsensusCoordinator, o: ConsensusOptions,
+    tick: u64, mut dropped: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { platform.SecureUdpError, myaku_net.Error } {
+    for raw in first_remote(o)..o.seats {
+        if !coord.seat_admitted(raw) || !coord.wait_readable(raw, 0)? { continue }
+        let _ = coord.poll_seat(raw, tick, room_ms()) catch {
+            myaku_net.Error.InvalidPacket | myaku_net.Error.InvalidSeat | myaku_net.Error.InvalidPeer |
+            myaku_net.Error.DecodeError | myaku_net.Error.StaleEpoch | myaku_net.Error.VersionMismatch |
+            myaku_net.Error.PayloadTooLarge | myaku_net.Error.InvalidSequence => { dropped += 1; false }
+            platform.SecureUdpError.Malformed | platform.SecureUdpError.TooLarge | platform.SecureUdpError.BadCookie |
+            platform.SecureUdpError.BadSignature | platform.SecureUdpError.BadCiphertext | platform.SecureUdpError.NotReady |
+            platform.SecureUdpError.AuthenticationRequired | platform.SecureUdpError.SeatAuthorizationRequired |
+            platform.SecureUdpError.EncryptionRequired | platform.SecureUdpError.Replayed | platform.SecureUdpError.WrongPeer |
+            platform.SecureUdpError.InvalidTicket | platform.SecureUdpError.ExpiredTicket | platform.SecureUdpError.StaleEpoch =>
+                { dropped += 1; false }
+            _ => ?
+        }
+    }
+}
+
+priv fn secure_claim_disagreements(observations: [myaku_net.PeerHashObservation], reference: [u64]) -> u64 {
+    let differs = Set.new<u8>()
+    for seen in observations {
+        if seen.state_hash != reference[seen.tick] { let _ = differs.insert(seen.seat) }
+    }
+    differs.len()
+}
 
 priv fn run_secure_coordinator(o: ConsensusOptions, keys: ConsensusSecureServerKeys, id: str,
     queue: std.sync.Shared<std.sync.Mutex<std.sys.Poller>>)
@@ -1027,6 +1080,7 @@ priv fn run_secure_coordinator(o: ConsensusOptions, keys: ConsensusSecureServerK
     consensus_port(o, control_addr)?
 
     let deadline = std.sys.Clock.now() + ROOM_IDLE_NS
+    let dropped: u64 = 0
     let first_join: Option<u64> = .None
     loop {
         consensus_drain_secure_discovery(control, keys, config, ports)
@@ -1045,6 +1099,7 @@ priv fn run_secure_coordinator(o: ConsensusOptions, keys: ConsensusSecureServerK
                     if readable {
                         match try peer.poll_handshake(0, now_ms) {
                             .Ok { .. } => {}
+                            .Err { error } if invalid_room_frame(error) => dropped += 1
                             .Err { error } => { peer.close(); fail error }
                         }
                     }
@@ -1081,6 +1136,7 @@ priv fn run_secure_coordinator(o: ConsensusOptions, keys: ConsensusSecureServerK
     let previous: Vec<myaku_net.GameplayInputWire> = []
     let points: Vec<(u64, u64)> = []
     let local_hashes: Vec<myaku_net.PeerHashObservation> = []
+    let reference: Vec<u64> = Vec.with_capacity(o.ticks)
     let bytes: u64 = 0
     let missing: u64 = 0
     let interval = 1_000_000_000 / config.tick_rate_hz.to_u64()
@@ -1089,12 +1145,7 @@ priv fn run_secure_coordinator(o: ConsensusOptions, keys: ConsensusSecureServerK
         tick_deadline += interval
         loop {
             consensus_drain_secure_discovery(control, keys, config, ports)
-            let now_ms = room_ms()
-            for raw in first_remote(o)..o.seats {
-                if coord.seat_admitted(raw) {
-                    if coord.wait_readable(raw, 0)? { let _ = coord.poll_seat(raw, tick, now_ms)? }
-                }
-            }
+            poll_secure_seats(mut coord, o, tick, mut dropped)?
             if std.sys.Clock.now() >= tick_deadline { break }
             room_wait_until(queue, tick_deadline)?
         }
@@ -1104,7 +1155,7 @@ priv fn run_secure_coordinator(o: ConsensusOptions, keys: ConsensusSecureServerK
             let outcome = coord.inner.submit_proposal(myaku_net.PeerId { raw: 1 }, epoch, sample)?
             if outcome != .Accepted { fail .InvalidSequence }
         }
-        let row = coord.close_tick_and_broadcast()?
+        let row = coord.close_tick_only()?
         for entry in row.entries { if entry is .Missing { .. } { missing += 1 } }
         let settled = local.take()
         match settled {
@@ -1114,10 +1165,13 @@ priv fn run_secure_coordinator(o: ConsensusOptions, keys: ConsensusSecureServerK
                 let events = project.TypedEvents.new()
                 pingpong3d_mp.step_with_wire_inputs(mut current, previous, .Some(pingpong3d_mp.e2e_map_id()), mut events)?
                 let hash = current.state_hash()
+                reference.push(hash)
                 if o.player_host {
                     local_hashes.push(myaku_net.PeerHashObservation { peer_id: 1, seat: 0, tick, state_hash: hash })
                 }
                 if o.referee {
+                    row = coord.stamp_referee_result(tick, hash, current.state.score_team_a.to_u16(),
+                        current.state.score_team_b.to_u16())?
                     for i in 0..events.len() {
                         if events.items[i].kind_id == pingpong3d_mp.EV_KIND_POINT_SCORED { points.push((tick, hash)) }
                     }
@@ -1126,9 +1180,22 @@ priv fn run_secure_coordinator(o: ConsensusOptions, keys: ConsensusSecureServerK
             }
             .None => {}
         }
+        coord.broadcast_decision(row)?
         bytes += myaku_net.ConsensusWire.encode(.DecisionBatch { decisions: [row] })?.len() * (o.seats - first_remote(o)).to_u64()
         if tick == o.ticks / 2 { std.sys.Stdio.eprintln("myaku net consensus-server: closed tick $tick") }
     }
+    // Keep servicing requests for missed decisions while the last reports arrive.
+    let drain_until = std.sys.Clock.now() + 500_000_000
+    let expected: u64 = 0
+    for raw in first_remote(o)..o.seats { if coord.seat_admitted(raw) { expected += o.ticks } }
+    let observations = coord.peer_hashes()
+    while observations.len() < expected && std.sys.Clock.now() < drain_until {
+        room_wait_until(queue, drain_until)?
+        consensus_drain_secure_discovery(control, keys, config, ports)
+        poll_secure_seats(mut coord, o, o.ticks, mut dropped)?
+        observations = coord.peer_hashes()
+    }
+    for seen in local_hashes { observations.push(seen) }
     let archive = coord.inner.archive()
     let local_loaded = local.is_some()
     let claim = match local {
@@ -1138,13 +1205,15 @@ priv fn run_secure_coordinator(o: ConsensusOptions, keys: ConsensusSecureServerK
         }
         .None => {
             let replay = pingpong3d_mp.replay_decisions_offline(o.seed, o.seats, [0, 1, 0, 1], archive)?
+            reference = replay.tick_hashes.clone()
             RoomClaim {
                 initial_state_json: initial.clone(), final_hash: replay.final_state_hash
                 score_a: replay.score_team_a.to_u16(), score_b: replay.score_team_b.to_u16()
             }
         }
     }
-    let record = room_record(o, id, archive, move local_hashes, claim, move points)
+    let disagreements = secure_claim_disagreements(observations, reference)
+    let record = room_record(o, id, archive, move observations, claim, move points)
     record.validate()?
     if !o.record.is_empty() { consensus_write(o.record, record.encode_json())? }
     let report = ConsensusServerReport {
@@ -1154,11 +1223,11 @@ priv fn run_secure_coordinator(o: ConsensusOptions, keys: ConsensusSecureServerK
         score_team_a: if local_loaded { .Some(claim.score_a) } else { .None }
         score_team_b: if local_loaded { .Some(claim.score_b) } else { .None }
         record_digest: record.record_digest(), missing_seat_inputs: missing
-        claim_disagreements: 0, malformed_claims: 0
+        claim_disagreements: disagreements, dropped_datagrams: dropped
         authority_pub: std.enc.hex_str(keys.authority_pub), host_pub: std.enc.hex_str(keys.host_pub)
     }
     if o.json { return ("${std.json.encode(report)}\n", true) }
-    ("[Observed] ${report.authority_model} closed ${report.ticks_closed} ticks, decision bytes=$bytes missing inputs=$missing claim disagreements=0 record=${report.record_digest}\n", true)
+    ("[Observed] ${report.authority_model} closed ${report.ticks_closed} ticks, decision bytes=$bytes missing inputs=$missing claim disagreements=${report.claim_disagreements} record=${report.record_digest}\n", true)
 }
 
 priv fn consensus_server(o: ConsensusOptions) -> (str, bool)
@@ -1170,7 +1239,7 @@ priv fn consensus_server(o: ConsensusOptions) -> (str, bool)
         let queue = room_queue()?
         defer queue.release_mutex()
         defer room_close_queue(queue)
-        return provide { RoomSockets(queue) } {
+        return provide { RoomSockets(queue), SecureRoomDatagrams } {
             run_secure_coordinator(o, keys, match_id, queue) catch {
                 LabError { detail } => fail LabError { detail }
                 project.Error.Validation { detail } => fail LabError { detail }
@@ -1221,6 +1290,7 @@ priv struct ConsensusJoinReport {
     accepted_inputs: u64 = 0
     missing_inputs: u64 = 0
     referee_verified: bool = false
+    dropped_datagrams: u64 = 0
     detail: str = ""
 }
 
@@ -1451,6 +1521,9 @@ priv fn enter_room_secure(o: ConsensusOptions, mut report: ConsensusJoinReport)
     let .Some(host_pub) = o.host_pub else { fail LabError { detail: "missing --host-pub" } }
     let (game_addr, ticket) = consensus_secure_discover(o)?
     let config = consensus_config(o)
+    if ticket.room_id != config.room_id {
+        fail LabError { detail: "secure room policy mismatch: check --seed, --seats, --ticks, --lead and --profile" }
+    }
     let cfg = platform.SecureSessionConfig {
         room_id: config.room_id, seat: o.seat, host_epoch: 1, conn_epoch: 1
         client_peer: o.seat.to_u32() + 1, host_peer: 0
@@ -1471,12 +1544,13 @@ priv fn enter_room_secure(o: ConsensusOptions, mut report: ConsensusJoinReport)
     while !peer.ready() {
         match try peer.poll_handshake(0, room_ms()) {
             .Ok { .. } => {}
+            .Err { error } if invalid_room_frame(error) => report.dropped_datagrams += 1
             .Err { error } => { peer.close(); fail error }
         }
         if peer.ready() { break }
         match try peer.wait_readable(10_000_000) {
-            .Ok { value: readable } => {
-                if !readable && std.sys.Clock.now() >= deadline {
+            .Ok { .. } => {
+                if std.sys.Clock.now() >= deadline {
                     peer.close()
                     fail LabError { detail: "secure consensus handshake timed out" }
                 }
@@ -1489,7 +1563,6 @@ priv fn enter_room_secure(o: ConsensusOptions, mut report: ConsensusJoinReport)
 
 priv fn play_room_secure(mut client: platform.SecureConsensusClient, o: ConsensusOptions,
     queue: std.sync.Shared<std.sync.Mutex<std.sys.Poller>>, mut report: ConsensusJoinReport)
-    -> (RoomClaim, Vec<u64>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { LabError, myaku_net.Error, project.Error, platform.SecureUdpError } {
     let config = consensus_config(o)
@@ -1498,7 +1571,6 @@ priv fn play_room_secure(mut client: platform.SecureConsensusClient, o: Consensu
         game: pingpong3d_mp.PingPongMp.new(o.seed, o.seats)?
         checkpoints: myaku_net.CheckpointRing.new<pingpong3d_mp.MpMatchState>(config.max_rollback_ticks)?
     }
-    let initial = std.json.encode(sim.game.state)
     let cues = myaku_net.ConsensusCueReconciler.new(o.seat.to_u32() + 1)
     let hashes: Vec<u64> = Vec.with_capacity(o.ticks)
     let sampled: Option<u64> = .None
@@ -1509,7 +1581,18 @@ priv fn play_room_secure(mut client: platform.SecureConsensusClient, o: Consensu
     let deadline = start + ROOM_IDLE_NS
     while hashes.len() < o.ticks {
         let now_ms = room_ms()
-        let _ = client.poll_and_receive(client.inner.current_tick(), now_ms)?
+        let _ = client.poll_and_receive(client.inner.current_tick(), now_ms) catch {
+            myaku_net.Error.InvalidPacket | myaku_net.Error.InvalidSeat | myaku_net.Error.InvalidPeer |
+            myaku_net.Error.DecodeError | myaku_net.Error.StaleEpoch | myaku_net.Error.VersionMismatch |
+            myaku_net.Error.PayloadTooLarge => { report.dropped_datagrams += 1; false }
+            platform.SecureUdpError.Malformed | platform.SecureUdpError.TooLarge | platform.SecureUdpError.BadCookie |
+            platform.SecureUdpError.BadSignature | platform.SecureUdpError.BadCiphertext | platform.SecureUdpError.NotReady |
+            platform.SecureUdpError.AuthenticationRequired | platform.SecureUdpError.SeatAuthorizationRequired |
+            platform.SecureUdpError.EncryptionRequired | platform.SecureUdpError.Replayed | platform.SecureUdpError.WrongPeer |
+            platform.SecureUdpError.InvalidTicket | platform.SecureUdpError.ExpiredTicket | platform.SecureUdpError.StaleEpoch =>
+                { report.dropped_datagrams += 1; false }
+            _ => ?
+        }
         let now = std.sys.Clock.now()
         let confirmed = client.inner.first_unconfirmed_tick()
         if confirmed > heard {
@@ -1525,7 +1608,7 @@ priv fn play_room_secure(mut client: platform.SecureConsensusClient, o: Consensu
         while client.inner.current_tick() < limit {
             sim.advance_secure(mut client)?
             send_secure_input(mut client, o, mut sampled, mut report)?
-            retry = now_ms / 1_000_000 + ROOM_RETRY_MS
+            retry = now_ms + ROOM_RETRY_MS
         }
         while hashes.len() < client.inner.safe_prune_before_tick() {
             let tick = hashes.len()
@@ -1537,14 +1620,24 @@ priv fn play_room_secure(mut client: platform.SecureConsensusClient, o: Consensu
             }
             report.duplicate_point_cues += commit_room_points(client.inner, decision, settled.hash,
                 settled.score_a, settled.score_b, settled.events, mut cues)?
+            // The transport maps a nonblocking send failure to Io. A lost
+            // observation must not discard the already settled decision.
+            let attempts: u64 = if tick + 1 == o.ticks { 3 } else { 1 }
+            for attempt in 0..attempts {
+                if attempt > 0 { room_wait_until(queue, std.sys.Clock.now() + ROOM_RETRY_MS * 1_000_000)? }
+                client.report_state_hash(tick, settled.hash) catch {
+                    platform.SecureUdpError.Io => report.dropped_datagrams += 1
+                    _ => ?
+                }
+            }
             hashes.push(settled.hash)
             report.ticks_confirmed += 1
         }
         if hashes.len() == o.ticks { break }
         room_wait(deadline, "a finalized decision")?
-        if now_ms / 1_000_000 >= retry {
+        if now_ms >= retry {
             send_secure_input(mut client, o, mut sampled, mut report)?
-            retry = now_ms / 1_000_000 + ROOM_RETRY_MS
+            retry = now_ms + ROOM_RETRY_MS
         }
         let wake = retry * 1_000_000
         if client.inner.current_tick() == due { wake = std.num.min(wake, start + (due + 1) * interval) }
@@ -1559,6 +1652,7 @@ priv fn play_room_secure(mut client: platform.SecureConsensusClient, o: Consensu
             }
         }
     }
+    report.referee_verified = stamped == o.ticks
     report.final_state_hash = hashes[o.ticks - 1]
     report.score_team_a = sim.game.state.score_team_a
     report.score_team_b = sim.game.state.score_team_b
@@ -1569,21 +1663,17 @@ priv fn play_room_secure(mut client: platform.SecureConsensusClient, o: Consensu
     for tick in 0..o.ticks {
         if hashes[tick] != offline.tick_hashes[tick] { fail LabError { detail: "offline replay mismatch at tick $tick" } }
     }
-    (RoomClaim {
-        initial_state_json: initial, final_hash: report.final_state_hash
-        score_a: report.score_team_a.to_u16(), score_b: report.score_team_b.to_u16()
-    }, hashes)
 }
 
 priv fn play_consensus_seat(o: ConsensusOptions, mut report: ConsensusJoinReport, queue: std.sync.Shared<std.sync.Mutex<std.sys.Poller>>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random }
     fails { LabError, myaku_net.Error, project.Error, platform.SecureUdpError } {
     if consensus_join_is_secure(o) {
-        let client = enter_room_secure(o, mut report)?
-        defer client.close()
-        let (claim, hashes) = play_room_secure(mut client, o, queue, mut report)?
-        let _ = claim
-        let _ = hashes
+        provide { SecureRoomDatagrams } {
+            let client = enter_room_secure(o, mut report)?
+            defer client.close()
+            play_room_secure(mut client, o, queue, mut report)?
+        }
         report.status = "MATCH"
         return
     }
