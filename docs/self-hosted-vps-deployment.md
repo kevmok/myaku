@@ -272,27 +272,27 @@ of the hash. `--with-starter` uses that name. `--starter-dir DIR` checks an exis
 ## Costs
 
 **[Observed]** One run of a release build on an 18-core Apple M5 Pro, seed 8731. Packet and request
-counts repeat exactly. The whole deployment proof took 313 to 360 ms over four runs.
+counts repeat exactly. The whole deployment proof took 313 to 439 ms across runs.
 
 | Measurement | Value |
 |---|---|
-| Whole deployment proof | 315 ms |
-| Service startup | 11 ms |
-| Directory, matchmaking | 7.4 ms, 44.1 ms |
-| Doubles (360 ticks, four seats) | 66.8 ms |
-| Player-hosted and refereed match (240 ticks each) | 26.4 ms, 25.5 ms |
-| Control, relay move and invite swap (240 ticks each) | 32.4 ms, 33.5 ms, 31.1 ms |
-| Relay outage (30 ticks, then the policies) | 8.7 ms |
-| Verifier restart and deduplication | 21.6 ms |
-| Starter build and check | 951 ms, 17 ms |
-| Starter through the live services, then the verifier restart | 170 ms, 27 ms |
-| Directory requests | 32 (34,507 bytes) |
+| Whole deployment proof | 439 ms |
+| Service startup | 12.0 ms |
+| Directory, matchmaking | 8.2 ms, 41.6 ms |
+| Doubles (360 ticks, four seats) | 85.7 ms |
+| Player-hosted and refereed match (240 ticks each) | 44.9 ms, 44.2 ms |
+| Control, relay move and invite swap (240 ticks each) | 42.7 ms, 50.1 ms, 58.6 ms |
+| Relay outage (30 ticks, then the policies) | 10.9 ms |
+| Verifier restart and deduplication | 32.7 ms |
+| Starter build and check | 1,245 ms, 17 ms |
+| Starter through the live services, then the verifier restart | 212 ms, 22.5 ms |
+| Directory requests | 32 (34,514 bytes) |
 | Matchmaker requests | 9 (5,304 bytes) |
 | Lease requests | 6 (1,037 bytes) |
-| Verifier requests | 168 (562,889 bytes) |
+| Verifier requests | 168 (562,731 bytes) |
 | First relay | 5,542 packets, 706,692 payload bytes |
 | Moved relay | 964 packets, 104,828 payload bytes |
-| State, configuration and match record | 262,955 bytes |
+| State, configuration and match record | 264,294 bytes |
 | `serve all` memory after 100 health requests | 12 MB |
 
 **[Observed]** A relayed singles match at 60 Hz needs about 241 forwarded packets and 26 KB of
@@ -300,8 +300,8 @@ payload per second.
 
 **[Structural]** The relay holds at most 256 allocations.
 
-**[Observed]** The relay-move match forwarded 28,813 packets per second while the same process also ran
-the players, the referee and the replay. That equals about 119 live singles matches. Treat it as a
+**[Observed]** The relay-move match forwarded 19,258 packets per second while the same process also ran
+the players, the referee and the replay. That equals about 79 live singles matches. Treat it as a
 starting estimate for this machine. It is not a load test, and your server will differ.
 
 ## Remaining limits
