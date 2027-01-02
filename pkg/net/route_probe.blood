@@ -1,0 +1,365 @@
+// Connection-quality measurements, per-playlist latency admission and game-owned
+// route selection. Everything here runs at the session boundary, before the first
+// serve. None of it belongs inside the simulation step or a replay.
+namespace myaku_net
+
+pub const MAX_LOSS_PPM: u32 = 1000000
+
+/// One player's measured connection to one route. `known` is false until a probe
+/// answers, so a missing measurement can never read as a perfect 0 ms link.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RouteProbeSample {
+    pub known: bool = false
+    pub rtt_ms: u32 = 0
+    pub jitter_ms: u32 = 0
+    pub loss_ppm: u32 = 0
+    pub sample_count: u32 = 0
+    pub age_ticks: u64 = 0
+}
+
+pub fn RouteProbeSample.unknown() -> RouteProbeSample { RouteProbeSample {} }
+
+pub fn RouteProbeSample.is_fresh(sample: RouteProbeSample, max_age_ticks: u64, min_samples: u32) -> bool {
+    sample.known && sample.sample_count >= min_samples && sample.age_ticks <= max_age_ticks
+}
+
+pub fn RouteProbeSample.validate(sample: RouteProbeSample) fails { Error } {
+    if sample.loss_ppm > MAX_LOSS_PPM { fail .InvalidProfile }
+    if !sample.known && sample != RouteProbeSample.unknown() { fail .InvalidProfile }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlayerRouteProbe {
+    pub player_id: str
+    pub route_id: str
+    pub sample: RouteProbeSample
+}
+
+/// A host, server or relay the game could pick. `operator` names who runs it.
+@derive(Eq, Show, std.Json)
+pub struct RouteCandidate {
+    pub route_id: str
+    pub r#region: str
+    pub endpoint: str
+    pub operator: str
+    pub probes: Vec<PlayerRouteProbe>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LatencyPolicyPreset {
+    Casual
+    Competitive
+    Strict
+}
+
+/// Every limit is inclusive: a measurement equal to its limit passes.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LatencyThresholds {
+    pub max_rtt_ms: u32
+    pub max_jitter_ms: u32
+    pub max_loss_ppm: u32
+    /// Largest allowed gap between the fastest and slowest player's RTT.
+    pub max_rtt_spread_ms: u32
+    pub max_probe_age_ticks: u64
+    pub min_samples: u32
+    /// Bounds on how far ahead a client may submit inputs during play.
+    pub min_lead_ticks: u8
+    pub max_lead_ticks: u8
+}
+
+pub fn LatencyThresholds.validate(t: LatencyThresholds) fails { Error } {
+    if t.max_loss_ppm > MAX_LOSS_PPM { fail .InvalidProfile }
+    if t.min_lead_ticks == 0 || t.max_lead_ticks < t.min_lead_ticks { fail .InvalidProfile }
+}
+
+/// Starting points to tune per playlist. Probe ages assume 60 ticks per second:
+/// 30 seconds for Casual, 10 for Competitive and 5 for Strict.
+pub fn LatencyPolicyPreset.default_thresholds(preset: LatencyPolicyPreset) -> LatencyThresholds {
+    match preset {
+        .Casual => LatencyThresholds {
+            max_rtt_ms: 180
+            max_jitter_ms: 40
+            max_loss_ppm: 50000
+            max_rtt_spread_ms: 120
+            max_probe_age_ticks: 1800
+            min_samples: 3
+            min_lead_ticks: 2
+            max_lead_ticks: 12
+        }
+        .Competitive => LatencyThresholds {
+            max_rtt_ms: 120
+            max_jitter_ms: 25
+            max_loss_ppm: 20000
+            max_rtt_spread_ms: 60
+            max_probe_age_ticks: 600
+            min_samples: 5
+            min_lead_ticks: 2
+            max_lead_ticks: 8
+        }
+        .Strict => LatencyThresholds {
+            max_rtt_ms: 90
+            max_jitter_ms: 15
+            max_loss_ppm: 10000
+            max_rtt_spread_ms: 40
+            max_probe_age_ticks: 300
+            min_samples: 10
+            min_lead_ticks: 2
+            max_lead_ticks: 6
+        }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct LatencyPolicy {
+    pub preset: LatencyPolicyPreset
+    pub thresholds: LatencyThresholds
+    /// Lets a Competitive playlist warn instead of refuse. Strict ignores it.
+    pub warn_only_on_competitive: bool = false
+}
+
+pub fn LatencyPolicy.from_preset(preset: LatencyPolicyPreset) -> LatencyPolicy {
+    LatencyPolicy { preset, thresholds: preset.default_thresholds() }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AdmissionReasonKind {
+    MissingProbe
+    StaleProbe
+    InsufficientSamples
+    RttExceeded
+    JitterExceeded
+    LossExceeded
+    RttSpreadExceeded
+}
+
+/// `observed` and `limit` share the unit of the measurement named by `kind`:
+/// milliseconds, parts per million, ticks or samples. A spread reason names the
+/// slowest player. `player_id` is empty when no player was probed at all.
+@derive(Eq, Show, std.Json)
+pub struct AdmissionReason {
+    pub kind: AdmissionReasonKind
+    pub player_id: str
+    pub observed: u64
+    pub limit: u64
+    pub detail: str
+}
+
+@derive(Eq, Show, std.Json)
+pub enum AdmissionVerdict {
+    Accepted
+    AcceptedWithWarning { reasons: Vec<AdmissionReason> }
+    Refused { reasons: Vec<AdmissionReason> }
+}
+
+priv fn push_exceeded(mut reasons: Vec<AdmissionReason>, kind: AdmissionReasonKind, player_id: str,
+    label: str, unit: str, observed: u64, limit: u64) {
+    if observed <= limit { return }
+    reasons.push(AdmissionReason {
+        kind
+        player_id: player_id.clone()
+        observed
+        limit
+        detail: "$player_id: $label $observed $unit exceeds the limit of $limit $unit"
+    })
+}
+
+/// Report why a sample cannot be trusted. Returns true when it can be compared
+/// against the limits.
+priv fn check_evidence(mut reasons: Vec<AdmissionReason>, probe: PlayerRouteProbe, t: LatencyThresholds) -> bool {
+    let sample = probe.sample
+    let player = probe.player_id
+    let min_samples = std.num.max(t.min_samples, 1)
+    if !sample.known {
+        reasons.push(AdmissionReason {
+            kind: .MissingProbe
+            player_id: player.clone()
+            observed: 0
+            limit: min_samples.to_u64()
+            detail: "$player: no connection measurement for route ${probe.route_id}; probe it and retry"
+        })
+        return false
+    }
+    if sample.sample_count < min_samples {
+        reasons.push(AdmissionReason {
+            kind: .InsufficientSamples
+            player_id: player.clone()
+            observed: sample.sample_count.to_u64()
+            limit: min_samples.to_u64()
+            detail: "$player: only ${sample.sample_count} of $min_samples required probe samples; keep probing and retry"
+        })
+    }
+    if sample.age_ticks > t.max_probe_age_ticks {
+        reasons.push(AdmissionReason {
+            kind: .StaleProbe
+            player_id: player.clone()
+            observed: sample.age_ticks
+            limit: t.max_probe_age_ticks
+            detail: "$player: measurement is ${sample.age_ticks} ticks old, limit ${t.max_probe_age_ticks}; probe again and retry"
+        })
+    }
+    sample.is_fresh(t.max_probe_age_ticks, min_samples)
+}
+
+priv fn validate_probe_set(probes: [PlayerRouteProbe]) fails { Error } {
+    for i in 0..probes.len() {
+        probes[i].sample.validate()?
+        if probes[i].player_id.is_empty() || probes[i].route_id != probes[0].route_id { fail .InvalidProfile }
+        for j in 0..i {
+            if probes[i].player_id == probes[j].player_id { fail .InvalidProfile }
+        }
+    }
+}
+
+/// Check the route the match will actually use. Pass one probe per player who will
+/// be seated, with `RouteProbeSample.unknown()` for anyone who has not answered:
+/// this function cannot see a player who was left out. An empty list counts as
+/// missing evidence. Untrusted samples are reported as such and their numbers are
+/// left out of the limit and spread checks.
+///
+/// Fails with `InvalidProfile` for malformed samples or thresholds, a player listed
+/// twice, or probes that belong to different routes.
+pub fn evaluate_route_admission(policy: LatencyPolicy, probes: [PlayerRouteProbe]) -> AdmissionVerdict fails { Error } {
+    let t = policy.thresholds
+    t.validate()?
+    validate_probe_set(probes)?
+    let reasons: Vec<AdmissionReason> = []
+    if probes.is_empty() {
+        reasons.push(AdmissionReason {
+            kind: .MissingProbe
+            player_id: ""
+            observed: 0
+            limit: std.num.max(t.min_samples, 1).to_u64()
+            detail: "no player has measured this route; probe it and retry"
+        })
+    }
+    let fastest = std.u32.MAX
+    let slowest: u32 = 0
+    let slowest_player: u64 = 0
+    for i in 0..probes.len() {
+        if !check_evidence(mut reasons, probes[i], t) { continue }
+        let player = probes[i].player_id
+        let sample = probes[i].sample
+        push_exceeded(mut reasons, .RttExceeded, player, "round-trip time", "ms",
+            sample.rtt_ms.to_u64(), t.max_rtt_ms.to_u64())
+        push_exceeded(mut reasons, .JitterExceeded, player, "jitter", "ms",
+            sample.jitter_ms.to_u64(), t.max_jitter_ms.to_u64())
+        push_exceeded(mut reasons, .LossExceeded, player, "packet loss", "ppm",
+            sample.loss_ppm.to_u64(), t.max_loss_ppm.to_u64())
+        fastest = std.num.min(fastest, sample.rtt_ms)
+        if sample.rtt_ms > slowest {
+            slowest = sample.rtt_ms
+            slowest_player = i
+        }
+    }
+    if slowest > fastest {
+        push_exceeded(mut reasons, .RttSpreadExceeded, probes[slowest_player].player_id,
+            "round-trip gap to the fastest player", "ms",
+            (slowest - fastest).to_u64(), t.max_rtt_spread_ms.to_u64())
+    }
+    if reasons.is_empty() { return .Accepted }
+    let warn = match policy.preset {
+        .Casual => true
+        .Competitive => policy.warn_only_on_competitive
+        .Strict => false
+    }
+    if warn { .AcceptedWithWarning { reasons } } else { .Refused { reasons } }
+}
+
+/// The game's own rule for picking a route. Returns an index into `candidates`, or
+/// `.None` to keep searching. Selection ignores probe age and sample count, which
+/// `evaluate_route_admission` checks on the chosen route.
+pub trait RouteSelector {
+    fn choose_route(s: Self, candidates: [RouteCandidate]) -> Option<u64>
+}
+
+@derive(Copy)
+priv struct RouteSummary {
+    /// Players in the group without a measurement for this route.
+    missing: u64 = 0
+    fastest: u32 = std.u32.MAX
+    /// Stays at the maximum until somebody has measured the route.
+    worst: u32 = std.u32.MAX
+}
+
+/// Every player named by any candidate. A route that leaves someone out is then
+/// missing a probe, rather than looking faster than one that measured everybody.
+priv fn route_roster(candidates: [RouteCandidate]) -> Vec<str> {
+    let roster: Vec<str> = []
+    for c in candidates {
+        for p in c.probes {
+            if !roster.contains(p.player_id) { roster.push(p.player_id.clone()) }
+        }
+    }
+    roster
+}
+
+priv fn summarize_route(c: RouteCandidate, roster: [str]) -> RouteSummary {
+    let summary = RouteSummary {}
+    let slowest: Option<u32> = .None
+    for player in roster {
+        let measured = false
+        for p in c.probes {
+            if p.player_id != player || p.route_id != c.route_id || !p.sample.known { continue }
+            measured = true
+            summary.fastest = std.num.min(summary.fastest, p.sample.rtt_ms)
+            slowest = .Some(std.num.max(slowest ?? 0, p.sample.rtt_ms))
+        }
+        if !measured { summary.missing += 1 }
+    }
+    summary.worst = slowest ?? std.u32.MAX
+    summary
+}
+
+/// Picks the route whose slowest player is fastest. A fully measured route always
+/// beats one with missing probes. When none is fully measured, the route missing
+/// the fewest wins. Ties go to the earlier candidate.
+@derive(Copy, Eq, Show)
+pub struct MinWorstRttSelector {}
+
+impl RouteSelector for MinWorstRttSelector {
+    fn choose_route(_s: MinWorstRttSelector, candidates: [RouteCandidate]) -> Option<u64> {
+        let roster = route_roster(candidates)
+        let best: Option<u64> = .None
+        let best_summary = RouteSummary {}
+        for i in 0..candidates.len() {
+            let s = summarize_route(candidates[i], roster)
+            let better = s.missing < best_summary.missing
+                || (s.missing == best_summary.missing && s.worst < best_summary.worst)
+            if best.is_none() || better {
+                best = .Some(i)
+                best_summary = s
+            }
+        }
+        best
+    }
+}
+
+/// Picks the fully measured route with the smallest RTT gap between players, then
+/// the lowest worst RTT, then the earlier candidate. Returns `.None` when no route
+/// is fully measured within `max_worst_rtt_ms`, because an unmeasured player makes
+/// the gap unknown.
+@derive(Copy, Eq, Show)
+pub struct MinSpreadSelector {
+    pub max_worst_rtt_ms: u32 = 150
+}
+
+impl RouteSelector for MinSpreadSelector {
+    fn choose_route(s: MinSpreadSelector, candidates: [RouteCandidate]) -> Option<u64> {
+        let roster = route_roster(candidates)
+        if roster.is_empty() { return .None }
+        let best: Option<u64> = .None
+        let best_spread = std.u32.MAX
+        let best_worst = std.u32.MAX
+        for i in 0..candidates.len() {
+            let r = summarize_route(candidates[i], roster)
+            if r.missing > 0 || r.worst > s.max_worst_rtt_ms { continue }
+            let spread = r.worst - r.fastest
+            if best.is_none() || spread < best_spread || (spread == best_spread && r.worst < best_worst) {
+                best = .Some(i)
+                best_spread = spread
+                best_worst = r.worst
+            }
+        }
+        best
+    }
+}
