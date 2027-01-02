@@ -1,0 +1,870 @@
+// Net 18 exit evidence: queues, parties, cancellation, full servers, widening, a game's own
+// selection rule, a game's own matchmaker, private invites and the UDP daemon. Ticks are
+// virtual. Socket tests block on readiness and are bounded.
+namespace mp_services
+
+priv const MMT_BUILD: myaku_net.ClientBuildContract = myaku_net.ClientBuildContract {
+    tick_rate_hz: 60, game_revision: 7, content_hash: 11, action_map_hash: 12, state_schema_hash: 13, rules_hash: 14
+}
+priv const MMT_WAIT_NS: u64 = 50000000
+priv const MMT_ROUNDS: u32 = 100
+
+priv fn mmt_playlist(id: str, seat_count: u8, preset: myaku_net.LatencyPolicyPreset) -> myaku_net.PlaylistRequirements {
+    myaku_net.PlaylistRequirements {
+        playlist_id: id.clone(), seat_count, verification_profile: .Consensus
+        latency_policy: myaku_net.LatencyPolicy.from_preset(preset)
+    }
+}
+
+// Starts at the policy's own limits, so only the widening tests see a narrower search.
+priv fn mmt_queue(id: str, team_size: u8, preset: myaku_net.LatencyPolicyPreset) -> QueueConfig {
+    let limits = preset.default_thresholds()
+    QueueConfig {
+        playlist: mmt_playlist(id, team_size * 2, preset)
+        team_size, max_party_size: team_size
+        initial_max_rtt_ms: limits.max_rtt_ms, initial_max_spread_ms: limits.max_rtt_spread_ms
+        widen_step_ticks: 60, widen_rtt_step_ms: 10, widen_spread_step_ms: 10, max_wait_ticks: 3600
+    }
+}
+
+priv fn mmt_config() -> MatchmakingQueueConfig {
+    MatchmakingQueueConfig {
+        client_build: MMT_BUILD
+        queues: [
+            mmt_queue("singles-ranked", 1, .Casual)
+            mmt_queue("doubles-ranked", 2, .Casual)
+            mmt_queue("casual-singles", 1, .Casual)
+        ]
+    }
+}
+
+priv fn mmt_service() -> MatchmakingQueueService<DefaultRouteSelectionRule> fails { myaku_net.ProviderError } {
+    MatchmakingQueueService.new(mmt_config(), DefaultRouteSelectionRule {})?
+}
+
+// Room N listens on route "table-N:7777".
+priv fn mmt_room(room_id: u64, seat_count: u8, preset: myaku_net.LatencyPolicyPreset = .Casual) -> myaku_net.RoomDescriptor {
+    myaku_net.RoomDescriptor {
+        room_id, title: "Table $room_id", operator: "tests", r#region: "local", endpoint: "table-$room_id:7777"
+        authority: .NeutralConsensus, verification_profile: .Consensus
+        host_loss_policy: myaku_net.HostLossPolicy.dedicated_server(300)
+        latency_policy: myaku_net.LatencyPolicy.from_preset(preset)
+        seat_count, game_revision: 7, content_hash: 11, action_map_hash: 12, state_schema_hash: 13, rules_hash: 14
+    }
+}
+
+priv fn mmt_probe(player: str, room_id: u64, rtt_ms: u32) -> myaku_net.PlayerRouteProbe {
+    myaku_net.PlayerRouteProbe {
+        player_id: player.clone(), route_id: "table-$room_id:7777"
+        sample: myaku_net.RouteProbeSample { known: true, rtt_ms, jitter_ms: 2, sample_count: 20 }
+    }
+}
+
+// `rtts[i]` is everyone's round trip to room i + 1.
+priv fn mmt_ticket(playlist: str, party: Vec<str>, rtts: [u32], created_at_tick: u64 = 0) -> myaku_net.MatchmakingTicket {
+    let probes: Vec<myaku_net.PlayerRouteProbe> = []
+    for member in party {
+        for i in 0..rtts.len() { probes.push(mmt_probe(member, i + 1, rtts[i])) }
+    }
+    myaku_net.MatchmakingTicket {
+        ticket_id: 0, playlist_id: playlist.clone(), party_members: party.clone(), probes, created_at_tick
+    }
+}
+
+@derive(Show)
+priv struct MmtFailed { why: str }
+
+priv fn mmt_team_of(m: MatchmakingMatch, guest: str) -> MatchTeam fails { MmtFailed } {
+    for s in m.seats {
+        if s.guest_id == guest { return s.team }
+    }
+    fail MmtFailed { why: "no seat for $guest" }
+}
+
+priv fn mmt_is_invalid<T>(r: Result<T, myaku_net.ProviderError>) -> bool { r is .Err(.InvalidRequest { .. }) }
+priv fn mmt_is_missing<T>(r: Result<T, myaku_net.ProviderError>) -> bool { r is .Err(.NotFound { .. }) }
+priv fn mmt_is_expired<T>(r: Result<T, myaku_net.ProviderError>) -> bool { r is .Err(.Expired { .. }) }
+
+// ---------------------------------------------------------------------------
+// 1. Singles
+
+test "matchmaking: two solo players get the route with the best worst round trip" {
+    let mm = mmt_service()?
+    mm.register_server_capacity(mmt_room(1, 2))?
+    mm.register_server_capacity(mmt_room(2, 2))?
+    let a = mm.enqueue(mmt_ticket("singles-ranked", ["ann"], [20, 55]))?
+    assert mm.poll_match(a, 1)? == .None
+    let b = mm.enqueue(mmt_ticket("singles-ranked", ["bob"], [100, 60]))?
+    assert a == 1 && b == 2
+
+    let .Some(room) = mm.poll_match(b, 2)? else { fail MmtFailed { why: "no match" } }
+    assert room == mmt_room(2, 2)
+    assert myaku_net.check_room_compatibility(MMT_BUILD, mmt_playlist("singles-ranked", 2, .Casual), room).is_empty()
+    assert mm.poll_match(a, 3)? == .Some(room.clone())
+
+    let .Some(m) = mm.match_for_ticket(a) else { fail MmtFailed { why: "no record" } }
+    assert m.seats == [
+        MatchedSeatAssignment { guest_id: "ann", seat: 0, team: .A }
+        MatchedSeatAssignment { guest_id: "bob", seat: 1, team: .B }
+    ]
+    assert m.rule_name == "min-worst-rtt" && m.ticket_ids == [1, 2]
+    assert mm.status(3) == MatchmakingStatus {
+        queues: 3, servers: 2, open_servers: 1, searching_tickets: 0, active_matches: 1
+    }
+}
+
+test "matchmaking: named queues never mix" {
+    let mm = mmt_service()?
+    mm.register_server_capacity(mmt_room(1, 2))?
+    let a = mm.enqueue(mmt_ticket("singles-ranked", ["ann"], [20]))?
+    let b = mm.enqueue(mmt_ticket("casual-singles", ["bob"], [20]))?
+    assert mm.poll_match(a, 1)? == .None && mm.poll_match(b, 1)? == .None
+    assert mmt_is_missing(try mm.enqueue(mmt_ticket("triples", ["cat"], [20])))
+}
+
+// ---------------------------------------------------------------------------
+// 2. Parties
+
+test "matchmaking: two pairs stay together across four seats" {
+    for team_seats in [QueueTeamSeats.Alternating, .Contiguous] {
+        let config = MatchmakingQueueConfig {
+            client_build: MMT_BUILD
+            queues: [QueueConfig { team_seats, ..mmt_queue("doubles-ranked", 2, .Casual) }]
+        }
+        let mm = MatchmakingQueueService.new(config, DefaultRouteSelectionRule {})?
+        mm.register_server_capacity(mmt_room(1, 4))?
+        let a = mm.enqueue(mmt_ticket("doubles-ranked", ["ann", "art"], [30]))?
+        let b = mm.enqueue(mmt_ticket("doubles-ranked", ["bob", "bea"], [40]))?
+        assert mm.poll_match(a, 1)?.is_some() && mm.poll_match(b, 1)?.is_some()
+        let .Some(m) = mm.match_for_ticket(a) else { fail MmtFailed { why: "no record" } }
+        let order: Vec<str> = []
+        for i in 0..m.seats.len() {
+            assert m.seats[i].seat.to_u64() == i
+            order.push(m.seats[i].guest_id.clone())
+        }
+        assert order == if team_seats == .Alternating { ["ann", "bob", "art", "bea"] } else { ["ann", "art", "bob", "bea"] }
+        assert mmt_team_of(m, "ann")? == .A && mmt_team_of(m, "art")? == .A
+        assert mmt_team_of(m, "bob")? == .B && mmt_team_of(m, "bea")? == .B
+    }
+}
+
+test "matchmaking: solo players fill the seats around a party without splitting it" {
+    let mm = mmt_service()?
+    mm.register_server_capacity(mmt_room(1, 4))?
+    let _ = mm.enqueue(mmt_ticket("doubles-ranked", ["sol"], [30]))?
+    let pair = mm.enqueue(mmt_ticket("doubles-ranked", ["ann", "art"], [30]))?
+    assert mm.poll_match(pair, 1)? == .None
+    let _ = mm.enqueue(mmt_ticket("doubles-ranked", ["sue"], [30]))?
+    assert mm.poll_match(pair, 2)?.is_some()
+    let .Some(m) = mm.match_for_ticket(pair) else { fail MmtFailed { why: "no record" } }
+    assert mmt_team_of(m, "ann")? == mmt_team_of(m, "art")?
+    assert mmt_team_of(m, "sol")? == mmt_team_of(m, "sue")? && mmt_team_of(m, "sol")? != mmt_team_of(m, "ann")?
+}
+
+test "matchmaking: packing finds an arrangement that greedy filling misses" {
+    let group: Vec<myaku_net.MatchmakingTicket> = [
+        mmt_ticket("t", ["a"], []), mmt_ticket("t", ["b"], [])
+        mmt_ticket("t", ["c", "d"], []), mmt_ticket("t", ["e", "f"], [])
+    ]
+    assert matchmaking_pack_teams(group, 3) == .Some([MatchTeam.A, .B, .A, .B])
+    assert matchmaking_pack_teams(group, 2) == .None
+}
+
+test "matchmaking: malformed parties are refused" {
+    let mm = mmt_service()?
+    assert mmt_is_invalid(try mm.enqueue(mmt_ticket("doubles-ranked", ["a", "b", "c"], [30])))
+    assert mmt_is_invalid(try mm.enqueue(mmt_ticket("singles-ranked", ["a", "b"], [30])))
+    assert mmt_is_invalid(try mm.enqueue(mmt_ticket("doubles-ranked", [], [30])))
+    assert mmt_is_invalid(try mm.enqueue(mmt_ticket("doubles-ranked", ["a", "a"], [])))
+    let _ = mm.enqueue(mmt_ticket("doubles-ranked", ["a", "b"], [30]))?
+    assert mmt_is_invalid(try mm.enqueue(mmt_ticket("singles-ranked", ["b"], [30])))
+    let foreign = myaku_net.MatchmakingTicket {
+        probes: [mmt_probe("a", 1, 30)], ..mmt_ticket("singles-ranked", ["z"], [])
+    }
+    assert mmt_is_invalid(try mm.enqueue(foreign))
+    let repeated = myaku_net.MatchmakingTicket {
+        probes: [mmt_probe("z", 1, 30), mmt_probe("z", 1, 90)], ..mmt_ticket("singles-ranked", ["z"], [])
+    }
+    assert mmt_is_invalid(try mm.enqueue(repeated))
+    assert mm.status(0).searching_tickets == 1
+}
+
+test "matchmaking: impossible queues are refused" {
+    let good = mmt_queue("q", 2, .Casual)
+    let bad: Vec<QueueConfig> = [
+        QueueConfig { team_size: 1, max_party_size: 1, ..good.clone() }
+        QueueConfig { max_party_size: 3, ..good.clone() }
+        QueueConfig { max_party_size: 0, ..good.clone() }
+        QueueConfig { max_wait_ticks: 0, ..good.clone() }
+        QueueConfig { playlist: mmt_playlist("", 4, .Casual), ..good.clone() }
+    ]
+    for config in bad { assert mmt_is_invalid(try config.validate()) }
+    good.validate()?
+}
+
+// ---------------------------------------------------------------------------
+// 3. Cancel
+
+test "matchmaking: a canceled ticket is never matched and the rest still are" {
+    let mm = mmt_service()?
+    mm.register_server_capacity(mmt_room(1, 2))?
+    let a = mm.enqueue(mmt_ticket("singles-ranked", ["ann"], [20]))?
+    let b = mm.enqueue(mmt_ticket("singles-ranked", ["bob"], [20]))?
+    mm.cancel(a)?
+    assert mm.poll_match(b, 1)? == .None
+    assert mmt_is_missing(try mm.poll_match(a, 1))
+    assert mmt_is_missing(try mm.cancel(a)) && mmt_is_missing(try mm.cancel(99))
+
+    let c = mm.enqueue(mmt_ticket("singles-ranked", ["cat"], [20]))?
+    assert mm.poll_match(c, 2)?.is_some()
+    let .Some(m) = mm.match_for_ticket(c) else { fail MmtFailed { why: "no record" } }
+    assert m.ticket_ids == [b, c]
+    assert mmt_is_invalid(try mm.cancel(b))
+    // Canceling frees the guest to search again.
+    let _ = mm.enqueue(mmt_ticket("singles-ranked", ["ann"], [20]))?
+}
+
+// ---------------------------------------------------------------------------
+// 4. Full servers
+
+test "matchmaking: a full server is skipped for a slower open one" {
+    let mm = mmt_service()?
+    mm.register_server_capacity(myaku_net.RoomDescriptor { occupied_seats: 2, ..mmt_room(1, 2) })?
+    mm.register_server_capacity(myaku_net.RoomDescriptor { occupied_seats: 1, ..mmt_room(2, 2) })?
+    mm.register_server_capacity(mmt_room(3, 2))?
+    let a = mm.enqueue(mmt_ticket("singles-ranked", ["ann"], [5, 10, 80]))?
+    let _ = mm.enqueue(mmt_ticket("singles-ranked", ["bob"], [5, 10, 80]))?
+    let .Some(room) = mm.poll_match(a, 1)? else { fail MmtFailed { why: "no match" } }
+    assert room.room_id == 3
+}
+
+test "matchmaking: players wait while every server is full and match once one frees" {
+    let mm = mmt_service()?
+    mm.register_server_capacity(mmt_room(1, 2))?
+    let a = mm.enqueue(mmt_ticket("singles-ranked", ["ann"], [20]))?
+    let _ = mm.enqueue(mmt_ticket("singles-ranked", ["bob"], [20]))?
+    assert mm.poll_match(a, 1)?.is_some()
+
+    let c = mm.enqueue(mmt_ticket("singles-ranked", ["cat"], [20]))?
+    let _ = mm.enqueue(mmt_ticket("singles-ranked", ["dan"], [20]))?
+    assert mm.poll_match(c, 2)? == .None
+    // The room has not seen its players yet. Its heartbeat must not release their seats.
+    mm.update_server_occupancy(1, 0)?
+    mm.register_server_capacity(myaku_net.RoomDescriptor { title: "Renamed", ..mmt_room(1, 2) })?
+    assert mm.poll_match(c, 3)? == .None
+    mm.update_server_occupancy(1, 1)?
+    mm.update_server_occupancy(1, 2)?
+    assert mm.poll_match(c, 4)? == .None
+    mm.update_server_occupancy(1, 0)?
+    assert mm.poll_match(c, 5)?.is_some()
+
+    assert mmt_is_missing(try mm.update_server_occupancy(9, 0))
+    assert mmt_is_invalid(try mm.update_server_occupancy(1, 3))
+}
+
+test "matchmaking: seats held for players who never arrive are released" {
+    let mm = mmt_service()?
+    mm.register_server_capacity(mmt_room(1, 2))?
+    let a = mm.enqueue(mmt_ticket("singles-ranked", ["ann"], [20]))?
+    let _ = mm.enqueue(mmt_ticket("singles-ranked", ["bob"], [20]))?
+    assert mm.poll_match(a, 1)?.is_some()
+    let end = 1 + MATCHMAKING_HOLD_TICKS
+    assert mmt_is_invalid(try mm.enqueue(mmt_ticket("singles-ranked", ["ann"], [20], end - 1)))
+    let c = mm.enqueue(mmt_ticket("singles-ranked", ["ann"], [20], end))?
+    let _ = mm.enqueue(mmt_ticket("singles-ranked", ["dan"], [20], end))?
+    assert mmt_is_expired(try mm.poll_match(a, end))
+    assert mm.poll_match(c, end)?.is_some()
+    assert mmt_is_missing(try mm.poll_match(a, end + MATCHMAKING_HOLD_TICKS))
+}
+
+test "matchmaking: rooms that the session would refuse are never offered" {
+    let good = mmt_room(1, 2)
+    let bad: Vec<myaku_net.RoomDescriptor> = [
+        myaku_net.RoomDescriptor { rules_hash: 99, ..good.clone() }
+        myaku_net.RoomDescriptor { verification_profile: .Casual, ..good.clone() }
+        myaku_net.RoomDescriptor { trusted_referee: true, ..good.clone() }
+        myaku_net.RoomDescriptor { latency_policy: myaku_net.LatencyPolicy.from_preset(.Strict), ..good.clone() }
+        myaku_net.RoomDescriptor {
+            authority: .OfflinePractice, host_loss_policy: myaku_net.HostLossPolicy.direct_two_player(.DisabledEndMatch)
+            ..good.clone()
+        }
+        mmt_room(1, 4)
+    ]
+    for room in bad {
+        let mm = mmt_service()?
+        mm.register_server_capacity(room)?
+        let a = mm.enqueue(mmt_ticket("singles-ranked", ["ann"], [20]))?
+        let _ = mm.enqueue(mmt_ticket("singles-ranked", ["bob"], [20]))?
+        assert mm.poll_match(a, 1)? == .None
+        mm.register_server_capacity(good)?
+        assert mm.poll_match(a, 2)?.is_some()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Widening
+
+priv fn mmt_strict_queue() -> QueueConfig {
+    QueueConfig {
+        initial_max_rtt_ms: 40, initial_max_spread_ms: 10, widen_rtt_step_ms: 20, widen_spread_step_ms: 10
+        ..mmt_queue("strict", 1, .Strict)
+    }
+}
+
+test "matchmaking: widening relaxes the preference and stops at the strict ceiling" {
+    let q = mmt_strict_queue()
+    assert q.limits_after(0) == MatchmakingSearchLimits { max_rtt_ms: 40, max_spread_ms: 10 }
+    assert q.limits_after(59) == q.limits_after(0)
+    assert q.limits_after(60) == MatchmakingSearchLimits { max_rtt_ms: 60, max_spread_ms: 20 }
+    let ceiling = MatchmakingSearchLimits { max_rtt_ms: 90, max_spread_ms: 40 }
+    assert q.limits_after(180) == ceiling && q.limits_after(std.u64.MAX) == ceiling
+    let greedy = QueueConfig {
+        initial_max_rtt_ms: std.u32.MAX, widen_step_ticks: 1, widen_rtt_step_ms: std.u32.MAX
+        widen_spread_step_ms: std.u32.MAX, ..q.clone()
+    }
+    assert greedy.limits_after(std.u64.MAX) == ceiling
+    let fixed = QueueConfig { widen_step_ticks: 0, ..q.clone() }
+    assert fixed.limits_after(std.u64.MAX) == fixed.limits_after(0)
+}
+
+priv fn mmt_strict_pair(rtt_a: u32, rtt_b: u32)
+    -> (MatchmakingQueueService<DefaultRouteSelectionRule>, u64) fails { myaku_net.ProviderError } {
+    let mm = MatchmakingQueueService.new(
+        MatchmakingQueueConfig { client_build: MMT_BUILD, queues: [mmt_strict_queue()] }, DefaultRouteSelectionRule {})?
+    mm.register_server_capacity(mmt_room(1, 2, .Strict))?
+    let a = mm.enqueue(mmt_ticket("strict", ["ann"], [rtt_a]))?
+    let _ = mm.enqueue(mmt_ticket("strict", ["bob"], [rtt_b]))?
+    (mm, a)
+}
+
+test "matchmaking: a strict search accepts a slower room only after waiting" {
+    let (mm, a) = mmt_strict_pair(80, 75)?
+    assert mm.poll_match(a, 119)? == .None
+    assert mm.poll_match(a, 120)?.is_some()
+}
+
+test "matchmaking: a strict search never passes its round trip or spread ceiling" {
+    let too_slow: [(u32, u32); 2] = [(91, 91), (90, 49)]
+    for pair in too_slow {
+        let (mm, a) = mmt_strict_pair(pair.0, pair.1)?
+        loop (tick: u64 = 0) {
+            if tick >= 3600 { break }
+            mm.refresh_probes(a, [mmt_probe("ann", 1, pair.0)], tick)?
+            mm.refresh_probes(2, [mmt_probe("bob", 1, pair.1)], tick)?
+            assert mm.poll_match(a, tick)? == .None
+            continue(tick + 60)
+        }
+        assert mmt_is_expired(try mm.poll_match(a, 3600))
+    }
+    let (mm, a) = mmt_strict_pair(90, 50)?
+    assert mm.poll_match(a, 180)?.is_some()
+}
+
+test "matchmaking: the most recent arrival's preference bounds the group" {
+    let (mm, a) = mmt_strict_pair(80, 200)?
+    let c = mm.enqueue(mmt_ticket("strict", ["cat"], [80], 120))?
+    assert mm.poll_match(a, 200)? == .None
+    assert mm.poll_match(c, 240)?.is_some()
+}
+
+test "matchmaking: waiting ages a strict search's probes until they are refreshed" {
+    let (mm, a) = mmt_strict_pair(90, 90)?
+    assert mm.poll_match(a, 301)? == .None
+    mm.refresh_probes(a, [mmt_probe("ann", 1, 90)], 301)?
+    assert mm.poll_match(a, 302)? == .None
+    mm.refresh_probes(2, [mmt_probe("bob", 1, 90)], 302)?
+    assert mm.poll_match(a, 303)?.is_some()
+    assert mmt_is_invalid(try mm.refresh_probes(a, [], 304))
+}
+
+test "matchmaking: an unmeasured route is not an instant one" {
+    let mm = mmt_service()?
+    mm.register_server_capacity(mmt_room(1, 2))?
+    let a = mm.enqueue(mmt_ticket("singles-ranked", ["ann"], [20]))?
+    let _ = mm.enqueue(mmt_ticket("singles-ranked", ["bob"], []))?
+    assert mm.poll_match(a, 1)? == .None
+}
+
+// ---------------------------------------------------------------------------
+// 6. A game's own selection rule
+
+// Owned by the game: pairs players of similar rating and prefers the fairest room.
+priv struct PreferLowSpreadAndRatingRule {
+    ratings: Vec<(str, i64)>
+    max_gap: i64
+}
+
+priv fn PreferLowSpreadAndRatingRule.rating(r: PreferLowSpreadAndRatingRule, guest: str) -> i64 {
+    for entry in r.ratings {
+        if entry.0 == guest { return entry.1 }
+    }
+    1000
+}
+
+impl MatchSelectionRule for PreferLowSpreadAndRatingRule {
+    fn rule_name(_r: PreferLowSpreadAndRatingRule) -> str { "game-rating-low-spread" }
+
+    fn pair_score(r: PreferLowSpreadAndRatingRule, group: [myaku_net.MatchmakingTicket], _now_tick: u64) -> Option<i64> {
+        let low = std.i64.MAX
+        let high = std.i64.MIN
+        for ticket in group {
+            for member in ticket.party_members {
+                low = std.num.min(low, r.rating(member))
+                high = std.num.max(high, r.rating(member))
+            }
+        }
+        if high - low > r.max_gap { .None } else { .Some(low - high) }
+    }
+
+    fn select_server(_r: PreferLowSpreadAndRatingRule, candidates: [myaku_net.RoomDescriptor],
+        group: [myaku_net.MatchmakingTicket], effective_max_rtt_ms: u32, _effective_max_spread_ms: u32,
+        _now_tick: u64) -> Option<u64> {
+        let routes = matchmaking_route_candidates(candidates, group)
+        let .Some(i) = myaku_net.MinSpreadSelector { max_worst_rtt_ms: effective_max_rtt_ms }.choose_route(routes)
+            else { return .None }
+        .Some(candidates[i].room_id)
+    }
+}
+
+// Breaks the contract: names a room it was never offered.
+@derive(Copy)
+priv struct MmtRogueRule {}
+
+impl MatchSelectionRule for MmtRogueRule {
+    fn rule_name(_r: MmtRogueRule) -> str { "rogue" }
+    fn pair_score(_r: MmtRogueRule, _group: [myaku_net.MatchmakingTicket], _now_tick: u64) -> Option<i64> { .Some(0) }
+    fn select_server(_r: MmtRogueRule, _candidates: [myaku_net.RoomDescriptor], _group: [myaku_net.MatchmakingTicket],
+        _effective_max_rtt_ms: u32, _effective_max_spread_ms: u32, _now_tick: u64) -> Option<u64> { .Some(2) }
+}
+
+// Ann queues first. Room 1 is fastest for everyone at worst, room 2 is the fairest.
+priv fn mmt_rule_trial<R: MatchSelectionRule>(move rule: R) -> MatchmakingMatch fails { myaku_net.ProviderError } {
+    let mm = MatchmakingQueueService.new(mmt_config(), move rule)?
+    mm.register_server_capacity(mmt_room(1, 2))?
+    mm.register_server_capacity(mmt_room(2, 2))?
+    let ann = mm.enqueue(mmt_ticket("singles-ranked", ["ann"], [20, 62]))?
+    let _ = mm.enqueue(mmt_ticket("singles-ranked", ["novice"], [60, 64]))?
+    let _ = mm.enqueue(mmt_ticket("singles-ranked", ["peer"], [60, 64]))?
+    let _ = mm.poll_match(ann, 1)?
+    let .Some(m) = mm.match_for_ticket(ann) else { fail .NotFound { detail: "no match" } }
+    m
+}
+
+test "matchmaking: a game rule changes the opponent and the server" {
+    let built_in = mmt_rule_trial(DefaultRouteSelectionRule {})?
+    assert built_in.seats[1].guest_id == "novice" && built_in.room.room_id == 1
+    let game = mmt_rule_trial(PreferLowSpreadAndRatingRule { ratings: [("ann", 1500), ("novice", 900), ("peer", 1480)], max_gap: 200 })?
+    assert game.seats[1].guest_id == "peer" && game.room.room_id == 2
+    assert game.rule_name == "game-rating-low-spread"
+    let none = try mmt_rule_trial(PreferLowSpreadAndRatingRule { ratings: [("ann", 9000)], max_gap: 200 })
+    assert mmt_is_missing(none)
+    let fairest = mmt_rule_trial(DefaultRouteSelectionRule { route_choice: .MinSpread })?
+    assert fairest.room.room_id == 2
+}
+
+test "matchmaking: a rule cannot pick a room that failed admission" {
+    let mm = MatchmakingQueueService.new(mmt_config(), MmtRogueRule {})?
+    mm.register_server_capacity(mmt_room(1, 2))?
+    mm.register_server_capacity(mmt_room(2, 2))?
+    let a = mm.enqueue(mmt_ticket("singles-ranked", ["ann"], [20, 500]))?
+    let _ = mm.enqueue(mmt_ticket("singles-ranked", ["bob"], [20, 500]))?
+    assert mm.poll_match(a, 1)? == .None
+}
+
+// ---------------------------------------------------------------------------
+// 7. A game's own matchmaker
+
+// Shares nothing with the built-in queue: first two tickets go to whatever room it is told.
+priv struct CustomGameMatchmaker {
+    room: myaku_net.RoomDescriptor
+    waiting: Vec<u64>
+    next_id: u64 = 500
+}
+
+impl myaku_net.MatchmakingProvider for CustomGameMatchmaker {
+    fn provider_name(_p: CustomGameMatchmaker) -> str { "custom-game-matchmaker" }
+    fn enqueue(mut p: CustomGameMatchmaker, _ticket: myaku_net.MatchmakingTicket) -> u64 fails { myaku_net.ProviderError } {
+        p.next_id += 1
+        p.waiting.push(p.next_id)
+        p.next_id
+    }
+    fn cancel(mut p: CustomGameMatchmaker, ticket_id: u64) fails { myaku_net.ProviderError } {
+        p.waiting.retain { id => id != ticket_id }
+    }
+    fn poll_match(mut p: CustomGameMatchmaker, ticket_id: u64, _now_tick: u64) -> Option<myaku_net.RoomDescriptor>
+        fails { myaku_net.ProviderError } {
+        if !p.waiting.contains(ticket_id) { fail .NotFound { detail: "no ticket $ticket_id" } }
+        if p.waiting.len() < 2 { .None } else { .Some(p.room.clone()) }
+    }
+}
+
+// The game's join code. It does not know which matchmaker it was given.
+priv fn mmt_play_strict<M: ?Discard + myaku_net.MatchmakingProvider>(mut matchmaker: M, rtt_ms: u32)
+    -> MatchmadeJoin fails { MatchmadeJoinError } {
+    let playlist = mmt_playlist("strict", 2, .Strict)
+    let provider = matchmaker.provider_name()
+    let (ann, _) = try {
+        (matchmaker.enqueue(mmt_ticket("strict", ["ann"], [rtt_ms]))?, matchmaker.enqueue(mmt_ticket("strict", ["bob"], [rtt_ms]))?)
+    } catch {
+        error => fail MatchmadeJoinError.Provider { provider: provider.clone(), error }
+    }
+    let .Some(joined) = run_matchmade_join(mut matchmaker, ann, ["ann"], MMT_BUILD, playlist,
+        [mmt_probe("ann", 1, rtt_ms)], 1)? else {
+        fail .Provider { provider, error: .NotFound { detail: "no match" } }
+    }
+    joined
+}
+
+priv fn mmt_custom(room: myaku_net.RoomDescriptor) -> CustomGameMatchmaker {
+    CustomGameMatchmaker { room: room.clone(), waiting: [] }
+}
+
+test "matchmaking: a game replaces the matchmaker and keeps the other services and checks" {
+    let listed = mmt_room(1, 2, .Strict)
+    let directory = myaku_net.LocalDirectoryProvider.new()
+    let _ = directory.register(listed, 6000, 0)?
+    let invites = myaku_net.LocalInviteProvider.new(5)
+    let invite = invites.create_invite(listed, 6000, 0)?
+
+    let built_in = MatchmakingQueueService.new(
+        MatchmakingQueueConfig { client_build: MMT_BUILD, queues: [mmt_queue("strict", 1, .Strict)] }
+        DefaultRouteSelectionRule {})?
+    built_in.register_server_capacity(directory.resolve_room(1, 0)?)?
+    let first = mmt_play_strict(mut built_in, 40)?
+
+    let custom = mmt_custom(directory.resolve_room(1, 0)?)
+    let second = mmt_play_strict(mut custom, 40)?
+    assert first.room == listed && second.room == listed
+    assert first.admission == .Accepted && second.admission == .Accepted
+    assert first.provider_name == "self-hosted-matchmaking" && second.provider_name == "custom-game-matchmaker"
+
+    // The replacement cannot wave a slow route or a wrong room through.
+    let slow = mmt_custom(listed)
+    match try mmt_play_strict(mut slow, 91) {
+        .Err(MatchmadeJoinError.RouteRefused { provider, reasons }) => {
+            assert provider == "custom-game-matchmaker" && reasons.len() == 1
+            assert reasons[0].kind == .RttExceeded && reasons[0].observed == 91 && reasons[0].limit == 90
+        }
+        _ => fail MmtFailed { why: "an over-limit route was accepted" }
+    }
+    let referee_lie = myaku_net.RoomDescriptor { trusted_referee: true, ..listed.clone() }
+    let refusals: Vec<(myaku_net.RoomDescriptor, myaku_net.RoomCompatibilityError)> = [
+        (myaku_net.RoomDescriptor { rules_hash: 99, ..listed.clone() }, .IncompatibleRules)
+        (myaku_net.RoomDescriptor { occupied_seats: 2, ..listed.clone() }, .RoomFull)
+        (referee_lie, .MissingTrustedReferee)
+    ]
+    for refusal in refusals {
+        let wrong = mmt_custom(refusal.0)
+        match try mmt_play_strict(mut wrong, 40) {
+            .Err(MatchmadeJoinError.RoomRefused { reasons, .. }) => assert reasons == [refusal.1.clone()]
+            _ => fail MmtFailed { why: "an incompatible room was accepted" }
+        }
+    }
+    let lax = mmt_custom(mmt_room(1, 2, .Casual))
+    assert (try mmt_play_strict(mut lax, 40)) is .Err(MatchmadeJoinError.LatencyPolicyMismatch { .. })
+
+    assert directory.list_public_rooms(10)? == [listed.clone()]
+    assert invites.resolve_invite(invite.code, 10)?.room == listed
+}
+
+test "matchmaking: a party member without a measurement is refused on a strict playlist" {
+    let doubles = mmt_room(1, 4, .Strict)
+    let custom = mmt_custom(doubles)
+    let t = custom.enqueue(mmt_ticket("strict", ["ann", "art"], []))?
+    let _ = custom.enqueue(mmt_ticket("strict", ["bob", "bea"], []))?
+    let playlist = mmt_playlist("strict", 4, .Strict)
+    match try run_matchmade_join(mut custom, t, ["ann", "art"], MMT_BUILD, playlist, [mmt_probe("ann", 1, 20)], 0) {
+        .Err(.RouteRefused { reasons, .. }) => {
+            assert reasons.len() == 1 && reasons[0].kind == .MissingProbe && reasons[0].player_id == "art"
+        }
+        _ => fail MmtFailed { why: "an unmeasured player was accepted" }
+    }
+    // Three seats are taken, so the pair does not fit even though the room is not full.
+    custom.room.occupied_seats = 3
+    match try run_matchmade_join(mut custom, t, ["ann", "art"], MMT_BUILD, playlist, [], 0) {
+        .Err(.RoomRefused { reasons, .. }) => assert reasons == [.RoomFull]
+        _ => fail MmtFailed { why: "a party was split" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Private invites
+
+test "matchmaking: a private invite skips the queue and keeps the room's rules" {
+    let mm = mmt_service()?
+    mm.register_server_capacity(mmt_room(2, 2))?
+    let waiting = mm.enqueue(mmt_ticket("singles-ranked", ["cat"], [20, 20]))?
+    let before = mm.encode_json()
+
+    let invites = myaku_net.LocalInviteProvider.new(9)
+    let private_room = myaku_net.RoomDescriptor { public_listed: false, room_code: "PALS42", ..mmt_room(1, 2, .Strict) }
+    let _ = invites.create_invite(private_room, 600, 0)?
+    let playlist = mmt_playlist("strict", 2, .Strict)
+    let good = [mmt_probe("ann", 1, 50), mmt_probe("bob", 1, 60)]
+    let joined = join_private_invite_bypassing_queue(invites, "PALS42", MMT_BUILD, playlist, good, 10)?
+    assert joined.room == private_room && joined.admission == .Accepted && joined.provider_name == "local-invite"
+
+    let slow = [mmt_probe("ann", 1, 50), mmt_probe("bob", 1, 95)]
+    assert (try join_private_invite_bypassing_queue(invites, "PALS42", MMT_BUILD, playlist, slow, 10))
+        is .Err(.RouteRefused { .. })
+    let elsewhere = [mmt_probe("ann", 1, 50), mmt_probe("bob", 2, 50)]
+    assert (try join_private_invite_bypassing_queue(invites, "PALS42", MMT_BUILD, playlist, elsewhere, 10))
+        is .Err(.RouteRefused { .. })
+    assert (try join_private_invite_bypassing_queue(invites, "PALS42", MMT_BUILD, playlist, [], 10))
+        is .Err(.RouteRefused { .. })
+    let doubled = [mmt_probe("ann", 1, 50), myaku_net.PlayerRouteProbe {
+        sample: myaku_net.RouteProbeSample { known: true, loss_ppm: 2000000, sample_count: 20 }, ..mmt_probe("bob", 1, 1)
+    }]
+    assert (try join_private_invite_bypassing_queue(invites, "PALS42", MMT_BUILD, playlist, doubled, 10))
+        is .Err(.InvalidMeasurements { .. })
+    let old_build = myaku_net.ClientBuildContract { game_revision: 6, ..MMT_BUILD }
+    match try join_private_invite_bypassing_queue(invites, "PALS42", old_build, playlist, good, 10) {
+        .Err(.RoomRefused { reasons, .. }) => assert reasons == [.IncompatibleRevision]
+        _ => fail MmtFailed { why: "an old build joined" }
+    }
+    assert (try join_private_invite_bypassing_queue(invites, "PALS42", MMT_BUILD, playlist, good, 600))
+        is .Err(.Provider { error: .Expired { .. }, .. })
+    assert mm.encode_json() == before && mm.poll_match(waiting, 11)? == .None
+}
+
+// ---------------------------------------------------------------------------
+// 9. Persistence and the UDP daemon
+
+test "matchmaking: saved state continues exactly where it stopped" {
+    let mm = mmt_service()?
+    mm.register_server_capacity(mmt_room(1, 2))?
+    mm.register_server_capacity(mmt_room(2, 2))?
+    let a = mm.enqueue(mmt_ticket("singles-ranked", ["ann"], [20, 90]))?
+    let _ = mm.enqueue(mmt_ticket("singles-ranked", ["bob"], [20, 90]))?
+    assert mm.poll_match(a, 1)?.is_some()
+    let gone = mm.enqueue(mmt_ticket("singles-ranked", ["cat"], [20, 90]))?
+    mm.cancel(gone)?
+    let d = mm.enqueue(mmt_ticket("singles-ranked", ["dan"], [20, 90]))?
+
+    let text = mm.encode_json()
+    let back = MatchmakingQueueService.parse_json(text, DefaultRouteSelectionRule {})?
+    assert back.encode_json() == text && back.match_for_ticket(a) == mm.match_for_ticket(a)
+    assert mmt_is_missing(try back.poll_match(gone, 2))
+    let e = back.enqueue(mmt_ticket("singles-ranked", ["eve"], [20, 90]))?
+    assert e == d + 1
+    // Room 1 is still held for the first match.
+    let .Some(room) = back.poll_match(d, 2)? else { fail MmtFailed { why: "no match" } }
+    assert room.room_id == 2
+}
+
+test "matchmaking: damaged state is refused" {
+    let mm = mmt_service()?
+    mm.register_server_capacity(mmt_room(1, 2))?
+    let _ = mm.enqueue(mmt_ticket("singles-ranked", ["ann"], [20]))?
+    let text = mm.encode_json()
+    let damaged: Vec<str> = [
+        text[0..text.len() - 1].clone()
+        text.replace("\"schema_version\":1", "\"schema_version\":2")
+        text.replace("\"next_ticket_id\":2", "\"next_ticket_id\":1")
+        text.replace("\"held_seats\":0", "\"held_seats\":3")
+        text.replace("\"team_size\":1", "\"team_size\":2")
+        text.replace("\"phase\":\"Searching\"", "\"phase\":{\"Matched\":{\"match_id\":4}}")
+    ]
+    for bad in damaged {
+        assert bad != text
+        assert mmt_is_invalid(try MatchmakingQueueService.parse_json(bad, DefaultRouteSelectionRule {}))
+    }
+}
+
+// One exchange: the client sends, the daemon answers, the client reads. Blocks only on
+// socket readiness.
+priv fn mmt_exchange(mut server: MatchmakingUdpServer<DefaultRouteSelectionRule>, mut client: UdpMatchmakingClient,
+    now_tick: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { myaku_net.ProviderError } {
+    client.pump(now_tick)?
+    for _ in 0..MMT_ROUNDS {
+        if client.pending_requests() == 0 { return }
+        let _ = server.wait_readable(MMT_WAIT_NS)?
+        let _ = server.serve_ready(now_tick)?
+        let _ = client.wait_readable(MMT_WAIT_NS)?
+        client.pump(now_tick)?
+    }
+    fail .Unavailable { provider: "test", detail: "the daemon never answered" }
+}
+
+priv fn mmt_ask(mut server: MatchmakingUdpServer<DefaultRouteSelectionRule>, mut client: UdpMatchmakingClient,
+    request: MatchmakingRequest, now_tick: u64) -> MatchmakingReply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { myaku_net.ProviderError } {
+    let id = client.submit(request, now_tick)?
+    mmt_exchange(mut server, mut client, now_tick)?
+    let .Some(reply) = client.take_reply(id) else { fail .NotFound { detail: "no reply" } }
+    assert client.take_reply(id).is_none()
+    reply
+}
+
+priv fn mmt_raw(client: UdpMatchmakingClient, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let _ = std.sys.Net.send_to(client.socket, client.server, std.bytes.of_str(text))?
+}
+
+// Queues only come from requests or the state file.
+priv fn mmt_daemon(options: MatchmakingUdpOptions) -> MatchmakingUdpServer<DefaultRouteSelectionRule>
+    needs { std.sys.Net, std.sys.Fs } fails { myaku_net.ProviderError } {
+    MatchmakingUdpServer.open(MatchmakingQueueConfig { client_build: MMT_BUILD, queues: [] }
+        DefaultRouteSelectionRule {}, options)?
+}
+
+priv fn mmt_before_restart(options: MatchmakingUdpOptions, mut operator: UdpMatchmakingClient,
+    mut ann: UdpMatchmakingClient, mut bob: UdpMatchmakingClient) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { myaku_net.ProviderError, std.sys.IoError } {
+    let server = mmt_daemon(options)?
+    defer server.close()
+    assert mmt_ask(mut server, mut operator, .Health, 1)? == .Health {
+        service: "self-hosted-matchmaking", schema_version: 1, tick: 1, persistent: true
+    }
+    assert mmt_ask(mut server, mut operator, .RegisterQueue(mmt_queue("singles-ranked", 1, .Casual)), 1)? == .Done
+    assert mmt_ask(mut server, mut bob, .RegisterServer(mmt_room(1, 2)), 1)? is .Failed(.Unauthorized { .. })
+    assert mmt_ask(mut server, mut operator, .RegisterServer(mmt_room(1, 2)), 1)? == .Done
+    assert mmt_ask(mut server, mut operator, .RegisterServer(mmt_room(2, 2)), 1)? == .Done
+    assert mmt_ask(mut server, mut operator, .UnregisterServer(2), 1)? == .Done
+    assert mmt_is_invalid(try ann.submit(.Cancel(1), 1))
+
+    // The network repeats Ann's request. It still makes one ticket.
+    let a = ann.enqueue(mmt_ticket("singles-ranked", ["ann"], [20]))?
+    ann.pump(2)?
+    mmt_raw(ann, ann.pending[0].text)?
+    mmt_exchange(mut server, mut ann, 2)?
+    assert ann.poll_match(a, 2)? == .None
+    // Nobody else can cancel it, and garbage is ignored.
+    mmt_raw(bob, "{\"schema_version\":1,\"request_id\":900,\"owner_key\":\"bob\",\"request\":{\"op\":\"cancel\",\"ticket_id\":1}}")?
+    mmt_raw(bob, "not json")?
+
+    let b = bob.enqueue(mmt_ticket("singles-ranked", ["bob"], []))?
+    mmt_exchange(mut server, mut bob, 3)?
+    bob.cancel(b)?
+    assert mmt_is_missing(try bob.poll_match(b, 3))
+    mmt_exchange(mut server, mut bob, 9)?
+    assert mmt_is_missing(try bob.cancel(b)) && bob.tickets.is_empty()
+    let .Status(status) = mmt_ask(mut server, mut operator, .Status, 10)? else { fail .NotFound { detail: "no status" } }
+    assert status == MatchmakingStatus { queues: 1, servers: 1, open_servers: 1, searching_tickets: 1, active_matches: 0 }
+    assert server.dropped_malformed() == 1 && server.failed_saves() == 0
+    a
+}
+
+priv fn mmt_after_restart(options: MatchmakingUdpOptions, mut operator: UdpMatchmakingClient,
+    mut ann: UdpMatchmakingClient, mut bob: UdpMatchmakingClient, a: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { myaku_net.ProviderError, MatchmadeJoinError } {
+    let server = mmt_daemon(options)?
+    defer server.close()
+    // The last save was at tick 9, and this process has run for 400.
+    let .Health { tick, .. } = mmt_ask(mut server, mut operator, .Health, 400)? else { fail .NotFound { detail: "no health" } }
+    assert tick == 409
+    let b = bob.enqueue(mmt_ticket("singles-ranked", ["bob"], [30]))?
+    for now_tick in [400u64, 410, 420] {
+        mmt_exchange(mut server, mut bob, now_tick)?
+        mmt_exchange(mut server, mut ann, now_tick)?
+    }
+    let playlist = mmt_playlist("singles-ranked", 2, .Casual)
+    let .Some(joined) = run_matchmade_join(mut ann, a, ["ann"], MMT_BUILD, playlist, [mmt_probe("ann", 1, 20)], 420)?
+        else { fail .NotFound { detail: "ann has no match" } }
+    assert joined.room == mmt_room(1, 2) && bob.poll_match(b, 420)? == .Some(joined.room.clone())
+    assert ann.match_for_ticket(a).is_some() && ann.match_for_ticket(a) == bob.match_for_ticket(b)
+    assert mmt_is_invalid(try ann.cancel(a))
+    assert mmt_ask(mut server, mut operator, .UpdateServer { room_id: 1, occupied_seats: 2 }, 421)? == .Done
+    let .Status(status) = mmt_ask(mut server, mut operator, .Status, 422)? else { fail .NotFound { detail: "no status" } }
+    assert status == MatchmakingStatus { queues: 1, servers: 1, open_servers: 0, searching_tickets: 0, active_matches: 0 }
+}
+
+test "matchmaking: a real UDP daemon matches, cancels and survives a restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-matchmaking")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state_path = std.path.join(dir.path(), "state.json")
+        // Find a free port, so clients can be opened before the daemon and outlive it.
+        let finder = mmt_daemon(MatchmakingUdpOptions {})?
+        let addr = finder.local_addr()
+        finder.close()
+        let options = MatchmakingUdpOptions {
+            bind_addr: addr, operator_token: "let-me-run-it", state_path: .Some(state_path.clone())
+        }
+        let operator = UdpMatchmakingClient.open(addr, "let-me-run-it")?
+        defer operator.close()
+        let ann = UdpMatchmakingClient.open(addr)?
+        defer ann.close()
+        let bob = UdpMatchmakingClient.open(addr)?
+        defer bob.close()
+        assert ann.contacted_endpoints().is_empty()
+
+        let a = mmt_before_restart(options, mut operator, mut ann, mut bob)?
+
+        // Nobody is listening. Ann's search reports it and keeps trying.
+        for now_tick in [20u64, 50, 80, 110, 140] { ann.pump(now_tick)? }
+        assert ann.poll_match(a, 140)? == .None
+        ann.pump(170)?
+        assert (try ann.poll_match(a, 170)) is .Err(.Unavailable { .. })
+        let lost = bob.submit(.Health, 20)?
+        for now_tick in [50u64, 80, 110, 140, 170] { bob.pump(now_tick)? }
+        assert bob.take_reply(lost) is .Some(.Failed(.Unavailable { .. }))
+
+        mmt_after_restart(options, mut operator, mut ann, mut bob, a)?
+
+        let saved = MatchmakingQueueService.parse_json(std.sys.Fs.read_text(state_path)?, DefaultRouteSelectionRule {})?
+        assert saved.match_for_ticket(1) == ann.match_for_ticket(a)
+        for endpoints in [ann.contacted_endpoints(), bob.contacted_endpoints(), operator.contacted_endpoints()] {
+            assert endpoints == [addr.text()]
+        }
+    }
+}
+
+priv fn mmt_enqueue_over_udp(mut server: MatchmakingUdpServer<DefaultRouteSelectionRule>, mut client: UdpMatchmakingClient,
+    folder: str) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { myaku_net.ProviderError, std.sys.IoError } {
+    let a = client.enqueue(mmt_ticket("singles-ranked", ["ann"], [20]))?
+    mmt_exchange(mut server, mut client, 1)?
+    assert (try client.poll_match(a, 1)) is .Err(.Unavailable { .. })
+    assert server.failed_saves() == 1 && server.service.status(1).searching_tickets == 0
+    std.sys.Fs.make_dir_all(folder)?
+    mmt_exchange(mut server, mut client, 10)?
+    assert client.poll_match(a, 10)? == .None && client.tickets[0].remote_id == .Some(1)
+    assert server.service.status(10).searching_tickets == 1
+}
+
+test "matchmaking: the daemon takes back a change it could not save" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("myaku-matchmaking")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.path.join(dir.path(), "state")
+        std.sys.Fs.make_dir_all(folder)?
+        let path = std.path.join(folder, "mm.json")
+        let server = MatchmakingUdpServer.open(mmt_config(), DefaultRouteSelectionRule {}
+            MatchmakingUdpOptions { state_path: .Some(path.clone()) })?
+        defer server.close()
+        let client = UdpMatchmakingClient.open(server.local_addr())?
+        defer client.close()
+        std.sys.Fs.remove_tree(folder)?
+        mmt_enqueue_over_udp(mut server, mut client, folder)?
+    }
+}
+
+test "matchmaking: the client reports refusals and keeps a match made while it refreshed probes" {
+    provide { std.sys.Host } {
+        let server = MatchmakingUdpServer.open(mmt_config(), DefaultRouteSelectionRule {}, MatchmakingUdpOptions {})?
+        defer server.close()
+        server.service.register_server_capacity(mmt_room(1, 2))?
+        let ann = UdpMatchmakingClient.open(server.local_addr())?
+        defer ann.close()
+        let bob = UdpMatchmakingClient.open(server.local_addr())?
+        defer bob.close()
+
+        let unknown = ann.enqueue(mmt_ticket("triples", ["ann"], [20]))?
+        mmt_exchange(mut server, mut ann, 1)?
+        assert mmt_is_missing(try ann.poll_match(unknown, 1))
+
+        let a = ann.enqueue(mmt_ticket("singles-ranked", ["ann"], []))?
+        mmt_exchange(mut server, mut ann, 2)?
+        ann.refresh_probes(a, [mmt_probe("ann", 1, 20)])?
+        mmt_exchange(mut server, mut ann, 10)?
+        ann.refresh_probes(a, [mmt_probe("ann", 1, 25)])?
+        // Bob's poll makes the match before Ann's second refresh arrives.
+        let b = bob.enqueue(mmt_ticket("singles-ranked", ["bob"], [20]))?
+        mmt_exchange(mut server, mut bob, 11)?
+        mmt_exchange(mut server, mut bob, 20)?
+        assert bob.poll_match(b, 20)?.is_some()
+        mmt_exchange(mut server, mut ann, 21)?
+        assert ann.poll_match(a, 21)? == .None
+        mmt_exchange(mut server, mut ann, 30)?
+        assert ann.poll_match(a, 30)? == .Some(mmt_room(1, 2))
+    }
+}
