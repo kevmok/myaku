@@ -103,6 +103,9 @@ pub struct PbrSceneDesc {
     pub reduce_flash: bool = false
     pub wind: WindParams3D = WindParams3D {}
     pub weather: WeatherParams3D = WeatherParams3D {}
+    pub atmosphere: AtmosphereParams3D = AtmosphereParams3D {}
+    pub wet_reflections: WetReflectionParams3D = WetReflectionParams3D {}
+    pub motion_blur: MotionBlurParams3D = MotionBlurParams3D {}
     /// Drawn over the opaque scene and the sky, and under everything translucent.
     pub water: WaterParams3D = WaterParams3D {}
     /// Linear light behind the scene when `settings.sky` is off. `.None` keeps the default dark grey.
@@ -136,6 +139,9 @@ priv struct PbrPrograms {
     wind_depth: SidedPipelines
     wind_cutout: SidedPipelines
     terrain: DepthPipelines
+    atmosphere_light: PipelineHandle
+    wet_ssr: PipelineHandle
+    motion_blur: PipelineHandle
     water: PipelineHandle
     water_depth: DepthPipelines
     sky_image: PipelineHandle
@@ -151,6 +157,7 @@ priv struct PbrPrograms {
 
 priv fn PbrPrograms.release(p: PbrPrograms, dev: DeviceHandle) needs { Gpu } {
     release_contact_programs(p.contact, dev)
+    for pipe in [p.atmosphere_light, p.wet_ssr, p.motion_blur] { Gpu.release_pipeline(dev, pipe) }
     for v in [p.depth, p.cutout, p.opaque, p.alpha] { release_variants(v, dev) }
     for pair in [p.instances, p.instance_depth, p.instance_cutout, p.wind, p.wind_depth, p.wind_cutout] { release_sides(pair, dev) }
     for pair in [p.hull, p.hull_dqs, p.terrain, p.water_depth] { release_depth_pipelines(pair, dev) }
@@ -211,6 +218,11 @@ pub struct PbrRenderer3D {
     priv particles_soft: SoftParticleRenderer
     priv particles_analytic: AnalyticParticleRenderer
     priv vfx: VfxRenderer
+    priv prev_camera_vp: Option<math.Mat4> = .None
+    priv prev_cut_id: u64 = 0
+    priv motion_resized: bool = false
+    priv motion_blur_target: Option<VfxRefractionTarget> = .None
+    priv water_ssr_half: Option<VfxRefractionTarget> = .None
     priv shadow_sun: TextureHandle
     priv shadow_spot: TextureHandle
     priv sky_view: TextureHandle
@@ -252,7 +264,11 @@ pub fn PbrRenderer3D.spot_depth(r: PbrRenderer3D) -> (TextureHandle, u32) { (r.s
 pub fn PbrRenderer3D.main_depth(r: PbrRenderer3D) -> TextureHandle { r.targets.main_depth }
 pub fn PbrRenderer3D.overlay_nearest(r: PbrRenderer3D) -> SamplerHandle { r.overlay.nearest }
 pub fn PbrRenderer3D.post_size(r: PbrRenderer3D) -> (u32, u32) { r.post.hdr_size() }
-pub fn PbrRenderer3D.hdr_texture(r: PbrRenderer3D) -> TextureHandle { r.post.hdr_texture() }
+/// Linear scene source before creator post and bloom, including motion when recorded.
+pub fn PbrRenderer3D.hdr_texture(r: PbrRenderer3D) -> TextureHandle {
+    if r.motion_blur_target is .Some(t) && r.last_frame.pass(.MotionBlur).is_some() { return t.texture }
+    r.post.hdr_texture()
+}
 pub fn PbrRenderer3D.wind(r: PbrRenderer3D) -> WindParams3D { r.wind }
 pub fn PbrRenderer3D.note_presented(mut r: PbrRenderer3D) { r.presented_frames += 1 }
 pub fn PbrRenderer3D.record_pass_count(mut r: PbrRenderer3D, kind: PassKind, calls: u32, vertices: u32, instances: u32) {
@@ -391,6 +407,12 @@ priv fn pbr_programs(dev: DeviceHandle, mut tracker: PsoCacheTracker, base: Cook
     errdefer release_sides(wind_cutout, dev)
     let terrain = terrain_pipeline(dev, mut tracker, palette)?
     errdefer release_depth_pipelines(terrain, dev)
+    let atmosphere_light = post_program(dev, mut tracker, palette, vs, ATMOSPHERE_LIGHT_FS, .Rgba16Float, .Additive)?
+    errdefer Gpu.release_pipeline(dev, atmosphere_light)
+    let wet_ssr = post_program(dev, mut tracker, palette, vs, WET_SSR_FS, .Rgba16Float, .AlphaStraight)?
+    errdefer Gpu.release_pipeline(dev, wet_ssr)
+    let motion_blur = post_program(dev, mut tracker, palette, vs, MOTION_BLUR_FS, .Rgba16Float, .None)?
+    errdefer Gpu.release_pipeline(dev, motion_blur)
     let water = water_pipeline(dev, mut tracker, palette)?
     errdefer Gpu.release_pipeline(dev, water)
     let water_depth = water_depth_pipeline(dev, mut tracker, palette, depth_fs)?
@@ -415,6 +437,7 @@ priv fn pbr_programs(dev: DeviceHandle, mut tracker: PsoCacheTracker, base: Cook
     PbrPrograms {
         depth, cutout, opaque, alpha, sky, ssao, blur, contact, instances, instance_depth, sky_view, morph, hull, hull_dqs
         instance_cutout, wind, wind_depth, wind_cutout, terrain, water, water_depth, sky_image
+        atmosphere_light, wet_ssr, motion_blur
     }
 }
 
@@ -550,6 +573,8 @@ pub fn PbrRenderer3D.destroy(r: PbrRenderer3D) needs { Gpu } {
     r.particles_soft.destroy()
     r.particles_analytic.destroy()
     destroy_vfx_renderer(r.vfx)
+    if r.motion_blur_target is .Some(t) { Gpu.release_texture(r.dev, t.texture) }
+    if r.water_ssr_half is .Some(t) { Gpu.release_texture(r.dev, t.texture) }
     release_creator_post(r.creator_post, r.dev)
     if r.creator_materials is .Some(cache) { cache.destroy() }
     r.post.destroy()
@@ -616,6 +641,11 @@ priv fn resize_world(mut r: PbrRenderer3D, width: u32, height: u32) needs { Gpu 
     let targets = pbr_targets(r.dev, r.format, width, height)?
     errdefer targets.release(r.dev)
     r.post.resize(width, height)?
+    if r.motion_blur_target is .Some(t) { Gpu.release_texture(r.dev, t.texture) }
+    r.motion_blur_target = .None
+    r.prev_camera_vp = .None
+    r.prev_cut_id = 0
+    r.motion_resized = true
     r.targets.release(r.dev)
     r.targets = targets
 }
@@ -888,6 +918,10 @@ priv fn pbr_depth_pass(mut r: PbrRenderer3D, cmd: CmdHandle, target: TextureHand
     Gpu.end_render_pass(pass)
 }
 
+priv fn allow_projected_lighting(s: core.RenderSettings) -> bool { s.projected_lighting }
+priv fn allow_wet_reflections(s: core.RenderSettings) -> bool { s.wet_reflections }
+priv fn allow_motion_blur(s: core.RenderSettings) -> bool { s.motion_blur }
+
 priv fn use_ao(s: core.RenderSettings) -> bool { s.ao && s.ao_strength > 0.0 }
 
 priv fn pbr_flags(s: core.RenderSettings) -> u32 {
@@ -1014,6 +1048,10 @@ priv fn scene_lighting(r: PbrRenderer3D, desc: PbrSceneDesc, style: StylePreset,
     }
     apply_weather_lighting(mut u, desc.weather, desc.wind)
     apply_art_direction(mut u, desc.art)
+    if desc.atmosphere.disable_ground_fog {
+        u.fog_color_density[3] = 0.0
+        u.art_haze_amount[3] = 0.0
+    }
     (move u, spot)
 }
 
@@ -1194,8 +1232,7 @@ priv fn sky_pass(r: PbrRenderer3D, cmd: CmdHandle) -> RenderPassHandle needs { G
 priv fn record_sky(mut r: PbrRenderer3D, cmd: CmdHandle, desc: PbrSceneDesc, cam: Camera3D) needs { Gpu } fails { GpuError } {
     // Only the orientation matters at infinity. Leave translation out of the
     // inverse so large world coordinates cannot perturb the sky direction.
-    let orientation = math.Mat4.look_to_rh(math.Vec3.ZERO, cam.forward(), cam.up())
-    let .Some(inv) = cam.proj_matrix().mul(orientation).try_inverse() else { fail .BufferCreationFailed }
+    let inv = orientation_inverse(cam)?
     if r.sky_image is .Some(image) {
         let u = SkyHdrFragUniform {
             inv_view_proj: columns(inv)
@@ -1301,6 +1338,7 @@ pub fn PbrRenderer3D.record_pbr_with_post(mut r: PbrRenderer3D, cmd: CmdHandle, 
     }
     let bypass = cp.enabled && cp.bypass_builtin_style
     let outlined = !bypass && style_lines(desc)
+    let cinematic_outlined = outlined || (!bypass && desc.sota.outlines)
     let effective_style: StylePreset = if bypass { .PbrDefault } else { desc.style }
     let base_settings = if bypass {
         core.RenderSettings { bloom: false, film: false, exposure: 1.0, bloom_intensity: 0.0, ..desc.settings }
@@ -1363,12 +1401,33 @@ pub fn PbrRenderer3D.record_pbr_with_post(mut r: PbrRenderer3D, cmd: CmdHandle, 
         let _ = record_vfx_mode(mut r, cmd, desc, cam, outlined, 1, .None, mut layer)?
     }
     if s.sky { record_sky(mut r, cmd, desc, cam)? }
+    let plan = cinematic_plan(desc, cam, cinematic_outlined, allow_projected_lighting(s), allow_wet_reflections(s), allow_motion_blur(s))
+    let inv = if plan.pre_water || plan.scatter || plan.wet || plan.blur {
+        let .Some(matrix) = r.camera_vp.try_inverse() else { fail .BufferCreationFailed }
+        matrix
+    } else { math.Mat4.IDENTITY }
+    let light: Option<AtmosphereLightUniform> = if plan.pre_water || plan.scatter {
+        .Some(atmosphere_uniform(desc.atmosphere, cam, inv)?)
+    } else { .None }
+    if plan.pre_water && light is .Some(u) {
+        record_atmosphere_light(mut r, cmd, u, 1, plan.mask, scene, extra)?
+    }
+    let snapshot: Option<OpaqueSnapshot> = if plan.wet {
+        .Some(record_wet_ssr(mut r, cmd, desc.wet_reflections, scene, inv, cam.near_plane)?)
+    } else { .None }
     // Only pay for water depth when something can consume it after the water color pass.
     let depth_needed = !r.translucent.is_empty() || sparks > 0 || motes > 0 || analytic > 0
         || !desc.analytic_particle_batches.is_empty() || !desc.soft_particles.instances.is_empty()
         || !desc.soft_particle_batches.is_empty() || !desc.vfx_batches.is_empty()
-        || (!bypass && desc.sota.outlines) || outlined
-    record_water(mut r, cmd, desc, cam, scene, extra, depth_needed)?
+        || cinematic_outlined || plan.scatter || plan.blur
+    record_water(mut r, cmd, desc, cam, scene, extra, depth_needed, outlined, desc.settings.water_reflections, snapshot)?
+    if plan.scatter && light is .Some(u) {
+        record_atmosphere_light(mut r, cmd, u, 2, plan.mask, scene, extra)?
+    }
+    if plan.pre_water || plan.scatter {
+        let draws = if plan.pre_water && plan.scatter { 2u32 } else { 1u32 }
+        r.last_frame.record_pass(.AtmosphereLight, draws, 3 * draws, 0)
+    }
     let transparent = Gpu.begin_render_pass(cmd, pbr_target(hdr, .Load), .Some(depth_target(r.camera_depth, depth, .Load, .Store)))?
     if !bypass && (desc.sota.outlines || (effective_style == .AnimeCel && desc.style_options.contours)) {
         outline_characters(mut r, cmd, transparent)
@@ -1388,6 +1447,9 @@ pub fn PbrRenderer3D.record_pbr_with_post(mut r: PbrRenderer3D, cmd: CmdHandle, 
     for batch in desc.soft_particle_batches { record_soft_particles(mut r, cmd, cam, batch)? }
     let effects = record_vfx(mut r, cmd, desc, cam, outlined)?
 
+    let post_src = if plan.blur {
+        record_motion_blur(mut r, cmd, desc.motion_blur, inv, cam.near_plane)?
+    } else { hdr }
     let styled = effective_style != .PbrDefault
     let filtered = !bypass && !pixel_style(effective_style) && (desc.sota.morphological_aa || desc.sota.outlines)
     let blit = frame.border > 0 || r.width != frame.width || r.height != frame.height
@@ -1398,7 +1460,7 @@ pub fn PbrRenderer3D.record_pbr_with_post(mut r: PbrRenderer3D, cmd: CmdHandle, 
         // Exact baseline path when creator post-processing is disabled (zero extra passes).
         let resolved = if styled { r.targets.ldr } else { dst }
         let ldr = if filtered { r.targets.tmp } else { resolved }
-        finish_post(r.post, cmd, ldr, s, encode_srgb_flag(r.format), mut r.last_frame, tone_mode, display_mat)?
+        finish_post_from(r.post, cmd, post_src, ldr, s, encode_srgb_flag(r.format), mut r.last_frame, tone_mode, display_mat)?
         if filtered {
             morph_pass(mut r, cmd, resolved, ldr, desc)?
             r.last_frame.record_pass(.MorphologicalAA, 1, 3, 0)
@@ -1409,7 +1471,7 @@ pub fn PbrRenderer3D.record_pbr_with_post(mut r: PbrRenderer3D, cmd: CmdHandle, 
         if styled { resolve_style(mut r, cmd, scene_target, desc, frame, effects)? }
     } else if cp.color_space == .LinearHdrRgba16f {
         let hdr_dst = creator_hdr_target(mut r, frame.width, frame.height)?
-        run_creator_post_pass(mut r, cmd, cp, hdr, hdr_dst, .Rgba16Float, frame.width, frame.height)?
+        run_creator_post_pass(mut r, cmd, cp, post_src, hdr_dst, .Rgba16Float, frame.width, frame.height)?
         let resolved = if styled { r.targets.ldr } else { scene_target }
         let ldr = if filtered {
             if resolved.raw == r.targets.tmp.raw { r.targets.ldr } else { r.targets.tmp }
@@ -1425,7 +1487,7 @@ pub fn PbrRenderer3D.record_pbr_with_post(mut r: PbrRenderer3D, cmd: CmdHandle, 
         let sdr_src = creator_sdr_target(mut r, frame.width, frame.height)?
         let resolved = if styled { r.targets.ldr } else { sdr_src }
         let ldr = if filtered { r.targets.tmp } else { resolved }
-        finish_post(r.post, cmd, ldr, s, encode_srgb_flag(r.format), mut r.last_frame, tone_mode, display_mat)?
+        finish_post_from(r.post, cmd, post_src, ldr, s, encode_srgb_flag(r.format), mut r.last_frame, tone_mode, display_mat)?
         if filtered {
             morph_pass(mut r, cmd, resolved, ldr, desc)?
             r.last_frame.record_pass(.MorphologicalAA, 1, 3, 0)
@@ -1444,6 +1506,9 @@ pub fn PbrRenderer3D.record_pbr_with_post(mut r: PbrRenderer3D, cmd: CmdHandle, 
     r.last_frame.record_pass(.Text, text.draws, text.vertices, 0)
     record_overlay_binds(mut r.pso_tracker, !r.overlay.compiled.runs.is_empty(), r.overlay.batch_pipe, r.overlay.text_pipe, overlay_plan)
     r.last_frame.pso_stats = r.pso_tracker.stats()
+    r.prev_camera_vp = if plan.blur { .Some(r.camera_vp) } else { .None }
+    r.prev_cut_id = desc.motion_blur.cut_id
+    r.motion_resized = false
 }
 
 pub fn PbrRenderer3D.render_frame(mut r: PbrRenderer3D, win: WindowHandle, desc: PbrSceneDesc,

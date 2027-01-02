@@ -159,7 +159,7 @@ try {
     $outputs = foreach ($bundle in 'manifest','studio') {
         $rows = (Get-Content -LiteralPath "$root\shaders\cooked\$bundle.json" -Raw | ConvertFrom-Json).shaders
         $studio = $bundle -eq 'studio'
-        $count = if ($studio) { 4 } else { 94 }
+        $count = if ($studio) { 4 } else { 97 }
         if ($rows.Count -ne $count) { throw "Wrong $bundle inventory" }
         foreach ($row in $rows) {
             $vs = $row.stage -ceq 'vertex'
@@ -201,7 +201,7 @@ try {
     foreach ($file in $outputs) {
         Move-Item -LiteralPath "$stageDir\$file" -Destination "$OutDir\$file" -Force
     }
-    "[Structural] DXC 98/98, dxv 98/98, SDL D3D12 reflection 98/98, storage 25/25 in space0. $OutDir"
+    "[Structural] DXC 101/101, dxv 101/101, SDL D3D12 reflection 101/101, storage 25/25 in space0. $OutDir"
 } finally {
     Remove-Item -LiteralPath $stageDir -Recurse -Force
 }

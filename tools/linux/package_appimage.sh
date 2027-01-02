@@ -222,7 +222,7 @@ DESKTOP
 cp assets/logo.png "$app/myaku.png"
 ln -s myaku.png "$app/.DirIcon"
 
-# Give the generic player a compiler-free sandbox using the same 81 stages
+# Give the generic player a compiler-free sandbox using the same 84 stages
 # as package_dev_tarball. The canonical index in the view is already Vulkan.
 sed 's/\.metal$/.spv/' tests/isolation/generic.assets.allow > "$work/assets"
 mapfile -t assets < "$work/assets"

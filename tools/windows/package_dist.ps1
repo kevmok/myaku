@@ -31,7 +31,7 @@ function Set-GuiSubsystem($File) {
 
 function Write-ShippingPack($BinDir, $SdkDir, $WorkDir) {
     # Use the reviewed shipping inventory as the packer's entire working tree.
-    # Its flat index selects 81 DXIL stages from the verified 94-row main cook.
+    # Its flat index selects 84 DXIL stages from the verified 97-row main cook.
     foreach ($entry in Get-Content -LiteralPath "$root/tests/isolation/generic.assets.allow") {
         $relative = $entry -creplace '\.metal$', '.dxil'
         $source = if ($relative.StartsWith('shaders/')) { $SdkDir } else { $root }

@@ -37,7 +37,7 @@ try {
         Copy-Item -LiteralPath "$out\$file" -Destination $dest
     }
     $blobs = @(Get-ChildItem -LiteralPath $out -File -Filter '*.dxil')
-    if ($blobs.Count -ne 98) { throw "Expected 98 blobs in $out" }
+    if ($blobs.Count -ne 101) { throw "Expected 101 blobs in $out" }
     foreach ($file in $blobs) { Copy-Item -LiteralPath $file.FullName -Destination $dest }
     Push-Location -LiteralPath $scratch
     try {
