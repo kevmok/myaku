@@ -38,17 +38,8 @@ cbuffer WaterFragUniform : register(b0, space3) {
 
 #include "pbr_scene.hlsli"
 
-bool water_ssr_hit(float2 q, float inv_w, float water_eye_z) {
-    float raw_z = scene_depth.SampleLevel(scene_depth_samp, q, 0).r;
-    if (camera_empty(raw_z, false)) return false;
-    float scene_eye = camera_distance(raw_z, depth_wave.xyz);
-    float ray_eye = 1.0 / max(inv_w, 1e-6);
-    return ray_eye >= scene_eye && ray_eye - scene_eye <= ssr_params.z * (1.0 + 0.05 * ray_eye)
-        && scene_eye > water_eye_z - 0.12;
-}
-
-float3 water_ssr(float3 world_pos, float3 view, float3 n, float water_eye_z, float rough, float3 env) {
-    if (ssr_params.x <= 0.0 || depth_wave.z > 0.5) return env;
+float3 water_ssr(float2 pixel_xy, float3 world_pos, float3 view, float3 n, float water_eye_z, float rough, float3 env) {
+    if (ssr_params.x <= 0.0 || depth_wave.z > 0.5 || view.y <= 0.0) return env;
 
     float3 R = reflect(-view, n);
     R.y = max(R.y, 0.005);
@@ -66,33 +57,59 @@ float3 water_ssr(float3 world_pos, float3 view, float3 n, float water_eye_z, flo
     float2 uv0 = c0.xy * inv_w0 * float2(0.5, -0.5) + 0.5;
     float2 uv1 = c1.xy * inv_w1 * float2(0.5, -0.5) + 0.5;
     uint steps = clamp((uint)ssr_params.w, 4u, 32u);
-    float low = 0.0;
+    float jitter = coverage_ign(pixel_xy);
+    float prev_s = 0.0;
+    bool prev_in_front = true;
     for (uint i = 1u; i <= steps; ++i) {
-        float f = float(i) / float(steps);
+        float f = saturate((float(i) - 0.5 + 0.5 * jitter) / float(steps));
         float s = f * (0.45 + 0.55 * f);
         float2 q = lerp(uv0, uv1, s);
         if (q.x < 0.002 || q.x > 0.998 || q.y < 0.002 || q.y > 0.998) break;
-        if (!water_ssr_hit(q, lerp(inv_w0, inv_w1, s), water_eye_z)) {
-            low = s;
+        float raw_z = scene_depth.SampleLevel(scene_depth_samp, q, 0).r;
+        if (camera_empty(raw_z, false)) {
+            prev_s = s;
+            prev_in_front = true;
             continue;
         }
-        float high = s;
-        for (uint j = 0u; j < 5u; ++j) {
-            float mid = (low + high) * 0.5;
-            float2 probe = lerp(uv0, uv1, mid);
-            if (water_ssr_hit(probe, lerp(inv_w0, inv_w1, mid), water_eye_z)) high = mid;
-            else low = mid;
+        float scene_eye = camera_distance(raw_z, depth_wave.xyz);
+        float ray_eye = 1.0 / max(lerp(inv_w0, inv_w1, s), 1e-6);
+        bool behind = ray_eye >= scene_eye && scene_eye > water_eye_z - 0.12;
+        bool crossed = behind && prev_in_front;
+        float lo = prev_s;
+        prev_s = s;
+        prev_in_front = !behind;
+        if (!crossed) continue;
+
+        // A coarse step can overshoot thin geometry. Refine the crossing before
+        // applying thickness, then keep marching if this was a depth discontinuity.
+        float hi = s;
+        for (uint j = 0u; j < 6u; ++j) {
+            float mid = (lo + hi) * 0.5;
+            float mz = scene_depth.SampleLevel(scene_depth_samp, lerp(uv0, uv1, mid), 0).r;
+            float m_scene = camera_distance(mz, depth_wave.xyz);
+            float m_ray = 1.0 / max(lerp(inv_w0, inv_w1, mid), 1e-6);
+            if (!camera_empty(mz, false) && m_scene > water_eye_z - 0.12 && m_ray >= m_scene) hi = mid;
+            else lo = mid;
         }
-        q = lerp(uv0, uv1, high);
-        float edge_min = min(min(q.x, 1.0 - q.x), min(q.y, 1.0 - q.y));
+        float2 final_q = lerp(uv0, uv1, hi);
+        if (any(final_q < 0.002) || any(final_q > 0.998)) continue;
+        float fz = scene_depth.SampleLevel(scene_depth_samp, final_q, 0).r;
+        if (camera_empty(fz, false)) continue;
+        float f_scene = camera_distance(fz, depth_wave.xyz);
+        float f_ray = 1.0 / max(lerp(inv_w0, inv_w1, hi), 1e-6);
+        if (f_scene <= water_eye_z - 0.12 || f_ray < f_scene - 0.08
+            || f_ray - f_scene > ssr_params.z * (1.0 + 0.06 * f_ray)) continue;
+
+        float2 border = min(final_q, 1.0 - final_q);
+        float edge_min = min(border.x, border.y);
         float edge_fade = smoothstep(0.002, max(0.003, ssr_tint_edge.w), edge_min);
-        float dist_fade = 1.0 - smoothstep(0.75, 1.0, high);
+        float dist_fade = 1.0 - smoothstep(0.75, 1.0, hi);
         float back_fade = saturate(1.0 - smoothstep(0.55, 0.92, dot(R, view)));
         float blur = ssr_rough_blur.x * max(rough - ssr_rough_blur.y, 0.0);
         float2 offset = inv_screen * (1.0 + ssr_rough_blur.w) * blur;
-        float2 q_lo = clamp(q - offset, 0.002, 0.998);
-        float2 q_hi = clamp(q + offset, 0.002, 0.998);
-        float3 color = 0.5 * scene_color.SampleLevel(scene_color_samp, q, 0).rgb
+        float2 q_lo = clamp(final_q - offset, 0.002, 0.998);
+        float2 q_hi = clamp(final_q + offset, 0.002, 0.998);
+        float3 color = 0.5 * scene_color.SampleLevel(scene_color_samp, final_q, 0).rgb
                      + 0.25 * scene_color.SampleLevel(scene_color_samp, q_hi, 0).rgb
                      + 0.25 * scene_color.SampleLevel(scene_color_samp, q_lo, 0).rgb;
         color = clamp(color, 0.0, ssr_rough_blur.z) * ssr_tint_edge.rgb;
@@ -101,7 +118,8 @@ float3 water_ssr(float3 world_pos, float3 view, float3 n, float water_eye_z, flo
     return env;
 }
 
-float4 fs_main(float4 sv_pos : SV_Position, float3 world_pos : TEXCOORD0, float3 wave_meta : TEXCOORD1) : SV_Target0 {
+float4 fs_main(float4 sv_pos : SV_Position, float3 world_pos : TEXCOORD0,
+               float2 wave_meta : TEXCOORD1, float2 base_xz : TEXCOORD2) : SV_Target0 {
     float scene_z = scene_depth.SampleLevel(scene_depth_samp, sv_pos.xy * inv_screen, 0).r;
     // Cleared depth means that nothing lies below, not that a floor lies at the far plane. Only the
     // exact value counts, because distant ground comes very close to it.
@@ -127,7 +145,7 @@ float4 fs_main(float4 sv_pos : SV_Position, float3 world_pos : TEXCOORD0, float3
     float2 turned = float2(uv.x * 0.8 - uv.y * 0.6, uv.x * 0.6 + uv.y * 0.8) * 0.61;
     float3 r2 = ripple_tex.Sample(ripple_samp, turned + cross_scroll).xyz * 2.0 - 1.0;
     float2 r2_xy = float2(r2.x * 0.8 - r2.y * 0.6, -(r2.x * 0.6 + r2.y * 0.8));
-    WaveOut gw = eval_gerstner(world_pos.xz, depth_wave.w, ripple.z);
+    WaveOut gw = eval_gerstner(base_xz, depth_wave.w, ripple.z);
     float2 wave_slope = float2(gw.normal.x, gw.normal.z) / max(gw.normal.y, 0.25);
     float2 slope = float2(r1.x, -r1.y) + r2_xy + wave_slope;
     float3 dx = ddx(world_pos), dy = ddy(world_pos);
@@ -135,7 +153,7 @@ float4 fs_main(float4 sv_pos : SV_Position, float3 world_pos : TEXCOORD0, float3
     if (pulse_meta.x > 0u) {
         PulseOut p = eval_water_pulses(world_pos.xz, ripple.z, pulse_meta, pulse_pos_amp, pulse_phase_decay);
         slope -= p.grad;
-        pulse_crest = max(p.crest, wave_meta.z);
+        pulse_crest = p.crest;
     }
     slope += eval_breeze_wavelets(world_pos.xz, ripple.z, max(length(dx.xz), length(dy.xz)), wavelet_params);
     if (weather.y > 0.0) slope += rain_slope(world_pos.xz, max(length(dx), length(dy)));
@@ -181,7 +199,7 @@ float4 fs_main(float4 sv_pos : SV_Position, float3 world_pos : TEXCOORD0, float3
         lit += hemisphere(up);
     }
 
-    env = water_ssr(world_pos, view, n, water_eye_z, rough, env);
+    env = water_ssr(sv_pos.xy, world_pos, view, n, water_eye_z, rough, env);
 
     // Per-channel RGB Beer-Lambert spectral absorption (red attenuates ~5x faster than blue).
     float3 sigma_rgb = float3(2.4, 0.85, 0.45) / max(shallow_clarity.w, 0.05);

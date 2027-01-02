@@ -63,7 +63,7 @@ WaveOut eval_gerstner(float2 xz, float amplitude, float time) {
     return o;
 }
 
-// Concentrate cells near the camera without moving either boundary.
+// Concentrate cells around the bounded look-ray focus without moving either boundary.
 float water_warp_1d(float t, float focus, float strength) {
     float k = clamp(strength, 0.0, 0.85);
     if (k <= 1e-5) return t;
@@ -93,6 +93,7 @@ float2 eval_single_pulse_h(float d, float time_s, float amp, float wavelength,
     speed = clamp(speed, 0.1, 20.0);
     max_radius = clamp(max_radius, 0.25, 100.0);
     if (amp <= 1e-6 || d >= max_radius) return float2(0.0, 0.0);
+    float amp_scale = saturate(amp / 0.04);
     if (!continuous) {
         float front = age_or_phase - d / speed;
         if (front <= 0.0 || front >= 2.45) return float2(0.0, 0.0);
@@ -105,16 +106,22 @@ float2 eval_single_pulse_h(float d, float time_s, float amp, float wavelength,
         float h = amp * env * wave / (1.0 + 0.08 * d);
         float sc = saturate(sin(phi + 0.12));
         float sc2 = sc * sc;
-        return float2(h, sc2 * sc2 * sc2 * env);
+        return float2(h, sc2 * sc2 * sc2 * env * amp_scale);
     }
     float k = 6.2831853 / wavelength;
     float omega = k * speed;
     float att = (1.0 - smoothstep(max_radius * 0.08, max_radius, d)) / (1.0 + 0.15 * d);
-    float phi = k * d - omega * (time_s + age_or_phase);
+    float period = max(wavelength / speed, 1e-4);
+    // Beyond 2^24 cycles a float has no fractional phase. Drop such clocks
+    // separately so even their sum and the subsequent division stay finite.
+    float limit = 16777216.0 * period;
+    float t = (abs(time_s) < limit ? time_s : 0.0) + (abs(age_or_phase) < limit ? age_or_phase : 0.0);
+    float t_wrapped = t - floor(t / period) * period;
+    float phi = k * d - omega * t_wrapped;
     float h = amp * att * sin(phi);
     float sc = saturate(sin(phi + 0.12));
     float sc2 = sc * sc;
-    return float2(h, sc2 * sc2 * att);
+    return float2(h, sc2 * sc2 * att * amp_scale);
 }
 
 PulseOut eval_water_pulses(float2 xz, float time_s, uint4 pulse_meta,
