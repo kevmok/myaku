@@ -1,0 +1,775 @@
+namespace myaku_net
+
+@derive(Copy, Eq)
+pub enum ConsensusTearOp {
+    ProposeSeatInput { seat: core.SeatId, move_x_milli: i16, aim_x_mm: i16, aim_z_mm: i16, swing: bool }
+    CloseCoordinatorDeadline
+    AdvanceClient { seat: core.SeatId }
+    DeliverPacket { packet_id: PacketId }
+    DropPacket { packet_id: PacketId }
+    DuplicatePacket { packet_id: PacketId }
+    ReorderPacket { packet_id: PacketId, before_id: PacketId }
+    RequestRetransmission { seat: core.SeatId }
+    DisconnectSeat { seat: core.SeatId }
+    RejoinSeat { seat: core.SeatId }
+    AdvanceHostEpoch
+    CheckInvariants
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConsensusBugMode { None, DuplicatePointCueOnRollback, AcceptStaleHostEpoch, MutateClosedDecision }
+
+// SeatId is owned by core and has no Show implementation in Blood 0.0.30.
+impl std.Show for ConsensusTearOp {
+    fn show(op: ConsensusTearOp, mut s: str) {
+        match op {
+            .ProposeSeatInput { seat, move_x_milli, aim_x_mm, aim_z_mm, swing } =>
+                s.push("ProposeSeatInput(${seat.raw}, $move_x_milli, $aim_x_mm, $aim_z_mm, $swing)")
+            .CloseCoordinatorDeadline => s.push("CloseCoordinatorDeadline")
+            .AdvanceClient { seat } => s.push("AdvanceClient(${seat.raw})")
+            .DeliverPacket { packet_id } => s.push("DeliverPacket(${packet_id.raw})")
+            .DropPacket { packet_id } => s.push("DropPacket(${packet_id.raw})")
+            .DuplicatePacket { packet_id } => s.push("DuplicatePacket(${packet_id.raw})")
+            .ReorderPacket { packet_id, before_id } => s.push("ReorderPacket(${packet_id.raw}, ${before_id.raw})")
+            .RequestRetransmission { seat } => s.push("RequestRetransmission(${seat.raw})")
+            .DisconnectSeat { seat } => s.push("DisconnectSeat(${seat.raw})")
+            .RejoinSeat { seat } => s.push("RejoinSeat(${seat.raw})")
+            .AdvanceHostEpoch => s.push("AdvanceHostEpoch")
+            .CheckInvariants => s.push("CheckInvariants")
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConsensusTearViolation {
+    OfflineDivergence
+    WrongPointCue
+    DuplicatePointCue
+    ClosedDecisionChanged
+    StaleHostAccepted
+    ControllerConflict
+}
+
+@derive(Eq)
+pub struct ConsensusTearReport {
+    pub seed: u64
+    pub seat_count: u8
+    pub runs: u32 = 0
+    pub total_ops: u64 = 0
+    // Closed rows and points are counted once per match, after all seats settle.
+    pub confirmed_ticks: u64 = 0
+    pub rollbacks_observed: u64 = 0
+    pub recoveries_observed: u64 = 0
+    pub rejoins_observed: u64 = 0
+    pub confirmed_point_cues: u64 = 0
+    pub drops: u64 = 0
+    pub duplicates: u64 = 0
+    pub reorders: u64 = 0
+    pub host_changes: u64 = 0
+    pub stale_drops: u64 = 0
+    pub first_divergent_tick: Option<u64> = .None
+    pub violation: Option<ConsensusTearViolation> = .None
+    pub shrunk_ops: Vec<ConsensusTearOp> = []
+    pub reproducible: bool = false
+}
+
+// Short integer rallies keep scoring and rollback common in small traces.
+// Input row 119 produces contact 120, bounce 121 and a point at 123.
+@derive(Copy, Eq, Show)
+priv struct TearRally {
+    tick: u64 = 0
+    paddles: [i64; 4] = [0; 4]
+    aim: [QuantizedTableAim; 4] = [QuantizedTableAim {}; 4]
+    hitter: u8 = 0
+    returned: bool = false
+    spin: i32 = -1
+    velocity: i32 = -3
+    x: i64 = 0
+    scores: [u64; 4] = [0; 4]
+    points: u64 = 0
+    hash: u64 = FNV_OFFSET
+}
+
+@derive(Copy, Eq, Show)
+priv struct TearFrame {
+    world: TearRally
+    contact: bool = false
+    winner: Option<u8> = .None
+}
+
+priv fn TearRally.step(mut w: TearRally, row: [GameplayInputWire]) -> TearFrame fails { Error } {
+    for i in 0..row.len() {
+        let v = row[i]
+        if v.tick != w.tick || v.seat.raw.to_u64() != i { fail .InvalidSequence }
+        w.paddles[i] += v.move_x_milli.to_i64()
+        w.aim[i] = v.aim
+        // Sequence and connection epoch are transport metadata.
+        w.hash = input_payload_digest(w.hash, v)
+    }
+    w.tick += 1
+    w.x += w.velocity.to_i64()
+    let contact = false
+    let winner: Option<u8> = .None
+    if w.tick % 6 == 0 {
+        w.hitter = ((w.tick / 6) % row.len()).to_u8()
+        let v = row[w.hitter.to_u64()]
+        contact = v.swing_oneshot != 0 && v.aim.valid
+        w.returned = contact
+        w.velocity = if contact { 5 } else { -3 }
+        w.spin = if contact { 3 } else { -1 }
+    }
+    if w.tick % 6 == 1 {
+        w.velocity += w.spin
+        w.spin = -w.spin
+    }
+    if w.tick % 6 == 3 {
+        let player = if w.returned { w.hitter } else { ((w.hitter.to_u64() + 1) % row.len()).to_u8() }
+        w.scores[player.to_u64()] += 1
+        w.points += 1
+        winner = .Some(player)
+    }
+    TearFrame { world: w, contact, winner }
+}
+
+priv struct TearSeat {
+    client: ConsensusClient
+    ring: CheckpointRing<TearRally>
+    cues: ConsensusCueReconciler
+    world: TearRally = TearRally {}
+    tape: Vec<TearFrame> = []
+    announcements: Vec<(u64, u8)> = []
+    settled: u64 = 0
+    online: bool = true
+    epoch: ConnEpoch = ConnEpoch { raw: 1 }
+    last_restore: Option<u64> = .None
+}
+
+priv fn TearSeat.simulate(mut c: TearSeat, row: [GameplayInputWire]) fails { Error } {
+    let tick = c.world.tick
+    c.ring.save(tick, c.world, c.world.hash, c.client.safe_prune_before_tick())?
+    let frame = c.world.step(row)?
+    if tick == c.tape.len() { c.tape.push(frame) } else { c.tape[tick] = frame }
+    if frame.contact && tick >= c.client.safe_prune_before_tick() {
+        let id = core.EventOccurrenceId { tick: tick + 1, seq: 0 }
+        let _ = c.cues.record_predicted(id, tick + 1)
+    }
+}
+
+priv fn TearSeat.cancel_suffix(mut c: TearSeat, tick: u64) {
+    let handles: Vec<u64> = []
+    let _ = c.cues.cancel_predicted_from_tick(tick + 1, [], mut handles)
+}
+
+// Only the settled prefix is audible. In particular, receiving an identical
+// prediction can settle a point without scheduling a rollback or a new step.
+priv fn TearSeat.settle(mut c: TearSeat, duplicate: bool = false) {
+    while c.settled < c.client.safe_prune_before_tick() {
+        let frame = c.tape[c.settled]
+        let id = core.EventOccurrenceId { tick: c.settled + 1, seq: 0 }
+        if frame.contact { let _ = c.cues.confirm_contact(id) }
+        if frame.winner is .Some(player) {
+            if c.cues.confirm_point(c.client, id, frame.world.hash) {
+                c.announcements.push((id.tick, player))
+            }
+            // Plant an unstable occurrence ID on replay.
+            if duplicate && c.cues.confirm_point(c.client, core.EventOccurrenceId { seq: 1, ..id }, frame.world.hash) {
+                c.announcements.push((id.tick, player))
+            }
+        }
+        c.settled += 1
+    }
+}
+
+priv fn TearSeat.advance(mut c: TearSeat, bug: ConsensusBugMode) -> bool fails { Error } {
+    match c.client.plan_step() {
+        .Advance { tick, inputs, .. } => {
+            if tick != c.world.tick { fail .InvalidSequence }
+            c.simulate(inputs)?
+            c.settle()
+        }
+        .RollbackAndResim { restore_tick, per_tick_inputs, .. } => {
+            c.last_restore = .Some(restore_tick)
+            c.cancel_suffix(restore_tick)
+            c.world = c.ring.restore_cloned(restore_tick)?
+            for row in per_tick_inputs { c.simulate(row)? }
+            c.settle(bug == .DuplicatePointCueOnRollback)
+            return true
+        }
+        .Stalled { .. } | .HistoryExhausted { .. } => {}
+    }
+    false
+}
+
+// Rebuild the protocol cursor (including its held-input baseline) without
+// re-announcing the settled prefix. Resume simulation at the seat's last
+// settled checkpoint, even if the host's short retransmit ring has expired.
+priv fn TearSeat.catch_up(mut c: TearSeat, archive: [TickDecisionRecord]) fails { Error } {
+    c.cancel_suffix(c.settled)
+    if c.settled < c.world.tick { c.world = c.ring.restore_cloned(c.settled)? }
+    let config = c.client.config
+    c.client = ConsensusClient.new(config, c.client.local_seat)?
+    c.ring = CheckpointRing.new<TearRally>(config.max_rollback_ticks)?
+    for record in archive {
+        let _ = c.client.receive_decision(record)?
+        let .Advance { tick, inputs, is_confirmed: true, .. } = c.client.plan_step() else { fail .MissingBaseline }
+        if tick >= c.settled {
+            c.simulate(inputs)?
+            c.settle()
+        }
+    }
+    while c.tape.len() > c.settled { let _ = c.tape.try_remove(c.tape.len() - 1) }
+}
+
+pub struct ConsensusTearScheduler {
+    priv net: MemoryNet
+    priv coord: ConsensusCoordinator
+    priv seats: Vec<TearSeat>
+    priv recovery: SeatRecoveryController
+    priv bug: ConsensusBugMode
+    priv published: Vec<u64> = []
+    // Transport generation is distinct from the immutable epoch inside a
+    // historical decision retransmitted by a successor.
+    priv stale: Set<PacketId> = Set.new()
+    priv transcript: Vec<ConsensusTearOp> = []
+    priv report: ConsensusTearReport
+}
+
+priv fn tear_peer(seat: core.SeatId) -> PeerId { PeerId { raw: seat.raw.to_u32() + 1 } }
+
+pub fn ConsensusTearScheduler.open(seed: u64, seat_count: u8,
+    bug: ConsensusBugMode = .None) -> ConsensusTearScheduler fails { Error } {
+    let config = ConsensusConfig {
+        seat_count, max_history_ticks: 32, adaptive_lead: false
+        lead_bounds: LeadBounds { min_ticks: 1, max_ticks: 1 }
+    }
+    let coord = ConsensusCoordinator.new(config, true)?
+    let net = MemoryNet.new(seed, seat_count.to_u32() + 1, .Explicit, LinkFaultProfile {})?
+    let policy = SeatRecoveryPolicy {
+        on_unexpected_drop: .ContinueDefinedInputs, grace_ticks: MAX_LOBBY_WAIT_TICKS
+        reconnect_timing: .ImmediateAfterCatchUp
+    }
+    let recovery = SeatRecoveryController.new(policy, seat_count)?
+    let seats: Vec<TearSeat> = []
+    for raw in 0..seat_count {
+        let seat = core.SeatId { raw }
+        let peer = tear_peer(seat)
+        recovery.assign_seat(seat, peer, net.epoch(peer)?, peer.raw.to_u64(), raw % 2)?
+        seats.push(TearSeat {
+            client: ConsensusClient.new(config, seat)?
+            ring: CheckpointRing.new<TearRally>(config.max_rollback_ticks)?
+            cues: ConsensusCueReconciler.new(peer.raw)
+        })
+    }
+    ConsensusTearScheduler {
+        net, coord, seats, recovery, bug
+        report: ConsensusTearReport { seed, seat_count, runs: 1 }
+    }
+}
+
+pub fn ConsensusTearScheduler.pending_packets(s: ConsensusTearScheduler) -> [Datagram] { s.net.pending_packets() }
+pub fn ConsensusTearScheduler.trace(s: ConsensusTearScheduler) -> [ConsensusTearOp] { s.transcript.view_of() }
+pub fn ConsensusTearScheduler.report(s: ConsensusTearScheduler) -> ConsensusTearReport { s.report.clone() }
+
+priv fn ConsensusTearScheduler.index(s: ConsensusTearScheduler, seat: core.SeatId) -> u64 fails { Error } {
+    let i = seat.raw.to_u64()
+    if i >= s.seats.len() { fail .InvalidSeat }
+    if !s.seats[i].online { fail .Disconnected }
+    i
+}
+
+priv fn ConsensusTearScheduler.send(mut s: ConsensusTearScheduler, src: PeerId, dst: PeerId,
+    message: ConsensusWireMessage) fails { Error } {
+    let _ = s.net.send(src, dst, ConsensusWire.encode(message)?)?
+}
+
+priv fn ConsensusTearScheduler.close(mut s: ConsensusTearScheduler) fails { Error } {
+    let record = s.coord.close_tick()?
+    s.published.push(record.digest())
+    s.net.poll(s.coord.current_tick())?
+    for raw in 0..s.report.seat_count {
+        if s.seats[raw.to_u64()].online {
+            s.send(SERVER, tear_peer(core.SeatId { raw }), .DecisionBatch { decisions: [record.clone()] })?
+        }
+    }
+}
+
+priv fn ConsensusTearScheduler.disconnect(mut s: ConsensusTearScheduler, seat: core.SeatId) fails { Error } {
+    let i = s.index(seat)?
+    let peer = tear_peer(seat)
+    let tick = s.coord.current_tick()
+    s.coord.queue_membership_change(SeatMembershipChange {
+        tick, seat, kind: .Disconnected { peer, grace_until_tick: tick + MAX_LOBBY_WAIT_TICKS }
+    })?
+    s.recovery.disconnect_peer(seat, peer, false, tick)?
+    let _ = s.net.disconnect(peer)?
+    s.seats[i].online = false
+}
+
+priv fn ConsensusTearScheduler.rejoin(mut s: ConsensusTearScheduler, seat: core.SeatId) fails { Error } {
+    let i = seat.raw.to_u64()
+    if i >= s.seats.len() || s.seats[i].online { fail .InvalidSeat }
+    let peer = tear_peer(seat)
+    let tick = s.coord.current_tick()
+    let old = s.seats[i].epoch
+    if s.coord.changes.len() >= CONSENSUS_MAX_MEMBERSHIP_EVENTS_PER_TICK { fail .QueueOverflow }
+    let epoch = s.net.reconnect(peer)?
+    s.seats[i].catch_up(s.coord.archive())?
+    let outcome = s.recovery.reconnect_seat(seat, peer, epoch, peer.raw.to_u64(), s.seats[i].settled, tick)?
+    s.coord.queue_membership_change(SeatMembershipChange { tick, seat, kind: .Reconnected { peer, epoch } })?
+    s.seats[i].online = true
+    s.seats[i].epoch = epoch
+    let stale = GameplayInputWire { seat, tick, epoch: old, swing_oneshot: 1 }
+    if outcome != .ActiveHuman || epoch.raw <= old.raw
+        || (try s.recovery.validate_seat_controller(seat, peer, old)).err() != .Some(.StaleEpoch)
+        || (try s.coord.submit_proposal(peer, s.coord.host_epoch(), stale)).err() != .Some(.StaleEpoch) {
+        s.report.violation = .Some(.ControllerConflict)
+    } else {
+        s.report.stale_drops += 1
+    }
+    s.report.rejoins_observed += 1
+}
+
+priv fn ConsensusTearScheduler.receive_host(mut s: ConsensusTearScheduler, peer: PeerId,
+    message: ConsensusWireMessage) fails { Error } {
+    match message {
+        .ProposeInputs { host_epoch, inputs, .. } => {
+            for input in inputs {
+                s.recovery.validate_seat_controller(input.seat, peer, input.epoch)?
+                let outcome = s.coord.submit_proposal(peer, host_epoch, input)?
+                if outcome is .RejectedLate { closed_tick } && s.bug == .MutateClosedDecision {
+                    s.coord.archive[closed_tick].entries[input.seat.raw.to_u64()] = .Submitted { input }
+                }
+            }
+        }
+        .RequestDecisions { seat, host_epoch, peer_epoch, from_tick, max_count, .. } => {
+            if host_epoch != s.coord.host_epoch() { fail .StaleEpoch }
+            s.recovery.validate_seat_controller(seat, peer, peer_epoch)?
+            let .Some(records) = s.coord.decisions_from(from_tick, max_count.to_u64()) else {
+                // An empty response is an explicit negative acknowledgement.
+                s.send(SERVER, peer, .DecisionBatch { decisions: [] })?
+                return
+            }
+            // Three maximum-size v1 rows (four inputs and eight membership
+            // changes each) fit the 1400-byte datagram limit.
+            let start: u64 = 0
+            while start < records.len() {
+                let end = std.num.min(start + 3, records.len())
+                s.send(SERVER, peer, .DecisionBatch { decisions: records.slice(start, end) })?
+                start = end
+            }
+        }
+        _ => fail .InvalidPacket
+    }
+}
+
+priv fn ConsensusTearScheduler.receive_client(mut s: ConsensusTearScheduler, i: u64,
+    message: ConsensusWireMessage, stale: bool) fails { Error } {
+    let .DecisionBatch { decisions } = message else { fail .InvalidPacket }
+    if decisions.is_empty() {
+        if s.coord.decisions_from(s.seats[i].client.first_unconfirmed_tick(), 1).is_none() {
+            s.seats[i].client.history_exhausted()
+        }
+        return
+    }
+    for record in decisions {
+        let next = s.seats[i].client.first_unconfirmed_tick()
+        let dirty = s.seats[i].client.pending_rollback_tick()
+        let known = record.tick < next || s.seats[i].client.pending.contains(record.tick)
+        let gap = s.seats[i].client.needs_recovery_from()
+        let result = s.seats[i].client.receive_decision(record)?
+        if stale && result is .Accepted { .. } { s.report.violation = .Some(.StaleHostAccepted) }
+        if known && result != .StaleEpoch {
+            if result != .DuplicateIgnored || s.seats[i].client.first_unconfirmed_tick() != next
+                || s.seats[i].client.pending_rollback_tick() != dirty {
+                s.report.violation = .Some(.ClosedDecisionChanged)
+            }
+            let conflict = record.clone()
+            conflict.referee_score_a = conflict.referee_score_a ^ 1
+            if (try s.seats[i].client.receive_decision(conflict)).err() != .Some(.InvalidSequence) {
+                s.report.violation = .Some(.ClosedDecisionChanged)
+            }
+        }
+        if gap.is_some() && s.seats[i].client.first_unconfirmed_tick() > next {
+            s.report.recoveries_observed += 1
+        }
+        s.seats[i].settle()
+    }
+}
+
+priv fn ConsensusTearScheduler.deliver(mut s: ConsensusTearScheduler, id: PacketId) fails { Error } {
+    let dst = SERVER
+    for p in s.net.pending_packets() {
+        if p.id == id {
+            dst = p.dst
+            break
+        }
+    }
+    s.net.deliver_packet(id)?
+    let .Some(packet) = s.net.recv(dst)? else { fail .InvalidPacket }
+    s.net.validate_packet(packet)?
+    let stale = s.stale.contains(id)
+    if stale && (dst == SERVER || s.bug != .AcceptStaleHostEpoch) {
+        s.report.stale_drops += 1
+        return
+    }
+    let message = ConsensusWire.decode(packet.payload)?
+    if dst == SERVER { s.receive_host(packet.src, message)? }
+    else { s.receive_client(dst.raw.to_u64() - 1, message, stale)? }
+}
+
+priv fn ConsensusTearScheduler.execute(mut s: ConsensusTearScheduler, op: ConsensusTearOp) fails { Error } {
+    match op {
+        .ProposeSeatInput { seat, move_x_milli, aim_x_mm, aim_z_mm, swing } => {
+            let i = s.index(seat)?
+            let input = GameplayInputWire {
+                seat, move_x_milli, epoch: s.seats[i].epoch, swing_oneshot: if swing { 1 } else { 0 }
+                aim: QuantizedTableAim { valid: true, x_mm: aim_x_mm, z_mm: aim_z_mm }
+            }
+            let (_, sample) = s.seats[i].client.propose_local_input(input)?
+            s.send(tear_peer(seat), SERVER, .ProposeInputs {
+                room_id: s.coord.config.room_id, host_epoch: s.coord.host_epoch(), inputs: [sample]
+            })?
+        }
+        .CloseCoordinatorDeadline => s.close()?
+        .AdvanceClient { seat } => {
+            let i = s.index(seat)?
+            if s.seats[i].advance(s.bug)? { s.report.rollbacks_observed += 1 }
+        }
+        .DeliverPacket { packet_id } => s.deliver(packet_id)?
+        .DropPacket { packet_id } => {
+            s.net.drop_packet(packet_id)?
+            s.report.drops += 1
+        }
+        .DuplicatePacket { packet_id } => {
+            let copy_id = s.net.duplicate_packet(packet_id)?
+            if s.stale.contains(packet_id) { let _ = s.stale.insert(copy_id) }
+            s.report.duplicates += 1
+        }
+        .ReorderPacket { packet_id, before_id } => {
+            s.net.reorder_packet_before(packet_id, before_id)?
+            s.report.reorders += 1
+        }
+        .RequestRetransmission { seat } => {
+            let i = s.index(seat)?
+            let epoch = s.seats[i].epoch
+            // The new host is known before the missing prefix has arrived.
+            // The client's decision cursor still tracks the historical epoch.
+            let request = s.seats[i].client.request_decisions(epoch)
+            let .RequestDecisions { room_id, from_tick, max_count, .. } = request else { fail .InvalidPacket }
+            s.send(tear_peer(seat), SERVER, .RequestDecisions {
+                room_id, host_epoch: s.coord.host_epoch(), seat, peer_epoch: epoch, from_tick, max_count
+            })?
+        }
+        .DisconnectSeat { seat } => s.disconnect(seat)?
+        .RejoinSeat { seat } => s.rejoin(seat)?
+        .AdvanceHostEpoch => {
+            let epoch = s.coord.host_epoch() + 1
+            s.coord.rotate_host_epoch(epoch, SERVER)?
+            for p in s.net.pending_packets() { let _ = s.stale.insert(p.id) }
+            s.report.host_changes += 1
+        }
+        .CheckInvariants => {}
+    }
+}
+
+// Compare all finalized frames, including those made final by delivery alone.
+// Report the input row, not the resulting event tick.
+priv fn ConsensusTearScheduler.verify(mut s: ConsensusTearScheduler) fails { Error } {
+    let common = s.coord.current_tick()
+    let cues = std.u64.MAX
+    for c in s.seats {
+        let seat = c.client.local_seat
+        let peer = tear_peer(seat)
+        if c.online != (try s.recovery.validate_seat_controller(seat, peer, c.epoch)).is_ok()
+            || (c.online && c.epoch != s.net.epoch(peer)?) {
+            s.report.violation = .Some(.ControllerConflict)
+            return
+        }
+        if c.settled != c.client.safe_prune_before_tick() || c.settled > s.coord.current_tick() {
+            s.report.violation = .Some(.OfflineDivergence)
+            s.report.first_divergent_tick = .Some(c.settled)
+            return
+        }
+        common = std.num.min(common, c.settled)
+        cues = std.num.min(cues, c.cues.confirmed_points())
+    }
+    let reference = TearRally {}
+    let row: Vec<GameplayInputWire> = []
+    s.report.confirmed_ticks = common
+    s.report.confirmed_point_cues = cues
+    for record in s.coord.archive() {
+        let tick = reference.tick
+        if record.tick != tick || record.digest() != s.published[tick] {
+            s.report.violation = .Some(.ClosedDecisionChanged)
+            s.report.first_divergent_tick = .Some(tick)
+            return
+        }
+        row = resolve_decision_inputs(row, record, s.coord.config.action_map_hash)?
+        let frame = reference.step(row)?
+        for c in s.seats {
+            if tick < c.client.first_unconfirmed_tick() && c.client.digests[tick] != s.published[tick] {
+                s.report.violation = .Some(.ClosedDecisionChanged)
+                s.report.first_divergent_tick = .Some(tick)
+                return
+            }
+            if tick >= c.settled { continue }
+            if c.tape[tick] != frame || (tick + 1 == c.world.tick && c.world != reference) {
+                s.report.first_divergent_tick = .Some(tick)
+                s.report.violation = .Some(.OfflineDivergence)
+                return
+            }
+            if frame.winner is .Some(player) {
+                if c.announcements.len() < reference.points
+                    || c.announcements[reference.points - 1] != (tick + 1, player) {
+                    s.report.violation = .Some(.WrongPointCue)
+                    return
+                }
+            }
+        }
+    }
+    for c in s.seats {
+        let points = if c.settled == 0 { 0 } else { c.tape[c.settled - 1].world.points }
+        if c.cues.confirmed_points() > points || c.announcements.len() > points {
+            s.report.violation = .Some(.DuplicatePointCue)
+        } else if c.cues.confirmed_points() != points || c.announcements.len() != points {
+            s.report.violation = .Some(.WrongPointCue)
+        }
+    }
+}
+
+pub fn ConsensusTearScheduler.act(mut s: ConsensusTearScheduler,
+    op: ConsensusTearOp) -> Option<ConsensusTearViolation> fails { Error } {
+    if s.report.violation.is_some() { return s.report.violation }
+    s.execute(op)?
+    s.transcript.push(op)
+    s.report.total_ops += 1
+    if s.report.violation.is_none() { s.verify()? }
+    s.report.violation
+}
+
+priv fn replay_consensus_ops(seed: u64, seat_count: u8, trace: [ConsensusTearOp],
+    bug: ConsensusBugMode, mut ids: Vec<u64>) -> ConsensusTearReport fails { Error } {
+    let s = ConsensusTearScheduler.open(seed, seat_count, bug)?
+    ids.push(s.net.next_id)
+    for op in trace {
+        let result = s.act(op)?
+        ids.push(s.net.next_id)
+        if result.is_some() { break }
+    }
+    s.report()
+}
+
+pub fn replay_consensus_tear_trace(seed: u64, seat_count: u8, trace: [ConsensusTearOp],
+    bug: ConsensusBugMode = .None) -> ConsensusTearReport fails { Error } {
+    let ids: Vec<u64> = []
+    replay_consensus_ops(seed, seat_count, trace, bug, mut ids)?
+}
+
+priv fn retarget_consensus(op: ConsensusTearOp, start: u64, end: u64) -> Option<ConsensusTearOp> {
+    match op {
+        .DeliverPacket { packet_id } => .Some(.DeliverPacket { packet_id: shifted(packet_id, start, end)? })
+        .DropPacket { packet_id } => .Some(.DropPacket { packet_id: shifted(packet_id, start, end)? })
+        .DuplicatePacket { packet_id } => .Some(.DuplicatePacket { packet_id: shifted(packet_id, start, end)? })
+        .ReorderPacket { packet_id, before_id } => .Some(.ReorderPacket {
+            packet_id: shifted(packet_id, start, end)?, before_id: shifted(before_id, start, end)?
+        })
+        _ => .Some(op)
+    }
+}
+
+// Delete chunks, then single operations to a fixed point. Try literal IDs
+// as well as removing orphaned consumers and shifting surviving packet IDs.
+pub fn shrink_consensus_trace(seed: u64, seat_count: u8, trace: [ConsensusTearOp],
+    bug: ConsensusBugMode) -> Vec<ConsensusTearOp> fails { Error } {
+    let ids: Vec<u64> = []
+    let original = replay_consensus_ops(seed, seat_count, trace, bug, mut ids)?
+    let best: Vec<ConsensusTearOp> = []
+    for i in 0..original.total_ops { best.push(trace[i]) }
+    if original.violation.is_none() { return best }
+    let width = (best.len() + 1) / 2
+    while width > 0 {
+        let i: u64 = 0
+        while i < best.len() {
+            let end = std.num.min(i + width, best.len())
+            let reduced = false
+            for adjust in 0..2 {
+                if adjust == 1 && ids[i] == ids[end] { break }
+                let candidate: Vec<ConsensusTearOp> = []
+                for j in 0..best.len() {
+                    if j >= i && j < end { continue }
+                    if adjust == 0 || j < i { candidate.push(best[j]) }
+                    else if retarget_consensus(best[j], ids[i], ids[end]) is .Some(op) { candidate.push(op) }
+                }
+                let next: Vec<u64> = []
+                let attempt = try replay_consensus_ops(seed, seat_count, candidate, bug, mut next)
+                let .Ok(result) = attempt else { continue }
+                if result.violation != original.violation { continue }
+                best = candidate.slice(0, result.total_ops)
+                ids = move next
+                reduced = true
+                break
+            }
+            if reduced { i = 0 } else { i = end }
+        }
+        width /= 2
+    }
+    best
+}
+
+priv fn random_consensus_input(mut rng: core.SeededRng, seat: core.SeatId) -> ConsensusTearOp {
+    .ProposeSeatInput {
+        seat, move_x_milli: (rng.next_u64() % 2001).to_i16() - 1000
+        aim_x_mm: (rng.next_u64() % 2001).to_i16() - 1000
+        aim_z_mm: (rng.next_u64() % 4001).to_i16() - 2000
+        swing: rng.next_u64() % 2 == 0
+    }
+}
+
+priv fn ConsensusTearScheduler.draw(s: ConsensusTearScheduler, mut rng: core.SeededRng) -> ConsensusTearOp {
+    let i = rng.next_u64() % s.seats.len()
+    let seat = core.SeatId { raw: i.to_u8() }
+    let choice = rng.next_u64() % 100
+    let packets = s.pending_packets()
+    if choice < 42 && !packets.is_empty() {
+        let packet_id = packets[rng.next_u64() % packets.len()].id
+        if choice < 6 { return .DropPacket { packet_id } }
+        if choice < 11 { return .DuplicatePacket { packet_id } }
+        if choice < 16 && packets.len() > 1 && packet_id != packets[0].id {
+            return .ReorderPacket { packet_id, before_id: packets[0].id }
+        }
+        return .DeliverPacket { packet_id }
+    }
+    if choice < 53 || s.coord.changes.len() >= CONSENSUS_MAX_MEMBERSHIP_EVENTS_PER_TICK {
+        return .CloseCoordinatorDeadline
+    }
+    if choice < 56 { return .AdvanceHostEpoch }
+    if !s.seats[i].online { return .RejoinSeat { seat } }
+    if choice < 61 { return .DisconnectSeat { seat } }
+    if choice < 69 { return .RequestRetransmission { seat } }
+    let client = s.seats[i].client
+    let target = client.current_tick() + 1
+    if choice < 82 && client.exhausted.is_none() && target >= client.first_unconfirmed_tick()
+        && !client.pending.contains(target) && !client.proposals.contains(target) {
+        return random_consensus_input(mut rng, seat)
+    }
+    if choice == 99 { return .CheckInvariants }
+    .AdvanceClient { seat }
+}
+
+// Seed the first run with a delayed proposal, a hole in a three-row prefix,
+// a replay across a point, and an in-flight packet from the previous host.
+// All subsequent operations (and subsequent runs) are freely interleaved.
+priv fn consensus_race(mut rng: core.SeededRng, count: u8) -> Vec<ConsensusTearOp> {
+    let n = count.to_u64()
+    let i = rng.next_u64() % n
+    let seat = core.SeatId { raw: i.to_u8() }
+    let first = PacketId { raw: 2 + i }
+    let last = PacketId { raw: first.raw + n * 2 }
+    let ops: Vec<ConsensusTearOp> = [random_consensus_input(mut rng, seat)]
+    for _ in 0..3 {
+        let predict = rng.next_u64() % 2 == 0
+        if predict { ops.push(.AdvanceClient { seat }) }
+        ops.push(.CloseCoordinatorDeadline)
+        if !predict { ops.push(.AdvanceClient { seat }) }
+    }
+    ops.push(.DeliverPacket { packet_id: PacketId { raw: 1 } })
+    ops.push(.ReorderPacket { packet_id: last, before_id: first })
+    ops.push(.DropPacket { packet_id: first })
+    ops.push(.DuplicatePacket { packet_id: last })
+    ops.push(.DeliverPacket { packet_id: last })
+    ops.push(.RequestRetransmission { seat })
+    for id in (2 + 3 * n)..(5 + 3 * n) {
+        ops.push(.DeliverPacket { packet_id: PacketId { raw: id } })
+    }
+    ops.push(.AdvanceClient { seat })
+    ops.push(.AdvanceHostEpoch)
+    ops.push(.DeliverPacket { packet_id: PacketId { raw: 2 + ((i + 1) % n) } })
+    ops
+}
+
+priv fn ConsensusTearScheduler.flush(mut s: ConsensusTearScheduler) fails { Error } {
+    while !s.pending_packets().is_empty() {
+        let packet_id = s.pending_packets()[0].id
+        if s.act(.DeliverPacket { packet_id })?.is_some() { return }
+    }
+}
+
+// Finish using recorded operations only. Close through every speculative
+// present, recover gaps, then require convergence of every client.
+priv fn ConsensusTearScheduler.drain(mut s: ConsensusTearScheduler) fails { Error } {
+    // Closing queued changes leaves room for up to four disconnect/rejoin
+    // pairs during recovery, within the eight-event membership limit.
+    let target = s.coord.current_tick()
+    if !s.coord.changes.is_empty() { target += 1 }
+    for c in s.seats { target = std.num.max(target, c.client.current_tick()) }
+    while s.coord.current_tick() < target {
+        if s.act(.CloseCoordinatorDeadline)?.is_some() { return }
+    }
+    s.flush()?
+    for i in 0..s.seats.len() {
+        if s.report.violation.is_some() { return }
+        let seat = core.SeatId { raw: i.to_u8() }
+        if !s.seats[i].online {
+            if s.act(.RejoinSeat { seat })?.is_some() { return }
+        }
+        while s.seats[i].settled < target {
+            if s.seats[i].client.exhausted.is_some() {
+                if s.act(.DisconnectSeat { seat })?.is_some() { return }
+                if s.act(.RejoinSeat { seat })?.is_some() { return }
+            } else if s.seats[i].client.pending_rollback_tick().is_some()
+                || s.seats[i].client.current_tick() < s.seats[i].client.first_unconfirmed_tick() {
+                if s.act(.AdvanceClient { seat })?.is_some() { return }
+            } else {
+                let next = s.seats[i].client.first_unconfirmed_tick()
+                if s.act(.RequestRetransmission { seat })?.is_some() { return }
+                s.flush()?
+                if s.report.violation.is_some() { return }
+                if s.seats[i].client.first_unconfirmed_tick() == next && s.seats[i].client.exhausted.is_none() {
+                    fail .MissingBaseline
+                }
+            }
+        }
+    }
+    if s.act(.CheckInvariants)?.is_none() && s.report.confirmed_ticks != target {
+        fail .InvalidSequence
+    }
+}
+
+pub fn run_consensus_tear_campaign(seed: u64, seat_count: u8, runs: u32, max_ops: u32,
+    bug: ConsensusBugMode = .None) -> ConsensusTearReport fails { Error } {
+    if seat_count < 2 || seat_count > CONSENSUS_MAX_SEATS { fail .InvalidProfile }
+    let report = ConsensusTearReport { seed, seat_count }
+    for run in 0..runs.to_u64() {
+        let rng = core.SeededRng.fork_stream(seed, run)
+        let s = ConsensusTearScheduler.open(seed, seat_count, bug)?
+        let prefix: Vec<ConsensusTearOp> = []
+        if run == 0 { prefix = consensus_race(mut rng, seat_count) }
+        for step in 0..max_ops.to_u64() {
+            let op = if step < prefix.len() { prefix[step] } else { s.draw(mut rng) }
+            if s.act(op)?.is_some() { break }
+        }
+        if s.report.violation.is_none() { s.drain()? }
+        report.runs += 1
+        report.total_ops += s.report.total_ops
+        report.confirmed_ticks += s.report.confirmed_ticks
+        report.confirmed_point_cues += s.report.confirmed_point_cues
+        report.rollbacks_observed += s.report.rollbacks_observed
+        report.recoveries_observed += s.report.recoveries_observed
+        report.rejoins_observed += s.report.rejoins_observed
+        report.host_changes += s.report.host_changes
+        report.stale_drops += s.report.stale_drops
+        report.drops += s.report.drops
+        report.duplicates += s.report.duplicates
+        report.reorders += s.report.reorders
+        if s.report.violation.is_some() {
+            report.violation = s.report.violation
+            report.first_divergent_tick = s.report.first_divergent_tick
+            report.shrunk_ops = shrink_consensus_trace(seed, seat_count, s.trace(), bug)?
+            let a = replay_consensus_tear_trace(seed, seat_count, report.shrunk_ops, bug)?
+            let b = replay_consensus_tear_trace(seed, seat_count, report.shrunk_ops, bug)?
+            report.reproducible = a.violation == report.violation && a == b
+            break
+        }
+    }
+    report
+}
