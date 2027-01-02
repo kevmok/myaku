@@ -1,0 +1,2189 @@
+// Native offline determinism and compatibility analyzer for multiplayer projects.
+//
+// Three steps, each labelled with the evidence it can support:
+// - Structural: scans Blood source text. It reads project files and never writes one.
+// - Observed: runs the built-in reference game twice, restores it mid-match and measures it.
+// - Causal: changes one delivery or connection at a time and compares with a control run.
+// `evaluate_net_compatibility` then ranks session models and verification profiles from that
+// evidence alone. It is pure, so equal inputs give byte-identical reports.
+namespace lab
+
+pub const NET_ANALYZER_SCHEMA_VERSION: u32 = 1
+pub const NET_ANALYZER_RULE_VERSION: u32 = 1
+/// The multiplayer game compiled into this engine. Observed evidence covers it and nothing else.
+pub const NET_REFERENCE_PROJECT: str = "pingpong3d_mp"
+
+priv const NET_MAX_SOURCE_FILES: u64 = 1024
+priv const NET_MAX_SOURCE_BYTES: u64 = 4_194_304
+priv const NET_MAX_PLAYLISTS: u64 = 64
+/// Ticks replayed per rollback when measuring resimulation cost.
+priv const NET_RESIM_WINDOW: u64 = 16
+
+pub const NET_FIX_WALL_CLOCK: str = "replace wall clock with deterministic simulation tick counter"
+pub const NET_FIX_RANDOM: str = "draw from a core.SeededRng stored in authoritative state"
+pub const NET_FIX_IO: str = "load the data before the match or emit a typed event for the host to act on"
+pub const NET_FIX_ITERATION: str = "iterate a sorted Vec of keys instead of Map/Set order"
+pub const NET_FIX_FMA: str = "write the multiply and the add separately so every platform rounds twice"
+pub const NET_FIX_STATE_MAP: str = "replace Map/Set with sorted Vec or fixed-key struct for deterministic AutoStateCodec serialization"
+pub const NET_FIX_STATE_HANDLE: str = "keep the handle or closure outside authoritative state and store a stable typed ID"
+
+@derive(Eq, Show)
+pub struct NetAnalyzerError {
+    pub detail: str
+}
+
+// Intent
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NetAnalysisBudgets {
+    pub max_p99_sim_us: u64 = 1000
+    pub max_p99_resim_us: u64 = 8000
+    pub max_checkpoint_bytes: u64 = 65_536
+    /// Payload for the whole room, without UDP or IP headers.
+    pub max_bandwidth_kbps: u64 = 1024
+    /// Share of one core a live referee may spend stepping one room.
+    pub max_referee_cpu_overhead_pct: u32 = 25
+}
+
+/// Measurements supplied by the caller. A missing field is measured where the engine can, and
+/// reported as unverified where it cannot. Labels that disagree with the intent make the set stale.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ObservedBudgetMeasurements {
+    pub p99_sim_us: Option<u64> = .None
+    pub p99_resim_us: Option<u64> = .None
+    pub checkpoint_bytes: Option<u64> = .None
+    pub bandwidth_kbps: Option<u64> = .None
+    pub referee_cpu_overhead_pct: Option<u32> = .None
+    pub build_label: str = ""
+    pub hardware_label: str = ""
+    pub scenario_name: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PlaylistAnalysisIntent {
+    pub name: str
+    pub immediate_official_result: Option<bool> = .None
+    pub delayed_review_acceptable: Option<bool> = .None
+    /// Record sources the playlist accepts, such as trusted_operator or trusted_referee.
+    pub trusted_sources: Vec<str> = []
+    pub explicit_profile: Option<myaku_net.VerificationProfile> = .None
+    pub custom_rule_version: u32 = 0
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct NetAnalysisIntent {
+    pub project_name: str
+    /// Directory of Blood sources to scan. Only ever read.
+    pub project_root: Option<str> = .None
+    pub seat_count: u8 = 2
+    pub tick_rate_hz: u32 = 60
+    pub target_platforms: Vec<str> = []
+    /// Platforms with a compared replay receipt. A local pass never adds one.
+    pub verified_platforms: Vec<str> = []
+    pub requires_private_state: Option<bool> = .None
+    pub supports_visibility_replication: bool = false
+    pub requires_trusted_referee: Option<bool> = .None
+    pub server_cost_sensitive: bool = false
+    pub explicit_session_model: Option<myaku_net.RoomAuthorityModel> = .None
+    pub budgets: NetAnalysisBudgets = NetAnalysisBudgets {}
+    pub playlists: Vec<PlaylistAnalysisIntent> = []
+    pub fixed_measurements: Option<ObservedBudgetMeasurements> = .None
+    pub hardware_label: str = ""
+    pub build_label: str = ""
+    pub scenario_name: str = "scripted_rally"
+    pub seed: u64 = 8731
+}
+
+// Evidence
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum NetEvidenceStatus { Pass, Fail, Unverified }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum NetFindingKind {
+    WallClock
+    UnseededRandomness
+    ExternalIo
+    UnorderedIteration
+    ExplicitFma
+    UnsupportedStateField
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StructuralFinding {
+    pub kind: NetFindingKind
+    /// The offending call or type as written.
+    pub call: str
+    pub file: str
+    pub line: u32
+    pub location: str
+    /// Function or state field the finding sits in, such as `RallyState.bad_map`.
+    pub scope: str
+    pub message: str
+    pub fix: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StructuralAnalysisEvidence {
+    pub level: str
+    pub status: NetEvidenceStatus
+    pub sources_scanned: u32 = 0
+    pub simulation_functions: u32 = 0
+    pub presentation_functions: u32 = 0
+    pub findings: Vec<StructuralFinding> = []
+    /// Nondeterministic reads the scan allowed because only presentation makes them.
+    pub allowed_presentation_calls: Vec<str> = []
+    pub detail: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RepeatabilityEvidence {
+    pub status: NetEvidenceStatus
+    pub ticks: u64 = 0
+    pub first_hash: str = ""
+    pub second_hash: str = ""
+    pub first_divergent_tick: Option<u64> = .None
+    pub field_path: Option<str> = .None
+    pub detail: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CheckpointEquivalenceEvidence {
+    pub status: NetEvidenceStatus
+    pub checkpoint_tick: u64 = 0
+    pub suffix_ticks: u64 = 0
+    pub first_divergent_tick: Option<u64> = .None
+    pub field_path: Option<str> = .None
+    pub detail: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CodecRestoreEvidence {
+    pub codec: str
+    pub status: NetEvidenceStatus
+    pub checkpoint_tick: u64
+    /// First tick at which the restored match differs. The checkpoint tick itself counts.
+    pub first_divergent_tick: Option<u64> = .None
+    /// The field the codec lost, such as `ball.spin`.
+    pub field_path: Option<str> = .None
+    /// The first unequal scalar below it, such as `ball.spin.x`.
+    pub leaf_path: Option<str> = .None
+    pub expected: str = ""
+    pub restored: str = ""
+    /// The first step after the restore whose result differs, and where.
+    pub first_affected_step: Option<u64> = .None
+    pub affected_field: Option<str> = .None
+    /// The codec's own hash matched although the state did not.
+    pub hash_missed_it: bool = false
+    pub detail: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlatformEvidence {
+    pub platform: str
+    pub known: bool
+    pub status: NetEvidenceStatus
+    pub detail: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum NetBudgetStatus { Within, Over, Unverified, Stale }
+
+@derive(Eq, Show, std.Json)
+pub struct NetBudgetCheck {
+    pub metric: str
+    pub measured: Option<u64>
+    pub budget: u64
+    pub unit: str
+    /// fixed, measured, derived or missing.
+    pub source: str
+    pub status: NetBudgetStatus
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SeatCorrectionEvidence {
+    pub seat: u8
+    pub corrections: u64
+    pub resimulated_ticks: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ObservedAnalysisEvidence {
+    pub level: str
+    pub status: NetEvidenceStatus
+    /// False when the runs exercised a different game from the one being analyzed.
+    pub covers_project: bool
+    pub subject: str
+    pub scenario: str
+    pub seed: u64
+    pub build: str
+    pub hardware: str
+    pub repeatability: RepeatabilityEvidence
+    pub checkpoint: CheckpointEquivalenceEvidence
+    pub codec: Option<CodecRestoreEvidence> = .None
+    pub platforms: Vec<PlatformEvidence> = []
+    pub budgets: Vec<NetBudgetCheck> = []
+    pub corrections_per_seat: Vec<SeatCorrectionEvidence> = []
+    pub link: str = ""
+    pub missing_or_stale: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum NetInterventionKind {
+    Control
+    /// Hold one finalized decision on its way to a seat.
+    DelayDecision
+    /// Hold one input proposal on its way to the coordinator.
+    DelayProposal
+    DisconnectSeat
+    /// Raise one seat's link latency from a tick onward.
+    DelayLink
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct NetIntervention {
+    pub kind: NetInterventionKind = .Control
+    pub seat: u8 = 0
+    pub at_tick: u64 = 0
+    pub ticks: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum NetCausalOutcome {
+    NoCorrection
+    PredictionCorrection
+    PersistentDivergence
+    DuplicateCue
+    WrongCue
+}
+
+/// Everything needed to run one intervention again. `ops` is the complete ordered schedule for
+/// the consensus_tear harness, and a description of the link settings for the live one.
+@derive(Eq, Show, std.Json)
+pub struct NetReproSchedule {
+    pub harness: str
+    pub seed: u64
+    pub seat_count: u8
+    pub bug: str = "None"
+    pub intervention: NetIntervention
+    pub ops: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CausalRunEvidence {
+    pub subject: str
+    pub outcome: NetCausalOutcome
+    pub corrections: u64
+    pub resimulated_ticks: u64
+    /// Compared with this run's own finalized inputs replayed offline.
+    pub matches_own_replay: bool
+    pub first_divergent_tick: Option<u64> = .None
+    pub duplicate_cues: u64 = 0
+    pub late_inputs: u64 = 0
+    pub reproducible: bool
+    pub detail: str
+    pub schedule: NetReproSchedule
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CausalAnalysisEvidence {
+    pub level: str
+    pub status: NetEvidenceStatus
+    pub covers_project: bool
+    pub runs: Vec<CausalRunEvidence> = []
+    pub detail: str
+}
+
+// Report
+
+@derive(Eq, Show, std.Json)
+pub struct NetAnalysisIssue {
+    pub code: str
+    pub level: str
+    pub detail: str
+    pub fix: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum NetOverrideStatus { NoOverride, CompatiblePreserved, IncompatibleBlocked }
+
+@derive(Eq, Show, std.Json)
+pub struct SessionModelAssessment {
+    pub rank: u32
+    pub model: myaku_net.RoomAuthorityModel
+    /// This engine ships the model.
+    pub available: bool
+    pub eligible: bool
+    pub evidence_status: NetEvidenceStatus
+    pub reasons: Vec<str>
+    pub supporting_evidence: Vec<str>
+    pub tradeoffs: Vec<str>
+    pub blockers: Vec<str>
+    pub warnings: Vec<str>
+    pub fixes: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlaylistRecommendation {
+    pub playlist: str
+    pub recommended_profile: Option<myaku_net.VerificationProfile>
+    /// The creator's own profile when it is compatible. Empty when none was set or it is blocked.
+    pub effective_profile: Option<myaku_net.VerificationProfile>
+    pub override_status: NetOverrideStatus
+    pub custom_rule_version: u32 = 0
+    pub reasons: Vec<str>
+    pub unmet_requirements: Vec<str>
+    pub costs: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UnknownRequirement {
+    pub field: str
+    pub question: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NetAnalysisReport {
+    pub schema_version: u32
+    pub rule_version: u32
+    pub project_name: str
+    pub seat_count: u8
+    pub tick_rate_hz: u32
+    pub recommended_model: Option<myaku_net.RoomAuthorityModel>
+    pub explicit_model: Option<myaku_net.RoomAuthorityModel>
+    /// The creator's own model when it is compatible. The analyzer never fills this in itself.
+    pub effective_model: Option<myaku_net.RoomAuthorityModel>
+    pub override_status: NetOverrideStatus
+    pub override_reason: str
+    pub effective_choice_preserved: bool
+    pub session_models: Vec<SessionModelAssessment>
+    pub playlist_recommendations: Vec<PlaylistRecommendation>
+    pub blockers: Vec<NetAnalysisIssue>
+    pub budget_warnings: Vec<NetAnalysisIssue>
+    pub unknown_requirements: Vec<UnknownRequirement>
+    pub structural: StructuralAnalysisEvidence
+    pub observed: ObservedAnalysisEvidence
+    pub causal: CausalAnalysisEvidence
+    pub files_modified: bool
+    pub room_policy_modified: bool
+}
+
+pub fn NetAnalysisReport.encode_json(r: NetAnalysisReport) -> str { std.json.encode(r) }
+
+pub fn NetAnalysisReport.parse_json(text: str) -> NetAnalysisReport fails { NetAnalyzerError } {
+    let r = std.json.decode<NetAnalysisReport>(text) catch {
+        e => fail NetAnalyzerError { detail: "not a network analysis report: $e" }
+    }
+    if r.schema_version != NET_ANALYZER_SCHEMA_VERSION {
+        fail NetAnalyzerError { detail: "unsupported network analysis schema ${r.schema_version}" }
+    }
+    r
+}
+
+pub fn NetAnalysisReport.digest(r: NetAnalysisReport) -> u64 {
+    core.fnv1a_str(core.fnv1a_str(core.FNV1A_OFFSET_BASIS, "myaku.net_analysis.v1"), r.encode_json())
+}
+
+pub fn NetAnalysisReport.model(r: NetAnalysisReport, model: myaku_net.RoomAuthorityModel) -> Option<SessionModelAssessment> {
+    for m in r.session_models {
+        if m.model == model { return .Some(m.clone()) }
+    }
+    .None
+}
+
+/// Nothing the creator asked for is blocked, and at least one session model remains.
+pub fn NetAnalysisReport.is_compatible(r: NetAnalysisReport) -> bool {
+    for p in r.playlist_recommendations {
+        if p.override_status == .IncompatibleBlocked { return false }
+    }
+    r.recommended_model.is_some() && r.override_status != .IncompatibleBlocked
+}
+
+priv fn net_hex(hash: u64) -> str {
+    let b = std.text.Builder.from_str("0x")
+    b.push_hex(hash, 16, .Lower)
+    std.text.Builder.finish(move b)
+}
+
+// Structural evidence: source scan
+
+@derive(Eq, Show)
+pub struct NetSourceFile {
+    pub path: str
+    pub text: str
+}
+
+priv fn is_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+@derive(Copy)
+priv struct QuoteFrame {
+    triple: bool
+    raw: bool
+    /// Inside `${ .. }`, where the text is code again.
+    in_code: bool = false
+    depth: u64 = 0
+}
+
+/// A source with comments and string contents blanked. Offsets and line numbers still match.
+priv struct MaskedSource {
+    code: str
+    /// Offsets of `// myaku:presentation` (true) and `// myaku:simulation` (false) markers.
+    marks: Vec<(u64, bool)>
+}
+
+priv fn mask_source(text: str) -> MaskedSource {
+    let n = text.len()
+    let out = std.text.Builder.with_capacity(n)
+    let marks: Vec<(u64, bool)> = []
+    let quotes: Vec<QuoteFrame> = []
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        let blank: u64 = 1
+        let top = quotes.len()
+        if top > 0 && !quotes[top - 1].in_code {
+            let q = quotes[top - 1]
+            // `$$` is a literal dollar sign.
+            if !q.raw && (c == '\\' || (c == '$' && i + 1 < n && text.byte(i + 1) == '$')) {
+                blank = 2
+            } else if c == '$' && !q.raw && i + 1 < n && text.byte(i + 1) == '{' {
+                quotes[top - 1].in_code = true
+                quotes[top - 1].depth = 0
+                blank = 2
+            } else if q.triple && std.text.matches_at(text, i, "\"\"\"") {
+                quotes.truncate(top - 1)
+                blank = 3
+            } else if !q.triple && (c == '"' || c == '\n') {
+                quotes.truncate(top - 1)
+            }
+        } else if c == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            let end = text.find_from("\n", i) ?? n
+            let note = text[i + 2..end].trim()
+            if note.starts_with("myaku:presentation") { marks.push((i, true)) }
+            if note.starts_with("myaku:simulation") { marks.push((i, false)) }
+            blank = end - i
+        } else if c == '"' {
+            let triple = std.text.matches_at(text, i, "\"\"\"")
+            let raw = i > 0 && text.byte(i - 1) == 'r' && (i < 2 || !is_word(text.byte(i - 2)))
+            quotes.push(QuoteFrame { triple, raw })
+            blank = if triple { 3 } else { 1 }
+        } else if c == '\'' {
+            let close = if i + 1 < n && text.byte(i + 1) == '\\' { i + 3 } else { i + 2 }
+            while close < n && close < i + 12 && text.byte(close) != '\'' { close += 1 }
+            blank = close + 1 - i
+        } else if c == '}' && top > 0 && quotes[top - 1].depth == 0 {
+            quotes[top - 1].in_code = false
+        } else {
+            if top > 0 && c == '{' { quotes[top - 1].depth += 1 }
+            if top > 0 && c == '}' { quotes[top - 1].depth -= 1 }
+            if c < 128 { out.push_byte(c) } else { out.push_byte(' ') }
+            i += 1
+            continue
+        }
+        for j in i..std.num.min(i + blank, n) { out.push_byte(if text.byte(j) == '\n' { '\n' } else { ' ' }) }
+        i += blank
+    }
+    MaskedSource { code: std.text.Builder.finish(move out), marks }
+}
+
+/// A dotted name in masked source.
+@derive(Copy)
+priv struct PathToken {
+    start: u64
+    end: u64
+}
+
+priv fn skip_space(code: str, from: u64) -> u64 { code.skip_bytes(from) { c => c == ' ' || c == '\n' || c == '\t' || c == '\r' } }
+
+/// The next dotted name at or after `from`, or `.None` before `end`.
+priv fn next_path(code: str, from: u64, end: u64) -> Option<PathToken> {
+    let i = from
+    while i < end {
+        let c = code.byte(i)
+        if !is_word(c) {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < end && (is_word(code.byte(i))
+            || (code.byte(i) == '.' && i + 1 < end && is_word(code.byte(i + 1)) && !(code.byte(i + 1) >= '0' && code.byte(i + 1) <= '9'))) { i += 1 }
+        if c < '0' || c > '9' { return .Some(PathToken { start, end: i }) }
+    }
+    .None
+}
+
+priv fn last_segment(path: str) -> str {
+    let dot = path.rfind(".") catch { NotFound => return path.clone() }
+    path[dot + 1..].clone()
+}
+
+priv fn is_under(path: str, root: str) -> bool {
+    path == root || (path.starts_with(root) && path.byte(root.len()) == '.')
+}
+
+/// Offset just past the brace group that opens at `open`.
+priv fn skip_braces(code: str, open: u64, end: u64) -> u64 {
+    let depth: u64 = 0
+    for i in open..end {
+        if code.byte(i) == '{' { depth += 1 }
+        if code.byte(i) == '}' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+    }
+    end
+}
+
+priv fn word_before(code: str, at: u64) -> str {
+    let to = code.rskip_bytes(at) { c => c == ' ' || c == '\n' || c == '\t' }
+    let from = code.rskip_bytes(to) { c => is_word(c) }
+    code[from..to].clone()
+}
+
+/// Where the body of the function whose name ends at `from` opens. Braces after needs, fails and
+/// from hold service and error names. `.None` for an operation without a body.
+priv fn body_open(code: str, from: u64, end: u64) -> Option<u64> {
+    let i = from
+    let parens: u64 = 0
+    while i < end {
+        let c = code.byte(i)
+        if c == '(' || c == '[' { parens += 1 }
+        if (c == ')' || c == ']') && parens > 0 { parens -= 1 }
+        if parens == 0 && c == '}' { return .None }
+        if parens == 0 && c == '{' {
+            let before = word_before(code, i)
+            if before != "needs" && before != "fails" && before != "from" && before != "ensures" { return .Some(i) }
+            i = skip_braces(code, i, end)
+            continue
+        }
+        if parens == 0 && is_word(c) && !is_word(code.byte(i - 1)) {
+            let .Some(t) = next_path(code, i, end) else { return .None }
+            let word = code[t.start..t.end]
+            if word == "fn" || word == "pub" || word == "priv" || word == "struct" || word == "impl" { return .None }
+            i = t.end
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+@derive(Copy)
+priv enum NetFnRole { Plain, Root, Presentation, Host }
+
+priv struct SourceFn {
+    file: u64
+    /// `Presenter.update`, or a bare name.
+    full: str
+    short: str
+    start: u64
+    end: u64
+    role: NetFnRole
+    in_sim_module: bool = false
+}
+
+priv struct SourceType {
+    file: u64
+    name: str
+    derives: str
+    open: u64
+    end: u64
+}
+
+priv struct SourceIndex {
+    files: Vec<MaskedSource> = []
+    fns: Vec<SourceFn> = []
+    types: Vec<SourceType> = []
+}
+
+priv fn in_presentation_section(marks: [(u64, bool)], at: u64) -> bool {
+    let inside = false
+    for m in marks {
+        if m.0 < at { inside = m.1 }
+    }
+    inside
+}
+
+/// The file's own name in lower case, without its directory.
+priv fn file_stem(path: str) -> str {
+    let slash = path.rfind("/") catch { NotFound => return std.text.lower(path) }
+    std.text.lower(path[slash + 1..])
+}
+
+priv fn fn_role(full: str, short: str, presentation: bool) -> NetFnRole {
+    let owned = full.contains("Present")
+    if short == "step_seats" || (short == "step" && !owned && !presentation) { return .Root }
+    if presentation || owned || short.starts_with("present") || short == "render" || short.starts_with("render_") { return .Presentation }
+    if short == "main" { return .Host }
+    if short.starts_with("step_") { return .Root }
+    .Plain
+}
+
+priv fn index_items(mut ix: SourceIndex, file: u64, path: str, from: u64, end: u64, owner: str) {
+    let code = ix.files[file].code.clone()
+    let marks = ix.files[file].marks.clone()
+    let stem = file_stem(path)
+    let presentation_file = stem.contains("present") || stem.contains("view")
+    let i = from
+    let header = from
+    while i < end {
+        let c = code.byte(i)
+        if c == '{' {
+            i = skip_braces(code, i, end)
+            header = i
+            continue
+        }
+        if !is_word(c) {
+            i += 1
+            continue
+        }
+        let .Some(t) = next_path(code, i, end) else { return }
+        i = t.end
+        let word = code[t.start..t.end]
+        let presentation = presentation_file || in_presentation_section(marks, t.start)
+        match word {
+            "fn" => {
+                let .Some(name) = next_path(code, i, end) else { return }
+                // `fn(T) -> R` is a type.
+                if code.byte(skip_space(code, i)) == '(' { continue }
+                let bare = code[name.start..name.end].clone()
+                let full = if owner.is_empty() { bare.clone() } else { "$owner.$bare" }
+                let short = last_segment(bare)
+                i = name.end
+                let .Some(open) = body_open(code, name.end, end) else { continue }
+                i = skip_braces(code, open, end)
+                ix.fns.push(SourceFn { file, role: fn_role(full, short, presentation), full, short, start: t.start, end: i })
+                header = i
+            }
+            "impl" | "trait" | "service" | "layer" | "test" => {
+                let open = i
+                while open < end && code.byte(open) != '{' { open += 1 }
+                if open == end { return }
+                let title = code[i..open].clone()
+                i = skip_braces(code, open, end)
+                header = i
+                if word == "test" { continue }
+                let halves = title.split(" for ")
+                let subject = halves.pop() ?? ""
+                let .Some(name) = next_path(subject, 0, subject.len()) else { continue }
+                // An impl's generic parameters come before the type it is for.
+                let named = if subject.trim().starts_with("<") { "" } else { subject[name.start..name.end].clone() }
+                index_items(mut ix, file, path, open + 1, i - 1, named)
+            }
+            "struct" | "enum" => {
+                let .Some(name) = next_path(code, i, end) else { return }
+                let open = name.end
+                while open < end && code.byte(open) != '{' { open += 1 }
+                if open == end { return }
+                i = skip_braces(code, open, end)
+                if !presentation && !code[name.start..name.end].contains("Present") {
+                    ix.types.push(SourceType {
+                        file, name: code[name.start..name.end].clone(), derives: code[header..t.start].clone(), open: open + 1, end: i - 1
+                    })
+                }
+                header = i
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn index_sources(sources: [NetSourceFile]) -> SourceIndex {
+    let ix = SourceIndex {}
+    for f in 0..sources.len() {
+        ix.files.push(mask_source(sources[f].text))
+        let first = ix.fns.len()
+        index_items(mut ix, f, sources[f].path, 0, ix.files[f].code.len(), "")
+        let stem = file_stem(sources[f].path)
+        let sim = stem.contains("sim")
+        for m in ix.files[f].marks { sim = sim || !m.1 }
+        for k in first..ix.fns.len() { sim = sim || ix.fns[k].role is .Root }
+        for k in first..ix.fns.len() { ix.fns[k].in_sim_module = sim }
+    }
+    ix
+}
+
+/// Marks every function reachable by name from `from`. Blood has no dynamic dispatch, so a name
+/// match can only include too much. Presentation is followed only when the whole name is written,
+/// because a method such as `update` may belong to either side.
+priv fn reach(ix: SourceIndex, from: (SourceFn) -> bool) -> Vec<bool> {
+    let seen = Vec.filled<bool>(ix.fns.len(), false)
+    let queue: Vec<u64> = []
+    for i in 0..ix.fns.len() {
+        if from(ix.fns[i]) {
+            seen[i] = true
+            queue.push(i)
+        }
+    }
+    let at: u64 = 0
+    while at < queue.len() {
+        let f = queue[at]
+        at += 1
+        let code: view str = ix.files[ix.fns[f].file].code
+        let end = ix.fns[f].end
+        let i = ix.fns[f].start
+        while next_path(code, i, end) is .Some(t) {
+            i = t.end
+            if t.end >= end || (code.byte(t.end) != '(' && code.byte(t.end) != '<') { continue }
+            let called = code[t.start..t.end].clone()
+            let short = last_segment(called)
+            for k in 0..ix.fns.len() {
+                if seen[k] || ix.fns[k].short != short { continue }
+                if (ix.fns[k].role is .Presentation | .Host) && ix.fns[k].full != called && !called.ends_with(".${ix.fns[k].full}") { continue }
+                seen[k] = true
+                queue.push(k)
+            }
+        }
+    }
+    seen
+}
+
+priv fn line_at(code: str, at: u64) -> u32 { (code[0..at].count("\n") + 1).to_u32() }
+
+priv struct SourceRule {
+    kind: NetFindingKind
+    message: str
+    fix: str
+}
+
+priv fn forbidden_call(path: str) -> Option<SourceRule> {
+    if is_under(path, "std.sys.Clock") || is_under(path, "std.time.Timer") || is_under(path, "Instant") || is_under(path, "std.time.Instant")
+        || last_segment(path) == "now_ns" || is_under(path, "Clock") {
+        return .Some(SourceRule { kind: .WallClock, message: "shared simulation reads a wall clock", fix: NET_FIX_WALL_CLOCK })
+    }
+    if is_under(path, "std.sys.Random") || is_under(path, "std.sys.random") {
+        return .Some(SourceRule { kind: .UnseededRandomness, message: "shared simulation draws unseeded randomness", fix: NET_FIX_RANDOM })
+    }
+    if path.starts_with("std.sys.") || is_under(path, "std.os") {
+        return .Some(SourceRule { kind: .ExternalIo, message: "shared simulation touches the operating system", fix: NET_FIX_IO })
+    }
+    if path == "std.f32.fma" || path == "std.f64.fma" {
+        return .Some(SourceRule {
+            kind: .ExplicitFma, message: "fused multiply-add rounds once, unlike the separate operations other code paths use", fix: NET_FIX_FMA
+        })
+    }
+    .None
+}
+
+priv fn source_finding(sources: [NetSourceFile], code: str, file: u64, at: u64, rule: SourceRule, call: str, scope: str) -> StructuralFinding {
+    let line = line_at(code, at)
+    StructuralFinding {
+        kind: rule.kind, call: call.clone(), file: sources[file].path.clone(), line, location: "${sources[file].path}:$line"
+        scope: scope.clone(), message: rule.message.clone(), fix: rule.fix.clone()
+    }
+}
+
+priv const UNORDERED_WALKS: [str; 12] = [
+    "for_each", "for_each_mut", "keys", "values", "entries", "items", "keys_view", "values_view", "values_view_mut"
+    "items_view", "into_entries", "retain"
+]
+
+priv fn is_hashed_type(path: str) -> bool { path == "Map" || path == "Set" || path == "std.Map" || path == "std.Set" }
+
+/// Names declared with a Map or Set type, or bound to a new one, in `code[from..end]`.
+priv fn hashed_names(code: str, from: u64, end: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = from
+    while next_path(code, i, end) is .Some(t) {
+        i = t.end
+        let path = code[t.start..t.end].clone()
+        if path.ends_with(".new") { path = path[0..path.len() - 4].clone() }
+        if !is_hashed_type(path) { continue }
+        let at = code.rskip_bytes(t.start) { c => c == ' ' }
+        if at == 0 { continue }
+        let mark = code.byte(at - 1)
+        if mark != ':' && mark != '=' { continue }
+        let name = word_before(code, at - 1)
+        if !name.is_empty() && !out.contains(name) { out.push(name) }
+    }
+    out
+}
+
+/// Field names that hold a Map or Set as seen from one file. The scan does not infer types, so a
+/// name this file declares itself wins over the same name in another file.
+priv fn hashed_fields(ix: SourceIndex, file: u64) -> Vec<str> {
+    let here: Vec<str> = []
+    let out: Vec<str> = []
+    for ty in ix.types {
+        if ty.file != file { continue }
+        for f in type_fields(ix.files[file].code, ty) { here.push(f.name.clone()) }
+    }
+    for ty in ix.types {
+        for name in hashed_names(ix.files[ty.file].code, ty.open, ty.end) {
+            if ty.file == file || !here.contains(name) { out.push(name.clone()) }
+        }
+    }
+    out
+}
+
+/// Iteration over a hashed collection, either `m.for_each(..)` or `for x in m`. A sort later in
+/// the function counts as fixing the order.
+priv fn walks_hashed(code: str, t: PathToken, end: u64, locals: Vec<str>, fields: Vec<str>) -> bool {
+    if code[t.end..end].contains(".sort(") || code[t.end..end].contains(".sort_by(") { return false }
+    let whole = code[t.start..t.end].clone()
+    let parts = whole.split(".")
+    let called = t.end < code.len() && (code.byte(t.end) == '(' || code.byte(skip_space(code, t.end)) == '{')
+    if called && parts.len() >= 2 {
+        for walk in UNORDERED_WALKS {
+            if parts[parts.len() - 1] != walk { continue }
+            let receiver = parts[parts.len() - 2]
+            return if parts.len() == 2 { locals.contains(receiver) } else { fields.contains(receiver) }
+        }
+    }
+    if word_before(code, t.start) != "in" { return false }
+    let name = parts[parts.len() - 1]
+    if parts.len() == 1 { locals.contains(name) } else { fields.contains(name) }
+}
+
+priv struct StateField {
+    name: str
+    type_text: str
+    at: u64
+}
+
+/// Fields of a struct, or variants of an enum with their payload as the type.
+priv fn type_fields(code: str, ty: SourceType) -> Vec<StateField> {
+    let out: Vec<StateField> = []
+    let start = ty.open
+    let depth: u64 = 0
+    for i in ty.open..=ty.end {
+        let c: u8 = if i == ty.end { '\n' } else { code.byte(i) }
+        if c == '(' || c == '{' || c == '<' || c == '[' { depth += 1 }
+        if (c == ')' || c == '}' || c == '>' || c == ']') && depth > 0 && !(c == '>' && i > 0 && code.byte(i - 1) == '-') { depth -= 1 }
+        if (c != '\n' && c != ',') || (depth > 0 && i != ty.end) { continue }
+        let text: view str = code[start..i]
+        let from: u64 = 0
+        start = i + 1
+        while next_path(text, from, text.len()) is .Some(t) {
+            from = t.end
+            let word: view str = text[t.start..t.end]
+            // Attributes such as `@std.Json(omit_empty)` share the line or precede it.
+            if t.start > 0 && text.byte(t.start - 1) == '@' { break }
+            if word == "pub" || word == "priv" { continue }
+            let rest = text[t.end..].clone()
+            let value = rest.find("=") ?? rest.len()
+            out.push(StateField { name: word.to_owned(), type_text: rest[0..value].clone(), at: start - 1 - text.len() + t.start })
+            break
+        }
+    }
+    out
+}
+
+/// The unsupported part of a field type, with its fix.
+priv fn unsupported_type(ix: SourceIndex, type_text: str) -> Option<(str, str)> {
+    let i: u64 = 0
+    while next_path(type_text, i, type_text.len()) is .Some(t) {
+        i = t.end
+        let path = type_text[t.start..t.end].clone()
+        let last = last_segment(path)
+        if last == "Map" || last == "Set" || last == "OrderedMap" || last == "SecureMap" { return .Some((path, NET_FIX_STATE_MAP)) }
+        for bad in ["Fd", "Ptr", "Shared", "Channel", "Sink", "Mutex", "Atomic", "Socket"] {
+            if last == bad { return .Some((path, NET_FIX_STATE_HANDLE)) }
+        }
+        if path == "fn" || path.starts_with("std.sys.") || path.starts_with("std.os.") || path == "std.json.Value" {
+            return .Some((path, NET_FIX_STATE_HANDLE))
+        }
+        let declared = false
+        for ty in ix.types { declared = declared || ty.name == last }
+        if last.ends_with("Handle") && !declared { return .Some((path, NET_FIX_STATE_HANDLE)) }
+    }
+    if type_text.contains("->") { return .Some((type_text.trim_start().replace(": ", "").trim(), NET_FIX_STATE_HANDLE)) }
+    .None
+}
+
+priv fn type_mentions(type_text: str, name: str) -> bool {
+    let i: u64 = 0
+    while next_path(type_text, i, type_text.len()) is .Some(t) {
+        i = t.end
+        if last_segment(type_text[t.start..t.end].clone()) == name { return true }
+    }
+    false
+}
+
+priv fn check_state_type(sources: [NetSourceFile], ix: SourceIndex, index: u64, path: str, depth: u64, mut out: Vec<StructuralFinding>) {
+    let ty = ix.types[index]
+    let code = ix.files[ty.file].code.clone()
+    for f in type_fields(code, ty) {
+        let at = "$path.${f.name}"
+        if unsupported_type(ix, f.type_text) is .Some((bad, fix)) {
+            let rule = SourceRule { kind: .UnsupportedStateField, message: "AutoStateCodec cannot serialize $at deterministically", fix }
+            out.push(source_finding(sources, code, ty.file, f.at, rule, bad, at))
+            continue
+        }
+        if depth == 8 { continue }
+        for k in 0..ix.types.len() {
+            if k != index && type_mentions(f.type_text, ix.types[k].name) { check_state_type(sources, ix, k, at, depth + 1, mut out) }
+        }
+    }
+}
+
+/// Structs that hold match state: serializable, and named State or given a schema. Without one,
+/// every serializable struct is held to the same rule.
+priv fn check_state_fields(sources: [NetSourceFile], ix: SourceIndex, mut out: Vec<StructuralFinding>) {
+    let state: Vec<u64> = []
+    for strict in [true, false] {
+        if !state.is_empty() { break }
+        for i in 0..ix.types.len() {
+            let ty = ix.types[i]
+            if ty.derives.contains("Json") && (!strict || ty.name.contains("State") || ty.derives.contains("JsonSchema")) { state.push(i) }
+        }
+    }
+    for i in state {
+        let nested = false
+        for other in state {
+            if other == i { continue }
+            let holder = ix.types[other]
+            for f in type_fields(ix.files[holder.file].code, holder) { nested = nested || type_mentions(f.type_text, ix.types[i].name) }
+        }
+        if !nested { check_state_type(sources, ix, i, ix.types[i].name, 0, mut out) }
+    }
+}
+
+/// Checks simulation source text. Only code reachable from a step counts as simulation. In a
+/// module that holds a step, so does anything neither `main` nor presentation reaches.
+pub fn scan_net_sources(sources: [NetSourceFile]) -> StructuralAnalysisEvidence {
+    let level = core.EvidenceLevel.Structural.label()
+    if sources.is_empty() {
+        return StructuralAnalysisEvidence { level, status: .Unverified, detail: "no Blood source was scanned" }
+    }
+    let ix = index_sources(sources)
+    let sim = reach(ix) { f => f.role is .Root }
+    let other = reach(ix) { f => f.role is .Presentation | .Host }
+    let fields = [hashed_fields(ix, i) for i in 0..ix.files.len()]
+    let out = StructuralAnalysisEvidence { level, status: .Pass, sources_scanned: sources.len().to_u32() }
+    for k in 0..ix.fns.len() {
+        let f = ix.fns[k]
+        let counted = sim[k] || (f.in_sim_module && !other[k])
+        if counted { out.simulation_functions += 1 }
+        if f.role is .Presentation { out.presentation_functions += 1 }
+        if !counted && !(f.role is .Presentation) { continue }
+        let code: view str = ix.files[f.file].code
+        let locals = hashed_names(code, f.start, f.end)
+        let i = f.start
+        while next_path(code, i, f.end) is .Some(t) {
+            i = t.end
+            let call = code[t.start..t.end].clone()
+            if forbidden_call(call) is .Some(rule) {
+                if counted {
+                    out.findings.push(source_finding(sources, code, f.file, t.start, rule, call, f.full))
+                } else {
+                    out.allowed_presentation_calls.push("${sources[f.file].path}:${line_at(code, t.start)} $call in ${f.full}")
+                }
+            } else if counted && walks_hashed(code, t, f.end, locals, fields[f.file]) {
+                let rule = SourceRule { kind: .UnorderedIteration, message: "shared simulation depends on Map or Set iteration order", fix: NET_FIX_ITERATION }
+                out.findings.push(source_finding(sources, code, f.file, t.start, rule, call, f.full))
+            }
+        }
+    }
+    check_state_fields(sources, ix, mut out.findings)
+    out.findings.sort_by { a, b =>
+        let by_file = a.file.cmp(b.file)
+        if by_file != .Equal { by_file } else { a.line.cmp(b.line) }
+    }
+    if !out.findings.is_empty() {
+        out.status = .Fail
+        out.detail = "${out.findings.len()} findings in shared simulation or authoritative state"
+    } else if out.simulation_functions == 0 {
+        // Finding nothing because nothing was recognized is not a pass.
+        out.status = .Unverified
+        out.detail = "no step or step_seats function was found, so no simulation code was checked"
+    } else {
+        out.detail = "no forbidden call in ${out.simulation_functions} simulation functions and no unsupported state field"
+    }
+    out
+}
+
+/// The same finding for a compiled state type, from `project.validate_state_schema<S>()`.
+pub fn schema_findings(type_name: str, issues: [project.StateSchemaDiagnostic]) -> Vec<StructuralFinding> {
+    [StructuralFinding {
+        kind: .UnsupportedStateField, call: d.reason.clone(), file: "", line: 0, location: "compiled schema", scope: "$type_name.${d.field_path}"
+        message: "AutoStateCodec cannot serialize $type_name.${d.field_path} deterministically"
+        fix: if d.reason.contains("map") { NET_FIX_STATE_MAP } else { d.remedy.clone() }
+    } for d in issues]
+}
+
+priv fn net_io_error(e: std.sys.IoError) -> NetAnalyzerError { NetAnalyzerError { detail: "$e" } }
+
+priv fn collect_sources(dir: str, shown: str, nested: bool, mut out: Vec<NetSourceFile>, mut bytes: u64) needs { std.sys.Fs } fails { NetAnalyzerError } {
+    let entries = std.sys.Fs.list(dir) catch { e => fail net_io_error(e) }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let path = std.path.join(dir, e.name)
+        let label = if shown.is_empty() { e.name.clone() } else { "$shown/${e.name}" }
+        // Links are skipped, so a scan cannot leave the project or loop.
+        if e.kind is .Dir && nested { collect_sources(path, label, true, mut out, mut bytes)? }
+        if !(e.kind is .File) || !e.name.ends_with(".blood") || e.name.ends_with("_tests.blood")
+            || e.name == "package.blood" || e.name == "workspace.blood" { continue }
+        bytes += (std.sys.Fs.stat(path) catch { x => fail net_io_error(x) }).len
+        if out.len() == NET_MAX_SOURCE_FILES || bytes > NET_MAX_SOURCE_BYTES {
+            fail NetAnalyzerError { detail: "the project has more than $NET_MAX_SOURCE_FILES source files or $NET_MAX_SOURCE_BYTES bytes of source" }
+        }
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { path: p, .. } => fail NetAnalyzerError { detail: "cannot read $p" }
+            std.Malformed { at } => fail NetAnalyzerError { detail: "$label is not UTF-8 (byte $at)" }
+        }
+        out.push(NetSourceFile { path: label, text })
+    }
+}
+
+/// Every non-test Blood source under `root/src`, or directly in `root` when it has no `src`.
+pub fn read_net_sources(root: str) -> Vec<NetSourceFile> needs { std.sys.Fs } fails { NetAnalyzerError } {
+    let out: Vec<NetSourceFile> = []
+    let bytes: u64 = 0
+    let src = std.path.join(root, "src")
+    if std.sys.Fs.exists(src) catch { e => fail net_io_error(e) } {
+        collect_sources(src, "src", true, mut out, mut bytes)?
+    } else {
+        collect_sources(root, "", false, mut out, mut bytes)?
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct NetProjectName { name: str }
+
+priv fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() }
+
+/// The project's declared name, from game.json or its package manifest.
+pub fn net_project_name(root: str) -> Option<str> needs { std.sys.Fs } {
+    if read_optional(std.path.join(root, "game.json")) is .Some(text) && (try std.json.decode<NetProjectName>(text)) is .Ok(p) {
+        return .Some(p.name.clone())
+    }
+    let .Some(manifest) = read_optional(std.path.join(root, "package.blood")) else { return .None }
+    let at = manifest.find("name:") ?? return .None
+    let open = manifest.find_from("\"", at) ?? return .None
+    let close = manifest.find_from("\"", open + 1) ?? return .None
+    .Some(manifest[open + 1..close].clone())
+}
+
+/// What the CLI and MCP analyze before any option applies. `root` must hold a project. Without it
+/// they look in `workspace`, and when that holds none the built-in starter stands in unscanned.
+pub fn default_net_intent(root: Option<str>, workspace: str = ".") -> NetAnalysisIntent needs { std.sys.Fs } fails { NetAnalyzerError } {
+    let out = NetAnalysisIntent {
+        project_name: NET_REFERENCE_PROJECT, hardware_label: net_host_label(), build_label: "myaku ${core.ENGINE_VERSION}"
+    }
+    let dir = if root is .Some(given) { given.clone() } else { workspace.clone() }
+    let name = net_project_name(dir)
+    let has_src = std.sys.Fs.exists(std.path.join(dir, "src")) catch { e => fail net_io_error(e) }
+    if name.is_none() && !has_src {
+        if root is .Some(given) { fail NetAnalyzerError { detail: "$given has no game.json, package.blood or src directory" } }
+        return out
+    }
+    out.project_root = .Some(dir)
+    out.project_name = name ?? "unnamed"
+    out
+}
+
+/// The operating system this build targets. Reading the processor needs a C call, which this
+/// package may not make, so a caller that wants a finer hardware label supplies its own.
+priv fn net_host_label() -> str {
+    match std.os.target() {
+        .MacOs => "macos"
+        .Linux => "linux"
+        .Windows => "windows"
+        .Wasm => "wasm"
+    }
+}
+
+// Observed evidence: native runs
+
+priv struct TickTrace {
+    hashes: Vec<u64> = []
+    checkpoints: Vec<project.ProjectCheckpoint> = []
+}
+
+priv fn run_suffix<G: project.ProjectGameMultiSeat>(mut game: G, tape: project.MultiSeatInputTape, map: Option<core.ActionMapId>) -> TickTrace fails { project.Error } {
+    let out = TickTrace { hashes: [game.state_hash()], checkpoints: [game.checkpoint()?] }
+    let batch = project.TypedEvents.new()
+    for i in game.tick()..tape.total_ticks {
+        project.checked_step_seats(mut game, tape.frames[i].inputs, map, mut batch)?
+        out.hashes.push(game.state_hash())
+        out.checkpoints.push(game.checkpoint()?)
+    }
+    out
+}
+
+/// The first row where two traces disagree, with the field when the checkpoints show one.
+priv fn first_difference(a: TickTrace, b: TickTrace, offset: u64) -> Option<(u64, Option<str>)> fails { project.Error } {
+    for i in 0..b.hashes.len() {
+        let want = a.checkpoints[i + offset]
+        let got = b.checkpoints[i]
+        if a.hashes[i + offset] == b.hashes[i] && want.payload_json == got.payload_json { continue }
+        let diff = project.diff_json_states(want.payload_json, got.payload_json)?
+        return .Some((i + offset, if diff is .Some(d) { .Some(d.field_path.clone()) } else { .None }))
+    }
+    .None
+}
+
+/// Replays a tape twice, then restores the tape's interior checkpoint into a fresh game and
+/// continues. Each result is reported on its own, so one can fail while the other passes.
+pub fn observe_net_game<G: project.ProjectGameMultiSeat + std.Storable>(
+    tape: project.MultiSeatInputTape
+    map: Option<core.ActionMapId>
+    create: () -> Result<G, project.Error> from {}
+) -> (RepeatabilityEvidence, CheckpointEquivalenceEvidence) fails { project.Error } {
+    tape.validate_for_map(map)?
+    let game_a = create()?
+    let game_b = create()?
+    let a = run_suffix(mut game_a, tape, map)?
+    let b = run_suffix(mut game_b, tape, map)?
+    let last = tape.total_ticks
+    let repeat = RepeatabilityEvidence {
+        status: .Pass, ticks: last, first_hash: net_hex(a.hashes[last]), second_hash: net_hex(b.hashes[last])
+        detail: "two runs agree on every state hash and checkpoint through tick $last"
+    }
+    if first_difference(a, b, 0)? is .Some((tick, field)) {
+        repeat.status = .Fail
+        repeat.first_divergent_tick = .Some(tick)
+        repeat.detail = "two runs of one tape first differ at tick $tick in ${field ?? "the state hash"}"
+        repeat.field_path = field
+    }
+    let at = tape.resolved_checkpoint_tick()
+    let check = CheckpointEquivalenceEvidence {
+        status: .Pass, checkpoint_tick: at, suffix_ticks: last - at
+        detail: "a fresh game restored at tick $at matches the original through tick $last"
+    }
+    let fresh = create()?
+    let wire = project.ProjectCheckpoint.parse_json(a.checkpoints[at].encode_json())?
+    let restored: Result<(), project.Error> = try project.restore_multi_seat_game(mut fresh, wire)
+    if restored is .Err(e) {
+        check.status = .Fail
+        check.first_divergent_tick = .Some(at)
+        check.detail = "restore at tick $at failed: ${e.detail()}"
+        return (repeat, check)
+    }
+    let c = run_suffix(mut fresh, tape, map)?
+    if first_difference(a, c, at)? is .Some((tick, field)) {
+        check.status = .Fail
+        check.first_divergent_tick = .Some(tick)
+        check.detail = "the restored game first differs at tick $tick in ${field ?? "the state hash"}"
+        check.field_path = field
+    }
+    (repeat, check)
+}
+
+/// `ball.spin.x` names one component. Report the vector the codec has to carry.
+priv fn vector_field(leaf: str) -> str {
+    for axis in [".x", ".y", ".z", ".w"] {
+        if leaf.ends_with(axis) { return leaf[0..leaf.len() - 2].clone() }
+    }
+    leaf.clone()
+}
+
+/// Saves the match through `codec` at `checkpoint_tick`, restores it into a fresh state and keeps
+/// stepping beside the original. States are compared field by field, because a codec that forgets
+/// a field usually forgets to hash it too. `step` advances a state by one row of `tape`.
+pub fn analyze_custom_codec_restore<S: std.Json + std.Clone + std.Storable, C: project.StateCodec<S>>(
+    name: str
+    codec: C
+    dimension: project.ProjectDimension
+    initial: S
+    ticks: u64
+    checkpoint_tick: u64
+    step: (mut S, u64) -> Option<project.Error>
+) -> CodecRestoreEvidence fails { project.Error } {
+    if checkpoint_tick == 0 || checkpoint_tick >= ticks {
+        fail .Validation { detail: "the checkpoint must be inside the tape" }
+    }
+    let original = initial.clone()
+    for tick in 0..checkpoint_tick {
+        if step(mut original, tick) is .Some(e) { fail e.clone() }
+    }
+    let out = CodecRestoreEvidence { codec: name.clone(), status: .Pass, checkpoint_tick, detail: "the codec restored every field and the replayed suffix matched" }
+    let saved = codec.encode_checkpoint(checkpoint_tick, dimension, original)?
+    let wire = project.ProjectCheckpoint.parse_json(saved.encode_json())?
+    let decoded: Result<S, project.Error> = try codec.decode_checkpoint(wire, dimension)
+    let restored: S = match decoded {
+        .Ok(s) => s.clone()
+        .Err(e) => {
+            out.status = .Fail
+            out.first_divergent_tick = .Some(checkpoint_tick)
+            out.detail = "the codec refused its own checkpoint at tick $checkpoint_tick: ${e.detail()}"
+            return out
+        }
+    }
+    if project.diff_states(original, restored)? is .Some(d) {
+        // An omitted field is missing from the payload as a whole.
+        let field = vector_field(d.field_path)
+        if project.diff_json_states(std.json.encode(original), wire.payload_json)? is .Some(lost)
+            && lost.value_b == "<missing>" && d.field_path.starts_with(lost.field_path) { field = lost.field_path.clone() }
+        out.status = .Fail
+        out.first_divergent_tick = .Some(checkpoint_tick)
+        out.leaf_path = .Some(d.field_path.clone())
+        out.expected = d.value_a.clone()
+        out.restored = d.value_b.clone()
+        out.hash_missed_it = codec.hash_state(original)? == codec.hash_state(restored)?
+        out.detail = "$field did not survive the restore at tick $checkpoint_tick"
+        out.field_path = .Some(field)
+    }
+    for tick in checkpoint_tick..ticks {
+        if step(mut original, tick) is .Some(e) { fail e.clone() }
+        let failed = step(mut restored, tick)
+        if failed is .Some(e) {
+            out.status = .Fail
+            out.first_affected_step = .Some(tick + 1)
+            out.first_divergent_tick = .Some(out.first_divergent_tick ?? (tick + 1))
+            out.detail.push("; the restored match failed at tick ${tick + 1}: ${e.detail()}")
+            break
+        }
+        if project.diff_states(original, restored)? is .Some(d) {
+            out.status = .Fail
+            out.first_affected_step = .Some(tick + 1)
+            out.affected_field = .Some(d.field_path.clone())
+            if out.first_divergent_tick.is_none() {
+                out.first_divergent_tick = .Some(tick + 1)
+                out.field_path = .Some(vector_field(d.field_path))
+                out.leaf_path = .Some(d.field_path.clone())
+                out.expected = d.value_a.clone()
+                out.restored = d.value_b.clone()
+                out.detail = "the restored match first differs at tick ${tick + 1} in ${d.field_path}"
+            }
+            break
+        }
+    }
+    out
+}
+
+priv fn reference_tape(seed: u64, seats: u8) -> project.MultiSeatInputTape fails { project.Error } {
+    let map = pingpong3d_mp.mp_action_map_id()
+    if seats == 4 { pingpong3d_mp.doubles_rally_tape(seed, map)? } else { pingpong3d_mp.singles_rally_tape(seed, map)? }
+}
+
+/// Tests a codec for the built-in reference game on its scripted rally.
+pub fn analyze_reference_codec<C: project.StateCodec<pingpong3d_mp.MpMatchState>>(
+    name: str, codec: C, seed: u64 = pingpong3d_mp.PROOF_SEED, seats: u8 = 2
+) -> CodecRestoreEvidence fails { project.Error } {
+    let tape = reference_tape(seed, seats)?
+    let map = pingpong3d_mp.mp_action_map_id()
+    let batch = project.TypedEvents.new()
+    let initial = pingpong3d_mp.MpMatchState.new_match(seed, seats)?
+    analyze_custom_codec_restore(name, codec, .Dim3D, initial, tape.total_ticks, tape.resolved_checkpoint_tick()) { mut state, tick =>
+        let game = pingpong3d_mp.PingPongMp { state: state.clone() }
+        let stepped: Result<(), project.Error> = try project.checked_step_seats(mut game, tape.frames[tick].inputs, .Some(map), mut batch)
+        state = game.state.clone()
+        stepped.err()
+    }?
+}
+
+priv fn p99(move samples: Vec<u64>) -> u64 {
+    if samples.is_empty() { return 0 }
+    samples.sort()
+    samples[(samples.len() - 1) * 99 / 100]
+}
+
+priv fn us_since(start: u64, now: u64) -> u64 { (now.saturating_sub(start) + 999) / 1000 }
+
+/// Times the reference game with the caller's nanosecond clock. This package reads none itself.
+/// Each simulation sample is a step with its state hash. Each resimulation sample restores a
+/// state and replays 16 ticks. Returns an empty set when the reference game cannot stand in.
+pub fn measure_net_timings(intent: NetAnalysisIntent, now_ns: () -> u64) -> ObservedBudgetMeasurements fails { NetAnalyzerError } {
+    let out = ObservedBudgetMeasurements {
+        build_label: intent.build_label.clone(), hardware_label: intent.hardware_label.clone(), scenario_name: intent.scenario_name.clone()
+    }
+    if !covers_reference(intent) { return out }
+    try {
+        let tape = reference_tape(intent.seed, intent.seat_count)?
+        let map: Option<core.ActionMapId> = .Some(pingpong3d_mp.mp_action_map_id())
+        let batch = project.TypedEvents.new()
+        let sim: Vec<u64> = []
+        let resim: Vec<u64> = []
+        for _ in 0..4 {
+            let game = pingpong3d_mp.PingPongMp.new(intent.seed, intent.seat_count)?
+            for frame in tape.frames {
+                let start = now_ns()
+                project.checked_step_seats(mut game, frame.inputs, map, mut batch)?
+                let _ = game.state_hash()
+                sim.push(us_since(start, now_ns()))
+            }
+            let world = pingpong3d_mp.PingPongMp.new(intent.seed, intent.seat_count)?
+            for tick in 0..tape.total_ticks - NET_RESIM_WINDOW {
+                if tick % 4 == 0 {
+                    let start = now_ns()
+                    let back = pingpong3d_mp.PingPongMp { state: world.state.clone() }
+                    for k in tick..tick + NET_RESIM_WINDOW {
+                        project.checked_step_seats(mut back, tape.frames[k].inputs, map, mut batch)?
+                        let _ = back.state_hash()
+                    }
+                    resim.push(us_since(start, now_ns()))
+                }
+                project.checked_step_seats(mut world, tape.frames[tick].inputs, map, mut batch)?
+            }
+        }
+        out.p99_sim_us = .Some(p99(move sim))
+        out.p99_resim_us = .Some(p99(move resim))
+    } catch { e => fail NetAnalyzerError { detail: "timing run failed: ${e.detail()}" } }
+    out
+}
+
+/// The reference runs describe this project only when they are of this project, at its settings.
+priv fn covers_reference(intent: NetAnalysisIntent) -> bool {
+    intent.project_name == NET_REFERENCE_PROJECT && (intent.seat_count == 2 || intent.seat_count == 4)
+        && intent.tick_rate_hz == pingpong3d_mp.TICK_RATE
+}
+
+priv const KNOWN_PLATFORMS: [str; 5] = ["macos-arm64", "linux-x86_64", "linux-arm64", "windows-x86_64", "web-wasm32"]
+
+priv fn platform_evidence(intent: NetAnalysisIntent) -> Vec<PlatformEvidence> {
+    let out: Vec<PlatformEvidence> = []
+    for platform in intent.target_platforms {
+        let known = false
+        for k in KNOWN_PLATFORMS { known = known || k == platform }
+        let verified = intent.verified_platforms.contains(platform)
+        let detail = if verified {
+            "the caller supplied a compared D2/D3 replay receipt"
+        } else if !known {
+            "unknown platform with no replay receipt; check that the engine targets it, then compare tools/replay_matrix receipts"
+        } else {
+            "no replay receipt; a local pass does not establish parity, so compare tools/replay_matrix receipts from a native runner"
+        }
+        out.push(PlatformEvidence { platform: platform.clone(), known, status: if verified { .Pass } else { .Unverified }, detail })
+    }
+    out
+}
+
+priv fn budget_check(metric: str, unit: str, value: Option<u64>, budget: u64, source: str, stale: bool) -> NetBudgetCheck {
+    let status: NetBudgetStatus = match value {
+        .None => if stale { .Stale } else { .Unverified }
+        .Some(v) => if v > budget { .Over } else { .Within }
+    }
+    NetBudgetCheck { metric: metric.clone(), measured: value, budget, unit: unit.clone(), source: if value.is_none() { "missing" } else { source.clone() }, status }
+}
+
+/// Why a measurement set does not describe this run, if it does not.
+priv fn stale_reason(m: ObservedBudgetMeasurements, intent: NetAnalysisIntent) -> Option<str> {
+    for (name, had, want) in [
+        ("build", m.build_label.clone(), intent.build_label.clone()), ("hardware", m.hardware_label.clone(), intent.hardware_label.clone())
+        ("scenario", m.scenario_name.clone(), intent.scenario_name.clone())
+    ] {
+        if !had.is_empty() && had != want { return .Some("measurements are stale: $name was '$had' and is now '$want'") }
+    }
+    .None
+}
+
+/// Picks the caller's fixed value, then the host's, then the one the engine just computed.
+priv fn pick(fixed: Option<u64>, host: Option<u64>, computed: Option<u64>) -> (Option<u64>, str) {
+    if fixed.is_some() { return (fixed, "fixed") }
+    if host.is_some() { return (host, "measured") }
+    (computed, "measured")
+}
+
+priv fn kbps(bytes: u64, ticks: u64, hz: u64) -> u64 { (bytes * 8 * hz + ticks * 1000 - 1) / (ticks * 1000) }
+
+priv fn typical_session(intent: NetAnalysisIntent) -> pingpong3d_mp.LiveSessionConfig {
+    let link = pingpong3d_mp.link_from_rtt(50)
+    pingpong3d_mp.LiveSessionConfig {
+        seed: intent.seed, seat_count: intent.seat_count, authority_model: .AuthoritativeConsensus, net_seed: intent.seed
+        lead_bounds: myaku_net.LeadBounds { min_ticks: 3, max_ticks: 3 }, links: Vec.filled(intent.seat_count.to_u64(), link)
+    }
+}
+
+/// Runs the reference game where it can stand in for the project, and otherwise reports what is
+/// missing. `host` carries timings from `measure_net_timings`.
+pub fn observe_net_evidence(intent: NetAnalysisIntent, host: Option<ObservedBudgetMeasurements> = .None) -> ObservedAnalysisEvidence
+    fails { project.Error, myaku_net.Error } {
+    let covers = covers_reference(intent)
+    let absent = "not run: no compiled copy of ${intent.project_name} at ${intent.seat_count} seats and ${intent.tick_rate_hz} Hz is linked into this engine"
+    let out = ObservedAnalysisEvidence {
+        level: core.EvidenceLevel.Observed.label(), status: .Unverified, covers_project: covers
+        subject: if covers { "$NET_REFERENCE_PROJECT revision ${pingpong3d_mp.PROJECT_REVISION}, as compiled into this engine" } else { "none" }
+        scenario: intent.scenario_name.clone(), seed: intent.seed, build: intent.build_label.clone(), hardware: intent.hardware_label.clone()
+        repeatability: RepeatabilityEvidence { status: .Unverified, detail: absent.clone() }
+        checkpoint: CheckpointEquivalenceEvidence { status: .Unverified, detail: absent.clone() }
+        platforms: platform_evidence(intent)
+    }
+    let bytes: Option<u64> = .None
+    let bandwidth: Option<u64> = .None
+    if covers {
+        let tape = reference_tape(intent.seed, intent.seat_count)?
+        let map = pingpong3d_mp.mp_action_map_id()
+        let (repeat, check) = observe_net_game<pingpong3d_mp.PingPongMp>(tape, .Some(map)) { => try pingpong3d_mp.PingPongMp.new(intent.seed, intent.seat_count) }?
+        out.status = if repeat.status == .Pass && check.status == .Pass { .Pass } else { .Fail }
+        out.repeatability = repeat
+        out.checkpoint = check
+        out.codec = .Some(analyze_reference_codec("AutoStateCodec", pingpong3d_mp.state_codec(), intent.seed, intent.seat_count)?)
+        let end = pingpong3d_mp.PingPongMp.new(intent.seed, intent.seat_count)?
+        let largest: u64 = 0
+        for cp in run_suffix(mut end, tape, .Some(map))?.checkpoints { largest = std.num.max(largest, cp.payload_json.len()) }
+        bytes = .Some(largest)
+        let session = pingpong3d_mp.run_live_session(typical_session(intent), pingpong3d_mp.tape_to_wire_rows(tape)?)?
+        bandwidth = .Some(kbps(session.result.bytes_sent, tape.total_ticks, intent.tick_rate_hz.to_u64()))
+        out.link = "AuthoritativeConsensus, 50 ms round trip, lead 3 ticks"
+        for t in session.per_seat_telemetry {
+            out.corrections_per_seat.push(SeatCorrectionEvidence { seat: t.seat, corrections: t.rollback_count, resimulated_ticks: t.total_resim_ticks })
+        }
+    } else {
+        out.missing_or_stale.push("repeatability and checkpoint equivalence: $absent. Call lab.observe_net_game with the game's own factory")
+    }
+    let empty = ObservedBudgetMeasurements {}
+    let fixed = intent.fixed_measurements ?? empty.clone()
+    let timed = host ?? empty.clone()
+    let stale = false
+    if stale_reason(fixed, intent) is .Some(why) {
+        out.missing_or_stale.push("fixed $why")
+        fixed = empty.clone()
+        stale = true
+    }
+    if stale_reason(timed, intent) is .Some(why) {
+        out.missing_or_stale.push("host $why")
+        timed = empty.clone()
+        stale = true
+    }
+    let b = intent.budgets
+    let (sim, sim_source) = pick(fixed.p99_sim_us, timed.p99_sim_us, .None)
+    let (resim, resim_source) = pick(fixed.p99_resim_us, timed.p99_resim_us, .None)
+    let (size, size_source) = pick(fixed.checkpoint_bytes, timed.checkpoint_bytes, bytes)
+    let (rate, rate_source) = pick(fixed.bandwidth_kbps, timed.bandwidth_kbps, bandwidth)
+    let referee: Option<u64> = if fixed.referee_cpu_overhead_pct is .Some(p) { .Some(p.to_u64()) } else { .None }
+    let referee_source = "fixed"
+    // A live referee steps each tick once, so its share of a core follows from the step cost.
+    if referee.is_none() && sim is .Some(us) {
+        referee = .Some((us.saturating_mul(intent.tick_rate_hz.to_u64()) + 9_999) / 10_000)
+        referee_source = "derived"
+    }
+    out.budgets = [
+        budget_check("p99_sim", "us", sim, b.max_p99_sim_us, sim_source, stale)
+        budget_check("p99_resim", "us", resim, b.max_p99_resim_us, resim_source, stale)
+        budget_check("checkpoint", "bytes", size, b.max_checkpoint_bytes, size_source, stale)
+        budget_check("bandwidth", "kbps", rate, b.max_bandwidth_kbps, rate_source, stale)
+        budget_check("referee_cpu", "percent", referee, b.max_referee_cpu_overhead_pct.to_u64(), referee_source, stale)
+    ]
+    for check in out.budgets {
+        if check.measured.is_none() && !stale { out.missing_or_stale.push("${check.metric}: no measurement, so the budget of ${check.budget} ${check.unit} is unverified") }
+    }
+    out
+}
+
+// Causal evidence: one intervention at a time
+
+priv const TEAR_TICKS: u64 = 12
+priv const HARNESS_TEAR: str = "consensus_tear"
+priv const HARNESS_LIVE: str = "live_session"
+
+priv fn bug_label(bug: myaku_net.ConsensusBugMode) -> str {
+    match bug {
+        .None => "None"
+        .DuplicatePointCueOnRollback => "DuplicatePointCueOnRollback"
+        .AcceptStaleHostEpoch => "AcceptStaleHostEpoch"
+        .MutateClosedDecision => "MutateClosedDecision"
+    }
+}
+
+priv fn bug_of(label: str) -> Option<myaku_net.ConsensusBugMode> {
+    for bug in [myaku_net.ConsensusBugMode.None, .DuplicatePointCueOnRollback, .AcceptStaleHostEpoch, .MutateClosedDecision] {
+        if bug_label(bug) == label { return .Some(bug) }
+    }
+    .None
+}
+
+/// Reads one line of a saved schedule, as `std.Show` writes it.
+priv fn parse_tear_op(line: str) -> Option<myaku_net.ConsensusTearOp> {
+    let open = line.find("(") ?? line.len()
+    let name = line[0..open].clone()
+    let n: Vec<i64> = []
+    if open < line.len() {
+        if !line.ends_with(")") { return .None }
+        let args = line[open + 1..line.len() - 1].clone()
+        for part in args.split(", ") {
+            n.push(match part {
+                "true" => 1
+                "false" => 0
+                _ => std.num.parse_i64(part) ?? return .None
+            })
+        }
+    }
+    let wants: u64 = match name {
+        "ProposeSeatInput" => 5
+        "ReorderPacket" => 2
+        "CloseCoordinatorDeadline" | "AdvanceHostEpoch" | "CheckInvariants" => 0
+        _ => 1
+    }
+    if n.len() != wants { return .None }
+    for v in n {
+        if v < -32_768 || (wants == 1 && v < 0) { return .None }
+    }
+    let seat = core.SeatId { raw: if wants != 2 && wants != 0 && n[0] >= 0 && n[0] < 4 { n[0].to_u8() } else { 255 } }
+    let packet_id = myaku_net.PacketId { raw: if wants != 0 && n[0] >= 0 { n[0].to_u64() } else { 0 } }
+    match name {
+        "ProposeSeatInput" => {
+            for v in n { if v > 32_767 { return .None } }
+            .Some(.ProposeSeatInput { seat, move_x_milli: n[1].to_i16(), aim_x_mm: n[2].to_i16(), aim_z_mm: n[3].to_i16(), swing: n[4] == 1 })
+        }
+        "CloseCoordinatorDeadline" => .Some(.CloseCoordinatorDeadline)
+        "AdvanceClient" => .Some(.AdvanceClient { seat })
+        "DeliverPacket" => .Some(.DeliverPacket { packet_id })
+        "DropPacket" => .Some(.DropPacket { packet_id })
+        "DuplicatePacket" => .Some(.DuplicatePacket { packet_id })
+        "ReorderPacket" => .Some(.ReorderPacket { packet_id, before_id: myaku_net.PacketId { raw: if n[1] >= 0 { n[1].to_u64() } else { 0 } } })
+        "RequestRetransmission" => .Some(.RequestRetransmission { seat })
+        "DisconnectSeat" => .Some(.DisconnectSeat { seat })
+        "RejoinSeat" => .Some(.RejoinSeat { seat })
+        "AdvanceHostEpoch" => .Some(.AdvanceHostEpoch)
+        "CheckInvariants" => .Some(.CheckInvariants)
+        _ => .None
+    }
+}
+
+/// Delivers every pending packet except `hold`, oldest first. Returns false on a violation.
+priv fn deliver_except(mut s: myaku_net.ConsensusTearScheduler, hold: Option<myaku_net.PacketId>) -> bool fails { myaku_net.Error } {
+    loop {
+        let next: Option<myaku_net.PacketId> = .None
+        for p in s.pending_packets() {
+            if hold != .Some(p.id) && (next is .None || (next is .Some(n) && p.id.raw < n.raw)) { next = .Some(p.id) }
+        }
+        let .Some(packet_id) = next else { return true }
+        if s.act(.DeliverPacket { packet_id })?.is_some() { return false }
+    }
+}
+
+priv fn newest_packet(s: myaku_net.ConsensusTearScheduler, dst: u32) -> Option<myaku_net.PacketId> {
+    let best: Option<myaku_net.PacketId> = .None
+    for p in s.pending_packets() {
+        if p.dst.raw == dst && (best is .None || (best is .Some(b) && p.id.raw > b.raw)) { best = .Some(p.id) }
+    }
+    best
+}
+
+/// Plays `TEAR_TICKS` of the engine's integer rally with every packet delivered at once, except
+/// for the single change `x` names.
+priv fn drive_tear(mut s: myaku_net.ConsensusTearScheduler, seats: u8, x: NetIntervention) fails { myaku_net.Error } {
+    let held: Option<myaku_net.PacketId> = .None
+    let away: Option<u8> = .None
+    for tick in 0..TEAR_TICKS {
+        let starts = tick == x.at_tick
+        let ends = tick == x.at_tick + x.ticks
+        if x.kind == .DisconnectSeat && starts {
+            if s.act(.DisconnectSeat { seat: core.SeatId { raw: x.seat } })?.is_some() { return }
+            away = .Some(x.seat)
+        }
+        if x.kind == .DisconnectSeat && ends {
+            if s.act(.RejoinSeat { seat: core.SeatId { raw: x.seat } })?.is_some() { return }
+            away = .None
+        }
+        for raw in 0..seats {
+            if away == .Some(raw) { continue }
+            let phase = (tick + raw.to_u64()) % 5
+            if s.act(.ProposeSeatInput {
+                seat: core.SeatId { raw }, move_x_milli: phase.to_i16() * 200 - 400, aim_x_mm: 300, aim_z_mm: -170, swing: phase != 2
+            })?.is_some() { return }
+            if x.kind == .DelayProposal && starts && raw == x.seat { held = newest_packet(s, 0) }
+            if !deliver_except(mut s, held)? { return }
+        }
+        if s.act(.CloseCoordinatorDeadline)?.is_some() { return }
+        if x.kind == .DelayDecision && starts { held = newest_packet(s, x.seat.to_u32() + 1) }
+        if ends { held = .None }
+        if !deliver_except(mut s, held)? { return }
+        for raw in 0..seats {
+            if away == .Some(raw) { continue }
+            // A rollback replays up to the present and leaves this tick still to play.
+            let before = s.report().rollbacks_observed
+            if s.act(.AdvanceClient { seat: core.SeatId { raw } })?.is_some() { return }
+            if s.report().rollbacks_observed > before && s.act(.AdvanceClient { seat: core.SeatId { raw } })?.is_some() { return }
+        }
+    }
+    let _ = s.act(.CheckInvariants)?
+}
+
+priv fn cause_text(x: NetIntervention) -> str {
+    match x.kind {
+        .Control => "no intervention"
+        .DelayDecision => "holding the decision for tick ${x.at_tick} to seat ${x.seat} for ${x.ticks} ticks"
+        .DelayProposal => "holding seat ${x.seat}'s input sent on tick ${x.at_tick} for ${x.ticks} ticks"
+        .DisconnectSeat => "disconnecting seat ${x.seat} on tick ${x.at_tick} for ${x.ticks} ticks"
+        .DelayLink => "adding ${x.ticks} ticks of latency to seat ${x.seat} from tick ${x.at_tick}"
+    }
+}
+
+priv fn outcome_text(o: NetCausalOutcome) -> str {
+    match o {
+        .NoCorrection => "no correction"
+        .PredictionCorrection => "a normal prediction correction"
+        .PersistentDivergence => "a divergence that persists after every input is final"
+        .DuplicateCue => "a repeated point cue"
+        .WrongCue => "a point cue the finalized inputs do not support"
+    }
+}
+
+priv fn tear_outcome(r: myaku_net.ConsensusTearReport) -> NetCausalOutcome {
+    match r.violation {
+        .None => if r.rollbacks_observed > 0 { .PredictionCorrection } else { .NoCorrection }
+        .Some(v) => match v {
+            .DuplicatePointCue => .DuplicateCue
+            .WrongPointCue => .WrongCue
+            .OfflineDivergence | .ClosedDecisionChanged | .StaleHostAccepted | .ControllerConflict => .PersistentDivergence
+        }
+    }
+}
+
+priv fn tear_run(schedule: NetReproSchedule, r: myaku_net.ConsensusTearReport, reproducible: bool) -> CausalRunEvidence {
+    let outcome = tear_outcome(r)
+    CausalRunEvidence {
+        subject: "engine consensus rally", outcome, corrections: r.rollbacks_observed, resimulated_ticks: 0
+        matches_own_replay: outcome == .NoCorrection || outcome == .PredictionCorrection
+        first_divergent_tick: r.first_divergent_tick, duplicate_cues: if outcome == .DuplicateCue { 1 } else { 0 }
+        reproducible, detail: "${cause_text(schedule.intervention)} caused ${outcome_text(outcome)}", schedule: schedule.clone()
+    }
+}
+
+/// Runs a saved schedule again from its text alone.
+pub fn replay_net_schedule(s: NetReproSchedule) -> CausalRunEvidence fails { NetAnalyzerError } {
+    if s.harness == HARNESS_LIVE { return live_run(s)? }
+    if s.harness != HARNESS_TEAR { fail NetAnalyzerError { detail: "unknown harness '${s.harness}'" } }
+    let .Some(bug) = bug_of(s.bug) else { fail NetAnalyzerError { detail: "unknown fault '${s.bug}'" } }
+    let ops: Vec<myaku_net.ConsensusTearOp> = []
+    for line in s.ops {
+        let .Some(op) = parse_tear_op(line) else { fail NetAnalyzerError { detail: "'$line' is not a schedule operation" } }
+        ops.push(op)
+    }
+    let report = myaku_net.replay_consensus_tear_trace(s.seed, s.seat_count, ops, bug) catch {
+        e => fail NetAnalyzerError { detail: "the schedule cannot run: $e" }
+    }
+    tear_run(s, report, true)
+}
+
+priv fn tear_intervention(intent: NetAnalysisIntent, x: NetIntervention, bug: myaku_net.ConsensusBugMode) -> CausalRunEvidence fails { NetAnalyzerError } {
+    let s = myaku_net.ConsensusTearScheduler.open(intent.seed, intent.seat_count, bug) catch {
+        e => fail NetAnalyzerError { detail: "the consensus harness cannot start: $e" }
+    }
+    drive_tear(mut s, intent.seat_count, x) catch { e => fail NetAnalyzerError { detail: "${cause_text(x)}: $e" } }
+    let schedule = NetReproSchedule {
+        harness: HARNESS_TEAR, seed: intent.seed, seat_count: intent.seat_count, bug: bug_label(bug), intervention: x
+        ops: [std.text.show(op) for op in s.trace()]
+    }
+    let run = tear_run(schedule, s.report(), true)
+    run.reproducible = replay_net_schedule(run.schedule)? == run
+    run
+}
+
+priv fn live_schedule(intent: NetAnalysisIntent, x: NetIntervention) -> NetReproSchedule {
+    let ops: Vec<str> = ["run the scripted rally with ${intent.seat_count} seats, lead 2 ticks and zero base latency"]
+    if x.kind == .DelayLink { ops.push("on tick ${x.at_tick} set seat ${x.seat} latency to ${x.ticks} ticks each way") }
+    NetReproSchedule { harness: HARNESS_LIVE, seed: intent.seed, seat_count: intent.seat_count, intervention: x, ops }
+}
+
+/// The reference game over MemoryNet. `outcome` compares the run with its own finalized replay;
+/// `trace_net_causes` then compares it with the control.
+priv fn live_run(s: NetReproSchedule) -> CausalRunEvidence fails { NetAnalyzerError } {
+    let x = s.intervention
+    if (x.kind != .Control && x.kind != .DelayLink) || (s.seat_count != 2 && s.seat_count != 4) || x.seat >= s.seat_count || x.ticks > 12 {
+        fail NetAnalyzerError { detail: "the live session supports 2 or 4 seats and up to 12 ticks of added latency" }
+    }
+    let cfg = pingpong3d_mp.LiveSessionConfig {
+        seed: s.seed, seat_count: s.seat_count, authority_model: .AuthoritativeConsensus, net_seed: s.seed
+        lead_bounds: myaku_net.LeadBounds { min_ticks: 2, max_ticks: 2 }
+        links: Vec.filled(s.seat_count.to_u64(), pingpong3d_mp.LinkConfig { latency_ticks: 0, rtt_ms: 0 })
+    }
+    if x.kind == .DelayLink {
+        cfg.spike_tick = .Some(x.at_tick)
+        cfg.spike_seat = x.seat
+        cfg.spike_link = pingpong3d_mp.LinkConfig { latency_ticks: x.ticks.to_u32() }
+    }
+    let b = live_bundle(s, cfg) catch {
+        _ => fail NetAnalyzerError { detail: "the live session could not run with seed ${s.seed} and ${s.seat_count} seats" }
+    }
+    let r = b.result
+    let late: u64 = 0
+    for t in b.per_seat_telemetry { late += t.late_inputs.to_u64() }
+    let outcome: NetCausalOutcome = if r.hash_mismatches > 0 || b.changed_closed_ticks > 0 { .PersistentDivergence }
+        else if r.duplicate_point_cues > 0 { .DuplicateCue }
+        else if r.wrong_player_point_cues > 0 { .WrongCue }
+        else if r.total_rollbacks > 0 { .PredictionCorrection }
+        else { .NoCorrection }
+    CausalRunEvidence {
+        subject: NET_REFERENCE_PROJECT, outcome, corrections: r.total_rollbacks, resimulated_ticks: r.total_resim_ticks
+        matches_own_replay: r.hash_mismatches == 0, first_divergent_tick: r.first_divergent_tick
+        duplicate_cues: r.duplicate_point_cues, late_inputs: late, reproducible: true
+        detail: "${cause_text(x)} gave ${outcome_text(outcome)}", schedule: s.clone()
+    }
+}
+
+priv fn live_bundle(s: NetReproSchedule, cfg: pingpong3d_mp.LiveSessionConfig) -> pingpong3d_mp.LiveSessionBundle fails { project.Error, myaku_net.Error } {
+    pingpong3d_mp.run_live_session(cfg, pingpong3d_mp.tape_to_wire_rows(reference_tape(s.seed, s.seat_count)?)?)?
+}
+
+/// Runs a control and then one change at a time. `bug` plants a known netcode fault, which proves
+/// that the classification can tell a broken build from a normal correction.
+pub fn trace_net_causes(intent: NetAnalysisIntent, bug: myaku_net.ConsensusBugMode = .None) -> CausalAnalysisEvidence fails { NetAnalyzerError } {
+    let covers = covers_reference(intent)
+    let out = CausalAnalysisEvidence { level: core.EvidenceLevel.Causal.label(), status: .Pass, covers_project: covers, detail: "" }
+    if intent.seat_count < 2 || intent.seat_count > 4 {
+        out.status = .Unverified
+        out.detail = "not run: the consensus harness needs 2 to 4 seats"
+        return out
+    }
+    let changes = [
+        NetIntervention {}
+        NetIntervention { kind: .DelayDecision, seat: 0, at_tick: 1, ticks: 4 }
+        NetIntervention { kind: .DelayProposal, seat: 1, at_tick: 3, ticks: 3 }
+        NetIntervention { kind: .DisconnectSeat, seat: 1, at_tick: 4, ticks: 4 }
+    ]
+    for x in changes { out.runs.push(tear_intervention(intent, x, bug)?) }
+    if covers {
+        let control = live_run(live_schedule(intent, NetIntervention {}))?
+        let run = live_run(live_schedule(intent, NetIntervention { kind: .DelayLink, seat: 1, at_tick: 80, ticks: 4 }))?
+        run.reproducible = live_run(run.schedule)? == run
+        // Zero lead slack already causes corrections, so the cause shows as added replay work.
+        if run.outcome == .PredictionCorrection {
+            let added = run.resimulated_ticks.saturating_sub(control.resimulated_ticks)
+            if added == 0 { run.outcome = .NoCorrection }
+            run.detail = "${cause_text(run.schedule.intervention)} caused ${outcome_text(run.outcome)} with $added more resimulated ticks and ${run.late_inputs} late inputs against the control"
+        }
+        out.runs.push(control)
+        out.runs.push(run)
+    }
+    let broken: u64 = 0
+    for r in out.runs {
+        if !r.matches_own_replay || !r.reproducible || r.duplicate_cues > 0 || r.outcome == .WrongCue { broken += 1 }
+    }
+    if broken > 0 { out.status = .Fail }
+    out.detail = if broken > 0 { "$broken of ${out.runs.len()} runs broke an invariant" }
+        else if covers { "every run matched its own finalized replay and changed inputs or deliveries caused only normal corrections" }
+        else { "the engine's own rally kept every invariant; ${intent.project_name} itself was not run" }
+    out
+}
+
+// Rules
+
+priv fn model_name(m: myaku_net.RoomAuthorityModel) -> str { last_segment("$m") }
+priv fn profile_name(p: myaku_net.VerificationProfile) -> str { last_segment("$p") }
+
+priv fn add_issue(mut out: Vec<NetAnalysisIssue>, code: str, level: core.EvidenceLevel, detail: str, fix: str) {
+    out.push(NetAnalysisIssue { code: code.clone(), level: level.label(), detail: detail.clone(), fix: fix.clone() })
+}
+
+/// Problems that break every model, because each one replays the same inputs on several machines.
+priv fn shared_blockers(intent: NetAnalysisIntent, s: StructuralAnalysisEvidence, o: ObservedAnalysisEvidence, c: CausalAnalysisEvidence) -> Vec<NetAnalysisIssue> {
+    let out: Vec<NetAnalysisIssue> = []
+    if intent.seat_count < 2 || intent.seat_count > 4 {
+        add_issue(mut out, "seat_count", .Structural, "${intent.seat_count} seats is outside the 2 to 4 seats consensus supports", "use 2 to 4 seats")
+    }
+    if intent.tick_rate_hz < myaku_net.MIN_MATCH_TICK_RATE_HZ || intent.tick_rate_hz > myaku_net.MAX_MATCH_TICK_RATE_HZ {
+        add_issue(mut out, "tick_rate", .Structural, "${intent.tick_rate_hz} Hz is outside the supported 30 to 240 Hz", "choose a tick rate from 30 to 240 Hz")
+    }
+    for f in s.findings { add_issue(mut out, last_segment(std.text.show(f.kind)), .Structural, "${f.location} ${f.scope}: ${f.message} (${f.call})", f.fix) }
+    if o.repeatability.status == .Fail { add_issue(mut out, "repeatability", .Observed, o.repeatability.detail, "remove the nondeterministic read that first changes this field") }
+    if o.checkpoint.status == .Fail { add_issue(mut out, "checkpoint", .Observed, o.checkpoint.detail, "put every field the next tick reads into the checkpoint") }
+    if o.codec is .Some(codec) && codec.status == .Fail {
+        add_issue(mut out, "codec_restore", .Observed, "${codec.codec}: ${codec.detail}", "encode, decode and hash ${codec.field_path ?? "the whole state"}")
+    }
+    for r in c.runs {
+        if r.outcome == .PersistentDivergence || r.outcome == .DuplicateCue || r.outcome == .WrongCue || !r.reproducible {
+            add_issue(mut out, "causal_invariant", .Causal, "${r.subject}: ${r.detail}", "replay the saved schedule and fix the first divergent tick")
+        }
+    }
+    out
+}
+
+priv fn budget_of(o: ObservedAnalysisEvidence, metric: str) -> Option<NetBudgetCheck> {
+    for b in o.budgets {
+        if b.metric == metric { return .Some(b.clone()) }
+    }
+    .None
+}
+
+priv fn is_over(o: ObservedAnalysisEvidence, metric: str) -> bool { budget_of(o, metric) is .Some(b) && b.status == .Over }
+
+priv fn budget_warnings(o: ObservedAnalysisEvidence) -> Vec<NetAnalysisIssue> {
+    let out: Vec<NetAnalysisIssue> = []
+    for b in o.budgets {
+        if b.status != .Over { continue }
+        let fix = match b.metric {
+            "p99_sim" => "make the step cheaper or raise max_p99_sim_us"
+            "p99_resim" => "shorten the rollback window, make the step cheaper or consider authoritative snapshots"
+            "checkpoint" => "shrink authoritative state or raise max_checkpoint_bytes"
+            "bandwidth" => "send fewer decision copies or raise max_bandwidth_kbps"
+            _ => "host coordinator-only rooms with NeutralConsensus or raise max_referee_cpu_overhead_pct"
+        }
+        add_issue(mut out, "${b.metric}_over_budget", .Observed, "${b.metric} is ${b.measured ?? 0} ${b.unit} against a budget of ${b.budget} ${b.unit}", fix)
+    }
+    out
+}
+
+priv fn unknown_requirements(intent: NetAnalysisIntent, o: ObservedAnalysisEvidence) -> Vec<UnknownRequirement> {
+    let out: Vec<UnknownRequirement> = []
+    if intent.requires_private_state.is_none() {
+        out.push(UnknownRequirement { field: "requires_private_state", question: "Must any state, such as a hand of cards, stay hidden from other players? A scan cannot tell." })
+    }
+    if intent.requires_trusted_referee.is_none() {
+        out.push(UnknownRequirement { field: "requires_trusted_referee", question: "Must an independent machine rule on the match while it runs?" })
+    }
+    if intent.target_platforms.is_empty() {
+        out.push(UnknownRequirement { field: "target_platforms", question: "Which platforms play together?" })
+    }
+    for p in o.platforms {
+        if p.status != .Pass { out.push(UnknownRequirement { field: "target_platforms.${p.platform}", question: "Unverified: ${p.detail}." }) }
+    }
+    for p in intent.playlists {
+        if p.explicit_profile.is_some() { continue }
+        if p.immediate_official_result.is_none() {
+            out.push(UnknownRequirement { field: "playlists.${p.name}.immediate_official_result", question: "Must the result be official as soon as the match ends?" })
+        }
+        if p.delayed_review_acceptable.is_none() && p.immediate_official_result != .Some(true) {
+            out.push(UnknownRequirement { field: "playlists.${p.name}.delayed_review_acceptable", question: "May the result stay pending until a replay confirms it?" })
+        }
+        if p.trusted_sources.is_empty() && (p.immediate_official_result == .Some(true) || p.delayed_review_acceptable == .Some(true)) {
+            out.push(UnknownRequirement { field: "playlists.${p.name}.trusted_sources", question: "Which operators, referees or validators does this playlist trust?" })
+        }
+    }
+    out
+}
+
+priv fn evidence_summary(s: StructuralAnalysisEvidence, o: ObservedAnalysisEvidence, c: CausalAnalysisEvidence) -> (NetEvidenceStatus, Vec<str>) {
+    let all: NetEvidenceStatus = .Pass
+    for status in [s.status, o.status, if c.covers_project { c.status } else { .Unverified }] {
+        if status == .Fail { all = .Fail }
+        if status == .Unverified && all == .Pass { all = .Unverified }
+    }
+    for p in o.platforms { if p.status != .Pass && all == .Pass { all = .Unverified } }
+    (all, ["[${s.level}] ${s.detail}", "[${o.level}] ${o.repeatability.detail}", "[${o.level}] ${o.checkpoint.detail}", "[${c.level}] ${c.detail}"])
+}
+
+priv fn assess_model(
+    model: myaku_net.RoomAuthorityModel, intent: NetAnalysisIntent, o: ObservedAnalysisEvidence
+    shared: [NetAnalysisIssue], warnings: [NetAnalysisIssue], evidence: (NetEvidenceStatus, Vec<str>)
+) -> SessionModelAssessment {
+    let a = SessionModelAssessment {
+        rank: 0, model, available: true, eligible: true, evidence_status: evidence.0, reasons: [], supporting_evidence: evidence.1.clone()
+        tradeoffs: [], blockers: [], warnings: [], fixes: []
+    }
+    for b in shared {
+        a.blockers.push(b.detail.clone())
+        if !a.fixes.contains(b.fix) { a.fixes.push(b.fix.clone()) }
+    }
+    for w in warnings {
+        if w.code == "referee_cpu_over_budget" && model != .AuthoritativeConsensus { continue }
+        a.warnings.push(w.detail.clone())
+    }
+    let referee = model == .AuthoritativeConsensus
+    a.tradeoffs = match model {
+        .AuthoritativeConsensus => ["an independent process closes inputs and rules on every point", "the server runs the simulation once per room, so it costs the most to host"]
+        .NeutralConsensus => ["no player owns the clock and the server never runs the game", "the coordinator cannot certify a result; that needs a replay or peer agreement"]
+        .PlayerHosted => [
+            "no server to pay for", "the host has a zero-latency path to the decision, so links are uneven"
+            "the host is a participant, so it cannot be an independent referee", "the match depends on the host staying connected"
+        ]
+        .OfflinePractice => ["no remote player"]
+    }
+    if intent.requires_private_state == .Some(true) {
+        if !intent.supports_visibility_replication {
+            a.blockers.push("every client simulates the full match from everyone's inputs, so private state is visible to all of them")
+            a.reasons.push("adding a live referee alone cannot hide shared inputs")
+        } else if !referee {
+            a.blockers.push("this model sends every input to every seat; only a server that filters snapshots per seat can hide state")
+        } else {
+            a.reasons.push("only with authoritative snapshots filtered per seat; the visibility rules themselves are unverified")
+        }
+        if !a.blockers.is_empty() { a.fixes.push("add per-seat visibility replication with authoritative snapshots, or design the match so nothing is hidden") }
+    }
+    if intent.requires_trusted_referee == .Some(true) && !referee {
+        a.blockers.push("the game requires a trusted live referee and this model has none")
+        a.fixes.push("host AuthoritativeConsensus rooms")
+    }
+    a.eligible = a.blockers.is_empty()
+    if !a.eligible {
+        a.reasons.push("not eligible until its blockers are cleared")
+        return a
+    }
+    let heavy = is_over(o, "referee_cpu") || is_over(o, "p99_sim")
+    match model {
+        .AuthoritativeConsensus => {
+            a.reasons.push(if intent.requires_private_state.is_none() {
+                "assuming no state must stay hidden, a live referee can rule on every point"
+            } else {
+                "a live referee can rule on every point"
+            })
+            if heavy { a.reasons.push("a live referee exceeds the declared step or CPU budget") }
+            if intent.server_cost_sensitive && intent.requires_trusted_referee != .Some(true) { a.reasons.push("server cost matters, and this model costs the most") }
+        }
+        .NeutralConsensus => {
+            a.reasons.push("neutral input deadlines without running the game on the server")
+            if heavy && intent.requires_trusted_referee != .Some(true) { a.reasons.push("avoids the live referee that exceeds the budget") }
+            if intent.server_cost_sensitive { a.reasons.push("server cost matters and no independent referee is required") }
+        }
+        .PlayerHosted => a.reasons.push("works for friends who accept a host advantage")
+        .OfflinePractice => {}
+    }
+    a
+}
+
+priv fn mentions(sources: [str], words: [str]) -> bool {
+    for s in sources {
+        let low = std.text.lower(s)
+        for w in words { if low.contains(w) { return true } }
+    }
+    false
+}
+
+/// Why a profile does not meet a playlist's requirements. Empty means compatible.
+priv fn profile_conflicts(p: PlaylistAnalysisIntent, profile: myaku_net.VerificationProfile, referee: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let trusts_referee = p.trusted_sources.is_empty() || mentions(p.trusted_sources, ["referee"])
+    let trusts_record = p.trusted_sources.is_empty() || mentions(p.trusted_sources, ["referee", "operator", "verifier", "server"])
+    if profile == .Competitive {
+        if !referee { out.push("Competitive needs a trusted live referee and the session model provides none") }
+        if !trusts_referee { out.push("Competitive needs a trusted live referee and the playlist trusts only ${std.text.join(p.trusted_sources, ", ")}") }
+        return out
+    }
+    if p.immediate_official_result == .Some(true) && (profile != .Custom || !referee) {
+        out.push("${profile_name(profile)} cannot make a result official the moment the match ends")
+    }
+    if profile == .Verified {
+        if p.delayed_review_acceptable == .Some(false) { out.push("Verified holds the result until a replay finishes and this playlist does not accept a delay") }
+        if !trusts_record { out.push("Verified needs a record from a trusted operator and the playlist trusts only ${std.text.join(p.trusted_sources, ", ")}") }
+    }
+    if profile == .Custom && p.custom_rule_version == 0 { out.push("Custom needs a custom_rule_version above 0") }
+    out
+}
+
+priv fn profile_costs(profile: myaku_net.VerificationProfile, tick_rate_hz: u32, o: ObservedAnalysisEvidence) -> Vec<str> {
+    match profile {
+        .Verified => [match budget_of(o, "p99_sim") {
+            .Some(b) if b.measured.is_some() => "replaying one minute of play takes at most about ${(b.measured ?? 0).saturating_mul(tick_rate_hz.to_u64() * 60) / 1000} ms of one core at $tick_rate_hz Hz"
+            _ => "replay cost is unmeasured"
+        }]
+        .Competitive => [match budget_of(o, "referee_cpu") {
+            .Some(b) if b.measured.is_some() => "a live referee uses about ${b.measured ?? 0}% of one core per room"
+            _ => "live referee cost is unmeasured"
+        }]
+        .Consensus => ["each seat reports state hashes; no server replay"]
+        .Casual => ["no replay or referee cost"]
+        .Custom => ["the cost of the game's own rules, on top of core input checks"]
+    }
+}
+
+priv fn recommend_playlist(p: PlaylistAnalysisIntent, intent: NetAnalysisIntent, models: [SessionModelAssessment], o: ObservedAnalysisEvidence) -> PlaylistRecommendation {
+    let out = PlaylistRecommendation {
+        playlist: p.name.clone(), recommended_profile: .None, effective_profile: .None, override_status: .NoOverride
+        custom_rule_version: p.custom_rule_version, reasons: [], unmet_requirements: [], costs: []
+    }
+    let any = false
+    let referee = false
+    for m in models {
+        any = any || m.eligible
+        // A room keeps the model the creator chose, so a different one cannot supply the referee.
+        if m.model == .AuthoritativeConsensus { referee = m.eligible && (intent.explicit_session_model ?? .AuthoritativeConsensus) == .AuthoritativeConsensus }
+    }
+    if !any {
+        out.unmet_requirements.push("no session model is eligible")
+        if p.explicit_profile.is_some() { out.override_status = .IncompatibleBlocked }
+        return out
+    }
+    let wanted: myaku_net.VerificationProfile = .Casual
+    if p.immediate_official_result == .Some(true) {
+        wanted = .Competitive
+        out.reasons.push("the result must be official at once, so a trusted live referee has to rule while the match runs")
+        if models[0].model != .AuthoritativeConsensus { out.reasons.push("host this playlist in AuthoritativeConsensus rooms, whatever the other playlists use") }
+    } else if p.delayed_review_acceptable == .Some(true) {
+        wanted = .Verified
+        out.reasons.push("the playlist can wait, so an independent replay of the trusted operator's record can confirm the result")
+    } else if !p.trusted_sources.is_empty() {
+        wanted = .Consensus
+        out.reasons.push("no official ruling is needed, and comparing each seat's state hashes still reveals a disagreement")
+    } else {
+        out.reasons.push("no official ruling or review was requested, so the room's own result is enough")
+    }
+    let missing = profile_conflicts(p, wanted, referee)
+    if missing.is_empty() { out.recommended_profile = .Some(wanted) }
+    let priced = wanted
+    if p.explicit_profile is .Some(chosen) {
+        let conflicts = profile_conflicts(p, chosen, referee)
+        priced = chosen
+        if conflicts.is_empty() {
+            out.override_status = .CompatiblePreserved
+            out.effective_profile = .Some(chosen)
+            out.reasons.push("the creator's ${profile_name(chosen)} profile meets the stated requirements and is kept")
+        } else {
+            out.override_status = .IncompatibleBlocked
+            for c in conflicts { out.unmet_requirements.push(c.clone()) }
+            out.reasons.push("the creator's ${profile_name(chosen)} profile is blocked before anyone joins; nothing weaker replaces it")
+        }
+    } else {
+        out.unmet_requirements = missing
+        if p.trusted_sources.is_empty() && wanted == .Verified { out.unmet_requirements.push("name the trusted operator whose records count") }
+        if p.trusted_sources.is_empty() && wanted == .Competitive { out.unmet_requirements.push("name the trusted referee") }
+    }
+    out.costs = profile_costs(priced, intent.tick_rate_hz, o)
+    out
+}
+
+/// Ranks models and profiles from evidence alone. It performs no I/O and changes nothing.
+pub fn evaluate_net_compatibility(
+    intent: NetAnalysisIntent, structural: StructuralAnalysisEvidence, observed: ObservedAnalysisEvidence, causal: CausalAnalysisEvidence
+) -> NetAnalysisReport {
+    let shared = shared_blockers(intent, structural, observed, causal)
+    let warnings = budget_warnings(observed)
+    let evidence = evidence_summary(structural, observed, causal)
+    let heavy = is_over(observed, "referee_cpu") || is_over(observed, "p99_sim")
+    let order: [myaku_net.RoomAuthorityModel; 3] = if (heavy || intent.server_cost_sensitive) && intent.requires_trusted_referee != .Some(true) {
+        [.NeutralConsensus, .AuthoritativeConsensus, .PlayerHosted]
+    } else {
+        [.AuthoritativeConsensus, .NeutralConsensus, .PlayerHosted]
+    }
+    let models: Vec<SessionModelAssessment> = []
+    for eligible in [true, false] {
+        for m in order {
+            let a = assess_model(m, intent, observed, shared, warnings, evidence)
+            if a.eligible != eligible { continue }
+            a.rank = models.len().to_u32() + 1
+            models.push(move a)
+        }
+    }
+    let blockers = shared.clone()
+    let recommended: Option<myaku_net.RoomAuthorityModel> = if models[0].eligible { .Some(models[0].model) } else { .None }
+    if recommended.is_none() && intent.requires_private_state == .Some(true) && !intent.supports_visibility_replication {
+        add_issue(mut blockers, "private_state", .Structural
+            "the game keeps private state, but every available model shares all inputs; adding a live referee alone cannot hide shared inputs"
+            "add per-seat visibility replication with authoritative snapshots, or design the match so nothing is hidden")
+    }
+    let status: NetOverrideStatus = .NoOverride
+    let effective: Option<myaku_net.RoomAuthorityModel> = .None
+    let why = "no model was set; the recommendation is not applied"
+    if intent.explicit_session_model is .Some(chosen) {
+        let a = assess_model(chosen, intent, observed, shared, warnings, evidence)
+        if a.eligible {
+            status = .CompatiblePreserved
+            effective = .Some(chosen)
+            why = "${model_name(chosen)} meets every stated requirement and is kept"
+        } else {
+            status = .IncompatibleBlocked
+            why = "${model_name(chosen)} is blocked before anyone joins: ${std.text.join(a.blockers, "; ")}"
+        }
+    }
+    NetAnalysisReport {
+        schema_version: NET_ANALYZER_SCHEMA_VERSION, rule_version: NET_ANALYZER_RULE_VERSION
+        project_name: intent.project_name.clone(), seat_count: intent.seat_count, tick_rate_hz: intent.tick_rate_hz
+        recommended_model: recommended, explicit_model: intent.explicit_session_model, effective_model: effective
+        override_status: status, override_reason: why, effective_choice_preserved: status == .CompatiblePreserved
+        playlist_recommendations: [recommend_playlist(p, intent, models, observed) for p in intent.playlists]
+        session_models: models, blockers, budget_warnings: warnings, unknown_requirements: unknown_requirements(intent, observed)
+        structural: structural.clone(), observed: observed.clone(), causal: causal.clone()
+        files_modified: false, room_policy_modified: false
+    }
+}
+
+/// Evidence a caller already holds. Anything left out is collected here.
+pub struct NetAnalyzerInputs {
+    /// Used instead of `project_root` when not empty.
+    pub sources: Vec<NetSourceFile> = []
+    /// Timings from `measure_net_timings`.
+    pub host: Option<ObservedBudgetMeasurements> = .None
+    /// The project's own codec, in place of the reference codec check.
+    pub codec: Option<CodecRestoreEvidence> = .None
+}
+
+/// Collects all three kinds of evidence and ranks the options. It reads project sources and
+/// writes nothing. The CLI, its JSON output and MCP all call this.
+pub fn analyze_net_compatibility(intent: NetAnalysisIntent, inputs: NetAnalyzerInputs = NetAnalyzerInputs {}) -> NetAnalysisReport
+    needs { std.sys.Fs } fails { NetAnalyzerError } {
+    if intent.playlists.len() > NET_MAX_PLAYLISTS { fail NetAnalyzerError { detail: "more than $NET_MAX_PLAYLISTS playlists" } }
+    for i in 0..intent.playlists.len() {
+        let name = intent.playlists[i].name
+        if name.is_empty() { fail NetAnalyzerError { detail: "a playlist needs a name" } }
+        for j in 0..i { if intent.playlists[j].name == name { fail NetAnalyzerError { detail: "playlist '$name' appears twice" } } }
+    }
+    let sources = inputs.sources.clone()
+    if sources.is_empty() && intent.project_root is .Some(root) { sources = read_net_sources(root)? }
+    let structural = scan_net_sources(sources)
+    if covers_reference(intent) {
+        for f in schema_findings("MpMatchState", project.validate_state_schema<pingpong3d_mp.MpMatchState>()) {
+            structural.status = .Fail
+            structural.findings.push(f.clone())
+        }
+    }
+    let observed = observe_net_evidence(intent, inputs.host) catch {
+        _ => fail NetAnalyzerError { detail: "the reference game could not run with seed ${intent.seed} and ${intent.seat_count} seats" }
+    }
+    if inputs.codec is .Some(codec) {
+        if codec.status == .Fail { observed.status = .Fail }
+        observed.codec = .Some(codec.clone())
+    }
+    evaluate_net_compatibility(intent, structural, observed, trace_net_causes(intent)?)
+}
+
+// Names the CLI accepts. JSON and MCP use the enum names.
+
+pub fn parse_net_model(text: str) -> Option<myaku_net.RoomAuthorityModel> {
+    match std.text.lower(text).replace("-", "").replace("_", "") {
+        "playerhosted" => .Some(.PlayerHosted)
+        "neutral" | "neutralconsensus" => .Some(.NeutralConsensus)
+        "authoritative" | "authoritativeconsensus" => .Some(.AuthoritativeConsensus)
+        _ => .None
+    }
+}
+
+pub fn parse_net_profile(text: str) -> Option<myaku_net.VerificationProfile> {
+    match std.text.lower(text) {
+        "casual" => .Some(.Casual)
+        "consensus" => .Some(.Consensus)
+        "verified" => .Some(.Verified)
+        "competitive" => .Some(.Competitive)
+        "custom" => .Some(.Custom)
+        _ => .None
+    }
+}
+
+priv fn push_list(mut out: str, title: str, items: [str]) {
+    for item in items { out.push("    $title: $item\n") }
+}
+
+/// The report as text. Every evidence line carries its level.
+pub fn NetAnalysisReport.format(r: NetAnalysisReport) -> str {
+    let out = "myaku net analyze: ${r.project_name}, ${r.seat_count} seats at ${r.tick_rate_hz} Hz (schema ${r.schema_version}, rules ${r.rule_version})\n"
+    out.push("  recommended model: ${if r.recommended_model is .Some(m) { model_name(m) } else { "none eligible" }}\n")
+    let chosen = if r.explicit_model is .Some(m) { model_name(m) } else { "not set" }
+    let verdict = match r.override_status {
+        .NoOverride => "no override"
+        .CompatiblePreserved => "preserved"
+        .IncompatibleBlocked => "BLOCKED"
+    }
+    out.push("  your model: $chosen ($verdict): ${r.override_reason}\n")
+    out.push("session models\n")
+    for m in r.session_models {
+        out.push("  ${m.rank}. ${model_name(m.model)}: ${if m.eligible { "eligible" } else { "not eligible" }}, evidence ${last_segment(std.text.show(m.evidence_status))}\n")
+        push_list(mut out, "why", m.reasons)
+        push_list(mut out, "tradeoff", m.tradeoffs)
+        push_list(mut out, "blocker", m.blockers)
+        push_list(mut out, "warning", m.warnings)
+        push_list(mut out, "fix", m.fixes)
+    }
+    if !r.playlist_recommendations.is_empty() { out.push("playlists\n") }
+    for p in r.playlist_recommendations {
+        let pick = if p.recommended_profile is .Some(x) { profile_name(x) } else { "none" }
+        let kept = match p.override_status {
+            .NoOverride => ""
+            .CompatiblePreserved => ", keeps ${if p.effective_profile is .Some(x) { profile_name(x) } else { "" }}"
+            .IncompatibleBlocked => ", your profile is BLOCKED"
+        }
+        out.push("  ${p.playlist}: recommends $pick$kept\n")
+        push_list(mut out, "why", p.reasons)
+        push_list(mut out, "unmet", p.unmet_requirements)
+        push_list(mut out, "cost", p.costs)
+    }
+    let s = r.structural
+    out.push("evidence\n  [${s.level}] ${s.detail} (${s.sources_scanned} files)\n")
+    for f in s.findings { out.push("    ${f.location} ${f.call} in ${f.scope}: ${f.message}\n      fix: ${f.fix}\n") }
+    for call in s.allowed_presentation_calls { out.push("    allowed in presentation: $call\n") }
+    let o = r.observed
+    out.push("  [${o.level}] subject: ${o.subject}; scenario ${o.scenario}, seed ${o.seed}, build ${o.build}, hardware ${o.hardware}\n")
+    out.push("  [${o.level}] repeatability: ${o.repeatability.detail}\n")
+    out.push("  [${o.level}] checkpoint: ${o.checkpoint.detail}\n")
+    if o.codec is .Some(c) { out.push("  [${o.level}] codec ${c.codec}: ${c.detail}\n") }
+    for p in o.platforms { out.push("  [${o.level}] platform ${p.platform}: ${if p.status == .Pass { "verified" } else { "UNVERIFIED" }}, ${p.detail}\n") }
+    for b in o.budgets {
+        let value = if b.measured is .Some(v) { "$v ${b.unit} (${b.source})" } else { "no measurement" }
+        out.push("  [${o.level}] ${b.metric}: $value, budget ${b.budget} ${b.unit}, ${last_segment(std.text.show(b.status))}\n")
+    }
+    for c in o.corrections_per_seat { out.push("  [${o.level}] seat ${c.seat}: ${c.corrections} corrections, ${c.resimulated_ticks} resimulated ticks (${o.link})\n") }
+    out.push("  [${r.causal.level}] ${r.causal.detail}\n")
+    for run in r.causal.runs { out.push("  [${r.causal.level}] ${run.subject}: ${run.detail} (${run.schedule.harness} seed ${run.schedule.seed}, ${run.schedule.ops.len()} saved operations)\n") }
+    for b in r.blockers { out.push("blocker ${b.code} [${b.level}]: ${b.detail}\n  fix: ${b.fix}\n") }
+    for w in r.budget_warnings { out.push("budget warning ${w.code} [${w.level}]: ${w.detail}\n  fix: ${w.fix}\n") }
+    for m in o.missing_or_stale { out.push("unverified: $m\n") }
+    for u in r.unknown_requirements { out.push("unknown ${u.field}: ${u.question}\n") }
+    out.push("nothing was changed: project files and room policy are untouched\n")
+    out
+}
