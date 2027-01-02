@@ -45,6 +45,10 @@ if grep -E 'myaku\.plugin\.abi@|myaku\.ext\.|__myaku_extensions' "$scratch/strin
   echo "isolation: local plugin host strings leaked into myaku-player" >&2
   exit 1
 fi
+if grep -E 'mp_services|StandaloneRelayServer|HeadlessVerifierService' "$scratch/strings"; then
+  echo "isolation: self-hosted service strings leaked into myaku-player" >&2
+  exit 1
+fi
 
 nm "$player" > "$scratch/symbols"
 grep -Eq 'blood[$]player_player\.main[$]' "$scratch/symbols" || {
@@ -54,6 +58,10 @@ grep -Eq 'blood[$]player_player\.main[$]' "$scratch/symbols" || {
 
 if grep -E 'blood[$](audio_cook_audio_cook|author_author|draw_diag_draw_diag|inspector_inspector|lab_lab|lab_app_lab_app|observe_observe|plugin_plugin|codemode_codemode|myaku_mcp_myaku_mcp|mcp_mcp|mcp\.stdio_mcp\.stdio|lua_lua|jsonrpc_jsonrpc|http_http|baku_baku)[.$]|capture_scene_rgba|capture_object_id_rgba|capture_frame_rgba|capture_visibility_|capture_vfx_overdraw|read_object_ids|run_object_id_readback|init_with_diagnostics|record_picking_draws|record_object_id_draws|terrain_id_draws|cook_clip|register_cooked_|cook_impacts|attach_cooked_footsteps' "$scratch/symbols"; then
   echo "isolation: Author/inspector/draw_diag/audio_cook/lab/observe/plugin/MCP/CodeMode/Lua/HTTP/Baku symbols leaked into myaku-player" >&2
+  exit 1
+fi
+if grep -E 'mp_services|StandaloneRelayServer|HeadlessVerifierService' "$scratch/symbols"; then
+  echo "isolation: self-hosted service symbols leaked into myaku-player" >&2
   exit 1
 fi
 if grep -E '_blood_(ui|mac)_' "$scratch/symbols"; then
@@ -76,7 +84,7 @@ grep -Eq '^ *player -> gameui -> ui\.authority$' "$scratch/why" || {
   exit 1
 }
 
-for dep in audio_cook author draw_diag inspector lab lab_app observe plugin project_build studio studio_app studio_bloodui studio_sdl_gameui ui ui.app codemode myaku_mcp mcp lua jsonrpc http baku compat_tool myaku_verify verify; do
+for dep in audio_cook author draw_diag inspector lab lab_app observe plugin project_build studio studio_app studio_bloodui studio_sdl_gameui ui ui.app codemode myaku_mcp mcp lua jsonrpc http baku compat_tool myaku_verify verify mp_services; do
   blood pkg why "$dep" > "$scratch/why" 2>&1 || true
   if grep -E '^ *player -> ' "$scratch/why" | grep -Fv -- '-[test]->'; then
     echo "isolation: apps/player unexpectedly depends on $dep" >&2

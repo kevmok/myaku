@@ -36,8 +36,15 @@ priv fn vps_exists(path: str) -> bool needs { std.sys.Fs } fails { VpsError } {
     std.sys.Fs.exists(path) catch { _ => fail .Storage { path: path.clone() } }
 }
 
-priv fn load_state<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { VpsError } {
+// Fields with defaults would turn a truncated `{}` into fresh state. A file that
+// exists must name the collection it stores before any of it is trusted.
+priv fn require_key(data: str, key: str, path: str) fails { VpsError } {
+    let _ = std.json.Cursor.new(data).field(key) catch { _ => fail .Storage { path: path.clone() } }
+}
+
+priv fn load_state<T: std.Json>(path: str, key: str) -> T needs { std.sys.Fs } fails { VpsError } {
     let data = vps_read(path)?
+    require_key(data, key, path)?
     std.json.decode<T>(data) catch { _ => fail .Storage { path: path.clone() } }
 }
 
@@ -213,28 +220,61 @@ pub fn EndpointAuditLog.verify_operator_only(log: EndpointAuditLog, allowed_host
     if !denied.is_empty() { fail .UnauthorizedEndpoint { endpoint: denied[0].clone() } }
 }
 
-// The queue file is a plain JSON array. The ledger uses myaku_net's validated
-// format. A private sidecar contains worker state, counters and, only between
-// renames, the complete redo record for a single acknowledged transition.
+// The queue file holds `{"jobs":[...]}` and the ledger uses myaku_net's validated
+// format. A private sidecar holds the operator, worker state, counters, the digest
+// each match ID is bound to, conflict evidence and, only between renames, the
+// complete redo record for a single acknowledged transition.
+
+/// A job repeats what its record claims, so a worker can route it without parsing
+/// the record. Reopening checks each copy against the record itself.
 @derive(Eq, Show, std.Json)
 pub struct QueuedVerificationJob {
     pub job_id: u64
+    pub record_digest: u64
+    pub operator_scope: str
+    pub source: myaku_net.MatchRecordSource
+    pub build_contract: myaku_net.ClientBuildContract
     pub record_json: str
     pub provenance: myaku_net.TrustedProvenance
     pub enqueued_tick: u64
+}
+
+/// The first record accepted for a match ID owns that ID for the life of the ledger.
+@derive(Eq, Show, std.Json)
+pub struct VerifierBinding {
+    pub match_id: str
+    pub record_digest: u64
+    pub operator_scope: str
+    pub source: myaku_net.MatchRecordSource
+    pub build_contract: myaku_net.ClientBuildContract
+}
+
+/// Evidence for a submission that contradicted the ledger. `report` is absent when
+/// another record claimed the match ID, because that record is never replayed.
+@derive(Eq, Show, std.Json)
+pub struct VerifierConflict {
+    pub match_id: str
+    pub bound_record_digest: u64
+    pub submitted_record_digest: u64
+    pub first_tick: u64
+    pub occurrences: u64 = 1
+    pub report: Option<myaku_net.VerificationReport> = .None
 }
 
 @derive(Eq, Show, std.Json)
 pub struct QueuedVerificationSummary {
     pub job_id: u64
     pub match_id: str
+    pub record_digest: u64
     pub status: myaku_net.VerificationStatus
+    pub publication: myaku_net.ResultPublishOutcome
 }
 
 @derive(Eq, Show, std.Json)
 pub struct VerifierJobOutcome {
     pub job_id: u64
     pub match_id: str
+    pub record_digest: u64
     pub status: myaku_net.VerificationStatus
     pub publication: myaku_net.ResultPublishOutcome
     pub processed_tick: u64
@@ -253,6 +293,11 @@ pub struct VerifierHealth {
 }
 
 @derive(std.Json)
+priv struct VerifierQueueFile {
+    jobs: Vec<QueuedVerificationJob>
+}
+
+@derive(std.Json)
 priv struct VerifierSnapshot {
     queue: Vec<QueuedVerificationJob>
     ledger: myaku_net.VerificationResultLedger
@@ -260,10 +305,14 @@ priv struct VerifierSnapshot {
 
 @derive(std.Json)
 priv struct WorkerState {
+    trusted_operator_id: str
     running: bool = true
     next_id: u64 = 1
     processed: u64 = 0
     duplicates: u64 = 0
+    disputed: u64 = 0
+    bindings: Vec<VerifierBinding> = []
+    conflicts: Vec<VerifierConflict> = []
     redo: Option<VerifierSnapshot> = .None
 }
 
@@ -273,14 +322,20 @@ pub struct HeadlessVerifierService {
     pub ledger: myaku_net.VerificationResultLedger
     priv queue: Vec<QueuedVerificationJob>
     priv worker: WorkerState
-    priv trusted_operator_id: str
     priv needs_recovery: bool = false
+}
+
+priv fn record_build(r: myaku_net.PortableMatchRecord) -> myaku_net.ClientBuildContract {
+    myaku_net.ClientBuildContract {
+        tick_rate_hz: r.tick_rate_hz, game_revision: r.game_revision, content_hash: r.content_hash
+        action_map_hash: r.action_map_hash, state_schema_hash: r.state_schema_hash, rules_hash: r.rules_hash
+    }
 }
 
 priv fn HeadlessVerifierService.checkpoint(mut s: HeadlessVerifierService) needs { std.sys.Fs } fails { VpsError } {
     // If a rename fails, require reopen before accepting another mutation.
     s.needs_recovery = true
-    atomic_text(s.queue_path, std.json.encode(s.queue))?
+    atomic_text(s.queue_path, std.json.encode(VerifierQueueFile { jobs: s.queue.clone() }))?
     atomic_text(s.ledger_path, s.ledger.encode_json())?
     atomic_text("${s.queue_path}.state", std.json.encode(s.worker))?
     s.needs_recovery = false
@@ -298,6 +353,8 @@ pub fn HeadlessVerifierService.save(mut s: HeadlessVerifierService) needs { std.
     s.checkpoint()?
 }
 
+/// Nothing is written until the stored state passes every check, so a refused
+/// open leaves the files as they were.
 pub fn HeadlessVerifierService.open(queue_path: str, ledger_path: str, trusted_operator_id: str)
     -> HeadlessVerifierService needs { std.sys.Fs } fails { VpsError } {
     let path = "${queue_path}.state"
@@ -306,59 +363,104 @@ pub fn HeadlessVerifierService.open(queue_path: str, ledger_path: str, trusted_o
         fail .InvalidConfig { detail: "verifier needs distinct state paths and a trusted operator" }
     }
     let s = HeadlessVerifierService {
-        queue_path: queue_path.clone(), ledger_path: ledger_path.clone(), trusted_operator_id: trusted_operator_id.clone()
-        ledger: myaku_net.VerificationResultLedger.new(), queue: [], worker: WorkerState {}
+        queue_path: queue_path.clone(), ledger_path: ledger_path.clone()
+        ledger: myaku_net.VerificationResultLedger.new(), queue: []
+        worker: WorkerState { trusted_operator_id: trusted_operator_id.clone() }
     }
     if !vps_exists(path)? {
         if vps_exists(queue_path)? || vps_exists(ledger_path)? { fail .Storage { path } }
         s.save()?
         return s
     }
-    s.worker = load_state<WorkerState>(path)?
+    let state = vps_read(path)?
+    require_key(state, "trusted_operator_id", path)?
+    s.worker = std.json.decode<WorkerState>(state) catch { _ => fail .Storage { path: path.clone() } }
     let recovering = s.worker.redo.is_some()
     if s.worker.redo.take() is .Some(snapshot) {
+        let nested: Result<std.json.Cursor, std.json.Bad> = try {
+            std.json.Cursor.new(state).field("redo")?.field("ledger")?.field("entries")?
+        }
+        if nested.is_err() { fail .Storage { path } }
         s.queue = snapshot.queue.clone()
         s.ledger = myaku_net.VerificationResultLedger.parse_json(snapshot.ledger.encode_json()) catch {
             _ => fail .Storage { path: path.clone() }
         }
     } else {
-        s.queue = load_state<Vec<QueuedVerificationJob>>(queue_path)?
-        let data = vps_read(ledger_path)?
-        s.ledger = myaku_net.VerificationResultLedger.parse_json(data) catch {
-            _ => fail .Storage { path: ledger_path.clone() }
-        }
+        s.queue = load_state<VerifierQueueFile>(queue_path, "jobs")?.jobs
+        s.ledger = load_ledger(ledger_path)?
     }
-    let previous: u64 = 0
-    let queued_matches = Set.new<str>()
-    for job in s.queue {
-        let record = myaku_net.PortableMatchRecord.parse_json(job.record_json) catch { _ => fail .Storage { path: queue_path.clone() } }
-        if job.job_id <= previous || job.job_id >= s.worker.next_id || s.ledger.report_for(record.match_id).is_none()
-            || !s.trusts(job.provenance) { fail .Storage { path: queue_path.clone() } }
-        queued_matches.insert(record.match_id.clone())
-        previous = job.job_id
-    }
-    for entry in s.ledger.entries {
-        if entry.report.status == .Pending && !queued_matches.contains(entry.match_id) {
-            fail .Storage { path: queue_path.clone() }
-        }
+    s.check_stored_state(trusted_operator_id)?
+    if s.worker.trusted_operator_id != trusted_operator_id {
+        s.worker.trusted_operator_id = trusted_operator_id.clone()
+        recovering = true
     }
     if recovering { s.checkpoint()? }
     s
 }
 
-priv fn HeadlessVerifierService.trusts(s: HeadlessVerifierService, p: myaku_net.TrustedProvenance) -> bool {
-    p.verified_source == .PlayerSupplied || p.trusted_operator_id == s.trusted_operator_id
+priv fn load_ledger(path: str) -> myaku_net.VerificationResultLedger needs { std.sys.Fs } fails { VpsError } {
+    let data = vps_read(path)?
+    require_key(data, "entries", path)?
+    myaku_net.VerificationResultLedger.parse_json(data) catch { _ => fail .Storage { path: path.clone() } }
 }
+
+priv fn HeadlessVerifierService.check_stored_state(s: HeadlessVerifierService, operator: str) fails { VpsError } {
+    let state_path = "${s.queue_path}.state"
+    let used = !s.ledger.entries.is_empty() || !s.queue.is_empty() || !s.worker.bindings.is_empty()
+    if used && s.worker.trusted_operator_id != operator {
+        fail .InvalidConfig { detail: "the verifier ledger belongs to operator ${s.worker.trusted_operator_id}, not $operator" }
+    }
+    let bound = Set.new<str>()
+    for b in s.worker.bindings {
+        if b.operator_scope != s.worker.trusted_operator_id || s.ledger.report_for(b.match_id).is_none() || bound.contains(b.match_id) {
+            fail .Storage { path: state_path }
+        }
+        bound.insert(b.match_id.clone())
+    }
+    let previous: u64 = 0
+    let queued_matches = Set.new<str>()
+    for job in s.queue {
+        let record = myaku_net.PortableMatchRecord.parse_json(job.record_json) catch { _ => fail .Storage { path: s.queue_path.clone() } }
+        let .Some(binding) = s.binding_for(record.match_id) else { fail .Storage { path: state_path } }
+        if job.job_id <= previous || job.job_id >= s.worker.next_id || !s.trusts(job.provenance)
+            || job.record_digest != record.record_digest() || job.record_digest != binding.record_digest
+            || job.operator_scope != binding.operator_scope || job.source != record.source || binding.source != record.source
+            || job.build_contract != record_build(record) || binding.build_contract != job.build_contract {
+            fail .Storage { path: s.queue_path.clone() }
+        }
+        queued_matches.insert(record.match_id.clone())
+        previous = job.job_id
+    }
+    for entry in s.ledger.entries {
+        if !bound.contains(entry.match_id) { fail .Storage { path: state_path } }
+        if entry.report.status == .Pending && !queued_matches.contains(entry.match_id) {
+            fail .Storage { path: s.queue_path.clone() }
+        }
+    }
+}
+
+priv fn HeadlessVerifierService.trusts(s: HeadlessVerifierService, p: myaku_net.TrustedProvenance) -> bool {
+    p.verified_source == .PlayerSupplied || p.trusted_operator_id == s.worker.trusted_operator_id
+}
+
+/// What the ledger knows about the record behind `match_id`, including completed matches.
+pub fn HeadlessVerifierService.binding_for(s: HeadlessVerifierService, match_id: str) -> Option<VerifierBinding> {
+    for b in s.worker.bindings { if b.match_id == match_id { return .Some(b.clone()) } }
+    .None
+}
+
+pub fn HeadlessVerifierService.conflicts(s: HeadlessVerifierService) -> [VerifierConflict] {
+    s.worker.conflicts.view_of()
+}
+
+pub fn HeadlessVerifierService.pending_jobs(s: HeadlessVerifierService) -> [QueuedVerificationJob] { s.queue.view_of() }
 
 pub fn HeadlessVerifierService.health(s: HeadlessVerifierService) -> VerifierHealth {
     let h = VerifierHealth {
-        running: s.worker.running && !s.needs_recovery, pending_count: s.queue.len()
+        running: s.worker.running && !s.needs_recovery, pending_count: s.queue.len(), disputed_count: s.worker.disputed
         total_processed: s.worker.processed, duplicate_suppressed_count: s.worker.duplicates
     }
-    for entry in s.ledger.entries {
-        if entry.accepted { h.accepted_count += 1 }
-        if entry.report.status == .Disputed { h.disputed_count += 1 }
-    }
+    for entry in s.ledger.entries { if entry.accepted { h.accepted_count += 1 } }
     h.published_count = h.accepted_count
     h
 }
@@ -370,6 +472,23 @@ pub fn HeadlessVerifierService.set_worker_running(mut s: HeadlessVerifierService
     s.save()?
 }
 
+// Repeating one conflict raises its count instead of growing the file.
+priv fn HeadlessVerifierService.note_conflict(mut s: HeadlessVerifierService, conflict: VerifierConflict) {
+    s.worker.disputed += 1
+    for i in 0..s.worker.conflicts.len() {
+        let seen = s.worker.conflicts[i]
+        if seen.match_id == conflict.match_id && seen.submitted_record_digest == conflict.submitted_record_digest
+            && seen.report == conflict.report {
+            s.worker.conflicts[i].occurrences += 1
+            return
+        }
+    }
+    s.worker.conflicts.push(conflict.clone())
+}
+
+/// A record that reuses a match ID with other contents is disputed here and never
+/// queued. The bound record and its result stay as they are. Sending a record that is
+/// still waiting returns its job, so a client can repeat a request whose reply was lost.
 pub fn HeadlessVerifierService.enqueue_record(mut s: HeadlessVerifierService, record: myaku_net.PortableMatchRecord,
     provenance: myaku_net.TrustedProvenance, now_tick: u64) -> QueuedVerificationSummary
     needs { std.sys.Fs } fails { VpsError } {
@@ -378,25 +497,54 @@ pub fn HeadlessVerifierService.enqueue_record(mut s: HeadlessVerifierService, re
     record.validate() catch { _ => fail .InvalidRequest }
     if record.verification_profile == .Custom || s.worker.next_id == std.u64.MAX { fail .InvalidRequest }
     let job_id = s.worker.next_id
+    let record_digest = record.record_digest()
+    let bound = s.binding_for(record.match_id)
+    if bound is .Some(b) && b.record_digest != record_digest {
+        s.note_conflict(VerifierConflict {
+            match_id: record.match_id.clone(), bound_record_digest: b.record_digest, submitted_record_digest: record_digest, first_tick: now_tick
+        })
+        s.worker.next_id += 1
+        s.save()?
+        return QueuedVerificationSummary {
+            job_id, match_id: record.match_id.clone(), record_digest, status: .Disputed, publication: .ConflictDisputed
+        }
+    }
+    let waiting = s.queue.find { j => j.record_digest == record_digest && j.provenance == provenance }
+    if waiting is .Some(job) {
+        return QueuedVerificationSummary {
+            job_id: job.job_id, match_id: record.match_id.clone(), record_digest, status: .Pending, publication: .QueuedPending
+        }
+    }
     let pending = myaku_net.VerificationReport {
         match_id: record.match_id.clone(), profile: record.verification_profile, custom_rule_version: record.custom_rule_version
         status: .Pending, source: record.source, publishable: true, agreed_through_tick: 0
     }
     // A repeat feed must run replay again, without demoting an accepted result.
-    if s.ledger.submit_report(pending) == .ConflictDisputed { fail .Conflict }
-    s.queue.push(QueuedVerificationJob { job_id, record_json: record.encode_json(), provenance: provenance.clone(), enqueued_tick: now_tick })
+    let publication = s.ledger.submit_report(pending)
+    if publication == .ConflictDisputed { fail .Conflict }
+    let build_contract = record_build(record)
+    let operator_scope = s.worker.trusted_operator_id.clone()
+    if bound.is_none() {
+        s.worker.bindings.push(VerifierBinding {
+            match_id: record.match_id.clone(), record_digest, operator_scope: operator_scope.clone(), source: record.source, build_contract
+        })
+    }
+    s.queue.push(QueuedVerificationJob {
+        job_id, record_digest, operator_scope, source: record.source, build_contract
+        record_json: record.encode_json(), provenance: provenance.clone(), enqueued_tick: now_tick
+    })
     s.worker.next_id += 1
     s.save()?
-    QueuedVerificationSummary { job_id, match_id: record.match_id.clone(), status: .Pending }
+    QueuedVerificationSummary { job_id, match_id: record.match_id.clone(), record_digest, status: .Pending, publication }
 }
 
-priv fn HeadlessVerifierService.finish(mut s: HeadlessVerifierService, job_id: u64,
+priv fn HeadlessVerifierService.finish(mut s: HeadlessVerifierService, job: QueuedVerificationJob,
     replay: Option<myaku_net.ReplayVerificationResult>, expected_build: myaku_net.ClientBuildContract,
     now_tick: u64) -> VerifierJobOutcome needs { std.sys.Fs } fails { VpsError } {
-    if s.needs_recovery { fail .Storage { path: s.queue_path.clone() } }
-    if !s.worker.running { fail .WorkerStopped }
-    let .Some(job) = s.queue.find { j => j.job_id == job_id } else { fail .MissingJob }
+    let job_id = job.job_id
     let record = myaku_net.PortableMatchRecord.parse_json(job.record_json) catch { _ => fail .InvalidRequest }
+    let .Some(binding) = s.binding_for(record.match_id) else { fail .Conflict }
+    if binding.record_digest != record.record_digest() || binding.record_digest != job.record_digest { fail .Conflict }
     let report = match record.verification_profile {
         .Verified => myaku_net.verify_match_verified(record, expected_build, replay, .KeepPendingRetry, job.provenance)
         .Competitive => myaku_net.verify_match_competitive(record, expected_build, job.provenance)
@@ -411,40 +559,63 @@ priv fn HeadlessVerifierService.finish(mut s: HeadlessVerifierService, job_id: u
     }
     if report.status == .Rejected { report.publishable = true }
     let publication = s.ledger.submit_report(report)
-    if publication == .DuplicateIgnored && report.status == .Accepted { s.worker.duplicates += 1 }
-    if report.status != .Pending { s.queue.retain { j => j.job_id != job_id } }
+    let status = if publication == .ConflictDisputed { myaku_net.VerificationStatus.Disputed } else { report.status }
+    if publication == .ConflictDisputed {
+        s.note_conflict(VerifierConflict {
+            match_id: record.match_id.clone(), bound_record_digest: binding.record_digest, submitted_record_digest: job.record_digest
+            first_tick: now_tick, report: .Some(report.clone())
+        })
+    }
+    if publication == .DuplicateIgnored && status == .Accepted { s.worker.duplicates += 1 }
+    if status != .Pending { s.queue.retain { j => j.job_id != job_id } }
     s.worker.processed += 1
     s.save()?
-    VerifierJobOutcome { job_id, match_id: record.match_id.clone(), status: report.status, publication, processed_tick: now_tick }
+    VerifierJobOutcome { job_id, match_id: record.match_id.clone(), record_digest: job.record_digest, status, publication, processed_tick: now_tick }
+}
+
+priv fn HeadlessVerifierService.require_worker(s: HeadlessVerifierService) fails { VpsError } {
+    if s.needs_recovery { fail .Storage { path: s.queue_path.clone() } }
+    if !s.worker.running { fail .WorkerStopped }
 }
 
 /// An operator can run the creator's simulation in a separate binary. Only the
 /// replay evidence crosses this boundary, never an externally supplied verdict.
+/// Evidence for another record or build is a `Conflict` and leaves the job pending.
 pub fn HeadlessVerifierService.process_pending_with_replay(mut s: HeadlessVerifierService, job_id: u64,
-    replay_result: myaku_net.ReplayVerificationResult, expected_build: myaku_net.ClientBuildContract,
-    now_tick: u64) -> VerifierJobOutcome needs { std.sys.Fs } fails { VpsError } {
-    s.finish(job_id, .Some(replay_result.clone()), expected_build, now_tick)?
+    expected_record_digest: u64, replay_result: myaku_net.ReplayVerificationResult,
+    expected_build: myaku_net.ClientBuildContract, now_tick: u64)
+    -> VerifierJobOutcome needs { std.sys.Fs } fails { VpsError } {
+    s.require_worker()?
+    let .Some(job) = s.queue.find { j => j.job_id == job_id } else { fail .MissingJob }
+    if job.record_digest != expected_record_digest || job.build_contract != expected_build { fail .Conflict }
+    s.finish(job, .Some(replay_result.clone()), expected_build, now_tick)?
 }
 
+/// Process only the jobs this binary can simulate. Jobs from any other build stay
+/// pending for that game's own worker.
 pub fn HeadlessVerifierService.process_pending_pingpong(mut s: HeadlessVerifierService,
     expected_build: myaku_net.ClientBuildContract, now_tick: u64) -> Vec<VerifierJobOutcome>
     needs { std.sys.Fs } fails { VpsError } {
-    if s.needs_recovery { fail .Storage { path: s.queue_path.clone() } }
-    if !s.worker.running { fail .WorkerStopped }
+    s.require_worker()?
     let outcomes: Vec<VerifierJobOutcome> = []
+    if expected_build != pingpong3d_mp.build_contract() { return outcomes }
     for job in s.queue.clone() {
+        if job.build_contract != expected_build { continue }
         let record = myaku_net.PortableMatchRecord.parse_json(job.record_json) catch { _ => fail .InvalidRequest }
         let replay = (try pingpong3d_mp.replay_match_record_headless(record)).ok()
-        outcomes.push(s.finish(job.job_id, replay, expected_build, now_tick)?)
+        outcomes.push(s.finish(job, replay, expected_build, now_tick)?)
     }
     outcomes
 }
 
 // One JSON request and reply per exchange. Large uploads are stop-and-wait,
-// with a bounded staging buffer. No incomplete request reaches the dispatcher.
+// with a few bounded staging slots. No incomplete request reaches the dispatcher.
 priv const VPS_WAIT_NS: u64 = 2000000000
 priv const VPS_CHUNK: u64 = 3072
 priv const VPS_MAX_UPLOAD: u64 = 16777216
+pub const VERIFIER_UPLOAD_SLOTS: u64 = 4
+/// Five seconds at 60 ticks. The client itself gives up on a silent server after two.
+pub const VERIFIER_UPLOAD_TTL_TICKS: u64 = 300
 
 @derive(std.Json)
 priv struct RpcRequest<T: std.Json> {
@@ -455,13 +626,16 @@ priv struct RpcRequest<T: std.Json> {
 @derive(std.Json)
 priv struct UploadPart {
     operator_token: str
+    upload_id: u64
     offset: u64
     last: bool
     data: str
 }
 
 priv struct Upload {
-    sender: str = ""
+    sender: str
+    upload_id: u64
+    touched_tick: u64
     data: str = ""
 }
 
@@ -502,7 +676,8 @@ priv fn udp_exchange(endpoint: std.sys.SocketAddr, token: str, text: str, mut co
     let any = if endpoint.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
     let (fd, _) = open_udp(any)?
     defer std.sys.Net.close_quiet(move fd)
-    let part = UploadPart { operator_token: token.clone(), offset: 0, last: false, data: "" }
+    let upload_id = core.fnv1a_str(core.FNV1A_OFFSET_BASIS, text)
+    let part = UploadPart { operator_token: token.clone(), upload_id, offset: 0, last: false, data: "" }
     let offset: u64 = 0
     loop {
         let end = text.floor_char_boundary(std.num.min(offset + VPS_CHUNK, text.len()))
@@ -529,7 +704,13 @@ pub enum VerifierRequest {
     Health
     EnqueueRecord { record: myaku_net.PortableMatchRecord, provenance: myaku_net.TrustedProvenance }
     ProcessPending { expected_build: myaku_net.ClientBuildContract }
-    SubmitPrecomputedReplay { job_id: u64, replay_result: myaku_net.ReplayVerificationResult, expected_build: myaku_net.ClientBuildContract }
+    /// `expected_record_digest` is `PortableMatchRecord.record_digest()` of the replayed record.
+    SubmitPrecomputedReplay {
+        job_id: u64
+        expected_record_digest: u64
+        replay_result: myaku_net.ReplayVerificationResult
+        expected_build: myaku_net.ClientBuildContract
+    }
     GetEntry { match_id: str }
     SetWorkerRunning(bool)
     SaveState
@@ -542,6 +723,8 @@ pub enum VerifierReply {
     Processed(Vec<VerifierJobOutcome>)
     Entry(Option<myaku_net.VerificationReport>)
     Done
+    /// Every upload slot is taken. Nothing was stored, so the same request can be sent again.
+    Busy
     Failed(VpsError)
 }
 
@@ -550,7 +733,7 @@ pub linear struct HeadlessVerifierUdpServer {
     pub local_addr: std.sys.SocketAddr
     pub service: HeadlessVerifierService
     priv operator_token: str
-    priv upload: Upload = Upload {}
+    priv uploads: Vec<Upload> = []
     pub traffic: UdpTraffic = UdpTraffic {}
 }
 
@@ -593,8 +776,8 @@ priv fn HeadlessVerifierUdpServer.dispatch(mut s: HeadlessVerifierUdpServer, tex
         .GetEntry { match_id } => .Entry(s.service.ledger.report_for(match_id))
         .EnqueueRecord { record, provenance } => .Queued(s.service.enqueue_record(record, provenance, tick)?)
         .ProcessPending { expected_build } => .Processed(s.service.process_pending_pingpong(expected_build, tick)?)
-        .SubmitPrecomputedReplay { job_id, replay_result, expected_build } =>
-            .Processed([s.service.process_pending_with_replay(job_id, replay_result, expected_build, tick)?])
+        .SubmitPrecomputedReplay { job_id, expected_record_digest, replay_result, expected_build } =>
+            .Processed([s.service.process_pending_with_replay(job_id, expected_record_digest, replay_result, expected_build, tick)?])
         .SetWorkerRunning(running) => {
             s.service.set_worker_running(running)?
             .Done
@@ -606,17 +789,37 @@ priv fn HeadlessVerifierUdpServer.dispatch(mut s: HeadlessVerifierUdpServer, tex
     }
 }
 
-priv fn HeadlessVerifierUdpServer.handle(mut s: HeadlessVerifierUdpServer, sender: str, text: str, tick: u64)
+// One slot per sender and upload, so clients cannot splice or reset each other's
+// data. Returns the whole text after the last part, or `.None` when no slot is free.
+priv fn HeadlessVerifierUdpServer.stage_part(mut s: HeadlessVerifierUdpServer, sender: str, part: UploadPart, tick: u64)
+    -> Option<str> fails { VpsError } {
+    if part.data.is_empty() || part.data.len() > VPS_CHUNK || part.offset > VPS_MAX_UPLOAD - part.data.len() { fail .InvalidRequest }
+    s.uploads.retain { u => tick < u.touched_tick + VERIFIER_UPLOAD_TTL_TICKS
+        && !(part.offset == 0 && u.sender == sender && u.upload_id == part.upload_id) }
+    if part.offset == 0 {
+        if s.uploads.len() >= VERIFIER_UPLOAD_SLOTS { return .None }
+        s.uploads.push(Upload { sender: sender.clone(), upload_id: part.upload_id, touched_tick: tick })
+    }
+    for i in 0..s.uploads.len() {
+        if s.uploads[i].sender != sender || s.uploads[i].upload_id != part.upload_id { continue }
+        if part.offset != s.uploads[i].data.len() { fail .InvalidRequest }
+        s.uploads[i].data.push(part.data)
+        s.uploads[i].touched_tick = tick
+        if !part.last { return .Some("") }
+        let text = std.mem.replace(mut s.uploads[i].data, "")
+        s.uploads.retain { u => u.sender != sender || u.upload_id != part.upload_id }
+        return .Some(text)
+    }
+    fail .InvalidRequest
+}
+
+priv fn answer_verifier(mut s: HeadlessVerifierUdpServer, sender: str, text: str, tick: u64)
     -> str needs { std.sys.Fs } fails { VpsError } {
     if (try std.json.decode<UploadPart>(text)) is .Ok(part) {
         if part.operator_token != s.operator_token { fail .Unauthorized }
-        if part.offset == 0 { s.upload = Upload { sender: sender.clone() } }
-        if sender != s.upload.sender || part.offset != s.upload.data.len() || part.data.len() > VPS_CHUNK
-            || part.data.is_empty() || part.offset + part.data.len() > VPS_MAX_UPLOAD { fail .InvalidRequest }
-        s.upload.data.push(part.data)
+        let .Some(upload) = s.stage_part(sender, part, tick)? else { return std.json.encode(VerifierReply.Busy) }
         if !part.last { return "true" }
-        let upload = std.mem.replace(mut s.upload, Upload {})
-        return std.json.encode(s.dispatch(upload.data, tick)?)
+        return std.json.encode(s.dispatch(upload, tick)?)
     }
     std.json.encode(s.dispatch(text, tick)?)
 }
@@ -626,7 +829,7 @@ pub fn HeadlessVerifierUdpServer.serve_once(mut s: HeadlessVerifierUdpServer, no
     let .Some((addr, text)) = receive_udp(s.socket, timeout_ns)? else { return false }
     s.traffic.requests += 1
     s.traffic.request_bytes += text.len()
-    let reply = s.handle(addr.text(), text, now_tick) catch { err => std.json.encode(VerifierReply.Failed(err)) }
+    let reply = answer_verifier(mut s, addr.text(), text, now_tick) catch { err => std.json.encode(VerifierReply.Failed(err)) }
     if reply.len() > 65507 { reply = std.json.encode(VerifierReply.Failed(.InvalidRequest)) }
     respond_udp(s.socket, addr, reply, mut s.traffic)?
     true
@@ -692,7 +895,7 @@ pub fn LeaseServiceUdpServer.open(addr: std.sys.SocketAddr, state_path: str, ope
     if operator_token.trim().is_empty() { fail .Unauthorized }
     let (socket, local_addr) = open_udp(addr)?
     errdefer std.sys.Net.close_quiet(move socket)
-    let service = if vps_exists(state_path)? { load_state<myaku_net.ExclusivityLeaseService>(state_path)? } else {
+    let service = if vps_exists(state_path)? { load_state<myaku_net.ExclusivityLeaseService>(state_path, "rooms")? } else {
         let fresh = myaku_net.ExclusivityLeaseService.new()
         atomic_text(state_path, std.json.encode(fresh))?
         fresh
@@ -787,7 +990,10 @@ pub struct VpsOperatingCostReport {
     pub player_host_us: u64 = 0
     pub dedicated_us: u64 = 0
     pub verifier_us: u64 = 0
+    pub outage_us: u64 = 0
+    pub control_us: u64 = 0
     pub moved_us: u64 = 0
+    pub invite_swap_us: u64 = 0
     pub relay_1_packets: u64 = 0
     pub relay_1_bytes: u64 = 0
     pub relay_2_packets: u64 = 0
@@ -803,6 +1009,32 @@ pub struct VpsOperatingCostReport {
     pub state_bytes_total: u64 = 0
     pub relay_bytes_per_sec: u64 = 0
     pub packets_per_sec: u64 = 0
+}
+
+/// One refereed match in the relay-move and invite-swap comparison. Every arm uses the
+/// same room ID, seed, guests and policies, so a differing field is the intervention.
+@derive(Eq, Show, std.Json)
+pub struct ProofArm {
+    pub relay_endpoint: str = ""
+    pub invite_provider: str = ""
+    pub admitted_seat: u8 = 0
+    pub members: u64 = 0
+    pub policy_hash: u64 = 0
+    pub final_hash: u64 = 0
+    pub relay_1_packets: u64 = 0
+    pub relay_2_packets: u64 = 0
+}
+
+/// What the room's own policies did after its relay stopped in the middle of a match.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RelayOutageReport {
+    pub last_confirmed_tick: u64 = 0
+    pub detected_tick: u64 = 0
+    pub seat_paused: bool = false
+    pub host_phase: myaku_net.HostPhase = .Active
+    pub confirmations_halted: bool = false
+    pub other_policy_refused: bool = false
+    pub ended_no_result_after_wait: bool = false
 }
 
 @derive(Eq, Show, std.Json)
@@ -823,11 +1055,20 @@ pub struct VpsProofReport {
     pub singles_admitted: bool = false
     pub doubles_members: u64 = 0
     pub doubles_bypassed_queue: bool = false
+    pub doubles_hash: u64 = 0
+    pub doubles_ticks: u64 = 0
+    pub doubles_seats_converged: u64 = 0
     pub private_policy_enforced: bool = false
     pub reserved_seat_reconnected: bool = false
+    /// Seat 1 changed sockets on the same allocation while the host stayed connected.
+    pub live_rebind: bool = false
+    pub rebind_connection_epoch: u32 = 0
+    pub stale_socket_refused: bool = false
     pub host_migrated: bool = false
     pub competing_claim_rejected: bool = false
     pub zero_ghost_authority: bool = false
+    /// The relay dropped the former host's packets after the successor took over.
+    pub former_host_fenced_by_relay: bool = false
     pub player_host_hash: u64 = 0
     pub dedicated_hash: u64 = 0
     pub dedicated_ticks: u64 = 0
@@ -840,6 +1081,12 @@ pub struct VpsProofReport {
     pub verifier_health: VerifierHealth = VerifierHealth {
         running: false, pending_count: 0, total_processed: 0, duplicate_suppressed_count: 0
     }
+    pub relay_outage: RelayOutageReport = RelayOutageReport {}
+    pub control: ProofArm = ProofArm {}
+    /// Changes the relay and nothing else.
+    pub relay_move: ProofArm = ProofArm {}
+    /// Changes the invitation provider and nothing else.
+    pub invite_swap: ProofArm = ProofArm {}
     pub invite_provider_replaced: bool = false
     pub moved_hash: u64 = 0
     pub relay_1_packets_during_moved: u64 = 0
@@ -917,15 +1164,27 @@ priv struct ProofGuests {
     private_hidden: bool = false
     policy_enforced: bool = false
     reconnect: bool = false
+    doubles_room: Option<myaku_net.RoomDescriptor> = .None
+    admission: Option<ProofAdmission> = .None
+}
+
+priv struct ProofAdmission {
+    room: myaku_net.RoomDescriptor
+    provider: str
+    seat: u8
+    members: u64
 }
 
 priv enum DirectoryStep {
     Browse { low: myaku_net.RoomDescriptor, high: myaku_net.RoomDescriptor }
     Lobbies { hosted: myaku_net.RoomDescriptor }
     Reconnect { room_id: u64 }
+    /// Create a private pair and admit the second guest, through the directory's own
+    /// code or, with a key, through an operator's other invitation provider.
+    Admit { room: myaku_net.RoomDescriptor, alt_key: Option<str> }
 }
 
-priv fn directory_step(endpoint: std.sys.SocketAddr, step: DirectoryStep, move g: ProofGuests)
+priv fn directory_step(endpoint: std.sys.SocketAddr, step: DirectoryStep, tick: u64, move g: ProofGuests)
     -> ProofGuests needs { std.sys.Net, std.sys.Poll } fails { myaku_net.ProviderError } {
     let directory = UdpDirectoryClient { endpoint }
     let build = pingpong3d_mp.build_contract()
@@ -969,6 +1228,7 @@ priv fn directory_step(endpoint: std.sys.SocketAddr, step: DirectoryStep, move g
                     fail .InvalidRequest { detail: "private doubles seat or code" }
                 }
                 g.doubles = joined.members.len()
+                g.doubles_room = .Some(joined.room.clone())
             }
             let pair = directory.create_lobby(g.players[0], hosted, 5000)?
             let _ = directory.join_lobby_by_code(g.players[1], pair.join_code, build, vps_playlist(hosted),
@@ -981,6 +1241,30 @@ priv fn directory_step(endpoint: std.sys.SocketAddr, step: DirectoryStep, move g
             let wrong = try directory.reconnect_guest(g.players[2], room_id, 1)
             g.reconnect = wrong.is_err() && directory.reconnect_guest(guest, room_id, 1)? == 1
         }
+        .Admit { room, alt_key } => {
+            // The previous arm's lobby has expired, so each arm can use the same room ID.
+            let _ = directory.prune()?
+            let lobby = directory.create_lobby(g.players[0], room, PROOF_ARM_TTL)?
+            let guest = g.players[1]
+            let probes: Vec<myaku_net.PlayerRouteProbe> = [vps_probe(guest.identity.id, room, 24)]
+            let req = vps_playlist(room)
+            let provider = ""
+            let joined = if alt_key is .Some(key) {
+                let alt = AltInviteProvider { key: key.clone() }
+                let code = alt.create_invite(lobby.invite_room(), PROOF_ARM_TTL, tick)?.code
+                let invite = alt.resolve_invite(code, tick)?
+                provider = invite.provider_name.clone()
+                directory.join_lobby_by_resolved_invite(guest, invite, build, req, probes)?
+            } else {
+                let invites = UdpInviteClient { endpoint }
+                provider = invites.resolve_invite(lobby.join_code)?.provider_name
+                note_endpoints(mut g.contacts, "invite", invites.contacted_endpoints)
+                directory.join_lobby_by_code(guest, lobby.join_code, build, req, probes)?
+            }
+            g.admission = .Some(ProofAdmission {
+                room: joined.room.clone(), provider, seat: joined.seat_for(guest.identity.id)?.raw, members: joined.members.len()
+            })
+        }
     }
     note_endpoints(mut g.contacts, "directory", directory.contacted_endpoints)
     g
@@ -988,27 +1272,21 @@ priv fn directory_step(endpoint: std.sys.SocketAddr, step: DirectoryStep, move g
 
 // Directory clients block waiting for each reply. Run just that client on the
 // task pool. Sample the next queued datagram before the daemon consumes it.
-priv fn serve_directory(mut server: IdentityDirectoryUdpServer, count: u64, tick: u64, mut cost: VpsOperatingCostReport)
-    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    for _ in 0..count {
-        if !directory_readable(server.socket, VPS_WAIT_NS)? { break }
+priv fn serve_directory(mut server: IdentityDirectoryUdpServer, client: std.tasks.Task<Result<ProofGuests, myaku_net.ProviderError>, std.tasks.NoError>,
+    tick: u64, mut cost: VpsOperatingCostReport) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    while !client.is_finished() {
+        if !directory_readable(server.socket, PROOF_IDLE_NS)? { continue }
         cost.directory_bytes += std.sys.Net.readable(server.socket)?
-        if !server.serve_once(tick)? { break }
-        cost.directory_requests += 1
+        if server.serve_once(tick, 0)? { cost.directory_requests += 1 }
     }
 }
 
-priv fn run_directory(mut server: IdentityDirectoryUdpServer, step: DirectoryStep, guests: ProofGuests,
+priv fn run_directory(mut server: IdentityDirectoryUdpServer, step: DirectoryStep, tick: u64, guests: ProofGuests,
     mut report: VpsProofReport) -> ProofGuests needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { VpsError } {
     let endpoint = server.local_addr
-    let (count, tick): (u64, u64) = match step {
-        .Browse { .. } => (9, 1)
-        .Lobbies { .. } => (9, 10)
-        .Reconnect { .. } => (3, 60)
-    }
     let result = scope {
-        let client = fork { try directory_step(endpoint, step, guests.clone()) }
-        let serving = try serve_directory(mut server, count, tick, mut report.operating_cost)
+        let client = fork { try directory_step(endpoint, step, tick, guests.clone()) }
+        let serving = try serve_directory(mut server, client, tick, mut report.operating_cost)
         let answer = client.join_ok()
         if serving.is_err() { fail .Transport }
         match answer { .Ok(got) => got, .Err(e) => fail .ProofFailed { phase: "directory $e" } }
@@ -1081,77 +1359,112 @@ priv fn singles(mut server: MatchmakingUdpServer<DefaultRouteSelectionRule>, mut
 
 priv fn consensus_config(room: myaku_net.RoomDescriptor) -> myaku_net.ConsensusConfig {
     myaku_net.ConsensusConfig {
-        room_id: room.room_id, tick_rate_hz: room.tick_rate_hz, action_map_hash: room.action_map_hash
+        room_id: room.room_id, seat_count: room.seat_count, tick_rate_hz: room.tick_rate_hz, action_map_hash: room.action_map_hash
         adaptive_lead: false, referee_enabled: room.trusted_referee
     }
 }
 
-priv fn relay_allocation(mut relay: StandaloneRelayServer, room: myaku_net.RoomDescriptor,
-    token: u64, ttl: u64, tick: u64, mut audit: EndpointAuditLog) -> u64
+// Long enough to survive a loaded machine, and only ever waited out on failure.
+priv const PROOF_ROUNDS: u64 = 16
+// How soon a daemon task notices that its client has finished.
+priv const PROOF_IDLE_NS: u64 = 5000000
+priv const PROOF_ARM_TTL: u64 = 50
+priv const PROOF_STALL_TICKS: u64 = 18
+
+/// What a player or coordinator needs to reach a relay. Nothing here is the server.
+priv struct ProofRelay {
+    addr: std.sys.SocketAddr
+    operator_token: str
+    room_token: u64
+    ttl: u64
+}
+
+// Own one relay on a worker task until the proof asks it to stop. The proof can
+// reach it only through its address, as it would a relay in another process.
+priv fn relay_daemon(bind: std.sys.SocketAddr, operator_token: str, ttl: u64,
+    ready: std.sync.Channel<Option<std.sys.SocketAddr>>, stop: std.tasks.CancelSource) -> RelayStats
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { RelayWireError } {
+    let server = StandaloneRelayServer.bind_with_options(bind, operator_token, ttl) catch {
+        e => {
+            let _ = ready.try_send(.None)
+            fail e
+        }
+    }
+    defer server.close()
+    let _ = ready.try_send(.Some(server.local_addr()))
+    let start = std.sys.Clock.now()
+    while !stop.is_cancelled() && !std.tasks.scope_cancelled() {
+        let _ = server.serve_once((std.sys.Clock.now() - start) * 60 / 1000000000, PROOF_IDLE_NS)
+    }
+    server.stats()
+}
+
+priv fn relay_ready(ready: std.sync.Channel<Option<std.sys.SocketAddr>>) -> std.sys.SocketAddr fails { VpsError } {
+    let .Some(addr) = (ready.recv() catch { _ => fail .Transport }) else { fail .Transport }
+    addr
+}
+
+priv fn relay_counts(relay: ProofRelay, mut audit: EndpointAuditLog) -> RelayStats
+    needs { std.sys.Net, std.sys.Poll } fails { RelayWireError } {
+    let provider = SelfHostedRelayProvider.new(relay.addr, relay.room_token)
+    let stats = provider.check_health_remote()?
+    note_relay(mut audit, "relay-health", provider.contacted_endpoints())
+    stats
+}
+
+priv fn open_allocation(relay: ProofRelay, room: myaku_net.RoomDescriptor, mut audit: EndpointAuditLog) -> u64
     needs { std.sys.Net, std.sys.Poll } fails { VpsError, myaku_net.ProviderError } {
     let route = resolve_room_route(room, false) catch { _ => fail VpsError.InvalidRequest }
     let .Relayed { relay_endpoint } = route else { fail VpsError.InvalidRequest }
-    let addr = vps_bind_addr(relay_endpoint)?
-    require_proof(addr.text() == relay.local_addr().text(), "relay endpoint")?
-    let provider = SelfHostedRelayProvider.new(addr, token)
-    let allocation = provider.send_allocate_and_await(mut relay, room.room_id, ttl, tick)?
+    require_proof(relay_endpoint == relay.addr.text(), "relay endpoint")?
+    let provider = SelfHostedRelayProvider.new(relay.addr, relay.room_token)
+    let allocation = provider.allocate_remote(room.room_id, relay.ttl, relay.operator_token)?
     note_relay(mut audit, "allocation", provider.contacted_endpoints())
     allocation.allocation_id
 }
 
-// Either hop can become readable first. Waiting on just the final socket
-// would strand a datagram that arrived at the relay after its last drain.
-priv fn wait_hop(relay: StandaloneRelayServer, peer: RelayedPeerSocket) needs { std.sys.Poll } fails { VpsError } {
-    let result: Result<u64, std.sys.IoError> = try {
-        let poller = std.sys.Poll.open()?
-        defer { let _ = try std.sys.Poll.close(mut poller) }
-        let interest = std.sys.Interest.of(.Readable)
-        std.sys.Poll.register_fd(mut poller, relay.socket.borrow(), std.sys.Token { raw: 1 }, interest)?
-        std.sys.Poll.register_fd(mut poller, peer.socket.borrow(), std.sys.Token { raw: 2 }, interest)?
-        let events: Vec<std.sys.PollEvent> = []
-        std.sys.Poll.wait(mut poller, mut events, .Some(VPS_WAIT_NS))?
-    }
-    let .Ok(n) = result else { fail .Transport }
-    if n == 0 { fail .Timeout }
+priv fn close_allocation(relay: ProofRelay, room: myaku_net.RoomDescriptor, id: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { VpsError, RelayWireError } {
+    let provider = SelfHostedRelayProvider.new(relay.addr, relay.room_token)
+    require_proof(provider.release_remote(id, room.room_id, relay.operator_token)?, "relay release")?
 }
 
-priv fn forward_to_host(mut relay: StandaloneRelayServer, mut host: RelayedConsensusCoordinator,
-    tick: u64, count: u64, joining: bool) needs { std.sys.Net, std.sys.Poll } fails { VpsError } {
+priv fn host_collect(mut host: RelayedConsensusCoordinator, tick: u64, count: u64, joining: bool)
+    needs { std.sys.Net, std.sys.Poll } fails { VpsError } {
     let accepted: u64 = 0
-    for _ in 0..8 {
-        let _ = relay.poll_once(tick)
-        let stats = host.poll_and_process()
+    for _ in 0..PROOF_ROUNDS {
+        let stats = host.poll_once(tick)
         accepted += if joining { stats.joins_accepted } else { stats.proposals_accepted }
         if accepted == count { return }
         if stats.rejected + stats.joins_rejected > 0 { break }
-        wait_hop(relay, host.socket)?
+        if !host.recv_ready(VPS_WAIT_NS) { fail .Timeout }
     }
     fail .ProofFailed { phase: "relay admissions or input delivery" }
 }
 
-priv fn forward_to_seat(mut relay: StandaloneRelayServer, mut c: RelayedConsensusClient, tick: u64)
+priv fn seat_confirm(mut c: RelayedConsensusClient, tick: u64)
     needs { std.sys.Net, std.sys.Poll } fails { VpsError, myaku_net.Error } {
-    let before = c.socket.packets_received()
-    for _ in 0..8 {
-        let _ = relay.poll_once(tick)
-        let _ = c.poll_and_receive(tick)?
-        if c.socket.packets_received() > before {
-            require_proof(c.joined, "client join")?
-            return
-        }
-        wait_hop(relay, c.socket)?
+    for _ in 0..PROOF_ROUNDS {
+        let _ = c.poll_once(tick)?
+        if c.inner.first_unconfirmed_tick() > tick { return }
+        if !c.wait_readable(VPS_WAIT_NS) { break }
     }
     fail VpsError.Timeout
 }
 
-priv fn join_relay(mut relay: StandaloneRelayServer, mut host: RelayedConsensusCoordinator,
-    mut client: RelayedConsensusClient, room: myaku_net.RoomDescriptor, tick: u64)
+priv fn join_relay(mut host: RelayedConsensusCoordinator, mut c: RelayedConsensusClient, room: myaku_net.RoomDescriptor, tick: u64)
     needs { std.sys.Net, std.sys.Poll } fails { VpsError, myaku_net.Error } {
-    client.send_join_request(pingpong3d_mp.build_contract(), room.policy_hash(), tick)
-    forward_to_host(mut relay, mut host, tick, 1, true)?
-    forward_to_seat(mut relay, mut client, tick)?
+    c.send_join_request(pingpong3d_mp.build_contract(), room.policy_hash(), tick)
+    host_collect(mut host, tick, 1, true)?
+    for _ in 0..PROOF_ROUNDS {
+        let _ = c.poll_once(tick)?
+        if c.joined { return }
+        if !c.wait_readable(VPS_WAIT_NS) { break }
+    }
+    fail VpsError.Timeout
 }
 
+// A seat's confirmed simulation outlives any one socket or host.
 priv struct ProofSeat {
     client: myaku_net.ConsensusClient
     game: pingpong3d_mp.PingPongMp
@@ -1162,7 +1475,7 @@ priv struct ProofSeat {
 priv fn proof_seat(room: myaku_net.RoomDescriptor, seat: u8) -> ProofSeat fails { project.Error, myaku_net.Error } {
     ProofSeat {
         client: myaku_net.ConsensusClient.new(consensus_config(room), core.SeatId { raw: seat })?
-        game: pingpong3d_mp.PingPongMp.new(room.seed, 2)?
+        game: pingpong3d_mp.PingPongMp.new(room.seed, room.seat_count)?
     }
 }
 
@@ -1175,58 +1488,94 @@ priv fn advance_game(mut game: pingpong3d_mp.PingPongMp, mut client: myaku_net.C
     game.state_hash()
 }
 
-// Each epoch or reconnect uses fresh sockets and a new allocation. The former
-// host's socket is closed before any successor can send decisions. Only the
-// two clients' confirmed simulation states survive transport changes.
-priv fn host_segment(mut relay: StandaloneRelayServer, room: myaku_net.RoomDescriptor, token: u64,
-    ttl: u64, mut authority: myaku_net.ConsensusCoordinator, mut local: ProofSeat, mut remote: ProofSeat,
-    rows: [Vec<myaku_net.GameplayInputWire>], end: u64, mut audit: EndpointAuditLog)
-    needs { std.sys.Net, std.sys.Poll } fails { VpsError, myaku_net.ProviderError, myaku_net.Error, project.Error, RelayWireError } {
-    let start = authority.current_tick()
-    let epoch = authority.host_epoch()
-    let owner = if epoch == 1 { 1u32 } else { 2u32 }
-    let other = 3 - owner
-    let seat = core.SeatId { raw: (other - 1).to_u8() }
-    let config = consensus_config(room)
-    let id = relay_allocation(mut relay, room, token, ttl, start, mut audit)?
-    let host = RelayedConsensusCoordinator.bind(mut relay, id, owner, token, config,
-        pingpong3d_mp.build_contract(), room.policy_hash(), start)?
-    defer host.close()
-    host.inner = authority.clone()
-    host.register_peer(core.SeatId { raw: (owner - 1).to_u8() }, owner, true)?
-    host.register_peer(seat, other)?
-    let c = RelayedConsensusClient.connect(mut relay, id, other, owner, seat, token, config, start)?
-    defer c.close()
-    c.inner = remote.client.clone()
-    join_relay(mut relay, mut host, mut c, room, start)?
-    let events = project.TypedEvents.new()
-    for tick in start..end {
-        let input = rows[tick][(owner - 1).to_u64()]
-        require_proof(host.inner.submit_proposal(myaku_net.PeerId { raw: owner }, epoch, input)? == .Accepted, "host input")?
-        c.send_exact_input(rows[tick][seat.raw.to_u64()])
-        forward_to_host(mut relay, mut host, tick, 1, false)?
-        let closed = host.close_tick_and_broadcast()?
-        let _ = local.client.receive_decision(closed)?
-        forward_to_seat(mut relay, mut c, tick)?
-        let received = c.archive()
-        require_proof(received.len() == tick - start + 1 && received[tick - start] == closed, "relayed decision")?
-        local.history.push(closed.clone())
-        remote.history.push(received[tick - start].clone())
-        let a = advance_game(mut local.game, mut local.client, mut events)?
-        let b = advance_game(mut remote.game, mut c.inner, mut events)?
-        require_proof(a == b, "player-host hash")?
-        local.hashes.push(a)
-        remote.hashes.push(b)
-    }
-    remote.client = c.inner.clone()
-    authority = host.inner.clone()
-    note_relay(mut audit, "player-host", host.socket.contacted_addrs())
-    note_relay(mut audit, "player-client", c.socket.contacted_addrs())
+priv fn host_input(mut host: RelayedConsensusCoordinator, input: myaku_net.GameplayInputWire) fails { VpsError, myaku_net.Error } {
+    let owner = myaku_net.PeerId { raw: host.socket.peer_id }
+    require_proof(host.inner.submit_proposal(owner, host.inner.host_epoch(), input)? == .Accepted, "host input")?
 }
 
+// Step a remote seat with the decision its own socket delivered.
+priv fn step_remote(mut c: RelayedConsensusClient, mut seat: ProofSeat, closed: myaku_net.TickDecisionRecord,
+    mut events: project.TypedEvents) needs { std.sys.Net, std.sys.Poll } fails { VpsError, myaku_net.Error, project.Error } {
+    seat_confirm(mut c, closed.tick)?
+    let received = c.archive()
+    require_proof(!received.is_empty() && received[received.len() - 1] == closed, "relayed decision")?
+    seat.history.push(closed.clone())
+    seat.hashes.push(advance_game(mut seat.game, mut c.inner, mut events)?)
+}
+
+// The host plays its own seat from the decision it just closed.
+priv fn hosted_ticks(mut host: RelayedConsensusCoordinator, mut local: ProofSeat, mut c: RelayedConsensusClient, mut remote: ProofSeat,
+    rows: [Vec<myaku_net.GameplayInputWire>], end: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { VpsError, myaku_net.Error, project.Error } {
+    let events = project.TypedEvents.new()
+    let mine = (host.socket.peer_id - 1).to_u64()
+    for tick in host.inner.current_tick()..end {
+        host_input(mut host, rows[tick][mine])?
+        c.send_exact_input(rows[tick][1 - mine])
+        host_collect(mut host, tick, 1, false)?
+        let closed = host.close_tick_and_broadcast()?
+        let _ = local.client.receive_decision(closed)?
+        local.history.push(closed.clone())
+        local.hashes.push(advance_game(mut local.game, mut local.client, mut events)?)
+        step_remote(mut c, mut remote, closed, mut events)?
+        require_proof(local.hashes[tick] == remote.hashes[tick], "player-host hash")?
+    }
+}
+
+/// The lobby filled by code plays over the relay: seat 0 hosts and three seats join.
+priv fn doubles_match(relay: ProofRelay, room: myaku_net.RoomDescriptor, mut report: VpsProofReport)
+    needs { std.sys.Net, std.sys.Poll }
+    fails { VpsError, myaku_net.ProviderError, myaku_net.Error, project.Error, RelayWireError } {
+    let config = consensus_config(room)
+    let token = relay.room_token
+    let rows = pingpong3d_mp.tape_to_wire_rows(pingpong3d_mp.doubles_rally_tape(room.seed, pingpong3d_mp.e2e_map_id())?)?
+    let id = open_allocation(relay, room, mut report.endpoint_audit)?
+    let host = RelayedConsensusCoordinator.bind_remote(relay.addr, id, 1, token, config, pingpong3d_mp.build_contract(), room.policy_hash(), 0)?
+    defer host.close()
+    for seat in 0..4u8 { host.register_peer(core.SeatId { raw: seat }, seat.to_u32() + 1, seat == 0)? }
+    let bob = RelayedConsensusClient.connect_remote(relay.addr, id, 2, 1, core.SeatId { raw: 1 }, token, config, 0)?
+    defer bob.close()
+    let carol = RelayedConsensusClient.connect_remote(relay.addr, id, 3, 1, core.SeatId { raw: 2 }, token, config, 0)?
+    defer carol.close()
+    let dave = RelayedConsensusClient.connect_remote(relay.addr, id, 4, 1, core.SeatId { raw: 3 }, token, config, 0)?
+    defer dave.close()
+    join_relay(mut host, mut bob, room, 0)?
+    join_relay(mut host, mut carol, room, 0)?
+    join_relay(mut host, mut dave, room, 0)?
+    let (s0, s1, s2, s3) = (proof_seat(room, 0)?, proof_seat(room, 1)?, proof_seat(room, 2)?, proof_seat(room, 3)?)
+    let events = project.TypedEvents.new()
+    for tick in 0..rows.len() {
+        host_input(mut host, rows[tick][0])?
+        bob.send_exact_input(rows[tick][1])
+        carol.send_exact_input(rows[tick][2])
+        dave.send_exact_input(rows[tick][3])
+        host_collect(mut host, tick, 3, false)?
+        let closed = host.close_tick_and_broadcast()?
+        let _ = s0.client.receive_decision(closed)?
+        s0.hashes.push(advance_game(mut s0.game, mut s0.client, mut events)?)
+        step_remote(mut bob, mut s1, closed, mut events)?
+        step_remote(mut carol, mut s2, closed, mut events)?
+        step_remote(mut dave, mut s3, closed, mut events)?
+    }
+    let offline = pingpong3d_mp.replay_decisions_offline(room.seed, 4, [0, 1, 0, 1], host.archive())?
+    for hashes in [s0.hashes, s1.hashes, s2.hashes, s3.hashes] {
+        if hashes == offline.tick_hashes { report.doubles_seats_converged += 1 }
+    }
+    report.doubles_hash = offline.final_state_hash
+    report.doubles_ticks = rows.len()
+    require_proof(report.doubles_seats_converged == 4
+        && (room.seed != pingpong3d_mp.PROOF_SEED || report.doubles_hash == 0x4224ed5564aa2302), "relayed doubles")?
+    note_relay(mut report.endpoint_audit, "doubles-host", host.socket.contacted_addrs())
+    note_relay(mut report.endpoint_audit, "doubles-seat", bob.socket.contacted_addrs())
+    note_relay(mut report.endpoint_audit, "doubles-seat", carol.socket.contacted_addrs())
+    note_relay(mut report.endpoint_audit, "doubles-seat", dave.socket.contacted_addrs())
+    close_allocation(relay, room, id)?
+}
+
+/// Ask the lease service for the next host epoch and check that nobody else can use it.
 priv fn migrate_host(mut leases: LeaseServiceUdpServer, mut client: UdpLeaseClient,
     room: myaku_net.RoomDescriptor, history: [myaku_net.TickDecisionRecord], token: u64, mut report: VpsProofReport)
-    -> myaku_net.ConsensusCoordinator needs { std.sys.Net, std.sys.Fs, std.sys.Poll } fails { VpsError, myaku_net.Error } {
+    -> myaku_net.ExclusivityAuthorityRecord needs { std.sys.Net, std.sys.Fs, std.sys.Poll } fails { VpsError, myaku_net.Error } {
     let room_id = room.room_id
     let tick = history.len()
     let _ = ask_lease(mut leases, mut client, .UpdateWatermark { room_id, sender: 1, epoch: 1, tick: tick - 1 }, tick)?
@@ -1248,79 +1597,134 @@ priv fn migrate_host(mut leases: LeaseServiceUdpServer, mut client: UdpLeaseClie
     next.activate_with_lease(grant, peer, tick)?
     report.host_migrated = next.inner.host_epoch() == 2 && next.inner.host_peer() == peer
     require_proof(report.competing_claim_rejected && report.host_migrated, "exclusive lease")?
-    next.inner.clone()
+    grant
 }
 
-priv fn player_match(mut relay: StandaloneRelayServer, mut leases: LeaseServiceUdpServer,
+// A copied credential cannot take the seat back with an epoch the relay has seen.
+priv fn stale_bind_refused(relay: ProofRelay, id: u64, room_id: u64, epoch: u32) -> bool needs { std.sys.Net, std.sys.Poll } {
+    match try RelayedPeerSocket.open_remote(relay.addr, id, room_id, 2, relay.room_token, epoch) {
+        .Ok { value: socket } => {
+            socket.close()
+            false
+        }
+        .Err { error } => error == .Unauthorized
+    }
+}
+
+/// One player-hosted match on one allocation. Seat 1 changes sockets at tick 60 and
+/// becomes the host at tick 120.
+priv fn player_match(relay: ProofRelay, mut leases: LeaseServiceUdpServer,
     mut lease_client: UdpLeaseClient, mut directory: IdentityDirectoryUdpServer, guests: ProofGuests,
-    room: myaku_net.RoomDescriptor, token: u64, ttl: u64, mut report: VpsProofReport)
+    room: myaku_net.RoomDescriptor, mut report: VpsProofReport)
     needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.tasks.Tasks }
     fails { VpsError, myaku_net.ProviderError, myaku_net.Error, project.Error, RelayWireError } {
     let _ = ask_lease(mut leases, mut lease_client, .RegisterRoom {
         room_id: room.room_id, current_host_epoch: 1, active_host: 1, dedicated: false, last_confirmed_tick: 0
     }, 0)?
+    let config = consensus_config(room)
+    let build = pingpong3d_mp.build_contract()
+    let token = relay.room_token
     let rows = pingpong3d_mp.tape_to_wire_rows(pingpong3d_mp.singles_rally_tape(room.seed, pingpong3d_mp.e2e_map_id())?)?
-    let authority = myaku_net.ConsensusCoordinator.new(consensus_config(room), true)?
+    let (first, seat) = (core.SeatId { raw: 0 }, core.SeatId { raw: 1 })
+    let peer = myaku_net.PeerId { raw: 2 }
     let alice = proof_seat(room, 0)?
     let bob = proof_seat(room, 1)?
+    let id = open_allocation(relay, room, mut report.endpoint_audit)?
+    let host = RelayedConsensusCoordinator.bind_remote(relay.addr, id, 1, token, config, build, room.policy_hash(), 0)?
+    defer host.close()
+    host.register_peer(first, 1, true)?
+    host.register_peer(seat, 2)?
+    let c = RelayedConsensusClient.connect_remote(relay.addr, id, 2, 1, seat, token, config, 0)?
+    defer c.close()
+    join_relay(mut host, mut c, room, 0)?
     let recovery = myaku_net.SeatRecoveryController.new(room.recovery_policy, 2)?
-    let seat = core.SeatId { raw: 1 }
-    let peer = myaku_net.PeerId { raw: 2 }
     let credential = guests.players[1].reconnect_token
     recovery.assign_seat(seat, peer, myaku_net.ConnEpoch { raw: 1 }, credential)?
-    host_segment(mut relay, room, token, ttl, mut authority, mut alice, mut bob, rows, 60, mut report.endpoint_audit)?
+    hosted_ticks(mut host, mut alice, mut c, mut bob, rows, 60)?
+
     recovery.disconnect_peer(seat, peer, false, 60)?
-    authority.queue_membership_change(myaku_net.SeatMembershipChange {
+    host.inner.queue_membership_change(myaku_net.SeatMembershipChange {
         tick: 60, seat, kind: .Disconnected { peer, grace_until_tick: 60 + room.recovery_policy.grace_ticks }
     })?
-    let rejoined = run_directory(mut directory, .Reconnect { room_id: room.room_id }, guests, mut report)?
-    let epoch = myaku_net.ConnEpoch { raw: 2 }
-    let watermark = authority.current_tick() - 1
+    let rejoined = run_directory(mut directory, .Reconnect { room_id: room.room_id }, 60, guests, mut report)?
+    let (old_port, host_port) = (c.socket.local_addr.port(), host.socket.local_addr.port())
+    c.rebind_remote(token, 2)?
+    report.stale_socket_refused = stale_bind_refused(relay, id, room.room_id, 1) && stale_bind_refused(relay, id, room.room_id, 2)
+    report.rebind_connection_epoch = c.socket.connection_epoch
+    let epoch = myaku_net.ConnEpoch { raw: c.socket.connection_epoch }
+    let watermark = host.inner.current_tick() - 1
     let behind = try recovery.reconnect_seat(seat, peer, epoch, credential, watermark - 1, 61, watermark)
     let restored = recovery.reconnect_seat(seat, peer, epoch, credential, bob.history[watermark].tick, 61, watermark)?
-    authority.queue_membership_change(myaku_net.SeatMembershipChange { tick: 60, seat, kind: .Reconnected { peer, epoch } })?
+    host.inner.queue_membership_change(myaku_net.SeatMembershipChange { tick: 60, seat, kind: .Reconnected { peer, epoch } })?
     report.reserved_seat_reconnected = rejoined.reconnect && behind is .Err(.NotEligible) && restored == .ActiveHuman
-        && (try authority.submit_proposal(peer, 1, rows[60][1])) is .Err(.StaleEpoch)
+        && (try host.inner.submit_proposal(peer, 1, rows[60][1])) is .Err(.StaleEpoch)
     require_proof(report.reserved_seat_reconnected, "reserved seat watermark")?
     for t in 60..rows.len() { rows[t][1].epoch = epoch }
-    host_segment(mut relay, room, token, ttl, mut authority, mut alice, mut bob, rows, 120, mut report.endpoint_audit)?
-    let successor = migrate_host(mut leases, mut lease_client, room, bob.history, token, mut report)?
+    hosted_ticks(mut host, mut alice, mut c, mut bob, rows, 120)?
+    report.live_rebind = c.socket.local_addr.port() != old_port && host.socket.local_addr.port() == host_port
+        && host.socket.connection_epoch == 1 && c.socket.allocation_id == id && host.socket.allocation_id == id
+        && report.rebind_connection_epoch == 2 && report.stale_socket_refused && relay_counts(relay, mut report.endpoint_audit)?.active_allocations == 1
+    require_proof(report.live_rebind, "live peer rebind")?
+
+    let grant = migrate_host(mut leases, mut lease_client, room, bob.history, token, mut report)?
     let retired = try ask_lease(mut leases, mut lease_client, .UpdateWatermark {
         room_id: room.room_id, sender: 1, epoch: 1, tick: 120
     }, 121)
-    report.zero_ghost_authority = retired is .Err(.Conflict)
-        && (try successor.submit_proposal(myaku_net.PeerId { raw: 1 }, 1, rows[120][0])) is .Err(.StaleEpoch)
-    host_segment(mut relay, room, token, ttl, mut successor, mut bob, mut alice, rows, rows.len(), mut report.endpoint_audit)?
-    let delayed = authority.archive()[119]
-    report.zero_ghost_authority = report.zero_ghost_authority && alice.client.receive_decision(delayed)? is .StaleEpoch
-        && bob.client.receive_decision(delayed)? is .StaleEpoch
-    let offline = pingpong3d_mp.replay_decisions_offline(room.seed, 2, [0, 1, 0, 1], successor.archive())?
-    require_proof(report.zero_ghost_authority && authority.current_tick() == 120 && alice.history == bob.history
+    // The successor takes over its own peer ID on the same allocation. Both former
+    // sockets lose their binding, so the old host can no longer reach anyone.
+    let next = RelayedConsensusCoordinator.from_history_remote(relay.addr, id, 2, token, config, build, room.policy_hash(), bob.history, 120, 3)?
+    defer next.close()
+    next.activate_with_lease(grant.claimed_host_epoch, grant.owner)?
+    next.register_peer(first, 1)?
+    next.register_peer(seat, 2, true)?
+    let a = RelayedConsensusClient.connect_remote(relay.addr, id, 1, 2, first, token, config, 120, 2)?
+    defer a.close()
+    a.inner = alice.client.clone()
+    bob.client = c.inner.clone()
+    join_relay(mut next, mut a, room, 120)?
+    let delayed = host.archive()[119].clone()
+    let before = relay_counts(relay, mut report.endpoint_audit)?
+    let ghost = host.close_tick_and_broadcast()?
+    let after = relay_counts(relay, mut report.endpoint_audit)?
+    report.former_host_fenced_by_relay = ghost.tick == 120 && ghost.host_epoch == 1
+        && after.packets_dropped == before.packets_dropped + 1 && after.packets_forwarded == before.packets_forwarded
+    report.zero_ghost_authority = report.former_host_fenced_by_relay && retired is .Err(.Conflict)
+        && (try next.inner.submit_proposal(myaku_net.PeerId { raw: 1 }, 1, rows[120][0])) is .Err(.StaleEpoch)
+    hosted_ticks(mut next, mut bob, mut a, mut alice, rows, rows.len())?
+    report.zero_ghost_authority = report.zero_ghost_authority && a.inner.receive_decision(delayed)? is .StaleEpoch
+        && bob.client.receive_decision(delayed)? is .StaleEpoch && a.inner.receive_decision(ghost)? is .StaleEpoch
+    let offline = pingpong3d_mp.replay_decisions_offline(room.seed, 2, [0, 1, 0, 1], next.archive())?
+    require_proof(report.zero_ghost_authority && alice.history == bob.history
         && alice.hashes == offline.tick_hashes && bob.hashes == offline.tick_hashes, "player replay and fencing")?
     report.player_host_hash = offline.final_state_hash
+    note_relay(mut report.endpoint_audit, "player-host", host.socket.contacted_addrs())
+    note_relay(mut report.endpoint_audit, "player-host", next.socket.contacted_addrs())
+    note_relay(mut report.endpoint_audit, "player-client", c.socket.contacted_addrs())
+    note_relay(mut report.endpoint_audit, "player-client", a.socket.contacted_addrs())
+    close_allocation(relay, room, id)?
 }
 
-priv fn refereed_match(mut relay: StandaloneRelayServer, room: myaku_net.RoomDescriptor, token: u64,
-    ttl: u64, mut audit: EndpointAuditLog) -> myaku_net.PortableMatchRecord
+priv fn refereed_match(relay: ProofRelay, room: myaku_net.RoomDescriptor, mut audit: EndpointAuditLog) -> myaku_net.PortableMatchRecord
     needs { std.sys.Net, std.sys.Poll }
     fails { VpsError, myaku_net.ProviderError, myaku_net.Error, project.Error, RelayWireError } {
     let config = consensus_config(room)
     let build = pingpong3d_mp.build_contract()
     let map_id = pingpong3d_mp.e2e_map_id()
+    let token = relay.room_token
     let rows = pingpong3d_mp.tape_to_wire_rows(pingpong3d_mp.singles_rally_tape(room.seed, map_id)?)?
-    let id = relay_allocation(mut relay, room, token, ttl, 0, mut audit)?
-    let host = RelayedConsensusCoordinator.bind(mut relay, id, 0, token, config, build, room.policy_hash(), 0)?
+    let id = open_allocation(relay, room, mut audit)?
+    let host = RelayedConsensusCoordinator.bind_remote(relay.addr, id, 0, token, config, build, room.policy_hash(), 0)?
     defer host.close()
     let first = core.SeatId { raw: 0 }
     let second = core.SeatId { raw: 1 }
     host.register_peer(first, 1)?
     host.register_peer(second, 2)?
-    let a = RelayedConsensusClient.connect(mut relay, id, 1, 0, first, token, config, 0)?
+    let a = RelayedConsensusClient.connect_remote(relay.addr, id, 1, 0, first, token, config, 0)?
     defer a.close()
-    let b = RelayedConsensusClient.connect(mut relay, id, 2, 0, second, token, config, 0)?
+    let b = RelayedConsensusClient.connect_remote(relay.addr, id, 2, 0, second, token, config, 0)?
     defer b.close()
-    join_relay(mut relay, mut host, mut a, room, 0)?
-    join_relay(mut relay, mut host, mut b, room, 0)?
+    join_relay(mut host, mut a, room, 0)?
+    join_relay(mut host, mut b, room, 0)?
     let referee = pingpong3d_mp.PingPongMp.new(room.seed, 2)?
     let initial_state_json = std.json.encode(referee.state)
     let alice = pingpong3d_mp.PingPongMp.new(room.seed, 2)?
@@ -1335,15 +1739,15 @@ priv fn refereed_match(mut relay: StandaloneRelayServer, room: myaku_net.RoomDes
     for tick in 0..rows.len() {
         a.send_exact_input(rows[tick][0])
         b.send_exact_input(rows[tick][1])
-        forward_to_host(mut relay, mut host, tick, 2, false)?
+        host_collect(mut host, tick, 2, false)?
         let closed = host.close_tick_only()?
         previous = myaku_net.resolve_decision_inputs_for_seats(previous, closed, 2, map_id.digest)?
         pingpong3d_mp.step_with_wire_inputs(mut referee, previous, .Some(map_id), mut events)?
         let hash = referee.state_hash()
         let stamped = host.stamp_referee_result(tick, hash, referee.state.score_team_a.to_u16(), referee.state.score_team_b.to_u16())?
         host.broadcast_decision(stamped)?
-        forward_to_seat(mut relay, mut a, tick)?
-        forward_to_seat(mut relay, mut b, tick)?
+        seat_confirm(mut a, tick)?
+        seat_confirm(mut b, tick)?
         let ha = advance_game(mut alice, mut a.inner, mut events)?
         for i in 0..events.len() {
             let event = events.items[i]
@@ -1362,6 +1766,7 @@ priv fn refereed_match(mut relay: StandaloneRelayServer, room: myaku_net.RoomDes
     note_relay(mut audit, "dedicated", host.socket.contacted_addrs())
     note_relay(mut audit, "client-a", a.socket.contacted_addrs())
     note_relay(mut audit, "client-b", b.socket.contacted_addrs())
+    close_allocation(relay, room, id)?
     let offline = pingpong3d_mp.replay_decisions_offline(room.seed, 2, [0, 1, 0, 1], host.archive())?
     require_proof(hashes == offline.tick_hashes && finalized_ticks.len() == 240 && points.len() == 1
         && cues.confirmed_points() == 1 && offline.score_team_a == 1 && offline.score_team_b == 0, "refereed replay")?
@@ -1381,6 +1786,88 @@ priv fn refereed_match(mut relay: StandaloneRelayServer, room: myaku_net.RoomDes
     }
     record.validate()?
     record
+}
+
+// Stop a relay in the middle of a refereed match and let the room's own policies
+// decide what happens. Ticks are virtual, so detection needs no waiting.
+priv fn relay_outage(room: myaku_net.RoomDescriptor, relay: ProofRelay, guests: ProofGuests, mut report: VpsProofReport)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { VpsError, myaku_net.ProviderError, myaku_net.Error, project.Error, RelayWireError } {
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    let ready = std.sync.Channel.new<Option<std.sys.SocketAddr>>(1)
+    defer std.sync.Channel.release(move ready)
+    let gone = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move gone)
+    let localhost = std.sys.SocketAddr.localhost(0)
+    let result = scope {
+        let daemon = fork {
+            let served = try relay_daemon(localhost, relay.operator_token, relay.ttl, ready, stop)
+            let _ = gone.try_send(true)
+            served
+        }
+        errdefer daemon.cancel()
+        let target = ProofRelay { addr: relay_ready(ready)?, operator_token: relay.operator_token.clone(), ..relay }
+        let doomed = myaku_net.RoomDescriptor { room_id: 207, relay_endpoint: .Some(target.addr.text()), ..room.clone() }
+        let config = consensus_config(doomed)
+        let token = target.room_token
+        let rows = pingpong3d_mp.tape_to_wire_rows(pingpong3d_mp.singles_rally_tape(doomed.seed, pingpong3d_mp.e2e_map_id())?)?
+        let id = open_allocation(target, doomed, mut report.endpoint_audit)?
+        let host = RelayedConsensusCoordinator.bind_remote(target.addr, id, 0, token, config, pingpong3d_mp.build_contract(), doomed.policy_hash(), 0)?
+        defer host.close()
+        let (first, second) = (core.SeatId { raw: 0 }, core.SeatId { raw: 1 })
+        host.register_peer(first, 1)?
+        host.register_peer(second, 2)?
+        let a = RelayedConsensusClient.connect_remote(target.addr, id, 1, 0, first, token, config, 0)?
+        defer a.close()
+        let b = RelayedConsensusClient.connect_remote(target.addr, id, 2, 0, second, token, config, 0)?
+        defer b.close()
+        join_relay(mut host, mut a, doomed, 0)?
+        join_relay(mut host, mut b, doomed, 0)?
+        for tick in 0..30 {
+            a.send_exact_input(rows[tick][0])
+            b.send_exact_input(rows[tick][1])
+            host_collect(mut host, tick, 2, false)?
+            let _ = host.close_tick_and_broadcast()?
+            seat_confirm(mut a, tick)?
+            seat_confirm(mut b, tick)?
+        }
+        // The relay's socket is closed before the next packet leaves.
+        stop.cancel()
+        require_proof(gone.recv() ?? false, "outage relay stop")?
+        a.send_exact_input(rows[30][0])
+
+        let server = myaku_net.PeerId { raw: 0 }
+        let player = myaku_net.PeerId { raw: 1 }
+        let recovery = myaku_net.SeatRecoveryController.new(doomed.recovery_policy, 2)?
+        recovery.assign_seat(first, player, myaku_net.ConnEpoch { raw: 1 }, guests.players[0].reconnect_token)?
+        let authority = myaku_net.HostMigrationController.new(doomed.room_id, doomed.host_loss_policy, 2, server, player)?
+        authority.confirm_tick(server, 1, 29)?
+        let substitute = myaku_net.SeatRecoveryController.new(myaku_net.SeatRecoveryPolicy.continue_with_bot(20), 2)?
+        let out = RelayOutageReport { last_confirmed_tick: a.inner.first_unconfirmed_tick() - 1 }
+        for tick in 30..90 {
+            let _ = a.poll_once(tick)?
+            let _ = host.poll_once(tick)
+            if !a.is_stalled(tick, PROOF_STALL_TICKS) { continue }
+            out.other_policy_refused = (try a.drive_outage_recovery(doomed, mut substitute, mut authority, tick, PROOF_STALL_TICKS)) is .Err(.InvalidProfile)
+            let .Some(seen) = a.drive_outage_recovery(doomed, mut recovery, mut authority, tick, PROOF_STALL_TICKS)? else { break }
+            out.detected_tick = seen.detected_tick
+            out.seat_paused = seen.seat_paused && seen.seat_controller is .PausedReserved { .. }
+            out.host_phase = seen.host_phase
+            out.confirmations_halted = seen.confirmations_halted && !seen.ended_no_result
+            break
+        }
+        let wait = doomed.host_loss_policy.dedicated_outage_wait_ticks
+        out.ended_no_result_after_wait = authority.advance_clock(out.detected_tick + wait + 1)? == .Some(.EndedNoResult)
+        report.relay_outage = out
+        require_proof(out.last_confirmed_tick == 29 && out.detected_tick == 29 + PROOF_STALL_TICKS && out.seat_paused && out.confirmations_halted
+            && out.host_phase == .DedicatedOutage { lost_at_tick: out.detected_tick, wait_until_tick: out.detected_tick + wait }
+            && out.other_policy_refused && out.ended_no_result_after_wait && host.inner.current_tick() == 30, "relay outage policies")?
+        note_relay(mut report.endpoint_audit, "outage-client", a.socket.contacted_addrs())
+        daemon.join_ok()
+    }
+    let stats = result?
+    require_proof(stats.packets_forwarded > 0 && !stats.gameplay_loaded && !stats.authority_claimed, "outage relay")?
 }
 
 priv fn add_verifier_traffic(mut report: VpsProofReport, server: HeadlessVerifierUdpServer, client: UdpVerifierClient) {
@@ -1457,49 +1944,59 @@ impl myaku_net.InviteProvider for AltInviteProvider {
     }
 }
 
-priv fn moved_match(mut primary: StandaloneRelayServer, mut state: IdentityDirectoryState, guests: ProofGuests,
-    source: myaku_net.RoomDescriptor, config: VpsDeploymentConfig, token: u64, mut report: VpsProofReport)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
-    fails { VpsError, myaku_net.ProviderError, myaku_net.Error, project.Error, RelayWireError, std.os.Errno } {
-    let second = StandaloneRelayServer.bind(vps_bind_addr(config.relay_secondary_bind)?)?
-    defer second.close()
-    require_proof(second.port() != primary.port(), "distinct relay sockets")?
-    relay_health(mut second, token, mut report.endpoint_audit)?
-    let room = myaku_net.RoomDescriptor {
-        room_id: 206, public_listed: false, relay_endpoint: .Some(second.endpoint_string()), ..source.clone()
+// Admit the same two guests to the same room, play the same match and count what
+// each relay carried. Only the arguments differ between arms.
+priv fn causal_arm(relays: (ProofRelay, ProofRelay), on_second: bool, alt_key: Option<str>, tick: u64,
+    mut directory: IdentityDirectoryUdpServer, guests: ProofGuests, source: myaku_net.RoomDescriptor, mut report: VpsProofReport)
+    -> (ProofArm, myaku_net.RoomDescriptor) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+    fails { VpsError, myaku_net.ProviderError, myaku_net.Error, project.Error, RelayWireError } {
+    let relay = if on_second { relays.1 } else { relays.0 }
+    let room = myaku_net.RoomDescriptor { room_id: 206, public_listed: false, relay_endpoint: .Some(relay.addr.text()), ..source.clone() }
+    let got = run_directory(mut directory, .Admit { room, alt_key: alt_key.clone() }, tick, guests, mut report)?
+    let .Some(admission) = got.admission else { fail VpsError.ProofFailed { phase: "private room admission" } }
+    let first = relay_counts(relays.0, mut report.endpoint_audit)?.packets_forwarded
+    let second = relay_counts(relays.1, mut report.endpoint_audit)?.packets_forwarded
+    let record = refereed_match(relay, admission.room, mut report.endpoint_audit)?
+    let arm = ProofArm {
+        relay_endpoint: relay.addr.text(), invite_provider: admission.provider.clone(), admitted_seat: admission.seat, members: admission.members
+        policy_hash: admission.room.policy_hash(), final_hash: record.claimed_final_hash
+        relay_1_packets: relay_counts(relays.0, mut report.endpoint_audit)?.packets_forwarded - first
+        relay_2_packets: relay_counts(relays.1, mut report.endpoint_audit)?.packets_forwarded - second
     }
-    let lobby = state.directory.create_lobby(mut state.identity, guests.players[0], room, 5000, 250)?
-    let alt = AltInviteProvider { key: live_key()? }
-    let invite = alt.create_invite(lobby.room, 120, 250)?
-    let req = vps_playlist(room)
-    let build = pingpong3d_mp.build_contract()
-    let probes: Vec<myaku_net.PlayerRouteProbe> = [vps_probe(guests.players[1].identity.id, room, 24)]
-    let session = myaku_net.ClientSessionController.new(build, req)
-    let _ = session.join_by_invite_code(alt, req, invite.code, room.recovery_policy, room.host_loss_policy, probes, 251)
-    let joined = state.directory.join_lobby_by_invite(mut state.identity, alt, invite.code, guests.players[1], build, req, probes, 251)?
-    let .Some(active) = session.active_room() else { fail VpsError.ProofFailed { phase: "alternate invite" } }
-    report.invite_provider_replaced = active == lobby.room && joined.members.len() == 2 && active.policy_hash() == source.policy_hash()
-        && joined.seat_for(guests.players[1].identity.id)?.raw == 1
-    require_proof(report.invite_provider_replaced, "private room admission")?
-    let before = primary.stats().packets_forwarded
-    let record = refereed_match(mut second, active, token, config.relay_allocation_ttl_ticks, mut report.endpoint_audit)?
-    let _ = primary.poll_once(500)
-    report.relay_1_packets_during_moved = primary.stats().packets_forwarded - before
-    let stats = second.stats()
-    report.moved_hash = record.claimed_final_hash
-    report.relay_2_packets = stats.packets_forwarded
-    report.operating_cost.relay_2_packets = stats.packets_forwarded
-    report.operating_cost.relay_2_bytes = stats.bytes_forwarded
-    require_proof(report.relay_1_packets_during_moved == 0 && report.relay_2_packets > 0 && !stats.gameplay_loaded
-        && !stats.authority_claimed && report.moved_hash == report.dedicated_hash, "relay relocation")?
+    (arm, admission.room.clone())
 }
 
-priv fn relay_health(mut relay: StandaloneRelayServer, token: u64, mut audit: EndpointAuditLog)
-    needs { std.sys.Net, std.sys.Poll } fails { VpsError, RelayWireError } {
-    let provider = SelfHostedRelayProvider.new(relay.local_addr(), token)
-    let health = provider.check_health(mut relay, 0)?
-    require_proof(health is .HealthAck { ok: true, .. }, "relay health")?
-    note_relay(mut audit, "relay-health", provider.contacted_endpoints())
+priv fn causal_arms(relays: (ProofRelay, ProofRelay), mut directory: IdentityDirectoryUdpServer, guests: ProofGuests,
+    source: myaku_net.RoomDescriptor, mut report: VpsProofReport)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+    fails { VpsError, myaku_net.ProviderError, myaku_net.Error, project.Error, RelayWireError, std.os.Errno } {
+    let phase = std.sys.Clock.now()
+    let (control, room) = causal_arm(relays, false, .None, 300, mut directory, guests, source, mut report)?
+    report.operating_cost.control_us = elapsed_us(phase)
+    phase = std.sys.Clock.now()
+    let (moved, moved_room) = causal_arm(relays, true, .None, 400, mut directory, guests, source, mut report)?
+    report.operating_cost.moved_us = elapsed_us(phase)
+    phase = std.sys.Clock.now()
+    let (swapped, swapped_room) = causal_arm(relays, false, .Some(live_key()?), 500, mut directory, guests, source, mut report)?
+    report.operating_cost.invite_swap_us = elapsed_us(phase)
+
+    require_proof(control.final_hash == report.dedicated_hash && control.admitted_seat == 1 && control.members == 2
+        && control.relay_1_packets > 0 && control.relay_2_packets == 0, "causal control")?
+    // Put the changed fields back. Anything else that differs fails the comparison.
+    let unmoved = ProofArm {
+        relay_endpoint: control.relay_endpoint.clone(), relay_1_packets: moved.relay_2_packets, relay_2_packets: moved.relay_1_packets, ..moved.clone()
+    }
+    require_proof(moved.relay_endpoint != control.relay_endpoint && moved.relay_1_packets == 0 && moved.relay_2_packets > 0 && unmoved == control
+        && myaku_net.RoomDescriptor { relay_endpoint: room.relay_endpoint.clone(), ..moved_room } == room, "relay move")?
+    report.invite_provider_replaced = swapped.invite_provider != control.invite_provider
+        && ProofArm { invite_provider: control.invite_provider.clone(), ..swapped.clone() } == control && swapped_room == room
+    require_proof(report.invite_provider_replaced, "invite provider swap")?
+    report.moved_hash = moved.final_hash
+    report.relay_1_packets_during_moved = moved.relay_1_packets
+    report.relay_2_packets = moved.relay_2_packets
+    report.control = control
+    report.relay_move = moved
+    report.invite_swap = swapped
 }
 
 priv fn proof_queue(room: myaku_net.RoomDescriptor) -> MatchmakingQueueConfig {
@@ -1527,22 +2024,60 @@ priv fn proof_room(config: VpsDeploymentConfig, seed: u64, endpoint: str, relay:
     }
 }
 
-priv fn run_proof(config: VpsDeploymentConfig, mut report: VpsProofReport, start: u64)
+// Both relays run on worker tasks for the whole proof, so the match code can only
+// use the remote relay API.
+priv fn run_proof(config: VpsDeploymentConfig, room_token: u64, mut report: VpsProofReport, start: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
     fails { VpsError, myaku_net.ProviderError, myaku_net.Error, project.Error, RelayWireError, std.sys.IoError, std.os.Errno } {
-    let token = std.num.parse_u64(config.relay_auth_token) ?? 0
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    let first_ready = std.sync.Channel.new<Option<std.sys.SocketAddr>>(1)
+    defer std.sync.Channel.release(move first_ready)
+    let second_ready = std.sync.Channel.new<Option<std.sys.SocketAddr>>(1)
+    defer std.sync.Channel.release(move second_ready)
+    let first_bind = vps_bind_addr(config.relay_primary_bind)?
+    let second_bind = vps_bind_addr(config.relay_secondary_bind)?
+    let ttl = config.relay_allocation_ttl_ticks
+    let served = scope {
+        let first = fork { try relay_daemon(first_bind, config.relay_auth_token, ttl, first_ready, stop) }
+        errdefer first.cancel()
+        let second = fork { try relay_daemon(second_bind, config.relay_auth_token, ttl, second_ready, stop) }
+        errdefer second.cancel()
+        let relays = (
+            ProofRelay { addr: relay_ready(first_ready)?, operator_token: config.relay_auth_token.clone(), room_token, ttl },
+            ProofRelay { addr: relay_ready(second_ready)?, operator_token: config.relay_auth_token.clone(), room_token, ttl }
+        )
+        play_deployment(config, relays, mut report, start)?
+        stop.cancel()
+        (first.join_ok(), second.join_ok())
+    }
+    let one = served.0?
+    let two = served.1?
+    report.operating_cost.relay_1_packets = one.packets_forwarded
+    report.operating_cost.relay_1_bytes = one.bytes_forwarded
+    report.operating_cost.relay_2_packets = two.packets_forwarded
+    report.operating_cost.relay_2_bytes = two.bytes_forwarded
+    require_proof(one.packets_forwarded > 0 && one.active_allocations == 0 && two.active_allocations == 0
+        && !one.authority_claimed && !one.gameplay_loaded && !two.authority_claimed && !two.gameplay_loaded
+        && two.packets_forwarded == report.relay_2_packets, "relays")?
+}
+
+priv fn play_deployment(config: VpsDeploymentConfig, relays: (ProofRelay, ProofRelay), mut report: VpsProofReport, start: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { VpsError, myaku_net.ProviderError, myaku_net.Error, project.Error, RelayWireError, std.sys.IoError, std.os.Errno } {
+    let primary = relays.0
+    require_proof(primary.addr != relays.1.addr, "distinct relay sockets")?
     let state = IdentityDirectoryState.new_live(config.operator_scope, config.guest_ttl_ticks)?
     let directory = IdentityDirectoryUdpServer.bind(vps_bind_addr(config.identity_directory_bind)?, move state)?
     defer directory.close()
-    let primary = StandaloneRelayServer.bind(vps_bind_addr(config.relay_primary_bind)?)?
-    defer primary.close()
     let leases = LeaseServiceUdpServer.open(vps_bind_addr(config.lease_service_bind)?, config.lease_service_state, config.matchmaker_operator_token)?
     defer leases.close()
     let lease_client = UdpLeaseClient { endpoint: leases.local_addr, operator_token: config.matchmaker_operator_token.clone() }
-    let low = proof_room(config, report.seed, primary.endpoint_string(), primary.endpoint_string())
+    let endpoint = primary.addr.text()
+    let low = proof_room(config, report.seed, endpoint, endpoint)
     let direct_config = myaku_net.ConsensusConfig { room_id: 202, ..consensus_config(low) }
     let direct = platform.UdpConsensusCoordinator.bind(vps_bind_addr(config.coordinator_bind)?, direct_config,
-        pingpong3d_mp.build_contract(), low.policy_hash(), platform.JoinToken { hi: token, lo: 202 })?
+        pingpong3d_mp.build_contract(), low.policy_hash(), platform.JoinToken { hi: primary.room_token, lo: 202 })?
     defer direct.close()
     let high = myaku_net.RoomDescriptor {
         room_id: 202, title: "route_high_rtt", endpoint: direct.local_addr().text(), routing: .Direct, relay_endpoint: .None, ..low.clone()
@@ -1564,13 +2099,16 @@ priv fn run_proof(config: VpsDeploymentConfig, mut report: VpsProofReport, start
         let server = HeadlessVerifierUdpServer.open(vps_bind_addr(config.verifier_bind)?, verifier_options(config))?
         defer server.close()
         let c = UdpVerifierClient { endpoint: server.local_addr, operator_token: config.matchmaker_operator_token.clone() }
-        relay_health(mut primary, token, mut report.endpoint_audit)?
+        let _ = relay_counts(primary, mut report.endpoint_audit)?
+        let _ = relay_counts(relays.1, mut report.endpoint_audit)?
+        let strangers = SelfHostedRelayProvider.new(primary.addr, primary.room_token)
+        require_proof((try strangers.allocate_remote(201, 100)) is .Err(.Unavailable { .. }), "relay operator token")?
         require_proof(ask_lease(mut leases, mut lease_client, .Health, 0)? == .Health { ok: true }, "lease health")?
         require_proof(ask_verifier(mut server, mut c, .Health, 0)? is .Health(h) && h.running && h.pending_count == 0, "verifier health")?
         require_proof(mm_operator(mut mm, mut op, .Health, mut report)? is .Health { persistent: true, .. }, "matchmaker health")?
         report.operating_cost.startup_us = elapsed_us(start)
         let phase = std.sys.Clock.now()
-        let guests = run_directory(mut directory, .Browse { low: low.clone(), high }, ProofGuests {}, mut report)?
+        let guests = run_directory(mut directory, .Browse { low: low.clone(), high }, 1, ProofGuests {}, mut report)?
         report.all_services_healthy = true
         report.guests_issued = guests.players.len()
         report.public_servers = guests.rooms.len()
@@ -1580,23 +2118,24 @@ priv fn run_proof(config: VpsDeploymentConfig, mut report: VpsProofReport, start
         report.operating_cost.matchmaking_us = elapsed_us(phase)
         phase = std.sys.Clock.now()
         let before = mm_operator(mut mm, mut op, .Status, mut report)?
-        let joined = run_directory(mut directory, .Lobbies { hosted: hosted.clone() }, guests, mut report)?
+        let joined = run_directory(mut directory, .Lobbies { hosted: hosted.clone() }, 10, guests, mut report)?
         let after = mm_operator(mut mm, mut op, .Status, mut report)?
         report.private_rooms_hidden = joined.private_hidden
         report.private_policy_enforced = joined.policy_enforced
         report.doubles_members = joined.doubles
         report.doubles_bypassed_queue = before == after && after is .Status(s) && s.active_matches == 1 && s.searching_tickets == 0
         require_proof(report.doubles_bypassed_queue && joined.doubles == 4 && joined.policy_enforced && joined.private_hidden, "private doubles")?
+        let .Some(doubles_room) = joined.doubles_room else { fail VpsError.ProofFailed { phase: "private doubles room" } }
+        doubles_match(primary, doubles_room, mut report)?
         report.operating_cost.doubles_us = elapsed_us(phase)
         phase = std.sys.Clock.now()
-        player_match(mut primary, mut leases, mut lease_client, mut directory, joined, hosted,
-            token, config.relay_allocation_ttl_ticks, mut report)?
+        player_match(primary, mut leases, mut lease_client, mut directory, joined, hosted, mut report)?
         note_endpoints(mut report.endpoint_audit, "lease", lease_client.contacted_endpoints)
         report.operating_cost.lease_requests = leases.traffic.requests
         report.operating_cost.lease_bytes = leases.traffic.request_bytes
         report.operating_cost.player_host_us = elapsed_us(phase)
         phase = std.sys.Clock.now()
-        let record = refereed_match(mut primary, selected, token, config.relay_allocation_ttl_ticks, mut report.endpoint_audit)?
+        let record = refereed_match(primary, selected, mut report.endpoint_audit)?
         let .Some(ruling) = record.referee_ruling else { fail VpsError.InvalidRequest }
         report.live_referee = ruling.trusted
         report.point_cues = ruling.per_point_hashes.len()
@@ -1609,6 +2148,9 @@ priv fn run_proof(config: VpsDeploymentConfig, mut report: VpsProofReport, start
         atomic_text(report.record_path, record.encode_json())?
         report.operating_cost.dedicated_us = elapsed_us(phase)
         phase = std.sys.Clock.now()
+        relay_outage(selected, primary, guests, mut report)?
+        report.operating_cost.outage_us = elapsed_us(phase)
+        phase = std.sys.Clock.now()
         verifier_restart(mut server, mut c, record, mut report)?
         report.operating_cost.verifier_us = elapsed_us(phase)
         (record, joined, selected)
@@ -1616,13 +2158,7 @@ priv fn run_proof(config: VpsDeploymentConfig, mut report: VpsProofReport, start
     let phase = std.sys.Clock.now()
     verifier_resume(config, record, mut report)?
     report.operating_cost.verifier_us += elapsed_us(phase)
-    phase = std.sys.Clock.now()
-    moved_match(mut primary, mut directory.state, joined, selected, config, token, mut report)?
-    report.operating_cost.moved_us = elapsed_us(phase)
-    let stats = primary.stats()
-    report.operating_cost.relay_1_packets = stats.packets_forwarded
-    report.operating_cost.relay_1_bytes = stats.bytes_forwarded
-    require_proof(stats.packets_forwarded > 0 && !stats.authority_claimed && !stats.gameplay_loaded, "primary relay")?
+    causal_arms(relays, mut directory, joined, selected, mut report)?
     directory.state.save(config.identity_directory_state)?
 }
 
@@ -1648,13 +2184,13 @@ pub fn run_single_vps_deployment_proof(work_dir: str, seed: u64 = 8731) -> VpsPr
     std.sys.Fs.make_dir_all(dir) catch { _ => fail .Storage { path: dir.clone() } }
     let config = VpsDeploymentConfig.default_single_vps(dir)
     config.matchmaker_operator_token = draw_secret(mut secret, "operator")
-    config.relay_auth_token = "${std.num.max(1, scoped_hash(config.operator_scope, draw_secret(mut secret, "relay")))}"
+    config.relay_auth_token = draw_secret(mut secret, "relay")
     let report = VpsProofReport {
         seed, config_path: std.path.join(dir, "vps.json"), record_path: std.path.join(dir, "match.json")
         endpoint_audit: disabled_providers()?, external_providers_unavailable: true, operating_cost: VpsOperatingCostReport {}
     }
     config.save(report.config_path)?
-    run_proof(config, mut report, start)?
+    run_proof(config, std.num.max(1, scoped_hash(config.operator_scope, draw_secret(mut secret, "allocation"))), mut report, start)?
     report.endpoint_audit.verify_operator_only([], config.allowed_endpoints)?
     report.all_endpoints_operator_controlled = report.endpoint_audit.is_operator_only([], config.allowed_endpoints)
     report.operating_cost.state_bytes_total = vps_read(report.config_path)?.len() + vps_read(report.record_path)?.len()
