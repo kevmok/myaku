@@ -1,0 +1,367 @@
+namespace project
+
+@derive(Eq, Show, std.Json)
+pub struct StateSchemaDiagnostic {
+    pub field_path: str
+    pub reason: str
+    pub remedy: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StateFieldDiff {
+    pub field_path: str
+    pub value_a: str
+    pub value_b: str
+}
+
+pub trait StateCodec<S> {
+    fn schema_hash(c: Self) -> u64
+    fn hash_state(c: Self, state: S) -> u64 fails { Error }
+    fn encode_checkpoint(c: Self, tick: u64, dimension: ProjectDimension, state: S) -> ProjectCheckpoint fails { Error }
+    fn decode_checkpoint(c: Self, cp: ProjectCheckpoint, expected_dim: ProjectDimension) -> S fails { Error }
+    fn diff(c: Self, a: S, b: S) -> Option<StateFieldDiff> fails { Error }
+}
+
+pub struct AutoStateCodec {
+    pub domain: str
+}
+
+impl<S: std.Json + std.JsonSchema> StateCodec<S> for AutoStateCodec {
+    fn schema_hash(c: AutoStateCodec) -> u64 { state_schema_hash<S>() }
+    fn hash_state(c: AutoStateCodec, state: S) -> u64 fails { Error } { auto_state_hash(state, c.domain)? }
+    fn encode_checkpoint(c: AutoStateCodec, tick: u64, dimension: ProjectDimension, state: S) -> ProjectCheckpoint fails { Error } {
+        auto_checkpoint(tick, dimension, state, c.domain)?
+    }
+    fn decode_checkpoint(c: AutoStateCodec, cp: ProjectCheckpoint, expected_dim: ProjectDimension) -> S fails { Error } {
+        auto_restore<S>(cp, expected_dim, c.domain)?
+    }
+    fn diff(c: AutoStateCodec, a: S, b: S) -> Option<StateFieldDiff> fails { Error } {
+        diff_states(a, b)?
+    }
+}
+
+/// Compact Value encoding retains property order, escaped names and type
+/// constraints. This identifies the wire schema. Blood 0.0.30 emits the same
+/// "number" schema for f32 and f64. Use StateCodec for finer distinctions.
+pub fn state_schema_hash_value(schema: std.json.Value) -> u64 {
+    core.fnv1a_str(core.FNV1A_OFFSET_BASIS, schema.encode())
+}
+
+pub fn state_schema_hash<S: std.JsonSchema>() -> u64 {
+    state_schema_hash_value(std.JsonSchema.json_schema<S>())
+}
+
+priv fn state_field_path(parent: str, key: str) -> str {
+    if parent.is_empty() { key.clone() } else { "$parent.$key" }
+}
+
+priv fn schema_issue(mut out: Vec<StateSchemaDiagnostic>, path: str, reason: str, remedy: str) {
+    out.push(StateSchemaDiagnostic {
+        field_path: if path.is_empty() { "root" } else { path.clone() }
+        reason: reason.clone()
+        remedy: "$remedy or provide a custom StateCodec<S>"
+    })
+}
+
+priv fn inspect_state_schema(schema: std.json.Value, path: str, mut out: Vec<StateSchemaDiagnostic>) {
+    if schema.get_view("additionalProperties") is .Some(extra) && extra.as_bool() != .Some(false) {
+        schema_issue(mut out, path, "unordered map or open object", "replace with a sorted Vec or fixed array")
+        return
+    }
+    let recognized = false
+    for keyword in ["oneOf", "anyOf"] {
+        if schema.get_view(keyword) is .Some(choices) {
+            recognized = true
+            if !choices.is_array() || choices.len() == 0 {
+                schema_issue(mut out, path, "empty or invalid $keyword", "declare typed alternatives")
+                continue
+            }
+            for i in 0..choices.len() {
+                if choices.at_view(i) is .Some(choice) {
+                    inspect_state_schema(choice, path, mut out)
+                }
+            }
+        }
+    }
+    if schema.get_view("enum") is .Some(variants) {
+        recognized = true
+        if !variants.is_array() || variants.len() == 0 {
+            schema_issue(mut out, path, "empty or invalid enum", "declare an enum with known variants")
+        }
+    }
+    if schema.get_view("type") is .Some(ty) {
+        let kind = ty.as_str() ?? ""
+        match kind {
+            "object" => {
+                if schema.get_view("properties") is .Some(props) && props is .Object { keys, values } {
+                    for i in 0..keys.len() {
+                        inspect_state_schema(values[i], state_field_path(path, keys[i]), mut out)
+                    }
+                } else {
+                    schema_issue(mut out, path, "untyped object", "declare a struct with named fields")
+                }
+            }
+            "array" => {
+                if schema.get_view("items") is .Some(items) {
+                    inspect_state_schema(items, path, mut out)
+                } else {
+                    schema_issue(mut out, path, "untyped array", "declare a Vec with a concrete element type")
+                }
+            }
+            "boolean" | "integer" | "number" | "string" | "null" => {}
+            _ => schema_issue(mut out, path, "unsupported type '$kind'", "use a deterministic JSON type")
+        }
+    } else if !recognized && schema.get_view("const").is_none() {
+        schema_issue(mut out, path, "untyped or unsupported schema", "replace any or std.json.Value with a typed field")
+    }
+}
+
+pub fn validate_state_schema_value(schema: std.json.Value) -> Vec<StateSchemaDiagnostic> {
+    let out: Vec<StateSchemaDiagnostic> = []
+    inspect_state_schema(schema, "", mut out)
+    out
+}
+
+pub fn validate_state_schema<S: std.JsonSchema>() -> Vec<StateSchemaDiagnostic> {
+    validate_state_schema_value(std.JsonSchema.json_schema<S>())
+}
+
+priv fn hash_text(h: u64, text: str) -> u64 {
+    core.fnv1a_str(core.fnv1a_u64(h, text.len()), text)
+}
+
+// Keep full-width integers out of f64. The same normalization drives equality in diffs.
+@derive(Copy, Eq)
+priv enum StateNumber {
+    Signed(i64)
+    Wide(u64)
+    Float(f64)
+}
+
+priv fn state_number(c: std.json.Cursor) -> StateNumber fails { std.json.Bad } {
+    if (try c.as_i64()) is .Ok(n) { return .Signed(n) }
+    if (try c.as_u64()) is .Ok(n) { return .Wide(n) }
+    .Float(c.as_f64()?)
+}
+
+priv fn hash_state_node(c: std.json.Cursor, h: u64) -> u64 fails { std.json.Bad } {
+    match c.kind()? {
+        .Null => core.fnv1a_u8(h, 0)
+        .Bool => core.fnv1a_bool(core.fnv1a_u8(h, 1), c.as_bool()?)
+        .Number => match state_number(c)? {
+            .Signed(n) => core.fnv1a_i64(core.fnv1a_u8(h, 2), n)
+            .Wide(n) => core.fnv1a_u64(core.fnv1a_u8(h, 3), n)
+            .Float(n) => core.fnv1a_f64(core.fnv1a_u8(h, 4), n)
+        }
+        .Str => hash_text(core.fnv1a_u8(h, 5), c.as_str()?)
+        .Array => {
+            let acc = core.fnv1a_u8(h, 6)
+            let items = c
+            let count: u64 = 0
+            while items.next_elem()? is .Some(item) {
+                acc = hash_state_node(item, acc)?
+                count += 1
+            }
+            core.fnv1a_u64(core.fnv1a_u8(acc, 7), count)
+        }
+        .Object => {
+            let acc = core.fnv1a_u8(h, 8)
+            let fields = c
+            while fields.next_field()? is .Some(field) {
+                acc = hash_text(core.fnv1a_u8(acc, 9), field.key_str()?)
+                acc = hash_state_node(field.value, acc)?
+            }
+            core.fnv1a_u8(acc, 10)
+        }
+    }
+}
+
+priv fn state_document(text: str) -> std.json.Cursor fails { Error } {
+    let stream = std.json.Cursor.new(text)
+    stream.skip_value() catch {
+        e => fail .Validation { detail: "invalid state JSON: $e" }
+    }
+    if !stream.at_end() { fail .Validation { detail: "extra data after state JSON" } }
+    std.json.Cursor.new(text)
+}
+
+pub fn canonical_json_hash(json_text: str, domain: str) -> u64 fails { Error } {
+    let doc = state_document(json_text)?
+    hash_state_node(doc, hash_text(core.FNV1A_OFFSET_BASIS, domain)) catch {
+        e => fail .Validation { detail: "invalid state or non-finite number: $e" }
+    }
+}
+
+// Blood writes non-finite floats as null. Reject nulls a declared field cannot read.
+// Option<float> loses the distinction between Some(non-finite) and None during
+// encoding, so games must enforce finiteness before wrapping optional floats.
+priv fn encode_state<S: std.Json>(state: S) -> str fails { Error } {
+    let text = std.json.encode(state)
+    if text.contains("null") {
+        let _ = std.json.decode<S>(text) catch {
+            e => fail .Validation { detail: "non-finite number or invalid null in state: $e" }
+        }
+    }
+    text
+}
+
+pub fn auto_state_hash<S: std.Json>(state: S, domain: str) -> u64 fails { Error } {
+    canonical_json_hash(encode_state(state)?, domain)?
+}
+
+pub fn auto_checkpoint<S: std.Json + std.JsonSchema>(
+    tick: u64, dimension: ProjectDimension, state: S, domain: str
+) -> ProjectCheckpoint fails { Error } {
+    let schema = std.JsonSchema.json_schema<S>()
+    let issues = validate_state_schema_value(schema)
+    if !issues.is_empty() {
+        let detail = ""
+        for issue in issues {
+            detail.push("${issue.field_path}: ${issue.reason}. ${issue.remedy}. ")
+        }
+        fail .CheckpointFailed { tick, detail }
+    }
+    let payload_json = encode_state(state)?
+    let state_hash = canonical_json_hash(payload_json, domain)?
+    ProjectCheckpoint { tick, state_hash, dimension, payload_json, state_schema_hash: .Some(state_schema_hash_value(schema)) }
+}
+
+pub fn auto_restore<S: std.Json + std.JsonSchema>(
+    cp: ProjectCheckpoint, expected_dim: ProjectDimension, domain: str
+) -> S fails { Error } {
+    cp.validate()?
+    if cp.dimension != expected_dim {
+        fail .RestoreFailed { tick: cp.tick, detail: "checkpoint dimension mismatch" }
+    }
+    let schema = std.JsonSchema.json_schema<S>()
+    if cp.state_schema_hash != .Some(state_schema_hash_value(schema)) || !validate_state_schema_value(schema).is_empty() {
+        fail .RestoreFailed { tick: cp.tick, detail: "missing, incompatible or unsupported state schema" }
+    }
+    if canonical_json_hash(cp.payload_json, domain)? != cp.state_hash {
+        fail .RestoreFailed { tick: cp.tick, detail: "checkpoint payload hash mismatch" }
+    }
+    let state = std.json.decode<S>(cp.payload_json) catch {
+        e => fail .RestoreFailed { tick: cp.tick, detail: "invalid checkpoint state: $e" }
+    }
+    if auto_state_hash(state, domain)? != cp.state_hash {
+        fail .RestoreFailed { tick: cp.tick, detail: "decoded state hash mismatch" }
+    }
+    state
+}
+
+priv fn state_diff(path: str, a: str, b: str) -> Option<StateFieldDiff> {
+    .Some(StateFieldDiff {
+        field_path: if path.is_empty() { "root" } else { path.clone() }
+        value_a: a.clone()
+        value_b: b.clone()
+    })
+}
+
+priv fn compact_state(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    c.decode<std.json.Value>()?.encode()
+}
+
+priv fn diff_nodes(a: std.json.Cursor, b: std.json.Cursor, path: str) -> Option<StateFieldDiff> fails { std.json.Bad } {
+    let kind = a.kind()?
+    if kind != b.kind()? {
+        return state_diff(path, compact_state(a)?, compact_state(b)?)
+    }
+    match kind {
+        .Array => {
+            let left = a
+            let right = b
+            let i: u64 = 0
+            loop {
+                let av = left.next_elem()?
+                let bv = right.next_elem()?
+                let .Some(x) = av else {
+                    if bv is .Some(y) { return state_diff("$path[$i]", "<missing>", compact_state(y)?) }
+                    return .None
+                }
+                let .Some(y) = bv else { return state_diff("$path[$i]", compact_state(x)?, "<missing>") }
+                let diff = diff_nodes(x, y, "$path[$i]")?
+                if diff.is_some() { return diff }
+                i += 1
+            }
+        }
+        .Object => {
+            let left = a
+            let right = b
+            loop {
+                let af = left.next_field()?
+                let bf = right.next_field()?
+                let .Some(x) = af else {
+                    if bf is .Some(y) {
+                        return state_diff(state_field_path(path, y.key_str()?), "<missing>", compact_state(y.value)?)
+                    }
+                    return .None
+                }
+                let key = x.key_str()?
+                let field = state_field_path(path, key)
+                let .Some(y) = bf else { return state_diff(field, compact_state(x.value)?, "<missing>") }
+                if !y.key_eq(key) {
+                    // An omitted optional field may precede another declared field.
+                    if b.get_field(key)?.is_none() {
+                        return state_diff(field, compact_state(x.value)?, "<missing>")
+                    }
+                    let other = y.key_str()?
+                    if a.get_field(other)?.is_none() {
+                        return state_diff(state_field_path(path, other), "<missing>", compact_state(y.value)?)
+                    }
+                    return state_diff(field, std.json.encode(key), std.json.encode(other))
+                }
+                let diff = diff_nodes(x.value, y.value, field)?
+                if diff.is_some() { return diff }
+            }
+        }
+        .Null => return .None
+        .Number => if state_number(a)? == state_number(b)? { return .None }
+        .Bool => if a.as_bool()? == b.as_bool()? { return .None }
+        .Str => if a.as_str()? == b.as_str()? { return .None }
+    }
+    state_diff(path, compact_state(a)?, compact_state(b)?)
+}
+
+pub fn diff_json_states(a_json: str, b_json: str) -> Option<StateFieldDiff> fails { Error } {
+    let a = state_document(a_json)?
+    let b = state_document(b_json)?
+    diff_nodes(a, b, "") catch {
+        e => fail .Validation { detail: "invalid state comparison: $e" }
+    }
+}
+
+pub fn diff_states<S: std.Json>(a: S, b: S) -> Option<StateFieldDiff> fails { Error } {
+    diff_json_states(encode_state(a)?, encode_state(b)?)?
+}
+
+pub fn verify_state_codec_roundtrip<S: std.Eq + std.Clone, C: StateCodec<S>>(
+    codec: C, tick: u64, dimension: ProjectDimension, state: S, mutated: S
+) -> StateFieldDiff fails { Error } {
+    let hash = codec.hash_state(state)?
+    let cp = codec.encode_checkpoint(tick, dimension, state)?
+    let wire = verify_captured_checkpoint(tick, hash, dimension, cp)?
+    if cp != wire || wire.state_schema_hash != .Some(codec.schema_hash()) {
+        fail .CheckpointFailed { tick, detail: "codec schema or checkpoint wire mismatch" }
+    }
+    let restored = codec.decode_checkpoint(wire, dimension)?
+    if restored != state || codec.hash_state(restored)? != hash || codec.diff(state, restored)?.is_some() {
+        fail .RestoreFailed { tick, detail: "codec failed to reproduce the checkpoint state" }
+    }
+    if codec.hash_state(mutated)? == hash {
+        fail .ReportMismatch { detail: "mutation did not change the state hash" }
+    }
+    let .Some(diff) = codec.diff(state, mutated)? else {
+        fail .ReportMismatch { detail: "codec did not identify the changed field" }
+    }
+    let corrupt = wire.clone()
+    corrupt.state_schema_hash = .Some(codec.schema_hash() ^ 1)
+    if (try codec.decode_checkpoint(corrupt, dimension)).is_ok() {
+        fail .RestoreFailed { tick, detail: "codec accepted a corrupt schema hash" }
+    }
+    corrupt.state_schema_hash = wire.state_schema_hash
+    corrupt.state_hash = hash ^ 1
+    if (try codec.decode_checkpoint(corrupt, dimension)).is_ok() {
+        fail .RestoreFailed { tick, detail: "codec accepted a corrupt state hash" }
+    }
+    diff
+}
