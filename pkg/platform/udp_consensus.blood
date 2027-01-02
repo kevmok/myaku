@@ -77,6 +77,8 @@ priv struct SeatLink {
     epoch: myaku_net.ConnEpoch = myaku_net.ConnEpoch { raw: 1 }
     registered: bool = false
     admitted: bool = false
+    // False from a committed or queued .Disconnected until the seat returns.
+    online: bool = true
     confirmed_tick: Option<u64> = .None
     rtt_ticks: u32 = 0
     sent_lead: Option<(i32, i16)> = .None
@@ -113,6 +115,11 @@ priv fn send_message_to(mut net: UdpNet, peer: myaku_net.PeerId,
     send_frame_to(mut net, peer, frame)
 }
 
+priv fn endpoint_index(net: UdpNet, peer: myaku_net.PeerId) -> Option<u64> {
+    for i in 0..net.peers.len() { if net.peers[i].peer == peer { return .Some(i) } }
+    .None
+}
+
 priv fn forget_peer(mut net: UdpNet, peer: myaku_net.PeerId) {
     net.peers.retain { p => p.peer != peer }
     net.inbox.retain { d => d.src != peer }
@@ -133,8 +140,8 @@ pub linear struct UdpConsensusCoordinator {
     // Ticks below this are sealed: clients may hold them, so they cannot be stamped.
     priv published: u64 = 0
     priv sent_at: Vec<(u64, u64)>
-    // Keyed by tick * 4 + seat.
-    priv state_hashes: Map<u64, u64> = Map.new()
+    // Keyed by tick * 4 + seat. Each keeps the peer that sent it, not the seat's current owner.
+    priv state_hashes: Map<u64, myaku_net.PeerHashObservation> = Map.new()
     priv failed_sends: u64 = 0
 }
 
@@ -166,6 +173,9 @@ pub fn UdpConsensusCoordinator.port(coord: UdpConsensusCoordinator) -> u16 { coo
 pub fn UdpConsensusCoordinator.failed_sends(coord: UdpConsensusCoordinator) -> u64 { coord.failed_sends }
 pub fn UdpConsensusCoordinator.nat_rebinds(coord: UdpConsensusCoordinator) -> u64 { coord.net.nat_rebinds() }
 
+/// Every closed tick in order, membership changes included. Empty without archive_all.
+pub fn UdpConsensusCoordinator.archive(coord: UdpConsensusCoordinator) -> [myaku_net.TickDecisionRecord] { coord.inner.archive() }
+
 /// True once the seat's installed build passed the join check.
 pub fn UdpConsensusCoordinator.seat_admitted(coord: UdpConsensusCoordinator, seat: core.SeatId) -> bool {
     seat.raw < coord.config.seat_count && coord.seats[seat.raw.to_u64()].admitted
@@ -183,14 +193,41 @@ pub fn UdpConsensusCoordinator.peer_hashes(coord: UdpConsensusCoordinator) -> Ve
     let out: Vec<myaku_net.PeerHashObservation> = []
     for tick in coord.oldest_hash_tick()..coord.published {
         for raw in 0..coord.config.seat_count {
-            if coord.state_hashes.lookup(tick * 4 + raw.to_u64()) is .Some(state_hash) {
-                out.push(myaku_net.PeerHashObservation {
-                    peer_id: coord.seats[raw.to_u64()].peer.raw, seat: raw, tick, state_hash
-                })
-            }
+            if coord.state_hashes.lookup(tick * 4 + raw.to_u64()) is .Some(seen) { out.push(seen) }
         }
     }
     out
+}
+
+/// Broadcast ticks through `up_to_tick` with no state hash from this seat, oldest first.
+/// Feed them to the seat's resend_state_hashes. A successor host starts out missing the
+/// ticks reported to the former one. A seat outside the room is missing every tick.
+pub fn UdpConsensusCoordinator.missing_hash_ticks(coord: UdpConsensusCoordinator, seat: core.SeatId,
+    up_to_tick: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let known = seat.raw < coord.config.seat_count
+    let end = if up_to_tick < coord.published { up_to_tick + 1 } else { coord.published }
+    for tick in coord.oldest_hash_tick()..end {
+        if !known || !coord.state_hashes.contains(tick * 4 + seat.raw.to_u64()) { out.push(tick) }
+    }
+    out
+}
+
+/// True when no two registered seats share a token, so no player can speak for another.
+/// Official modes check this after registering seats and after every reconnect.
+pub fn UdpConsensusCoordinator.has_distinct_seat_tokens(coord: UdpConsensusCoordinator) -> bool {
+    for i in 0..4 {
+        for j in 0..i {
+            let (a, b) = (coord.seats[i], coord.seats[j])
+            if a.registered && b.registered && coord.seat_key(i) == coord.seat_key(j) { return false }
+        }
+    }
+    true
+}
+
+priv fn UdpConsensusCoordinator.seat_key(coord: UdpConsensusCoordinator, i: u64) -> Option<[u8; 32]> {
+    let at = endpoint_index(coord.net, coord.seats[i].peer)?
+    coord.net.peers[at].key
 }
 
 priv fn UdpConsensusCoordinator.oldest_hash_tick(coord: UdpConsensusCoordinator) -> u64 {
@@ -228,7 +265,8 @@ pub fn UdpConsensusCoordinator.register_seat_peer(
             fail error
         }
     }
-    coord.seats[i] = SeatLink { peer, epoch, registered: true }
+    // A seat adopted while disconnected stays so until reconnect_seat.
+    coord.seats[i] = SeatLink { peer, epoch, registered: true, online: link.online || peer != link.peer }
 }
 
 /// register_seat_peer with the room token and the seat's default peer, seat + 1.
@@ -237,6 +275,71 @@ pub fn UdpConsensusCoordinator.register_default_seat(mut coord: UdpConsensusCoor
     addr: std.sys.SocketAddr) fails { myaku_net.Error } {
     let token = coord.room_token
     coord.register_seat_peer(seat, myaku_net.PeerId { raw: seat.raw.to_u32() + 1 }, addr, token)?
+}
+
+/// Drop a registered seat. Its transport epoch moves on at once, and the next tick to close
+/// records .Disconnected, so every client and the archive agree on when the seat left.
+/// Until reconnect_seat, that seat's inputs are missing and nothing is sent to it.
+pub fn UdpConsensusCoordinator.disconnect_seat(mut coord: UdpConsensusCoordinator, seat: core.SeatId,
+    grace_until_tick: u64) fails { myaku_net.Error } {
+    if coord.authority != .Active { fail .NotEligible }
+    if seat.raw >= coord.config.seat_count { fail .InvalidSeat }
+    let i = seat.raw.to_u64()
+    let peer = coord.seats[i].peer
+    if !coord.seats[i].registered { fail .InvalidSeat }
+    if coord.net.peer_recv_epoch(peer)?.raw == std.u32.MAX { fail .Exhausted }
+    coord.inner.queue_membership_change(myaku_net.SeatMembershipChange {
+        tick: coord.inner.current_tick(), seat, kind: .Disconnected { peer, grace_until_tick }
+    })?
+    let _ = coord.net.disconnect(peer)?
+    coord.seats[i].online = false
+}
+
+/// Bring a disconnected seat back at `new_addr`. The returned epoch is newer than any the
+/// seat has used, and both the transport and the input check refuse older ones from now
+/// on. The next tick to close records .Reconnected.
+///
+/// Keep the old token for a client that is still running: its session and admission carry
+/// over. A new token starts a new session, so that client must pass the join check again.
+/// A restarted client needs a new token.
+pub fn UdpConsensusCoordinator.reconnect_seat(mut coord: UdpConsensusCoordinator, seat: core.SeatId,
+    new_addr: std.sys.SocketAddr, new_token: JoinToken)
+    -> myaku_net.ConnEpoch needs { std.sys.Net } fails { myaku_net.Error } {
+    if coord.authority != .Active { fail .NotEligible }
+    if seat.raw >= coord.config.seat_count { fail .InvalidSeat }
+    if new_token.hi == 0 && new_token.lo == 0 { fail .InvalidProfile }
+    let i = seat.raw.to_u64()
+    let link = coord.seats[i]
+    if !link.registered { fail .InvalidSeat }
+    let .Some(at) = endpoint_index(coord.net, link.peer) else { fail .InvalidPeer }
+    if socket_addr_eq(new_addr, coord.net.local_addr) { fail .InvalidPeer }
+    for other in coord.net.peers { if other.peer != link.peer && socket_addr_eq(other.addr, new_addr) { fail .InvalidPeer } }
+    let endpoint = coord.net.peers[at]
+    let newest = std.num.max(endpoint.recv_epoch.raw, link.epoch.raw)
+    if newest == std.u32.MAX { fail .Exhausted }
+    let epoch = myaku_net.ConnEpoch { raw: newest + 1 }
+    // This also refuses a seat that never disconnected, before anything here changes.
+    coord.inner.queue_membership_change(myaku_net.SeatMembershipChange {
+        tick: coord.inner.current_tick(), seat, kind: .Reconnected { peer: link.peer, epoch }
+    })?
+    let key: Option<[u8; 32]> = .Some(join_key(new_token))
+    let same_session = endpoint.key == key
+    if !same_session {
+        // Sequence numbers belong to a key.
+        endpoint.key = key
+        endpoint.tx_seq = 0
+        endpoint.rx_seq = 0
+        endpoint.rx_mask = 0
+    }
+    endpoint.addr = new_addr
+    endpoint.connected = false
+    // reconnect adds the last step and announces the epoch.
+    endpoint.recv_epoch = myaku_net.ConnEpoch { raw: newest }
+    coord.net.peers[at] = endpoint
+    let _ = coord.net.reconnect(link.peer)?
+    coord.seats[i] = if same_session { SeatLink { epoch, online: true, sent_lead: .None, ..link } }
+        else { SeatLink { peer: link.peer, epoch, registered: true } }
+    epoch
 }
 
 priv fn UdpConsensusCoordinator.post(mut coord: UdpConsensusCoordinator, peer: myaku_net.PeerId,
@@ -249,7 +352,7 @@ priv fn UdpConsensusCoordinator.post(mut coord: UdpConsensusCoordinator, peer: m
 priv fn UdpConsensusCoordinator.notify_seat(mut coord: UdpConsensusCoordinator, i: u64) needs { std.sys.Net } {
     let .Some(t) = coord.transfer else { return }
     let link = coord.seats[i]
-    if !link.registered { return }
+    if !link.registered || !link.online { return }
     coord.seats[i].noticed_at = .Some(coord.net.now)
     let _ = coord.post(link.peer, .HostEpochNotice {
         room_id: coord.config.room_id, new_host_epoch: t.host_epoch
@@ -365,21 +468,26 @@ priv fn UdpConsensusCoordinator.process_join(mut coord: UdpConsensusCoordinator,
     }
     stats.joins_accepted += 1
     coord.seats[i].admitted = true
+    coord.post_join_ack(i)
+    coord.notify_seat(i)
+}
+
+priv fn UdpConsensusCoordinator.post_join_ack(mut coord: UdpConsensusCoordinator, i: u64) needs { std.sys.Net } {
+    let link = coord.seats[i]
     let seat = core.SeatId { raw: i.to_u8() }
     let lead = coord.config.lead_bounds.min_ticks
     if (try coord.inner.lead_controller(seat)) is .Ok { value: controller } { lead = controller.target_lead }
     let _ = coord.post(link.peer, .JoinRoomAck {
-        room_id, host_epoch: coord.inner.host_epoch(), assigned_seat: seat, peer_epoch: link.epoch
+        room_id: coord.config.room_id, host_epoch: coord.inner.host_epoch(), assigned_seat: seat, peer_epoch: link.epoch
         current_tick: coord.inner.current_tick(), active_seat_mask: coord.inner.active_seat_mask()
         target_lead_ticks: std.num.clamp(lead, 0, 255).to_u8()
     })
-    coord.notify_seat(i)
 }
 
 priv fn UdpConsensusCoordinator.process_inputs(mut coord: UdpConsensusCoordinator, i: u64, host_epoch: u32,
     inputs: [myaku_net.GameplayInputWire], mut stats: CoordinatorPollStats) needs { std.sys.Net } {
     let link = coord.seats[i]
-    let accepted = false
+    let (accepted, old_seat_epoch) = (false, false)
     for input in inputs {
         if input.seat.raw.to_u64() != i {
             stats.rejected += 1
@@ -395,9 +503,14 @@ priv fn UdpConsensusCoordinator.process_inputs(mut coord: UdpConsensusCoordinato
                 .RejectedLate { .. } => stats.proposals_late += 1
                 .RejectedOutOfWindow => stats.rejected += 1
             }
-            .Err { error } => if error == .StaleEpoch { stats.stale_epoch += 1 } else { stats.rejected += 1 }
+            .Err { error } => if error == .StaleEpoch {
+                stats.stale_epoch += 1
+                old_seat_epoch = true
+            } else { stats.rejected += 1 }
         }
     }
+    // A client that outlived its connection learns the seat's new epoch here.
+    if old_seat_epoch { coord.post_join_ack(i) }
     if !accepted || !coord.config.adaptive_lead { return }
     let seat = core.SeatId { raw: i.to_u8() }
     let .Ok { value: controller } = try coord.inner.lead_controller(seat) else { return }
@@ -430,7 +543,11 @@ priv fn UdpConsensusCoordinator.note_ack(mut coord: UdpConsensusCoordinator, i: 
     if state_hash is .Some(hash) && tick >= coord.oldest_hash_tick() {
         let key = tick * 4 + i
         // The first report stands, so a client cannot revise its evidence.
-        if !coord.state_hashes.contains(key) { coord.state_hashes.insert(key, hash) }
+        if !coord.state_hashes.contains(key) {
+            coord.state_hashes.insert(key, myaku_net.PeerHashObservation {
+                peer_id: coord.seats[i].peer.raw, seat: i.to_u8(), tick, state_hash: hash
+            })
+        }
     }
 }
 
@@ -494,7 +611,9 @@ priv fn apply_membership(mut seats: [SeatLink; 4], change: myaku_net.SeatMembers
         .Joined { peer, epoch } | .Reconnected { peer, epoch } | .Replaced { new_peer: peer, epoch } => {
             seats[i].peer = peer
             seats[i].epoch = epoch
+            seats[i].online = true
         }
+        .Disconnected { .. } => seats[i].online = false
         _ => {}
     }
 }
@@ -507,9 +626,9 @@ pub fn UdpConsensusCoordinator.stamp_referee_result(mut coord: UdpConsensusCoord
     coord.inner.stamp_referee_result(tick, state_hash, score_a, score_b)?
 }
 
-/// Send a closed tick to every admitted seat. Fails .InvalidSequence unless `record` is
-/// exactly what this coordinator holds for that tick. Broadcasting seals every tick up
-/// to this one.
+/// Send a closed tick to every admitted, connected seat. Fails .InvalidSequence unless
+/// `record` is exactly what this coordinator holds for that tick. Broadcasting seals every
+/// tick up to this one.
 pub fn UdpConsensusCoordinator.broadcast_decision(mut coord: UdpConsensusCoordinator,
     record: myaku_net.TickDecisionRecord) needs { std.sys.Net } fails { myaku_net.Error } {
     if coord.inner.decision_digest(record.tick) != .Some(record.digest()) { fail .InvalidSequence }
@@ -520,7 +639,7 @@ pub fn UdpConsensusCoordinator.broadcast_decision(mut coord: UdpConsensusCoordin
     }
     for i in 0..4 {
         let link = coord.seats[i]
-        if link.admitted && !send_frame_to(mut coord.net, link.peer, frame) { coord.failed_sends += 1 }
+        if link.admitted && link.online && !send_frame_to(mut coord.net, link.peer, frame) { coord.failed_sends += 1 }
     }
 }
 
@@ -601,6 +720,25 @@ pub fn UdpConsensusCoordinator.rotate_host_epoch_and_notify(
     coord.announce_transfer(HostTransfer { host_epoch: new_host_epoch, host_peer: new_host_peer, resume_from_tick })
 }
 
+/// Take over a lost host's room under an exclusivity lease, which is what stops two
+/// successors from both going live. Call it after adopt_history and seat registration.
+/// Fails .NotEligible, changing nothing, unless the lease was granted to `new_host_peer` for
+/// this room and a newer epoch with no partition, and this coordinator resumes exactly at
+/// `resume_from_tick`. The lease's successor_history_tick must reach `resume_from_tick`
+/// itself: naming only the last finalized tick, one lower, is refused.
+pub fn UdpConsensusCoordinator.activate_with_lease(
+    mut coord: UdpConsensusCoordinator
+    lease: myaku_net.ExclusivityAuthorityRecord
+    new_host_peer: myaku_net.PeerId
+    resume_from_tick: u64
+) needs { std.sys.Net } fails { myaku_net.Error } {
+    let exclusive = lease.lease_granted && !lease.partitioned && lease.room_id == coord.config.room_id
+        && lease.claimed_host_epoch > coord.inner.host_epoch() && lease.owner == new_host_peer
+    let complete = lease.successor_history_tick >= resume_from_tick && coord.inner.current_tick() == resume_from_tick
+    if !exclusive || !complete { fail .NotEligible }
+    coord.rotate_host_epoch_and_notify(lease.claimed_host_epoch, new_host_peer, resume_from_tick)?
+}
+
 /// Give up this room for good and tell clients who hosts next. This coordinator keeps
 /// serving its closed ticks but never closes another.
 pub fn UdpConsensusCoordinator.hand_off_and_notify(mut coord: UdpConsensusCoordinator, new_host_epoch: u32,
@@ -654,6 +792,11 @@ pub linear struct UdpConsensusClient {
     // Newest epoch heard of. inner's only moves when it confirms a tick.
     priv host_epoch: u32
     priv transfer: Option<HostTransfer> = .None
+    // (epoch, resume_from_tick) from the newest notice. Older epochs cannot rule from that
+    // tick on. A decision can raise host_epoch before its notice, so this stands apart.
+    priv transfer_boundary: Option<(u32, u64)> = .None
+    // The newest confirmed epoch and the first tick it ruled.
+    priv epoch_start: Option<(u32, u64)> = .None
     priv join: Option<JoinRequest> = .None
     priv held: Map<u64, myaku_net.TickDecisionRecord> = Map.new()
     priv highest_seen: Option<u64> = .None
@@ -769,6 +912,17 @@ pub fn UdpConsensusClient.report_state_hash(mut client: UdpConsensusClient, tick
     if client.joined { client.post_ack(tick, .Some(state_hash)) }
 }
 
+/// Repeat (tick, state hash) reports the coordinator lists in missing_hash_ticks. Each is
+/// one datagram, so spread a long list over several polls. Like report_state_hash, sends
+/// nothing before the join is answered. Fails .InvalidSequence, sending nothing, if any
+/// tick could still be rolled back.
+pub fn UdpConsensusClient.resend_state_hashes(mut client: UdpConsensusClient,
+    hashes: [(u64, u64)]) needs { std.sys.Net } fails { myaku_net.Error } {
+    for (tick, _) in hashes { if tick >= client.inner.safe_prune_before_tick() { fail .InvalidSequence } }
+    if !client.joined { return }
+    for (tick, state_hash) in hashes { client.post_ack(tick, .Some(state_hash)) }
+}
+
 priv fn UdpConsensusClient.post_ack(mut client: UdpConsensusClient, confirmed_tick: u64, state_hash: Option<u64>) needs { std.sys.Net } {
     client.post(.DecisionAck {
         room_id: client.config.room_id, host_epoch: client.host_epoch, seat: client.local_seat
@@ -831,7 +985,10 @@ priv fn UdpConsensusClient.receive(mut client: UdpConsensusClient, message: myak
                 return
             }
             client.raise_host_epoch(host_epoch)
-            if peer_epoch.raw > client.seat_epoch.raw { client.seat_epoch = peer_epoch }
+            if peer_epoch.raw > client.seat_epoch.raw {
+                client.seat_epoch = peer_epoch
+                client.resend_all = true
+            }
             if current_tick > 0 { client.note_seen(current_tick - 1) }
             if !client.joined { client.resend_all = true }
             client.joined = true
@@ -868,7 +1025,15 @@ priv fn UdpConsensusClient.receive(mut client: UdpConsensusClient, message: myak
             if new_host_epoch > client.inner.host_epoch() && resume_from_tick < client.inner.first_unconfirmed_tick() {
                 fail .InvalidSequence
             }
+            // An old decision confirmed before this notice shows up as a late epoch start.
+            if client.epoch_start is .Some((epoch, first)) && epoch == new_host_epoch && resume_from_tick < first {
+                fail .InvalidSequence
+            }
+            let from = resume_from_tick
+            if client.transfer_boundary is .Some((epoch, known)) && epoch == new_host_epoch { from = std.num.min(known, from) }
+            client.transfer_boundary = .Some((new_host_epoch, from))
             client.raise_host_epoch(new_host_epoch)
+            client.purge_fenced(mut stats)
             client.transfer = .Some(HostTransfer { host_epoch: new_host_epoch, host_peer: new_host_peer, resume_from_tick })
         }
         _ => stats.malformed += 1
@@ -879,21 +1044,37 @@ priv fn UdpConsensusClient.note_seen(mut client: UdpConsensusClient, tick: u64) 
     client.highest_seen = .Some(std.num.max(tick, client.highest_seen ?? 0))
 }
 
-// Out-of-order decisions from the previous host may not be part of the successor's
-// history. Drop them and fetch those ticks again.
+// Until a notice says where the new epoch starts, decisions held from the previous host may
+// not be part of the successor's history. Drop them and fetch those ticks again.
 priv fn UdpConsensusClient.raise_host_epoch(mut client: UdpConsensusClient, host_epoch: u32) {
     if host_epoch <= client.host_epoch { return }
     client.host_epoch = host_epoch
     client.transfer = .None
-    client.held = Map.new()
+    let bounded = client.transfer_boundary is .Some((epoch, _)) && epoch == host_epoch
+    if !bounded { client.held = Map.new() }
     client.resend_all = true
+}
+
+// True for a ruling by a former host on a tick that belongs to its successor.
+priv fn UdpConsensusClient.fences(client: UdpConsensusClient, decision: myaku_net.TickDecisionRecord) -> bool {
+    client.transfer_boundary is .Some((epoch, from)) && decision.host_epoch < epoch && decision.tick >= from
+}
+
+priv fn UdpConsensusClient.purge_fenced(mut client: UdpConsensusClient, mut stats: ClientPollStats) {
+    let stale: Vec<u64> = []
+    for tick in client.held.keys_view() {
+        if client.held.get_view(tick) is .Some(decision) && client.fences(decision) { stale.push(tick) }
+    }
+    for tick in stale {
+        let _ = client.held.remove(tick)
+        stats.stale_epoch_dropped += 1
+    }
 }
 
 priv fn UdpConsensusClient.receive_decision(mut client: UdpConsensusClient, decision: myaku_net.TickDecisionRecord,
     mut stats: ClientPollStats) fails { myaku_net.Error } {
     let tick = decision.tick
-    let fenced = client.transfer is .Some(t) && decision.host_epoch < t.host_epoch && tick >= t.resume_from_tick
-    if decision.room_id != client.config.room_id || fenced {
+    if decision.room_id != client.config.room_id || client.fences(decision) {
         stats.stale_epoch_dropped += 1
         return
     }
@@ -901,9 +1082,11 @@ priv fn UdpConsensusClient.receive_decision(mut client: UdpConsensusClient, deci
     let next = client.inner.first_unconfirmed_tick()
     if tick > next {
         client.note_seen(tick)
-        if client.held.get_view(tick) is .Some(first) {
-            if first.digest() != decision.digest() { fail .InvalidSequence }
-            stats.duplicates_ignored += 1
+        if client.held.get_view(tick) is .Some(first) && decision.host_epoch <= first.host_epoch {
+            // When two hosts ruled on one tick, it belongs to the newer.
+            if decision.host_epoch < first.host_epoch { stats.stale_epoch_dropped += 1 }
+            else if first.digest() != decision.digest() { fail .InvalidSequence }
+            else { stats.duplicates_ignored += 1 }
         } else if tick - next <= client.config.max_history_ticks.to_u64() {
             client.held.insert(tick, decision.clone())
             stats.decisions_held += 1
@@ -912,6 +1095,10 @@ priv fn UdpConsensusClient.receive_decision(mut client: UdpConsensusClient, deci
     }
     if !client.confirm(decision, mut stats)? { return }
     while client.held.remove(client.inner.first_unconfirmed_tick()) is .Some(later) {
+        if client.fences(later) {
+            stats.stale_epoch_dropped += 1
+            return
+        }
         if !client.confirm(later, mut stats)? { return }
     }
 }
@@ -919,14 +1106,17 @@ priv fn UdpConsensusClient.receive_decision(mut client: UdpConsensusClient, deci
 // True when inner finalized the decision.
 priv fn UdpConsensusClient.confirm(mut client: UdpConsensusClient, decision: myaku_net.TickDecisionRecord,
     mut stats: ClientPollStats) -> bool fails { myaku_net.Error } {
+    let before = client.inner.host_epoch()
     match client.inner.receive_decision(decision)? {
         .Accepted { .. } => {
             stats.decisions_accepted += 1
+            if decision.host_epoch > before { client.epoch_start = .Some((decision.host_epoch, decision.tick)) }
             for change in decision.membership_changes {
                 if change.seat != client.local_seat { continue }
                 match change.kind {
                     .Joined { peer, epoch } | .Reconnected { peer, epoch } | .Replaced { new_peer: peer, epoch } => {
-                        if peer == client.local_peer && epoch != client.seat_epoch {
+                        // Catching up replays older epochs than the join answer gave.
+                        if peer == client.local_peer && epoch.raw > client.seat_epoch.raw {
                             client.seat_epoch = epoch
                             client.resend_all = true
                         }
@@ -995,6 +1185,7 @@ pub fn UdpConsensusClient.switch_coordinator_endpoint(
     client.raise_host_epoch(new_host_epoch)
     // What the old host announced or sent out of order is the new host's to decide.
     client.transfer = .None
+    client.transfer_boundary = .None
     client.held = Map.new()
     client.highest_seen = .None
     client.requested = .None
