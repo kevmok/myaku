@@ -1,0 +1,1588 @@
+// Standalone first-party UDP packet-forwarding relay (v0.4.2, Net 19).
+//
+// CRITICAL INVARIANT: `StandaloneRelayServer` is strictly a packet-forwarding
+// transport service. It NEVER depends on discovery or matchmaking, NEVER loads
+// or executes gameplay simulation, NEVER decodes or modifies forwarded payloads,
+// NEVER awards points, and NEVER takes host or referee authority.
+//
+// Explicit binary framing (`RELAY_WIRE_MAGIC`, `RELAY_WIRE_VERSION = 1`) keeps
+// every datagram MTU-safe at or below 1400 bytes:
+//   [0..2]  magic   = "MR" (0x4D52, little-endian u16)
+//   [2..4]  version = 1    (little-endian u16)
+//   [4]     tag     = 1..7
+//   [5..]   body
+//
+// `Forward` header is 31 bytes (5-byte prefix + room_id + allocation_id +
+// from_peer + to_peer + payload_len), leaving 1369 bytes for opaque payload.
+namespace mp_services
+
+pub const RELAY_WIRE_MAGIC: u16 = 0x4D52
+pub const RELAY_WIRE_VERSION: u16 = 1
+pub const RELAY_MAX_FRAME_BYTES: u64 = 1400
+pub const RELAY_FORWARD_HEADER_BYTES: u64 = 31
+pub const RELAY_MAX_FORWARD_PAYLOAD_BYTES: u64 = RELAY_MAX_FRAME_BYTES - RELAY_FORWARD_HEADER_BYTES
+
+priv const RELAY_TAG_ALLOCATE_REQ: u8 = 1
+priv const RELAY_TAG_ALLOCATE_ACK: u8 = 2
+priv const RELAY_TAG_BIND_ENDPOINT: u8 = 3
+priv const RELAY_TAG_BIND_ACK: u8 = 4
+priv const RELAY_TAG_FORWARD: u8 = 5
+priv const RELAY_TAG_HEALTH_REQ: u8 = 6
+priv const RELAY_TAG_HEALTH_ACK: u8 = 7
+
+priv const RELAY_POLL_ERROR_LIMIT: u32 = 64
+priv const RELAY_DEFAULT_WAIT_NS: u64 = 50000000
+priv const RELAY_DEFAULT_WAIT_ROUNDS: u32 = 80
+priv const RELAY_MAX_ALLOCATIONS: u64 = 256
+priv const RELAY_MAX_ENDPOINTS_PER_ALLOC: u64 = 16
+priv const RELAY_RETRY_TICKS: u64 = 6
+priv const RELAY_IDLE_TICKS: u64 = 12
+priv const RELAY_INPUT_REDUNDANCY: u64 = 4
+priv const RELAY_DEFAULT_JOIN_REJECT_ROOM: u16 = 1
+priv const RELAY_JOIN_REJECT_TICK_RATE: u16 = 2
+priv const RELAY_JOIN_REJECT_BUILD: u16 = 3
+priv const RELAY_JOIN_REJECT_CONTENT: u16 = 4
+priv const RELAY_JOIN_REJECT_ACTION_MAP: u16 = 5
+priv const RELAY_JOIN_REJECT_STATE_SCHEMA: u16 = 6
+priv const RELAY_JOIN_REJECT_POLICY: u16 = 7
+priv const RELAY_JOIN_REJECT_SEAT: u16 = 8
+
+@derive(Copy, Eq, Show)
+pub enum RelayWireError {
+    DecodeError
+    VersionMismatch
+    PayloadTooLarge
+    InvalidRequest
+    Unauthorized
+    NotFound
+    Expired
+    Outage
+    Timeout
+    IoError
+}
+
+@derive(Eq, Show)
+pub enum RelayFrame {
+    AllocateReq {
+        room_id: u64
+        ttl_ticks: u64
+        auth_token: u64
+    }
+    AllocateAck {
+        allocation_id: u64
+        room_id: u64
+        data_port: u16
+        expires_at_tick: u64
+    }
+    BindEndpoint {
+        allocation_id: u64
+        room_id: u64
+        peer_id: u32
+        is_host: bool
+        auth_token: u64
+    }
+    BindAck {
+        allocation_id: u64
+        peer_id: u32
+        accepted: bool
+    }
+    Forward {
+        allocation_id: u64
+        room_id: u64
+        from_peer: u32
+        to_peer: u32
+        payload: Vec<u8>
+    }
+    HealthReq
+    HealthAck {
+        ok: bool
+        active_allocations: u32
+        packets_forwarded: u64
+        bytes_forwarded: u64
+        packets_dropped: u64
+    }
+}
+
+@derive(Copy, Eq)
+pub struct RelayWire {}
+
+pub fn RelayWire.encode(frame: RelayFrame) -> Vec<u8> fails { RelayWireError } {
+    let out = Vec.with_capacity<u8>(64)
+    out.push_u16_le(RELAY_WIRE_MAGIC)
+    out.push_u16_le(RELAY_WIRE_VERSION)
+    match frame {
+        .AllocateReq { room_id, ttl_ticks, auth_token } => {
+            out.push(RELAY_TAG_ALLOCATE_REQ)
+            out.push_u64_le(room_id)
+            out.push_u64_le(ttl_ticks)
+            out.push_u64_le(auth_token)
+        }
+        .AllocateAck { allocation_id, room_id, data_port, expires_at_tick } => {
+            out.push(RELAY_TAG_ALLOCATE_ACK)
+            out.push_u64_le(allocation_id)
+            out.push_u64_le(room_id)
+            out.push_u16_le(data_port)
+            out.push_u64_le(expires_at_tick)
+        }
+        .BindEndpoint { allocation_id, room_id, peer_id, is_host, auth_token } => {
+            out.push(RELAY_TAG_BIND_ENDPOINT)
+            out.push_u64_le(allocation_id)
+            out.push_u64_le(room_id)
+            out.push_u32_le(peer_id)
+            out.push(if is_host { 1 } else { 0 })
+            out.push_u64_le(auth_token)
+        }
+        .BindAck { allocation_id, peer_id, accepted } => {
+            out.push(RELAY_TAG_BIND_ACK)
+            out.push_u64_le(allocation_id)
+            out.push_u32_le(peer_id)
+            out.push(if accepted { 1 } else { 0 })
+        }
+        .Forward { allocation_id, room_id, from_peer, to_peer, payload } => {
+            if payload.len() > RELAY_MAX_FORWARD_PAYLOAD_BYTES { fail .PayloadTooLarge }
+            out.push(RELAY_TAG_FORWARD)
+            out.push_u64_le(allocation_id)
+            out.push_u64_le(room_id)
+            out.push_u32_le(from_peer)
+            out.push_u32_le(to_peer)
+            out.push_u16_le(payload.len().to_u16())
+            for b in payload { out.push(b) }
+        }
+        .HealthReq => {
+            out.push(RELAY_TAG_HEALTH_REQ)
+        }
+        .HealthAck { ok, active_allocations, packets_forwarded, bytes_forwarded, packets_dropped } => {
+            out.push(RELAY_TAG_HEALTH_ACK)
+            out.push(if ok { 1 } else { 0 })
+            out.push_u32_le(active_allocations)
+            out.push_u64_le(packets_forwarded)
+            out.push_u64_le(bytes_forwarded)
+            out.push_u64_le(packets_dropped)
+        }
+    }
+    if out.len() > RELAY_MAX_FRAME_BYTES { fail .PayloadTooLarge }
+    out
+}
+
+priv fn decode_relay_body(mut r: std.bytes.Reader, tag: u8) -> RelayFrame fails { RelayWireError } {
+    match tag {
+        RELAY_TAG_ALLOCATE_REQ => {
+            let .Some(room_id) = r.u64_le() else { fail .DecodeError }
+            let .Some(ttl_ticks) = r.u64_le() else { fail .DecodeError }
+            let .Some(auth_token) = r.u64_le() else { fail .DecodeError }
+            .AllocateReq { room_id, ttl_ticks, auth_token }
+        }
+        RELAY_TAG_ALLOCATE_ACK => {
+            let .Some(allocation_id) = r.u64_le() else { fail .DecodeError }
+            let .Some(room_id) = r.u64_le() else { fail .DecodeError }
+            let .Some(data_port) = r.u16_le() else { fail .DecodeError }
+            let .Some(expires_at_tick) = r.u64_le() else { fail .DecodeError }
+            .AllocateAck { allocation_id, room_id, data_port, expires_at_tick }
+        }
+        RELAY_TAG_BIND_ENDPOINT => {
+            let .Some(allocation_id) = r.u64_le() else { fail .DecodeError }
+            let .Some(room_id) = r.u64_le() else { fail .DecodeError }
+            let .Some(peer_id) = r.u32_le() else { fail .DecodeError }
+            let .Some(host_byte) = r.u8() else { fail .DecodeError }
+            if host_byte > 1 { fail .DecodeError }
+            let .Some(auth_token) = r.u64_le() else { fail .DecodeError }
+            .BindEndpoint { allocation_id, room_id, peer_id, is_host: host_byte == 1, auth_token }
+        }
+        RELAY_TAG_BIND_ACK => {
+            let .Some(allocation_id) = r.u64_le() else { fail .DecodeError }
+            let .Some(peer_id) = r.u32_le() else { fail .DecodeError }
+            let .Some(ok_byte) = r.u8() else { fail .DecodeError }
+            if ok_byte > 1 { fail .DecodeError }
+            .BindAck { allocation_id, peer_id, accepted: ok_byte == 1 }
+        }
+        RELAY_TAG_FORWARD => {
+            let .Some(allocation_id) = r.u64_le() else { fail .DecodeError }
+            let .Some(room_id) = r.u64_le() else { fail .DecodeError }
+            let .Some(from_peer) = r.u32_le() else { fail .DecodeError }
+            let .Some(to_peer) = r.u32_le() else { fail .DecodeError }
+            let .Some(len_u16) = r.u16_le() else { fail .DecodeError }
+            let payload_len = len_u16.to_u64()
+            if payload_len > RELAY_MAX_FORWARD_PAYLOAD_BYTES { fail .PayloadTooLarge }
+            let payload = Vec.with_capacity<u8>(payload_len)
+            for _ in 0..payload_len {
+                let .Some(b) = r.u8() else { fail .DecodeError }
+                payload.push(b)
+            }
+            .Forward { allocation_id, room_id, from_peer, to_peer, payload }
+        }
+        RELAY_TAG_HEALTH_REQ => .HealthReq
+        RELAY_TAG_HEALTH_ACK => {
+            let .Some(ok_byte) = r.u8() else { fail .DecodeError }
+            if ok_byte > 1 { fail .DecodeError }
+            let .Some(active_allocations) = r.u32_le() else { fail .DecodeError }
+            let .Some(packets_forwarded) = r.u64_le() else { fail .DecodeError }
+            let .Some(bytes_forwarded) = r.u64_le() else { fail .DecodeError }
+            let .Some(packets_dropped) = r.u64_le() else { fail .DecodeError }
+            .HealthAck {
+                ok: ok_byte == 1
+                active_allocations
+                packets_forwarded
+                bytes_forwarded
+                packets_dropped
+            }
+        }
+        _ => fail .DecodeError
+    }
+}
+
+pub fn RelayWire.decode(frame: [u8]) -> RelayFrame fails { RelayWireError } {
+    if frame.len() > RELAY_MAX_FRAME_BYTES { fail .PayloadTooLarge }
+    let r = std.bytes.Reader.new(frame)
+    let .Some(magic) = r.u16_le() else { fail .DecodeError }
+    if magic != RELAY_WIRE_MAGIC { fail .DecodeError }
+    let .Some(version) = r.u16_le() else { fail .DecodeError }
+    if version != RELAY_WIRE_VERSION { fail .VersionMismatch }
+    let .Some(tag) = r.u8() else { fail .DecodeError }
+    let decoded = decode_relay_body(mut r, tag)?
+    if !r.is_empty() { fail .DecodeError }
+    decoded
+}
+
+// ============================================================================
+// Address helpers
+// ============================================================================
+
+pub fn relay_socket_addr_eq(a: std.sys.SocketAddr, b: std.sys.SocketAddr) -> bool {
+    match a {
+        .V4 { ip: ip_a, port: port_a } => match b {
+            .V4 { ip: ip_b, port: port_b } => port_a == port_b && ip_a.bits() == ip_b.bits()
+            .V6 { .. } => false
+        }
+        .V6 { ip: ip_a, port: port_a, scope_id: scope_a } => match b {
+            .V4 { .. } => false
+            .V6 { ip: ip_b, port: port_b, scope_id: scope_b } => {
+                port_a == port_b && scope_a == scope_b && ip_a.octets() == ip_b.octets()
+            }
+        }
+    }
+}
+
+pub fn relay_socket_addr_str(addr: std.sys.SocketAddr) -> str {
+    match addr {
+        .V4 { ip, port } => {
+            let oct = ip.octets()
+            "${oct[0]}.${oct[1]}.${oct[2]}.${oct[3]}:${port}"
+        }
+        .V6 { port, .. } => "[::1]:${port}"
+    }
+}
+
+pub fn relay_parse_socket_addr(endpoint: str) -> std.sys.SocketAddr fails { RelayWireError } {
+    std.sys.SocketAddr.parse(endpoint) catch {
+        _ => fail .InvalidRequest
+    }
+}
+
+priv fn wait_fd_readable(fd: std.os.Fd, timeout_ns: u64) -> bool needs { std.sys.Poll } {
+    let res: Result<bool, std.sys.IoError> = try {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        let n = std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))?
+        n > 0
+    }
+    match res {
+        .Ok { value } => value
+        .Err { .. } => false
+    }
+}
+
+priv fn send_relay_frame(
+    fd: std.os.Fd
+    addr: std.sys.SocketAddr
+    frame: RelayFrame
+    mut tx_buf: std.bytes.Bytes
+) needs { std.sys.Net } fails { RelayWireError } {
+    let encoded = RelayWire.encode(frame)?
+    tx_buf.clear()
+    tx_buf.push_bytes(encoded.view_of())
+    let sent: Result<u64, std.sys.IoError> = try {
+        std.sys.Net.send_to(fd, addr, tx_buf.view_of())?
+    }
+    match sent {
+        .Ok { value } => if value != tx_buf.len() { fail .IoError }
+        .Err { .. } => fail .IoError
+    }
+}
+
+// ============================================================================
+// Explicit Routing Mode Selection (zero silent fallback)
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum ResolvedRoute {
+    Direct { endpoint: str }
+    Relayed { relay_endpoint: str }
+}
+
+@derive(Eq, Show)
+pub enum RouteResolutionError {
+    DirectUnavailable { room_id: u64, endpoint: str }
+    RelayEndpointMissing { room_id: u64 }
+    NoRouteAvailable { room_id: u64 }
+}
+
+/// Resolve the room's explicit routing policy.
+/// - `.Direct`: fails when direct connectivity is unavailable (never silently relays).
+/// - `.Relayed`: requires `room.relay_endpoint` and ignores direct connectivity.
+/// - `.AutoPreferredDirect`: prefers direct when reachable, else uses explicit relay.
+pub fn resolve_room_route(
+    room: myaku_net.RoomDescriptor
+    direct_reachable: bool
+) -> ResolvedRoute fails { RouteResolutionError } {
+    match room.routing {
+        .Direct => {
+            if direct_reachable && !room.endpoint.is_empty() {
+                .Direct { endpoint: room.endpoint.clone() }
+            } else {
+                fail .DirectUnavailable { room_id: room.room_id, endpoint: room.endpoint.clone() }
+            }
+        }
+        .Relayed => {
+            let ep = (room.relay_endpoint ?? "").clone()
+            if ep.is_empty() {
+                fail .RelayEndpointMissing { room_id: room.room_id }
+            }
+            .Relayed { relay_endpoint: ep }
+        }
+        .AutoPreferredDirect => {
+            if direct_reachable && !room.endpoint.is_empty() {
+                return .Direct { endpoint: room.endpoint.clone() }
+            }
+            let ep = (room.relay_endpoint ?? "").clone()
+            if !ep.is_empty() {
+                return .Relayed { relay_endpoint: ep }
+            }
+            fail .NoRouteAvailable { room_id: room.room_id }
+        }
+    }
+}
+
+// ============================================================================
+// Standalone Packet-Forwarding Relay Server (pure transport, zero gameplay)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct RelayStats {
+    pub active_allocations: u32 = 0
+    pub packets_forwarded: u64 = 0
+    pub bytes_forwarded: u64 = 0
+    pub packets_dropped: u64 = 0
+    pub allocations_granted: u64 = 0
+    pub allocations_expired: u64 = 0
+    pub binds_accepted: u64 = 0
+    pub binds_rejected: u64 = 0
+    pub cross_room_drops: u64 = 0
+    pub auth_drops: u64 = 0
+    pub mtu_drops: u64 = 0
+    pub gameplay_loaded: bool = false
+    pub authority_claimed: bool = false
+}
+
+@derive(Copy)
+priv struct RelayBoundEndpoint {
+    peer_id: u32
+    is_host: bool
+    addr: std.sys.SocketAddr
+}
+
+priv struct RelayAllocEntry {
+    allocation_id: u64
+    room_id: u64
+    auth_token: u64
+    expires_at_tick: u64
+    endpoints: Vec<RelayBoundEndpoint>
+}
+
+/// Standalone first-party UDP packet-forwarding server.
+/// Holds NO directory, NO matchmaker, NO coordinator, and NO gameplay state.
+pub linear struct StandaloneRelayServer {
+    priv socket: std.os.Fd
+    priv local_addr: std.sys.SocketAddr
+    priv next_allocation_id: u64 = 1
+    priv allocations: Vec<RelayAllocEntry> = []
+    priv stats: RelayStats = RelayStats {}
+    priv now_tick: u64 = 0
+    priv outage: bool = false
+    priv closed: bool = false
+    priv rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RELAY_MAX_FRAME_BYTES)
+    priv tx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RELAY_MAX_FRAME_BYTES)
+}
+
+pub fn StandaloneRelayServer.bind(
+    bind_addr: std.sys.SocketAddr
+    initial_tick: u64 = 0
+) -> StandaloneRelayServer needs { std.sys.Net } fails { RelayWireError } {
+    let fd = try {
+        std.sys.bind_udp(bind_addr)?
+    } catch {
+        std.sys.IoError { .. } => fail RelayWireError.IoError
+    }
+    let setup: Result<u16, std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.local_port(fd)?
+    }
+    let port = match setup {
+        .Ok { value } => value
+        .Err { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            fail RelayWireError.IoError
+        }
+    }
+    StandaloneRelayServer {
+        socket: move fd
+        local_addr: bind_addr.with_port(port)
+        now_tick: initial_tick
+    }
+}
+
+pub fn StandaloneRelayServer.bind_localhost(
+    port: u16 = 0
+    initial_tick: u64 = 0
+) -> StandaloneRelayServer needs { std.sys.Net } fails { RelayWireError } {
+    StandaloneRelayServer.bind(std.sys.SocketAddr.localhost(port), initial_tick)?
+}
+
+pub fn StandaloneRelayServer.local_addr(s: StandaloneRelayServer) -> std.sys.SocketAddr {
+    s.local_addr
+}
+
+pub fn StandaloneRelayServer.port(s: StandaloneRelayServer) -> u16 {
+    s.local_addr.port()
+}
+
+pub fn StandaloneRelayServer.endpoint_string(s: StandaloneRelayServer) -> str {
+    relay_socket_addr_str(s.local_addr)
+}
+
+pub fn StandaloneRelayServer.set_outage(mut s: StandaloneRelayServer, active: bool) {
+    s.outage = active
+}
+
+pub fn StandaloneRelayServer.is_outage(s: StandaloneRelayServer) -> bool {
+    s.outage
+}
+
+pub fn StandaloneRelayServer.is_closed(s: StandaloneRelayServer) -> bool {
+    s.closed
+}
+
+pub fn StandaloneRelayServer.stats(s: StandaloneRelayServer) -> RelayStats {
+    let out = s.stats
+    out.active_allocations = s.allocations.len().to_u32()
+    out.gameplay_loaded = false
+    out.authority_claimed = false
+    out
+}
+
+pub fn StandaloneRelayServer.wait_readable(
+    s: StandaloneRelayServer
+    timeout_ns: u64 = RELAY_DEFAULT_WAIT_NS
+) -> bool needs { std.sys.Poll } {
+    if s.closed { return false }
+    wait_fd_readable(s.socket, timeout_ns)
+}
+
+pub fn StandaloneRelayServer.advance_tick(mut s: StandaloneRelayServer, now_tick: u64) {
+    if now_tick > s.now_tick { s.now_tick = now_tick }
+    let before = s.allocations.len()
+    s.allocations.retain { a => s.now_tick < a.expires_at_tick }
+    let expired = before - s.allocations.len()
+    s.stats.allocations_expired += expired
+    s.stats.active_allocations = s.allocations.len().to_u32()
+}
+
+priv fn StandaloneRelayServer.find_alloc(s: StandaloneRelayServer, allocation_id: u64) -> Option<u64> {
+    for i in 0..s.allocations.len() {
+        if s.allocations[i].allocation_id == allocation_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_endpoint_by_peer(endpoints: [RelayBoundEndpoint], peer_id: u32) -> Option<u64> {
+    for i in 0..endpoints.len() {
+        if endpoints[i].peer_id == peer_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn StandaloneRelayServer.reply(
+    mut s: StandaloneRelayServer
+    to_addr: std.sys.SocketAddr
+    frame: RelayFrame
+) needs { std.sys.Net } {
+    if (try send_relay_frame(s.socket, to_addr, frame, mut s.tx_buf)).is_err() {
+        s.stats.packets_dropped += 1
+    }
+}
+
+priv fn StandaloneRelayServer.handle_allocate(
+    mut s: StandaloneRelayServer
+    from_addr: std.sys.SocketAddr
+    room_id: u64
+    ttl_ticks: u64
+    auth_token: u64
+) needs { std.sys.Net } {
+    if room_id == 0 || ttl_ticks == 0 || auth_token == 0
+        || ttl_ticks > std.u64.MAX - s.now_tick
+        || s.allocations.len() >= RELAY_MAX_ALLOCATIONS
+    {
+        s.stats.packets_dropped += 1
+        s.stats.auth_drops += 1
+        return
+    }
+    let allocation_id = s.next_allocation_id
+    s.next_allocation_id += 1
+    let expires_at_tick = s.now_tick + ttl_ticks
+    s.allocations.push(RelayAllocEntry {
+        allocation_id
+        room_id
+        auth_token
+        expires_at_tick
+        endpoints: []
+    })
+    s.stats.allocations_granted += 1
+    s.stats.active_allocations = s.allocations.len().to_u32()
+    s.reply(from_addr, .AllocateAck {
+        allocation_id
+        room_id
+        data_port: s.local_addr.port()
+        expires_at_tick
+    })
+}
+
+priv fn StandaloneRelayServer.handle_bind(
+    mut s: StandaloneRelayServer
+    from_addr: std.sys.SocketAddr
+    allocation_id: u64
+    room_id: u64
+    peer_id: u32
+    is_host: bool
+    auth_token: u64
+) needs { std.sys.Net } {
+    let .Some(idx) = s.find_alloc(allocation_id) else {
+        s.stats.binds_rejected += 1
+        s.stats.auth_drops += 1
+        s.stats.packets_dropped += 1
+        s.reply(from_addr, .BindAck { allocation_id, peer_id, accepted: false })
+        return
+    }
+    if s.now_tick >= s.allocations[idx].expires_at_tick {
+        s.stats.binds_rejected += 1
+        s.stats.packets_dropped += 1
+        s.reply(from_addr, .BindAck { allocation_id, peer_id, accepted: false })
+        return
+    }
+    if s.allocations[idx].room_id != room_id {
+        s.stats.binds_rejected += 1
+        s.stats.cross_room_drops += 1
+        s.stats.packets_dropped += 1
+        s.reply(from_addr, .BindAck { allocation_id, peer_id, accepted: false })
+        return
+    }
+    if s.allocations[idx].auth_token != auth_token {
+        s.stats.binds_rejected += 1
+        s.stats.auth_drops += 1
+        s.stats.packets_dropped += 1
+        s.reply(from_addr, .BindAck { allocation_id, peer_id, accepted: false })
+        return
+    }
+    if find_endpoint_by_peer(s.allocations[idx].endpoints.view_of(), peer_id) is .Some(ep_i) {
+        if !relay_socket_addr_eq(s.allocations[idx].endpoints[ep_i].addr, from_addr) {
+            s.stats.binds_rejected += 1
+            s.stats.auth_drops += 1
+            s.stats.packets_dropped += 1
+            s.reply(from_addr, .BindAck { allocation_id, peer_id, accepted: false })
+            return
+        }
+        s.allocations[idx].endpoints[ep_i].is_host = is_host
+        s.stats.binds_accepted += 1
+        s.reply(from_addr, .BindAck { allocation_id, peer_id, accepted: true })
+        return
+    }
+    if s.allocations[idx].endpoints.len() >= RELAY_MAX_ENDPOINTS_PER_ALLOC {
+        s.stats.binds_rejected += 1
+        s.stats.packets_dropped += 1
+        s.reply(from_addr, .BindAck { allocation_id, peer_id, accepted: false })
+        return
+    }
+    s.allocations[idx].endpoints.push(RelayBoundEndpoint { peer_id, is_host, addr: from_addr })
+    s.stats.binds_accepted += 1
+    s.reply(from_addr, .BindAck { allocation_id, peer_id, accepted: true })
+}
+
+priv fn StandaloneRelayServer.handle_forward(
+    mut s: StandaloneRelayServer
+    from_addr: std.sys.SocketAddr
+    allocation_id: u64
+    room_id: u64
+    from_peer: u32
+    to_peer: u32
+    payload: Vec<u8>
+) needs { std.sys.Net } {
+    if payload.len() > RELAY_MAX_FORWARD_PAYLOAD_BYTES {
+        s.stats.mtu_drops += 1
+        s.stats.packets_dropped += 1
+        return
+    }
+    if from_peer == to_peer {
+        s.stats.packets_dropped += 1
+        return
+    }
+    let .Some(idx) = s.find_alloc(allocation_id) else {
+        s.stats.auth_drops += 1
+        s.stats.packets_dropped += 1
+        return
+    }
+    if s.now_tick >= s.allocations[idx].expires_at_tick {
+        s.stats.packets_dropped += 1
+        return
+    }
+    if s.allocations[idx].room_id != room_id {
+        s.stats.cross_room_drops += 1
+        s.stats.packets_dropped += 1
+        return
+    }
+    let .Some(src_i) = find_endpoint_by_peer(s.allocations[idx].endpoints.view_of(), from_peer) else {
+        s.stats.auth_drops += 1
+        s.stats.packets_dropped += 1
+        return
+    }
+    if !relay_socket_addr_eq(s.allocations[idx].endpoints[src_i].addr, from_addr) {
+        s.stats.auth_drops += 1
+        s.stats.packets_dropped += 1
+        return
+    }
+    let .Some(dst_i) = find_endpoint_by_peer(s.allocations[idx].endpoints.view_of(), to_peer) else {
+        s.stats.packets_dropped += 1
+        return
+    }
+    let dst_addr = s.allocations[idx].endpoints[dst_i].addr
+    let payload_len = payload.len()
+    let forward_frame = RelayFrame.Forward { allocation_id, room_id, from_peer, to_peer, payload: payload.clone() }
+    match try send_relay_frame(s.socket, dst_addr, forward_frame, mut s.tx_buf) {
+        .Ok { .. } => {
+            s.stats.packets_forwarded += 1
+            s.stats.bytes_forwarded += payload_len
+        }
+        .Err { .. } => {
+            s.stats.packets_dropped += 1
+        }
+    }
+}
+
+/// Drain all currently readable datagrams from the relay socket.
+/// Returns the number of datagrams processed.
+pub fn StandaloneRelayServer.poll_once(
+    mut s: StandaloneRelayServer
+    now_tick: u64
+) -> u32 needs { std.sys.Net } {
+    if s.closed { return 0 }
+    s.advance_tick(now_tick)
+    let handled: u32 = 0
+    let errors: u32 = 0
+    while true {
+        s.rx_buf.clear()
+        let recv_res: Option<std.sys.DatagramInfo> = try {
+            Option.Some(std.sys.Net.recv_from(s.socket, mut s.rx_buf, RELAY_MAX_FRAME_BYTES)?)
+        } catch {
+            err => {
+                if err.kind == .WouldBlock {
+                    Option.None
+                } else if err.is_interrupted() {
+                    errors += 1
+                    if errors >= RELAY_POLL_ERROR_LIMIT { break }
+                    continue
+                } else {
+                    s.stats.packets_dropped += 1
+                    s.stats.mtu_drops += 1
+                    errors += 1
+                    if errors >= RELAY_POLL_ERROR_LIMIT { break }
+                    continue
+                }
+            }
+        }
+        let .Some(info) = recv_res else { break }
+        errors = 0
+        handled += 1
+
+        if s.rx_buf.len() > RELAY_MAX_FRAME_BYTES {
+            s.stats.mtu_drops += 1
+            s.stats.packets_dropped += 1
+            continue
+        }
+        let decoded = try RelayWire.decode(s.rx_buf.view_of())
+        let .Ok { value: frame } = decoded else {
+            s.stats.packets_dropped += 1
+            continue
+        }
+        if s.outage {
+            match frame {
+                .HealthReq => {
+                    s.reply(info.addr, .HealthAck {
+                        ok: false
+                        active_allocations: s.allocations.len().to_u32()
+                        packets_forwarded: s.stats.packets_forwarded
+                        bytes_forwarded: s.stats.bytes_forwarded
+                        packets_dropped: s.stats.packets_dropped
+                    })
+                }
+                _ => {
+                    s.stats.packets_dropped += 1
+                }
+            }
+            continue
+        }
+        match frame {
+            .AllocateReq { room_id, ttl_ticks, auth_token } => {
+                s.handle_allocate(info.addr, room_id, ttl_ticks, auth_token)
+            }
+            .BindEndpoint { allocation_id, room_id, peer_id, is_host, auth_token } => {
+                s.handle_bind(info.addr, allocation_id, room_id, peer_id, is_host, auth_token)
+            }
+            .Forward { allocation_id, room_id, from_peer, to_peer, payload } => {
+                s.handle_forward(info.addr, allocation_id, room_id, from_peer, to_peer, payload)
+            }
+            .HealthReq => {
+                s.reply(info.addr, .HealthAck {
+                    ok: true
+                    active_allocations: s.allocations.len().to_u32()
+                    packets_forwarded: s.stats.packets_forwarded
+                    bytes_forwarded: s.stats.bytes_forwarded
+                    packets_dropped: s.stats.packets_dropped
+                })
+            }
+            _ => {
+                s.stats.packets_dropped += 1
+            }
+        }
+    }
+    handled
+}
+
+pub fn StandaloneRelayServer.close(move s: StandaloneRelayServer) needs { std.sys.Net } {
+    let StandaloneRelayServer { socket, .. } = move s
+    std.sys.Net.close_quiet(move socket)
+}
+
+// ============================================================================
+// SelfHostedRelayProvider (implements myaku_net.RelayProvider)
+// ============================================================================
+
+/// First-party `myaku_net.RelayProvider` backed by a `StandaloneRelayServer`
+/// endpoint. Tracks confirmed UDP allocations and every contacted `SocketAddr`.
+pub struct SelfHostedRelayProvider {
+    priv relay_addr: std.sys.SocketAddr
+    priv auth_token: u64
+    priv allocations: Vec<myaku_net.RelayAllocation> = []
+    priv contacted: Vec<std.sys.SocketAddr> = []
+}
+
+pub fn SelfHostedRelayProvider.new(
+    relay_addr: std.sys.SocketAddr
+    auth_token: u64
+) -> SelfHostedRelayProvider {
+    SelfHostedRelayProvider { relay_addr, auth_token }
+}
+
+pub fn SelfHostedRelayProvider.relay_addr(p: SelfHostedRelayProvider) -> std.sys.SocketAddr {
+    p.relay_addr
+}
+
+pub fn SelfHostedRelayProvider.set_relay_addr(
+    mut p: SelfHostedRelayProvider
+    new_relay_addr: std.sys.SocketAddr
+) {
+    p.relay_addr = new_relay_addr
+    p.allocations.clear()
+}
+
+pub fn SelfHostedRelayProvider.contacted_endpoints(p: SelfHostedRelayProvider) -> [std.sys.SocketAddr] {
+    p.contacted.view_of()
+}
+
+pub fn SelfHostedRelayProvider.last_allocation(p: SelfHostedRelayProvider) -> Option<myaku_net.RelayAllocation> {
+    if p.allocations.is_empty() { return .None }
+    .Some(p.allocations[p.allocations.len() - 1].clone())
+}
+
+pub fn SelfHostedRelayProvider.record_allocation(
+    mut p: SelfHostedRelayProvider
+    alloc: myaku_net.RelayAllocation
+) {
+    p.allocations.push(alloc.clone())
+}
+
+/// Request a live allocation from `StandaloneRelayServer` over real UDP.
+/// Drives `server.poll_once` externally (or against a running server loop).
+pub fn SelfHostedRelayProvider.send_allocate_and_await(
+    mut p: SelfHostedRelayProvider
+    mut server: StandaloneRelayServer
+    room_id: u64
+    ttl_ticks: u64
+    now_tick: u64
+) -> myaku_net.RelayAllocation needs { std.sys.Net, std.sys.Poll } fails { myaku_net.ProviderError } {
+    if room_id == 0 || ttl_ticks == 0 || p.auth_token == 0 {
+        fail .InvalidRequest { detail: "invalid relay allocation parameters for room $room_id" }
+    }
+    let fd = try {
+        std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    } catch {
+        std.sys.IoError { .. } => fail myaku_net.ProviderError.Unavailable {
+            provider: "self-hosted-relay"
+            detail: "failed to bind client socket for allocation"
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        fail .Unavailable { provider: "self-hosted-relay", detail: "failed to set non-blocking mode" }
+    }
+    let tx_buf = std.bytes.Bytes.with_capacity(RELAY_MAX_FRAME_BYTES)
+    let rx_buf = std.bytes.Bytes.with_capacity(RELAY_MAX_FRAME_BYTES)
+    p.contacted.push(p.relay_addr)
+    let req = RelayFrame.AllocateReq { room_id, ttl_ticks, auth_token: p.auth_token }
+    if (try send_relay_frame(fd, p.relay_addr, req, mut tx_buf)).is_err() {
+        fail .Unavailable { provider: "self-hosted-relay", detail: "failed to send AllocateReq" }
+    }
+    for _ in 0..RELAY_DEFAULT_WAIT_ROUNDS {
+        let _ = server.poll_once(now_tick)
+        let _ = wait_fd_readable(fd, RELAY_DEFAULT_WAIT_NS)
+        rx_buf.clear()
+        let got: Option<std.sys.DatagramInfo> = try {
+            Option.Some(std.sys.Net.recv_from(fd, mut rx_buf, RELAY_MAX_FRAME_BYTES)?)
+        } catch {
+            err => {
+                if err.kind == .WouldBlock || err.is_interrupted() { Option.None }
+                else { fail .Unavailable { provider: "self-hosted-relay", detail: "UDP recv_from failed during allocation" } }
+            }
+        }
+        let .Some(info) = got else { continue }
+        p.contacted.push(info.addr)
+        let .Ok { value: frame } = try RelayWire.decode(rx_buf.view_of()) else { continue }
+        if frame is .AllocateAck { allocation_id, room_id: ack_room, data_port, expires_at_tick } {
+            if ack_room != room_id { continue }
+            let alloc = myaku_net.RelayAllocation {
+                allocation_id
+                relay_endpoint: relay_socket_addr_str(p.relay_addr.with_port(data_port))
+                room_id: ack_room
+                expires_at_tick
+            }
+            p.allocations.push(alloc.clone())
+            return alloc
+        }
+    }
+    fail .Unavailable {
+        provider: "self-hosted-relay"
+        detail: "relay server did not acknowledge allocation for room $room_id"
+    }
+}
+
+/// Send `HealthReq` over real UDP to `relay_addr` and await `HealthAck`.
+pub fn SelfHostedRelayProvider.check_health(
+    mut p: SelfHostedRelayProvider
+    mut server: StandaloneRelayServer
+    now_tick: u64
+) -> RelayFrame needs { std.sys.Net, std.sys.Poll } fails { RelayWireError } {
+    let fd = try {
+        std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    } catch {
+        std.sys.IoError { .. } => fail RelayWireError.IoError
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() { fail .IoError }
+    let tx_buf = std.bytes.Bytes.with_capacity(RELAY_MAX_FRAME_BYTES)
+    let rx_buf = std.bytes.Bytes.with_capacity(RELAY_MAX_FRAME_BYTES)
+    p.contacted.push(p.relay_addr)
+    send_relay_frame(fd, p.relay_addr, .HealthReq, mut tx_buf)?
+    for _ in 0..RELAY_DEFAULT_WAIT_ROUNDS {
+        let _ = server.poll_once(now_tick)
+        let _ = wait_fd_readable(fd, RELAY_DEFAULT_WAIT_NS)
+        rx_buf.clear()
+        let got: Option<std.sys.DatagramInfo> = try {
+            Option.Some(std.sys.Net.recv_from(fd, mut rx_buf, RELAY_MAX_FRAME_BYTES)?)
+        } catch {
+            err => {
+                if err.kind == .WouldBlock || err.is_interrupted() { Option.None }
+                else { fail .IoError }
+            }
+        }
+        let .Some(info) = got else { continue }
+        p.contacted.push(info.addr)
+        let .Ok { value: frame } = try RelayWire.decode(rx_buf.view_of()) else { continue }
+        if frame is .HealthAck { .. } { return frame }
+    }
+    fail .Timeout
+}
+
+impl myaku_net.RelayProvider for SelfHostedRelayProvider {
+    fn provider_name(_p: SelfHostedRelayProvider) -> str { "self-hosted-relay" }
+
+    fn allocate_route(
+        mut p: SelfHostedRelayProvider
+        room_id: u64
+        _ttl_ticks: u64
+        now_tick: u64
+    ) -> myaku_net.RelayAllocation fails { myaku_net.ProviderError } {
+        for alloc in p.allocations {
+            if alloc.room_id == room_id && now_tick < alloc.expires_at_tick {
+                return alloc.clone()
+            }
+        }
+        fail .Unavailable {
+            provider: p.provider_name()
+            detail: "no live UDP relay allocation for room $room_id; call send_allocate_and_await first"
+        }
+    }
+
+    fn is_active(p: SelfHostedRelayProvider, allocation_id: u64, now_tick: u64) -> bool {
+        for alloc in p.allocations {
+            if alloc.allocation_id == allocation_id && now_tick < alloc.expires_at_tick {
+                return true
+            }
+        }
+        false
+    }
+}
+
+// ============================================================================
+// Relayed UDP Peer Socket & Consensus Bridge (strictly via StandaloneRelayServer)
+// ============================================================================
+
+/// Non-blocking UDP socket that communicates exclusively through a single
+/// `StandaloneRelayServer` endpoint and logs every contacted `SocketAddr`.
+pub linear struct RelayedPeerSocket {
+    priv socket: std.os.Fd
+    pub local_addr: std.sys.SocketAddr
+    pub relay_addr: std.sys.SocketAddr
+    pub allocation_id: u64
+    pub room_id: u64
+    pub peer_id: u32
+    pub is_host: bool
+    priv contacted: Vec<std.sys.SocketAddr> = []
+    priv bytes_sent: u64 = 0
+    priv bytes_received: u64 = 0
+    priv packets_sent: u64 = 0
+    priv packets_received: u64 = 0
+    priv rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RELAY_MAX_FRAME_BYTES)
+    priv tx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RELAY_MAX_FRAME_BYTES)
+}
+
+pub fn RelayedPeerSocket.open_and_bind(
+    mut server: StandaloneRelayServer
+    allocation_id: u64
+    room_id: u64
+    peer_id: u32
+    is_host: bool
+    auth_token: u64
+    now_tick: u64
+) -> RelayedPeerSocket needs { std.sys.Net, std.sys.Poll } fails { RelayWireError } {
+    let relay_addr = server.local_addr()
+    let fd = try {
+        std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    } catch {
+        std.sys.IoError { .. } => fail RelayWireError.IoError
+    }
+    let setup: Result<u16, std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.local_port(fd)?
+    }
+    let port = match setup {
+        .Ok { value } => value
+        .Err { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            fail RelayWireError.IoError
+        }
+    }
+    let sock = RelayedPeerSocket {
+        socket: move fd
+        local_addr: std.sys.SocketAddr.localhost(port)
+        relay_addr
+        allocation_id
+        room_id
+        peer_id
+        is_host
+    }
+    sock.contacted.push(relay_addr)
+    let bind_frame = RelayFrame.BindEndpoint {
+        allocation_id
+        room_id
+        peer_id
+        is_host
+        auth_token
+    }
+    if (try send_relay_frame(sock.socket, relay_addr, bind_frame, mut sock.tx_buf)).is_err() {
+        sock.close()
+        fail .IoError
+    }
+    for _ in 0..RELAY_DEFAULT_WAIT_ROUNDS {
+        let _ = server.poll_once(now_tick)
+        let _ = wait_fd_readable(sock.socket, RELAY_DEFAULT_WAIT_NS)
+        sock.rx_buf.clear()
+        let got: Option<std.sys.DatagramInfo> = try {
+            Option.Some(std.sys.Net.recv_from(sock.socket, mut sock.rx_buf, RELAY_MAX_FRAME_BYTES)?)
+        } catch {
+            err => {
+                if err.kind == .WouldBlock || err.is_interrupted() { Option.None }
+                else {
+                    sock.close()
+                    fail .IoError
+                }
+            }
+        }
+        let .Some(info) = got else { continue }
+        sock.contacted.push(info.addr)
+        let .Ok { value: frame } = try RelayWire.decode(sock.rx_buf.view_of()) else { continue }
+        if frame is .BindAck { allocation_id: ack_alloc, peer_id: ack_peer, accepted } {
+            if ack_alloc == allocation_id && ack_peer == peer_id {
+                if accepted { return sock }
+                sock.close()
+                fail .Unauthorized
+            }
+        }
+    }
+    sock.close()
+    fail .Timeout
+}
+
+pub fn RelayedPeerSocket.contacted_addrs(s: RelayedPeerSocket) -> [std.sys.SocketAddr] {
+    s.contacted.view_of()
+}
+
+pub fn RelayedPeerSocket.only_contacted(s: RelayedPeerSocket, expected: std.sys.SocketAddr) -> bool {
+    if s.contacted.is_empty() { return false }
+    for addr in s.contacted {
+        if !relay_socket_addr_eq(addr, expected) { return false }
+    }
+    true
+}
+
+pub fn RelayedPeerSocket.packets_sent(s: RelayedPeerSocket) -> u64 { s.packets_sent }
+pub fn RelayedPeerSocket.packets_received(s: RelayedPeerSocket) -> u64 { s.packets_received }
+pub fn RelayedPeerSocket.bytes_sent(s: RelayedPeerSocket) -> u64 { s.bytes_sent }
+pub fn RelayedPeerSocket.bytes_received(s: RelayedPeerSocket) -> u64 { s.bytes_received }
+
+pub fn RelayedPeerSocket.wait_readable(
+    s: RelayedPeerSocket
+    timeout_ns: u64 = RELAY_DEFAULT_WAIT_NS
+) -> bool needs { std.sys.Poll } {
+    wait_fd_readable(s.socket, timeout_ns)
+}
+
+pub fn RelayedPeerSocket.send_to_peer(
+    mut s: RelayedPeerSocket
+    to_peer: u32
+    payload: Vec<u8>
+) needs { std.sys.Net } fails { RelayWireError } {
+    if payload.len() > RELAY_MAX_FORWARD_PAYLOAD_BYTES { fail .PayloadTooLarge }
+    let payload_len = payload.len()
+    s.contacted.push(s.relay_addr)
+    let frame = RelayFrame.Forward {
+        allocation_id: s.allocation_id
+        room_id: s.room_id
+        from_peer: s.peer_id
+        to_peer
+        payload: payload.clone()
+    }
+    send_relay_frame(s.socket, s.relay_addr, frame, mut s.tx_buf)?
+    s.packets_sent += 1
+    s.bytes_sent += payload_len
+}
+
+/// Drain all forwarded payloads arriving from the relay socket.
+pub fn RelayedPeerSocket.recv_all(
+    mut s: RelayedPeerSocket
+) -> Vec<(u32, Vec<u8>)> needs { std.sys.Net } {
+    let out: Vec<(u32, Vec<u8>)> = []
+    let errors: u32 = 0
+    while true {
+        s.rx_buf.clear()
+        let recv_res: Option<std.sys.DatagramInfo> = try {
+            Option.Some(std.sys.Net.recv_from(s.socket, mut s.rx_buf, RELAY_MAX_FRAME_BYTES)?)
+        } catch {
+            err => {
+                if err.kind == .WouldBlock {
+                    Option.None
+                } else {
+                    errors += 1
+                    if errors >= RELAY_POLL_ERROR_LIMIT { break }
+                    continue
+                }
+            }
+        }
+        let .Some(info) = recv_res else { break }
+        errors = 0
+        s.contacted.push(info.addr)
+        if !relay_socket_addr_eq(info.addr, s.relay_addr) { continue }
+        let .Ok { value: frame } = try RelayWire.decode(s.rx_buf.view_of()) else { continue }
+        if frame is .Forward { allocation_id, room_id, from_peer, to_peer, payload } {
+            if allocation_id == s.allocation_id && room_id == s.room_id && to_peer == s.peer_id {
+                s.packets_received += 1
+                s.bytes_received += payload.len()
+                out.push((from_peer, payload))
+            }
+        }
+    }
+    out
+}
+
+pub fn RelayedPeerSocket.close(move s: RelayedPeerSocket) needs { std.sys.Net } {
+    let RelayedPeerSocket { socket, .. } = move s
+    std.sys.Net.close_quiet(move socket)
+}
+
+priv fn relay_build_hash(contract: myaku_net.ClientBuildContract) -> u64 {
+    let h = core.fnv1a_str(core.FNV1A_OFFSET_BASIS, "myaku.consensus.build.v1")
+    h = core.fnv1a_u64(h, contract.game_revision)
+    core.fnv1a_u64(h, contract.rules_hash)
+}
+
+@derive(Copy)
+priv struct RelayedSeatSlot {
+    peer_id: u32 = 0
+    registered: bool = false
+    admitted: bool = false
+    confirmed_tick: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct RelayedCoordStats {
+    pub received: u64 = 0
+    pub joins_accepted: u64 = 0
+    pub joins_rejected: u64 = 0
+    pub proposals_accepted: u64 = 0
+    pub acks: u64 = 0
+    pub decisions_served: u64 = 0
+    pub rejected: u64 = 0
+}
+
+/// Consensus coordinator communicating exclusively through `StandaloneRelayServer`.
+/// Works identically for dedicated servers (`coord_peer = 0`) and player hosts
+/// (`coord_peer = 1` hosting seat 0).
+pub linear struct RelayedConsensusCoordinator {
+    pub inner: myaku_net.ConsensusCoordinator
+    pub socket: RelayedPeerSocket
+    priv config: myaku_net.ConsensusConfig
+    priv contract: myaku_net.ClientBuildContract
+    priv policy_hash: u64
+    priv seats: [RelayedSeatSlot; 4] = [RelayedSeatSlot {}; 4]
+    priv published: u64 = 0
+}
+
+pub fn RelayedConsensusCoordinator.bind(
+    mut server: StandaloneRelayServer
+    allocation_id: u64
+    coord_peer: u32
+    auth_token: u64
+    config: myaku_net.ConsensusConfig
+    contract: myaku_net.ClientBuildContract
+    policy_hash: u64
+    now_tick: u64
+    archive_all: bool = true
+) -> RelayedConsensusCoordinator needs { std.sys.Net, std.sys.Poll } fails { myaku_net.Error, RelayWireError } {
+    if contract.tick_rate_hz != config.tick_rate_hz || contract.action_map_hash != config.action_map_hash {
+        fail myaku_net.Error.InvalidProfile
+    }
+    let inner = myaku_net.ConsensusCoordinator.new(config, archive_all)?
+    let socket = RelayedPeerSocket.open_and_bind(
+        mut server, allocation_id, config.room_id, coord_peer, true, auth_token, now_tick
+    )?
+    RelayedConsensusCoordinator {
+        inner
+        socket: move socket
+        config
+        contract
+        policy_hash
+    }
+}
+
+pub fn RelayedConsensusCoordinator.register_peer(
+    mut c: RelayedConsensusCoordinator
+    seat: core.SeatId
+    peer_id: u32
+    admitted: bool = false
+) fails { myaku_net.Error } {
+    if seat.raw >= c.config.seat_count { fail .InvalidSeat }
+    let i = seat.raw.to_u64()
+    if c.seats[i].registered { fail .InvalidSeat }
+    c.seats[i] = RelayedSeatSlot { peer_id, registered: true, admitted, confirmed_tick: .None }
+}
+
+pub fn RelayedConsensusCoordinator.seat_admitted(c: RelayedConsensusCoordinator, seat: core.SeatId) -> bool {
+    seat.raw < c.config.seat_count && c.seats[seat.raw.to_u64()].admitted
+}
+
+pub fn RelayedConsensusCoordinator.only_contacted(c: RelayedConsensusCoordinator, expected: std.sys.SocketAddr) -> bool {
+    c.socket.only_contacted(expected)
+}
+
+pub fn RelayedConsensusCoordinator.archive(c: RelayedConsensusCoordinator) -> [myaku_net.TickDecisionRecord] {
+    c.inner.archive()
+}
+
+priv fn RelayedConsensusCoordinator.post(
+    mut c: RelayedConsensusCoordinator
+    to_peer: u32
+    msg: myaku_net.ConsensusWireMessage
+) needs { std.sys.Net } {
+    if to_peer == c.socket.peer_id { return }
+    let .Ok { value: encoded } = try myaku_net.ConsensusWire.encode(msg) else { return }
+    let sent = try c.socket.send_to_peer(to_peer, encoded)
+    if sent.is_err() { return }
+}
+
+pub fn RelayedConsensusCoordinator.poll_and_process(
+    mut c: RelayedConsensusCoordinator
+) -> RelayedCoordStats needs { std.sys.Net } {
+    let stats = RelayedCoordStats {}
+    let packets = c.socket.recv_all()
+    for (from_peer, payload) in packets {
+        stats.received += 1
+        let found: Option<u64> = .None
+        for i in 0..4 {
+            if c.seats[i].registered && c.seats[i].peer_id == from_peer { found = .Some(i) }
+        }
+        let .Some(i) = found else {
+            stats.rejected += 1
+            continue
+        }
+        let .Ok { value: msg } = try myaku_net.ConsensusWire.decode(payload.view_of()) else {
+            stats.rejected += 1
+            continue
+        }
+        match msg {
+            .JoinRoomReq {
+                room_id, build_hash, content_hash, action_map_hash,
+                state_schema_hash, policy_hash, tick_rate_hz, seat_preference, ..
+            } => {
+                let want = c.contract
+                let refusal: Option<(u16, u64)> =
+                    if room_id != c.config.room_id { .Some((RELAY_DEFAULT_JOIN_REJECT_ROOM, c.config.room_id)) }
+                    else if tick_rate_hz != want.tick_rate_hz { .Some((RELAY_JOIN_REJECT_TICK_RATE, want.tick_rate_hz.to_u64())) }
+                    else if build_hash != relay_build_hash(want) { .Some((RELAY_JOIN_REJECT_BUILD, relay_build_hash(want))) }
+                    else if content_hash != want.content_hash { .Some((RELAY_JOIN_REJECT_CONTENT, want.content_hash)) }
+                    else if action_map_hash != want.action_map_hash { .Some((RELAY_JOIN_REJECT_ACTION_MAP, want.action_map_hash)) }
+                    else if state_schema_hash != want.state_schema_hash { .Some((RELAY_JOIN_REJECT_STATE_SCHEMA, want.state_schema_hash)) }
+                    else if policy_hash != c.policy_hash { .Some((RELAY_JOIN_REJECT_POLICY, c.policy_hash)) }
+                    else if seat_preference.to_u64() != i { .Some((RELAY_JOIN_REJECT_SEAT, i)) }
+                    else { .None }
+                if refusal is .Some((reason_code, detail_hash)) {
+                    stats.joins_rejected += 1
+                    c.seats[i].admitted = false
+                    c.post(from_peer, .JoinRoomReject { room_id, reason_code, detail_hash })
+                } else {
+                    stats.joins_accepted += 1
+                    c.seats[i].admitted = true
+                    let lead = c.config.lead_bounds.min_ticks
+                    c.post(from_peer, .JoinRoomAck {
+                        room_id: c.config.room_id
+                        host_epoch: c.inner.host_epoch()
+                        assigned_seat: core.SeatId { raw: i.to_u8() }
+                        peer_epoch: myaku_net.ConnEpoch { raw: 1 }
+                        current_tick: c.inner.current_tick()
+                        active_seat_mask: c.inner.active_seat_mask()
+                        target_lead_ticks: std.num.clamp(lead, 0, 255).to_u8()
+                    })
+                }
+            }
+            .ProposeInputs { room_id, host_epoch, inputs } => {
+                if !c.seats[i].admitted || room_id != c.config.room_id || host_epoch != c.inner.host_epoch() {
+                    stats.rejected += 1
+                    continue
+                }
+                for input in inputs {
+                    if input.seat.raw.to_u64() != i {
+                        stats.rejected += 1
+                        continue
+                    }
+                    if (try c.inner.submit_proposal(myaku_net.PeerId { raw: from_peer }, host_epoch, input))
+                        is .Ok { value: .Accepted }
+                    {
+                        stats.proposals_accepted += 1
+                    }
+                }
+            }
+            .DecisionAck { room_id, host_epoch, seat, confirmed_tick, .. } => {
+                if !c.seats[i].admitted || room_id != c.config.room_id || host_epoch != c.inner.host_epoch()
+                    || seat.raw.to_u64() != i
+                {
+                    stats.rejected += 1
+                    continue
+                }
+                c.seats[i].confirmed_tick = .Some(confirmed_tick)
+                stats.acks += 1
+            }
+            .RequestDecisions { room_id, seat, from_tick, max_count, .. } => {
+                if !c.seats[i].admitted || room_id != c.config.room_id || seat.raw.to_u64() != i {
+                    stats.rejected += 1
+                    continue
+                }
+                let count = std.num.min(max_count.to_u64(), myaku_net.CONSENSUS_MAX_DECISIONS_PER_BATCH)
+                if c.inner.decisions_from(from_tick, count) is .Some(rows) {
+                    for row in rows {
+                        c.post(from_peer, .DecisionBatch { decisions: [row.clone()] })
+                        stats.decisions_served += 1
+                    }
+                }
+            }
+            _ => stats.rejected += 1
+        }
+    }
+    stats
+}
+
+pub fn RelayedConsensusCoordinator.close_tick_only(
+    mut c: RelayedConsensusCoordinator
+) -> myaku_net.TickDecisionRecord fails { myaku_net.Error } {
+    c.inner.close_tick()?
+}
+
+pub fn RelayedConsensusCoordinator.stamp_referee_result(
+    mut c: RelayedConsensusCoordinator
+    tick: u64
+    state_hash: u64
+    score_a: u16
+    score_b: u16
+) -> myaku_net.TickDecisionRecord fails { myaku_net.Error } {
+    if tick < c.published { fail .InvalidSequence }
+    c.inner.stamp_referee_result(tick, state_hash, score_a, score_b)?
+}
+
+pub fn RelayedConsensusCoordinator.broadcast_decision(
+    mut c: RelayedConsensusCoordinator
+    record: myaku_net.TickDecisionRecord
+) needs { std.sys.Net } fails { myaku_net.Error } {
+    if c.inner.decision_digest(record.tick) != .Some(record.digest()) { fail .InvalidSequence }
+    if record.tick >= c.published { c.published = record.tick + 1 }
+    for i in 0..4 {
+        let slot = c.seats[i]
+        if slot.registered && slot.admitted && slot.peer_id != c.socket.peer_id {
+            c.post(slot.peer_id, .DecisionBatch { decisions: [record.clone()] })
+        }
+    }
+}
+
+pub fn RelayedConsensusCoordinator.close_tick_and_broadcast(
+    mut c: RelayedConsensusCoordinator
+) -> myaku_net.TickDecisionRecord needs { std.sys.Net } fails { myaku_net.Error } {
+    let record = c.close_tick_only()?
+    c.broadcast_decision(record)?
+    record
+}
+
+pub fn RelayedConsensusCoordinator.close(move c: RelayedConsensusCoordinator) needs { std.sys.Net } {
+    let RelayedConsensusCoordinator { socket, .. } = move c
+    socket.close()
+}
+
+/// Consensus client communicating exclusively through `StandaloneRelayServer`.
+pub linear struct RelayedConsensusClient {
+    pub inner: myaku_net.ConsensusClient
+    pub socket: RelayedPeerSocket
+    pub coord_peer: u32
+    pub local_seat: core.SeatId
+    pub joined: bool = false
+    pub join_rejected_reason: Option<u16> = .None
+    priv config: myaku_net.ConsensusConfig
+    priv host_epoch: u32
+    priv join_contract: Option<(myaku_net.ClientBuildContract, u64, u64)> = .None
+    priv recent: Vec<myaku_net.GameplayInputWire> = []
+    priv held: Map<u64, myaku_net.TickDecisionRecord> = Map.new()
+    priv last_contact_tick: u64 = 0
+    priv last_request_tick: Option<u64> = .None
+    priv archive: Vec<myaku_net.TickDecisionRecord> = []
+}
+
+pub fn RelayedConsensusClient.connect(
+    mut server: StandaloneRelayServer
+    allocation_id: u64
+    local_peer: u32
+    coord_peer: u32
+    local_seat: core.SeatId
+    auth_token: u64
+    config: myaku_net.ConsensusConfig
+    now_tick: u64
+) -> RelayedConsensusClient needs { std.sys.Net, std.sys.Poll } fails { myaku_net.Error, RelayWireError } {
+    let inner = myaku_net.ConsensusClient.new(config, local_seat)?
+    let socket = RelayedPeerSocket.open_and_bind(
+        mut server, allocation_id, config.room_id, local_peer, false, auth_token, now_tick
+    )?
+    RelayedConsensusClient {
+        inner
+        socket: move socket
+        coord_peer
+        local_seat
+        config
+        host_epoch: config.host_epoch
+        last_contact_tick: now_tick
+    }
+}
+
+pub fn RelayedConsensusClient.only_contacted(c: RelayedConsensusClient, expected: std.sys.SocketAddr) -> bool {
+    c.socket.only_contacted(expected)
+}
+
+pub fn RelayedConsensusClient.last_contact_tick(c: RelayedConsensusClient) -> u64 {
+    c.last_contact_tick
+}
+
+pub fn RelayedConsensusClient.is_stalled(
+    c: RelayedConsensusClient
+    now_tick: u64
+    stall_threshold_ticks: u64
+) -> bool {
+    now_tick >= c.last_contact_tick && (now_tick - c.last_contact_tick) >= stall_threshold_ticks
+}
+
+pub fn RelayedConsensusClient.archive(c: RelayedConsensusClient) -> [myaku_net.TickDecisionRecord] {
+    c.archive.view_of()
+}
+
+priv fn RelayedConsensusClient.post(
+    mut c: RelayedConsensusClient
+    msg: myaku_net.ConsensusWireMessage
+) needs { std.sys.Net } {
+    let .Ok { value: encoded } = try myaku_net.ConsensusWire.encode(msg) else { return }
+    let sent = try c.socket.send_to_peer(c.coord_peer, encoded)
+    if sent.is_err() { return }
+}
+
+pub fn RelayedConsensusClient.send_join_request(
+    mut c: RelayedConsensusClient
+    contract: myaku_net.ClientBuildContract
+    policy_hash: u64
+    now_tick: u64 = 0
+) needs { std.sys.Net } {
+    c.join_contract = .Some((contract, policy_hash, now_tick))
+    c.joined = false
+    c.join_rejected_reason = .None
+    c.post(.JoinRoomReq {
+        room_id: c.config.room_id
+        peer_epoch: myaku_net.ConnEpoch { raw: 1 }
+        build_hash: relay_build_hash(contract)
+        content_hash: contract.content_hash
+        action_map_hash: contract.action_map_hash
+        state_schema_hash: contract.state_schema_hash
+        policy_hash
+        tick_rate_hz: contract.tick_rate_hz
+        seat_preference: c.local_seat.raw
+    })
+}
+
+pub fn RelayedConsensusClient.send_exact_input(
+    mut c: RelayedConsensusClient
+    input: myaku_net.GameplayInputWire
+) needs { std.sys.Net } {
+    if !c.joined { return }
+    c.post(.ProposeInputs { room_id: c.config.room_id, host_epoch: c.host_epoch, inputs: [input] })
+}
+
+pub fn RelayedConsensusClient.propose_and_send(
+    mut c: RelayedConsensusClient
+    input: myaku_net.GameplayInputWire
+) -> u64 needs { std.sys.Net } fails { myaku_net.Error } {
+    let (tick, scheduled) = c.inner.propose_local_input(input)?
+    c.recent.push(scheduled)
+    let next = c.inner.first_unconfirmed_tick()
+    c.recent.retain { r => r.tick >= next }
+    if c.joined {
+        let start = if c.recent.len() > RELAY_INPUT_REDUNDANCY { c.recent.len() - RELAY_INPUT_REDUNDANCY } else { 0 }
+        let batch: Vec<myaku_net.GameplayInputWire> = []
+        for i in start..c.recent.len() { batch.push(c.recent[i]) }
+        c.post(.ProposeInputs { room_id: c.config.room_id, host_epoch: c.host_epoch, inputs: batch })
+    }
+    tick
+}
+
+pub fn RelayedConsensusClient.poll_and_receive(
+    mut c: RelayedConsensusClient
+    now_tick: u64
+) -> u32 needs { std.sys.Net } fails { myaku_net.Error } {
+    let accepted: u32 = 0
+    let packets = c.socket.recv_all()
+    for (from_peer, payload) in packets {
+        if from_peer != c.coord_peer { continue }
+        let .Ok { value: msg } = try myaku_net.ConsensusWire.decode(payload.view_of()) else { continue }
+        c.last_contact_tick = now_tick
+        match msg {
+            .JoinRoomAck { room_id, host_epoch, assigned_seat, .. } => {
+                if room_id == c.config.room_id && assigned_seat == c.local_seat {
+                    c.host_epoch = host_epoch
+                    c.joined = true
+                }
+            }
+            .JoinRoomReject { room_id, reason_code, .. } => {
+                if room_id == c.config.room_id {
+                    c.joined = false
+                    c.join_rejected_reason = .Some(reason_code)
+                }
+            }
+            .DecisionBatch { decisions } => {
+                if !c.joined { continue }
+                for d in decisions {
+                    let next = c.inner.first_unconfirmed_tick()
+                    if d.tick > next {
+                        c.held.insert(d.tick, d.clone())
+                        continue
+                    }
+                    if c.inner.receive_decision(d)? is .Accepted { .. } {
+                        c.archive.push(d.clone())
+                        accepted += 1
+                    }
+                    while c.held.remove(c.inner.first_unconfirmed_tick()) is .Some(later) {
+                        if c.inner.receive_decision(later)? is .Accepted { .. } {
+                            c.archive.push(later.clone())
+                            accepted += 1
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !c.joined {
+        if c.join_contract is .Some((contract, policy_hash, sent_at))
+            && c.join_rejected_reason.is_none()
+            && now_tick >= sent_at + RELAY_RETRY_TICKS
+        {
+            c.send_join_request(contract, policy_hash, now_tick)
+        }
+    } else if now_tick >= c.last_contact_tick + RELAY_IDLE_TICKS {
+        let can_req = match c.last_request_tick {
+            .None => true
+            .Some(prev) => now_tick >= prev + RELAY_IDLE_TICKS
+        }
+        if can_req {
+            c.last_request_tick = .Some(now_tick)
+            let req = c.inner.request_decisions(myaku_net.ConnEpoch { raw: 1 })
+            c.post(req)
+        }
+    }
+    accepted
+}
+
+pub fn RelayedConsensusClient.send_ack(
+    mut c: RelayedConsensusClient
+    confirmed_tick: u64
+    state_hash: Option<u64>
+) needs { std.sys.Net } {
+    if !c.joined { return }
+    c.post(.DecisionAck {
+        room_id: c.config.room_id
+        host_epoch: c.host_epoch
+        seat: c.local_seat
+        peer_epoch: myaku_net.ConnEpoch { raw: 1 }
+        confirmed_tick
+        state_hash
+    })
+}
+
+pub fn RelayedConsensusClient.close(move c: RelayedConsensusClient) needs { std.sys.Net } {
+    let RelayedConsensusClient { socket, .. } = move c
+    socket.close()
+}
