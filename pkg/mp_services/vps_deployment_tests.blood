@@ -1,0 +1,245 @@
+namespace mp_services
+
+test "Net 20 config round trips and rejects unsafe or ambiguous role settings" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vps-config")?
+        defer dir.close_quiet()
+        let c = VpsDeploymentConfig.default_single_vps(dir.path())
+        let path = dir.join("vps.json")?
+        c.validate()?
+        c.save(path)?
+        assert VpsDeploymentConfig.load(path)? == c
+        let updated = VpsDeploymentConfig { matchmaker_bind: "127.0.0.1:8751", ..c.clone() }
+        updated.save(path)?
+        assert VpsDeploymentConfig.load(path)? == updated
+        for bad in [
+            VpsDeploymentConfig { schema_version: 2, ..c.clone() }
+            VpsDeploymentConfig { operator_scope: "", ..c.clone() }
+            VpsDeploymentConfig { data_dir: "", ..c.clone() }
+            VpsDeploymentConfig { verifier_queue_path: "", ..c.clone() }
+            VpsDeploymentConfig { lease_service_state: c.verifier_ledger_path.clone(), ..c.clone() }
+            VpsDeploymentConfig { relay_primary_bind: "127.0.0.1:8751", ..updated.clone() }
+            VpsDeploymentConfig { matchmaker_operator_token: "", ..c.clone() }
+            VpsDeploymentConfig { relay_auth_token: "", ..c.clone() }
+            VpsDeploymentConfig { guest_ttl_ticks: 0, ..c.clone() }
+            VpsDeploymentConfig { relay_allocation_ttl_ticks: 0, ..c.clone() }
+            VpsDeploymentConfig { coordinator_bind: "127.0.0.1:65536", ..c.clone() }
+            VpsDeploymentConfig { verifier_bind: "bad-bind", ..c.clone() }
+        ] {
+            assert (try bad.save(path)) is .Err(.InvalidConfig { .. })
+            assert (try VpsDeploymentConfig.parse_json(bad.encode_json())).is_err()
+        }
+        assert VpsDeploymentConfig.load(path)? == updated
+    }
+}
+
+test "Net 20 audit compares exact hosts and ports and fails closed" {
+    let log = EndpointAuditLog {}
+    log.record("lease", format_socket_addr(std.sys.SocketAddr.localhost(1234)))
+    assert log.is_operator_only([], [])
+    log.record("dns", "8.8.8.8:443")
+    log.record("invite", "api.vendor.invalid:443")
+    assert log.unauthorized_endpoints([], []) == ["8.8.8.8:443", "api.vendor.invalid:443"]
+    assert !log.is_operator_only(["api.vendor.invalid"], ["8.8.8.8:80"])
+    assert (try log.verify_operator_only([], [])) is .Err(.UnauthorizedEndpoint { .. })
+    log.verify_operator_only(["api.vendor.invalid"], ["8.8.8.8:443"])?
+    log.record("spoof", "127.0.0.1.vendor.invalid:1234")
+    log.record("bad", "127.0.0.1:bad")
+    assert log.unauthorized_endpoints(["api.vendor.invalid"], ["8.8.8.8:443"]).len() == 2
+}
+
+test "Net 20 lease UDP persists the winner and fences competing and stale hosts after restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vps-lease")?
+        defer dir.close_quiet()
+        let path = dir.join("leases.json")?
+        let addr = std.sys.SocketAddr.localhost(0)
+        let claim = LeaseRequest.GrantSuccessor { room_id: 7, requesting_peer: 2, next_host_epoch: 2, candidate_history_tick: 30 }
+        {
+            let server = LeaseServiceUdpServer.open(addr, path, "op")?
+            defer server.close()
+            let c = UdpLeaseClient { endpoint: server.local_addr }
+            assert ask_lease(mut server, mut c, .Health, 0)? == .Health { ok: true }
+            let register = LeaseRequest.RegisterRoom { room_id: 7, active_host: 1, current_host_epoch: 1, dedicated: false, last_confirmed_tick: 0 }
+            assert (try ask_lease(mut server, mut c, register, 1)) is .Err(.Unauthorized)
+            c.operator_token = "op"
+            assert ask_lease(mut server, mut c, register, 1)? == .Done
+            assert ask_lease(mut server, mut c, .UpdateWatermark { room_id: 7, sender: 1, epoch: 1, tick: 30 }, 30)? == .Done
+            assert (try ask_lease(mut server, mut c, .GrantSuccessor {
+                room_id: 7, requesting_peer: 2, next_host_epoch: 2, candidate_history_tick: 29
+            }, 31)) is .Err(.Conflict)
+            assert ask_lease(mut server, mut c, claim, 31)?.authority()?.owner.raw == 2
+        }
+        let fresh = LeaseServiceUdpServer.open(addr, path, "op")?
+        defer fresh.close()
+        let c = UdpLeaseClient { endpoint: fresh.local_addr, operator_token: "op" }
+        assert (try ask_lease(mut fresh, mut c, claim, 32)) is .Err(.Conflict)
+        assert (try ask_lease(mut fresh, mut c, .UpdateWatermark { room_id: 7, sender: 1, epoch: 1, tick: 31 }, 32)) is .Err(.Conflict)
+        assert ask_lease(mut fresh, mut c, .UpdateWatermark { room_id: 7, sender: 2, epoch: 2, tick: 31 }, 32)? == .Done
+    }
+}
+
+test "Net 20 verifier stores pending and accepted results across restarts including external replay" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vps-verifier")?
+        defer dir.close_quiet()
+        let q = dir.join("pending.json")?
+        let l = dir.join("ledger.json")?
+        let tape = pingpong3d_mp.singles_rally_tape(8731, pingpong3d_mp.e2e_map_id())?
+        let rows = pingpong3d_mp.tape_to_wire_rows(tape)?
+        let session = pingpong3d_mp.run_live_session(pingpong3d_mp.LiveSessionConfig {}, rows)?
+        let record = pingpong3d_mp.export_portable_match_record("one", .TrustedOperator, "host", .Verified, 0, 8731, session)
+        let provenance = myaku_net.TrustedProvenance.trusted_operator("host")
+        let build = pingpong3d_mp.build_contract()
+        let replay = pingpong3d_mp.replay_match_record_headless(record)?
+        let job = {
+            let s = HeadlessVerifierService.open(q, l, "host")?
+            s.set_worker_running(false)?
+            let job = s.enqueue_record(record, provenance, 1)?
+            assert (try s.process_pending_pingpong(build, 2)) is .Err(.WorkerStopped)
+            assert s.health().accepted_count == 0 && s.health().pending_count == 1
+            assert s.ledger.report_for("one") is .Some(r) && r.status == .Pending
+            job
+        }
+        {
+            let s = HeadlessVerifierService.open(q, l, "host")?
+            assert !s.health().running
+            s.set_worker_running(true)?
+            assert s.process_pending_with_replay(job.job_id, replay, build, 3)?.publication == .PublishedOnce
+        }
+        {
+            let server = HeadlessVerifierUdpServer.open(std.sys.SocketAddr.localhost(0), VerifierUdpOptions {
+                queue_path: q.clone(), ledger_path: l.clone(), trusted_operator_id: "host", operator_token: "token"
+            })?
+            defer server.close()
+            let c = UdpVerifierClient { endpoint: server.local_addr }
+            assert (try ask_verifier(mut server, mut c, .SetWorkerRunning(false), 4)) is .Err(.Unauthorized)
+            c.operator_token = "token"
+            let .Queued(next) = ask_verifier(mut server, mut c, .EnqueueRecord { record, provenance }, 5)? else { fail VpsError.MissingJob }
+            let reply = ask_verifier(mut server, mut c, .SubmitPrecomputedReplay {
+                job_id: next.job_id, replay_result: replay, expected_build: build
+            }, 6)?
+            assert reply is .Processed(results) && results.len() == 1 && results[0].publication == .DuplicateIgnored
+        }
+        let s = HeadlessVerifierService.open(q, l, "host")?
+        assert s.health().accepted_count == 1 && s.health().duplicate_suppressed_count == 1
+        assert s.health().pending_count == 0 && s.health().external_service_calls == 0
+        assert s.ledger.entries.len() == 1 && s.ledger.is_accepted("one")
+    }
+}
+
+test "Net 20 single VPS completes private, matchmade, migrated, verified and relocated play" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("net20")?
+        defer dir.close_quiet()
+        let r = run_single_vps_deployment_proof(dir.path())?
+        assert r.seed == 8731 && r.all_services_healthy && r.external_providers_unavailable
+        assert r.all_endpoints_operator_controlled && r.endpoint_audit.unauthorized_endpoints([], []).is_empty()
+        let log = r.endpoint_audit
+        assert log.external_discovery_unavailable && log.external_invite_unavailable
+        assert log.external_matchmaker_unavailable && log.external_relay_unavailable
+        assert r.guests_issued == 4 && r.public_servers == 2 && r.private_rooms_hidden
+        assert r.singles_matchmade && r.selected_route == "route_low_rtt" && r.singles_admitted
+        assert r.doubles_members == 4 && r.doubles_bypassed_queue && r.private_policy_enforced
+        assert r.reserved_seat_reconnected && r.host_migrated && r.competing_claim_rejected && r.zero_ghost_authority
+        assert r.player_host_hash == 0x4625a5482169271c && r.dedicated_hash == r.player_host_hash
+        assert r.live_referee && r.dedicated_ticks == 240 && r.score_a == 1 && r.score_b == 0 && r.point_cues == 1
+        assert r.pending_while_stopped && r.pending_after_restart
+        let health = r.verifier_health
+        assert health.running && health.total_processed == 2 && health.external_service_calls == 0
+        assert health.accepted_count == 1 && health.published_count == 1 && health.duplicate_suppressed_count == 1
+        assert health.pending_count == 0 && health.disputed_count == 0
+        assert r.invite_provider_replaced && r.relay_1_packets_during_moved == 0 && r.relay_2_packets > 0
+        assert r.moved_hash == r.dedicated_hash
+        let cost = r.operating_cost
+        assert cost.total_elapsed_us > 0 && cost.startup_us > 0 && cost.directory_us > 0 && cost.matchmaking_us > 0
+        assert cost.doubles_us > 0 && cost.player_host_us > 0 && cost.dedicated_us > 0 && cost.verifier_us > 0 && cost.moved_us > 0
+        assert cost.relay_1_packets > cost.relay_2_packets && cost.relay_2_packets == r.relay_2_packets
+        assert cost.relay_1_bytes > cost.relay_2_bytes && cost.relay_2_bytes > 0
+        assert cost.directory_requests > 0 && cost.directory_bytes > 0 && cost.matchmaker_requests > 0 && cost.matchmaker_bytes > 0
+        assert cost.lease_requests > 0 && cost.lease_bytes > 0 && cost.verifier_requests > 0 && cost.verifier_bytes > 0
+        assert cost.state_bytes_total > 0 && cost.relay_bytes_per_sec > 0 && cost.packets_per_sec > 0
+        let config = VpsDeploymentConfig.load(r.config_path)?
+        let record = myaku_net.PortableMatchRecord.parse_json(std.sys.Fs.read_text(r.record_path)?)?
+        let ledger = myaku_net.VerificationResultLedger.parse_json(std.sys.Fs.read_text(config.verifier_ledger_path)?)?
+        assert ledger.entries.len() == 1 && ledger.is_accepted(record.match_id)
+        assert record.claimed_final_hash == r.dedicated_hash && record.verification_profile == .Verified
+        assert std.json.decode<VpsProofReport>(std.json.encode(r))? == r
+    }
+}
+
+test "Net 20 recovery finishes an interrupted commit and verifies a different game's replay" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("net20-recovery")?
+        defer dir.close_quiet()
+        let q = dir.join("jobs.json")?
+        let l = dir.join("results.json")?
+        let build = myaku_net.ClientBuildContract {
+            tick_rate_hz: 60, game_revision: 7, content_hash: 11, action_map_hash: 12, state_schema_hash: 13, rules_hash: 14
+        }
+        let coord = myaku_net.ConsensusCoordinator.new(myaku_net.ConsensusConfig { action_map_hash: 12 })?
+        let tick = myaku_net.RecordedTickDecision.from_decision(coord.close_tick()?)
+        let record = myaku_net.PortableMatchRecord {
+            match_id: "counter", source: .TrustedOperator, operator_id: "host", verification_profile: .Verified
+            seed: 1, seat_count: 2, tick_rate_hz: 60, game_revision: 7, content_hash: 11, action_map_hash: 12
+            state_schema_hash: 13, rules_hash: 14, initial_state_json: "0", finalized_ticks: [tick], peer_hashes: []
+            claimed_final_tick: 0, claimed_final_hash: 1, claimed_score_a: 1, claimed_score_b: 0, claimed_winner_team: 0
+        }
+        let replay = myaku_net.ReplayVerificationResult {
+            verifier_id: "counter-worker", build_contract: build, replayed_final_tick: 0, replayed_final_hash: 1
+            replayed_score_a: 1, replayed_score_b: 0, replayed_winner_team: 0, per_tick_hashes: [(0, 1)]
+        }
+        let s = HeadlessVerifierService.open(q, l, "host")?
+        let other = myaku_net.TrustedProvenance.trusted_operator("other")
+        assert (try s.enqueue_record(record, other, 1)) is .Err(.Unauthorized)
+        let job = s.enqueue_record(record, myaku_net.TrustedProvenance.trusted_operator("host"), 2)?
+        // Simulate a crash after the queue rename but before the ledger rename.
+        let staged = WorkerState {
+            redo: .Some(VerifierSnapshot { queue: s.queue.clone(), ledger: s.ledger.clone() })
+            ..s.worker.clone()
+        }
+        atomic_text("${q}.state", std.json.encode(staged))?
+        atomic_text(l, myaku_net.VerificationResultLedger.new().encode_json())?
+        let restored = HeadlessVerifierService.open(q, l, "host")?
+        assert restored.ledger.report_for("counter") is .Some(entry) && entry.status == .Pending
+        let partial = myaku_net.ReplayVerificationResult { per_tick_hashes: [], ..replay.clone() }
+        assert restored.process_pending_with_replay(job.job_id, partial, build, 3)?.status == .Pending
+        assert restored.health().pending_count == 1
+        assert restored.process_pending_with_replay(job.job_id, replay, build, 4)?.publication == .PublishedOnce
+        let done = HeadlessVerifierService.open(q, l, "host")?
+        assert done.health().pending_count == 0 && done.ledger.is_accepted("counter")
+        assert (try done.process_pending_with_replay(job.job_id, replay, build, 5)) is .Err(.MissingJob)
+    }
+}
+
+test "Net 20 independent UDP clients can poll daemons and authorized operators can checkpoint" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("net20-rpc")?
+        defer dir.close_quiet()
+        let addr = std.sys.SocketAddr.localhost(0)
+        let verifier = HeadlessVerifierUdpServer.open(addr, VerifierUdpOptions {
+            queue_path: dir.join("jobs")?, ledger_path: dir.join("ledger")?, operator_token: "op", trusted_operator_id: "local"
+        })?
+        defer verifier.close()
+        let leases = LeaseServiceUdpServer.open(addr, dir.join("leases")?, "op")?
+        defer leases.close()
+        let va = verifier.local_addr
+        let la = leases.local_addr
+        scope {
+            let task = fork {
+                let c = UdpVerifierClient { endpoint: va, operator_token: "op" }
+                let lease = UdpLeaseClient { endpoint: la }
+                let result: Result<bool, VpsError> = try {
+                    c.call(.Health)? is .Health(h) && h.running && c.call(.SaveState)? == .Done
+                        && lease.call(.Health)? == .Health { ok: true }
+                }
+                result
+            }
+            let served: Result<bool, VpsError> = try {
+                verifier.serve_once(1)? && verifier.serve_once(2)? && leases.serve_once(3)?
+            }
+            let reply = task.join_ok()
+            assert served? && reply?
+        }
+    }
+}
