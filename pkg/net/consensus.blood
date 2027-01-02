@@ -1,0 +1,804 @@
+// Consensus owns input deadlines. Only the consumer of a step plan runs gameplay.
+namespace myaku_net
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PredictionOverrideMode {
+    HoldLastTarget
+    ExtrapolateTargetOneTick
+}
+
+impl std.Show for LeadBounds {
+    fn show(b: LeadBounds, mut s: str) { s.push("LeadBounds(${b.min_ticks}..${b.max_ticks})") }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ConsensusConfig {
+    pub room_id: u64 = 1
+    pub host_epoch: u32 = 1
+    pub seat_count: u8 = 2
+    pub tick_rate_hz: u32 = 60
+    pub action_map_hash: u64 = 0
+    pub lead_bounds: LeadBounds = LeadBounds { min_ticks: 2, max_ticks: 12 }
+    pub adaptive_lead: bool = true
+    pub max_prediction_ticks: u32 = 16
+    pub max_rollback_ticks: u32 = 32
+    pub max_history_ticks: u32 = 256
+    pub prediction_override: PredictionOverrideMode = .HoldLastTarget
+    pub referee_enabled: bool = false
+}
+
+pub fn ConsensusConfig.validate(c: ConsensusConfig) fails { Error } {
+    if c.room_id == 0 || c.host_epoch == 0 || c.tick_rate_hz == 0
+        || c.seat_count < 2 || c.seat_count > CONSENSUS_MAX_SEATS
+        || c.max_prediction_ticks == 0 || c.max_prediction_ticks > c.max_rollback_ticks
+        || c.max_rollback_ticks > MAX_ROLLBACK_TICKS || c.max_history_ticks == 0 {
+        fail .InvalidProfile
+    }
+    let _ = AdaptiveLeadController.new(ConnEpoch { raw: 1 }, c.lead_bounds)?
+}
+
+priv fn ConsensusConfig.window(c: ConsensusConfig) -> u64 {
+    c.lead_bounds.max_ticks.to_u64() + c.max_prediction_ticks.to_u64()
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProposalOutcome {
+    Accepted
+    DuplicateIgnored
+    ConflictingProposalIgnored
+    RejectedLate { closed_tick: u64 }
+    RejectedOutOfWindow
+}
+
+@derive(Copy, Eq)
+priv enum ConsensusOwner { Player, Bot, Disconnected, Vacant }
+
+@derive(Copy)
+priv struct ConsensusSeat {
+    peer: PeerId
+    epoch: ConnEpoch
+    owner: ConsensusOwner = .Player
+}
+
+@derive(Copy)
+priv struct ConsensusRoster {
+    seats: [ConsensusSeat; 4]
+    mask: u8
+}
+
+@derive(Copy)
+priv struct StagedProposal {
+    input: GameplayInputWire
+    // A proposal for a queued replacement cannot update the old seat's clock.
+    deferred_sample: Option<(u32, i32)> = .None
+}
+
+priv fn ConsensusRoster.apply(mut r: ConsensusRoster, change: SeatMembershipChange) fails { Error } {
+    let i = change.seat.raw.to_u64()
+    let seat = r.seats[i]
+    match change.kind {
+        .Joined { peer, epoch } | .Reconnected { peer, epoch } | .Replaced { new_peer: peer, epoch } => {
+            if epoch.raw == 0 { fail .StaleEpoch }
+            if change.kind is .Reconnected { .. } {
+                if seat.peer != peer || (seat.owner != .Disconnected && seat.owner != .Bot) { fail .InvalidPeer }
+            }
+            if change.kind is .Joined { .. } {
+                if change.tick != 0 && seat.owner != .Vacant { fail .InvalidSeat }
+            }
+            if peer == seat.peer && epoch.raw <= seat.epoch.raw && !(change.tick == 0 && change.kind is .Joined { .. }) {
+                fail .StaleEpoch
+            }
+            for j in 0..4 {
+                if j != i && r.seats[j].owner != .Vacant && r.seats[j].peer == peer { fail .InvalidPeer }
+            }
+            seat = ConsensusSeat { peer, epoch }
+            r.mask = r.mask | (1u8 << change.seat.raw)
+        }
+        .Disconnected { peer, .. } => {
+            if seat.owner != .Player || seat.peer != peer { fail .InvalidPeer }
+            seat.owner = .Disconnected
+        }
+        .BotTakeover => {
+            if seat.owner == .Vacant { fail .InvalidSeat }
+            seat.owner = .Bot
+        }
+        .Forfeited => {
+            seat.owner = .Vacant
+            r.mask = r.mask & ~(1u8 << change.seat.raw)
+        }
+        .HostMigrated { .. } => {}
+    }
+    r.seats[i] = seat
+}
+
+pub struct ConsensusCoordinator {
+    priv config: ConsensusConfig
+    priv current_tick: u64 = 0
+    priv host_epoch: u32
+    priv host_peer: PeerId = PeerId { raw: 0 }
+    priv roster: ConsensusRoster
+    priv controllers: Vec<AdaptiveLeadController>
+    priv staged: Vec<Option<StagedProposal>>
+    priv changes: Vec<SeatMembershipChange> = []
+    priv history: Vec<TickDecisionRecord> = []
+    priv digests: Vec<u64> = []
+    priv archive_all: bool
+    priv archive: Vec<TickDecisionRecord> = []
+}
+
+/// Peer zero coordinates. Seats initially belong to peers 1..=seat_count at
+/// epoch one. A lobby can supply its own assignments before the first close.
+pub fn ConsensusCoordinator.new(config: ConsensusConfig, archive_all: bool = false) -> ConsensusCoordinator fails { Error } {
+    config.validate()?
+    let epoch = ConnEpoch { raw: 1 }
+    let vacant = ConsensusSeat { peer: PeerId { raw: 0 }, epoch, owner: .Vacant }
+    let roster = ConsensusRoster { seats: [vacant; 4], mask: (1u8 << config.seat_count) - 1 }
+    for i in 0..config.seat_count.to_u64() {
+        roster.seats[i] = ConsensusSeat { peer: PeerId { raw: i.to_u32() + 1 }, epoch }
+    }
+    let controller = AdaptiveLeadController.new(epoch, config.lead_bounds)?
+    ConsensusCoordinator {
+        config, archive_all, roster, host_epoch: config.host_epoch
+        controllers: Vec.filled(config.seat_count.to_u64(), controller)
+        staged: Vec.filled((config.window() + 1) * config.seat_count.to_u64(), .None)
+    }
+}
+
+pub fn ConsensusCoordinator.current_tick(c: ConsensusCoordinator) -> u64 { c.current_tick }
+pub fn ConsensusCoordinator.host_epoch(c: ConsensusCoordinator) -> u32 { c.host_epoch }
+pub fn ConsensusCoordinator.host_peer(c: ConsensusCoordinator) -> PeerId { c.host_peer }
+pub fn ConsensusCoordinator.active_seat_mask(c: ConsensusCoordinator) -> u8 { c.roster.mask }
+pub fn ConsensusCoordinator.archive(c: ConsensusCoordinator) -> [TickDecisionRecord] { c.archive.view_of() }
+
+pub fn ConsensusCoordinator.lead_controller(c: ConsensusCoordinator, seat: core.SeatId) -> AdaptiveLeadController fails { Error } {
+    if seat.raw >= c.config.seat_count { fail .InvalidSeat }
+    c.controllers[seat.raw.to_u64()]
+}
+
+priv fn ConsensusCoordinator.slot(c: ConsensusCoordinator, tick: u64, seat: u8) -> u64 {
+    (tick % (c.config.window() + 1)) * c.config.seat_count.to_u64() + seat.to_u64()
+}
+
+priv fn ConsensusCoordinator.roster_at(c: ConsensusCoordinator, tick: u64) -> ConsensusRoster fails { Error } {
+    let projected = c.roster
+    for change in c.changes {
+        if change.tick > tick { break }
+        projected.apply(change)?
+    }
+    projected
+}
+
+/// Validate the entire queued transition before invalidating any proposals.
+/// Membership is effective before the input row at the named tick.
+pub fn ConsensusCoordinator.queue_membership_change(mut c: ConsensusCoordinator,
+    change: SeatMembershipChange) fails { Error } {
+    if change.seat.raw >= c.config.seat_count { fail .InvalidSeat }
+    if change.tick < c.current_tick { fail .TickRegression }
+    if change.tick - c.current_tick > c.config.window() { fail .InvalidSequence }
+    let count: u64 = 0
+    for other in c.changes {
+        if other.tick == change.tick { count += 1 }
+    }
+    if count >= CONSENSUS_MAX_MEMBERSHIP_EVENTS_PER_TICK { fail .QueueOverflow }
+    if change.kind is .HostMigrated { new_host_epoch, new_host_peer } {
+        if change.tick != c.current_tick || new_host_epoch <= c.host_epoch { fail .StaleEpoch }
+        c.host_epoch = new_host_epoch
+        c.host_peer = new_host_peer
+        for slot in mut c.staged { slot = .None }
+    } else {
+        let projected = c.roster_at(change.tick)?
+        projected.apply(change)?
+        for other in c.changes {
+            if other.tick > change.tick { projected.apply(other)? }
+        }
+        for slot in mut c.staged {
+            if slot is .Some(proposal) {
+                if proposal.input.seat == change.seat && proposal.input.tick >= change.tick { slot = .None }
+            }
+        }
+    }
+    c.changes.push(change)
+    let i = c.changes.len() - 1
+    while i > 0 && c.changes[i - 1].tick > change.tick {
+        c.changes.swap(i - 1, i)
+        i -= 1
+    }
+}
+
+pub fn ConsensusCoordinator.rotate_host_epoch(mut c: ConsensusCoordinator,
+    new_host_epoch: u32, new_host_peer: PeerId) fails { Error } {
+    c.queue_membership_change(SeatMembershipChange {
+        tick: c.current_tick, seat: core.SeatId.local()
+        kind: .HostMigrated { new_host_epoch, new_host_peer }
+    })?
+}
+
+pub fn ConsensusCoordinator.submit_proposal(mut c: ConsensusCoordinator, peer: PeerId,
+    host_epoch: u32, input: GameplayInputWire, rtt_ticks: u32 = 0) -> ProposalOutcome fails { Error } {
+    if host_epoch != c.host_epoch { fail .StaleEpoch }
+    c.stage(.Some(peer), input, rtt_ticks)?
+}
+
+/// Bots run outside the coordinator. The recording contains the actual sample.
+pub fn ConsensusCoordinator.submit_bot_input(mut c: ConsensusCoordinator,
+    input: GameplayInputWire) -> ProposalOutcome fails { Error } {
+    c.stage(.None, input, 0)?
+}
+
+priv fn ConsensusCoordinator.stage(mut c: ConsensusCoordinator, peer: Option<PeerId>,
+    input: GameplayInputWire, rtt_ticks: u32) -> ProposalOutcome fails { Error } {
+    input.validate()?
+    if input.seat.raw >= c.config.seat_count { fail .InvalidSeat }
+    if input.action_map_hash != c.config.action_map_hash { fail .InvalidRevision }
+    if input.tick < c.current_tick { return .RejectedLate { closed_tick: input.tick } }
+    let lead = input.tick - c.current_tick
+    if lead > c.config.window() { return .RejectedOutOfWindow }
+    let i = input.seat.raw.to_u64()
+    let seat = c.roster_at(input.tick)?.seats[i]
+    if peer is .Some(sender) {
+        if seat.peer != sender || seat.owner != .Player { fail .InvalidPeer }
+    } else if seat.owner != .Bot { fail .InvalidPeer }
+    if input.epoch != seat.epoch { fail .StaleEpoch }
+    let idx = c.slot(input.tick, input.seat.raw)
+    if c.staged[idx] is .Some(first) {
+        if first.input == input { return .DuplicateIgnored }
+        return .ConflictingProposalIgnored
+    }
+    let proposal = StagedProposal { input }
+    if c.config.adaptive_lead && peer.is_some() {
+        if seat.epoch == c.controllers[i].epoch && seat.peer == c.roster.seats[i].peer {
+            let _ = c.controllers[i].observe_sample(input.epoch, rtt_ticks, lead.to_i32())
+        } else {
+            proposal.deferred_sample = .Some((rtt_ticks, lead.to_i32()))
+        }
+    }
+    c.staged[idx] = .Some(proposal)
+    .Accepted
+}
+
+pub fn ConsensusCoordinator.close_tick(mut c: ConsensusCoordinator) -> TickDecisionRecord fails { Error } {
+    let tick = c.current_tick
+    if tick == std.u64.MAX { fail .Exhausted }
+    let roster = c.roster_at(tick)?
+    let changes: Vec<SeatMembershipChange> = []
+    for change in c.changes {
+        if change.tick != tick { break }
+        changes.push(change)
+    }
+    c.changes.retain { change => change.tick > tick }
+    let entries: Vec<SeatDecisionEntry> = Vec.with_capacity(c.config.seat_count.to_u64())
+    for raw in 0..c.config.seat_count {
+        let i = raw.to_u64()
+        let owner = roster.seats[i]
+        if owner.epoch != c.controllers[i].epoch || owner.peer != c.roster.seats[i].peer {
+            c.controllers[i] = AdaptiveLeadController.new(owner.epoch, c.config.lead_bounds)?
+        }
+        if owner.owner == .Vacant { continue }
+        let seat = core.SeatId { raw }
+        let idx = c.slot(tick, raw)
+        let sample: Option<GameplayInputWire> = .None
+        if c.staged[idx] is .Some(proposal) {
+            sample = .Some(proposal.input)
+            if proposal.deferred_sample is .Some((rtt, lead)) {
+                let _ = c.controllers[i].observe_sample(owner.epoch, rtt, lead)
+            }
+        }
+        c.staged[idx] = .None
+        if owner.owner == .Bot {
+            let input = sample ?? GameplayInputWire { tick, seat, epoch: owner.epoch, action_map_hash: c.config.action_map_hash }
+            entries.push(.BotInput { input })
+        } else if sample is .Some(input) {
+            entries.push(.Submitted { input })
+        } else {
+            entries.push(.Missing { seat })
+        }
+    }
+    c.roster = roster
+    let record = TickDecisionRecord {
+        room_id: c.config.room_id, host_epoch: c.host_epoch, tick
+        active_seat_mask: roster.mask, entries, membership_changes: changes
+    }
+    let idx = tick % c.config.max_history_ticks.to_u64()
+    if idx == c.history.len() {
+        c.history.push(record.clone())
+        c.digests.push(record.digest())
+    } else {
+        c.history[idx] = record.clone()
+        c.digests[idx] = record.digest()
+    }
+    if c.archive_all { c.archive.push(record.clone()) }
+    c.current_tick += 1
+    record
+}
+
+pub fn ConsensusCoordinator.decision_digest(c: ConsensusCoordinator, tick: u64) -> Option<u64> {
+    if tick >= c.current_tick || tick < c.current_tick - c.history.len() { return .None }
+    .Some(c.digests[tick % c.config.max_history_ticks.to_u64()])
+}
+
+/// The same-process referee consumes close_tick's immutable inputs. Stamp
+/// once before broadcasting the resulting record, never reopen the inputs.
+pub fn ConsensusCoordinator.stamp_referee_result(mut c: ConsensusCoordinator,
+    tick: u64, state_hash: u64, score_a: u16, score_b: u16) -> TickDecisionRecord fails { Error } {
+    if !c.config.referee_enabled || c.decision_digest(tick).is_none() { fail .InvalidSequence }
+    let idx = tick % c.config.max_history_ticks.to_u64()
+    let record = c.history[idx].clone()
+    if record.referee_state_hash.is_some() { fail .InvalidSequence }
+    record.referee_state_hash = .Some(state_hash)
+    record.referee_score_a = score_a
+    record.referee_score_b = score_b
+    c.history[idx] = record.clone()
+    c.digests[idx] = record.digest()
+    if c.archive_all { c.archive[tick] = record.clone() }
+    record
+}
+
+pub fn ConsensusCoordinator.decisions_from(c: ConsensusCoordinator, from_tick: u64,
+    max_count: u64) -> Option<Vec<TickDecisionRecord>> {
+    if from_tick < c.current_tick - c.history.len() { return .None }
+    let out: Vec<TickDecisionRecord> = []
+    let tick = from_tick
+    while tick < c.current_tick && out.len() < max_count {
+        out.push(c.history[tick % c.config.max_history_ticks.to_u64()].clone())
+        tick += 1
+    }
+    .Some(move out)
+}
+
+priv fn sample_for(row: [GameplayInputWire], seat: core.SeatId) -> Option<GameplayInputWire> {
+    for input in row {
+        if input.seat == seat { return .Some(input) }
+    }
+    .None
+}
+
+/// The preceding row is the previous *finalized* active-seat list. A sparse
+/// mask must never shift one player's held controls onto another seat.
+pub fn resolve_decision_inputs(prev_finalized: [GameplayInputWire], record: TickDecisionRecord,
+    action_map_hash: u64) -> Vec<GameplayInputWire> fails { Error } {
+    record.validate()?
+    let inputs: Vec<GameplayInputWire> = Vec.with_capacity(record.entries.len())
+    for entry in record.entries {
+        match entry {
+            .Submitted { input } | .BotInput { input } => {
+                if input.action_map_hash != action_map_hash { fail .InvalidRevision }
+                inputs.push(input)
+            }
+            .Missing { seat } => {
+                let prev = sample_for(prev_finalized, seat)
+                inputs.push(GameplayInputWire.resolve_missing_from(prev, seat, record.tick, action_map_hash))
+            }
+        }
+    }
+    inputs
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConsensusInputStatus { Missing, Proposed, Predicted, Finalized }
+
+@derive(Copy, Eq, Show)
+pub enum DecisionIngestResult {
+    Accepted { needs_recovery_from: Option<u64> }
+    DuplicateIgnored
+    StaleEpoch
+    HistoryExhausted { missing_tick: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConsensusVerification {
+    Pending
+    Settled
+    RefereeHashMismatch { tick: u64, expected: u64, actual: u64 }
+}
+
+@derive(Eq)
+pub enum ConsensusStepPlan {
+    HistoryExhausted { missing_tick: u64, confirmed_tick: u64 }
+    Stalled { waiting_tick: u64, confirmed_tick: u64 }
+    RollbackAndResim {
+        restore_tick: u64
+        resim_from_tick: u64
+        resim_to_tick: u64
+        per_tick_inputs: Vec<Vec<GameplayInputWire>>
+        earliest_disagreement_seat: u8
+    }
+    Advance { tick: u64, inputs: Vec<GameplayInputWire>, save_checkpoint_before: bool, is_confirmed: bool }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ConsensusClientStats {
+    pub ticks_simulated: u64 = 0
+    pub confirmed_tick: u64 = 0
+    pub rollback_count: u64 = 0
+    pub total_resim_ticks: u64 = 0
+    pub max_rollback_depth: u32 = 0
+    pub misprediction_count: u64 = 0
+    pub local_late_reversals: u64 = 0
+    pub remote_late_corrections: u64 = 0
+    pub duplicate_decisions_ignored: u64 = 0
+    pub stale_epoch_drops: u64 = 0
+    pub recovery_requests_sent: u64 = 0
+    pub history_exhaustions: u64 = 0
+    pub current_lead_ticks: i32
+    pub lead_adjustments: u64 = 0
+}
+
+pub struct ConsensusClient {
+    priv config: ConsensusConfig
+    priv local_seat: core.SeatId
+    priv host_epoch: u32
+    priv clock: InputClock = InputClock {}
+    priv last_sample_tick: Option<u64> = .None
+    priv current_tick: u64 = 0
+    // Keep a digest per closed tick for conflict detection even after pruning
+    // checkpoints. Full rows only live until simulated and settled.
+    priv digests: Vec<u64> = []
+    priv pending: Map<u64, TickDecisionRecord> = Map.new()
+    priv highest_received: Option<u64> = .None
+    priv proposals: Map<u64, GameplayInputWire> = Map.new()
+    priv rows: Map<u64, Vec<GameplayInputWire>> = Map.new()
+    priv prune_cursor: u64 = 0
+    priv earliest_dirty_tick: Option<u64> = .None
+    priv dirty_seat: u8 = 0
+    priv exhausted: Option<u64> = .None
+    priv referee_hashes: Map<u64, u64> = Map.new()
+    priv stats: ConsensusClientStats
+}
+
+pub fn ConsensusClient.new(config: ConsensusConfig, local_seat: core.SeatId) -> ConsensusClient fails { Error } {
+    config.validate()?
+    if local_seat.raw >= config.seat_count { fail .InvalidSeat }
+    ConsensusClient {
+        config, local_seat, host_epoch: config.host_epoch
+        stats: ConsensusClientStats { current_lead_ticks: config.lead_bounds.min_ticks }
+    }
+}
+
+pub fn ConsensusClient.current_tick(c: ConsensusClient) -> u64 { c.current_tick }
+pub fn ConsensusClient.host_epoch(c: ConsensusClient) -> u32 { c.host_epoch }
+pub fn ConsensusClient.stats(c: ConsensusClient) -> ConsensusClientStats { c.stats }
+pub fn ConsensusClient.confirmed_tick(c: ConsensusClient) -> u64 { c.stats.confirmed_tick }
+pub fn ConsensusClient.has_confirmed(c: ConsensusClient) -> bool { !c.digests.is_empty() }
+pub fn ConsensusClient.first_unconfirmed_tick(c: ConsensusClient) -> u64 { c.digests.len() }
+pub fn ConsensusClient.pending_rollback_tick(c: ConsensusClient) -> Option<u64> { c.earliest_dirty_tick }
+
+pub fn ConsensusClient.safe_prune_before_tick(c: ConsensusClient) -> u64 {
+    c.earliest_dirty_tick ?? std.num.min(c.current_tick, c.first_unconfirmed_tick())
+}
+
+pub fn ConsensusClient.input_status(c: ConsensusClient, seat: core.SeatId, tick: u64) -> ConsensusInputStatus {
+    if seat.raw >= c.config.seat_count { return .Missing }
+    if tick < c.first_unconfirmed_tick() { return .Finalized }
+    if seat == c.local_seat && c.proposals.contains(tick) { return .Proposed }
+    if tick < c.current_tick { return .Predicted }
+    .Missing
+}
+
+pub fn ConsensusClient.apply_lead_feedback(mut c: ConsensusClient, feedback: ConsensusWireMessage) fails { Error } {
+    let .LeadFeedback { room_id, host_epoch, seat, nudge_ppm, .. } = feedback else { fail .InvalidPacket }
+    if room_id != c.config.room_id || host_epoch != c.host_epoch { fail .StaleEpoch }
+    if seat != c.local_seat { fail .InvalidSeat }
+    if c.config.adaptive_lead { c.clock.nudge = ClockNudge { delta_ppm: nudge_ppm } }
+}
+
+priv fn has_edges(input: GameplayInputWire) -> bool {
+    input.swing_oneshot != 0 || input.pointer_pressed != 0 || input.pointer_released != 0
+        || input.action_tap_bits != 0 || input.action_bits != input.prev_action_bits
+}
+
+/// Sample once per simulation interval. A fast clock leaves a held interval
+/// before this sample. A slow clock resends an unchanged edge-free slot, or
+/// defers the slowdown if either sample has an edge.
+pub fn ConsensusClient.propose_local_input(mut c: ConsensusClient,
+    input: GameplayInputWire) -> (u64, GameplayInputWire) fails { Error } {
+    input.validate()?
+    if input.seat != c.local_seat { fail .InvalidSeat }
+    if input.action_map_hash != c.config.action_map_hash { fail .InvalidRevision }
+    if c.exhausted.is_some() { fail .Exhausted }
+    let now = c.current_tick
+    if now > std.u64.MAX - c.config.window() { fail .Exhausted }
+    let prior = c.stats.current_lead_ticks
+    let lead = prior
+    let clock = c.clock
+    if c.config.adaptive_lead && c.last_sample_tick != .Some(now) {
+        let delta = clock.advance().to_i32() - 1
+        let bounds = c.config.lead_bounds
+        lead = std.num.clamp(prior + delta, bounds.min_ticks, bounds.max_ticks)
+        if lead < prior {
+            let earlier = now + lead.to_u64()
+            if c.proposals.lookup(earlier) is .Some(old) {
+                if has_edges(old) || has_edges(input) { lead = prior }
+            }
+        }
+    }
+    let tick = now + lead.to_u64()
+    if tick < c.first_unconfirmed_tick() || c.pending.contains(tick) { fail .InvalidSequence }
+    let scheduled = GameplayInputWire { tick, ..input }
+    if c.proposals.lookup(tick) is .Some(first) {
+        if lead == prior && first != scheduled { fail .InvalidSequence }
+        scheduled = first
+    }
+    if lead != prior { c.stats.lead_adjustments += 1 }
+    c.stats.current_lead_ticks = lead
+    c.clock = clock
+    c.last_sample_tick = .Some(now)
+    c.proposals.insert(tick, scheduled)
+    (tick, scheduled)
+}
+
+pub fn ConsensusClient.needs_recovery_from(c: ConsensusClient) -> Option<u64> {
+    if c.exhausted.is_some() { return c.exhausted }
+    if c.highest_received is .Some(tick) && tick >= c.first_unconfirmed_tick() {
+        return .Some(c.first_unconfirmed_tick())
+    }
+    .None
+}
+
+pub fn ConsensusClient.request_decisions(mut c: ConsensusClient, epoch: ConnEpoch) -> ConsensusWireMessage {
+    c.stats.recovery_requests_sent += 1
+    .RequestDecisions {
+        room_id: c.config.room_id, host_epoch: c.host_epoch, seat: c.local_seat, peer_epoch: epoch
+        from_tick: c.exhausted ?? c.first_unconfirmed_tick(), max_count: CONSENSUS_MAX_DECISIONS_PER_BATCH.to_u16()
+    }
+}
+
+/// Call on a negative recovery response. Further speculation would no longer
+/// have a restorable prefix. A fresh checkpoint/session is required.
+pub fn ConsensusClient.history_exhausted(mut c: ConsensusClient) {
+    if c.exhausted.is_none() {
+        c.exhausted = .Some(c.first_unconfirmed_tick())
+        c.stats.history_exhaustions += 1
+    }
+}
+
+priv fn ConsensusClient.prune(mut c: ConsensusClient) {
+    let floor = c.safe_prune_before_tick()
+    while c.prune_cursor + 2 < floor {
+        let _ = c.rows.remove(c.prune_cursor)
+        c.prune_cursor += 1
+    }
+}
+
+priv fn ConsensusClient.disagreement(mut c: ConsensusClient, tick: u64, raw: u8) {
+    if c.earliest_dirty_tick.is_none() {
+        c.earliest_dirty_tick = .Some(tick)
+        c.dirty_seat = raw
+    }
+    c.stats.misprediction_count += 1
+    if raw == c.local_seat.raw { c.stats.local_late_reversals += 1 }
+    else { c.stats.remote_late_corrections += 1 }
+}
+
+priv fn ConsensusClient.finalize(mut c: ConsensusClient, record: TickDecisionRecord) fails { Error } {
+    let tick = record.tick
+    let empty: Vec<GameplayInputWire> = []
+    let inputs = if tick == 0 {
+        resolve_decision_inputs(empty, record, c.config.action_map_hash)?
+    } else {
+        let .Some(prev) = c.rows.get_view(tick - 1) else { fail .MissingBaseline }
+        resolve_decision_inputs(prev.view_of(), record, c.config.action_map_hash)?
+    }
+    if tick < c.current_tick {
+        for raw in 0..c.config.seat_count {
+            let seat = core.SeatId { raw }
+            let .Some(row) = c.rows.get_view(tick) else { fail .MissingBaseline }
+            let equal = match (sample_for(row.view_of(), seat), sample_for(inputs, seat)) {
+                (.Some(a), .Some(b)) => a.semantically_equal(b)
+                (.None, .None) => true
+                _ => false
+            }
+            if !equal { c.disagreement(tick, raw) }
+        }
+    }
+    if record.referee_state_hash is .Some(hash) { c.referee_hashes.insert(tick, hash) }
+    let _ = c.proposals.remove(tick)
+    c.rows.insert(tick, move inputs)
+    c.digests.push(record.digest())
+    c.stats.confirmed_tick = tick
+    if record.host_epoch > c.host_epoch {
+        c.host_epoch = record.host_epoch
+        // A new host can overtake previously buffered packets. Drop the old
+        // suffix before comparing digests against the successor's decisions.
+        let stale: Vec<u64> = []
+        for t in c.pending.keys_view() {
+            if c.pending.get_view(t) is .Some(buffered) && buffered.host_epoch < c.host_epoch {
+                stale.push(t)
+            }
+        }
+        for t in stale {
+            let _ = c.pending.remove(t)
+            c.stats.stale_epoch_drops += 1
+        }
+    }
+}
+
+pub fn ConsensusClient.receive_decision(mut c: ConsensusClient,
+    decision: TickDecisionRecord) -> DecisionIngestResult fails { Error } {
+    if decision.room_id != c.config.room_id || decision.host_epoch < c.host_epoch {
+        c.stats.stale_epoch_drops += 1
+        return .StaleEpoch
+    }
+    let tick = decision.tick
+    let next = c.first_unconfirmed_tick()
+    if tick < next || c.pending.contains(tick) {
+        let digest = if tick < next { c.digests[tick] } else {
+            let .Some(existing) = c.pending.get_view(tick) else { fail .InvalidSequence }
+            existing.digest()
+        }
+        if digest != decision.digest() { fail .InvalidSequence }
+        c.stats.duplicate_decisions_ignored += 1
+        return .DuplicateIgnored
+    }
+    decision.validate()?
+    if (decision.active_seat_mask >> c.config.seat_count) != 0 { fail .InvalidSeat }
+    for change in decision.membership_changes {
+        if change.tick != tick { fail .InvalidSequence }
+        if change.seat.raw >= c.config.seat_count { fail .InvalidSeat }
+    }
+    for entry in decision.entries {
+        match entry {
+            .Submitted { input } | .BotInput { input } => {
+                if input.action_map_hash != c.config.action_map_hash { fail .InvalidRevision }
+            }
+            .Missing { .. } => {}
+        }
+    }
+    let gap = tick - next
+    if gap >= c.config.max_history_ticks.to_u64() || gap > c.config.max_rollback_ticks.to_u64()
+        || tick - c.safe_prune_before_tick() >= c.config.max_history_ticks.to_u64() + c.config.max_rollback_ticks.to_u64() {
+        c.history_exhausted()
+    }
+    if c.exhausted is .Some(missing_tick) { return .HistoryExhausted { missing_tick } }
+    c.highest_received = .Some(std.num.max(tick, c.highest_received ?? 0))
+    c.pending.insert(tick, decision.clone())
+    while c.pending.remove(c.first_unconfirmed_tick()) is .Some(record) {
+        c.finalize(record)?
+    }
+    c.prune()
+    .Accepted { needs_recovery_from: c.needs_recovery_from() }
+}
+
+/// Pass the post-step hash of the named input row, including after resimulation.
+/// A pending correction invalidates all later state even if inputs are final.
+pub fn ConsensusClient.verify_referee(c: ConsensusClient, tick: u64, state_hash: u64) -> ConsensusVerification {
+    if tick >= c.safe_prune_before_tick() { return .Pending }
+    if c.referee_hashes.lookup(tick) is .Some(expected) {
+        if state_hash != expected { return .RefereeHashMismatch { tick, expected, actual: state_hash } }
+    } else if c.config.referee_enabled { return .Pending }
+    .Settled
+}
+
+priv fn ConsensusClient.step_inputs(mut c: ConsensusClient, tick: u64) -> Option<Vec<GameplayInputWire>> {
+    if tick < c.first_unconfirmed_tick() {
+        let row = c.rows.get_view(tick)?
+        return .Some(row.to_owned())
+    }
+    let inputs: Vec<GameplayInputWire> = Vec.with_capacity(c.config.seat_count.to_u64())
+    for raw in 0..c.config.seat_count {
+        let seat = core.SeatId { raw }
+        let prev: Option<GameplayInputWire> = .None
+        if tick > 0 {
+            let row = c.rows.get_view(tick - 1)?
+            prev = sample_for(row.view_of(), seat)
+            if prev.is_none() { continue }
+        }
+        if seat == c.local_seat {
+            if c.proposals.lookup(tick) is .Some(proposed) {
+                inputs.push(proposed)
+                continue
+            }
+        }
+        let sample = GameplayInputWire.resolve_missing_from(prev, seat, tick, c.config.action_map_hash)
+        if c.config.prediction_override == .ExtrapolateTargetOneTick && tick == c.first_unconfirmed_tick() && tick >= 2 {
+            if prev is .Some(last) && c.rows.get_view(tick - 2) is .Some(older) {
+                sample = GameplayInputWire.extrapolate_target_from(last, sample_for(older.view_of(), seat), seat, tick)
+            }
+        }
+        inputs.push(sample)
+    }
+    c.rows.insert(tick, inputs.clone())
+    .Some(move inputs)
+}
+
+priv fn ConsensusClient.missing_row(mut c: ConsensusClient, tick: u64) -> ConsensusStepPlan {
+    c.exhausted = .Some(tick)
+    c.stats.history_exhaustions += 1
+    .HistoryExhausted { missing_tick: tick, confirmed_tick: c.stats.confirmed_tick }
+}
+
+/// Ranges are inclusive. Restore the checkpoint BEFORE the disputed input,
+/// then regenerate checkpoints, events and hashes through the old present.
+pub fn ConsensusClient.plan_step(mut c: ConsensusClient) -> ConsensusStepPlan {
+    let confirmed_tick = c.stats.confirmed_tick
+    if c.exhausted is .Some(missing_tick) { return .HistoryExhausted { missing_tick, confirmed_tick } }
+    if c.earliest_dirty_tick is .Some(restore_tick) {
+        let depth = c.current_tick - restore_tick
+        let rows: Vec<Vec<GameplayInputWire>> = Vec.with_capacity(depth)
+        for tick in restore_tick..c.current_tick {
+            let .Some(inputs) = c.step_inputs(tick) else { return c.missing_row(tick) }
+            rows.push(move inputs)
+        }
+        c.stats.rollback_count += 1
+        c.stats.total_resim_ticks += depth
+        c.stats.max_rollback_depth = std.num.max(c.stats.max_rollback_depth, depth.to_u32())
+        c.earliest_dirty_tick = .None
+        c.prune()
+        return .RollbackAndResim {
+            restore_tick, resim_from_tick: restore_tick, resim_to_tick: c.current_tick - 1
+            per_tick_inputs: rows, earliest_disagreement_seat: c.dirty_seat
+        }
+    }
+    let tick = c.current_tick
+    let next = c.first_unconfirmed_tick()
+    if tick >= next && tick - next >= c.config.max_prediction_ticks.to_u64() {
+        return .Stalled { waiting_tick: tick, confirmed_tick }
+    }
+    let .Some(inputs) = c.step_inputs(tick) else { return c.missing_row(tick) }
+    c.current_tick += 1
+    c.stats.ticks_simulated += 1
+    c.prune()
+    .Advance { tick, inputs, save_checkpoint_before: true, is_confirmed: tick < next }
+}
+
+/// One reconciler per match. Event IDs use the resulting world tick, one
+/// greater than the input row. Point IDs survive eviction from the short
+/// speculative ledger so a late replay cannot announce an old score twice.
+pub struct ConsensusCueReconciler {
+    priv session_id: u32
+    priv ledger: core.OccurrenceLedger
+    priv points: Set<core.OccurrenceKey> = Set.new()
+    priv repeated_points: u64 = 0
+}
+
+pub fn ConsensusCueReconciler.new(session_id: u32) -> ConsensusCueReconciler {
+    ConsensusCueReconciler { session_id, ledger: core.OccurrenceLedger.new() }
+}
+
+priv fn ConsensusCueReconciler.key(c: ConsensusCueReconciler, id: core.EventOccurrenceId) -> core.OccurrenceKey {
+    core.OccurrenceKey { session_id: c.session_id, producer: .Gameplay, id }
+}
+
+pub fn ConsensusCueReconciler.stats(c: ConsensusCueReconciler) -> core.ReconcileStats {
+    let stats = c.ledger.stats()
+    stats.suppressed_duplicates += c.repeated_points
+    stats
+}
+
+pub fn ConsensusCueReconciler.confirmed_points(c: ConsensusCueReconciler) -> u64 { c.points.len() }
+
+pub fn ConsensusCueReconciler.record_predicted(mut c: ConsensusCueReconciler, id: core.EventOccurrenceId,
+    handle_seq: u64, payload_digest: u64 = 0) -> bool {
+    let key = c.key(id)
+    c.ledger.record_predicted(key, handle_seq, payload_digest)
+}
+
+/// Reconcile surviving speculative contacts after replay. A matching contact
+/// upgrades silently. A changed payload can replace the old handle.
+pub fn ConsensusCueReconciler.confirm_contact(mut c: ConsensusCueReconciler, id: core.EventOccurrenceId,
+    payload_digest: u64 = 0) -> core.ConfirmOutcome {
+    let key = c.key(id)
+    c.ledger.record_confirmed(key, payload_digest)
+}
+
+/// Supply surviving IDs when known, or an empty slice to cancel the suffix.
+pub fn ConsensusCueReconciler.cancel_predicted_from_tick(mut c: ConsensusCueReconciler,
+    from_event_tick: u64, survivors: [core.EventOccurrenceId], mut handles: Vec<u64>) -> u64 {
+    let keys: Vec<core.OccurrenceKey> = Vec.with_capacity(survivors.len())
+    for id in survivors { keys.push(c.key(id)) }
+    handles.reserve(c.ledger.len())
+    c.ledger.cancel_predicted_from_tick(c.session_id, from_event_tick, keys, mut handles)
+}
+
+/// Revisit a deferred event from the settled event tape. Never stash a
+/// speculative winner in the cue ledger.
+pub fn ConsensusCueReconciler.confirm_point(mut c: ConsensusCueReconciler, client: ConsensusClient,
+    id: core.EventOccurrenceId, state_hash: u64) -> bool {
+    if id.tick == 0 || client.verify_referee(id.tick - 1, state_hash) != .Settled { return false }
+    let key = c.key(id)
+    if !c.points.insert(key) {
+        c.repeated_points += 1
+        return false
+    }
+    let _ = c.ledger.record_confirmed(key)
+    true
+}
