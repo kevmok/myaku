@@ -3,11 +3,14 @@ namespace lab_app
 priv const CONSENSUS_HELP: str = """
     myaku net consensus-server [--referee] [--player-host] [--seat-token N=HEX32 ...] [--record-out PATH]
     myaku net consensus-join ADDR:PORT --seat N --token HEX32
-    Both accept [--bind ADDR:PORT] [--port-file PATH] [--seats 2|4] [--ticks N] [--seed N].
+    Both accept [--bind ADDR:PORT] [--port-file PATH] [--seats 2|4] [--ticks N] [--seed N] [--lead N].
     Use matching --profile casual|consensus|verified|competitive (default verified).
-    Supply one token per remote seat or read generated tokens from stderr. Only casual and consensus
-    allow a shared --token HEX32. The host plays seat 0 with --player-host. Allow an ephemeral UDP
-    gameplay port alongside the advertised control port.
+    Use matching --lead 1..16 (default 6): how many ticks ahead of its simulation a seat sends input.
+    At 60 Hz, 6 ticks is a 100 ms margin. Nobody can send input for the first --lead ticks.
+    Supply one token per remote seat or read generated tokens from stderr. Only casual allows a
+    shared --token HEX32. Consensus, verified and competitive rooms require distinct seat tokens.
+    The host plays seat 0 with --player-host. Allow an ephemeral UDP gameplay port alongside the
+    advertised control port.
     myaku net verify-record PATH [--profile PROFILE] [--inspect-only | --ledger PATH]
         [--trusted-operator ID | --trusted-referee ID]
     Verification uses the recorded profile. Only attest to independently authenticated imports.
@@ -27,6 +30,7 @@ priv struct ConsensusOptions {
     seat: u8 = 0
     ticks: u64 = pingpong3d_mp.SINGLES_TICKS
     seed: u64 = pingpong3d_mp.PROOF_SEED
+    lead: u64 = 6
     referee: bool = false
     player_host: bool = false
     seat_tokens: [Option<platform.JoinToken>; 4] = [.None; 4]
@@ -77,6 +81,7 @@ priv fn parse_consensus_options(args: [str]) -> ConsensusOptions fails { UsageEr
                     "--seat" if join => o.seat = parse_count(flag, v, 0, 3)?.to_u8()
                     "--ticks" if server || join => o.ticks = parse_count(flag, v, 1, MATCH_MAX_TICKS)?
                     "--seed" if server || join => o.seed = parse_count(flag, v, 0, std.u64.MAX)?
+                    "--lead" if server || join => o.lead = parse_count(flag, v, 1, 16)?
                     "--token" if server || join => o.token = .Some(parse_join_token(v)?)
                     "--seat-token" if server => {
                         let parts = v.split("=")
@@ -115,7 +120,7 @@ priv fn parse_consensus_options(args: [str]) -> ConsensusOptions fails { UsageEr
     if !o.trusted_operator.is_empty() && !o.trusted_referee.is_empty() {
         fail UsageError { detail: "specify only one trusted source" }
     }
-    if server && o.token.is_some() && (official_room(o) || seen.contains("--seat-token")) {
+    if server && o.token.is_some() && (requires_distinct_tokens(o) || seen.contains("--seat-token")) {
         fail UsageError { detail: "use distinct --seat-token N=HEX32 credentials instead of --token" }
     }
     if seen.contains("--seat-token") {
@@ -138,9 +143,8 @@ priv fn parse_consensus_options(args: [str]) -> ConsensusOptions fails { UsageEr
     o
 }
 
-priv fn official_room(o: ConsensusOptions) -> bool {
-    o.profile == .Verified || o.profile == .Competitive
-}
+// Peer hashes are only evidence if no player can speak for another seat.
+priv fn requires_distinct_tokens(o: ConsensusOptions) -> bool { o.profile != .Casual }
 
 priv fn consensus_write(path: str, text: str) needs { std.sys.Fs } fails { LabError } {
     std.sys.Fs.write_atomic(path, text) catch { _ => fail LabError { detail: "cannot write $path" } }
@@ -152,15 +156,16 @@ priv fn consensus_port(o: ConsensusOptions, addr: std.sys.SocketAddr) needs { st
 }
 
 priv fn consensus_config(o: ConsensusOptions) -> myaku_net.ConsensusConfig {
+    let lead = o.lead.to_i32()
     myaku_net.ConsensusConfig {
         seat_count: o.seats, tick_rate_hz: pingpong3d_mp.TICK_RATE, action_map_hash: pingpong3d_mp.E2E_MAP_HASH
-        adaptive_lead: false, lead_bounds: myaku_net.LeadBounds { min_ticks: 1, max_ticks: 1 }
+        adaptive_lead: false, lead_bounds: myaku_net.LeadBounds { min_ticks: lead, max_ticks: lead }
         referee_enabled: o.referee
     }
 }
 
 priv fn consensus_policy(o: ConsensusOptions) -> u64 {
-    core.fnv1a_str(core.FNV1A_OFFSET_BASIS, "net12/${o.seats}/${o.seed}/${o.ticks}/${o.profile}")
+    core.fnv1a_str(core.FNV1A_OFFSET_BASIS, "net12/${o.seats}/${o.seed}/${o.ticks}/${o.profile}/${o.lead}")
 }
 
 // Existence is the lock. Never unlink another writer's lock on timeout.
@@ -280,8 +285,9 @@ priv fn net_consensus_command(args: [str]) -> u8
     }
 }
 
-// A remote seat predicts one row, then samples one row ahead of that.
-// A player host submits its local sample directly for the tick being closed.
+// A remote seat runs its own 60 Hz clock, predicts rows that are not final yet
+// and samples --lead rows ahead of its simulation. A player host submits its
+// local sample directly for the tick being closed.
 // Every waiting loop uses a monotonic progress deadline. Network retries use
 // elapsed milliseconds, independent of the simulation clock.
 priv const ROOM_IDLE_NS: u64 = 20_000_000_000
@@ -397,12 +403,33 @@ priv fn send_claim(mut client: platform.UdpConsensusClient, mut net: platform.Ud
     }
 }
 
+// What the seats said about the result. Both counts are in seats, because an
+// unacknowledged client repeats its claim many times a second.
+priv struct RoomVerdict {
+    claim: RoomClaim
+    disagreements: u64 = 0
+    malformed: u64 = 0
+}
+
+priv fn read_claim(mut chunks: myaku_net.ChunkReassembly, frame: [u8], ticks: u64) -> Option<RoomClaim> fails { myaku_net.Error } {
+    if myaku_net.ChunkHeader.parse(frame)?.msg_id != ticks { fail .InvalidSequence }
+    let .Some(bytes) = chunks.push(frame)? else { return .None }
+    let text = std.bytes.to_str(bytes) catch { _ => fail .DecodeError }
+    let claim = std.json.decode<RoomClaim>(text) catch { _ => fail .DecodeError }
+    .Some(claim)
+}
+
+// A claim is evidence, never a command. A client that lies or sends garbage is
+// counted, and everyone else's match is still acknowledged and recorded.
+// `initial` is the opening state the room settings imply. `ruling` is the
+// result of this process's own simulation, which no client can replace.
 priv fn collect_claims(o: ConsensusOptions, mut coord: platform.UdpConsensusCoordinator, mut net: platform.UdpNet,
-    queue: std.sync.Shared<std.sync.Mutex<std.sys.Poller>>, move agreed: Option<RoomClaim>)
-    -> RoomClaim needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { myaku_net.Error, LabError } {
+    queue: std.sync.Shared<std.sync.Mutex<std.sys.Poller>>, initial: str, move ruling: Option<RoomClaim>)
+    -> RoomVerdict needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { myaku_net.Error, LabError, project.Error } {
     let chunks: Vec<myaku_net.ChunkReassembly> = []
-    for _ in 0..o.seats { chunks.push(myaku_net.ChunkReassembly.new(myaku_net.ConnEpoch { raw: 1 })) }
-    let received = [false; 4]
+    for _ in 0..4 { chunks.push(myaku_net.ChunkReassembly.new(myaku_net.ConnEpoch { raw: 1 })) }
+    let claims = Vec.filled<Option<RoomClaim>>(4, .None)
+    let malformed = [false; 4]
     let complete = [false; 4]
     let done = [false; 4]
     let remaining = o.seats - first_remote(o)
@@ -422,29 +449,26 @@ priv fn collect_claims(o: ConsensusOptions, mut coord: platform.UdpConsensusCoor
                 remaining -= 1
                 continue
             }
-            if received[i] || d.payload == std.bytes.of_str("port") { continue }
+            if claims[i].is_some() || d.payload == std.bytes.of_str("port") { continue }
             if !coord.seat_admitted(core.SeatId { raw: i.to_u8() }) { continue }
-            let header = myaku_net.ChunkHeader.parse(d.payload)?
-            if header.msg_id != o.ticks { continue }
-            let .Some(bytes) = chunks[i].push(d.payload)? else { continue }
-            let text = std.bytes.to_str(bytes) catch { _ => fail .DecodeError }
-            let claim = std.json.decode<RoomClaim>(text) catch { _ => fail .DecodeError }
-            if agreed is .Some(first) && first != claim { fail LabError { detail: "clients disagree on the match result" } }
-            agreed = .Some(claim)
-            received[i] = true
-            retry = 0
+            let claim = try read_claim(mut chunks[i], d.payload, o.ticks)
+            if claim is .Ok(.None) { continue }
+            if claim is .Ok(.Some(c)) && c.initial_state_json == initial {
+                claims[i] = .Some(c)
+                retry = 0
+            } else {
+                // Start over, so a later well-formed claim still counts as evidence.
+                malformed[i] = true
+                chunks[i] = myaku_net.ChunkReassembly.new(myaku_net.ConnEpoch { raw: 1 })
+            }
         }
         if remaining == 0 { break }
         if now >= retry {
             for raw in first_remote(o)..o.seats {
                 let i = raw.to_u64()
-                if !received[i] || done[i] { continue }
+                if claims[i].is_none() || done[i] { continue }
                 let gaps = coord.missing_hash_ticks(core.SeatId { raw }, o.ticks - 1)
                 if gaps.is_empty() {
-                    if !complete[i] {
-                        let .Some(claim) = agreed else { fail .InvalidSequence }
-                        check_final_hashes(coord, o.ticks - 1, claim.final_hash)?
-                    }
                     complete[i] = true
                     match_send(mut net, claim_peer(raw), std.bytes.of_str("recorded"))?
                 } else {
@@ -458,16 +482,34 @@ priv fn collect_claims(o: ConsensusOptions, mut coord: platform.UdpConsensusCoor
     }
     // Preserve actual missing evidence for a disconnected seat. Never invent
     // its final hash or block a surviving player on that seat's goodbye.
-    let .Some(claim) = agreed else { fail LabError { detail: "no surviving client supplied a result" } }
-    check_final_hashes(coord, o.ticks - 1, claim.final_hash)?
-    claim
+    let claim = room_result(o, coord, initial, claims, malformed, move ruling)?
+    let verdict = RoomVerdict { claim: claim.clone() }
+    let differs = malformed
+    for obs in coord.peer_hashes() {
+        if obs.tick == o.ticks - 1 && obs.state_hash != claim.final_hash { differs[obs.seat.to_u64()] = true }
+    }
+    for i in 0..4 {
+        if claims[i] is .Some(c) && c != claim { differs[i] = true }
+        if differs[i] { verdict.disagreements += 1 }
+        if malformed[i] { verdict.malformed += 1 }
+    }
+    verdict
 }
 
-priv fn check_final_hashes(coord: platform.UdpConsensusCoordinator, last: u64, hash: u64) fails { LabError } {
-    for obs in coord.peer_hashes() {
-        if obs.tick == last && obs.state_hash != hash {
-            fail LabError { detail: "client hash differs from the match result" }
-        }
+// A neutral room has no ruling of its own, so it takes the lowest seat's claim,
+// whichever arrived first. If players answered only with garbage, it replays
+// the finalized inputs instead of losing the match.
+priv fn room_result(o: ConsensusOptions, coord: platform.UdpConsensusCoordinator, initial: str, claims: [Option<RoomClaim>],
+    malformed: [bool], move ruling: Option<RoomClaim>) -> RoomClaim fails { LabError, project.Error } {
+    if ruling is .Some(own) { return own }
+    for claim in claims { if claim is .Some(c) { return c.clone() } }
+    let answered = false
+    for bad in malformed { if bad { answered = true } }
+    if !answered { fail LabError { detail: "no surviving client supplied a result" } }
+    let replay = pingpong3d_mp.replay_decisions_offline(o.seed, o.seats, [0, 1, 0, 1], coord.archive())?
+    RoomClaim {
+        initial_state_json: initial.clone(), final_hash: replay.final_state_hash
+        score_a: replay.score_team_a.to_u16(), score_b: replay.score_team_b.to_u16()
     }
 }
 
@@ -482,6 +524,11 @@ priv struct ConsensusServerReport {
     score_team_a: Option<u16>
     score_team_b: Option<u16>
     record_digest: u64
+    // Seat ticks that closed without that seat's input.
+    missing_seat_inputs: u64 = 0
+    // Seats whose claim or final hash differs from the recorded result.
+    claim_disagreements: u64 = 0
+    malformed_claims: u64 = 0
 }
 
 priv fn room_record(o: ConsensusOptions, id: str, rows: [myaku_net.TickDecisionRecord],
@@ -559,31 +606,32 @@ priv fn run_coordinator(o: ConsensusOptions, tokens: [platform.JoinToken], id: s
         control.register_authenticated_peer(claim_peer(raw), addr, token)?
         coord.register_seat_peer(core.SeatId { raw }, myaku_net.PeerId { raw: raw.to_u32() + 1 }, addr, token)?
     }
-    if official_room(o) && !coord.has_distinct_seat_tokens() {
-        fail LabError { detail: "verified and competitive rooms require distinct seat tokens" }
+    if requires_distinct_tokens(o) && !coord.has_distinct_seat_tokens() {
+        fail LabError { detail: "consensus, verified and competitive rooms require distinct seat tokens" }
     }
     consensus_port(o, control.local_addr())?
-    let local: Option<pingpong3d_mp.PingPongMp> = .None
-    let initial = ""
-    if o.referee || o.player_host {
-        let game = pingpong3d_mp.PingPongMp.new(o.seed, o.seats)?
-        initial = std.json.encode(game.state)
-        local = .Some(game)
-    }
+    let opening = pingpong3d_mp.PingPongMp.new(o.seed, o.seats)?
+    let initial = std.json.encode(opening.state)
+    let local: Option<pingpong3d_mp.PingPongMp> = if o.referee || o.player_host { .Some(opening) } else { .None }
     let previous: Vec<myaku_net.GameplayInputWire> = []
     let points: Vec<(u64, u64)> = []
     let local_hashes: Vec<myaku_net.PeerHashObservation> = []
     let bytes: u64 = 0
+    let missing: u64 = 0
     await_room(o, mut coord, mut control, queue)?
     let interval = 1_000_000_000 / config.tick_rate_hz.to_u64()
-    let deadline = std.sys.Clock.now()
+    // The last player to join hears about it one link delay from now. Give its
+    // opening inputs a head start before the first deadline.
+    let deadline = std.sys.Clock.now() + o.lead * interval
     for tick in 0..o.ticks {
         deadline += interval
-        while std.sys.Clock.now() < deadline {
-            room_wait_until(queue, deadline)?
-            if std.sys.Clock.now() >= deadline { break }
+        // Poll before checking the clock. Inputs that arrived while this
+        // process was descheduled still count.
+        loop {
             let _ = coord.poll_and_process(room_ms())?
             serve_discovery(mut control, coord.port())?
+            if std.sys.Clock.now() >= deadline { break }
+            room_wait_until(queue, deadline)?
         }
         if o.player_host {
             let sample = room_sample(o.seats, 0, tick)?
@@ -592,6 +640,7 @@ priv fn run_coordinator(o: ConsensusOptions, tokens: [platform.JoinToken], id: s
             if outcome != .Accepted { fail .InvalidSequence }
         }
         let row = coord.close_tick_only()?
+        for entry in row.entries { if entry is .Missing { .. } { missing += 1 } }
         if local is .Some(_) {
             let .Some(game) = local.take() else { fail .InvalidSequence }
             previous = myaku_net.resolve_decision_inputs(previous, row, pingpong3d_mp.E2E_MAP_HASH)?
@@ -615,11 +664,12 @@ priv fn run_coordinator(o: ConsensusOptions, tokens: [platform.JoinToken], id: s
     }
     let ruling: Option<RoomClaim> = if local is .Some(game) {
         .Some(RoomClaim {
-            initial_state_json: initial, final_hash: game.state_hash()
+            initial_state_json: initial.clone(), final_hash: game.state_hash()
             score_a: game.state.score_team_a.to_u16(), score_b: game.state.score_team_b.to_u16()
         })
     } else { .None }
-    let claim = collect_claims(o, mut coord, mut control, queue, move ruling)?
+    let verdict = collect_claims(o, mut coord, mut control, queue, initial, move ruling)?
+    let claim = verdict.claim.clone()
     let observations = coord.peer_hashes()
     for obs in local_hashes { observations.push(obs) }
     let record = room_record(o, id, coord.archive(), move observations, claim, move points)
@@ -631,10 +681,11 @@ priv fn run_coordinator(o: ConsensusOptions, tokens: [platform.JoinToken], id: s
         referee_state_hash: if o.referee { .Some(claim.final_hash) } else { .None }
         score_team_a: if local.is_some() { .Some(claim.score_a) } else { .None }
         score_team_b: if local.is_some() { .Some(claim.score_b) } else { .None }
-        record_digest: record.record_digest()
+        record_digest: record.record_digest(), missing_seat_inputs: missing
+        claim_disagreements: verdict.disagreements, malformed_claims: verdict.malformed
     }
     if o.json { return ("${std.json.encode(report)}\n", true) }
-    ("[Observed] ${report.authority_model} closed ${report.ticks_closed} ticks, decision bytes=$bytes record=${report.record_digest}\n", true)
+    ("[Observed] ${report.authority_model} closed ${report.ticks_closed} ticks, decision bytes=$bytes missing inputs=$missing claim disagreements=${report.claim_disagreements} record=${report.record_digest}\n", true)
 }
 
 priv fn consensus_server(o: ConsensusOptions) -> (str, bool)
@@ -677,27 +728,25 @@ priv struct ConsensusJoinReport {
     confirmed_point_cues: u64 = 0
     duplicate_point_cues: u64 = 0
     rollbacks: u64 = 0
+    // Ticks of this match the seat sampled, and how the room closed its ticks.
+    submitted_inputs: u64 = 0
+    accepted_inputs: u64 = 0
+    missing_inputs: u64 = 0
     referee_verified: bool = false
     detail: str = ""
 }
 
-priv fn await_decision(mut client: platform.UdpConsensusClient, mut net: platform.UdpNet, o: ConsensusOptions, tick: u64,
-    queue: std.sync.Shared<std.sync.Mutex<std.sys.Poller>>)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { LabError, project.Error, myaku_net.Error } {
-    let target = client.inner.current_tick() + client.inner.stats().current_lead_ticks.to_u64()
-    let wire = room_sample(o.seats, o.seat, target)?
-    let retry: u64 = 0
-    let deadline = std.sys.Clock.now() + ROOM_IDLE_NS
-    while client.inner.first_unconfirmed_tick() == tick {
-        let now = room_ms()
-        if now >= retry {
-            let _ = client.propose_and_send(wire)?
-            retry = now + ROOM_RETRY_MS
-        }
-        poll_play(mut client, mut net, now)?
-        room_wait(deadline, "a finalized decision")?
-        if client.inner.first_unconfirmed_tick() == tick { room_wait_until(queue, retry * 1_000_000)? }
-    }
+// Sample the tick --lead ahead of the simulation, or repeat that sample. Each
+// packet carries the previous few samples too. Samples past the last tick never
+// close, but they give the final real ones the same redundancy.
+priv fn send_room_input(mut client: platform.UdpConsensusClient, o: ConsensusOptions, mut sampled: Option<u64>,
+    mut report: ConsensusJoinReport) needs { std.sys.Net } fails { myaku_net.Error, project.Error } {
+    let target = client.inner.current_tick() + o.lead
+    // A seat that joined late may still be replaying closed ticks.
+    if target < client.inner.first_unconfirmed_tick() { return }
+    let _ = client.propose_and_send(room_sample(o.seats, o.seat, target)?)?
+    if target < o.ticks && sampled != .Some(target) { report.submitted_inputs += 1 }
+    sampled = .Some(target)
 }
 
 // Hash agreement alone does not authorize a point. Check both scores before
@@ -721,18 +770,19 @@ priv fn commit_room_points(client: myaku_net.ConsensusClient, decision: myaku_ne
     duplicates
 }
 
-priv fn play_consensus_seat(o: ConsensusOptions, mut report: ConsensusJoinReport, queue: std.sync.Shared<std.sync.Mutex<std.sys.Poller>>)
+// Open both sockets and wait for the room to accept this seat.
+priv fn enter_room(o: ConsensusOptions, queue: std.sync.Shared<std.sync.Mutex<std.sys.Poller>>)
+    -> (platform.UdpNet, platform.UdpConsensusClient)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
-    fails { LabError, myaku_net.Error, project.Error } {
+    fails { LabError, myaku_net.Error } {
     let .Some(token) = o.token else { fail LabError { detail: "missing token" } }
     let peer = myaku_net.PeerId { raw: o.seat.to_u32() + 1 }
-    let config = consensus_config(o)
     let net = platform.UdpNet.bind(claim_peer(o.seat), o.bind.with_port(0))?
-    defer net.close()
+    errdefer net.close()
     net.register_authenticated_peer(CLAIM_HOST, o.remote, token)?
     let remote = discover_room(mut net, o, queue)?
-    let client = platform.UdpConsensusClient.connect(o.bind, remote, peer, core.SeatId { raw: o.seat }, config, token)?
-    defer client.close()
+    let client = platform.UdpConsensusClient.connect(o.bind, remote, peer, core.SeatId { raw: o.seat }, consensus_config(o), token)?
+    errdefer client.close()
     consensus_port(o, client.local_addr())?
     client.send_join_request(pingpong3d_mp.build_contract(), consensus_policy(o))?
     let deadline = std.sys.Clock.now() + ROOM_IDLE_NS
@@ -742,42 +792,128 @@ priv fn play_consensus_seat(o: ConsensusOptions, mut report: ConsensusJoinReport
         room_wait(deadline, "authenticated join")?
         if !client.joined { room_wait_until(queue, std.sys.Clock.now() + ROOM_RETRY_MS * 1_000_000)? }
     }
-    let game = pingpong3d_mp.PingPongMp.new(o.seed, o.seats)?
-    let initial = std.json.encode(game.state)
-    let checkpoints = myaku_net.CheckpointRing.new<pingpong3d_mp.MpMatchState>(config.max_rollback_ticks)?
-    let cues = myaku_net.ConsensusCueReconciler.new(peer.raw)
-    let hashes: Vec<u64> = Vec.with_capacity(o.ticks)
+    (move net, move client)
+}
+
+// What one simulated tick produced. A rollback overwrites it. Nothing is
+// counted, reported or hashed into the result until the tick is final.
+priv struct RoomTick {
+    hash: u64
+    score_a: u16
+    score_b: u16
+    events: project.TypedEvents
+}
+
+priv struct RoomSim {
+    game: pingpong3d_mp.PingPongMp
+    checkpoints: myaku_net.CheckpointRing<pingpong3d_mp.MpMatchState>
+    unsettled: Map<u64, RoomTick> = Map.new()
+}
+
+priv fn RoomSim.step(mut sim: RoomSim, tick: u64, inputs: [myaku_net.GameplayInputWire], keep_from: u64)
+    fails { myaku_net.Error, project.Error } {
+    sim.checkpoints.save(tick, sim.game.state.clone(), sim.game.state_hash(), keep_from)?
     let events = project.TypedEvents.new()
-    let map = pingpong3d_mp.e2e_map_id()
-    let stamped: u64 = 0
-    for tick in 0..o.ticks {
-        checkpoints.save(tick, game.state.clone(), game.state_hash(), client.inner.safe_prune_before_tick())?
-        let .Advance { inputs, .. } = client.inner.plan_step() else { fail LabError { detail: "cannot predict tick $tick" } }
-        pingpong3d_mp.step_with_wire_inputs(mut game, inputs, .Some(map), mut events)?
-        await_decision(mut client, mut net, o, tick, queue)?
-        // Only one speculative row is ever outstanding. Discard its event
-        // buffer on correction and commit only the settled version below.
-        if client.inner.pending_rollback_tick().is_some() {
-            let .RollbackAndResim { restore_tick, per_tick_inputs, .. } = client.inner.plan_step()
-                else { fail LabError { detail: "cannot correct tick $tick" } }
-            game.state = checkpoints.restore_cloned(restore_tick)?
-            for row in per_tick_inputs { pingpong3d_mp.step_with_wire_inputs(mut game, row, .Some(map), mut events)? }
+    pingpong3d_mp.step_with_wire_inputs(mut sim.game, inputs, .Some(pingpong3d_mp.e2e_map_id()), mut events)?
+    sim.unsettled.insert(tick, RoomTick {
+        hash: sim.game.state_hash(), score_a: sim.game.state.score_team_a.to_u16()
+        score_b: sim.game.state.score_team_b.to_u16(), events
+    })
+}
+
+// Apply whatever the client plans next: a correction first, otherwise one tick.
+priv fn RoomSim.advance(mut sim: RoomSim, mut client: platform.UdpConsensusClient)
+    fails { LabError, myaku_net.Error, project.Error } {
+    match client.inner.plan_step() {
+        .RollbackAndResim { restore_tick, per_tick_inputs, .. } => {
+            sim.game.state = sim.checkpoints.restore_cloned(restore_tick)?
+            let keep_from = client.inner.safe_prune_before_tick()
+            for i in 0..per_tick_inputs.len() { sim.step(restore_tick + i, per_tick_inputs[i], keep_from)? }
         }
-        let h = game.state_hash()
-        let decision = client.archive()[tick]
-        if decision.referee_state_hash.is_some() { stamped += 1 }
-        if (stamped != 0 && stamped != tick + 1) || (o.profile == .Competitive && stamped == 0) {
-            fail LabError { detail: "inconsistent referee evidence at tick $tick" }
-        }
-        report.duplicate_point_cues += commit_room_points(client.inner, decision, h,
-            game.state.score_team_a.to_u16(), game.state.score_team_b.to_u16(), events, mut cues)?
-        hashes.push(h)
-        client.report_state_hash(tick, h)?
-        report.ticks_confirmed += 1
+        .Advance { tick, inputs, .. } => sim.step(tick, inputs, client.inner.safe_prune_before_tick())?
+        _ => fail LabError { detail: "cannot simulate tick ${client.inner.current_tick()}" }
     }
-    report.final_state_hash = game.state_hash()
-    report.score_team_a = game.state.score_team_a
-    report.score_team_b = game.state.score_team_b
+}
+
+// Play every tick and return the result with one settled hash per tick.
+priv fn play_room(mut client: platform.UdpConsensusClient, mut net: platform.UdpNet, o: ConsensusOptions,
+    queue: std.sync.Shared<std.sync.Mutex<std.sys.Poller>>, mut report: ConsensusJoinReport) -> (RoomClaim, Vec<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { LabError, myaku_net.Error, project.Error } {
+    let config = consensus_config(o)
+    let interval = 1_000_000_000 / config.tick_rate_hz.to_u64()
+    let sim = RoomSim {
+        game: pingpong3d_mp.PingPongMp.new(o.seed, o.seats)?
+        checkpoints: myaku_net.CheckpointRing.new<pingpong3d_mp.MpMatchState>(config.max_rollback_ticks)?
+    }
+    let initial = std.json.encode(sim.game.state)
+    let cues = myaku_net.ConsensusCueReconciler.new(o.seat.to_u32() + 1)
+    let hashes: Vec<u64> = Vec.with_capacity(o.ticks)
+    let sampled: Option<u64> = .None
+    let stamped: u64 = 0
+    let heard: u64 = 0
+    let retry: u64 = 0
+    let start = std.sys.Clock.now()
+    let deadline = start + ROOM_IDLE_NS
+    while hashes.len() < o.ticks {
+        poll_play(mut client, mut net, room_ms())?
+        let now = std.sys.Clock.now()
+        let confirmed = client.inner.first_unconfirmed_tick()
+        if confirmed > heard {
+            // The room closed tick 0 a head start after the last player joined,
+            // which an earlier player cannot see. Align with the first decision
+            // heard, then with any that arrived over the link faster.
+            let aligned = now - std.num.min(now, (confirmed + o.lead) * interval)
+            start = if heard == 0 { aligned } else { std.num.min(start, aligned) }
+            heard = confirmed
+            deadline = now + ROOM_IDLE_NS
+        }
+        if client.inner.pending_rollback_tick().is_some() { sim.advance(mut client)? }
+        // Sample before every step, so each tick gets one. Stop at the
+        // prediction limit. Closed ticks need no clock.
+        let due = std.num.min(o.ticks, std.num.max(confirmed, (now - start) / interval))
+        let limit = std.num.min(due, confirmed + config.max_prediction_ticks.to_u64())
+        if sampled.is_none() { send_room_input(mut client, o, mut sampled, mut report)? }
+        while client.inner.current_tick() < limit {
+            sim.advance(mut client)?
+            send_room_input(mut client, o, mut sampled, mut report)?
+            retry = now / 1_000_000 + ROOM_RETRY_MS
+        }
+        while hashes.len() < client.inner.safe_prune_before_tick() {
+            let tick = hashes.len()
+            let .Some(settled) = sim.unsettled.remove(tick) else { fail LabError { detail: "tick $tick was never simulated" } }
+            let decision = client.archive()[tick]
+            if decision.referee_state_hash.is_some() { stamped += 1 }
+            if (stamped != 0 && stamped != tick + 1) || (o.profile == .Competitive && stamped == 0) {
+                fail LabError { detail: "inconsistent referee evidence at tick $tick" }
+            }
+            report.duplicate_point_cues += commit_room_points(client.inner, decision, settled.hash,
+                settled.score_a, settled.score_b, settled.events, mut cues)?
+            hashes.push(settled.hash)
+            client.report_state_hash(tick, settled.hash)?
+            report.ticks_confirmed += 1
+        }
+        if hashes.len() == o.ticks { break }
+        room_wait(deadline, "a finalized decision")?
+        if now / 1_000_000 >= retry {
+            send_room_input(mut client, o, mut sampled, mut report)?
+            retry = now / 1_000_000 + ROOM_RETRY_MS
+        }
+        let wake = retry * 1_000_000
+        if client.inner.current_tick() == due { wake = std.num.min(wake, start + (due + 1) * interval) }
+        room_wait_until(queue, wake)?
+    }
+    for decision in client.archive() {
+        for entry in decision.entries {
+            match entry {
+                .Submitted { input } => if input.seat.raw == o.seat { report.accepted_inputs += 1 }
+                .Missing { seat } => if seat.raw == o.seat { report.missing_inputs += 1 }
+                .BotInput { .. } => {}
+            }
+        }
+    }
+    report.final_state_hash = hashes[o.ticks - 1]
+    report.score_team_a = sim.game.state.score_team_a
+    report.score_team_b = sim.game.state.score_team_b
     report.confirmed_point_cues = cues.confirmed_points()
     report.rollbacks = client.inner.stats().rollback_count
     report.referee_verified = stamped == o.ticks
@@ -789,10 +925,20 @@ priv fn play_consensus_seat(o: ConsensusOptions, mut report: ConsensusJoinReport
     if report.duplicate_point_cues != 0 || report.confirmed_point_cues != offline.point_winners.len() {
         fail LabError { detail: "point cue count differs from replay" }
     }
-    send_claim(mut client, mut net, o, queue, RoomClaim {
-        initial_state_json: initial, final_hash: game.state_hash()
-        score_a: game.state.score_team_a.to_u16(), score_b: game.state.score_team_b.to_u16()
-    }, hashes)?
+    (RoomClaim {
+        initial_state_json: initial, final_hash: report.final_state_hash
+        score_a: report.score_team_a.to_u16(), score_b: report.score_team_b.to_u16()
+    }, hashes)
+}
+
+priv fn play_consensus_seat(o: ConsensusOptions, mut report: ConsensusJoinReport, queue: std.sync.Shared<std.sync.Mutex<std.sys.Poller>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { LabError, myaku_net.Error, project.Error } {
+    let (net, client) = enter_room(o, queue)?
+    defer net.close()
+    defer client.close()
+    let (claim, hashes) = play_room(mut client, mut net, o, queue, mut report)?
+    send_claim(mut client, mut net, o, queue, claim, hashes)?
     report.status = "MATCH"
 }
 
@@ -818,7 +964,7 @@ priv fn consensus_join(o: ConsensusOptions) -> u8 needs { std.sys.Net, std.sys.P
         report.detail = e.detail.clone()
         std.sys.Stdio.eprintln(report.detail)
     }
-    let summary = "[Observed] ${report.status} seat=${o.seat} ticks=${report.ticks_confirmed} hash=${report.final_state_hash} score=${report.score_team_a}-${report.score_team_b}"
+    let summary = "[Observed] ${report.status} seat=${o.seat} ticks=${report.ticks_confirmed} hash=${report.final_state_hash} score=${report.score_team_a}-${report.score_team_b} inputs=${report.accepted_inputs}/${report.ticks_confirmed}"
     emit(if o.json { "${std.json.encode(report)}\n" } else { "$summary\n" }, report.status == "MATCH")
 }
 
