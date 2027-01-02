@@ -167,7 +167,7 @@ SIGTERM and SIGINT save state and exit 0. For an upgrade:
 |---|---|
 | Relay restart | Allocations are lost. Clients must allocate again |
 | Relay stops during a match | Seats pause and confirm nothing more. A dedicated room waits, then ends with no result |
-| Player changes network | The seat rebinds to the same allocation with a higher connection epoch. The relay drops the old socket |
+| Player changes network | The seat rebinds to the same allocation with its own peer secret and a higher connection epoch. The relay drops the old socket |
 | Matchmaker or lease crash | Saved state loads at the next start |
 | Identity crash | The role saves after it answers. A crash in that gap can lose the last request, so the player signs in again |
 | Verifier crash | Every acknowledged record is still in the queue |
@@ -314,6 +314,13 @@ starting estimate for this machine. It is not a load test, and your server will 
   handle its inputs, digests and evidence without loading it.
 - The starter's inputs in the proof come from its recorded match. They are replayed through the relay,
   not played live by its window.
+- The first bind of a peer ID sets its peer secret, and the relay refuses any later bind without it. A
+  player who holds only the room token cannot take over a live seat or the coordinator. Until that first
+  bind, anybody with the room token can claim the ID. Preventing that needs a key for each seat, issued
+  out of band at allocation, which the relay does not have yet.
+- Draw each peer secret with `relay_random_peer_secret()` and pass it when you connect. If you pass none,
+  the socket derives one from its port and IDs, and a hostile player in the room could search for it.
+  Save the secret: a peer that loses it cannot rebind until the allocation ends.
 - There is no TLS or DTLS. Public internet use needs an encrypted tunnel or wrapper around each port.
 - One matchmaker process serves one build. Different queue sizes or latency rules need a
   `MatchmakingQueueConfig` in code.

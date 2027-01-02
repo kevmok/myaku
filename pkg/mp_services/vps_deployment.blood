@@ -222,7 +222,7 @@ pub fn EndpointAuditLog.verify_operator_only(log: EndpointAuditLog, allowed_host
 
 // The queue file holds `{"jobs":[...]}` and the ledger uses myaku_net's validated
 // format. A private sidecar holds the operator, worker state, counters, the digest
-// each match ID is bound to, conflict evidence and, only between renames, the
+// each match ID is bound to, the ledger's digest and results, conflict evidence and, only between renames, the
 // complete redo record for a single acknowledged transition.
 
 /// A job repeats what its record claims, so a worker can route it without parsing
@@ -303,6 +303,19 @@ priv struct VerifierSnapshot {
     ledger: myaku_net.VerificationResultLedger
 }
 
+/// The result of a settled match. It ties a ledger entry to the record that earned it, which the
+/// ledger itself does not name.
+@derive(Eq, std.Json)
+priv struct CompletedMatch {
+    match_id: str
+    record_digest: u64
+    operator_scope: str
+    status: myaku_net.VerificationStatus
+    official_final_hash: Option<u64>
+    official_score_a: Option<u16>
+    official_score_b: Option<u16>
+}
+
 @derive(std.Json)
 priv struct WorkerState {
     trusted_operator_id: str
@@ -313,6 +326,9 @@ priv struct WorkerState {
     disputed: u64 = 0
     bindings: Vec<VerifierBinding> = []
     conflicts: Vec<VerifierConflict> = []
+    /// Digest of the ledger file this state was saved with.
+    ledger_digest: Option<u64> = .None
+    completed: Vec<CompletedMatch> = []
     redo: Option<VerifierSnapshot> = .None
 }
 
@@ -332,6 +348,27 @@ priv fn record_build(r: myaku_net.PortableMatchRecord) -> myaku_net.ClientBuildC
     }
 }
 
+priv fn ledger_digest(ledger: myaku_net.VerificationResultLedger) -> u64 {
+    core.fnv1a_str(core.FNV1A_OFFSET_BASIS, ledger.encode_json())
+}
+
+priv fn completed_matches(ledger: myaku_net.VerificationResultLedger, bindings: [VerifierBinding]) -> Vec<CompletedMatch> {
+    let index = Map.new<str, u64>()
+    for i in 0..bindings.len() { index.insert(bindings[i].match_id.clone(), i) }
+    let out: Vec<CompletedMatch> = []
+    for entry in ledger.entries {
+        let r = entry.report
+        if r.status == .Pending { continue }
+        let .Some(i) = index.lookup(entry.match_id) else { continue }
+        out.push(CompletedMatch {
+            match_id: entry.match_id.clone(), record_digest: bindings[i].record_digest, operator_scope: bindings[i].operator_scope.clone()
+            status: r.status, official_final_hash: r.official_final_hash
+            official_score_a: r.official_score_a, official_score_b: r.official_score_b
+        })
+    }
+    out
+}
+
 priv fn HeadlessVerifierService.checkpoint(mut s: HeadlessVerifierService) needs { std.sys.Fs } fails { VpsError } {
     // If a rename fails, require reopen before accepting another mutation.
     s.needs_recovery = true
@@ -345,6 +382,8 @@ pub fn HeadlessVerifierService.save(mut s: HeadlessVerifierService) needs { std.
     let path = "${s.queue_path}.state"
     if s.needs_recovery { fail .Storage { path } }
     s.needs_recovery = true
+    s.worker.ledger_digest = .Some(ledger_digest(s.ledger))
+    s.worker.completed = completed_matches(s.ledger, s.worker.bindings)
     let staged = WorkerState {
         redo: .Some(VerifierSnapshot { queue: s.queue.clone(), ledger: s.ledger.clone() })
         ..s.worker.clone()
@@ -437,6 +476,10 @@ priv fn HeadlessVerifierService.check_stored_state(s: HeadlessVerifierService, o
             fail .Storage { path: s.queue_path.clone() }
         }
     }
+    // Every entry has a binding now, so these compare the whole ledger. Without them, a ledger
+    // from another verifier would pass if it settled the same match IDs.
+    if s.worker.ledger_digest is .Some(saved) && saved != ledger_digest(s.ledger) { fail .Storage { path: s.ledger_path.clone() } }
+    if completed_matches(s.ledger, s.worker.bindings) != s.worker.completed { fail .Storage { path: s.ledger_path.clone() } }
 }
 
 priv fn HeadlessVerifierService.trusts(s: HeadlessVerifierService, p: myaku_net.TrustedProvenance) -> bool {
@@ -587,7 +630,8 @@ pub fn HeadlessVerifierService.process_pending_with_replay(mut s: HeadlessVerifi
     -> VerifierJobOutcome needs { std.sys.Fs } fails { VpsError } {
     s.require_worker()?
     let .Some(job) = s.queue.find { j => j.job_id == job_id } else { fail .MissingJob }
-    if job.record_digest != expected_record_digest || job.build_contract != expected_build { fail .Conflict }
+    if job.record_digest != expected_record_digest || job.build_contract != expected_build
+        || job.build_contract != replay_result.build_contract { fail .Conflict }
     s.finish(job, .Some(replay_result.clone()), expected_build, now_tick)?
 }
 
@@ -1600,9 +1644,11 @@ priv fn migrate_host(mut leases: LeaseServiceUdpServer, mut client: UdpLeaseClie
     grant
 }
 
-// A copied credential cannot take the seat back with an epoch the relay has seen.
-priv fn stale_bind_refused(relay: ProofRelay, id: u64, room_id: u64, epoch: u32) -> bool needs { std.sys.Net, std.sys.Poll } {
-    match try RelayedPeerSocket.open_remote(relay.addr, id, room_id, 2, relay.room_token, epoch) {
+// A copied credential cannot take the seat back with an epoch the relay has seen. Another
+// player has only the room token, so its bind uses a secret of its own (`peer_secret` 0).
+priv fn seat_bind_refused(relay: ProofRelay, id: u64, room_id: u64, epoch: u32, peer_secret: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    match try RelayedPeerSocket.open_remote(relay.addr, id, room_id, 2, relay.room_token, epoch,
+        RELAY_DEFAULT_TIMEOUT_NS, false, peer_secret) {
         .Ok { value: socket } => {
             socket.close()
             false
@@ -1616,7 +1662,7 @@ priv fn stale_bind_refused(relay: ProofRelay, id: u64, room_id: u64, epoch: u32)
 priv fn player_match(relay: ProofRelay, mut leases: LeaseServiceUdpServer,
     mut lease_client: UdpLeaseClient, mut directory: IdentityDirectoryUdpServer, guests: ProofGuests,
     room: myaku_net.RoomDescriptor, mut report: VpsProofReport)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
     fails { VpsError, myaku_net.ProviderError, myaku_net.Error, project.Error, RelayWireError } {
     let _ = ask_lease(mut leases, mut lease_client, .RegisterRoom {
         room_id: room.room_id, current_host_epoch: 1, active_host: 1, dedicated: false, last_confirmed_tick: 0
@@ -1630,11 +1676,12 @@ priv fn player_match(relay: ProofRelay, mut leases: LeaseServiceUdpServer,
     let alice = proof_seat(room, 0)?
     let bob = proof_seat(room, 1)?
     let id = open_allocation(relay, room, mut report.endpoint_audit)?
-    let host = RelayedConsensusCoordinator.bind_remote(relay.addr, id, 1, token, config, build, room.policy_hash(), 0)?
+    let host = RelayedConsensusCoordinator.bind_remote(relay.addr, id, 1, token, config, build, room.policy_hash(), 0, 1,
+        true, relay_random_peer_secret()?)?
     defer host.close()
     host.register_peer(first, 1, true)?
     host.register_peer(seat, 2)?
-    let c = RelayedConsensusClient.connect_remote(relay.addr, id, 2, 1, seat, token, config, 0)?
+    let c = RelayedConsensusClient.connect_remote(relay.addr, id, 2, 1, seat, token, config, 0, 1, relay_random_peer_secret()?)?
     defer c.close()
     join_relay(mut host, mut c, room, 0)?
     let recovery = myaku_net.SeatRecoveryController.new(room.recovery_policy, 2)?
@@ -1649,7 +1696,8 @@ priv fn player_match(relay: ProofRelay, mut leases: LeaseServiceUdpServer,
     let rejoined = run_directory(mut directory, .Reconnect { room_id: room.room_id }, 60, guests, mut report)?
     let (old_port, host_port) = (c.socket.local_addr.port(), host.socket.local_addr.port())
     c.rebind_remote(token, 2)?
-    report.stale_socket_refused = stale_bind_refused(relay, id, room.room_id, 1) && stale_bind_refused(relay, id, room.room_id, 2)
+    report.stale_socket_refused = seat_bind_refused(relay, id, room.room_id, 1, c.peer_secret())
+        && seat_bind_refused(relay, id, room.room_id, 2, c.peer_secret()) && seat_bind_refused(relay, id, room.room_id, std.u32.MAX, 0)
     report.rebind_connection_epoch = c.socket.connection_epoch
     let epoch = myaku_net.ConnEpoch { raw: c.socket.connection_epoch }
     let watermark = host.inner.current_tick() - 1
@@ -1670,14 +1718,15 @@ priv fn player_match(relay: ProofRelay, mut leases: LeaseServiceUdpServer,
     let retired = try ask_lease(mut leases, mut lease_client, .UpdateWatermark {
         room_id: room.room_id, sender: 1, epoch: 1, tick: 120
     }, 121)
-    // The successor takes over its own peer ID on the same allocation. Both former
+    // Each player keeps its own peer ID and secret on the same allocation. Both former
     // sockets lose their binding, so the old host can no longer reach anyone.
-    let next = RelayedConsensusCoordinator.from_history_remote(relay.addr, id, 2, token, config, build, room.policy_hash(), bob.history, 120, 3)?
+    let next = RelayedConsensusCoordinator.from_history_remote(relay.addr, id, 2, token, config, build, room.policy_hash(), bob.history, 120, 3,
+        true, c.peer_secret())?
     defer next.close()
     next.activate_with_lease(grant.claimed_host_epoch, grant.owner)?
     next.register_peer(first, 1)?
     next.register_peer(seat, 2, true)?
-    let a = RelayedConsensusClient.connect_remote(relay.addr, id, 1, 2, first, token, config, 120, 2)?
+    let a = RelayedConsensusClient.connect_remote(relay.addr, id, 1, 2, first, token, config, 120, 2, host.peer_secret())?
     defer a.close()
     a.inner = alice.client.clone()
     bob.client = c.inner.clone()
@@ -1704,14 +1753,27 @@ priv fn player_match(relay: ProofRelay, mut leases: LeaseServiceUdpServer,
     close_allocation(relay, room, id)?
 }
 
+// Close the next tick, play it on the referee's own simulation and publish the stamped result.
+priv fn referee_tick(mut host: RelayedConsensusCoordinator, mut referee: pingpong3d_mp.PingPongMp,
+    mut previous: Vec<myaku_net.GameplayInputWire>, mut events: project.TypedEvents) -> myaku_net.TickDecisionRecord
+    needs { std.sys.Net } fails { myaku_net.Error, project.Error } {
+    let map_id = pingpong3d_mp.e2e_map_id()
+    let closed = host.close_tick_only()?
+    previous = myaku_net.resolve_decision_inputs_for_seats(previous, closed, 2, map_id.digest)?
+    pingpong3d_mp.step_with_wire_inputs(mut referee, previous, .Some(map_id), mut events)?
+    let stamped = host.stamp_referee_result(closed.tick, referee.state_hash(),
+        referee.state.score_team_a.to_u16(), referee.state.score_team_b.to_u16())?
+    host.broadcast_decision(stamped)?
+    stamped
+}
+
 priv fn refereed_match(relay: ProofRelay, room: myaku_net.RoomDescriptor, mut audit: EndpointAuditLog) -> myaku_net.PortableMatchRecord
     needs { std.sys.Net, std.sys.Poll }
     fails { VpsError, myaku_net.ProviderError, myaku_net.Error, project.Error, RelayWireError } {
     let config = consensus_config(room)
     let build = pingpong3d_mp.build_contract()
-    let map_id = pingpong3d_mp.e2e_map_id()
     let token = relay.room_token
-    let rows = pingpong3d_mp.tape_to_wire_rows(pingpong3d_mp.singles_rally_tape(room.seed, map_id)?)?
+    let rows = pingpong3d_mp.tape_to_wire_rows(pingpong3d_mp.singles_rally_tape(room.seed, pingpong3d_mp.e2e_map_id())?)?
     let id = open_allocation(relay, room, mut audit)?
     let host = RelayedConsensusCoordinator.bind_remote(relay.addr, id, 0, token, config, build, room.policy_hash(), 0)?
     defer host.close()
@@ -1740,12 +1802,8 @@ priv fn refereed_match(relay: ProofRelay, room: myaku_net.RoomDescriptor, mut au
         a.send_exact_input(rows[tick][0])
         b.send_exact_input(rows[tick][1])
         host_collect(mut host, tick, 2, false)?
-        let closed = host.close_tick_only()?
-        previous = myaku_net.resolve_decision_inputs_for_seats(previous, closed, 2, map_id.digest)?
-        pingpong3d_mp.step_with_wire_inputs(mut referee, previous, .Some(map_id), mut events)?
+        let stamped = referee_tick(mut host, mut referee, mut previous, mut events)?
         let hash = referee.state_hash()
-        let stamped = host.stamp_referee_result(tick, hash, referee.state.score_team_a.to_u16(), referee.state.score_team_b.to_u16())?
-        host.broadcast_decision(stamped)?
         seat_confirm(mut a, tick)?
         seat_confirm(mut b, tick)?
         let ha = advance_game(mut alice, mut a.inner, mut events)?
@@ -1824,11 +1882,14 @@ priv fn relay_outage(room: myaku_net.RoomDescriptor, relay: ProofRelay, guests: 
         defer b.close()
         join_relay(mut host, mut a, doomed, 0)?
         join_relay(mut host, mut b, doomed, 0)?
+        let referee = pingpong3d_mp.PingPongMp.new(doomed.seed, 2)?
+        let previous: Vec<myaku_net.GameplayInputWire> = []
+        let events = project.TypedEvents.new()
         for tick in 0..30 {
             a.send_exact_input(rows[tick][0])
             b.send_exact_input(rows[tick][1])
             host_collect(mut host, tick, 2, false)?
-            let _ = host.close_tick_and_broadcast()?
+            let _ = referee_tick(mut host, mut referee, mut previous, mut events)?
             seat_confirm(mut a, tick)?
             seat_confirm(mut b, tick)?
         }

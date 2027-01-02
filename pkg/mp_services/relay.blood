@@ -5,10 +5,10 @@
 // or executes gameplay simulation, NEVER decodes or modifies forwarded payloads,
 // NEVER awards points, and NEVER takes host or referee authority.
 //
-// Explicit binary framing (`RELAY_WIRE_MAGIC`, `RELAY_WIRE_VERSION = 2`) keeps
+// Explicit binary framing (`RELAY_WIRE_MAGIC`, `RELAY_WIRE_VERSION = 3`) keeps
 // every datagram MTU-safe at or below 1400 bytes:
 //   [0..2]  magic   = "MR" (0x4D52, little-endian u16)
-//   [2..4]  version = 2    (little-endian u16)
+//   [2..4]  version = 3    (little-endian u16)
 //   [4]     tag     = 1..10
 //   [5..]   body
 //
@@ -17,7 +17,7 @@
 namespace mp_services
 
 pub const RELAY_WIRE_MAGIC: u16 = 0x4D52
-pub const RELAY_WIRE_VERSION: u16 = 2
+pub const RELAY_WIRE_VERSION: u16 = 3
 pub const RELAY_MAX_FRAME_BYTES: u64 = 1400
 pub const RELAY_FORWARD_HEADER_BYTES: u64 = 31
 pub const RELAY_MAX_FORWARD_PAYLOAD_BYTES: u64 = RELAY_MAX_FRAME_BYTES - RELAY_FORWARD_HEADER_BYTES
@@ -100,6 +100,8 @@ pub enum RelayFrame {
         is_host: bool
         auth_token: u64
         connection_epoch: u32 = 1
+        /// Proves ownership of `peer_id` when it rebinds. Never zero.
+        peer_secret: u64
     }
     BindAck {
         allocation_id: u64
@@ -167,6 +169,30 @@ priv fn relay_tokens_equal(expected: str, got: str) -> bool {
     diff == 0
 }
 
+// One branch-free word comparison, so timing says nothing about a partial match.
+priv fn relay_secrets_equal(expected: u64, got: u64) -> bool { (expected ^ got) == 0 }
+
+/// A secret nobody else in the room can guess. Draw one per player and pass it as `peer_secret`.
+pub fn relay_random_peer_secret() -> u64 needs { std.sys.Random } fails { RelayWireError } {
+    loop {
+        let bytes = std.sys.Random.bytes(8) catch { _ => fail RelayWireError.IoError }
+        let secret = std.bytes.load_u64_le(bytes, 0)
+        if secret != 0 { return secret }
+    }
+}
+
+// Used when the caller passes no secret. It differs for every socket and peer, but only the port is
+// unknown to the rest of the room, so a hostile player could search for it.
+priv fn derived_peer_secret(port: u16, allocation_id: u64, room_id: u64, peer_id: u32, connection_epoch: u32) -> u64 {
+    let h = core.fnv1a_str(core.FNV1A_OFFSET_BASIS, "myaku.relay.peer-secret.v3")
+    h = core.fnv1a_u64(h, port.to_u64())
+    h = core.fnv1a_u64(h, allocation_id)
+    h = core.fnv1a_u64(h, room_id)
+    h = core.fnv1a_u64(h, peer_id.to_u64())
+    h = core.fnv1a_u64(h, connection_epoch.to_u64())
+    std.num.max(1, h)
+}
+
 priv fn relay_reject_error(code: u8) -> RelayWireError {
     match code {
         RELAY_REJECT_UNAUTHORIZED => .Unauthorized
@@ -200,7 +226,8 @@ pub fn RelayWire.encode(frame: RelayFrame) -> Vec<u8> fails { RelayWireError } {
             out.push_u16_le(data_port)
             out.push_u64_le(expires_at_tick)
         }
-        .BindEndpoint { allocation_id, room_id, peer_id, is_host, auth_token, connection_epoch } => {
+        .BindEndpoint { allocation_id, room_id, peer_id, is_host, auth_token, connection_epoch, peer_secret } => {
+            if peer_secret == 0 { fail .Unauthorized }
             out.push(RELAY_TAG_BIND_ENDPOINT)
             out.push_u64_le(allocation_id)
             out.push_u64_le(room_id)
@@ -208,6 +235,7 @@ pub fn RelayWire.encode(frame: RelayFrame) -> Vec<u8> fails { RelayWireError } {
             out.push(if is_host { 1 } else { 0 })
             out.push_u64_le(auth_token)
             out.push_u32_le(connection_epoch)
+            out.push_u64_le(peer_secret)
         }
         .BindAck { allocation_id, peer_id, accepted } => {
             out.push(RELAY_TAG_BIND_ACK)
@@ -283,6 +311,8 @@ priv fn decode_relay_body(mut r: std.bytes.Reader, tag: u8) -> RelayFrame fails 
             if host_byte > 1 { fail .DecodeError }
             let .Some(auth_token) = r.u64_le() else { fail .DecodeError }
             let .Some(connection_epoch) = r.u32_le() else { fail .DecodeError }
+            let .Some(peer_secret) = r.u64_le() else { fail .DecodeError }
+            if peer_secret == 0 { fail .Unauthorized }
             .BindEndpoint {
                 allocation_id
                 room_id
@@ -290,6 +320,7 @@ priv fn decode_relay_body(mut r: std.bytes.Reader, tag: u8) -> RelayFrame fails 
                 is_host: host_byte == 1
                 auth_token
                 connection_epoch
+                peer_secret
             }
         }
         RELAY_TAG_BIND_ACK => {
@@ -624,6 +655,7 @@ priv struct RelayBoundEndpoint {
     peer_id: u32
     is_host: bool
     connection_epoch: u32
+    peer_secret: u64
     addr: std.sys.SocketAddr
 }
 
@@ -869,8 +901,9 @@ priv fn StandaloneRelayServer.handle_bind(
     is_host: bool
     auth_token: u64
     connection_epoch: u32
+    peer_secret: u64
 ) needs { std.sys.Net } {
-    if connection_epoch == 0 {
+    if connection_epoch == 0 || peer_secret == 0 {
         s.stats.binds_rejected += 1
         s.stats.auth_drops += 1
         s.stats.packets_dropped += 1
@@ -906,22 +939,13 @@ priv fn StandaloneRelayServer.handle_bind(
     }
     if find_endpoint_by_peer(s.allocations[idx].endpoints.view_of(), peer_id) is .Some(ep_i) {
         let existing = s.allocations[idx].endpoints[ep_i]
-        if relay_socket_addr_eq(existing.addr, from_addr) {
-            if connection_epoch < existing.connection_epoch {
-                s.stats.binds_rejected += 1
-                s.stats.auth_drops += 1
-                s.stats.packets_dropped += 1
-                s.reply(from_addr, .BindAck { allocation_id, peer_id, accepted: false })
-                return
-            }
-            s.allocations[idx].endpoints[ep_i].is_host = is_host
-            s.allocations[idx].endpoints[ep_i].connection_epoch = connection_epoch
-            s.stats.binds_accepted += 1
-            s.reply(from_addr, .BindAck { allocation_id, peer_id, accepted: true })
-            return
-        }
-        // Live peer rebind from a new address requires a strictly increasing epoch.
-        if connection_epoch <= existing.connection_epoch {
+        let moved = !relay_socket_addr_eq(existing.addr, from_addr)
+        // Every peer of the room holds `auth_token`, so only the secret from the first bind
+        // proves ownership. A new address also needs a strictly increasing epoch.
+        if !relay_secrets_equal(existing.peer_secret, peer_secret)
+            || connection_epoch < existing.connection_epoch
+            || (moved && connection_epoch == existing.connection_epoch)
+        {
             s.stats.binds_rejected += 1
             s.stats.auth_drops += 1
             s.stats.packets_dropped += 1
@@ -932,6 +956,7 @@ priv fn StandaloneRelayServer.handle_bind(
             peer_id
             is_host
             connection_epoch
+            peer_secret
             addr: from_addr
         }
         s.stats.binds_accepted += 1
@@ -948,6 +973,7 @@ priv fn StandaloneRelayServer.handle_bind(
         peer_id
         is_host
         connection_epoch
+        peer_secret
         addr: from_addr
     })
     s.stats.binds_accepted += 1
@@ -1055,10 +1081,16 @@ pub fn StandaloneRelayServer.poll_once(
             s.stats.packets_dropped += 1
             continue
         }
-        let decoded = try RelayWire.decode(s.rx_buf.view_of())
-        let .Ok { value: frame } = decoded else {
-            s.stats.packets_dropped += 1
-            continue
+        let frame = match try RelayWire.decode(s.rx_buf.view_of()) {
+            .Ok { value } => value
+            .Err { error } => {
+                s.stats.packets_dropped += 1
+                if error == .Unauthorized {
+                    s.stats.binds_rejected += 1
+                    s.stats.auth_drops += 1
+                }
+                continue
+            }
         }
         if s.outage {
             match frame {
@@ -1084,8 +1116,8 @@ pub fn StandaloneRelayServer.poll_once(
             .ReleaseAllocation { allocation_id, room_id, auth_token, operator_token } => {
                 s.handle_release(info.addr, allocation_id, room_id, auth_token, operator_token)
             }
-            .BindEndpoint { allocation_id, room_id, peer_id, is_host, auth_token, connection_epoch } => {
-                s.handle_bind(info.addr, allocation_id, room_id, peer_id, is_host, auth_token, connection_epoch)
+            .BindEndpoint { allocation_id, room_id, peer_id, is_host, auth_token, connection_epoch, peer_secret } => {
+                s.handle_bind(info.addr, allocation_id, room_id, peer_id, is_host, auth_token, connection_epoch, peer_secret)
             }
             .Forward { allocation_id, room_id, from_peer, to_peer, payload } => {
                 s.handle_forward(info.addr, allocation_id, room_id, from_peer, to_peer, payload)
@@ -1518,6 +1550,7 @@ pub linear struct RelayedPeerSocket {
     pub peer_id: u32
     pub is_host: bool
     pub connection_epoch: u32 = 1
+    priv peer_secret: u64
     priv contacted: RelayContactAudit = RelayContactAudit.new()
     priv bytes_sent: u64 = 0
     priv bytes_received: u64 = 0
@@ -1528,7 +1561,9 @@ pub linear struct RelayedPeerSocket {
 }
 
 /// Bind a new ephemeral UDP socket (`0.0.0.0:0` or `[::]:0`) and register with
-/// a remote/separate-process relay over UDP.
+/// a remote/separate-process relay over UDP. Pass `relay_random_peer_secret()` for a real player.
+/// Zero derives a secret from this socket's port and IDs, which a hostile player could search for.
+/// To take over a peer that is already bound, pass the secret of the socket that bound it.
 pub fn RelayedPeerSocket.open_remote(
     relay_addr: std.sys.SocketAddr
     allocation_id: u64
@@ -1538,9 +1573,13 @@ pub fn RelayedPeerSocket.open_remote(
     connection_epoch: u32 = 1
     timeout_ns: u64 = RELAY_DEFAULT_TIMEOUT_NS
     is_host: bool = false
+    peer_secret: u64 = 0
 ) -> RelayedPeerSocket needs { std.sys.Net, std.sys.Poll } fails { RelayWireError } {
     if connection_epoch == 0 { fail .InvalidRequest }
     let (fd, local_addr) = bind_ephemeral_for(relay_addr)?
+    let secret = if peer_secret != 0 { peer_secret } else {
+        derived_peer_secret(local_addr.port(), allocation_id, room_id, peer_id, connection_epoch)
+    }
     let sock = RelayedPeerSocket {
         socket: move fd
         local_addr
@@ -1550,6 +1589,7 @@ pub fn RelayedPeerSocket.open_remote(
         peer_id
         is_host
         connection_epoch
+        peer_secret: secret
     }
     sock.contacted.record(relay_addr)
     let bind_frame = RelayFrame.BindEndpoint {
@@ -1559,6 +1599,7 @@ pub fn RelayedPeerSocket.open_remote(
         is_host
         auth_token
         connection_epoch
+        peer_secret: secret
     }
     if (try send_relay_frame(sock.socket, relay_addr, bind_frame, mut sock.tx_buf)).is_err() {
         sock.close()
@@ -1597,7 +1638,7 @@ pub fn RelayedPeerSocket.open_remote(
 
 /// Rebind this peer to a brand-new ephemeral socket with a strictly increasing
 /// `new_connection_epoch`. Replaces the underlying socket only after the relay
-/// accepts the new binding.
+/// accepts the new binding. The secret from the first bind proves ownership.
 pub fn RelayedPeerSocket.rebind_remote(
     mut s: RelayedPeerSocket
     auth_token: u64
@@ -1606,7 +1647,7 @@ pub fn RelayedPeerSocket.rebind_remote(
 ) needs { std.sys.Net, std.sys.Poll } fails { RelayWireError } {
     if new_connection_epoch <= s.connection_epoch { fail .Unauthorized }
     let fresh = RelayedPeerSocket.open_remote(
-        s.relay_addr, s.allocation_id, s.room_id, s.peer_id, auth_token, new_connection_epoch, timeout_ns, s.is_host
+        s.relay_addr, s.allocation_id, s.room_id, s.peer_id, auth_token, new_connection_epoch, timeout_ns, s.is_host, s.peer_secret
     )?
     let RelayedPeerSocket { socket: new_fd, local_addr: new_addr, connection_epoch: new_ep, .. } = move fresh
     let old_fd = std.mem.replace(mut s.socket, move new_fd)
@@ -1626,10 +1667,14 @@ pub fn RelayedPeerSocket.open_and_bind(
     auth_token: u64
     now_tick: u64
     connection_epoch: u32 = 1
+    peer_secret: u64 = 0
 ) -> RelayedPeerSocket needs { std.sys.Net, std.sys.Poll } fails { RelayWireError } {
     if connection_epoch == 0 { fail .InvalidRequest }
     let relay_addr = server.local_addr()
     let (fd, local_addr) = bind_ephemeral_for(relay_addr)?
+    let secret = if peer_secret != 0 { peer_secret } else {
+        derived_peer_secret(local_addr.port(), allocation_id, room_id, peer_id, connection_epoch)
+    }
     let sock = RelayedPeerSocket {
         socket: move fd
         local_addr
@@ -1639,6 +1684,7 @@ pub fn RelayedPeerSocket.open_and_bind(
         peer_id
         is_host
         connection_epoch
+        peer_secret: secret
     }
     sock.contacted.record(relay_addr)
     let bind_frame = RelayFrame.BindEndpoint {
@@ -1648,6 +1694,7 @@ pub fn RelayedPeerSocket.open_and_bind(
         is_host
         auth_token
         connection_epoch
+        peer_secret: secret
     }
     if (try send_relay_frame(sock.socket, relay_addr, bind_frame, mut sock.tx_buf)).is_err() {
         sock.close()
@@ -1682,6 +1729,10 @@ pub fn RelayedPeerSocket.open_and_bind(
     sock.close()
     fail .Timeout
 }
+
+/// The secret that owns this peer's binding. Keep it to rebind or migrate the peer from
+/// another socket, and never send it to another player.
+pub fn RelayedPeerSocket.peer_secret(s: RelayedPeerSocket) -> u64 { s.peer_secret }
 
 pub fn RelayedPeerSocket.contacted_addrs(s: RelayedPeerSocket) -> [std.sys.SocketAddr] {
     s.contacted.unique_addrs()
@@ -1823,6 +1874,7 @@ pub fn RelayedConsensusCoordinator.bind_remote(
     now_tick: u64
     connection_epoch: u32 = 1
     archive_all: bool = true
+    peer_secret: u64 = 0
 ) -> RelayedConsensusCoordinator needs { std.sys.Net, std.sys.Poll } fails { myaku_net.Error, RelayWireError } {
     let _ = now_tick
     if build.tick_rate_hz != config.tick_rate_hz || build.action_map_hash != config.action_map_hash {
@@ -1830,7 +1882,7 @@ pub fn RelayedConsensusCoordinator.bind_remote(
     }
     let inner = myaku_net.ConsensusCoordinator.new(config, archive_all)?
     let socket = RelayedPeerSocket.open_remote(
-        relay_addr, allocation_id, config.room_id, peer_id, auth_token, connection_epoch, RELAY_DEFAULT_TIMEOUT_NS, true
+        relay_addr, allocation_id, config.room_id, peer_id, auth_token, connection_epoch, RELAY_DEFAULT_TIMEOUT_NS, true, peer_secret
     )?
     RelayedConsensusCoordinator {
         inner
@@ -1841,7 +1893,19 @@ pub fn RelayedConsensusCoordinator.bind_remote(
     }
 }
 
-/// Bind a consensus coordinator with previously published history already adopted.
+// Adopted records count as published, so each must be one that `broadcast_decision` would accept.
+priv fn check_publishable_history(
+    config: myaku_net.ConsensusConfig
+    records: [myaku_net.TickDecisionRecord]
+) fails { myaku_net.Error } {
+    for i in 0..records.len() {
+        if records[i].tick != i { fail .InvalidSequence }
+        if config.referee_enabled && records[i].referee_state_hash.is_none() { fail .InvalidSequence }
+    }
+}
+
+/// Bind a consensus coordinator with previously published history already adopted. A successor
+/// that reuses a bound peer ID passes that peer's `peer_secret`.
 pub fn RelayedConsensusCoordinator.from_history_remote(
     relay_addr: std.sys.SocketAddr
     allocation_id: u64
@@ -1854,16 +1918,18 @@ pub fn RelayedConsensusCoordinator.from_history_remote(
     now_tick: u64
     connection_epoch: u32 = 1
     archive_all: bool = true
+    peer_secret: u64 = 0
 ) -> RelayedConsensusCoordinator needs { std.sys.Net, std.sys.Poll } fails { myaku_net.Error, RelayWireError } {
     let _ = now_tick
     if build.tick_rate_hz != config.tick_rate_hz || build.action_map_hash != config.action_map_hash {
         fail myaku_net.Error.InvalidProfile
     }
     let inner = myaku_net.ConsensusCoordinator.new(config, archive_all)?
+    check_publishable_history(config, history)?
     inner.adopt_history(history)?
     let published = inner.current_tick()
     let socket = RelayedPeerSocket.open_remote(
-        relay_addr, allocation_id, config.room_id, peer_id, auth_token, connection_epoch, RELAY_DEFAULT_TIMEOUT_NS, true
+        relay_addr, allocation_id, config.room_id, peer_id, auth_token, connection_epoch, RELAY_DEFAULT_TIMEOUT_NS, true, peer_secret
     )?
     RelayedConsensusCoordinator {
         inner
@@ -1879,6 +1945,7 @@ pub fn RelayedConsensusCoordinator.adopt_history(
     mut c: RelayedConsensusCoordinator
     records: [myaku_net.TickDecisionRecord]
 ) fails { myaku_net.Error } {
+    check_publishable_history(c.config, records)?
     c.inner.adopt_history(records)?
     c.published = c.inner.current_tick()
 }
@@ -1904,6 +1971,9 @@ pub fn RelayedConsensusCoordinator.poll_once(
 ) -> RelayedCoordStats needs { std.sys.Net } {
     c.poll_and_process()
 }
+
+/// See `RelayedPeerSocket.peer_secret`.
+pub fn RelayedConsensusCoordinator.peer_secret(c: RelayedConsensusCoordinator) -> u64 { c.socket.peer_secret }
 
 pub fn RelayedConsensusCoordinator.published_watermark(c: RelayedConsensusCoordinator) -> u64 {
     c.published
@@ -2105,12 +2175,16 @@ pub fn RelayedConsensusCoordinator.stamp_referee_result(
     c.inner.stamp_referee_result(tick, state_hash, score_a, score_b)?
 }
 
+/// Publish the next tick. Everything below `published_watermark` can be requested by a client, so a
+/// tick out of order, or one a referee has not stamped, fails `.InvalidSequence` and sends nothing.
 pub fn RelayedConsensusCoordinator.broadcast_decision(
     mut c: RelayedConsensusCoordinator
     record: myaku_net.TickDecisionRecord
 ) needs { std.sys.Net } fails { myaku_net.Error } {
     if c.inner.decision_digest(record.tick) != .Some(record.digest()) { fail .InvalidSequence }
-    if record.tick >= c.published { c.published = record.tick + 1 }
+    if record.tick != c.published { fail .InvalidSequence }
+    if c.config.referee_enabled && record.referee_state_hash.is_none() { fail .InvalidSequence }
+    c.published += 1
     for i in 0..4 {
         let slot = c.seats[i]
         if slot.registered && slot.admitted && slot.peer_id != c.socket.peer_id {
@@ -2119,9 +2193,12 @@ pub fn RelayedConsensusCoordinator.broadcast_decision(
     }
 }
 
+/// Close and publish in one step. A refereed room must stamp each tick in between, so it fails
+/// `.InvalidSequence` here before it closes anything.
 pub fn RelayedConsensusCoordinator.close_tick_and_broadcast(
     mut c: RelayedConsensusCoordinator
 ) -> myaku_net.TickDecisionRecord needs { std.sys.Net } fails { myaku_net.Error } {
+    if c.config.referee_enabled || c.published != c.inner.current_tick() { fail .InvalidSequence }
     let record = c.close_tick_only()?
     c.broadcast_decision(record)?
     record
@@ -2177,10 +2254,11 @@ pub fn RelayedConsensusClient.connect_remote(
     config: myaku_net.ConsensusConfig
     now_tick: u64
     connection_epoch: u32 = 1
+    peer_secret: u64 = 0
 ) -> RelayedConsensusClient needs { std.sys.Net, std.sys.Poll } fails { myaku_net.Error, RelayWireError } {
     let inner = myaku_net.ConsensusClient.new(config, seat)?
     let socket = RelayedPeerSocket.open_remote(
-        relay_addr, allocation_id, config.room_id, peer_id, auth_token, connection_epoch, RELAY_DEFAULT_TIMEOUT_NS, false
+        relay_addr, allocation_id, config.room_id, peer_id, auth_token, connection_epoch, RELAY_DEFAULT_TIMEOUT_NS, false, peer_secret
     )?
     RelayedConsensusClient {
         inner
@@ -2203,6 +2281,9 @@ pub fn RelayedConsensusClient.rebind_remote(
 ) needs { std.sys.Net, std.sys.Poll } fails { RelayWireError } {
     c.socket.rebind_remote(auth_token, new_connection_epoch, timeout_ns)?
 }
+
+/// See `RelayedPeerSocket.peer_secret`.
+pub fn RelayedConsensusClient.peer_secret(c: RelayedConsensusClient) -> u64 { c.socket.peer_secret }
 
 pub fn RelayedConsensusClient.wait_readable(
     c: RelayedConsensusClient
