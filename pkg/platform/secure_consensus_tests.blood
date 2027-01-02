@@ -1,0 +1,717 @@
+namespace platform
+
+test "SecureConsensus live route policy" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let local = std.sys.SocketAddr.localhost(0)
+        let probe = UdpRouteProber.bind(local, false, [1; 32])?
+        defer { probe.close() }
+        let responder = UdpProbeResponder.bind(local)?
+        defer { responder.close() }
+        let room = myaku_net.RoomDescriptor {
+            room_id: 99, title: "Ping", operator: "self", r#region: "test"
+            endpoint: responder.local_addr().text(), authority: .PlayerHosted, verification_profile: .Consensus
+        }
+        let result = resolve_live_connectivity(mut probe, room, myaku_net.ConnectivityPolicy {}, [],
+            myaku_net.RelayBudgetUsage {}, myaku_net.BuiltinSecureProvider {}.capabilities(), 0, myaku_net.DefaultConnectivitySelector {}) {
+            let _ = try responder.respond_once(100000000)
+        }?
+        assert result.decision.accepted
+    }
+}
+
+priv const SC_WAIT: u64 = 500000000
+
+priv fn sc_cfg(seat: u8, conn: u32 = 1, host: u32 = 1) -> SecureSessionConfig {
+    SecureSessionConfig {
+        room_id: 99, seat, client_peer: seat.to_u32() + 1, host_epoch: host, conn_epoch: conn
+        host_pub: std.crypto.ed25519_public([host.to_u8() + 10; 32])
+        authority_pub: std.crypto.ed25519_public([42; 32])
+    }
+}
+
+priv fn sc_ticket(cfg: SecureSessionConfig) -> SecureSeatTicket {
+    let ticket = SecureSeatTicket {
+        room_id: 99, seat: cfg.seat, host_epoch: cfg.host_epoch, guest_id_hash: cfg.client_peer.to_u64()
+        client_id_pub: std.crypto.ed25519_public([cfg.seat + 5; 32])
+        issued_at_tick: 0, expires_at_tick: 500, nonce: 9876543210
+    }
+    ticket.sign([42; 32])
+    ticket
+}
+
+priv fn sc_room(addr: std.sys.SocketAddr, routing: myaku_net.RoutingMode) -> myaku_net.RoomDescriptor {
+    myaku_net.RoomDescriptor {
+        room_id: 99, title: "Ping", operator: "self", r#region: "test", routing
+        endpoint: addr.text(), authority: .PlayerHosted, verification_profile: .Consensus
+    }
+}
+
+priv fn sc_policy(mode: myaku_net.RoutingMode) -> myaku_net.ConnectivityPolicy {
+    myaku_net.ConnectivityPolicy {
+        routing_mode: mode, direct_probe_window_ms: 150, direct_probe_samples: 3
+        approved_relays: ["local"], relay_budget: myaku_net.RelayBudgetConfig { enabled: true }
+    }
+}
+
+priv fn sc_health(s: SecureUdpSocket) needs { std.sys.Net, std.sys.Poll } fails { SecureUdpError } {
+    let buf = std.bytes.Bytes.new()
+    if !s.wait_readable(SC_WAIT)? { fail .Timeout }
+    let .Some(src) = ms_recv(s, mut buf)? else { fail .Timeout }
+    assert std.crypto.ct_eq(buf, relay_prefix(6))
+    let ack = relay_prefix(7)
+    ack.push_byte(1)
+    ack.push_u32_le(0)
+    for _ in 0..3 { ack.push_u64_le(0) }
+    ms_send(s, src, ack)?
+}
+
+priv fn sc_relay_resolution(relay: SecureUdpSocket) -> LiveConnectivity
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SecureUdpError } {
+    let local = std.sys.SocketAddr.localhost(0)
+    let probe = UdpRouteProber.bind(local, true, [11; 32])?
+    defer { probe.close() }
+    sc_measure_relay(mut probe, relay)?
+}
+
+priv fn sc_measure_relay(mut probe: UdpRouteProber, relay: SecureUdpSocket) -> LiveConnectivity
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SecureUdpError } {
+    let result = resolve_live_connectivity(mut probe, sc_room(std.sys.SocketAddr.localhost(4999), .Relayed), sc_policy(.Relayed),
+        [LiveRelayEndpoint { provider: "local", addr: relay.local_addr() }], myaku_net.RelayBudgetUsage {},
+        myaku_net.BuiltinSecureProvider {}.capabilities(), 0, myaku_net.DefaultConnectivitySelector {}) {
+        let _ = try sc_health(relay)
+    }?
+    assert result.decision.accepted && result.direct_probes_sent == 0 && probe.probes_sent() == 0
+    assert result.room.endpoint == "redacted://relay-only"
+    result
+}
+
+priv fn sc_grant(result: LiveConnectivity, seat: u8, server: bool) -> ConsensusRelay fails { SecureUdpError } {
+    result.approved_relay(10 + seat.to_u64(), 6912345678, if server { 6543210987 } else { 7654321098 })?
+}
+
+priv fn sc_input(seat: u8, tick: u64, epoch: u32 = 1) -> myaku_net.GameplayInputWire {
+    myaku_net.GameplayInputWire {
+        seat: core.SeatId { raw: seat }, tick, seq: tick.to_u32() + 1234
+        move_x_milli: tick.to_i16() * 3, move_y_milli: -123, action_bits: 0x76543210
+        prev_action_bits: 0x11223344, epoch: myaku_net.ConnEpoch { raw: epoch }
+    }
+}
+
+// Each allocation connects one guest to its own coordinator socket. Forward
+// the original datagram unchanged. This fixture has no session keys.
+priv struct ScForwarder {
+    guest: [std.sys.SocketAddr; 2]
+    host: [std.sys.SocketAddr; 2]
+    gameplay_frames: u64 = 0
+    challenges: u64 = 0
+    responses: u64 = 0
+}
+
+priv fn ScForwarder.new() -> ScForwarder {
+    let empty = std.sys.SocketAddr.localhost(0)
+    ScForwarder { guest: [empty; 2], host: [empty; 2] }
+}
+
+priv fn ScForwarder.pump(mut f: ScForwarder, socket: SecureUdpSocket, n: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { SecureUdpError } {
+    for _ in 0..n {
+        let b = std.bytes.Bytes.new()
+        if !socket.wait_readable(SC_WAIT)? { fail .Timeout }
+        let .Some(src) = ms_recv(socket, mut b)? else { fail .Timeout }
+        let wire = b.view_of()
+        assert wire.len() >= 31 && std.bytes.load_u16_le(wire, 0) == 0x4D52
+        let allocation = std.bytes.load_u64_le(wire, 5)
+        assert allocation == 10 || allocation == 11
+        let i = allocation - 10
+        let peer = std.bytes.load_u32_le(wire, 21)
+        assert std.bytes.load_u64_le(wire, 13) == 99 && (peer == 0 || peer == i.to_u32() + 1)
+        if wire[4] == 3 {
+            assert wire.len() == 46 && std.bytes.load_u64_le(wire, 26) == 6912345678
+            assert std.bytes.load_u64_le(wire, 38) == (if peer == 0 { 6543210987 } else { 7654321098 })
+            if peer == 0 { f.host[i] = src } else { f.guest[i] = src }
+            let ack = relay_prefix(4)
+            ack.push_u64_le(allocation)
+            ack.push_u32_le(peer)
+            ack.push_byte(1)
+            ms_send(socket, src, ack)?
+            continue
+        }
+        assert socket_addr_eq(src, if peer == 0 { f.host[i] } else { f.guest[i] })
+        let .Forward { payload, to_peer, .. } = decode_relay_reply(wire)? else { fail SecureUdpError.Malformed }
+        assert to_peer == i.to_u32() + 1 - peer
+        assert std.bytes.load_u16_le(payload, 0) != myaku_net.CONSENSUS_WIRE_MAGIC
+        let kind = ms_kind(payload)?
+        if kind == MS_DATA {
+            assert payload.len() > 44
+            // Check the full header and two distinctive input fields.
+            // A two-byte substring alone can occur in random ciphertext.
+            for j in 28..(payload.len() - 19) {
+                if j + 8 <= payload.len() - 16 && std.bytes.load_u32_le(payload, j) == 0x00014D43 {
+                    assert payload[j + 4] != 4 && payload[j + 4] != 5
+                }
+                if j + 8 <= payload.len() - 16 { assert std.bytes.load_u64_le(payload, j) != 0x1122334476543210 }
+            }
+            f.gameplay_frames += 1
+        }
+        if kind == MS_CHALLENGE { f.challenges += 1 }
+        if kind == MS_RESPONSE { f.responses += 1 }
+        ms_send(socket, if peer == 0 { f.guest[i] } else { f.host[i] }, wire)?
+    }
+}
+
+priv linear struct ScPair {
+    host: SecureConsensusPeer
+    guest: SecureConsensusPeer
+    result: LiveConnectivity
+}
+
+priv fn sc_pair(cfg: SecureSessionConfig, ticket: SecureSeatTicket, relay: SecureUdpSocket, mut f: ScForwarder,
+    relayed: bool) -> ScPair needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { SecureUdpError } {
+    let local = std.sys.SocketAddr.localhost(0)
+    let route: Option<LiveConnectivity> = if relayed { .Some(sc_relay_resolution(relay)?) } else { .None }
+    let host = {
+        let socket = SecureUdpSocket.bind(local)?
+        let codec = {
+            errdefer { socket.close() }
+            SecureSessionCodec.server_live(cfg, [cfg.host_epoch.to_u8() + 10; 32])?
+        }
+        if route is .Some(chosen) {
+            let grant = {
+                errdefer {
+                    socket.close()
+                    codec.close()
+                }
+                sc_grant(chosen, cfg.seat, true)?
+            }
+            SecureConsensusPeer.relayed(move socket, move codec, grant)?
+        } else { SecureConsensusPeer.direct(move socket, move codec)? }
+    }
+    errdefer { host.close() }
+    if relayed { f.pump(relay, 1)? }
+    let probe = UdpRouteProber.bind_live(local, relayed)?
+    let result = {
+        errdefer { probe.close() }
+        if relayed { sc_measure_relay(mut probe, relay)? }
+        else {
+            let measured = resolve_live_connectivity(mut probe, sc_room(host.local_addr(), .Direct), sc_policy(.Direct),
+                [], myaku_net.RelayBudgetUsage {}, myaku_net.BuiltinSecureProvider {}.capabilities(),
+                0, myaku_net.DefaultConnectivitySelector {}) {
+                if host.wait_readable(SC_WAIT) ?? false { let _ = try host.poll_handshake(0, 0) }
+            }?
+            assert measured.decision.accepted && measured.direct_probes_sent == 3
+            measured
+        }
+    }
+    let grant: Option<ConsensusRelay> = {
+        errdefer { probe.close() }
+        if relayed { .Some(sc_grant(result, cfg.seat, false)?) } else { .None }
+    }
+    let codec = {
+        errdefer { probe.close() }
+        SecureSessionCodec.client_live(cfg, [cfg.seat + 5; 32], ticket)?
+    }
+    let guest = result.connect(move probe, move codec, grant)?
+    errdefer { guest.close() }
+    if relayed {
+        f.pump(relay, 1)?
+        assert host.wait_readable(SC_WAIT)? && guest.wait_readable(SC_WAIT)?
+        assert !host.poll_handshake(0, 0)? && !guest.poll_handshake(0, 0)?
+    }
+    for i in 0..3 {
+        if relayed { f.pump(relay, 1)? }
+        assert host.wait_readable(SC_WAIT)?
+        assert host.poll_handshake(0, 0)? == (i == 2)
+        if relayed { f.pump(relay, 1)? }
+        assert guest.wait_readable(SC_WAIT)?
+        assert guest.poll_handshake(0, 0)? == (i == 2)
+    }
+    ScPair { host: move host, guest: move guest, result }
+}
+
+priv fn sc_coordinator() -> SecureConsensusCoordinator fails { myaku_net.Error } {
+    let cfg = sc_cfg(0)
+    SecureConsensusCoordinator.new(myaku_net.ConsensusConfig { room_id: 99 }, cfg.authority_pub, cfg.host_pub)?
+}
+
+priv fn sc_join(mut c: SecureConsensusCoordinator, cfg: SecureSessionConfig, relay: SecureUdpSocket,
+    mut f: ScForwarder, relayed: bool) -> (SecureConsensusClient, LiveConnectivity)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { SecureUdpError, myaku_net.Error } {
+    let ScPair { host, guest, result } = sc_pair(cfg, sc_ticket(cfg), relay, mut f, relayed)?
+    let client = {
+        errdefer { host.close() }
+        SecureConsensusClient.connect(myaku_net.ConsensusConfig { room_id: 99 }, move guest)?
+    }
+    errdefer { client.close() }
+    c.admit(move host)?
+    assert c.seat_admitted(cfg.seat)
+    (move client, result)
+}
+
+test "SecureConsensus rejects another seat's ticket before admission" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let relay = SecureUdpSocket.bind(std.sys.SocketAddr.localhost(0))?
+        defer { relay.close() }
+        let f = ScForwarder.new()
+        match try sc_pair(sc_cfg(1), sc_ticket(sc_cfg(0)), relay, mut f, false) {
+            .Ok { value } => {
+                let ScPair { host, guest, .. } = move value
+                host.close()
+                guest.close()
+                assert false
+            }
+            .Err { error } => assert error == .InvalidTicket
+        }
+    }
+}
+
+priv fn sc_switch(mut c: SecureConsensusCoordinator, mut a: SecureConsensusClient, relay: SecureUdpSocket,
+    mut f: ScForwarder, tick: u64, automatic: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { SecureUdpError, myaku_net.Error } {
+    let ms = tick * 16
+    if !automatic {
+        let chosen = sc_relay_resolution(relay)?
+        c.switch_seat_to_relay(0, sc_grant(chosen, 0, true)?, tick, ms)?
+        a.switch_to_relay(sc_grant(chosen, 0, false)?, tick, ms)?
+    }
+    for _ in 0..3 {
+        f.pump(relay, 2)?
+        assert a.wait_readable(SC_WAIT)? && c.wait_readable(0, SC_WAIT)?
+        assert !c.poll_seat(0, tick, ms + 33)?
+        assert !a.poll_and_receive(tick, ms + 33)?
+    }
+    assert f.challenges == 2 && f.responses == 2
+    let .Some(audit) = a.switch_audit() else { fail SecureUdpError.Timeout }
+    let .Some(other) = c.switch_audit(0)? else { fail SecureUdpError.Timeout }
+    assert audit.from_path == (if automatic { RoutePathKind.Direct } else { RoutePathKind.Relayed })
+    assert audit.to_path == .Relayed && other.from_path == audit.from_path && other.to_path == audit.to_path
+    assert audit.preserved_host_epoch && audit.preserved_cipher_suite && audit.preserved_seat_auth
+    assert other.preserved_host_epoch && other.preserved_cipher_suite && other.preserved_seat_auth
+    f.pump(relay, 1)?
+    assert c.wait_readable(0, SC_WAIT)? && c.poll_seat(0, tick, ms + 34)?
+    f.pump(relay, 1)?
+    assert a.wait_readable(SC_WAIT)? && a.poll_and_receive(tick, ms + 35)?
+}
+
+priv fn sc_rally(relayed: bool, cut: bool) -> RouteSwitchScenarioReceipt
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { SecureUdpError, myaku_net.Error } {
+    let relay = SecureUdpSocket.bind(std.sys.SocketAddr.localhost(0))?
+    defer { relay.close() }
+    let alternate = SecureUdpSocket.bind(std.sys.SocketAddr.localhost(0))?
+    defer { alternate.close() }
+    let f = ScForwarder.new()
+    let second = ScForwarder.new()
+    let c = sc_coordinator()?
+    defer { c.close() }
+    let (a, result) = sc_join(mut c, sc_cfg(0), relay, mut f, relayed)?
+    defer { a.close() }
+    let (b, _) = sc_join(mut c, sc_cfg(1), relay, mut f, relayed)?
+    defer { b.close() }
+    if cut && !relayed {
+        let chosen = sc_relay_resolution(alternate)?
+        c.arm_recovery(0, sc_grant(chosen, 0, true)?, 32, 0)?
+        a.arm_recovery(sc_grant(chosen, 0, false)?, 32, 0)?
+    }
+    for tick in 0..60 {
+        let resumed = if relayed { 31u64 } else { 33u64 }
+        let ms = tick * 16 + if cut && tick >= resumed { 40 } else { 0 }
+        let outage = cut && !relayed && tick >= 30 && tick < resumed
+        // Three lead samples are already at the host when connectivity
+        // breaks. Finality continues on schedule for the other seat.
+        if cut && !relayed && tick == 29 {
+            for ahead in 30..33 {
+                a.send_input(sc_input(0, ahead))?
+                assert c.wait_readable(0, SC_WAIT)? && c.poll_seat(0, tick, ms)?
+            }
+        }
+        let x = sc_input(0, tick)
+        let y = sc_input(1, tick)
+        if !outage { a.send_input(x)? }
+        b.send_input(y)?
+        if relayed { f.pump(relay, if cut && tick > 30 { 1 } else { 2 })? }
+        if cut && tick >= resumed { second.pump(alternate, 1)? }
+        for seat in 0..2 {
+            if outage && seat == 0 { continue }
+            assert c.wait_readable(seat.to_u8(), SC_WAIT)? && c.poll_seat(seat.to_u8(), tick, ms)?
+        }
+        let record = c.close_tick_and_broadcast()?
+        assert record.tick == tick && record.host_epoch == 1 && record.active_seat_mask == 3
+        assert record.entries[0] == .Submitted { input: x } && record.entries[1] == .Submitted { input: y }
+        if relayed { f.pump(relay, if cut && tick > 30 { 1 } else { 2 })? }
+        if cut && tick >= resumed { second.pump(alternate, 1)? }
+        assert b.wait_readable(SC_WAIT)? && b.poll_and_receive(tick, ms)?
+        assert a.wait_readable(SC_WAIT)?
+        if outage || (cut && tick == 30) {
+            let lost = std.bytes.Bytes.new()
+            assert ms_recv(a.peers[0].link.socket, mut lost)?.is_some()
+            assert a.inner.first_unconfirmed_tick() == 30
+            if outage && tick == 30 {
+                assert !a.poll_and_receive(tick, ms + 16)?
+                assert !c.poll_seat(0, tick, ms + 16)?
+            }
+            if tick + 1 < resumed {
+                assert b.archive()[tick] == record
+                continue
+            }
+            sc_switch(mut c, mut a, alternate, mut second, 30, !relayed)?
+            assert c.decisions_served == resumed - 30 && a.inner.stats().recovery_requests_sent == 1
+            for recovered in 30..resumed { assert a.archive()[recovered] == c.inner.archive()[recovered] }
+        } else { assert a.poll_and_receive(tick, ms)? }
+        assert a.archive()[tick] == record && b.archive()[tick] == record
+    }
+    assert a.inner.first_unconfirmed_tick() == 60 && b.inner.first_unconfirmed_tick() == 60
+    assert a.inner.stats().misprediction_count == 0 && b.inner.stats().misprediction_count == 0
+    if !relayed { assert !relay.wait_readable(0)? }
+    if relayed { assert f.gameplay_frames > 0 && result.direct_probes_sent == 0 }
+    if cut { assert second.gameplay_frames > 2 }
+    let forbidden = ["9876543210", "6543210987", "7654321098", "6912345678",
+        std.enc.hex_32([42; 32]), std.enc.hex_32([5; 32]), std.enc.hex_32([11; 32]),
+        std.enc.hex_str(sc_ticket(sc_cfg(0)).authority_sig)]
+    let faults = if !cut { "none" } else if relayed { "lost decision 30" } else { "lost decisions 30-32" }
+    let receipt = a.receipt("ping-pong", 42, result, faults, forbidden)?
+    let json = std.json.encode(receipt)
+    assert !receipt.credentials_leaked && myaku_net.check_no_credential_leak(json, forbidden)
+    assert receipt.ticks == 60 && receipt.seats_preserved && receipt.route_switched == cut
+    assert receipt.host_epoch_before == 1 && receipt.host_epoch_after == 1 && !receipt.security_downgraded
+    assert receipt.cipher_suite == SECURE_UDP_SUITE
+    receipt
+}
+
+test "SecureConsensus direct authenticates both seats and finalizes 60 identical rows" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let result = sc_rally(false, false)?
+        assert result.direct_probes_sent == 3 && result.relay_allocations_used == 0 && result.relay_bytes_used == 0
+    }
+}
+
+test "SecureConsensus relay-only join forwards ciphertext and never probes the peer" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let result = sc_rally(true, false)?
+        assert result.relay_allocations_used == 1 && result.relay_bytes_used > 0 && result.direct_probes_sent == 0
+        assert result.connectivity_trace.addresses_redacted && result.connectivity_trace.direct_probes_skipped
+    }
+}
+
+test "SecureConsensus silence switches direct to relay and recovers the cut without changing finality" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let result = sc_rally(false, true)?
+        assert result.switch_tick == 30 && result.connectivity_trace.switch_events.len() == 1
+        assert result.final_decisions_digest == sc_rally(false, false)?.final_decisions_digest
+        assert !result.actual_routes.contains("lost") && result.injected_faults == "lost decisions 30-32"
+    }
+}
+
+test "SecureConsensus rotates from relay A to relay B with the same session keys" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let result = sc_rally(true, true)?
+        assert result.relay_allocations_used == 2 && result.direct_probes_sent == 0
+        assert result.final_decisions_digest == sc_rally(false, false)?.final_decisions_digest
+    }
+}
+
+priv fn sc_one_row(mut c: SecureConsensusCoordinator, mut a: SecureConsensusClient, tick: u64, epoch: u32)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SecureUdpError, myaku_net.Error } {
+    let sample = sc_input(0, tick, epoch)
+    a.send_input(sample)?
+    assert c.wait_readable(0, SC_WAIT)? && c.poll_seat(0, tick, tick * 16)?
+    let row = c.close_tick_and_broadcast()?
+    assert row.entries[0] == .Submitted { input: sample }
+    assert a.wait_readable(SC_WAIT)? && a.poll_and_receive(tick, tick * 16)?
+    assert a.archive()[tick] == row
+}
+
+test "SecureConsensus reconnect rotates keys and host migration verifies the successor and fences old epochs" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let relay = SecureUdpSocket.bind(std.sys.SocketAddr.localhost(0))?
+        defer { relay.close() }
+        let f = ScForwarder.new()
+        let c = sc_coordinator()?
+        defer { c.close() }
+        let (a, _) = sc_join(mut c, sc_cfg(0), relay, mut f, false)?
+        defer { a.close() }
+        sc_one_row(mut c, mut a, 0, 1)?
+        let old_frame = a.peers[0].link.codec.seal_data("obsolete")?
+        let cfg = sc_cfg(0, 2)
+        let ScPair { host, guest, .. } = sc_pair(cfg, sc_ticket(cfg), relay, mut f, false)?
+        {
+            errdefer { guest.close() }
+            c.reconnect_seat_secure(move host)?
+        }
+        a.reconnect_seat_secure(move guest)?
+        assert a.config().conn_epoch == 2 && a.config().host_epoch == 1
+        ms_send(a.peers[0].link.socket, c.peers[0].local_addr(), old_frame)?
+        assert c.wait_readable(0, SC_WAIT)?
+        let rejected = false
+        let _ = c.poll_seat(0, 1, 16) catch {
+            SecureUdpError.StaleEpoch => {
+                rejected = true
+                false
+            }
+            _ => fail SecureUdpError.Malformed
+        }
+        assert rejected
+        let stale: Option<()> = try a.send_input(sc_input(0, 1))
+        assert stale.is_none()
+        sc_one_row(mut c, mut a, 1, 2)?
+        assert a.archive()[1].membership_changes[1].kind is .Reconnected { .. }
+        let next = sc_cfg(0, 3, 2)
+        let approval = std.crypto.ed25519_sign_bytes([42; 32], secure_host_digest(next))
+        let successor = SecureConsensusCoordinator.successor(myaku_net.ConsensusConfig { room_id: 99 },
+            c.inner.archive(), cfg, next, approval)?
+        defer { successor.close() }
+        let ScPair { host: bad, guest: unapproved, .. } = sc_pair(next, sc_ticket(next), relay, mut f, false)?
+        bad.close()
+        assert (try a.migrate_host_secure(move unapproved, [0; 64])) is .Err { error: .BadSignature }
+        assert a.config().host_epoch == 1
+        let former = c.peers[0].link.codec.seal_data("former host")?
+        let ScPair { host: new_host, guest: migrated, .. } = sc_pair(next, sc_ticket(next), relay, mut f, false)?
+        {
+            errdefer { migrated.close() }
+            successor.admit(move new_host)?
+        }
+        a.migrate_host_secure(move migrated, approval)?
+        assert a.config().host_epoch == 2 && a.config().host_pub == next.host_pub
+        assert a.peers[0].summary()?.cipher_suite == SECURE_UDP_SUITE
+        ms_send(successor.peers[0].link.socket, a.peers[0].local_addr(), former)?
+        assert a.wait_readable(SC_WAIT)?
+        rejected = false
+        let _ = a.poll_and_receive(2, 32) catch {
+            SecureUdpError.StaleEpoch => {
+                rejected = true
+                false
+            }
+            _ => fail SecureUdpError.Malformed
+        }
+        assert rejected
+        sc_one_row(mut successor, mut a, 2, 3)?
+        assert a.inner.host_epoch() == 2 && a.archive()[2].host_epoch == 2
+        assert successor.inner.archive()[0] == c.inner.archive()[0]
+        assert successor.inner.archive()[1] == c.inner.archive()[1]
+    }
+}
+
+priv struct ScSelector { index: u64 }
+
+impl myaku_net.ConnectivityRouteSelector for ScSelector {
+    fn selector_name(_s: ScSelector) -> str { "ping" }
+    fn choose_path(s: ScSelector, _room: myaku_net.RoomDescriptor,
+        candidates: [myaku_net.ConnectivityCandidate], budget: myaku_net.RelayBudgetConfig) -> Option<u64> {
+        if !budget.enabled || candidates.is_empty() || !candidates[candidates.len() - 1].probe.known { return .None }
+        .Some(s.index)
+    }
+}
+
+priv fn sc_decide(room: myaku_net.RoomDescriptor, policy: myaku_net.ConnectivityPolicy, relay: SecureUdpSocket,
+    choice: u64, usage: myaku_net.RelayBudgetUsage) -> LiveConnectivity
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { SecureUdpError } {
+    let probe = UdpRouteProber.bind(std.sys.SocketAddr.localhost(0), false, [2; 32])?
+    defer { probe.close() }
+    let n: u64 = 0
+    let result = resolve_live_connectivity(mut probe, room, policy,
+        [LiveRelayEndpoint { provider: "local", addr: relay.local_addr() }], usage,
+        myaku_net.BuiltinSecureProvider {}.capabilities(), 0, ScSelector { index: choice }) {
+        // Drive only relay Health. The bound direct peer stays silent.
+        if !policy.effective_hide_peer_addresses() && room.routing != .Relayed && n < policy.direct_probe_samples.to_u64() {
+            n += 1
+        } else { let _ = try sc_health(relay) }
+    }?
+    assert result.direct_probes_sent == probe.probes_sent()
+    result
+}
+
+test "SecureConsensus live UDP matrix enforces routing, relay budget, privacy and custom selection" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let local = std.sys.SocketAddr.localhost(0)
+        let silent = SecureUdpSocket.bind(local)?
+        defer { silent.close() }
+        let relay = SecureUdpSocket.bind(local)?
+        defer { relay.close() }
+        let room = sc_room(silent.local_addr(), .AutoPreferredDirect)
+        let usage = myaku_net.RelayBudgetUsage {}
+        let policy = sc_policy(.Direct)
+        policy.direct_probe_window_ms = 30
+        let direct = sc_decide(room, policy, relay, 0, usage)?
+        assert direct.decision.failure == .Some(.DirectUnreachable) && direct.decision.trace.relay_allocations_used == 0
+        assert direct.direct_probes_sent > 0 && !relay.wait_readable(0)?
+        policy.routing_mode = .AutoPreferredDirect
+        let fallback = sc_decide(room, policy, relay, 0, usage)?
+        assert fallback.decision.accepted && fallback.decision.selected_path is .Some(.Relay { .. })
+        assert fallback.decision.trace.injected_fault_summary == "none"
+        policy.routing_mode = .Relayed
+        let privacy = sc_decide(room, policy, relay, 0, usage)?
+        assert privacy.decision.accepted && privacy.direct_probes_sent == 0 && privacy.decision.trace.addresses_redacted
+        assert privacy.room.endpoint == "redacted://relay-only" && !std.json.encode(privacy.room).contains(room.endpoint)
+        let spent = myaku_net.RelayBudgetUsage { allocations_used: 4 }
+        assert sc_decide(room, policy, relay, 0, spent)?.decision.failure == .Some(.RelayBudgetExceeded)
+        policy.routing_mode = .Custom
+        let chosen = sc_decide(room, policy, relay, 1, usage)?
+        assert chosen.decision.accepted && chosen.decision.selected_index == .Some(1)
+        assert sc_decide(room, policy, relay, 0, usage)?.decision.failure == .Some(.PolicyRefused)
+        assert sc_decide(room, policy, relay, 2, usage)?.decision.failure == .Some(.CustomSelectorRejected)
+        policy.hide_peer_addresses = true
+        let hidden = sc_decide(room, policy, relay, 0, usage)?
+        assert hidden.decision.accepted && hidden.direct_probes_sent == 0 && hidden.candidates.len() == 1
+        room.trusted_referee = true
+        room.host_kind = .Some(.PlayerHost)
+        assert sc_decide(room, policy, relay, 0, usage)?.decision.failure == .Some(.PolicyRefused)
+    }
+}
+
+priv struct ScAdapter {
+    available: bool = true
+    encrypted: bool = true
+    authenticated: bool = true
+    authorized: bool = true
+}
+
+impl CustomSecureTransportAdapter for ScAdapter {
+    fn provider_name(_a: ScAdapter) -> str { "game" }
+    fn is_encrypted(a: ScAdapter) -> bool { a.encrypted }
+    fn is_authenticated(a: ScAdapter) -> bool { a.authenticated }
+    fn per_seat_authorized(a: ScAdapter) -> bool { a.authorized }
+    fn handshake_ready(a: ScAdapter) -> bool { a.available }
+    fn seal_frame(mut _a: ScAdapter, _plain: [u8]) -> Vec<u8> fails { SecureUdpError } { fail .ProviderUnavailable }
+    fn open_frame(mut _a: ScAdapter, _wire: [u8]) -> Vec<u8> fails { SecureUdpError } { fail .ProviderUnavailable }
+}
+
+priv fn sc_refused(adapter: ScAdapter, expected: SecureUdpError) needs { std.sys.Net } {
+    let local = std.sys.SocketAddr.localhost(0)
+    match try ConsensusProviderSocket.custom(local, local.with_port(7001), sc_cfg(0),
+        .Custom { provider_name: "game" }, adapter) {
+        .Ok { value } => {
+            value.close()
+            assert false
+        }
+        .Err { error } => assert error == expected
+    }
+}
+
+test "SecureConsensus Development stays on loopback and unavailable or weak Custom fails closed" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let local = std.sys.SocketAddr.localhost(0)
+        let remote = std.sys.SocketAddr.parse("198.51.100.10:40000")?
+        for pair in [(remote, local.with_port(7001)), (local, remote)] {
+            match try ConsensusProviderSocket.development(pair.0, pair.1, sc_cfg(0)) {
+                .Ok { value } => {
+                    value.close()
+                    assert false
+                }
+                .Err { error } => assert error == .DevelopmentRequiresLoopback
+            }
+        }
+        sc_refused(ScAdapter { available: false }, .ProviderUnavailable)
+        sc_refused(ScAdapter { encrypted: false }, .EncryptionRequired)
+        sc_refused(ScAdapter { authenticated: false }, .AuthenticationRequired)
+        sc_refused(ScAdapter { authorized: false }, .SeatAuthorizationRequired)
+        let peer = ConsensusProviderSocket.development(local, local.with_port(7001), sc_cfg(0))?
+        defer { peer.close() }
+        let inbound = ConsensusProviderSocket.development(local, peer.local_addr(), sc_cfg(0))?
+        defer { inbound.close() }
+        peer.register_peer(inbound.local_addr())?
+        assert (try peer.register_peer(remote)) is .Err { error: .DevelopmentRequiresLoopback }
+        let config = myaku_net.ConsensusConfig { room_id: 99 }
+        let coordinator = inbound.coordinator(config)?
+        defer { coordinator.close() }
+        let client = peer.client(config)?
+        defer { client.close() }
+        let denied: Option<()> = try client.send_input(sc_input(0, 0))
+        assert denied.is_none()
+        let sample = sc_input(0, 0)
+        peer.send_development(client.provider_input(peer, sample)?)?
+        assert inbound.wait_readable(SC_WAIT)?
+        let .Some(req) = inbound.recv_development()? else { fail SecureUdpError.Timeout }
+        assert coordinator.process_provider(inbound, req)?.is_none()
+        let row = coordinator.inner.close_tick()?
+        assert row.entries[0] == .Submitted { input: sample }
+        inbound.send_development(.DecisionBatch { decisions: [row.clone()] })?
+        assert peer.wait_readable(SC_WAIT)?
+        let .Some(reply) = peer.recv_development()? else { fail SecureUdpError.Timeout }
+        client.receive_provider(peer, reply)?
+        assert client.archive()[0] == row
+    }
+}
+
+priv linear struct ScLiveAdapter {
+    peer: SecureConsensusPeer
+}
+
+impl CustomSecureTransportAdapter for ScLiveAdapter {
+    fn provider_name(_a: ScLiveAdapter) -> str { "live" }
+    fn is_encrypted(a: ScLiveAdapter) -> bool { a.peer.ready() }
+    fn is_authenticated(a: ScLiveAdapter) -> bool { a.peer.ready() }
+    fn per_seat_authorized(a: ScLiveAdapter) -> bool { a.peer.ready() }
+    fn handshake_ready(a: ScLiveAdapter) -> bool { a.peer.ready() }
+    fn seal_frame(mut a: ScLiveAdapter, plain: [u8]) -> Vec<u8> fails { SecureUdpError } {
+        a.peer.link.codec.seal_data(plain)?
+    }
+    fn open_frame(mut a: ScLiveAdapter, wire: [u8]) -> Vec<u8> fails { SecureUdpError } {
+        a.peer.link.codec.open_data(wire)?
+    }
+}
+
+priv fn ScLiveAdapter.close(move a: ScLiveAdapter) needs { std.sys.Net } {
+    let ScLiveAdapter { peer } = move a
+    peer.close()
+}
+
+test "SecureConsensus Custom uses the selected live adapter in both directions" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Live } {
+        let local = std.sys.SocketAddr.localhost(0)
+        let relay = SecureUdpSocket.bind(local)?
+        defer { relay.close() }
+        let f = ScForwarder.new()
+        let cfg = sc_cfg(0)
+        let ScPair { host, guest, .. } = sc_pair(cfg, sc_ticket(cfg), relay, mut f, false)?
+        let client = ScLiveAdapter { peer: move guest }
+        defer { client.close() }
+        let server = ScLiveAdapter { peer: move host }
+        defer { server.close() }
+        let mode: TransportSecurityMode = .Custom { provider_name: "live" }
+        let inbound = ConsensusProviderSocket.custom(local, local.with_port(7001), cfg, mode, server)?
+        defer { inbound.close() }
+        let outbound = ConsensusProviderSocket.custom(local, inbound.local_addr(), cfg, mode, client)?
+        defer { outbound.close() }
+        inbound.register_peer(outbound.local_addr())?
+        let config = myaku_net.ConsensusConfig { room_id: 99 }
+        let c = inbound.coordinator(config)?
+        defer { c.close() }
+        let a = outbound.client(config)?
+        defer { a.close() }
+        let sample = sc_input(0, 0)
+        outbound.send_custom(mut client, a.provider_input(outbound, sample)?)?
+        assert inbound.wait_readable(SC_WAIT)?
+        let .Some(proposal) = inbound.recv_custom(mut server)? else { fail SecureUdpError.Timeout }
+        assert c.process_provider(inbound, proposal)?.is_none()
+        let row = c.inner.close_tick()?
+        assert row.entries[0] == .Submitted { input: sample }
+        inbound.send_custom(mut server, .DecisionBatch { decisions: [row.clone()] })?
+        assert outbound.wait_readable(SC_WAIT)?
+        let .Some(decision) = outbound.recv_custom(mut client)? else { fail SecureUdpError.Timeout }
+        a.receive_provider(outbound, decision)?
+        assert a.archive()[0] == row
+        assert client.peer.summary()?.packets_sent == 1 && server.peer.summary()?.packets_sent == 1
+    }
+}
+
+test "SecureConsensus automatic routing falls back when a reachable direct path fails sample admission" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let local = std.sys.SocketAddr.localhost(0)
+        let relay = SecureUdpSocket.bind(local)?
+        defer { relay.close() }
+        let responder = UdpProbeResponder.bind(local)?
+        defer { responder.close() }
+        let probe = UdpRouteProber.bind(local, false, [17; 32])?
+        defer { probe.close() }
+        let count: u64 = 0
+        let room = sc_room(responder.local_addr(), .AutoPreferredDirect)
+        let result = resolve_live_connectivity(mut probe, room, sc_policy(.AutoPreferredDirect),
+            [LiveRelayEndpoint { provider: "local", addr: relay.local_addr() }], myaku_net.RelayBudgetUsage {},
+            myaku_net.BuiltinSecureProvider {}.capabilities(), 0, myaku_net.DefaultConnectivitySelector {}) {
+            count += 1
+            if count < 3 { let _ = try responder.respond_once(SC_WAIT) }
+            if count > 3 { let _ = try sc_health(relay) }
+        }?
+        assert result.candidates[0].reachable && result.candidates[0].probe.sample_count == 2
+        assert result.decision.accepted && result.decision.selected_path is .Some(.Relay { .. })
+        assert result.decision.trace.selection_reason.contains("latency")
+    }
+}
