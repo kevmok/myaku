@@ -270,6 +270,15 @@ pub fn embedded_shipping_msl_shaders_analytic_particles() -> CookedShaderSet {
     CookedShaderSet { blobs: move blobs, entries: analytic_particle_shader_indices().to_vec() }
 }
 
+pub fn embedded_shipping_msl_shaders_cinematic() -> CookedShaderSet {
+    let blobs: Vec<Vec<u8>> = []
+    fullscreen_msl(mut blobs)
+    atmosphere_light_msl(mut blobs)
+    wet_ssr_msl(mut blobs)
+    motion_blur_msl(mut blobs)
+    CookedShaderSet { blobs: move blobs, entries: [FULLSCREEN_VS, ATMOSPHERE_LIGHT_FS, WET_SSR_FS, MOTION_BLUR_FS] }
+}
+
 pub fn embedded_shipping_msl_shaders_graphics() -> CookedShaderSet {
     let blobs: Vec<Vec<u8>> = []
     graphics_msl(mut blobs)
@@ -308,6 +317,7 @@ pub fn embedded_msl_shaders() -> draw.CookedShaderSet {
     let st_paint = draw.embedded_shipping_msl_shaders_style_paint()
     let vfx = draw.embedded_shipping_msl_shaders_vfx()
     let analytic = draw.embedded_shipping_msl_shaders_analytic_particles()
+    let cinematic = draw.embedded_shipping_msl_shaders_cinematic()
 
     let blobs: Vec<Vec<u8>> = []
     push_range(mut blobs, s0.blobs, 0, s0.blobs.len())
@@ -336,6 +346,7 @@ pub fn embedded_msl_shaders() -> draw.CookedShaderSet {
     push_range(mut blobs, st_paint.blobs, 1, st_paint.blobs.len())
     push_range(mut blobs, vfx.blobs, 0, vfx.blobs.len())
     push_range(mut blobs, analytic.blobs, 0, analytic.blobs.len())
+    push_range(mut blobs, cinematic.blobs, 1, cinematic.blobs.len())
     draw.CookedShaderSet.from_loaded(move blobs)
 }
 
@@ -414,6 +425,7 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
     style_lit:frag style_terrain:frag style_retro style_retro_lbs:vert style_retro_dqs:vert \
     style_retro_instanced:vert style_retro_wind:vert style_retro_depth:frag style_retro_terrain \
     style_resolve:frag style_point:frag style_tensor:frag style_tensor_blur:frag style_oil:frag vfx particle_analytic \
+    atmosphere_light:frag wet_ssr:frag motion_blur:frag \
     debug_draw greybox_grid:frag vfx_overdraw:frag; do
     name=${program%%:*}
     # The player reads the main manifest and its binding table. Keep even the
@@ -440,6 +452,7 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
         style_lit|style_terrain|style_retro|style_retro_lbs|style_retro_dqs|style_retro_instanced|style_retro_wind|style_retro_depth|style_retro_terrain|style_resolve|style_point|style_tensor|style_tensor_blur|style_oil) family=StylePrograms ;;
         vfx) family=Vfx ;;
         particle_analytic) family=AnalyticParticles ;;
+        atmosphere_light|wet_ssr|motion_blur) family=CinematicEffects ;;
         debug_draw|greybox_grid|vfx_overdraw) family=StudioDev ;;
         *) echo "Unknown shader family: $name" >&2; exit 1 ;;
     esac
@@ -498,6 +511,13 @@ for program in quad cube text object_id uniform_pattern batch2d batch2d_id shado
             contact_filter.frag) samplers=2 contact_filter_fs=$index ;;
             terrain3d.frag) uniforms=3 samplers=9 ;;
             vfx.frag) samplers=5 ;;
+            atmosphere_light.frag) samplers=4 uniforms=3 ;;
+            wet_ssr.frag)
+                samplers=4 uniforms=2
+                diff -u <(sed -n '/^cbuffer PbrSceneUniform/,/^};/p' shaders/src/pbr_scene.hlsli) \
+                    <(sed -n '/^cbuffer PbrSceneUniform/,/^};/p' shaders/src/wet_ssr.frag.hlsl)
+                ;;
+            motion_blur.frag) samplers=2 ;;
             vfx_overdraw.frag) samplers=4 ;;
             water3d.frag) uniforms=3 samplers=6 ;;
             sky_hdr.frag) samplers=1 ;;
@@ -604,6 +624,9 @@ PYTHON
                 terrain3d.vert) layout="0 64" ;;
                 terrain3d.frag|style_retro_terrain.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 752 768 784 800 0 256 272 288 304 320 336 0 16 80 96 112 816 352 128" ;;
                 water3d.vert) layout="0 64 80 96 112 128 144 272 400" ;;
+                atmosphere_light.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 752 768 784 800 0 256 272 288 304 320 336 0 64 128 144 160 176 192 208 224 240 256 272 288 304 320 816 352 336" ;;
+                wet_ssr.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 752 768 784 800 0 64 128 144 160 176 816 192" ;;
+                motion_blur.frag) layout="0 64 128 192 208 224 240 304 368 432 448" ;;
                 water3d.frag) layout="0 16 32 48 64 80 96 112 120 124 128 132 136 140 144 208 352 448 544 640 736 752 768 784 800 0 256 272 288 304 320 336 0 16 32 48 64 80 144 160 176 192 208 224 352 816 352 480" ;;
                 sky_hdr.frag) layout="0 64 80 96" ;;
                 depth_cutout_instanced.vert) layout="0 64 128 192 0 0 64 0 80" ;;
@@ -701,7 +724,7 @@ PYTHON
     printf '}\n' >> "$target_fb"
 done
 for manifest in "${manifests[@]}" "${spirv_manifests[@]}"; do printf '\n]}\n' >> "$manifest"; done
-if (( index != 98 || studio_count != 4 || shipping_count != 81 || storage_count != 25 )); then
+if (( index != 101 || studio_count != 4 || shipping_count != 84 || storage_count != 25 )); then
     echo "Unexpected stage counts: total=$index studio=$studio_count shipping=$shipping_count storage=$storage_count" >&2
     exit 1
 fi
