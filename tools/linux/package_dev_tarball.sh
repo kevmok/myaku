@@ -59,8 +59,8 @@ for token, value in {"DIM":"2d", "UPPER":"2D", "GAME":"arcade_aim2d.ArcadeAim2D"
 allowed = pathlib.Path("tests/isolation/generic.assets.allow").read_text().splitlines()
 generic = [p for p in allowed if not p.startswith("shaders/")]
 shaders = [p.removesuffix(".metal") + ".spv" for p in allowed if p.endswith(".metal")]
-if len(set(shaders)) != 81:
-    sys.exit("expected exactly 81 shipping shaders")
+if len(set(shaders)) != 84:
+    sys.exit("expected exactly 84 shipping shaders")
 creator = (project / "assets.allow").read_text().splitlines()
 for name, source, files in [("sandbox", pathlib.Path("."), generic), ("creator", project, creator)]:
     base = work / name

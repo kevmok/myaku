@@ -115,12 +115,12 @@ function Expand-VerifiedBundle($Zip, $Destination, $Digests) {
     $flat = [IO.File]::ReadAllText("$cooked/manifest.json") | ConvertFrom-Json
     if ($sdk.shader_manifest_path -cne 'shaders/cooked/manifest.json' -or
         $sdk.shader_manifest_sha256 -ne $Digests["$name/sdk/shaders/cooked/manifest.json"] -or
-        $flat.shaders.Count -ne 94) { throw 'Wrong SDK shader index' }
+        $flat.shaders.Count -ne 97) { throw 'Wrong SDK shader index' }
     $blobs = @{}
     foreach ($doc in 'dxil_manifest.json','studio_dxil_manifest.json') {
         $record = [IO.File]::ReadAllText("$cooked/$doc") | ConvertFrom-Json
         $studio = $doc -ceq 'studio_dxil_manifest.json'
-        $count = if ($studio) { 4 } else { 94 }
+        $count = if ($studio) { 4 } else { 97 }
         if ($record.format -cne 'dxil' -or $record.manifest.shaders.Count -ne $count) { throw "Invalid $doc" }
         for ($i=0; $i -lt $count; $i++) {
             $row = $record.manifest.shaders[$i]
