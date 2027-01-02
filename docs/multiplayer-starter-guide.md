@@ -1,6 +1,8 @@
 # Build a two-seat rally
 
-Use the installed Myaku SDK and Blood 0.0.30 in an empty directory.
+Use Myaku SDK 0.4.0 or newer and Blood 0.0.30 in an empty directory.
+If `myaku new` reports a missing consensus or automatic state codec API,
+install a compatible SDK and run the command again.
 
 ```sh
 myaku new my-rally --template multiplayer
@@ -11,7 +13,8 @@ myaku play .
 ```
 
 Move the near paddle with Left and Right. Hold Space to return the ball.
-The far paddle is a practice bot. Change bindings in `actions.json` while
+The far paddle is a practice bot. A player wins at 11 points and the next
+game starts automatically. Change bindings in `actions.json` while
 keeping action indices stable. `multiplayer3d` is an alias for `multiplayer`.
 
 ## Check a delayed return
@@ -26,12 +29,44 @@ blood test --frozen --release --engine native .
 blood run --frozen . -- --mp-check --json
 ```
 
-The check runs locally with two clients. It holds back the far paddle's
-swing for one tick. The near client predicts a point, then corrects it to
-a return. Only the later confirmed point plays a cue. Compare `practice`,
-`hosted`, `neutral` and `authoritative` in the JSON. Each should have the
-same hash, score, events and one cue. The referee stamps the authoritative
-result. The neutral server only closes inputs.
+The check sends proposals and decisions through `MemoryNet` with one tick
+of latency each way (about 33 ms round trip at 60 Hz). Use
+`--mp-check --latency-ticks 2 --json` for a slower link. The near client's
+return packet takes one extra tick. The client predicts a point, then
+corrects it to a return. Only the later confirmed point plays a cue.
+Compare `practice`, `hosted`, `neutral` and `authoritative` in the JSON.
+Each should have the same hash, score, events and one cue.
+
+## Export and inspect a match
+
+Run the compiled game from the project root so it reads your `game.json`
+and `actions.json`. For a checkout-generated project, build it once and
+pass flags to the executable.
+
+```sh
+blood build --frozen . -o rally
+./rally --contract-json
+./rally --room refereed
+./rally --mp-check --record-out match.json --json
+myaku net analyze .
+myaku net debug inspect-record match.json --project .
+```
+
+`--contract-json` prints the project's `ClientBuildContract` alone. It
+matches `build_contract` in the check report. A successful export sets
+`record_written` and saves a Verified `PortableMatchRecord` from the
+refereed room. The record includes the starting state, every finalized
+decision, both clients' hashes at each tick and the referee's scores and
+hashes. At 60 Hz the 75 decisions are numbered 0 through 74.
+
+The analyzer runs your project to check repeatability, checkpoint restore,
+rollback and prediction changes. `checkpoint_bytes` measures the encoded
+tick-32 checkpoint. `bandwidth_kbps` counts both players' proposal and
+decision payloads over the simulated match. If a restore loses a field,
+look at `checkpoint_first_divergent_tick` and
+`checkpoint_first_divergent_field` before exporting again. The inspector
+compares the saved contract with the project you pass to `--project`.
+Keep the matching project revision available to inspect old recordings.
 
 ## Edit the rules
 
@@ -41,13 +76,20 @@ and multiplayer call that step. `Presenter` reads the game and owns the
 camera, mesh and material handles. Keep device input and drawing out of
 the shared step.
 
+The contract hashes the rule constants, including serve and return speeds,
+paddle movement and bounds, table dimensions, ball radius, win score and
+tick rate. **Bump `revision` in `v2_meta()` whenever you change a rule
+formula.** Add new tuning constants to `rules_hash()`. Project name, entry
+scene and seat count identify the content.
+
 1. Change `pub const BOUNCE_SPEED: f32 = 5.4` to `6.2`.
-2. Add `pub ball_spin: f32 = 0.0` inside `RallyState`. In the paddle hit
-   branch replace `s.velocity_x = offset * 2.0` with these two lines.
+2. In `v2_meta()`, change `revision: 1` to `revision: 2`.
+3. Add `pub ball_spin: f32 = 0.0` inside `RallyState`. In the paddle hit
+   branch replace `s.velocity_x = offset * RETURN_GAIN` with these two lines.
 
 ```blood
 s.ball_spin = offset * 0.5
-s.velocity_x = offset * 2.0 + s.ball_spin
+s.velocity_x = offset * RETURN_GAIN + s.ball_spin
 ```
 
 Repeat the check. Both `schema_hash` and the final hash should change.
@@ -57,6 +99,12 @@ The derived schema and `AutoStateCodec` include spin automatically.
 Leave `src/mp_check.blood`, the checkpoint code and the debugger alone.
 
 ## Choose session policies
+
+Use `--room practice`, `--room hosted`, `--room neutral` or `--room refereed`
+to enter a local session and print its admitted room descriptor. Practice
+runs offline. Hosted uses a player coordinator. Neutral finalizes inputs
+without a referee. Refereed runs the game on the coordinator and stamps
+each decision.
 
 `choose_room` in `src/mp_check.blood` maps a menu choice to the Net 13
 session controller. It uses local room descriptions and simulated timing.
