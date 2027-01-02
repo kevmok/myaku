@@ -39,17 +39,29 @@ Each should have the same hash, score, events and one cue.
 
 ## Export and inspect a match
 
-Run the compiled game from the project root so it reads your `game.json`
-and `actions.json`. For a checkout-generated project, build it once and
-pass flags to the executable.
+For a pinned project, pass game arguments after `--`. The game runs from
+the project root, so a relative record path lands beside `game.json`.
+
+```sh
+myaku sdk run . -- --mp-check --record-out match.json --json
+```
+
+For a checkout-generated project, build and run from the project root.
 
 ```sh
 blood build --frozen . -o rally
 ./rally --contract-json
 ./rally --room refereed
 ./rally --mp-check --record-out match.json --json
-myaku net analyze .
-myaku net debug inspect-record match.json --project .
+```
+
+In either project, analyze the rally and inspect the record. Use
+`--trusted-operator local` for the record you just created on this machine.
+Only trust an operator whose identity you can verify.
+
+```sh
+myaku net analyze . --seats 2 --seed 1
+myaku net debug inspect-record match.json --project . --trusted-operator local
 ```
 
 `--contract-json` prints the project's `ClientBuildContract` alone. It
@@ -63,7 +75,9 @@ The analyzer runs your project to check repeatability, checkpoint restore,
 rollback and prediction changes. `checkpoint_bytes` measures the encoded
 tick-32 checkpoint. `bandwidth_kbps` counts both players' proposal and
 decision payloads over the simulated match. If a restore loses a field,
-look at `checkpoint_first_divergent_tick` and
+the check prints JSON and exits with status 1. The skipped checks have
+`null` values for `rollback_passed` and `causal_passed`.
+Look at `checkpoint_first_divergent_tick` and
 `checkpoint_first_divergent_field` before exporting again. The inspector
 compares the saved contract with the project you pass to `--project`.
 Keep the matching project revision available to inspect old recordings.
