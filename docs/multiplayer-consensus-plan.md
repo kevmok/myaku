@@ -1,6 +1,6 @@
 # Multiplayer for creator games
 
-**[v0.4.0](roadmap.md#multiplayer-for-creator-games) · Net 09–13** introduced the playable match. **[v0.4.1](roadmap.md#multiplayer-creator-tools) · Net 14–16** added creator tools. **[v0.4.2](roadmap.md#self-hosted-multiplayer-services) · Net 17–20** added self-hosted services. See the [next three releases](#multiplayer-follow-up) for Net 21–28. Read [AGENTS.md](../AGENTS.md) and [the architecture](architecture.md#multiplayer-reference--purrnet-cheetah).
+**[v0.4.0](roadmap.md#multiplayer-for-creator-games) · Net 09–13** introduced the playable match. **[v0.4.1](roadmap.md#multiplayer-creator-tools) · Net 14–16** added creator tools. **[v0.4.2](roadmap.md#self-hosted-multiplayer-services) · Net 17–20** added self-hosted services. See the [release order for Net 21–36](#multiplayer-follow-up). Read [AGENTS.md](../AGENTS.md) and [the architecture](architecture.md#multiplayer-reference--purrnet-cheetah).
 
 **Reuse Net 01–08 from [v0.3.6](releases/v0.3.6.md).** Net 01–03 cover the in-memory session, snapshots, Tear, lobby and reconnects. Net 04–06 cover development UDP and the optional GameNetworkingSockets binding. Net 07–08 prove two-process recovery and [installed host/join](multiplayer.md#what-runs) with external project inputs. Keep those tests passing. The sandbox runs engine code, so its `MATCH` result cannot prove the creator's simulation ran.
 
@@ -13,6 +13,7 @@
 | [Automatic multiplayer with optional controls](#automatic-multiplayer-with-optional-controls) | Creators write deterministic rules and supply inputs by seat. Myaku handles synchronization and rollback. Keep advanced settings outside the gameplay step. |
 | [Automatic state management](#automatic-state-management) | Creators declare the authoritative state once. Myaku derives checkpoints, restoration, tick hashes and field diagnostics for supported types. Allow custom codecs for specialized storage. |
 | Native Blood netcode | Study Cheetah as a primary reference. Keep Myaku's pure step, typed events, checkpoint format and observability. No Cheetah runtime, compiler, protocol or hosted account required. |
+| [Modular multiplayer](#modular-multiplayer) | Ship a complete first-party stack. Developers can configure, extend or replace individual systems through documented Blood interfaces. Report which guarantees the selected combination preserves. |
 | Independent transport and authority | Keep packet delivery behind `NetTransport`. The session owns the clock, input deadlines, seat membership and recovery. Players choose a room. The room supplies its policy. |
 | [Secure multiplayer by default](#net-21--secure-multiplayer-by-default) | Require authenticated, encrypted public connections with individual seat authorization. Developers can supply trusted providers while keeping the game fully self-hostable. |
 | Developer-controlled matchmaking | Myaku measures connection quality and enforces the room's [latency policy](#latency-and-matchmaking). The game or its backend chooses opponents, teams and server. |
@@ -26,13 +27,20 @@
 | [Match verification per playlist](#match-verification-and-anti-cheat) | Developers choose Casual, Consensus, Verified, Competitive or Custom for each playlist. The game decides which evidence it requires before accepting a result. |
 | [Self-hosting for every service](#self-hosted-multiplayer-services) | Define independent provider interfaces as the room and join flows take shape. Every required role must have a first-party, self-hostable implementation. Keep third-party accounts and hosted services optional. |
 | [Who can host](#who-can-host) | Developers can allow player hosting, community servers or both per playlist. A dedicated server can run a neutral coordinator alone or with a live referee. |
-| A real creator game proves the engine | Use 3D ping-pong singles and doubles. Keep paddles, alternating hitters and scoring in the example. Keep engine contracts reusable across 2D and 3D games. Preserve the existing snapshot path and single-seat projects. |
+| [Game-defined inputs and commands](#net-29--game-defined-inputs-and-commands) | Developers declare controls and commands in Blood. Myaku supplies defaults for every stage. Creators can override each stage independently while retaining replay and field diagnostics. |
+| [Larger multiplayer sessions](#net-30--larger-multiplayer-sessions) | Developers set player counts per playlist. Myaku benchmarks the actual game and offers advice without changing the configured limit. |
+| [Visual corrections](#net-31--visual-correction-smoothing) | Myaku adapts smoothing to connection quality and correction size. Developers can override it at runtime and measure the added visual delay. |
+| [Verified late joining](#net-32--verified-late-joining) | A playlist sets the minimum evidence required before a joining player can take control. |
+| [Selective prediction](#net-33--selective-prediction) | Choose which permitted objects to simulate ahead. Measure the cost and accuracy of each choice. |
+| [Hidden state](#net-34--hidden-state-and-visibility) | The authority filters data by audience, including during recovery and replay. |
+| [Multiplayer live editing](#net-35--multiplayer-live-editing) | Creators control who can edit a development session. Shared gameplay changes take effect at the same tick. Structural edits require a validated migration. |
+| [World streaming and sharding](#net-36--world-streaming-and-sharding) | Stream nearby regions first. Split authority only after measuring a bottleneck in one world. |
 
 **Preferred default.** Recommend Authoritative Consensus for eligible games. One self-hosted process closes inputs and runs the live referee. Keep coordinator-only rooms and player hosting available. [Net 15](#net-15--determinism-diagnostics) explains when another supported model fits better. A recommendation never changes an existing project's settings or a running room.
 
 **Open for measurement.** Measure the effects of input lead, prediction depth and history storage on latency, corrections, CPU and memory. The initial timing and missed-input policies below are testable starting points. Record changes against the same rally and network schedule.
 
-**Scope.** A local list, direct joins and a private invite are sufficient for the first session proof. The v0.4.2 services support self-hosting. Net 22 adds live viewing for a public match in a persistent lobby. Net 23 adds configurable spectator and broadcast controls. Myaku-operated hosting, managed regional infrastructure, sharding, hidden-state replication and partial prediction remain separate decisions.
+**Scope.** Ping pong is the first test game. Paddles, swings, alternating hitters and scoring belong to that project. Use an independent racing game to prove that a creator can define different controls and room sizes with the installed SDK. Keep single-seat projects and the existing snapshot path working. Myaku-operated hosting and managed regional infrastructure remain separate decisions.
 
 ## Requirement — one game, zero gameplay changes between sessions
 
@@ -53,6 +61,30 @@ The creator writes one Blood simulation for movement, spin, contact, scoring and
 **Myaku derives what it needs from that declaration.** Use the same stable field order and identities for exact checkpoint capture and restore, authoritative hashes and field comparisons. Every supported field participates automatically, including new fields. Report an unsupported type at build time with its field path and a remedy. A creator can supply a custom codec for that type or optimize storage for a supported type. Require the same fresh-instance restore and replay checks for both paths.
 
 **Keep synchronization specific to the session.** Consensus peers reproduce the state from finalized inputs. Adding a field does not send it over the network every tick. Keep [exact checkpoints, network snapshots and presentation snapshots](architecture.md#day-one-invariants-preventing-a-later-rewrite) separate. Record the state schema version with checkpoints and replays. Reject incompatible data before mutating a running match.
+
+## Modular multiplayer
+
+**Decision 30.** Developers can use Myaku's complete first-party stack, customize one policy or replace individual systems through documented, versioned Blood interfaces. Keep each built-in implementation usable without a third-party dependency or managed account. For example, a studio can use its own matchmaker and transport while keeping Myaku's lobbies, Consensus, rollback and replay tools.
+
+| Replaceable systems | Contract to preserve or explicitly declare unsupported |
+|---|---|
+| Transports and relays | Delivery properties, payload limits, connection events and route changes. Forwarding traffic grants no authority. |
+| Serialization and compression | Schema identity, size bounds, canonical values and round trips for recorded inputs. |
+| Prediction and reconciliation | Provisional inputs, correction boundaries, checkpoint restoration and event deduplication. |
+| Consensus and other authority models | Who finalizes each tick, how decisions are ordered and how authority transfers. |
+| Replication and visibility | Permitted state per audience, baseline changes and recovery without disclosing hidden data. |
+| Authentication, identity, lobbies and matchmaking | Stable participant identity, admission, seat ownership, room discovery and queue outcomes. |
+| Server orchestration | Allocation, readiness, recovery and graceful shutdown of rooms. |
+| Anti-cheat and verification | Evidence source, trust requirements, result status and reasons for rejection. |
+| Spectating, replay and diagnostics | Authorized views, available history, revision metadata, trace fields and evidence quality. |
+
+**Integration.** Bind implementations at session setup. Document inputs, outputs, ordering, lifecycle, errors, resource bounds and a working replacement example for each interface. Keep provider handles and platform calls outside the pure step. An adapter may implement several interfaces together. For an optional integration such as [Cheetah's custom engine API](https://purrnet.dev/docs/cheetah/custom-engine), identify which runtime owns simulation, timing and history. Do not run competing authorities or assume replay formats are interchangeable.
+
+**Compatibility.** Each implementation declares its capabilities and requirements. Check the selected combination against the playlist at [admission](#net-25--version-and-content-compatibility). Compare shared protocol and gameplay semantics while allowing compatible local implementations to differ. Explain which optional features become unavailable. Refuse a missing required capability with the responsible component and a remedy. Never silently weaken security, visibility or verification. Record the versions and dependencies needed to reproduce the match.
+
+**Conformance.** Publish the same contract tests for built-in and custom implementations with the SDK. Run them individually and in mixed configurations. Extend [Net 15](#net-15--determinism-diagnostics) and [Net 27](#net-27--network-testing-and-load-testing) to report each guarantee as passed, failed, unsupported or unverified through CLI, JSON and MCP. Distinguish a declared capability from observed test results. Include the build, configuration, scenario and first failure.
+
+**Exit evidence.** From an external game, replace only the transport, then only the predictor, then both. Keep gameplay code unchanged. For identical finalized inputs, compare state hashes and event IDs with the built-in run. Force a correction and replay from a checkpoint. Try an adapter without rollback in a playlist where it is optional and one where it is required. Verify the reported limitation in the first and refusal before play in the second. Restore all defaults and run without external services.
 
 ## Who can host
 
@@ -171,7 +203,7 @@ Every player can know the ball and paddle positions in ping pong. Adding a refer
 - **What does this client predict?** [Prediction range](https://purrnet.dev/docs/cheetah/multiplayer/settings/prediction) limits how much a client simulates ahead. A distant object can still be visible without being predicted.
 - **Which server runs this area?** [Sharding](https://purrnet.dev/docs/cheetah/multiplayer/settings) divides a large world across servers by position. That choice alone determines neither what a client receives nor what it predicts.
 
-Keep these as separate design options beyond the v0.4.0 ping-pong proof. A game with private state should only offer sessions that enforce its visibility rules.
+Evaluate [prediction](#net-33--selective-prediction), [disclosure](#net-34--hidden-state-and-visibility) and [server placement](#net-36--world-streaming-and-sharding) independently. A game with private state should only offer sessions that enforce its visibility rules.
 
 ## The first experiment — one disputed swing
 
@@ -350,15 +382,21 @@ Deploy the [headless verifier](#match-verification-and-anti-cheat) independently
 
 ## Multiplayer follow-up
 
-The step numbers identify work items. Use this release order to plan implementation.
+The step numbers identify work items. Use this release order to plan implementation. Apply [Decision 30](#modular-multiplayer) as each system ships. Start with transport and relay contracts in Net 21 and 28. Add capability checks in Net 25 and reusable conformance scenarios in Net 27.
 
 | Planned release | Steps | What must work together |
 |---|---|---|
 | [v0.4.3](roadmap.md#secure-connections-and-player-hosting) | Net 21, 28 | Prove secure player and community hosting across two networks. Enforce the developer's hosting choices on every join path. |
 | [v0.4.4](roadmap.md#lobbies-spectators-and-compatibility) | Net 22, 23, 25 | Check compatibility before admission and seat changes. Run King of the Court across multiple matches in one lobby. |
 | [v0.4.5](roadmap.md#bandwidth-server-capacity-and-testing) | Net 24, 26, 27 | Measure traffic and capacity, scale independent rooms and reproduce failures from a saved scenario. |
+| [v0.4.6](roadmap.md#game-defined-inputs-and-larger-matches) | Net 29–30 | Run an external 12-player race. Target 64 active seats in one room and let creators benchmark their own player counts. |
+| [v0.4.7](roadmap.md#corrections-late-joins-and-live-editing) | Net 31, 32, 35 | Correct the rendered view, verify late joins and let a development team edit the running game together. |
+| [v0.4.8](roadmap.md#selective-prediction-and-private-state) | Net 33–34 | Predict selected objects and support private state through filtered authoritative snapshots. |
+| [On measured demand](roadmap.md#demand-driven-engine-scaling-v040) | Net 36 | Stream a real world on one server and measure when to split it. |
 
 For v0.4.3, use a configured relay spending limit and a focused two-client test. Save the inputs, route changes and results so v0.4.5 can reuse the scenario in the general test runner. The full bandwidth manager and load-testing tools ship in v0.4.5.
+
+**While building Net 21–28**, isolate the current input format behind its version. Carry the game's schema identity, payload bounds and room capacity through admission, delivery, testing and recording. Keep new services independent of the table, the number of controllers on a device and the current four-seat arrays. Net 29–30 migrate those existing formats and limits.
 
 ### Net 21 — Secure multiplayer by default
 
@@ -523,6 +561,148 @@ Use this as a configurable ping-pong example. Two players compete while two othe
 
 **Exit evidence.** Test all four policies in v0.4.3 with two live installed ping-pong clients on separate networks. Join by invite without manual port forwarding. Demonstrate a direct connection, an initial relay fallback and a lost direct path mid-rally. Verify the same authority and seats, one cue per point and replay parity with finalized inputs. Confirm zero relay allocations under Direct only and zero direct peer probes or address disclosure under Relay only. Test a custom selector, a relay outage and a denied budget. Record actual routes separately from injected faults. Repeat through [Net 27](#net-27--network-testing-and-load-testing) in v0.4.5.
 
+### Net 29 — Game-defined inputs and commands
+
+**Decision 17.** The developer declares the controls and commands in the game's Blood project. Myaku derives the bounded encoding, validation, schema identity, replay reader and field diagnostics. The same declarations drive local controls, bots, recorded inputs, network play and agent tests. Keep the standard action map as a convenient starting point. See Cheetah's [custom inputs](https://github.com/PurrNet/Cheetah/blob/bc4c913dbfa635a3225472b556ea63f657f38a0c/docs/pages/input.md#L1071-L1091) and [command ownership](https://purrnet.dev/docs/cheetah/simulated-code/commands).
+
+| What the game declares | Racing example | What Myaku guarantees |
+|---|---|---|
+| Continuous input, range and precision | Steering, throttle and brake | Canonicalize before prediction. Use the same quantized value for the simulation, transmission and replay. |
+| One-shot input and its expiry | Shift up once or tap boost | Distinguish a press from a held control. A repeated packet cannot create another press. |
+| Command, payload and permitted sender | Request a tire change on the next pit stop | Identify the sender, order requests at a tick and record each request once. The game decides if the driver is eligible. |
+
+**Decision 25.** Myaku handles inputs automatically. A developer can replace any of the following behaviors in Blood and keep the other defaults. For example, a racing game can change steering precision without implementing a packet reader.
+
+- **Encoding.** Override serialization, compression, precision and quantization. A custom codec declares its version and size bound. Decoding must reproduce the canonical input and expose its fields to the debugger.
+- **Prediction.** Override prediction and extrapolation per field. A client can ease predicted steering toward center. Its guesses never decide which input the room accepts.
+- **Missing or late input.** Choose what to hold, clear, drop or buffer. Define buffer duration and expiry events. A late press may apply once on an eligible future tick. It cannot rewrite a closed tick or carry a swing into a new serve.
+- **Validation and commands.** Supply field checks, command types and execution permissions. Always enforce session bounds and seat ownership. Apply game-specific eligibility rules, such as permission to change tires, in the deterministic step.
+
+Include codec versions and rules that affect finalized inputs in admission and replay metadata. Keep local prediction settings out of compatibility checks. Record them in diagnostic traces so a creator can reproduce a visual correction.
+
+**Contract.** Keep seat, tick, sequence, connection epoch and schema identity in the session. Check sender authority, payload limits and command counts before accepting a submission. Order same-tick commands by seat and sequence. A neutral coordinator can close the ordered inputs without running game rules. Validate gameplay conditions inside the pure step. Give developers a field path and remedy for unsupported or unbounded types. Compare schemas and shared policies at [admission](#net-25--version-and-content-compatibility).
+
+**Migration.** The v0.4.2 `GameplayInputWire` and `RecordedSeatInput` encode `swing_oneshot` and table aim. Move their meaning into the sample and isolate the old format in a versioned reader. Extend the project step, checkpoints, match records, verifier and debugger together. Preserve old tapes and single-seat projects. Reject incompatible live peers before play. Keep the existing action-map workflow for games that need no custom type.
+
+**Exit evidence.** With the installed SDK, implement an external race and the ping-pong example through the same API. Add a handbrake and a pit request by editing only the racing project. In practice, player-hosted, neutral and refereed play, compare each run to its own finalized replay. Test duplicate, late, out-of-order, unauthorized and oversized requests. Restore across a command, verify a single effect and identify a changed field by its game-defined name. Replay the original v0.4.2 rally unchanged.
+
+Start the race with all defaults, then change one override at a time. Verify codec round trips, refuse an incompatible shared rule before play and accept peers with different local predictors. For identical finalized inputs, require identical state hashes and event IDs. Show a buffered press firing once and an expired press firing zero times.
+
+### Net 30 — Larger multiplayer sessions
+
+**Decision 18.** Developers set the active player count per playlist. Use 64 active players in one Consensus match as the initial engineering target. Support larger configurations without a fixed 64-seat ceiling in the protocol. Retain smaller games and local practice. [Cheetah's room limits](https://purrnet.dev/docs/cheetah/multiplayer/consensus) are a reference.
+
+**Decision 26.** Capacity recommendations are advisory. Let creators request an automatic assessment through [Net 15](#net-15--determinism-diagnostics). Use [Net 27](#net-27--network-testing-and-load-testing) to run their compiled game at the requested size and comparison sizes, including counts above 64. Use the playlist's tick rate, hosting model, representative gameplay, network conditions and performance budgets.
+
+Report the configured count, highest tested count meeting all budgets, first limiting resource and suggested changes through CLI, JSON and MCP. Include the build, hardware and test conditions. Mark untested sizes as unverified. If all tests pass, leave the upper limit unknown. If none pass, explain what failed. Preserve the developer's choice even when it exceeds the recommendation. A performance warning alone cannot block hosting or joining, resize a room or switch session models.
+
+**Separate the counts.** Distinguish local controls, network peers, active seats, spectators, queued participants and total rooms. One peer can control several authorized seats. Keep seat IDs stable across gaps, reconnects and transfers. Advertise the room's capacity and check it against the game, client, coordinator, referee and service limits before joining. Report a clear reason if a participant cannot support the selected size.
+
+**Remove the four-seat assumptions end to end.** Start with `PROJECT_MAX_SEATS`, `MAX_LOBBY_SEATS` and `CONSENSUS_MAX_SEATS`. Audit seat IDs, fixed arrays, bit masks, input ordering, membership changes, acknowledgments, relay routing, migration, match records, replay, verification and diagnostics. Size storage at setup from negotiated capacity and keep warmed kernels allocation-free. Bound packet sizes and reassembly. Deliver a complete finalized tick even when it spans packets. A missing seat must have an explicit decision. Keep local device and individual game limits independent.
+
+**Exit evidence.** Run a 12-player race in one room with independent clients. Disconnect a driver, hold the seat, reconnect and transfer the host in a player-hosted run. Verify the last seat, simultaneous inputs, a full-room refusal and a queued spectator. Use [Net 27](#net-27--network-testing-and-load-testing) to test 8, 12, 16, 32 and 64 active drivers in a single room, including loss and reordering. Compare final hashes, event counts, missed deadlines, p99 tick and rollback times, memory and traffic per client and server. Report the highest passing size separately from aggregate fleet capacity. Retain two- and four-player regression tests.
+
+Also exercise the 65th player (seat ID 64) in a 65-player room through admission, input, recovery and replay. Tighten a performance budget to trigger a warning and verify that the requested capacity and session model remain unchanged. Repeat with a peer that cannot represent the agreed seat range and report that specific incompatibility. Keep this functional check separate from sustained performance claims.
+
+### Net 31 — Visual correction smoothing
+
+**Decision 19.** Correct the simulation immediately and let presentation decide how to display the difference. Interpolation fills time between ordinary ticks. [Correction smoothing](https://github.com/PurrNet/Cheetah/blob/bc4c913dbfa635a3225472b556ea63f657f38a0c/docs/pages/views.md#L472-L481) starts from the pose the player actually saw before rollback.
+
+**Decision 27.** By default, adapt smoothing to measured latency, jitter and correction distance. Developers can override it at runtime per object, component, player or gameplay situation. Support immediate snapping with smoothing disabled, bounded blending, adaptive smoothing and custom Blood algorithms. Let the game set maximum visual distance and duration. Reset offsets on teleports, respawns and ownership changes.
+
+For example, blend the ball's position during flight and snap to the corrected pose at paddle contact. The opponent's paddle can stay adaptive while the local player's aim responds immediately. A spectator camera can use a longer blend. Keep visual offsets out of collision, aiming, authoritative state, checkpoints and scoring. Keep audio and effects tied to occurrence IDs.
+
+**Diagnostics.** In the [multiplayer debugger](#net-16--multiplayer-debugging), show which override applied, the corrected and displayed poses, the largest visible jump and time to converge. Measure added visual delay against the same input and delivery trace with smoothing disabled. Report that difference separately from total input-to-display delay.
+
+**Exit evidence.** Replay the same disputed hit and racing correction at two display rates under steady and jittery connections. Compare disabled, bounded, adaptive and custom smoothing. Switch from blending to snapping at contact while the opponent's paddle stays adaptive. Force a second correction during a blend and a teleport. Verify the reported delay, configured bounds and offset resets. Require identical finalized hashes, contact ticks, scores and cue counts.
+
+### Net 32 — Verified late joining
+
+**Decision 20.** [Net 22](#net-22--dynamic-joining-and-lobby-queues) decides when a seat may change hands. This step decides how the incoming player establishes the current state. The playlist sets the minimum evidence. A client may require stronger evidence. See [Cheetah's late-join choices](https://purrnet.dev/docs/cheetah/multiplayer/consensus/late-joiners).
+
+| Policy | How to catch up |
+|---|---|
+| Full replay | Start from the agreed initial state and execute the complete finalized history. Use only where the client may see that history. |
+| Verified checkpoint | Check the checkpoint against an independent trusted record for that room, tick and revision. Replay the finalized suffix and verify convergence. |
+| Trusted fast join | Accept a snapshot from a source the game explicitly trusts for the session. Surface that trust choice and catch up from the snapshot tick. |
+
+Show progress, remaining history and a clear reason if history is unavailable or the client cannot catch up. Enforce compatibility, authority epoch, visibility and revision changes on all three paths. A checkpoint and a matching hash supplied by the same untrusted peer are insufficient for independent verification. Fall back only within the agreed policy. Keep the joining player read-only until ready and assign control at a confirmed boundary.
+
+**Exit evidence.** Promote a queued spectator in King of the Court and reconnect a late driver. Compare the joined state with an uninterrupted run at the same tick. Exercise a bad checkpoint, missing history, an expired offer and a slow client. Verify progress reporting, no silent reduction in trust and exactly one active controller after handoff.
+
+### Net 33 — Selective prediction
+
+**Decision 21.** Let a game spend rollback time on the objects that matter to a player. Support full prediction, owned objects, nearby objects, delayed confirmed state and a game-defined selection. Offer session defaults and per-object overrides. See [Cheetah's prediction modes and range](https://github.com/PurrNet/Cheetah/blob/bc4c913dbfa635a3225472b556ea63f657f38a0c/docs/pages/settings.md#L73-L75).
+
+**Keep confirmation exact.** In full-world Consensus, every client still executes the full finalized simulation. Restrict only speculative work. In an authoritative snapshot session, predict from the permitted state and reconcile with server updates. Keep distant or excluded objects on confirmed samples. Prediction never grants visibility or authority.
+
+**Handle interactions.** Include permitted dependencies such as a trailer attached to a car. When an object enters the predicted set, start from a confirmed baseline and replay the needed inputs. When a dependency is unavailable, wait for confirmation or use a declared supported fallback. Surface unsupported combinations in [Net 15](#net-15--determinism-diagnostics). A proximity rule must account for fast objects crossing the boundary.
+
+**Exit evidence.** Run the same race under all five policies. Cross the range boundary at speed, collide with an approaching car and transfer control. Report objects predicted, CPU time, history bytes, correction distance and response delay. For the same finalized history, verify identical official results and no duplicate events. A private object must stay hidden even if selected by a custom rule.
+
+### Net 34 — Hidden state and visibility
+
+**Decision 22.** Let the game declare public, owner, team, explicit audience and authority-only data, with a custom policy for changing audiences. Enforce the decision on the trusted authority before serialization. Build on [per-viewer snapshot projection](net-play.md#network-apis) and [spectator permissions](#net-23--spectator-modes-and-permissions). Study [Cheetah's visibility model](https://purrnet.dev/docs/cheetah/multiplayer/hiding-state).
+
+**Choose a compatible session.** A full-world Consensus peer can reproduce the match. Adding a referee cannot hide cards from that peer. Require a filtered authoritative session for secret state. A player host can inspect the authority's state. Require a trusted dedicated authority if no player may know it. Apply the same rule to migration candidates and recovery.
+
+**Protect every path.** Filter objects, fields, inputs, commands, random seeds, events and derived data that would reveal a secret. Keep exact server checkpoints and private verification records separate from player snapshots, spectator feeds, client diagnostics and shareable replays. Use different baselines per audience. On a permission change, retire stale deltas and start newly visible data from a fresh permitted baseline. Revocation prevents future disclosures. Previously delivered information cannot be made secret again.
+
+**Exit evidence.** Deal a private hand and change a player's team in a second scenario. Compare what the authority, owner, opponent, former teammate and delayed spectator actually receive, including after reconnect, rewind, camera changes and replay export. Reveal one card at a confirmed tick. Verify that changing an unrevealed card leaves unauthorized views unchanged until the rules disclose a consequence. Refuse a full-world join and any migration that would expose the hand.
+
+### Net 35 — Multiplayer live editing
+
+**Decision 23.** In an opt-in development room, a developer or an authorized agent can tune shared data and change compatible Blood gameplay code while the group stays connected. Start with a two-player ping-pong lab and a referee. Use [Cheetah's Shared Play](https://github.com/PurrNet/Cheetah/blob/bc4c913dbfa635a3225472b556ea63f657f38a0c/docs/pages/shared-play.md) as a workflow reference. Keep Myaku's [transactional editing and rebuild model](architecture.md#round-trip-editing--discovery).
+
+**Decision 28.** Give each human and AI agent an individual identity in the development session. Developers can grant each permission independently, restrict it to named systems or properties, require review for selected changes and set an expiry. Joining a match or becoming its host grants no editing rights.
+
+| Permission | What it allows within the assigned scope |
+|---|---|
+| Observe | Inspect session state, diagnostics and revision history. |
+| Propose | Submit a change for review without changing the running game. |
+| Apply | Request a commit of an authorized change, subject to the review policy. |
+| Edit code | Prepare Blood code changes and state migrations. Committing code also requires Apply. |
+| Undo | Request a new revision reversing an earlier change. Check the affected scope and review rules again. |
+| Administer | Manage participants, grants, expiration and approval rules for the development session. |
+
+**Presets.** Solo gives the creator all six permissions. Trusted team lets named collaborators apply changes directly in their assigned areas. Supervised AI lets agents observe and propose while a designated developer reviews and applies changes. Customize any preset. For example, grant a trusted agent temporary Apply access to vehicle suspension and friction while scoring and inventory remain outside its scope.
+
+**Enforcement.** Use the same room authority for the lab, CLI and MCP. Check every affected field and reject a mixed-scope change as a whole. Bind required approval to the exact proposed change and base revision. The designated reviewer must have authority over the change. A revised proposal needs fresh approval. Recheck grants and approvals before committing. If a required grant expires or is revoked while an edit is pending, cancel that edit and keep the current revision. Preserve committed history. Record who proposed, approved, applied or denied each change and why.
+
+**Decision 29.** Build live editing in stages. Start with tuning and compatible Blood logic. Extend it to assets, animations, materials, UI, maps, entities and physics. Then support structural changes through validated state migration. Classify each proposal by what it affects. A visual model swap can stay local, but a model that changes collision geometry affects gameplay.
+
+**Before applying an edit**, show the required action, affected clients and reason through the lab, CLI and MCP. Check the whole proposal, including dependent assets and code.
+
+- **Apply live.** Refresh local presentation immediately. Schedule shared edits such as a scoring rule at an agreed tick once every required participant is ready.
+- **Pause together.** If a map or collider rebuild needs a stable world, pause at a confirmed boundary, stage the replacement and resume together. Keep the room and seats intact.
+- **Migrate state.** For a new field such as stamina, define how existing players initialize it. Run a deterministic, versioned conversion on a copy of the confirmed checkpoint immediately before the activation tick. Pause there if needed. Check references, pending inputs and commands, then test restore and replay. Require matching hashes from peers simulating the same state before commit. Preserve the original checkpoint and revision on failure.
+- **Restart required.** When the session cannot migrate safely, identify the incompatible field, input or dependency and explain what must change. Leave the running match intact until the developer chooses to restart.
+
+**What a developer can do.** Ask an agent to increase spin by 15%, inspect the proposed change, apply it for the next serve and compare the rally against the original. Expose propose, inspect, apply, status, undo and replay through the lab, CLI and MCP. Show the author, base revision, affected fields, participant readiness and effective tick. A playtest change stays in the session until the creator explicitly saves it to the project.
+
+1. **Propose.** Check the editor's permission and base revision. Validate a shared data patch against its typed schema. For a code change, build a candidate from trusted development sources on each required machine. Include any migration in the proposal and its approval.
+2. **Prepare.** Stage the same gameplay revision on every required simulation client and referee. The room authority records readiness against one proposal and membership epoch. Keep the old revision active while building. Reject a conflicting edit, failed build or missing acknowledgment before committing. Recheck membership when a peer leaves or the host changes.
+3. **Commit.** Record one accepted revision and effective tick in the ordered session history before that tick closes. Apply the change before stepping that tick. A client missing the committed revision must pause and catch up before advancing through it. Never allow two revisions to finalize the same tick. An undo creates a new revision at a later tick.
+4. **Replay and undo.** Preserve revisions, schema versions, migration steps, patches, required builds and assets, transition ticks and checkpoints. Rollback, late join and replay must select the correct revision for each tick and apply each transition once per traversal. Validate an inverse migration before undoing a structural edit in place. If no safe inverse exists, offer a separate replay from the saved checkpoint and explain why live undo is unavailable. Use the [debugger](#net-16--multiplayer-debugging) to compare the same inputs with and without the edit.
+
+**Isolation.** Keep editing services and source changes in the lab. Shipping players, ranked matches and ordinary room invitations cannot activate them. Keep the executable build workflow separate from community content downloads. A playtest cannot submit an official ranked result.
+
+**Exit evidence.** Change spin, then edit a compatible bounce rule in Blood. Observe both clients and the referee agree on the activation ticks. Force rollback across an edit, join a third client, undo and replay from before the first change. Compare hashes and cue counts. Test concurrent proposals, a stale revision, a failed build, lost acknowledgment and a disconnect after commit. Verify a shipping player contains no editing entry point.
+
+Exercise all three presets. Let a supervised agent propose a spin change, refuse its direct commit and have the reviewer apply the exact proposal. Reject a mixed suspension and scoring patch without changing either field. Repeat with an authorized suspension edit, then expire or revoke access between preparation and commit. Verify consistent decisions across the lab, CLI and MCP, including an out-of-scope undo.
+
+Swap an animation without changing gameplay hashes. Rebuild a collider during a synchronized pause. Add stamina to existing players, reconnect across the migration, undo it and replay the transitions. Force a migration mismatch on one client and verify everyone retains the previous revision. Submit an incompatible input change with no migration and verify the restart explanation without interrupting play.
+
+### Net 36 — World streaming and sharding
+
+**Decision 24.** Keep this work demand-driven. [Net 26](#net-26--server-lifecycle-and-autoscaling) adds capacity for independent rooms. Net 36 addresses a single world that exceeds its budget. Record the game, density, hardware, tick budget and limiting resource before splitting authority. See Cheetah's [world chunks](https://github.com/PurrNet/Cheetah/blob/bc4c913dbfa635a3225472b556ea63f657f38a0c/docs/pages/chunks.md) and [shard settings](https://github.com/PurrNet/Cheetah/blob/bc4c913dbfa635a3225472b556ea63f657f38a0c/docs/pages/settings.md#L79-L80).
+
+**First, stream on one server.** Let the game define region loading, retention and persistence. Use separate 2D and 3D spatial queries. Combine each viewer's area with their visibility permissions. Restore persistent changes when a region returns. Measure simulation, memory, traffic and loading stalls against the same world without streaming.
+
+**Then, if needed, split authority.** Support self-hosted region servers. Define which interactions can cross a boundary and how far they reach. Give every entity one authority per tick, a stable ID and a recorded handoff. Order cross-region effects once. Preserve pending commands, private state and ownership during recovery. If transfer fails, retain the previous authority or pause the affected region until ownership is settled.
+
+**Exit evidence.** Compare one server with two region servers on the same recorded journey. Cross a boundary during an interaction, unload and revisit the region, then interrupt a transfer and reconnect. Verify no missing or duplicate entities, effects or ownership, no expanded visibility and the same finalized outcome as the reference. Publish the measured capacity gain and handoff cost before recommending sharding.
+
 ## Verification for each step
 
 Start with the relevant existing package tests from the repository root. Add coverage for the new behavior in each step.
@@ -532,4 +712,4 @@ blood test --frozen --release --engine native pkg/project pkg/net
 tools/ci/test_shards.sh --verify
 ```
 
-Register new targets in [the shard manifest](../tools/ci/test_shards.json). Follow [the repository's CI rules](../AGENTS.md#ci-discipline) for event-driven tests. Report the scenario, seed, build, commands, observations and remaining gaps. Separate structural checks, observed outcomes and causal interventions. Each step from Net 09 through Net 28 needs its own exit evidence.
+Register new targets in [the shard manifest](../tools/ci/test_shards.json). Follow [the repository's CI rules](../AGENTS.md#ci-discipline) for event-driven tests. Report the scenario, seed, build, commands, observations and remaining gaps. Separate structural checks, observed outcomes and causal interventions. Each step from Net 09 through Net 36 needs its own exit evidence.
