@@ -1,0 +1,498 @@
+namespace myaku_net
+
+priv const REC_TOKEN: u64 = 0xCAFE_0000_0000_0001
+
+priv fn rpeer(raw: u32) -> PeerId { PeerId { raw } }
+priv fn rseat(raw: u8) -> core.SeatId { core.SeatId { raw } }
+priv fn repoch(raw: u32) -> ConnEpoch { ConnEpoch { raw } }
+
+test "[Structural] recovery policy presets validate and round-trip through JSON" {
+    let p_pause = SeatRecoveryPolicy.pause_and_forfeit(120)
+    let p_bot = SeatRecoveryPolicy.continue_with_bot(180)
+    let p_drop = SeatRecoveryPolicy.casual_drop_in(0)
+
+    p_pause.validate()?
+    p_bot.validate()?
+    p_drop.validate()?
+
+    assert p_pause.on_unexpected_drop == .Pause
+    assert p_pause.on_grace_expired == .Forfeit
+    assert p_pause.reserve_seat
+    assert p_bot.on_unexpected_drop == .UseGameBot
+    assert p_bot.reconnect_timing == .NextSafeBoundary
+    assert p_bot.on_grace_expired == .KeepBot
+    assert p_drop.on_unexpected_drop == .OpenReplacement
+    assert !p_drop.reserve_seat
+    assert p_drop.if_already_replaced == .RefuseLateReturn
+
+    let j_pause = std.json.encode(p_pause)
+    assert std.json.decode<SeatRecoveryPolicy>(j_pause)? == p_pause
+    let j_bot = std.json.encode(p_bot)
+    assert std.json.decode<SeatRecoveryPolicy>(j_bot)? == p_bot
+    let j_drop = std.json.encode(p_drop)
+    assert std.json.decode<SeatRecoveryPolicy>(j_drop)? == p_drop
+
+    assert (try SeatRecoveryPolicy { reserve_seat: true, grace_ticks: 0, ..p_pause }.validate())
+        is .Err(.InvalidProfile)
+    assert (try SeatRecoveryPolicy { grace_ticks: MAX_LOBBY_WAIT_TICKS + 1, ..p_drop }.validate())
+        is .Err(.InvalidProfile)
+
+    let h_coord = HostLossPolicy.coordinated_player_host(.LowestSeatIndex, 180, .EndNoResult)
+    h_coord.validate(4)?
+    let j_host = std.json.encode(h_coord)
+    assert std.json.decode<HostLossPolicy>(j_host)? == h_coord
+
+    let h_ded = HostLossPolicy.dedicated_server(300)
+    h_ded.validate(4)?
+    let j_ded = std.json.encode(h_ded)
+    assert std.json.decode<HostLossPolicy>(j_ded)? == h_ded
+
+    let h_direct = HostLossPolicy.direct_two_player(.WaitForHost)
+    h_direct.validate(2)?
+}
+
+test "[Structural] host loss policy refuses unsupported configurations before play" {
+    // Default HostLossPolicy has AutomaticMigration without an exclusivity coordinator.
+    let no_coord = HostLossPolicy {}
+    assert no_coord.rejection_reason(4).is_some()
+    assert (try HostLossPolicy.validate(no_coord, 4)) is .Err(.NotEligible)
+    assert (try HostMigrationController.new(1, no_coord, 4, rpeer(1), rpeer(1), 0)) is .Err(.NotEligible)
+
+    // Dedicated authority must never silently promote a player to server.
+    let bad_ded = HostLossPolicy {
+        is_dedicated_authority: true
+        unexpected_loss_mode: .AutomaticMigration
+        has_exclusivity_coordinator: true
+        ..HostLossPolicy {}
+    }
+    assert bad_ded.rejection_reason(4).is_some()
+    assert (try HostLossPolicy.validate(bad_ded, 4)) is .Err(.NotEligible)
+    assert (try HostMigrationController.new(2, bad_ded, 4, rpeer(99), rpeer(1), 0)) is .Err(.NotEligible)
+
+    // Invalid seat counts and timeouts rejected.
+    let ok = HostLossPolicy.coordinated_player_host(.LowestRtt, 120, .EndNoResult)
+    assert (try HostLossPolicy.validate(ok, 0)) is .Err(.InvalidSeat)
+    assert (try HostLossPolicy.validate(ok, 5)) is .Err(.InvalidSeat)
+    assert (try HostLossPolicy.validate(HostLossPolicy { migration_timeout_ticks: 0, ..ok }, 4))
+        is .Err(.InvalidProfile)
+    assert (try HostLossPolicy.validate(HostLossPolicy { migration_timeout_ticks: MAX_LOBBY_WAIT_TICKS + 1, ..ok }, 4))
+        is .Err(.InvalidProfile)
+}
+
+test "[Observed] pause-and-forfeit ticks room clock while paused and enforces exact grace boundary" {
+    let policy = SeatRecoveryPolicy.pause_and_forfeit(100)
+    let ctrl = SeatRecoveryController.new(policy, 2, 10)?
+    ctrl.assign_seat(rseat(0), rpeer(10), repoch(1), REC_TOKEN, 0, 10)?
+    ctrl.assign_seat(rseat(1), rpeer(20), repoch(1), REC_TOKEN + 1, 1, 10)?
+    assert !ctrl.is_match_paused()
+
+    // Unexpected drop on tick 50 pauses match and reserves through tick 150.
+    ctrl.disconnect_peer(rseat(1), rpeer(20), false, 50)?
+    assert ctrl.is_match_paused()
+    assert ctrl.controller(rseat(1)) == .PausedReserved {
+        peer: rpeer(20)
+        last_epoch: repoch(1)
+        grace_until_tick: 150
+        token: REC_TOKEN + 1
+    }
+    // Stale packet from dropped peer and packet from wrong peer rejected.
+    assert (try ctrl.validate_seat_controller(rseat(1), rpeer(20), repoch(1))) is .Err(.StaleEpoch)
+    assert (try ctrl.validate_seat_controller(rseat(1), rpeer(20), repoch(2))) is .Err(.Disconnected)
+    assert (try ctrl.validate_seat_controller(rseat(1), rpeer(10), repoch(1))) is .Err(.NotEligible)
+    // Seat 0 stays live and owned by peer 10.
+    ctrl.validate_seat_controller(rseat(0), rpeer(10), repoch(1))?
+
+    // Room clock advances even while paused; tick 150 is still inside grace.
+    assert ctrl.advance_room_tick(150)? == 0
+    assert ctrl.now_tick() == 150
+    assert ctrl.is_match_paused()
+    assert (try ctrl.reconnect_seat(rseat(1), rpeer(20), repoch(2), 999, 50, 150)) is .Err(.InvalidProfile)
+    assert (try ctrl.reconnect_seat(rseat(1), rpeer(20), repoch(1), REC_TOKEN + 1, 50, 150)) is .Err(.StaleEpoch)
+    assert ctrl.reconnect_seat(rseat(1), rpeer(20), repoch(2), REC_TOKEN + 1, 150, 150)? == .ActiveHuman
+    assert !ctrl.is_match_paused()
+    ctrl.validate_seat_controller(rseat(1), rpeer(20), repoch(2))?
+    assert (try ctrl.validate_seat_controller(rseat(1), rpeer(20), repoch(1))) is .Err(.StaleEpoch)
+
+    // Second drop at tick 200 expires at tick 301 (not 300).
+    ctrl.disconnect_peer(rseat(1), rpeer(20), false, 200)?
+    assert ctrl.is_match_paused()
+    assert ctrl.advance_room_tick(300)? == 0
+    assert ctrl.is_match_paused()
+    assert ctrl.advance_room_tick(301)? == 1
+    assert !ctrl.is_match_paused()
+    assert ctrl.controller(rseat(1)) == .Forfeited
+    assert (try ctrl.reconnect_seat(rseat(1), rpeer(20), repoch(3), REC_TOKEN + 1, 300, 301)) is .Err(.NotEligible)
+    assert (try ctrl.validate_seat_controller(rseat(1), rpeer(20), repoch(3))) is .Err(.NotEligible)
+
+    let log = ctrl.decisions()
+    assert log.len() == 6
+    assert log[2] == RecoveryDecisionRecord {
+        tick: 50, seat: rseat(1), action_kind: .UnexpectedDropPause, peer: rpeer(20), epoch: repoch(1)
+    }
+    assert log[3] == RecoveryDecisionRecord {
+        tick: 150, seat: rseat(1), action_kind: .ReconnectedImmediate, peer: rpeer(20), epoch: repoch(2)
+    }
+    assert log[5] == RecoveryDecisionRecord {
+        tick: 301, seat: rseat(1), action_kind: .GraceExpiredForfeit, peer: rpeer(20), epoch: repoch(2)
+    }
+}
+
+test "[Observed] continue-with-bot hands seat back cleanly at next safe boundary and rejects stale epochs" {
+    let policy = SeatRecoveryPolicy.continue_with_bot(200)
+    let ctrl = SeatRecoveryController.new(policy, 4, 0)?
+    // Assign seats with non-contiguous teams to confirm independence from seat index.
+    ctrl.assign_seat(rseat(0), rpeer(1), repoch(1), REC_TOKEN + 1, 0, 0)?
+    ctrl.assign_seat(rseat(1), rpeer(2), repoch(1), REC_TOKEN + 2, 1, 0)?
+    ctrl.assign_seat(rseat(2), rpeer(3), repoch(1), REC_TOKEN + 3, 0, 0)?
+    ctrl.assign_seat(rseat(3), rpeer(4), repoch(1), REC_TOKEN + 4, 1, 0)?
+
+    // Seat 2 drops on tick 100 -> bot takes over, match stays unpaused.
+    ctrl.disconnect_peer(rseat(2), rpeer(3), false, 100)?
+    assert !ctrl.is_match_paused()
+    assert ctrl.is_bot_controller(rseat(2))
+    assert ctrl.controller(rseat(2)) == .Bot
+    assert ctrl.team(rseat(2)) == .Some(0)
+    assert (try ctrl.validate_seat_controller(rseat(2), rpeer(3), repoch(1))) is .Err(.StaleEpoch)
+    assert (try ctrl.validate_seat_controller(rseat(2), rpeer(3), repoch(2))) is .Err(.Disconnected)
+
+    // Reconnect catches up at tick 180 -> queued until next serve (safe boundary).
+    assert ctrl.reconnect_seat(rseat(2), rpeer(3), repoch(2), REC_TOKEN + 3, 179, 180)? == .QueuedForSafeBoundary
+    assert ctrl.is_bot_controller(rseat(2))
+    assert ctrl.pending_reconnect(rseat(2)) == .Some(PendingSafeReconnect {
+        peer: rpeer(3)
+        epoch: repoch(2)
+        verified_tick: 179
+    })
+    // Before safe boundary, neither old nor new epoch may submit — bot is sole controller.
+    assert (try ctrl.validate_seat_controller(rseat(2), rpeer(3), repoch(1))) is .Err(.StaleEpoch)
+    assert (try ctrl.validate_seat_controller(rseat(2), rpeer(3), repoch(2))) is .Err(.NotEligible)
+
+    // Even after the old grace window (300) passes, the caught-up pending reconnect does not forfeit.
+    assert ctrl.advance_room_tick(310)? == 0
+    assert ctrl.is_bot_controller(rseat(2))
+
+    // Next serve arrives at tick 320 -> human takes control cleanly.
+    assert ctrl.notify_safe_boundary(320)? == 1
+    assert !ctrl.is_bot_controller(rseat(2))
+    assert ctrl.pending_reconnect(rseat(2)).is_none()
+    assert ctrl.controller(rseat(2)) == .Human { peer: rpeer(3), epoch: repoch(2) }
+    ctrl.validate_seat_controller(rseat(2), rpeer(3), repoch(2))?
+    assert (try ctrl.validate_seat_controller(rseat(2), rpeer(3), repoch(1))) is .Err(.StaleEpoch)
+
+    // Deliberate leave on seat 3 expires into KeepBot (never forfeits).
+    ctrl.disconnect_peer(rseat(3), rpeer(4), true, 320)?
+    assert ctrl.is_bot_controller(rseat(3))
+    assert ctrl.advance_room_tick(521)? == 1
+    assert ctrl.is_bot_controller(rseat(3))
+    assert ctrl.reservation(rseat(3)).is_none()
+}
+
+test "[Causal] replacement enforces single controller per seat and applies late-return policy" {
+    // RefuseLateReturn (casual_drop_in preset)
+    let refuse = SeatRecoveryController.new(SeatRecoveryPolicy.casual_drop_in(60), 2, 0)?
+    refuse.assign_seat(rseat(0), rpeer(1), repoch(1), REC_TOKEN + 1, 0, 0)?
+    refuse.disconnect_peer(rseat(0), rpeer(1), true, 10)?
+    assert refuse.controller(rseat(0)) == .Empty
+    refuse.admit_replacement(rseat(0), rpeer(99), repoch(1), REC_TOKEN + 99, 15)?
+    assert refuse.controller(rseat(0)) == .ReplacedHuman {
+        peer: rpeer(99)
+        epoch: repoch(1)
+        former_peer: rpeer(1)
+    }
+    refuse.validate_seat_controller(rseat(0), rpeer(99), repoch(1))?
+    assert (try refuse.validate_seat_controller(rseat(0), rpeer(1), repoch(1))) is .Err(.InvalidPeer)
+    assert (try refuse.validate_seat_controller(rseat(0), rpeer(1), repoch(2))) is .Err(.InvalidPeer)
+    assert (try refuse.reconnect_seat(rseat(0), rpeer(1), repoch(2), REC_TOKEN + 1, 20, 20)) is .Err(.NotEligible)
+    // Replacement remains the sole active controller.
+    refuse.validate_seat_controller(rseat(0), rpeer(99), repoch(1))?
+    let last_decision = refuse.decisions()[refuse.decisions().len() - 1]
+    assert last_decision.action_kind == .LateReturnRefused
+    assert last_decision.peer == rpeer(1)
+
+    // MoveToSpectator
+    let spec_policy = SeatRecoveryPolicy {
+        if_already_replaced: .MoveToSpectator
+        ..SeatRecoveryPolicy.casual_drop_in(60)
+    }
+    let spec = SeatRecoveryController.new(spec_policy, 2, 0)?
+    spec.assign_seat(rseat(0), rpeer(1), repoch(1), REC_TOKEN + 1, 0, 0)?
+    spec.disconnect_peer(rseat(0), rpeer(1), true, 10)?
+    spec.admit_replacement(rseat(0), rpeer(50), repoch(1), REC_TOKEN + 50, 12)?
+    assert spec.reconnect_seat(rseat(0), rpeer(1), repoch(2), REC_TOKEN + 1, 20, 20)? == .MovedToSpectator
+    assert spec.spectators() == [rpeer(1)]
+    spec.validate_seat_controller(rseat(0), rpeer(50), repoch(1))?
+
+    // ReclaimSeat
+    let reclaim_policy = SeatRecoveryPolicy {
+        if_already_replaced: .ReclaimSeat
+        ..SeatRecoveryPolicy.casual_drop_in(60)
+    }
+    let reclaim = SeatRecoveryController.new(reclaim_policy, 2, 0)?
+    reclaim.assign_seat(rseat(0), rpeer(1), repoch(1), REC_TOKEN + 1, 0, 0)?
+    reclaim.disconnect_peer(rseat(0), rpeer(1), true, 10)?
+    reclaim.admit_replacement(rseat(0), rpeer(50), repoch(1), REC_TOKEN + 50, 12)?
+    assert reclaim.reconnect_seat(rseat(0), rpeer(1), repoch(2), REC_TOKEN + 1, 20, 20)? == .ReclaimedSeat
+    reclaim.validate_seat_controller(rseat(0), rpeer(1), repoch(2))?
+    assert (try reclaim.validate_seat_controller(rseat(0), rpeer(50), repoch(1))) is .Err(.InvalidPeer)
+}
+
+test "[Causal] creator disconnect in dedicated room leaves authority and host epoch unchanged" {
+    let server = rpeer(900)
+    let creator = rpeer(1)
+    let host = HostMigrationController.new(
+        42,
+        HostLossPolicy.dedicated_server(300),
+        4,
+        server,
+        creator,
+        0
+    )?
+    host.confirm_tick(server, 1, 25)?
+    assert host.active_host() == server
+    assert host.creator_peer() == creator
+    assert host.host_epoch() == 1
+
+    // Creator disconnects — authority must NOT move and epoch must NOT change.
+    assert !host.on_peer_disconnected(creator, 30)?
+    assert host.active_host() == server
+    assert host.host_epoch() == 1
+    assert !host.confirmations_halted()
+    host.confirm_tick(server, 1, 31)?
+    assert host.last_confirmed_tick() == 31
+}
+
+test "[Causal] dedicated server outage never promotes a player and ends unrecoverably after timeout" {
+    let server = rpeer(900)
+    let player = rpeer(1)
+    let host = HostMigrationController.new(
+        7,
+        HostLossPolicy.dedicated_server(100, true),
+        4,
+        server,
+        player,
+        0
+    )?
+    host.confirm_tick(server, 1, 40)?
+
+    // Planned handoff from dedicated authority is forbidden.
+    assert (try host.planned_handoff(server, player, 40, 41)) is .Err(.NotEligible)
+
+    // Dedicated outage halts confirmations.
+    assert host.on_peer_disconnected(server, 50)?
+    assert host.confirmations_halted()
+    assert host.phase() == .DedicatedOutage { lost_at_tick: 50, wait_until_tick: 150 }
+    assert (try host.confirm_tick(server, 1, 51)) is .Err(.NotEligible)
+
+    // Attempting to migrate to a player or recover as a player is always rejected.
+    let candidates: Vec<MigrationCandidate> = [
+        MigrationCandidate { peer: player, seat: rseat(0), rtt_ms: 10, explicit_rank: 0, history_tick: 40 }
+    ]
+    let fake_lease = ExclusivityAuthorityRecord {
+        room_id: 7, claimed_host_epoch: 2, owner: player, lease_granted: true, successor_history_tick: 40
+    }
+    assert (try host.attempt_migration(candidates.view_of(), fake_lease, 60)) is .Err(.NotEligible)
+    assert (try host.report_dedicated_recovered(player, 60)) is .Err(.InvalidPeer)
+    assert host.active_host() == server
+
+    // Exact deadline: tick 150 stays in outage, tick 151 ends without result.
+    assert host.advance_clock(150)?.is_none()
+    assert host.advance_clock(151)? == .Some(.EndedNoResult)
+    assert host.active_host() == server
+    assert (try host.report_dedicated_recovered(server, 152)) is .Err(.NotEligible)
+
+    // Separate run proving the real dedicated server can recover on the exact deadline.
+    let recoverable = HostMigrationController.new(
+        8,
+        HostLossPolicy.dedicated_server(100, true),
+        2,
+        server,
+        player,
+        0
+    )?
+    recoverable.report_host_lost(50)?
+    assert recoverable.report_dedicated_recovered(server, 150)? == 2
+    assert !recoverable.confirmations_halted()
+    assert (try recoverable.validate_host_epoch(1)) is .Err(.StaleEpoch)
+    recoverable.confirm_tick(server, 2, 151)?
+}
+
+test "[Observed] planned 2P handoff closes last tick and rejects old host epoch" {
+    let host = HostMigrationController.new(
+        100,
+        HostLossPolicy.direct_two_player(.DisabledEndMatch),
+        2,
+        rpeer(1),
+        rpeer(1),
+        0
+    )?
+    host.confirm_tick(rpeer(1), 1, 119)?
+    let new_epoch = host.planned_handoff(rpeer(1), rpeer(2), 120, 120)?
+    assert new_epoch == 2
+    assert host.active_host() == rpeer(2)
+    assert host.last_confirmed_tick() == 120
+    assert host.next_tick_to_confirm() == 121
+    assert (try host.validate_host_epoch(1)) is .Err(.StaleEpoch)
+    assert (try host.confirm_tick(rpeer(1), 1, 121)) is .Err(.StaleEpoch)
+    assert (try host.confirm_tick(rpeer(1), 2, 121)) is .Err(.InvalidPeer)
+    host.confirm_tick(rpeer(2), 2, 121)?
+}
+
+test "[Causal] sudden 4P host loss migrates via exclusivity lease, verifies history, and rejects old host" {
+    let policy = HostLossPolicy.coordinated_player_host(.LowestSeatIndex, 180, .EndNoResult)
+    let host = HostMigrationController.new(555, policy, 4, rpeer(1), rpeer(1), 0)?
+    host.confirm_tick(rpeer(1), 1, 200)?
+
+    // Host drops mid-rally at tick 210 -> confirmations halt immediately.
+    assert host.on_peer_disconnected(rpeer(1), 210)?
+    assert host.confirmations_halted()
+    assert host.phase() == .Migrating { lost_at_tick: 210, timeout_tick: 390 }
+    assert (try host.confirm_tick(rpeer(1), 1, 211)) is .Err(.NotEligible)
+
+    // Seat 1 has missing history (190 < 200) so seat 2 is the highest-ranked eligible successor.
+    let candidates: Vec<MigrationCandidate> = [
+        MigrationCandidate { peer: rpeer(1), seat: rseat(0), rtt_ms: 5, explicit_rank: 0, history_tick: 200 }
+        MigrationCandidate { peer: rpeer(2), seat: rseat(1), rtt_ms: 15, explicit_rank: 1, history_tick: 190 }
+        MigrationCandidate { peer: rpeer(3), seat: rseat(2), rtt_ms: 25, explicit_rank: 2, history_tick: 200 }
+        MigrationCandidate { peer: rpeer(4), seat: rseat(3), rtt_ms: 10, explicit_rank: 3, history_tick: 200 }
+    ]
+    let best = host.select_best_successor(candidates.view_of())
+    assert best == .Some(MigrationCandidate {
+        peer: rpeer(3), seat: rseat(2), rtt_ms: 25, explicit_rank: 2, history_tick: 200
+    })
+
+    let lease = ExclusivityAuthorityRecord {
+        room_id: 555
+        claimed_host_epoch: 2
+        owner: rpeer(3)
+        lease_granted: true
+        successor_history_tick: 200
+    }
+    let result = host.attempt_migration(candidates.view_of(), lease, 220)?
+    assert result == .Migrated { new_host: rpeer(3), new_epoch: 2, resume_tick: 201 }
+    assert !host.confirmations_halted()
+    assert host.active_host() == rpeer(3)
+    assert host.host_epoch() == 2
+    assert host.last_confirmed_tick() == 200
+    assert host.next_tick_to_confirm() == 201
+
+    // Former host returning as a regular player with old host epoch is rejected.
+    assert (try host.validate_host_epoch(1)) is .Err(.StaleEpoch)
+    assert (try host.validate_host_decision(rpeer(1), 1)) is .Err(.StaleEpoch)
+    assert (try host.validate_host_decision(rpeer(1), 2)) is .Err(.InvalidPeer)
+    host.confirm_tick(rpeer(3), 2, 201)?
+
+    // LowestRtt ranking prefers peer 4 (10 ms) over peer 3 (25 ms).
+    let rtt_host = HostMigrationController.new(
+        556,
+        HostLossPolicy.coordinated_player_host(.LowestRtt, 180, .EndNoResult),
+        4,
+        rpeer(1),
+        rpeer(1),
+        200
+    )?
+    assert rtt_host.select_best_successor(candidates.view_of()) == .Some(MigrationCandidate {
+        peer: rpeer(4), seat: rseat(3), rtt_ms: 10, explicit_rank: 3, history_tick: 200
+    })
+
+    // ExplicitOrder ranking prefers explicit_rank 1 if history is complete; here peer 2 lacks history so peer 3 wins.
+    let exp_host = HostMigrationController.new(
+        557,
+        HostLossPolicy.coordinated_player_host(.ExplicitOrder, 180, .EndNoResult),
+        4,
+        rpeer(1),
+        rpeer(1),
+        200
+    )?
+    assert exp_host.select_best_successor(candidates.view_of()) == .Some(MigrationCandidate {
+        peer: rpeer(3), seat: rseat(2), rtt_ms: 25, explicit_rank: 2, history_tick: 200
+    })
+}
+
+test "[Causal] partition, missing history, no successor, and timeout trigger configured fallback" {
+    let candidates: Vec<MigrationCandidate> = [
+        MigrationCandidate { peer: rpeer(2), seat: rseat(1), rtt_ms: 20, explicit_rank: 0, history_tick: 100 }
+    ]
+    let valid_lease = ExclusivityAuthorityRecord {
+        room_id: 9, claimed_host_epoch: 2, owner: rpeer(2), lease_granted: true, successor_history_tick: 100
+    }
+
+    // Partitioned network -> EndNoResult
+    let h_part = HostMigrationController.new(
+        9,
+        HostLossPolicy.coordinated_player_host(.LowestSeatIndex, 60, .EndNoResult),
+        4,
+        rpeer(1),
+        rpeer(1),
+        100
+    )?
+    h_part.report_host_lost(100)?
+    assert h_part.attempt_migration(
+        candidates.view_of(),
+        ExclusivityAuthorityRecord { partitioned: true, ..valid_lease },
+        110
+    )? == .FallbackEndedNoResult
+    assert h_part.phase() == .EndedNoResult
+
+    // Missing history segment in lease -> ForfeitHost
+    let h_hist = HostMigrationController.new(
+        9,
+        HostLossPolicy.coordinated_player_host(.LowestSeatIndex, 60, .ForfeitHost),
+        4,
+        rpeer(1),
+        rpeer(1),
+        100
+    )?
+    h_hist.report_host_lost(100)?
+    assert h_hist.attempt_migration(
+        candidates.view_of(),
+        ExclusivityAuthorityRecord { successor_history_tick: 99, ..valid_lease },
+        110
+    )? == .FallbackHostForfeited
+    assert h_hist.phase() == .EndedHostForfeited
+
+    // Lease not granted -> WaitForHost
+    let h_wait = HostMigrationController.new(
+        9,
+        HostLossPolicy.coordinated_player_host(.LowestSeatIndex, 60, .WaitForHost),
+        4,
+        rpeer(1),
+        rpeer(1),
+        100
+    )?
+    h_wait.report_host_lost(100)?
+    assert h_wait.attempt_migration(
+        candidates.view_of(),
+        ExclusivityAuthorityRecord { lease_granted: false, ..valid_lease },
+        110
+    )? == .FallbackWaitForHost
+    assert h_wait.phase() == .WaitingForHost { lost_at_tick: 110, wait_until_tick: 170 }
+
+    // No eligible successor -> EndNoResult
+    let h_none = HostMigrationController.new(
+        9,
+        HostLossPolicy.coordinated_player_host(.LowestSeatIndex, 60, .EndNoResult),
+        4,
+        rpeer(1),
+        rpeer(1),
+        100
+    )?
+    h_none.report_host_lost(100)?
+    let stale_only: Vec<MigrationCandidate> = [
+        MigrationCandidate { peer: rpeer(2), seat: rseat(1), rtt_ms: 20, explicit_rank: 0, history_tick: 50 }
+    ]
+    assert h_none.attempt_migration(stale_only.view_of(), valid_lease, 110)? == .FallbackEndedNoResult
+    assert h_none.phase() == .EndedNoResult
+
+    // Timeout exceeded during advance_clock -> EndNoResult
+    let h_time = HostMigrationController.new(
+        9,
+        HostLossPolicy.coordinated_player_host(.LowestSeatIndex, 60, .EndNoResult),
+        4,
+        rpeer(1),
+        rpeer(1),
+        100
+    )?
+    h_time.report_host_lost(100)?
+    assert h_time.advance_clock(160)?.is_none()
+    assert h_time.advance_clock(161)? == .Some(.EndedNoResult)
+}
