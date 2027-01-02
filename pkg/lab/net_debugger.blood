@@ -1,0 +1,1709 @@
+// Net 16 multiplayer debugger: standalone PortableMatchRecord/VerificationReport
+// inspector, deterministic per-seat trace capture using observe.ProfRing,
+// rewind/step session with automatic project.diff_states field diffing,
+// disputed-swing causal explainer, and zero-perturbation tracing verifier.
+//
+// Strictly isolated inside pkg/lab (never imported by pkg/net or apps/player).
+namespace lab
+
+pub const NET_DEBUG_TRACE_SCHEMA_VERSION: u32 = 1
+pub const NET_DEBUG_ZONE_SIM_STEP: u16 = 1
+pub const NET_DEBUG_ZONE_RESIM_STEP: u16 = 2
+
+priv const DISPUTED_SWING_HOLD_START: u64 = 119
+priv const DISPUTED_SWING_STOP_TICK: u64 = 124
+priv const DISPUTED_SWING_SEND_TICK: u64 = 117
+priv const SPIN_MUTATION_DELTA_X: f32 = 12.5
+
+// --- 1. Standalone PortableMatchRecord & VerificationReport inspector ---
+
+@derive(Eq, Show, std.Json)
+pub struct MatchRecordInspectionReport {
+    pub match_id: str
+    pub selected_profile: myaku_net.VerificationProfile
+    pub record_source: myaku_net.MatchRecordSource
+    pub operator_id: str
+    pub status: myaku_net.VerificationStatus
+    pub publishable: bool
+    pub satisfies_trusted_independent_verification: bool
+    pub checks: Vec<myaku_net.VerificationCheckResult>
+    pub reasons: Vec<str>
+    pub first_divergent_tick: Option<u64>
+    pub agreed_through_tick: u64
+    pub coverage_complete: bool
+    pub build_compatible: bool
+    pub evidence_level: str
+}
+
+priv fn add_inspection_check(
+    mut report: MatchRecordInspectionReport,
+    check_name: str,
+    evaluator: str,
+    passed: bool,
+    detail: str
+) {
+    let owned = detail.clone()
+    report.checks.push(myaku_net.VerificationCheckResult {
+        check_name: check_name.clone()
+        evaluator: evaluator.clone()
+        passed
+        detail: owned.clone()
+    })
+    if !passed && !report.reasons.contains(owned) {
+        report.reasons.push(owned)
+    }
+}
+
+priv fn merge_inspection_status(
+    current: myaku_net.VerificationStatus,
+    next: myaku_net.VerificationStatus
+) -> myaku_net.VerificationStatus {
+    if current == .Rejected || next == .Rejected { return .Rejected }
+    if current == .Disputed || next == .Disputed { return .Disputed }
+    if current == .Pending || next == .Pending { return .Pending }
+    .Accepted
+}
+
+priv fn check_record_coverage(record: myaku_net.PortableMatchRecord) -> (bool, str) {
+    if record.finalized_ticks.is_empty() {
+        return (false, "incomplete recording: finalized_ticks is empty")
+    }
+    let count = record.finalized_ticks.len()
+    if record.claimed_final_tick != count - 1 {
+        return (false, "incomplete recording: claimed_final_tick ${record.claimed_final_tick} does not match ${count} recorded ticks (expected ${count - 1})")
+    }
+    for i in 0..count {
+        if record.finalized_ticks[i].tick != i {
+            return (false, "incomplete recording: missing or non-contiguous tick at index $i (found tick ${record.finalized_ticks[i].tick})")
+        }
+    }
+    if record.verification_profile == .Consensus {
+        for i in 0..count {
+            for s in 0..record.seat_count {
+                let found = for obs in record.peer_hashes {
+                    if obs.tick == i && obs.seat == s { break true }
+                } else { false }
+                if !found {
+                    return (false, "incomplete recording: missing peer hash observation for seat $s at tick $i")
+                }
+            }
+        }
+    }
+    if record.verification_profile == .Competitive && record.referee_ruling.is_none() {
+        return (false, "incomplete recording: missing live referee ruling for Competitive profile")
+    }
+    (true, "recording covers all ticks 0..=${count - 1} contiguously")
+}
+
+priv fn check_build_compatibility(
+    record: myaku_net.PortableMatchRecord,
+    expected: myaku_net.ClientBuildContract
+) -> (bool, str) {
+    if record.game_revision != expected.game_revision {
+        return (false, "incompatible build: game_revision ${record.game_revision} != expected ${expected.game_revision}")
+    }
+    if record.content_hash != expected.content_hash {
+        return (false, "incompatible build: content_hash ${record.content_hash} != expected ${expected.content_hash}")
+    }
+    if record.action_map_hash != expected.action_map_hash {
+        return (false, "incompatible build: action_map_hash ${record.action_map_hash} != expected ${expected.action_map_hash}")
+    }
+    if record.state_schema_hash != expected.state_schema_hash {
+        return (false, "incompatible build: state_schema_hash ${record.state_schema_hash} != expected ${expected.state_schema_hash}")
+    }
+    if record.rules_hash != expected.rules_hash {
+        return (false, "incompatible build: rules_hash ${record.rules_hash} != expected ${expected.rules_hash}")
+    }
+    if record.tick_rate_hz != expected.tick_rate_hz {
+        return (false, "incompatible build: tick_rate_hz ${record.tick_rate_hz} != expected ${expected.tick_rate_hz}")
+    }
+    (true, "build contract matches expected game_revision, content, rules, action_map, state_schema, and tick_rate_hz")
+}
+
+priv fn check_trusted_source(
+    record: myaku_net.PortableMatchRecord,
+    provenance: myaku_net.TrustedProvenance
+) -> (bool, str) {
+    if record.source == .PlayerSupplied {
+        return (false, "client-only / player-supplied recording cannot satisfy trusted independent verification")
+    }
+    if provenance.verified_source == .PlayerSupplied {
+        return (false, "untrusted import provenance cannot satisfy trusted independent verification")
+    }
+    if provenance.trusted_operator_id.is_empty() || provenance.trusted_operator_id != record.operator_id {
+        return (false, "operator provenance mismatch: record operator '${record.operator_id}' is not attested by caller")
+    }
+    if record.verification_profile == .Competitive {
+        if record.source != .TrustedReferee || provenance.verified_source != .TrustedReferee || !provenance.trusted_referee {
+            return (false, "Competitive profile requires a trusted live referee source")
+        }
+    }
+    (true, "record source '${record.source}' attested by caller provenance '${provenance.trusted_operator_id}'")
+}
+
+/// Inspect a PortableMatchRecord and optional VerificationReport without requiring any lab trace.
+/// Never trusts an imported report alone: always re-checks coverage, build contract, and caller provenance.
+pub fn inspect_portable_record_and_report(
+    record: myaku_net.PortableMatchRecord,
+    expected_build: myaku_net.ClientBuildContract,
+    provenance: myaku_net.TrustedProvenance,
+    provided_report: Option<myaku_net.VerificationReport> = .None,
+    replay: Option<myaku_net.ReplayVerificationResult> = .None
+) -> MatchRecordInspectionReport {
+    let evidence = if replay.is_some() || provided_report.is_some() { "[Observed]" } else { "[Structural]" }
+    let out = MatchRecordInspectionReport {
+        match_id: record.match_id.clone()
+        selected_profile: record.verification_profile
+        record_source: record.source
+        operator_id: record.operator_id.clone()
+        status: .Pending
+        publishable: false
+        satisfies_trusted_independent_verification: false
+        checks: []
+        reasons: []
+        first_divergent_tick: .None
+        agreed_through_tick: 0
+        coverage_complete: false
+        build_compatible: false
+        evidence_level: evidence
+    }
+
+    let (cov_ok, cov_detail) = check_record_coverage(record)
+    out.coverage_complete = cov_ok
+    add_inspection_check(mut out, "recording_coverage", "lab.net_debugger", cov_ok, cov_detail)
+
+    let (build_ok, build_detail) = check_build_compatibility(record, expected_build)
+    out.build_compatible = build_ok
+    add_inspection_check(mut out, "build_compatibility", "lab.net_debugger", build_ok, build_detail)
+
+    let (src_ok, src_detail) = check_trusted_source(record, provenance)
+    add_inspection_check(mut out, "trusted_independent_source", "lab.net_debugger", src_ok, src_detail)
+
+    // Run myaku_net core/profile checks whenever possible.
+    let base_report = match record.verification_profile {
+        .Casual => myaku_net.inspect_match_record(record, expected_build, replay)
+        .Consensus => {
+            if cov_ok && build_ok {
+                myaku_net.verify_match_consensus(record, expected_build)
+            } else {
+                myaku_net.inspect_match_record(record, expected_build, replay)
+            }
+        }
+        .Verified => {
+            if cov_ok && build_ok && (replay.is_some() || provided_report.is_none()) {
+                myaku_net.verify_match_verified(record, expected_build, replay, .KeepPendingRetry, provenance)
+            } else {
+                myaku_net.inspect_match_record(record, expected_build, replay)
+            }
+        }
+        .Competitive => {
+            if cov_ok && build_ok {
+                myaku_net.verify_match_competitive(record, expected_build, provenance)
+            } else {
+                myaku_net.inspect_match_record(record, expected_build, replay)
+            }
+        }
+        .Custom => myaku_net.inspect_match_record(record, expected_build, replay)
+    }
+
+    out.status = base_report.status
+    out.publishable = base_report.publishable
+    out.first_divergent_tick = base_report.first_divergent_tick
+    out.agreed_through_tick = base_report.agreed_through_tick
+    for check in base_report.checks {
+        out.checks.push(check.clone())
+    }
+    for reason in base_report.reasons {
+        if !out.reasons.contains(reason) {
+            out.reasons.push(reason.clone())
+        }
+    }
+
+    if replay is .Some(r) {
+        if r.build_contract != expected_build {
+            out.build_compatible = false
+            add_inspection_check(mut out, "replay_build_contract", "lab.net_debugger", false,
+                "incompatible build: verifier replay build contract differs from expected build")
+            out.status = .Rejected
+        }
+        if r.replayed_final_tick != record.claimed_final_tick || r.per_tick_hashes.len() != record.finalized_ticks.len() {
+            out.coverage_complete = false
+            add_inspection_check(mut out, "replay_coverage", "lab.net_debugger", false,
+                "incomplete recording: replay covered ${r.per_tick_hashes.len()} ticks vs claimed final tick ${record.claimed_final_tick}")
+            out.status = merge_inspection_status(out.status, .Rejected)
+        }
+    }
+
+    let report_confirms_independent = false
+    if provided_report is .Some(rep) {
+        let rep_ok = rep.match_id == record.match_id && rep.profile == record.verification_profile
+        add_inspection_check(mut out, "provided_report_binding", "lab.net_debugger", rep_ok,
+            if rep_ok { "verification report matches record match_id and profile" }
+            else { "verification report does not match record match_id '${record.match_id}' or profile ${record.verification_profile}" })
+        if !rep_ok {
+            out.status = .Rejected
+        } else {
+            out.status = merge_inspection_status(out.status, rep.status)
+            if out.first_divergent_tick.is_none() {
+                out.first_divergent_tick = rep.first_divergent_tick
+            }
+            if rep.agreed_through_tick > out.agreed_through_tick {
+                out.agreed_through_tick = rep.agreed_through_tick
+            }
+            let saw_replay_build = false
+            let saw_replay_tick = false
+            let saw_replay_hash = false
+            let saw_replay_score = false
+            let saw_referee = false
+            for check in rep.checks {
+                out.checks.push(check.clone())
+                if check.passed {
+                    if check.check_name == "verifier_build_contract" { saw_replay_build = true }
+                    if check.check_name == "replay_final_tick" { saw_replay_tick = true }
+                    if check.check_name == "replay_final_hash" { saw_replay_hash = true }
+                    if check.check_name == "replay_score_and_winner" { saw_replay_score = true }
+                    if check.check_name == "live_referee_ruling" { saw_referee = true }
+                    if check.check_name == "independent_replay" || check.check_name == "replay_match" {
+                        report_confirms_independent = true
+                    }
+                }
+            }
+            if saw_replay_build && saw_replay_tick && saw_replay_hash && saw_replay_score {
+                report_confirms_independent = true
+            }
+            if saw_referee {
+                report_confirms_independent = true
+            }
+            for reason in rep.reasons {
+                if !out.reasons.contains(reason) {
+                    out.reasons.push(reason.clone())
+                }
+            }
+        }
+    }
+
+    if !cov_ok || !build_ok || !src_ok {
+        out.status = merge_inspection_status(out.status, .Rejected)
+        out.publishable = false
+    }
+
+    let has_independent_proof = match record.verification_profile {
+        .Verified => (replay.is_some() && out.status == .Accepted) || (report_confirms_independent && out.status == .Accepted)
+        .Competitive => record.referee_ruling.is_some() && out.status == .Accepted
+        .Consensus => replay.is_some() && out.status == .Accepted
+        .Casual => false
+        .Custom => replay.is_some() && out.status == .Accepted
+    }
+    if record.verification_profile == .Casual {
+        add_inspection_check(mut out, "independent_verification_profile", "lab.net_debugger", false,
+            "Casual profile does not provide trusted independent verification")
+    }
+    if record.verification_profile == .Consensus && replay.is_none() {
+        add_inspection_check(mut out, "independent_verification_profile", "lab.net_debugger", false,
+            "Consensus peer hashes alone do not include an independent replay verifier or live referee")
+    }
+    if record.verification_profile == .Verified && !has_independent_proof && out.status != .Rejected {
+        add_inspection_check(mut out, "independent_verification_profile", "lab.net_debugger", false,
+            "Verified profile requires an independent replay result or accepted verification report")
+    }
+
+    out.satisfies_trusted_independent_verification = cov_ok && build_ok && src_ok
+        && out.status == .Accepted && has_independent_proof
+    out
+}
+
+// --- 2. Deterministic multiplayer debug trace format ---
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DisputedSwingSchedule {
+    OnTime
+    LateSwing
+    LostConfirm
+    SpinDesync
+}
+
+pub fn DisputedSwingSchedule.label(s: DisputedSwingSchedule) -> str {
+    match s {
+        .OnTime => "on-time"
+        .LateSwing => "late-swing"
+        .LostConfirm => "lost-confirm"
+        .SpinDesync => "spin-desync"
+    }
+}
+
+pub fn parse_disputed_swing_schedule(text: str) -> Option<DisputedSwingSchedule> {
+    match text {
+        "on-time" => .Some(.OnTime)
+        "late-swing" => .Some(.LateSwing)
+        "lost-confirm" => .Some(.LostConfirm)
+        "spin-desync" => .Some(.SpinDesync)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PresentationEventRecord {
+    pub tick: u64
+    pub seq: u32
+    pub kind_id: u32
+    pub kind_name: str
+    pub subject_id: u64
+    pub phase: str
+    pub handle_seq: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SeatTickDebugFrame {
+    pub tick: u64
+    pub seat: u8
+    pub proposed_input: myaku_net.RecordedSeatInput
+    pub finalized_input: myaku_net.RecordedSeatInput
+    pub input_disposition: str
+    pub deadline_tick: u64
+    pub arrival_tick: Option<u64>
+    pub arrived_after_deadline: bool
+    pub disagreement_seat: Option<u8>
+    pub predicted_state_hash: u64
+    pub finalized_state_hash: u64
+    pub state_json_before_rollback: str
+    pub state_json_finalized: str
+    pub rollback_triggered: bool
+    pub restored_checkpoint_tick: Option<u64>
+    pub rollback_depth_ticks: u64
+    pub visible_correction_mm: u32
+    pub presentation_events: Vec<PresentationEventRecord>
+    pub resim_cpu_ns: u64
+    pub sim_cpu_ns: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SeatRollbackProfile {
+    pub seat: u8
+    pub total_ticks: u64
+    pub prediction_errors: u64
+    pub rollback_count: u64
+    pub max_rollback_depth: u64
+    pub total_resim_ticks: u64
+    pub p50_replay_ns: u64
+    pub p99_replay_ns: u64
+    pub max_replay_ns: u64
+    pub max_visible_correction_mm: u32
+    pub prof_ring_frames_recorded: u64
+    pub prof_ring_dropped: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DisputedSwingExplanation {
+    pub schedule: str
+    pub classification: str
+    pub is_desync_or_bug: bool
+    pub evidence_level: str
+    pub disputed_tick: u64
+    pub deadline_tick: u64
+    pub arrival_tick: Option<u64>
+    pub arrived_after_deadline: bool
+    pub finalized_disposition: str
+    pub recovery_requests_sent: u64
+    pub duplicate_decisions_ignored: u64
+    pub score_team_a: u32
+    pub score_team_b: u32
+    pub confirmed_point_cues: u64
+    pub duplicate_point_cues: u64
+    pub cancelled_predicted_cues: u64
+    pub summary: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FirstDivergenceSummary {
+    pub found: bool
+    pub evidence_level: str
+    pub seat: u8
+    pub first_divergent_tick: Option<u64>
+    pub field_path: str
+    pub value_predicted: str
+    pub value_finalized: str
+    pub causal_verified: bool
+    pub divergent_tick_count: u64 = 0
+    pub control_hash_at_tick: u64 = 0
+    pub mutated_hash_at_tick: u64 = 0
+    pub restored_hash_at_tick: u64 = 0
+    pub control_final_hash: u64
+    pub mutated_final_hash: u64
+    pub restored_final_hash: u64
+    pub detail: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PredictedVsFinalizedDiff {
+    pub tick: u64
+    pub seat: u8
+    pub input_disposition: str
+    pub proposed_input: myaku_net.RecordedSeatInput
+    pub finalized_input: myaku_net.RecordedSeatInput
+    pub input_diff_fields: Vec<str>
+    pub deadline_tick: u64
+    pub arrival_tick: Option<u64>
+    pub arrived_after_deadline: bool
+    pub disagreement_seat: Option<u8>
+    pub predicted_state_hash: u64
+    pub finalized_state_hash: u64
+    pub rollback_triggered: bool
+    pub restored_checkpoint_tick: Option<u64>
+    pub rollback_depth_ticks: u64
+    pub visible_correction_mm: u32
+    pub first_state_field_diff: Option<project.StateFieldDiff>
+    pub presentation_events: Vec<PresentationEventRecord>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MultiplayerDebugTrace {
+    pub schema_version: u32 = NET_DEBUG_TRACE_SCHEMA_VERSION
+    pub schedule: str
+    pub seed: u64
+    pub seat_count: u8
+    pub tick_count: u64
+    pub final_state_hash: u64
+    pub offline_replay_hash: u64
+    pub score_team_a: u32
+    pub score_team_b: u32
+    pub confirmed_point_cues: u64
+    pub duplicate_point_cues: u64
+    pub evidence_level: str
+    pub frames: Vec<SeatTickDebugFrame>
+    pub profiles: Vec<SeatRollbackProfile>
+    pub explanation: Option<DisputedSwingExplanation>
+    pub first_divergence: Option<FirstDivergenceSummary>
+}
+
+pub fn MultiplayerDebugTrace.encode_json(t: MultiplayerDebugTrace) -> str {
+    std.json.encode(t)
+}
+
+pub fn MultiplayerDebugTrace.parse_json(text: str) -> MultiplayerDebugTrace fails { project.Error } {
+    let trace = std.json.decode<MultiplayerDebugTrace>(text) catch {
+        e => fail .Validation { detail: "invalid multiplayer debug trace JSON: $e" }
+    }
+    if trace.schema_version != NET_DEBUG_TRACE_SCHEMA_VERSION {
+        fail .Validation { detail: "unsupported multiplayer debug trace schema version ${trace.schema_version}" }
+    }
+    trace
+}
+
+// --- 3. Lab rewind/step session ---
+
+pub struct MultiplayerRewindSession {
+    pub trace: MultiplayerDebugTrace
+    priv paused: bool = false
+    priv seat: u8 = 0
+    priv tick: u64 = 0
+}
+
+pub fn MultiplayerRewindSession.new(trace: MultiplayerDebugTrace) -> MultiplayerRewindSession {
+    MultiplayerRewindSession { trace: trace.clone() }
+}
+
+pub fn MultiplayerRewindSession.pause(mut s: MultiplayerRewindSession) {
+    s.paused = true
+}
+
+pub fn MultiplayerRewindSession.is_paused(s: MultiplayerRewindSession) -> bool {
+    s.paused
+}
+
+pub fn MultiplayerRewindSession.select_seat(mut s: MultiplayerRewindSession, seat: u8) -> bool {
+    if seat >= s.trace.seat_count { return false }
+    s.seat = seat
+    true
+}
+
+pub fn MultiplayerRewindSession.selected_seat(s: MultiplayerRewindSession) -> u8 {
+    s.seat
+}
+
+pub fn MultiplayerRewindSession.current_tick(s: MultiplayerRewindSession) -> u64 {
+    s.tick
+}
+
+pub fn MultiplayerRewindSession.seek_tick(mut s: MultiplayerRewindSession, tick: u64) -> bool {
+    if tick >= s.trace.tick_count { return false }
+    s.tick = tick
+    true
+}
+
+pub fn MultiplayerRewindSession.step_forward(mut s: MultiplayerRewindSession) -> bool {
+    if s.tick + 1 >= s.trace.tick_count { return false }
+    s.tick += 1
+    true
+}
+
+pub fn MultiplayerRewindSession.step_backward(mut s: MultiplayerRewindSession) -> bool {
+    if s.tick == 0 { return false }
+    s.tick -= 1
+    true
+}
+
+pub fn MultiplayerRewindSession.frame_at(
+    s: MultiplayerRewindSession,
+    tick: u64,
+    seat: u8
+) -> Option<SeatTickDebugFrame> {
+    for f in s.trace.frames {
+        if f.tick == tick && f.seat == seat { return .Some(f.clone()) }
+    }
+    .None
+}
+
+pub fn MultiplayerRewindSession.current_frame(s: MultiplayerRewindSession) -> Option<SeatTickDebugFrame> {
+    s.frame_at(s.tick, s.seat)
+}
+
+pub fn MultiplayerRewindSession.seat_profile(
+    s: MultiplayerRewindSession,
+    seat: u8
+) -> Option<SeatRollbackProfile> {
+    for p in s.trace.profiles {
+        if p.seat == seat { return .Some(p.clone()) }
+    }
+    .None
+}
+
+priv fn diff_recorded_inputs(
+    a: myaku_net.RecordedSeatInput,
+    b: myaku_net.RecordedSeatInput
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if a.move_x_milli != b.move_x_milli { out.push("move_x_milli") }
+    if a.move_y_milli != b.move_y_milli { out.push("move_y_milli") }
+    if a.action_bits != b.action_bits { out.push("action_bits") }
+    if a.prev_action_bits != b.prev_action_bits { out.push("prev_action_bits") }
+    if a.action_tap_bits != b.action_tap_bits { out.push("action_tap_bits") }
+    if a.pointer_held != b.pointer_held { out.push("pointer_held") }
+    if a.pointer_pressed != b.pointer_pressed { out.push("pointer_pressed") }
+    if a.pointer_released != b.pointer_released { out.push("pointer_released") }
+    if a.swing_oneshot != b.swing_oneshot { out.push("swing_oneshot") }
+    if a.aim_valid != b.aim_valid { out.push("aim_valid") }
+    if a.aim_x_mm != b.aim_x_mm { out.push("aim_x_mm") }
+    if a.aim_z_mm != b.aim_z_mm { out.push("aim_z_mm") }
+    out
+}
+
+pub fn MultiplayerRewindSession.compare_predicted_vs_finalized(
+    s: MultiplayerRewindSession,
+    tick: u64,
+    seat: u8
+) -> Option<PredictedVsFinalizedDiff> fails { project.Error } {
+    let frame = s.frame_at(tick, seat)?
+    let state_diff: Option<project.StateFieldDiff> = if frame.state_json_before_rollback != frame.state_json_finalized {
+        project.diff_json_states(frame.state_json_before_rollback, frame.state_json_finalized)?
+    } else {
+        .None
+    }
+    .Some(PredictedVsFinalizedDiff {
+        tick: frame.tick
+        seat: frame.seat
+        input_disposition: frame.input_disposition.clone()
+        proposed_input: frame.proposed_input
+        finalized_input: frame.finalized_input
+        input_diff_fields: diff_recorded_inputs(frame.proposed_input, frame.finalized_input)
+        deadline_tick: frame.deadline_tick
+        arrival_tick: frame.arrival_tick
+        arrived_after_deadline: frame.arrived_after_deadline
+        disagreement_seat: frame.disagreement_seat
+        predicted_state_hash: frame.predicted_state_hash
+        finalized_state_hash: frame.finalized_state_hash
+        rollback_triggered: frame.rollback_triggered
+        restored_checkpoint_tick: frame.restored_checkpoint_tick
+        rollback_depth_ticks: frame.rollback_depth_ticks
+        visible_correction_mm: frame.visible_correction_mm
+        first_state_field_diff: state_diff
+        presentation_events: frame.presentation_events.clone()
+    })
+}
+
+/// Automatically scan aligned frames in tick order and locate the first
+/// state field mismatch using project.diff_json_states (zero manual probes).
+pub fn MultiplayerRewindSession.first_divergent_field(
+    s: MultiplayerRewindSession,
+    seat: Option<u8> = .None
+) -> Option<FirstDivergenceSummary> fails { project.Error } {
+    for f in s.trace.frames {
+        if seat is .Some(target) && f.seat != target { continue }
+        if f.predicted_state_hash == f.finalized_state_hash { continue }
+        if project.diff_json_states(f.state_json_before_rollback, f.state_json_finalized)? is .Some(diff) {
+            return .Some(FirstDivergenceSummary {
+                found: true
+                evidence_level: "[Observed]"
+                seat: f.seat
+                first_divergent_tick: .Some(f.tick)
+                field_path: diff.field_path.clone()
+                value_predicted: diff.value_a.clone()
+                value_finalized: diff.value_b.clone()
+                causal_verified: false
+                control_final_hash: s.trace.offline_replay_hash
+                mutated_final_hash: s.trace.final_state_hash
+                restored_final_hash: 0
+                detail: "first divergent field '${diff.field_path}' at tick ${f.tick} seat ${f.seat}: predicted=${diff.value_a} finalized=${diff.value_b}"
+            })
+        }
+    }
+    .None
+}
+
+// --- 4. Internal simulation, ProfRing & correction helpers ---
+
+priv fn event_kind_name(kind_id: u32) -> str {
+    match kind_id {
+        1 => "ServeToss"
+        2 => "PaddleHit"
+        3 => "TableBounce"
+        4 => "FloorBounce"
+        5 => "NetClip"
+        6 => "PointScored"
+        7 => "DashBurst"
+        8 => "HandToggle"
+        10 => "AimHit"
+        11 => "AimMiss"
+        14 => "IneligibleSwing"
+        15 => "Simultaneous"
+        16 => "ServerChanged"
+        17 => "MatchWon"
+        _ => "Event($kind_id)"
+    }
+}
+
+priv fn dist3_mm(a: pingpong3d_mp.Vec3State, b: pingpong3d_mp.Vec3State) -> u32 {
+    let dx = (a.x - b.x).to_f64()
+    let dy = (a.y - b.y).to_f64()
+    let dz = (a.z - b.z).to_f64()
+    let meters = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    std.f64.round(meters * 1000.0).to_u32()
+}
+
+priv fn dist2_mm(ax: f32, az: f32, bx: f32, bz: f32) -> u32 {
+    let dx = (ax - bx).to_f64()
+    let dz = (az - bz).to_f64()
+    let meters = std.f64.sqrt(dx * dx + dz * dz)
+    std.f64.round(meters * 1000.0).to_u32()
+}
+
+priv fn max_position_correction_mm(before_json: str, after_json: str) -> u32 {
+    if before_json == after_json { return 0 }
+    let .Ok(a) = (try std.json.decode<pingpong3d_mp.MpMatchState>(before_json)) else { return 0 }
+    let .Ok(b) = (try std.json.decode<pingpong3d_mp.MpMatchState>(after_json)) else { return 0 }
+    let best = dist3_mm(a.ball.pos, b.ball.pos)
+    let count = std.num.min(a.paddles.len(), b.paddles.len())
+    for i in 0..count {
+        let d = dist2_mm(a.paddles[i].x, a.paddles[i].z, b.paddles[i].x, b.paddles[i].z)
+        if d > best { best = d }
+    }
+    best
+}
+
+priv fn percentile_ns(sorted: [u64], pct: u64) -> u64 {
+    if sorted.is_empty() { return 0 }
+    let n = sorted.len()
+    let idx = ((n - 1) * pct) / 100
+    sorted[idx]
+}
+
+priv fn send_c(
+    mut net: myaku_net.MemoryNet,
+    src: myaku_net.PeerId,
+    dst: myaku_net.PeerId,
+    msg: myaku_net.ConsensusWireMessage
+) -> myaku_net.PacketId fails { myaku_net.Error } {
+    net.send(src, dst, myaku_net.ConsensusWire.encode(msg)?)?
+}
+
+priv fn recv_c(
+    mut net: myaku_net.MemoryNet,
+    dst: myaku_net.PeerId
+) -> myaku_net.ConsensusWireMessage fails { myaku_net.Error } {
+    let .Some(pkt) = net.recv(dst)? else { fail .InvalidPacket }
+    net.validate_packet(pkt)?
+    myaku_net.ConsensusWire.decode(pkt.payload)?
+}
+
+@derive(Copy, Eq)
+priv struct PendingPointCue {
+    id: core.EventOccurrenceId
+    state_hash: u64
+}
+
+priv fn seat_record_input(row: [myaku_net.GameplayInputWire], seat: u8) -> myaku_net.RecordedSeatInput {
+    for w in row {
+        if w.seat.raw == seat { return myaku_net.RecordedSeatInput.from_wire(w) }
+    }
+    myaku_net.RecordedSeatInput { seat }
+}
+
+priv fn record_prof_span(mut ring: observe.ProfRing, zone_id: u16, seat: u8, start_ns: u64, end_ns: u64) -> u64 {
+    let t0 = start_ns
+    let t1 = if end_ns < start_ns { start_ns } else { end_ns }
+    ring.begin_frame(t0)
+    ring.enter(zone_id, t0, seat.to_u16())
+    ring.exit(zone_id, t1, seat.to_u16())
+    ring.end_frame(t1)
+    let count = ring.count()
+    if count == 0 { return 0 }
+    if ring.frame(count - 1) is .Some(sample) {
+        if ring.zone(sample, sample.first) is .Some((enter_ev, exit_ev)) {
+            return std.u64.saturating_sub(exit_ev.t_ns, enter_ev.t_ns)
+        }
+    }
+    0
+}
+
+priv fn flush_confirmed_points(
+    client: myaku_net.ConsensusClient,
+    mut cues: myaku_net.ConsensusCueReconciler,
+    mut pending: Vec<PendingPointCue>,
+    tick_hashes: [u64],
+    mut frames: Vec<SeatTickDebugFrame>,
+    seat: u8,
+    mut confirmed_count: u64,
+    mut duplicate_count: u64
+) {
+    let prune_floor = client.safe_prune_before_tick()
+    let kept: Vec<PendingPointCue> = []
+    for p in pending {
+        if p.id.tick == 0 { continue }
+        let input_tick = p.id.tick - 1
+        if input_tick < prune_floor && input_tick < tick_hashes.len() {
+            let final_hash = tick_hashes[input_tick]
+            if cues.confirm_point(client, p.id, final_hash) {
+                confirmed_count += 1
+                if seat == 0 || seat == 1 {
+                    for f in mut frames {
+                        if f.tick == input_tick && f.seat == seat {
+                            f.presentation_events.push(PresentationEventRecord {
+                                tick: p.id.tick
+                                seq: p.id.seq
+                                kind_id: pingpong3d_mp.EV_KIND_POINT_SCORED
+                                kind_name: "PointScored"
+                                subject_id: 0
+                                phase: "ConfirmedPoint"
+                                handle_seq: 0
+                            })
+                            break
+                        }
+                    }
+                }
+            } else {
+                duplicate_count += 1
+            }
+        } else {
+            kept.push(p)
+        }
+    }
+    pending = kept
+}
+
+priv fn cancel_pending_points_from(mut pending: Vec<PendingPointCue>, from_event_tick: u64) {
+    pending.retain { p => p.id.tick < from_event_tick }
+}
+
+// --- 5. Full step-by-step capture runner (zero Clock effect inside pkg/lab) ---
+
+priv struct SeatCaptureState {
+    seat: u8
+    client: myaku_net.ConsensusClient
+    checkpoints: myaku_net.CheckpointRing<pingpong3d_mp.MpMatchState>
+    world: pingpong3d_mp.PingPongMp
+    cues: myaku_net.ConsensusCueReconciler
+    prof: observe.ProfRing
+    tick_hashes: Vec<u64>
+    pending_points: Vec<PendingPointCue>
+    replay_samples_ns: Vec<u64>
+    confirmed_point_cues: u64 = 0
+    duplicate_point_cues: u64 = 0
+    cancelled_predicted_cues: u64 = 0
+    speculative_hit_seen: bool = false
+    pending_resim: bool = false
+    pending_restore_tick: u64 = 0
+    pending_disagreement_seat: u8 = 0
+    last_sim_ns: u64 = 0
+    last_resim_ns: u64 = 0
+    prediction_errors: u64 = 0
+    max_visible_correction_mm: u32 = 0
+    all_event_ids: Vec<core.EventOccurrenceId>
+}
+
+pub struct DisputedSwingCapture {
+    priv schedule: DisputedSwingSchedule
+    priv seed: u64
+    priv mutate_spin_tick: u64
+    priv mutate_spin_delta: f32
+    priv record_trace: bool
+    priv wire_rows: Vec<Vec<myaku_net.GameplayInputWire>>
+    priv coord: myaku_net.ConsensusCoordinator
+    priv net: myaku_net.MemoryNet
+    priv seats: Vec<SeatCaptureState>
+    priv frames: Vec<SeatTickDebugFrame>
+    priv held_packets_seat1: Vec<myaku_net.PacketId>
+    priv held_packets_seat0: Vec<myaku_net.PacketId>
+    priv swing_pkt: myaku_net.PacketId
+    priv swing_arrival_tick: Option<u64> = .None
+    priv swing_arrived_after_deadline: bool = false
+    priv swing_finalized_disposition: str = "Submitted"
+    priv swing_proposed_seat0: myaku_net.RecordedSeatInput
+    priv tick: u64 = 0
+    priv held_flushed: bool = false
+    priv mutation_applied: bool = false
+    priv out_events: project.TypedEvents
+    priv mutated_first_state_json: str = ""
+    priv mutated_first_control_json: str = ""
+    priv mutated_control_state_json: str = ""
+    priv mutated_tick_hash: u64 = 0
+    priv control_tick_hash: u64 = 0
+}
+
+pub fn DisputedSwingCapture.new(
+    schedule: DisputedSwingSchedule,
+    seed: u64 = pingpong3d_mp.PROOF_SEED,
+    mutate_spin_tick: u64 = 120,
+    mutate_spin_delta: f32 = SPIN_MUTATION_DELTA_X,
+    record_trace: bool = true
+) -> DisputedSwingCapture fails { project.Error, myaku_net.Error } {
+    let map_id = pingpong3d_mp.e2e_map_id()
+    let tape = pingpong3d_mp.singles_rally_tape(seed, map_id)?
+    let wire_rows = pingpong3d_mp.tape_to_wire_rows(tape)?
+    let config = myaku_net.ConsensusConfig {
+        room_id: 16
+        host_epoch: 1
+        seat_count: 2
+        tick_rate_hz: pingpong3d_mp.TICK_RATE
+        action_map_hash: map_id.digest
+        lead_bounds: myaku_net.LeadBounds { min_ticks: 2, max_ticks: 2 }
+        adaptive_lead: false
+        max_prediction_ticks: 32
+        max_rollback_ticks: 32
+        max_history_ticks: 256
+    }
+    let coord = myaku_net.ConsensusCoordinator.new(config, true)?
+    let hitter = myaku_net.PeerId { raw: 1 }
+    let host = coord.host_peer()
+    let net = myaku_net.MemoryNet.new(1610, 3, .Explicit, myaku_net.LinkFaultProfile {})?
+    net.set_profile(hitter, host, myaku_net.LinkFaultProfile {
+        latency_ticks: if schedule == .LateSwing { 3 } else { 1 }
+    })?
+
+    let seats: Vec<SeatCaptureState> = []
+    for s in 0..2u8 {
+        seats.push(SeatCaptureState {
+            seat: s
+            client: myaku_net.ConsensusClient.new(config, core.SeatId { raw: s })?
+            checkpoints: myaku_net.CheckpointRing.new<pingpong3d_mp.MpMatchState>(config.max_rollback_ticks)?
+            world: pingpong3d_mp.PingPongMp.new(seed, 2)?
+            cues: myaku_net.ConsensusCueReconciler.new(16 + s.to_u32())
+            prof: observe.ProfRing.new()
+            tick_hashes: []
+            pending_points: []
+            replay_samples_ns: []
+            all_event_ids: []
+        })
+    }
+
+    DisputedSwingCapture {
+        schedule
+        seed
+        mutate_spin_tick
+        mutate_spin_delta
+        record_trace
+        wire_rows
+        coord
+        net
+        seats
+        frames: []
+        held_packets_seat1: []
+        held_packets_seat0: []
+        swing_pkt: myaku_net.PacketId { raw: 0 }
+        swing_proposed_seat0: myaku_net.RecordedSeatInput { seat: 0 }
+        out_events: project.TypedEvents.new()
+    }
+}
+
+pub fn DisputedSwingCapture.is_done(c: DisputedSwingCapture) -> bool {
+    c.tick >= pingpong3d_mp.SINGLES_TICKS
+}
+
+pub fn DisputedSwingCapture.current_tick(c: DisputedSwingCapture) -> u64 {
+    c.tick
+}
+
+pub fn DisputedSwingCapture.record_sim_span(mut c: DisputedSwingCapture, seat: u8, start_ns: u64, end_ns: u64) {
+    if !c.record_trace || seat.to_u64() >= c.seats.len() { return }
+    let dur = record_prof_span(mut c.seats[seat.to_u64()].prof, NET_DEBUG_ZONE_SIM_STEP, seat, start_ns, end_ns)
+    c.seats[seat.to_u64()].last_sim_ns = dur
+}
+
+pub fn DisputedSwingCapture.record_resim_span(mut c: DisputedSwingCapture, seat: u8, start_ns: u64, end_ns: u64) {
+    if !c.record_trace || seat.to_u64() >= c.seats.len() { return }
+    let dur = record_prof_span(mut c.seats[seat.to_u64()].prof, NET_DEBUG_ZONE_RESIM_STEP, seat, start_ns, end_ns)
+    c.seats[seat.to_u64()].last_resim_ns = dur
+    c.seats[seat.to_u64()].replay_samples_ns.push(dur)
+}
+
+/// Advance the coordinator and both seats by one simulation tick (no rollback flush yet).
+pub fn DisputedSwingCapture.advance_tick(mut c: DisputedSwingCapture) fails { project.Error, myaku_net.Error } {
+    let tick = c.tick
+    let map_id = pingpong3d_mp.e2e_map_id()
+    let host = c.coord.host_peer()
+    let hitter = myaku_net.PeerId { raw: 1 }
+    let opp = myaku_net.PeerId { raw: 2 }
+    let late = c.schedule == .LateSwing
+    let hold_active = c.schedule != .SpinDesync && tick >= DISPUTED_SWING_HOLD_START && tick < DISPUTED_SWING_STOP_TICK
+
+    c.net.poll(tick)?
+    if c.schedule == .SpinDesync {
+        let _ = c.coord.submit_proposal(hitter, 1, c.wire_rows[tick][0])?
+        let _ = c.coord.submit_proposal(opp, 1, c.wire_rows[tick][1])?
+    } else if tick < DISPUTED_SWING_SEND_TICK || tick >= DISPUTED_SWING_STOP_TICK {
+        let _ = c.coord.submit_proposal(hitter, 1, c.wire_rows[tick][0])?
+        let _ = c.coord.submit_proposal(opp, 1, c.wire_rows[tick][1])?
+        if tick == DISPUTED_SWING_HOLD_START - 1 {
+            c.swing_proposed_seat0 = myaku_net.RecordedSeatInput.from_wire(c.wire_rows[tick][0])
+        }
+    } else if tick == DISPUTED_SWING_SEND_TICK {
+        let _ = c.coord.submit_proposal(hitter, 1, c.wire_rows[tick][0])?
+        let _ = c.coord.submit_proposal(opp, 1, c.wire_rows[tick][1])?
+        let swing_wire = myaku_net.GameplayInputWire {
+            tick: DISPUTED_SWING_HOLD_START
+            ..c.wire_rows[DISPUTED_SWING_HOLD_START][0]
+        }
+        c.swing_proposed_seat0 = myaku_net.RecordedSeatInput.from_wire(swing_wire)
+        let (_, scheduled) = c.seats[0].client.propose_local_input(swing_wire)?
+        c.swing_pkt = send_c(mut c.net, hitter, host, .ProposeInputs {
+            room_id: 16, host_epoch: 1, inputs: [scheduled]
+        })?
+    } else {
+        let _ = c.coord.submit_proposal(opp, 1, c.wire_rows[tick][1])?
+    }
+
+    if c.schedule != .SpinDesync && tick == 118 && !late {
+        c.net.deliver_packet(c.swing_pkt)?
+        let .ProposeInputs { host_epoch, inputs, .. } = recv_c(mut c.net, host)? else {
+            fail .InvalidPacket
+        }
+        let outcome = c.coord.submit_proposal(hitter, host_epoch, inputs[0])?
+        c.swing_arrival_tick = .Some(tick)
+        c.swing_arrived_after_deadline = false
+        c.swing_finalized_disposition = if outcome == .Accepted { "Submitted" } else { "Missing" }
+    }
+    if c.schedule != .SpinDesync && tick == 120 && late {
+        c.net.deliver_packet(c.swing_pkt)?
+        let .ProposeInputs { host_epoch, inputs, .. } = recv_c(mut c.net, host)? else {
+            fail .InvalidPacket
+        }
+        let outcome = c.coord.submit_proposal(hitter, host_epoch, inputs[0])?
+        c.swing_arrival_tick = .Some(tick)
+        c.swing_arrived_after_deadline = true
+        c.swing_finalized_disposition = match outcome {
+            .RejectedLate { .. } => "Late"
+            _ => "Missing"
+        }
+    }
+
+    let closed = c.coord.close_tick()?
+    if hold_active {
+        // Hold decisions for the observing seat on ticks 119..123 so prediction diverges cleanly.
+        if late {
+            let p0 = send_c(mut c.net, host, hitter, .DecisionBatch { decisions: [closed.clone()] })?
+            c.held_packets_seat0.push(p0)
+            let _ = c.seats[1].client.receive_decision(closed)?
+        } else {
+            let _ = c.seats[0].client.receive_decision(closed)?
+            let p1 = send_c(mut c.net, host, opp, .DecisionBatch { decisions: [closed] })?
+            c.held_packets_seat1.push(p1)
+        }
+    } else {
+        let _ = c.seats[0].client.receive_decision(closed)?
+        let _ = c.seats[1].client.receive_decision(closed)?
+    }
+
+    for s in 0..2u64 {
+        let .Advance { inputs, is_confirmed, .. } = c.seats[s].client.plan_step() else {
+            fail .InvalidSequence
+        }
+        c.seats[s].checkpoints.save(
+            tick,
+            c.seats[s].world.state.clone(),
+            c.seats[s].world.state_hash(),
+            c.seats[s].client.safe_prune_before_tick()
+        )?
+        let mutated_here = false
+        if c.schedule == .SpinDesync && s == 1 && tick == c.mutate_spin_tick && c.mutate_spin_delta != 0.0 {
+            c.seats[s].world.state.ball.spin.x = core.canonical_f32(c.seats[s].world.state.ball.spin.x + c.mutate_spin_delta)
+            c.mutation_applied = true
+            mutated_here = true
+        }
+        pingpong3d_mp.step_with_wire_inputs(mut c.seats[s].world, inputs.clone(), .Some(map_id), mut c.out_events)?
+        let h = c.seats[s].world.state_hash()
+        c.seats[s].tick_hashes.push(h)
+        if c.schedule == .SpinDesync && s == 0 {
+            c.control_tick_hash = h
+            c.mutated_control_state_json = std.json.encode(c.seats[s].world.state)
+        }
+        if mutated_here {
+            c.mutated_tick_hash = h
+            c.mutated_first_state_json = std.json.encode(c.seats[s].world.state)
+            c.mutated_first_control_json = c.mutated_control_state_json.clone()
+        }
+
+        let pres_events: Vec<PresentationEventRecord> = []
+        for i in 0..c.out_events.len() {
+            let ev = c.out_events.items[i]
+            c.seats[s].all_event_ids.push(ev.id)
+            let phase = if is_confirmed { "Confirmed" } else { "Speculative" }
+            let handle_seq: u64 = 0
+            if !is_confirmed && ev.kind_id == pingpong3d_mp.EV_KIND_PADDLE_HIT && ev.id.tick == pingpong3d_mp.SINGLES_HIT_TICK {
+                c.seats[s].speculative_hit_seen = true
+                handle_seq = 900 + ev.id.seq.to_u64()
+                let _ = c.seats[s].cues.record_predicted(ev.id, handle_seq)
+            }
+            if ev.kind_id == pingpong3d_mp.EV_KIND_POINT_SCORED {
+                c.seats[s].pending_points.push(PendingPointCue { id: ev.id, state_hash: h })
+            }
+            if c.record_trace {
+                pres_events.push(PresentationEventRecord {
+                    tick: ev.id.tick
+                    seq: ev.id.seq
+                    kind_id: ev.kind_id
+                    kind_name: event_kind_name(ev.kind_id)
+                    subject_id: ev.subject_id
+                    phase
+                    handle_seq
+                })
+            }
+        }
+
+        if c.record_trace {
+            let state_json = std.json.encode(c.seats[s].world.state)
+            let final_json = if c.schedule == .SpinDesync && s == 1 {
+                c.mutated_control_state_json.clone()
+            } else {
+                state_json.clone()
+            }
+            let final_hash = if c.schedule == .SpinDesync && s == 1 {
+                c.control_tick_hash
+            } else {
+                h
+            }
+            let proposed = if s == 0 && tick == DISPUTED_SWING_HOLD_START && c.schedule != .SpinDesync {
+                c.swing_proposed_seat0
+            } else {
+                seat_record_input(inputs.view_of(), s.to_u8())
+            }
+            let finalized = seat_record_input(inputs.view_of(), s.to_u8())
+            let disp = if c.schedule == .SpinDesync {
+                "Submitted"
+            } else if tick == DISPUTED_SWING_HOLD_START && s == 0 {
+                c.swing_finalized_disposition.clone()
+            } else {
+                "Submitted"
+            }
+            let arrival: Option<u64> = if tick == DISPUTED_SWING_HOLD_START && s == 0 && c.schedule != .SpinDesync {
+                c.swing_arrival_tick
+            } else {
+                .Some(tick)
+            }
+            let after_dl = tick == DISPUTED_SWING_HOLD_START && s == 0 && c.swing_arrived_after_deadline
+            c.frames.push(SeatTickDebugFrame {
+                tick
+                seat: s.to_u8()
+                proposed_input: proposed
+                finalized_input: finalized
+                input_disposition: disp
+                deadline_tick: tick
+                arrival_tick: arrival
+                arrived_after_deadline: after_dl
+                disagreement_seat: .None
+                predicted_state_hash: h
+                finalized_state_hash: final_hash
+                state_json_before_rollback: state_json
+                state_json_finalized: final_json
+                rollback_triggered: false
+                restored_checkpoint_tick: .None
+                rollback_depth_ticks: 0
+                visible_correction_mm: 0
+                presentation_events: pres_events
+                resim_cpu_ns: 0
+                sim_cpu_ns: c.seats[s].last_sim_ns
+            })
+        }
+    }
+}
+
+/// Returns true if held decisions were delivered on this tick and at least one seat
+/// needs `resim_pending_seat`.
+pub fn DisputedSwingCapture.deliver_held_if_ready(mut c: DisputedSwingCapture) -> bool fails { myaku_net.Error } {
+    if c.schedule == .SpinDesync || c.held_flushed || c.tick != DISPUTED_SWING_STOP_TICK - 1 {
+        return false
+    }
+    c.held_flushed = true
+    let host = c.coord.host_peer()
+    let hitter = myaku_net.PeerId { raw: 1 }
+    let opp = myaku_net.PeerId { raw: 2 }
+    let late = c.schedule == .LateSwing
+    let obs_seat: u64 = if late { 0 } else { 1 }
+    let obs_peer = if late { hitter } else { opp }
+
+    if c.schedule == .LostConfirm {
+        c.net.drop_packet(c.held_packets_seat1[0])?
+        c.net.drop_packet(c.held_packets_seat1[1])?
+        let last_idx = c.held_packets_seat1.len() - 1
+        c.net.reorder_packet_before(c.held_packets_seat1[last_idx], c.held_packets_seat1[last_idx - 1])?
+        for i in 0..2 {
+            c.net.deliver_packet(c.held_packets_seat1[last_idx - i])?
+            let .DecisionBatch { decisions } = recv_c(mut c.net, obs_peer)? else { fail .InvalidPacket }
+            let _ = c.seats[obs_seat].client.receive_decision(decisions[0])?
+        }
+        let req = c.seats[obs_seat].client.request_decisions(myaku_net.ConnEpoch { raw: 1 })
+        let req_pkt = send_c(mut c.net, obs_peer, host, req)?
+        c.net.deliver_packet(req_pkt)?
+        let .RequestDecisions { from_tick, max_count, .. } = recv_c(mut c.net, host)? else { fail .InvalidPacket }
+        let .Some(rows) = c.coord.decisions_from(from_tick, max_count.to_u64()) else { fail .InvalidSequence }
+        let reply_pkt = send_c(mut c.net, host, obs_peer, .DecisionBatch { decisions: rows })?
+        c.net.deliver_packet(reply_pkt)?
+        let .DecisionBatch { decisions: recovered } = recv_c(mut c.net, obs_peer)? else { fail .InvalidPacket }
+        for r in recovered {
+            let _ = c.seats[obs_seat].client.receive_decision(r)?
+        }
+    } else {
+        let pkts = if late { c.held_packets_seat0.view_of() } else { c.held_packets_seat1.view_of() }
+        let dup = c.net.duplicate_packet(pkts[0])?
+        for pkt in pkts {
+            c.net.deliver_packet(pkt)?
+            let .DecisionBatch { decisions } = recv_c(mut c.net, obs_peer)? else { fail .InvalidPacket }
+            let _ = c.seats[obs_seat].client.receive_decision(decisions[0])?
+        }
+        c.net.deliver_packet(dup)?
+        let .DecisionBatch { decisions: dup_batch } = recv_c(mut c.net, obs_peer)? else { fail .InvalidPacket }
+        let _ = c.seats[obs_seat].client.receive_decision(dup_batch[0])?
+    }
+
+    c.seats[obs_seat].pending_resim = c.seats[obs_seat].client.pending_rollback_tick().is_some()
+    c.seats[obs_seat].pending_resim
+}
+
+pub fn DisputedSwingCapture.seat_needs_resim(c: DisputedSwingCapture, seat: u8) -> bool {
+    if seat.to_u64() >= c.seats.len() { return false }
+    c.seats[seat.to_u64()].pending_resim
+}
+
+pub fn DisputedSwingCapture.execute_resim(mut c: DisputedSwingCapture, seat: u8) fails { project.Error, myaku_net.Error } {
+    let s = seat.to_u64()
+    if s >= c.seats.len() || !c.seats[s].pending_resim { return }
+    let map_id = pingpong3d_mp.e2e_map_id()
+    let .RollbackAndResim { restore_tick, resim_from_tick, per_tick_inputs, earliest_disagreement_seat } =
+        c.seats[s].client.plan_step() else { fail .InvalidSequence }
+    let depth = per_tick_inputs.len()
+    c.seats[s].pending_restore_tick = restore_tick
+    c.seats[s].pending_disagreement_seat = earliest_disagreement_seat
+    c.seats[s].prediction_errors += 1
+
+    let cancelled: Vec<u64> = []
+    let survivors: Vec<core.EventOccurrenceId> = []
+    let cancel_count = c.seats[s].cues.cancel_predicted_from_tick(restore_tick + 1, survivors, mut cancelled)
+    c.seats[s].cancelled_predicted_cues += cancel_count
+    cancel_pending_points_from(mut c.seats[s].pending_points, restore_tick + 1)
+
+    c.seats[s].world.state = c.seats[s].checkpoints.restore_cloned(restore_tick) catch {
+        _ => fail .RestoreFailed { tick: restore_tick, detail: "checkpoint ring restore failed" }
+    }
+    let finalized_rows: Vec<Vec<myaku_net.GameplayInputWire>> = per_tick_inputs
+    for i in 0..depth {
+        let t = resim_from_tick + i
+        let row = finalized_rows[i]
+        let prev_json = ""
+        if c.record_trace {
+            for f in c.frames {
+                if f.tick == t && f.seat == seat {
+                    prev_json = f.state_json_before_rollback.clone()
+                    break
+                }
+            }
+        }
+        pingpong3d_mp.step_with_wire_inputs(mut c.seats[s].world, row.clone(), .Some(map_id), mut c.out_events)?
+        let final_hash = c.seats[s].world.state_hash()
+        c.seats[s].tick_hashes[t] = final_hash
+        let final_events: Vec<PresentationEventRecord> = []
+        for k in 0..c.out_events.len() {
+            let ev = c.out_events.items[k]
+            if ev.kind_id == pingpong3d_mp.EV_KIND_PADDLE_HIT {
+                let _ = c.seats[s].cues.confirm_contact(ev.id)
+            }
+            if ev.kind_id == pingpong3d_mp.EV_KIND_POINT_SCORED {
+                c.seats[s].pending_points.push(PendingPointCue { id: ev.id, state_hash: final_hash })
+            }
+            if c.record_trace {
+                final_events.push(PresentationEventRecord {
+                    tick: ev.id.tick
+                    seq: ev.id.seq
+                    kind_id: ev.kind_id
+                    kind_name: event_kind_name(ev.kind_id)
+                    subject_id: ev.subject_id
+                    phase: "Confirmed"
+                    handle_seq: 0
+                })
+            }
+        }
+        if c.record_trace {
+            let final_json = std.json.encode(c.seats[s].world.state)
+            let corr_mm = max_position_correction_mm(prev_json, final_json)
+            if corr_mm > c.seats[s].max_visible_correction_mm {
+                c.seats[s].max_visible_correction_mm = corr_mm
+            }
+            for f in mut c.frames {
+                if f.tick == t && f.seat == seat {
+                    f.finalized_input = seat_record_input(row.view_of(), seat)
+                    f.finalized_state_hash = final_hash
+                    f.state_json_finalized = final_json
+                    f.rollback_triggered = true
+                    f.restored_checkpoint_tick = .Some(restore_tick)
+                    f.rollback_depth_ticks = depth
+                    f.visible_correction_mm = corr_mm
+                    f.disagreement_seat = .Some(earliest_disagreement_seat)
+                    if t == DISPUTED_SWING_HOLD_START && seat == 0 && c.schedule == .LateSwing {
+                        f.input_disposition = "Late"
+                        f.arrival_tick = c.swing_arrival_tick
+                        f.arrived_after_deadline = true
+                    }
+                    if cancel_count > 0 && t == DISPUTED_SWING_HOLD_START {
+                        f.presentation_events.push(PresentationEventRecord {
+                            tick: pingpong3d_mp.SINGLES_HIT_TICK
+                            seq: 0
+                            kind_id: pingpong3d_mp.EV_KIND_PADDLE_HIT
+                            kind_name: "PaddleHit"
+                            subject_id: 0
+                            phase: "Cancelled"
+                            handle_seq: if cancelled.is_empty() { 0 } else { cancelled[0] }
+                        })
+                    }
+                    for fe in final_events {
+                        f.presentation_events.push(fe.clone())
+                    }
+                    break
+                }
+            }
+        }
+    }
+    c.seats[s].pending_resim = false
+}
+
+pub fn DisputedSwingCapture.finish_tick(mut c: DisputedSwingCapture) {
+    for s in 0..2u64 {
+        if c.record_trace && c.seats[s].last_resim_ns > 0 {
+            let restore_t = c.seats[s].pending_restore_tick
+            for f in mut c.frames {
+                if f.tick == restore_t && f.seat == s.to_u8() && f.rollback_triggered {
+                    f.resim_cpu_ns = c.seats[s].last_resim_ns
+                }
+            }
+            c.seats[s].last_resim_ns = 0
+        }
+        let prune_floor = c.seats[s].client.safe_prune_before_tick()
+        let has_ready = for p in c.seats[s].pending_points {
+            if p.id.tick > 0 && p.id.tick - 1 < prune_floor { break true }
+        } else { false }
+        if has_ready {
+            let cues = std.mem.replace(mut c.seats[s].cues, myaku_net.ConsensusCueReconciler.new(0))
+            let pending = std.mem.replace(mut c.seats[s].pending_points, [])
+            let hashes = c.seats[s].tick_hashes.clone()
+            let confirmed = c.seats[s].confirmed_point_cues
+            let dups = c.seats[s].duplicate_point_cues
+            flush_confirmed_points(
+                c.seats[s].client,
+                mut cues,
+                mut pending,
+                hashes.view_of(),
+                mut c.frames,
+                s.to_u8(),
+                mut confirmed,
+                mut dups
+            )
+            c.seats[s].cues = cues
+            c.seats[s].pending_points = pending
+            c.seats[s].confirmed_point_cues = confirmed
+            c.seats[s].duplicate_point_cues = dups
+        }
+    }
+    c.tick += 1
+}
+
+pub fn DisputedSwingCapture.finish(move c: DisputedSwingCapture) -> MultiplayerDebugTrace fails { project.Error } {
+    // Flush any remaining pending point cues that became settled on the final tick.
+    for s in 0..2u64 {
+        let final_prune = c.seats[s].client.first_unconfirmed_tick()
+        let kept: Vec<PendingPointCue> = []
+        let cues = std.mem.replace(mut c.seats[s].cues, myaku_net.ConsensusCueReconciler.new(0))
+        let pending = std.mem.replace(mut c.seats[s].pending_points, [])
+        for p in pending {
+            if p.id.tick > 0 && p.id.tick - 1 < final_prune && p.id.tick - 1 < c.seats[s].tick_hashes.len() {
+                let input_tick = p.id.tick - 1
+                let final_hash = c.seats[s].tick_hashes[input_tick]
+                if cues.confirm_point(c.seats[s].client, p.id, final_hash) {
+                    c.seats[s].confirmed_point_cues += 1
+                    for f in mut c.frames {
+                        if f.tick == input_tick && f.seat == s.to_u8() {
+                            f.presentation_events.push(PresentationEventRecord {
+                                tick: p.id.tick
+                                seq: p.id.seq
+                                kind_id: pingpong3d_mp.EV_KIND_POINT_SCORED
+                                kind_name: "PointScored"
+                                subject_id: 0
+                                phase: "ConfirmedPoint"
+                                handle_seq: 0
+                            })
+                            break
+                        }
+                    }
+                } else {
+                    c.seats[s].duplicate_point_cues += 1
+                }
+            } else {
+                kept.push(p)
+            }
+        }
+        c.seats[s].cues = cues
+        c.seats[s].pending_points = kept
+    }
+
+    let offline = pingpong3d_mp.replay_decisions_offline(c.seed, 2, [0, 1, 0, 1], c.coord.archive())?
+    let profiles: Vec<SeatRollbackProfile> = []
+    let total_confirmed: u64 = 0
+    let total_dups: u64 = 0
+    let total_cancelled: u64 = 0
+    let max_corr_overall: u32 = 0
+    for s in 0..2u64 {
+        let st = c.seats[s].client.stats()
+        let samples = c.seats[s].replay_samples_ns.clone()
+        samples.sort()
+        let p50 = percentile_ns(samples, 50)
+        let p99 = percentile_ns(samples, 99)
+        let max_ns = if samples.is_empty() { 0 } else { samples[samples.len() - 1] }
+        let pred_errors = if st.misprediction_count > c.seats[s].prediction_errors {
+            st.misprediction_count
+        } else {
+            c.seats[s].prediction_errors
+        }
+        if c.seats[s].max_visible_correction_mm > max_corr_overall {
+            max_corr_overall = c.seats[s].max_visible_correction_mm
+        }
+        total_confirmed += c.seats[s].confirmed_point_cues
+        total_dups += c.seats[s].duplicate_point_cues
+        total_cancelled += c.seats[s].cancelled_predicted_cues
+        profiles.push(SeatRollbackProfile {
+            seat: s.to_u8()
+            total_ticks: c.tick
+            prediction_errors: pred_errors
+            rollback_count: st.rollback_count
+            max_rollback_depth: st.max_rollback_depth.to_u64()
+            total_resim_ticks: st.total_resim_ticks
+            p50_replay_ns: p50
+            p99_replay_ns: p99
+            max_replay_ns: max_ns
+            max_visible_correction_mm: c.seats[s].max_visible_correction_mm
+            prof_ring_frames_recorded: c.seats[s].prof.count()
+            prof_ring_dropped: c.seats[s].prof.dropped
+        })
+    }
+
+    let obs_idx: u64 = if c.schedule == .LateSwing { 0 } else { 1 }
+    let obs_stats = c.seats[obs_idx].client.stats()
+    let final_hash = c.seats[obs_idx].world.state_hash()
+    let score_a = c.seats[0].world.state.score_team_a
+    let score_b = c.seats[0].world.state.score_team_b
+
+    let explanation: Option<DisputedSwingExplanation> = match c.schedule {
+        .OnTime => .Some(DisputedSwingExplanation {
+            schedule: "on-time"
+            classification: "NormalCorrectedPrediction"
+            is_desync_or_bug: false
+            evidence_level: "[Observed]"
+            disputed_tick: DISPUTED_SWING_HOLD_START
+            deadline_tick: DISPUTED_SWING_HOLD_START
+            arrival_tick: c.swing_arrival_tick
+            arrived_after_deadline: false
+            finalized_disposition: c.swing_finalized_disposition.clone()
+            recovery_requests_sent: obs_stats.recovery_requests_sent
+            duplicate_decisions_ignored: obs_stats.duplicate_decisions_ignored
+            score_team_a: score_a
+            score_team_b: score_b
+            confirmed_point_cues: total_confirmed
+            duplicate_point_cues: total_dups
+            cancelled_predicted_cues: total_cancelled
+            summary: "Seat 0 swing arrived at tick ${c.swing_arrival_tick ?? 118} before deadline tick 119 (Submitted). Seat 1 rolled back and corrected its missing-input prediction (${max_corr_overall} mm). This is a NormalCorrectedPrediction, not a desync or bug. Team A scores $score_a-$score_b."
+        })
+        .LateSwing => .Some(DisputedSwingExplanation {
+            schedule: "late-swing"
+            classification: "LateInputRejectedMissing"
+            is_desync_or_bug: false
+            evidence_level: "[Observed]"
+            disputed_tick: DISPUTED_SWING_HOLD_START
+            deadline_tick: DISPUTED_SWING_HOLD_START
+            arrival_tick: c.swing_arrival_tick
+            arrived_after_deadline: true
+            finalized_disposition: "Late"
+            recovery_requests_sent: obs_stats.recovery_requests_sent
+            duplicate_decisions_ignored: obs_stats.duplicate_decisions_ignored
+            score_team_a: score_a
+            score_team_b: score_b
+            confirmed_point_cues: total_confirmed
+            duplicate_point_cues: total_dups
+            cancelled_predicted_cues: total_cancelled
+            summary: "Seat 0 swing arrived at tick ${c.swing_arrival_tick ?? 120} AFTER deadline tick 119 (RejectedLate -> finalized Missing). Seat 0 cancelled its speculative tick-120 paddle hit cue ($total_cancelled cancelled) and rolled back (${max_corr_overall} mm). Team B wins the point $score_a-$score_b."
+        })
+        .LostConfirm => .Some(DisputedSwingExplanation {
+            schedule: "lost-confirm"
+            classification: "LostConfirmationRecovered"
+            is_desync_or_bug: false
+            evidence_level: "[Observed]"
+            disputed_tick: DISPUTED_SWING_HOLD_START
+            deadline_tick: DISPUTED_SWING_HOLD_START
+            arrival_tick: c.swing_arrival_tick
+            arrived_after_deadline: false
+            finalized_disposition: c.swing_finalized_disposition.clone()
+            recovery_requests_sent: obs_stats.recovery_requests_sent
+            duplicate_decisions_ignored: obs_stats.duplicate_decisions_ignored
+            score_team_a: score_a
+            score_team_b: score_b
+            confirmed_point_cues: total_confirmed
+            duplicate_point_cues: total_dups
+            cancelled_predicted_cues: total_cancelled
+            summary: "Seat 0 swing arrived before deadline tick 119 (Submitted), so the ruling stayed intact despite dropped decision packets. Seat 1 sent ${obs_stats.recovery_requests_sent} RequestDecisions recovery, ignored ${obs_stats.duplicate_decisions_ignored} duplicate decisions, rolled back normally (${max_corr_overall} mm), and matched Team A $score_a-$score_b."
+        })
+        .SpinDesync => .None
+    }
+
+    let first_div: Option<FirstDivergenceSummary> = .None
+    if c.schedule == .SpinDesync && c.mutation_applied {
+        let diff_opt = project.diff_json_states(c.mutated_first_state_json, c.mutated_first_control_json)?
+        if diff_opt is .Some(diff) {
+            first_div = .Some(FirstDivergenceSummary {
+                found: true
+                evidence_level: "[Observed]"
+                seat: 1
+                first_divergent_tick: .Some(c.mutate_spin_tick)
+                field_path: diff.field_path.clone()
+                value_predicted: diff.value_a.clone()
+                value_finalized: diff.value_b.clone()
+                causal_verified: false
+                control_final_hash: offline.final_state_hash
+                mutated_final_hash: final_hash
+                restored_final_hash: 0
+                detail: "first divergent field '${diff.field_path}' at tick ${c.mutate_spin_tick} seat 1: mutated=${diff.value_a} finalized=${diff.value_b}"
+            })
+        }
+    }
+
+    MultiplayerDebugTrace {
+        schema_version: NET_DEBUG_TRACE_SCHEMA_VERSION
+        schedule: c.schedule.label()
+        seed: c.seed
+        seat_count: 2
+        tick_count: c.tick
+        final_state_hash: final_hash
+        offline_replay_hash: offline.final_state_hash
+        score_team_a: score_a
+        score_team_b: score_b
+        confirmed_point_cues: total_confirmed
+        duplicate_point_cues: total_dups
+        evidence_level: "[Observed]"
+        frames: c.frames
+        profiles
+        explanation
+        first_divergence: first_div
+    }
+}
+
+/// Pure capture using deterministic monotonic synthetic ProfRing timestamps.
+/// Callers with std.sys.Clock (such as CLI or profiling tests) can drive
+/// DisputedSwingCapture directly to feed real monotonic CPU timestamps.
+pub fn capture_disputed_swing_trace(
+    schedule: DisputedSwingSchedule,
+    seed: u64 = pingpong3d_mp.PROOF_SEED,
+    mutate_spin_tick: u64 = 120,
+    mutate_spin_delta: f32 = SPIN_MUTATION_DELTA_X
+) -> MultiplayerDebugTrace fails { project.Error, myaku_net.Error } {
+    let cap = DisputedSwingCapture.new(schedule, seed, mutate_spin_tick, mutate_spin_delta, true)?
+    let clock_ns: u64 = 1_000_000
+    while !cap.is_done() {
+        cap.advance_tick()?
+        cap.record_sim_span(0, clock_ns, clock_ns + 12_000)
+        clock_ns += 15_000
+        cap.record_sim_span(1, clock_ns, clock_ns + 12_000)
+        clock_ns += 15_000
+        if cap.deliver_held_if_ready()? {
+            for s in 0..2u8 {
+                if cap.seat_needs_resim(s) {
+                    cap.execute_resim(s)?
+                    cap.record_resim_span(s, clock_ns, clock_ns + 48_000)
+                    clock_ns += 60_000
+                }
+            }
+        }
+        cap.finish_tick()
+    }
+    cap.finish()?
+}
+
+pub fn explain_disputed_swing_trace(trace: MultiplayerDebugTrace) -> Option<DisputedSwingExplanation> {
+    trace.explanation.clone()
+}
+
+/// Run the single-variable causal intervention for ball.spin on identical finalized decisions.
+/// Initially locates the mismatch as [Observed] via project.diff_json_states, then replays
+/// both control and mutation-cleared runs before promoting evidence to [Causal].
+pub fn verify_causal_field_divergence(
+    mutate_spin_tick: u64 = 120,
+    seed: u64 = pingpong3d_mp.PROOF_SEED,
+    mutate_spin_delta: f32 = SPIN_MUTATION_DELTA_X
+) -> (MultiplayerDebugTrace, FirstDivergenceSummary) fails { project.Error, myaku_net.Error } {
+    let control = capture_disputed_swing_trace(.SpinDesync, seed, mutate_spin_tick, 0.0)?
+    let mutated = capture_disputed_swing_trace(.SpinDesync, seed, mutate_spin_tick, mutate_spin_delta)?
+    let restored = capture_disputed_swing_trace(.SpinDesync, seed, mutate_spin_tick, 0.0)?
+
+    let session = MultiplayerRewindSession.new(mutated)
+    let .Some(observed) = session.first_divergent_field(.Some(1))? else {
+        fail .Validation { detail: "ball.spin mutation did not produce any detectable field divergence" }
+    }
+    let divergent_ticks: u64 = 0
+    let restored_divergent_ticks: u64 = 0
+    let control_hash_at_tick: u64 = 0
+    let mutated_hash_at_tick: u64 = 0
+    let restored_hash_at_tick: u64 = 0
+    for f in mutated.frames {
+        if f.seat == 1 && f.predicted_state_hash != f.finalized_state_hash {
+            divergent_ticks += 1
+        }
+        if f.seat == 1 && f.tick == mutate_spin_tick {
+            mutated_hash_at_tick = f.predicted_state_hash
+            control_hash_at_tick = f.finalized_state_hash
+        }
+    }
+    for f in restored.frames {
+        if f.seat == 1 && f.predicted_state_hash != f.finalized_state_hash {
+            restored_divergent_ticks += 1
+        }
+        if f.seat == 1 && f.tick == mutate_spin_tick {
+            restored_hash_at_tick = f.predicted_state_hash
+        }
+    }
+    let diverges = divergent_ticks > 0 && mutated_hash_at_tick != control_hash_at_tick
+    let restored_matches = restored_divergent_ticks == 0
+        && restored_hash_at_tick == control_hash_at_tick
+        && restored.final_state_hash == control.final_state_hash
+    let causal_ok = diverges && restored_matches && observed.first_divergent_tick == .Some(mutate_spin_tick)
+
+    let verified = FirstDivergenceSummary {
+        found: true
+        evidence_level: if causal_ok { "[Causal]" } else { "[Observed]" }
+        seat: observed.seat
+        first_divergent_tick: observed.first_divergent_tick
+        field_path: observed.field_path.clone()
+        value_predicted: observed.value_predicted.clone()
+        value_finalized: observed.value_finalized.clone()
+        causal_verified: causal_ok
+        divergent_tick_count: divergent_ticks
+        control_hash_at_tick
+        mutated_hash_at_tick
+        restored_hash_at_tick
+        control_final_hash: control.final_state_hash
+        mutated_final_hash: mutated.final_state_hash
+        restored_final_hash: restored.final_state_hash
+        detail: if causal_ok {
+            "causal intervention confirmed: mutating '${observed.field_path}' at tick $mutate_spin_tick caused $divergent_ticks divergent ticks (tick $mutate_spin_tick hash $mutated_hash_at_tick != $control_hash_at_tick); clearing the mutation restored 0 divergent ticks and exact control hash $restored_hash_at_tick"
+        } else {
+            observed.detail.clone()
+        }
+    }
+    mutated.first_divergence = .Some(verified.clone())
+    mutated.evidence_level = verified.evidence_level.clone()
+    (mutated, verified)
+}
+
+// --- 6. Zero-perturbation tracing verification ---
+
+@derive(Eq, Show, std.Json)
+pub struct TracingNonInterferenceReport {
+    pub schedule: str
+    pub seed: u64
+    pub hashes_identical: bool
+    pub final_hash_traced: u64
+    pub final_hash_untraced: u64
+    pub event_counts_identical: bool
+    pub event_ids_identical: bool
+    pub point_cues_identical: bool
+    pub traced_confirmed_point_cues: u64
+    pub untraced_confirmed_point_cues: u64
+    pub traced_duplicate_point_cues: u64
+    pub untraced_duplicate_point_cues: u64
+    pub evidence_level: str
+}
+
+priv fn run_capture_raw(
+    schedule: DisputedSwingSchedule,
+    seed: u64,
+    record_trace: bool
+) -> (Vec<Vec<u64>>, u64, Vec<Vec<core.EventOccurrenceId>>, u64, u64) fails { project.Error, myaku_net.Error } {
+    let cap = DisputedSwingCapture.new(schedule, seed, 120, SPIN_MUTATION_DELTA_X, record_trace)?
+    let clock_ns: u64 = 1_000_000
+    while !cap.is_done() {
+        cap.advance_tick()?
+        if record_trace {
+            cap.record_sim_span(0, clock_ns, clock_ns + 12_000)
+            clock_ns += 15_000
+            cap.record_sim_span(1, clock_ns, clock_ns + 12_000)
+            clock_ns += 15_000
+        }
+        if cap.deliver_held_if_ready()? {
+            for s in 0..2u8 {
+                if cap.seat_needs_resim(s) {
+                    cap.execute_resim(s)?
+                    if record_trace {
+                        cap.record_resim_span(s, clock_ns, clock_ns + 48_000)
+                        clock_ns += 60_000
+                    }
+                }
+            }
+        }
+        cap.finish_tick()
+    }
+    let seat_hashes: Vec<Vec<u64>> = [cap.seats[0].tick_hashes.clone(), cap.seats[1].tick_hashes.clone()]
+    let seat_events: Vec<Vec<core.EventOccurrenceId>> = [
+        cap.seats[0].all_event_ids.clone()
+        cap.seats[1].all_event_ids.clone()
+    ]
+    let obs_idx: u64 = if schedule == .LateSwing { 0 } else { 1 }
+    let final_hash = cap.seats[obs_idx].world.state_hash()
+    let trace = cap.finish()?
+    (seat_hashes, final_hash, seat_events, trace.confirmed_point_cues, trace.duplicate_point_cues)
+}
+
+pub fn verify_tracing_non_interference(
+    schedule: DisputedSwingSchedule,
+    seed: u64 = pingpong3d_mp.PROOF_SEED
+) -> TracingNonInterferenceReport fails { project.Error, myaku_net.Error } {
+    let (h_untraced, f_untraced, e_untraced, c_untraced, d_untraced) = run_capture_raw(schedule, seed, false)?
+    let (h_traced, f_traced, e_traced, c_traced, d_traced) = run_capture_raw(schedule, seed, true)?
+    let hashes_ok = h_traced == h_untraced && f_traced == f_untraced
+    let counts_ok = e_traced[0].len() == e_untraced[0].len() && e_traced[1].len() == e_untraced[1].len()
+    let ids_ok = e_traced == e_untraced
+    let cues_ok = c_traced == c_untraced && d_traced == d_untraced
+    TracingNonInterferenceReport {
+        schedule: schedule.label()
+        seed
+        hashes_identical: hashes_ok
+        final_hash_traced: f_traced
+        final_hash_untraced: f_untraced
+        event_counts_identical: counts_ok
+        event_ids_identical: ids_ok
+        point_cues_identical: cues_ok
+        traced_confirmed_point_cues: c_traced
+        untraced_confirmed_point_cues: c_untraced
+        traced_duplicate_point_cues: d_traced
+        untraced_duplicate_point_cues: d_untraced
+        evidence_level: if hashes_ok && counts_ok && ids_ok && cues_ok { "[Causal]" } else { "[Observed]" }
+    }
+}
