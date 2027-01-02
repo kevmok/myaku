@@ -250,6 +250,8 @@ The [v0.4.1 creator tools](roadmap.md#multiplayer-creator-tools) use the same se
 
 The [v0.4.2 multiplayer services](roadmap.md#self-hosted-multiplayer-services) let developers run identity, discovery, lobbies, invitations, matchmaking and relay on one VPS or deploy each separately. Keep provider choices outside the simulation so replacing a service preserves gameplay and replay behavior.
 
+Extend this pattern to the [full multiplayer stack](multiplayer-consensus-plan.md#modular-multiplayer). Give each system a documented, versioned Blood interface, a first-party implementation and shared conformance tests. Bind compatible implementations outside the pure step. Check the combined capabilities against the playlist before play. Keep third-party runtimes optional and make ownership of simulation, finality and replay explicit.
+
 The [v0.4.3 hosting plan](roadmap.md#secure-connections-and-player-hosting) gives each game control over [who may host](multiplayer-consensus-plan.md#who-can-host). Treat hosting on a player's device and operating a community server as independent playlist permissions. A relay changes the route. It grants no hosting or refereeing privileges.
 
 For [dynamic joining and lobby queues](multiplayer-consensus-plan.md#net-22--dynamic-joining-and-lobby-queues), separate room membership, viewing permission, queue position and control of a gameplay seat. A room can outlive a match. The game chooses who plays next. The session records when control changes, and the simulation consumes inputs only from active seats.
@@ -260,8 +262,20 @@ Keep [bandwidth management](multiplayer-consensus-plan.md#net-24--bandwidth-mana
 
 Separate the [room lifecycle](multiplayer-consensus-plan.md#net-26--server-lifecycle-and-autoscaling) from the server process that runs it. One process can host multiple independent rooms. The operator controls capacity and placement outside the simulation. Adding or retiring servers must preserve each active room's authority, history and recovery policy.
 
+### Planned multiplayer contracts beyond ping pong
+
+The [v0.4.6 plan](roadmap.md#game-defined-inputs-and-larger-matches) moves the meaning of inputs into the game. A creator declares [typed inputs and commands](multiplayer-consensus-plan.md#net-29--game-defined-inputs-and-commands) in Blood. Myaku supplies the seat, tick, sequence, connection epoch and agreed schema, orders the canonical inputs and calls the same pure step once. Table coordinates and swings belong in the ping-pong project. A relay or neutral coordinator can handle a new game without compiling its rules.
+
+Developers set [online seat capacity](multiplayer-consensus-plan.md#net-30--larger-multiplayer-sessions) per playlist. Myaku reports measured recommendations without enforcing them. Negotiate the configured capacity at admission and size the protocol's seat sets accordingly, including beyond the initial 64-player target. A local device slot maps to an authorized seat. Local device limits, spectator counts and room queues do not constrain the range of online seat IDs.
+
+The [v0.4.7 plan](roadmap.md#corrections-late-joins-and-live-editing) keeps [correction smoothing](multiplayer-consensus-plan.md#net-31--visual-correction-smoothing) in presentation. A [late join](multiplayer-consensus-plan.md#net-32--verified-late-joining) must establish the required state and revision history before gaining a seat.
+
+[Shared edits](multiplayer-consensus-plan.md#net-35--multiplayer-live-editing) use the lab's transactional patches and validated rebuilds. Keep presentation-only changes local. Validate structural changes by migrating a copy of the confirmed checkpoint before committing. Record the revision, migration and effective tick so rollback and replay cross the same transition. Failed validation leaves the previous revision active. Shipping players contain no editing service.
+
+The [v0.4.8 plan](roadmap.md#selective-prediction-and-private-state) separates [what a client predicts](multiplayer-consensus-plan.md#net-33--selective-prediction) from [what the authority discloses](multiplayer-consensus-plan.md#net-34--hidden-state-and-visibility). Apply visibility before transmission. Full-world Consensus requires public state. [Spatial sharding](multiplayer-consensus-plan.md#net-36--world-streaming-and-sharding) divides authority within one world only when a real game outgrows one server.
+
 ### Day-One Invariants (Preventing a Later Rewrite)
-1. **Seat-indexed inputs:** `InputFrame { tick, seat, sequence, actions, movement, aim }`—gameplay never polls SDL directly.
+1. **Seat-indexed inputs.** Pair session metadata with a game-defined payload. The standard action map remains available. Gameplay never polls SDL directly.
 2. **Local handles ≠ network identity:** Separate `Entity { slot, gen }` from session-scoped `NetId` and explicit authority policy.
 3. **Simulation emits typed `Events`, never side effects:** Deterministic occurrence IDs let presentation deduplicate/cancel predicted audio & VFX during rollback or reconciliation.
 4. **Three distinct schemas:** `Checkpoint` (exact sim resume, incl. solver warm-start) ≠ `Network Snapshot` (quantized client-relevant state) ≠ `Presentation Snapshot` (interpolated draw/audio state).

@@ -20,6 +20,10 @@
 | `v0.4.3` · planned | **[Secure connections and player hosting](#secure-connections-and-player-hosting).** Protect public sessions and prove direct connections and relay fallback across networks (Net 21, 28). |
 | `v0.4.4` · planned | **[Lobbies, spectators and compatibility](#lobbies-spectators-and-compatibility).** Watch a match, queue for the next turn and join with compatible builds and content (Net 22, 23, 25). |
 | `v0.4.5` · planned | **[Bandwidth, server capacity and testing](#bandwidth-server-capacity-and-testing).** Manage bandwidth, scale rooms and reproduce multiplayer failures under load (Net 24, 26, 27). |
+| `v0.4.6` · planned | **[Game-defined inputs and larger matches](#game-defined-inputs-and-larger-matches).** Let creators define inputs and commands in Blood. Prove a 12-player race and target 64 active players in one match (Net 29–30). |
+| `v0.4.7` · planned | **[Corrections, late joins and live editing](#corrections-late-joins-and-live-editing).** Smooth corrections, verify the state a player joins and change gameplay together in a development session (Net 31, 32, 35). |
+| `v0.4.8` · planned | **[Selective prediction and private state](#selective-prediction-and-private-state).** Choose what each client predicts and enforce what the server reveals (Net 33–34). |
+| On measured demand | **[World streaming and sharding](#demand-driven-engine-scaling-v040).** Stream regions on one server first. Split a world across servers only when a real game needs it (Net 36). |
 | After `v0.4.2` · candidate | **[Player-perspective semantic senses](#player-perspective-semantic-senses).** Give agents a spoiler-free, player-POV perception snapshot (bearing, distance, light/occlusion gating, HUD text, heard cues, and declared `state`/`can`/`lacks` affordances) plus semantic play orders compiled into canonical v2 input tapes (`Observe 02–04`). |
 
 ## Shipped in `v0.3.3`
@@ -383,6 +387,10 @@ Use the [v0.4.0 match and replay format](#multiplayer-for-creator-games) to take
 
 Developers can allow [hosting on a player's device or running a community server](multiplayer-consensus-plan.md#who-can-host) independently per playlist. A game can allow both for friends and reserve ranked play for trusted servers. Direct and relayed connections follow the same hosting rules.
 
+**For agents implementing Net 21–28.** Treat ping pong as one example. Keep new services independent of paddle fields and the four-seat limit. Read the [input contract](multiplayer-consensus-plan.md#net-29--game-defined-inputs-and-commands) and [room capacity requirements](multiplayer-consensus-plan.md#net-30--larger-multiplayer-sessions) before adding packet, lobby or replay formats.
+
+**Across Net 21–36.** Apply [Decision 30 on modular multiplayer](multiplayer-consensus-plan.md#modular-multiplayer) as each system ships. Provide first-party defaults, documented replacement interfaces and conformance tests. Start with transport and relay in Net 21 and 28. Check required capabilities in Net 25 and run mixed implementations through Net 27. Report which guarantees hold, including deterministic replay and rollback.
+
 | Step | Outcome and evidence |
 | --- | --- |
 | [**Net 21**](multiplayer-consensus-plan.md#net-21--secure-multiplayer-by-default) | **Secure multiplayer by default.** Require encrypted, authenticated connections and individual seat authorization for public play. Support self-hosted and custom providers. Keep Development local. Prove direct and relayed play, reconnects and host migration without a downgrade. |
@@ -414,6 +422,40 @@ Developers can allow [hosting on a player's device or running a community server
 
 **Release check.** Run the same doubles scenario in memory, in local processes and across machines. Measure concurrent players, room costs and replay correctness while adding and retiring servers.
 
+## `v0.4.6` — Planned
+
+### Game-defined inputs and larger matches
+
+| Step | Outcome and evidence |
+| --- | --- |
+| [**Net 29**](multiplayer-consensus-plan.md#net-29--game-defined-inputs-and-commands) | **Developer-defined inputs and commands.** Generate defaults from typed Blood declarations. Allow independent overrides for encoding, precision, prediction, late or missing inputs, buffering, validation and command permissions. Preserve replay and diagnostics. Move table aim and swings into the ping-pong example. |
+| [**Net 30**](multiplayer-consensus-plan.md#net-30--larger-multiplayer-sessions) | **Larger multiplayer sessions.** Developers set capacity per playlist independently of local controllers, spectators and queues. Benchmark their game and recommend a count without enforcing it. Target 64 active players in one match and prove larger rooms work across the protocol. |
+
+**Release check.** Build an external racing game using the installed SDK. Run the same rules offline, player-hosted, in neutral Consensus and on a dedicated referee. Replay a 12-driver race with a disconnect and a one-shot command. Add a new control without changing engine code. Run the separate 64-seat capacity test and keep the original singles and doubles tapes passing.
+
+## `v0.4.7` — Planned
+
+### Corrections, late joins and live editing
+
+| Step | Outcome and evidence |
+| --- | --- |
+| [**Net 31**](multiplayer-consensus-plan.md#net-31--visual-correction-smoothing) | **Visual correction smoothing.** Adapt to latency, jitter and correction distance by default. Let developers tune, replace or disable smoothing at runtime per object, component, player or situation. Measure added visual delay and verify unchanged simulation results and cue counts. |
+| [**Net 32**](multiplayer-consensus-plan.md#net-32--verified-late-joining) | **Verified late joining.** Choose full replay, verified checkpoints or an explicitly trusted fast join. Show progress and enforce the required evidence before granting control. |
+| [**Net 35**](multiplayer-consensus-plan.md#net-35--multiplayer-live-editing) | **Multiplayer live editing.** Give collaborators and AI agents scoped, revocable permissions in the lab. Extend tuning and Blood code edits to assets, UI, maps, entities, physics and validated state migration. Explain when a change can run live, needs a synchronized pause or migration, or requires a restart. Keep editing out of shipping players. |
+
+**Release check.** Change ball spin by 15% during a two-client playtest with a referee. Force a correction across the edit, join a third client, undo the change and reproduce the result from the recorded revisions. Add stamina to existing players and replay across the migration. Prove that a failed build or migration leaves everyone on the previous revision.
+
+## `v0.4.8` — Planned
+
+### Selective prediction and private state
+
+| Step | Outcome and evidence |
+| --- | --- |
+| [**Net 33**](multiplayer-consensus-plan.md#net-33--selective-prediction) | **Selective prediction.** Let developers choose full, owned, nearby, delayed or custom prediction for supported sessions. Measure rollback work and correction cost as objects cross the prediction boundary. |
+| [**Net 34**](multiplayer-consensus-plan.md#net-34--hidden-state-and-visibility) | **Hidden state and visibility.** Give a trusted authority control over per-player, team and spectator data. Prove private hands stay private across joins, rewinds, reconnects and replay exports. |
+
+**Release check.** Compare prediction modes on the race. Run a private card game with a dedicated authority, inspect each recipient's data and prove that full-world Consensus refuses the incompatible session before play.
+
 ---
 
 ## Candidate — `Observe 02–04`
@@ -433,6 +475,7 @@ Myaku already provides screenshot-free authoring and debugging observation throu
 ## Demand-driven engine scaling (`v0.4.0+`)
 
 Additional engine scaling and ecosystem work is scheduled only as real games hit measured triggers.
+- [**Net 36**](multiplayer-consensus-plan.md#net-36--world-streaming-and-sharding) — Stream regions of a persistent world. If a measured single-server limit remains, move authority between self-hosted servers and prove cross-boundary actions, recovery and replay against the single-server reference.
 - Cook-time mesh LODs, vertex-cache reordering, GPU compressed textures (BC5/BC7), mip residency streaming, and transfer memory budgets (gated on real VRAM/bandwidth measurements).
 - Physics scaling upgrades (`MeshBVH` static `.glb` colliders, persistent broadphase, pruned CCD, compound shapes) validated against brute-force deterministic references.
 - Pure-Blood compressed streaming audio codecs, tiled polygon navmesh + additive sub-scene streaming, full Unicode/CJK/RTL shaping & IME, and Studio 2D editor parity.
