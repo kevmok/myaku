@@ -1,0 +1,1198 @@
+// Operator commands for the Net 17-20 services: configuration, daemons, live
+// health probes and the single-VPS deployment proof. Every daemon waits on one
+// readiness queue that holds its sockets and its stop signals.
+namespace lab_app
+
+priv const NET_SERVICES_HELP: str = """
+    myaku net vps-config [--out PATH] [--data-dir DIR] [--base-port N] [--json]
+    myaku net vps-config --validate PATH [--json]
+        Create a single-VPS configuration with fresh random tokens, or check one. --out refuses to
+        replace an existing file. --base-port gives the seven listeners consecutive fixed ports.
+        An invalid configuration exits 2.
+    myaku net serve identity-directory [--state PATH] [--scope STR] [--ttl-ticks N]
+    myaku net serve matchmaker [--state PATH] [--token HEX]
+    myaku net serve relay
+    myaku net serve lease --state PATH --token HEX
+    myaku net serve verifier --queue PATH --ledger PATH --token HEX [--scope STR] [--worker-stopped]
+        Run one role. --config PATH supplies any setting a flag leaves out. Each role accepts
+        [--bind ADDR:PORT] [--port-file PATH]. The port file holds ip:port and appears after the bind.
+        --scope names the operator (the trusted operator for the verifier). 60 ticks are one second.
+        --worker-stopped queues records without processing them. Start again without it to process
+        what was queued.
+    myaku net serve all (--config PATH | --data-dir DIR) [--ports-out PATH] [--worker-stopped]
+        Run all five roles in one process. --data-dir creates DIR/vps.json on the first run.
+    Every serve command accepts [--max-requests N] [--idle-timeout-ms N] [--json]. SIGTERM and SIGINT
+    save state and exit 0.
+    myaku net vps-health [--config PATH | --ports PATH] [--identity ADDR] [--matchmaker ADDR]
+        [--relay ADDR] [--lease ADDR] [--verifier ADDR] [--token HEX] [--relay-token HEX]
+        [--timeout-ms N] [--json]
+        Probe each named role over UDP and exit 0 only if all of them answer as healthy. --ports reads
+        a --ports-out file. Probes need no token. Supplied tokens only fill the client credentials.
+    myaku net vps-proof [--work-dir DIR] [--seed N] [--with-starter | --starter-dir DIR]
+        [--engine-path PATH] [--json]
+        Play the whole deployment over loopback. --with-starter also builds an unmodified Net 14
+        starter and verifies its exported match across a verifier restart.
+
+    UDP carries tokens in plain text. Use loopback, a VPN or another network you protect.
+    """
+
+priv const ROLE_DIRECTORY: str = "identity-directory"
+priv const ROLE_MATCHMAKER: str = "matchmaker"
+priv const ROLE_RELAY: str = "relay"
+priv const ROLE_LEASE: str = "lease"
+priv const ROLE_VERIFIER: str = "verifier"
+
+// The services count 60 Hz ticks. The library defaults suit its short proof:
+// 86400 ticks is 24 minutes and a relay allocation of 5000 is 83 seconds.
+priv const OPERATOR_GUEST_TTL: u64 = 24 * 60 * 60 * 60
+priv const OPERATOR_RELAY_TTL: u64 = 60 * 60 * 60
+priv const SERVICE_MAX_WAIT_NS: u64 = 1_000_000_000
+// One noisy role cannot keep the others waiting for longer than this.
+priv const SERVICE_BATCH: u64 = 32
+
+/// The state hash of the unmodified v0.4.1 starter. The project name is part of the hash domain.
+priv const STARTER_BASELINE_NAME: str = "demo-rally"
+priv const STARTER_BASELINE_HASH: u64 = 0xb98fad3711d8f48a
+
+priv struct ServicesOptions {
+    command: str
+    role: str = ""
+    config: str = ""
+    data_dir: str = ""
+    out: str = ""
+    validate: str = ""
+    base_port: u64 = 0
+    bind: Option<std.sys.SocketAddr> = .None
+    port_file: str = ""
+    ports: str = ""
+    state: str = ""
+    queue: str = ""
+    ledger: str = ""
+    token: str = ""
+    relay_token: str = ""
+    scope: str = ""
+    ttl_ticks: u64 = 0
+    max_requests: u64 = std.u64.MAX
+    idle_ns: u64 = 0
+    timeout_ns: u64 = 1_000_000_000
+    worker_stopped: bool = false
+    targets: Vec<(str, std.sys.SocketAddr)> = []
+    work_dir: str = ".myaku/vps-proof"
+    seed: u64 = pingpong3d_mp.PROOF_SEED
+    starter_dir: str = ""
+    with_starter: bool = false
+    engine_path: str = "."
+    json: bool = false
+}
+
+priv fn parse_service_token(flag: str, text: str) -> str fails { UsageError } {
+    let bytes = std.enc.hex_decode_vec(text) catch { _ => fail UsageError { detail: "$flag wants hexadecimal digits" } }
+    if bytes.len() < 16 { fail UsageError { detail: "$flag wants at least 32 hexadecimal digits" } }
+    text.clone()
+}
+
+priv fn parse_services_options(args: [str]) -> ServicesOptions fails { UsageError } {
+    let o = ServicesOptions { command: args[0].clone() }
+    let i: u64 = 1
+    if o.command == "serve" {
+        o.role = flag_value(args, 0) catch { _ => fail UsageError { detail: "name a role: identity-directory, matchmaker, relay, lease, verifier or all" } }
+        if !(o.role is "identity-directory" | "matchmaker" | "relay" | "lease" | "verifier" | "all") {
+            fail UsageError { detail: "unknown role '${o.role}'" }
+        }
+        i += 1
+    }
+    let make = o.command == "vps-config"
+    let serve = o.command == "serve"
+    let health = o.command == "vps-health"
+    let proof = o.command == "vps-proof"
+    let all = o.role == "all"
+    let one = serve && !all
+    let directory = o.role == ROLE_DIRECTORY
+    let verifier = o.role == ROLE_VERIFIER
+    let seen: Vec<str> = []
+    while i < args.len() {
+        let flag = args[i]
+        if seen.contains(flag) { fail UsageError { detail: "duplicate option $flag" } }
+        seen.push(flag.clone())
+        match flag {
+            "--json" => o.json = true
+            "--worker-stopped" if all || verifier => o.worker_stopped = true
+            "--with-starter" if proof => o.with_starter = true
+            _ => {
+                let v = flag_value(args, i)?
+                match flag {
+                    "--out" if make => o.out = v
+                    "--validate" if make => o.validate = v
+                    "--base-port" if make => o.base_port = parse_count(flag, v, 1024, 65529)?
+                    "--data-dir" if make || all => o.data_dir = v
+                    "--config" if serve || health => o.config = v
+                    "--bind" if one => o.bind = .Some(parse_match_addr(flag, v, true)?)
+                    "--port-file" if one => o.port_file = v
+                    "--ports-out" if all => o.ports = v
+                    "--ports" if health => o.ports = v
+                    "--state" if directory || o.role == ROLE_MATCHMAKER || o.role == ROLE_LEASE => o.state = v
+                    "--queue" if verifier => o.queue = v
+                    "--ledger" if verifier => o.ledger = v
+                    "--scope" if directory || verifier => o.scope = v
+                    "--ttl-ticks" if directory => o.ttl_ticks = parse_count(flag, v, 1, std.u32.MAX.to_u64())?
+                    "--token" if one || health => o.token = parse_service_token(flag, v)?
+                    "--relay-token" if health => o.relay_token = v
+                    "--max-requests" if serve => o.max_requests = parse_count(flag, v, 1, std.u64.MAX)?
+                    "--idle-timeout-ms" if serve => o.idle_ns = parse_count(flag, v, 1, 86_400_000)? * 1_000_000
+                    "--timeout-ms" if health => o.timeout_ns = parse_count(flag, v, 1, 60_000)? * 1_000_000
+                    "--identity" | "--matchmaker" | "--relay" | "--lease" | "--verifier" if health => {
+                        let addr = parse_match_addr(flag, v, false)?
+                        if names_no_host(addr) { fail UsageError { detail: "$flag needs the address of a host" } }
+                        o.targets.push((if flag == "--identity" { ROLE_DIRECTORY } else { flag[2..].clone() }, addr))
+                    }
+                    "--work-dir" if proof => o.work_dir = v
+                    "--seed" if proof => o.seed = parse_count(flag, v, 0, std.u64.MAX)?
+                    "--starter-dir" if proof => o.starter_dir = v
+                    "--engine-path" if proof => o.engine_path = v
+                    _ => fail UsageError { detail: "unknown ${o.command} ${o.role} option '$flag'" }
+                }
+                i += 1
+            }
+        }
+        i += 1
+    }
+    check_services_options(o, seen.len(), seen.contains("--engine-path"))?
+    o
+}
+
+priv fn check_services_options(o: ServicesOptions, flags: u64, engine_named: bool) fails { UsageError } {
+    if !o.validate.is_empty() && flags > (if o.json { 2 } else { 1 }) {
+        fail UsageError { detail: "--validate only combines with --json" }
+    }
+    if o.command == "vps-health" {
+        if !o.config.is_empty() && !o.ports.is_empty() { fail UsageError { detail: "give --config or --ports, not both" } }
+        if o.config.is_empty() && o.ports.is_empty() && o.targets.is_empty() {
+            fail UsageError { detail: "name at least one endpoint, or give --config or --ports" }
+        }
+        if !o.relay_token.is_empty() { let _ = relay_token_hex(o.relay_token)? }
+    }
+    if o.command == "vps-proof" {
+        if o.with_starter && !o.starter_dir.is_empty() { fail UsageError { detail: "give --with-starter or --starter-dir, not both" } }
+        if engine_named && !o.with_starter { fail UsageError { detail: "--engine-path needs --with-starter" } }
+    }
+    if o.command != "serve" { return }
+    if o.role == "all" && o.config.is_empty() == o.data_dir.is_empty() {
+        fail UsageError { detail: "serve all needs --config or --data-dir, not both" }
+    }
+    if o.role == "all" || !o.config.is_empty() { return }
+    if o.role == ROLE_LEASE && (o.state.is_empty() || o.token.is_empty()) {
+        fail UsageError { detail: "lease needs --state and --token, or --config" }
+    }
+    if o.role == ROLE_VERIFIER && (o.queue.is_empty() || o.ledger.is_empty() || o.token.is_empty()) {
+        fail UsageError { detail: "verifier needs --queue, --ledger and --token, or --config" }
+    }
+}
+
+priv fn relay_token_hex(text: str) -> u64 fails { UsageError } {
+    let bad = UsageError { detail: "--relay-token wants 1 to 16 hexadecimal digits and not zero" }
+    if text.len() > 16 { fail bad }
+    let padded = "${"0000000000000000"[text.len()..]}$text"
+    let value = std.bytes.load_u64_be(std.enc.hex_decode_vec(padded) catch { _ => fail bad }, 0)
+    if value == 0 { fail bad }
+    value
+}
+
+priv fn net_services_command(args: [str]) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    if wants_help(args) { return emit(NET_SERVICES_HELP, true) }
+    let o = parse_services_options(args) catch {
+        UsageError { detail } => { std.sys.Stdio.eprintln("myaku net ${args[0]}: $detail"); return 2 }
+    }
+    match o.command {
+        "vps-config" if !o.validate.is_empty() => validate_vps_config(o)
+        "vps-config" => finish_command(try create_vps_config(o))
+        "serve" => provide { std.sys.Poll.Live, std.sys.Signals.Live } { finish_command(try serve_services(o)) }
+        "vps-health" => provide { std.sys.Poll.Live } { finish_command(try vps_health(o)) }
+        _ => provide { std.sys.Poll.Live } { finish_command(try vps_proof(o)) }
+    }
+}
+
+priv fn vps_error(what: str, e: mp_services.VpsError) -> LabError { LabError { detail: "$what: $e" } }
+
+priv fn make_dir(path: str) needs { std.sys.Fs } fails { LabError } {
+    std.sys.Fs.make_dir_all(path) catch { e => fail LabError { detail: "cannot create $path: ${e.kind}" } }
+}
+
+priv fn make_parent(path: str) needs { std.sys.Fs } fails { LabError } {
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if !parent.is_empty() { make_dir(parent)? }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } fails { LabError } {
+    std.sys.Fs.exists(path) catch { e => fail LabError { detail: "cannot inspect $path: ${e.kind}" } }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration
+
+priv fn fresh_vps_config(data_dir: str, base_port: u64) -> mp_services.VpsDeploymentConfig
+    needs { std.sys.Random } fails { LabError } {
+    let bytes = std.sys.Random.bytes(40) catch { _ => fail LabError { detail: "the operating system has no randomness for tokens" } }
+    let c = mp_services.VpsDeploymentConfig.default_single_vps(data_dir)
+    c.matchmaker_operator_token = std.enc.hex_str(bytes[0..32])
+    c.relay_auth_token = "${std.num.max(1, std.bytes.load_u64_le(bytes, 32))}"
+    c.guest_ttl_ticks = OPERATOR_GUEST_TTL
+    c.relay_allocation_ttl_ticks = OPERATOR_RELAY_TTL
+    if base_port != 0 {
+        c.identity_directory_bind = "127.0.0.1:$base_port"
+        c.matchmaker_bind = "127.0.0.1:${base_port + 1}"
+        c.relay_primary_bind = "127.0.0.1:${base_port + 2}"
+        c.lease_service_bind = "127.0.0.1:${base_port + 3}"
+        c.verifier_bind = "127.0.0.1:${base_port + 4}"
+        c.coordinator_bind = "127.0.0.1:${base_port + 5}"
+        c.relay_secondary_bind = "127.0.0.1:${base_port + 6}"
+    }
+    c
+}
+
+/// The library template ships example credentials so its own tests can read them. An operator
+/// must never run with those.
+priv fn load_vps_config(path: str) -> mp_services.VpsDeploymentConfig needs { std.sys.Fs } fails { LabError } {
+    let c = mp_services.VpsDeploymentConfig.load(path) catch { e => fail vps_error(path, e) }
+    let example = mp_services.VpsDeploymentConfig.default_single_vps(c.data_dir)
+    if c.matchmaker_operator_token == example.matchmaker_operator_token || c.relay_auth_token == example.relay_auth_token {
+        fail LabError { detail: "$path: replace the example credentials" }
+    }
+    if (std.num.parse_u64(c.relay_auth_token) ?? 0) == 0 {
+        fail LabError { detail: "$path: relay_auth_token must be a positive decimal integer" }
+    }
+    c
+}
+
+priv fn service_bind(text: str) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.parse(text) ?? std.sys.SocketAddr.localhost(0)
+}
+
+priv fn exposed_binds(c: mp_services.VpsDeploymentConfig) -> Vec<str> {
+    [bind.clone() for bind in [c.identity_directory_bind.clone(), c.matchmaker_bind.clone(), c.relay_primary_bind.clone()
+        c.relay_secondary_bind.clone(), c.lease_service_bind.clone(), c.coordinator_bind.clone(), c.verifier_bind.clone()
+    ] if !lease_loopback(service_bind(bind))]
+}
+
+@derive(std.Json)
+priv struct VpsConfigReport {
+    valid: bool
+    path: str
+    data_dir: str = ""
+    warnings: Vec<str> = []
+    error: str = ""
+}
+
+priv fn config_report(path: str, c: mp_services.VpsDeploymentConfig) -> VpsConfigReport {
+    VpsConfigReport {
+        valid: true, path: path.clone(), data_dir: c.data_dir.clone()
+        warnings: ["$bind is not loopback and UDP carries tokens in plain text" for bind in exposed_binds(c)]
+    }
+}
+
+priv fn show_config_report(r: VpsConfigReport, json: bool) -> str {
+    if json { return "${std.json.encode(r)}\n" }
+    let out = "[Structural] ${r.path} is valid. State lives in ${r.data_dir}\n"
+    for warning in r.warnings { out.push("warning: $warning\n") }
+    out
+}
+
+priv fn validate_vps_config(o: ServicesOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let c = load_vps_config(o.validate) catch {
+        LabError { detail } => {
+            std.sys.Stdio.eprintln("myaku net vps-config: $detail")
+            if o.json {
+                let _ = emit("${std.json.encode(VpsConfigReport { valid: false, path: o.validate.clone(), error: detail })}\n", false)
+            }
+            return 2
+        }
+    }
+    emit(show_config_report(config_report(o.validate, c), o.json), true)
+}
+
+priv fn save_vps_config(c: mp_services.VpsDeploymentConfig, path: str) needs { std.sys.Fs } fails { LabError } {
+    if path_exists(path)? { fail LabError { detail: "$path already exists. Move it away to create new tokens" } }
+    c.save(path) catch { e => fail vps_error(path, e) }
+}
+
+// The tokens reach stdout only when stdout is the one place they can go.
+priv fn create_vps_config(o: ServicesOptions) -> (str, bool) needs { std.sys.Fs, std.sys.Random } fails { LabError } {
+    let data_dir = absolute_path(if o.data_dir.is_empty() { ".myaku/vps" } else { o.data_dir })?
+    let c = fresh_vps_config(data_dir, o.base_port)?
+    c.validate() catch { e => fail vps_error("generated configuration", e) }
+    if !o.out.is_empty() {
+        save_vps_config(c, o.out)?
+        return (show_config_report(config_report(o.out, c), o.json), true)
+    }
+    if o.json { return ("${c.encode_json()}\n", true) }
+    ("[Structural] a new configuration for $data_dir is valid. Save it with --out PATH or print it with --json\n", true)
+}
+
+// ---------------------------------------------------------------------------
+// Daemons
+
+@derive(Eq, std.Json)
+priv struct ServicePorts {
+    identity_directory: str
+    matchmaker: str
+    relay: str
+    lease: str
+    verifier: str
+}
+
+@derive(Copy, std.Json)
+priv struct RelayTotals {
+    packets_forwarded: u64
+    bytes_forwarded: u64
+    packets_dropped: u64
+    gameplay_loaded: bool
+    authority_claimed: bool
+}
+
+@derive(std.Json)
+priv struct ServiceRun {
+    role: str
+    endpoint: str = ""
+    stop_reason: str = ""
+    requests: u64 = 0
+    io_errors: u64 = 0
+    failed_saves: u64 = 0
+    /// Verifier jobs found on disk at startup, and how many of them this start processed.
+    recovered_jobs: u64 = 0
+    recovered_processed: u64 = 0
+    relay: Option<RelayTotals> = .None
+    verifier: Option<mp_services.VerifierHealth> = .None
+}
+
+// The matchmaker and relay count from their own start. The other roles persist
+// expiry ticks, so they follow the wall clock and time keeps passing while they
+// are down.
+@derive(Copy)
+priv struct ServiceClock {
+    elapsed: u64
+    wall: u64
+}
+
+@derive(Copy)
+priv struct ServiceBatch {
+    served: u64 = 0
+    errors: u64 = 0
+}
+
+priv fn service_ticks(ns: u64) -> u64 { ns / 1_000_000_000 * 60 + ns % 1_000_000_000 * 60 / 1_000_000_000 }
+
+priv fn wall_ticks() -> u64 needs { std.sys.Clock } { service_ticks(std.num.max(std.sys.Clock.wall().ns, 0).to_u64()) }
+
+/// Settings for one role: the configuration, then whatever the flags override.
+priv fn service_config(o: ServicesOptions) -> mp_services.VpsDeploymentConfig
+    needs { std.sys.Fs, std.sys.Random } fails { LabError } {
+    if !o.data_dir.is_empty() {
+        let dir = absolute_path(o.data_dir)?
+        let path = std.path.join(dir, "vps.json")
+        make_dir(dir)?
+        if !path_exists(path)? { save_vps_config(fresh_vps_config(dir, 0)?, path)? }
+        return load_vps_config(path)?
+    }
+    let c = if o.config.is_empty() {
+        let blank = mp_services.VpsDeploymentConfig.default_single_vps("")
+        blank.identity_directory_state = ""
+        blank.matchmaker_state = ""
+        blank.matchmaker_operator_token = ""
+        blank.guest_ttl_ticks = OPERATOR_GUEST_TTL
+        blank
+    } else { load_vps_config(o.config)? }
+    if o.bind is .Some(addr) {
+        let bind = addr.text()
+        match o.role {
+            "identity-directory" => c.identity_directory_bind = bind
+            "matchmaker" => c.matchmaker_bind = bind
+            "relay" => c.relay_primary_bind = bind
+            "lease" => c.lease_service_bind = bind
+            _ => c.verifier_bind = bind
+        }
+    }
+    if !o.state.is_empty() {
+        match o.role {
+            "identity-directory" => c.identity_directory_state = o.state.clone()
+            "matchmaker" => c.matchmaker_state = o.state.clone()
+            _ => c.lease_service_state = o.state.clone()
+        }
+    }
+    if !o.queue.is_empty() { c.verifier_queue_path = o.queue.clone() }
+    if !o.ledger.is_empty() { c.verifier_ledger_path = o.ledger.clone() }
+    if !o.token.is_empty() { c.matchmaker_operator_token = o.token.clone() }
+    if o.ttl_ticks != 0 { c.guest_ttl_ticks = o.ttl_ticks }
+    if !o.scope.is_empty() {
+        if o.role == ROLE_VERIFIER { c.verifier_trusted_operator_id = o.scope.clone() } else { c.operator_scope = o.scope.clone() }
+    }
+    c
+}
+
+/// Two daemons on one state file would each grant the same lease or publish the same result. The
+/// system releases this lock when the process dies.
+priv fn claim_state(path: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { LabError } {
+    make_parent(path)?
+    let lock = std.sys.Fs.try_lock_path(path) catch { e => fail LabError { detail: "cannot lock $path: ${e.kind}" } }
+    match move lock {
+        .Some(held) => held
+        .None => fail LabError { detail: "another process is using $path" }
+    }
+}
+
+priv fn open_directory(c: mp_services.VpsDeploymentConfig) -> mp_services.IdentityDirectoryUdpServer
+    needs { std.sys.Net, std.sys.Fs, std.sys.Random } fails { LabError } {
+    let path = c.identity_directory_state
+    let restored = !path.is_empty() && path_exists(path)?
+    let state = if restored {
+        mp_services.IdentityDirectoryState.load(path) catch { _ => fail LabError { detail: "cannot restore $path" } }
+    } else {
+        mp_services.IdentityDirectoryState.new_live(c.operator_scope, c.guest_ttl_ticks) catch {
+            _ => fail LabError { detail: "the operating system has no randomness for credentials" }
+        }
+    }
+    if state.identity.operator_scope != c.operator_scope {
+        fail LabError { detail: "$path belongs to operator scope ${state.identity.operator_scope}, not ${c.operator_scope}" }
+    }
+    if !path.is_empty() && !restored {
+        state.save(path) catch { e => fail LabError { detail: "cannot write $path: ${e.kind}" } }
+    }
+    let addr = service_bind(c.identity_directory_bind)
+    mp_services.IdentityDirectoryUdpServer.bind(addr, move state) catch {
+        e => fail LabError { detail: "cannot bind ${addr.text()}: ${e.kind}" }
+    }
+}
+
+priv fn service_queue(id: str, team_size: u8) -> mp_services.QueueConfig {
+    let latency = myaku_net.LatencyPolicy.from_preset(.Casual)
+    mp_services.QueueConfig {
+        playlist: myaku_net.PlaylistRequirements {
+            playlist_id: id.clone(), seat_count: team_size * 2, verification_profile: .Verified, latency_policy: latency
+        }
+        team_size, max_party_size: team_size
+        initial_max_rtt_ms: latency.thresholds.max_rtt_ms / 2, initial_max_spread_ms: latency.thresholds.max_rtt_spread_ms / 2
+        widen_step_ticks: 60, widen_rtt_step_ms: 10, widen_spread_step_ms: 10, max_wait_ticks: 7200
+    }
+}
+
+priv fn open_matchmaker(c: mp_services.VpsDeploymentConfig) -> mp_services.MatchmakingUdpServer<mp_services.DefaultRouteSelectionRule>
+    needs { std.sys.Net, std.sys.Fs } fails { LabError } {
+    let config = mp_services.MatchmakingQueueConfig {
+        client_build: pingpong3d_mp.build_contract(), queues: [service_queue("singles", 1), service_queue("doubles", 2)]
+    }
+    let path = c.matchmaker_state
+    mp_services.MatchmakingUdpServer.open(config, mp_services.DefaultRouteSelectionRule {}, mp_services.MatchmakingUdpOptions {
+        bind_addr: service_bind(c.matchmaker_bind), operator_token: c.matchmaker_operator_token.clone()
+        state_path: if path.is_empty() { .None } else { .Some(path.clone()) }
+    }) catch { e => fail LabError { detail: "matchmaker: $e" } }
+}
+
+priv fn open_relay(c: mp_services.VpsDeploymentConfig) -> mp_services.StandaloneRelayServer
+    needs { std.sys.Net } fails { LabError } {
+    let addr = service_bind(c.relay_primary_bind)
+    mp_services.StandaloneRelayServer.bind(addr) catch { e => fail LabError { detail: "cannot bind ${addr.text()}: $e" } }
+}
+
+priv fn open_leases(c: mp_services.VpsDeploymentConfig) -> mp_services.LeaseServiceUdpServer
+    needs { std.sys.Net, std.sys.Fs } fails { LabError } {
+    mp_services.LeaseServiceUdpServer.open(service_bind(c.lease_service_bind), c.lease_service_state, c.matchmaker_operator_token) catch {
+        e => fail vps_error("lease", e)
+    }
+}
+
+// Replaying a record from another game with this build would reject it for good.
+// Leave such a queue for that game's own worker.
+priv fn queue_is_pingpong(path: str) -> bool needs { std.sys.Fs } fails { LabError } {
+    let jobs = std.json.decode<Vec<mp_services.QueuedVerificationJob>>(read_file(path)?) catch {
+        _ => fail LabError { detail: "$path is not a verifier queue" }
+    }
+    let build = pingpong3d_mp.build_contract()
+    for job in jobs {
+        let record = myaku_net.PortableMatchRecord.parse_json(job.record_json) catch { e => fail LabError { detail: "$path: $e" } }
+        let same = record.tick_rate_hz == build.tick_rate_hz && record.game_revision == build.game_revision
+            && record.content_hash == build.content_hash && record.action_map_hash == build.action_map_hash
+            && record.state_schema_hash == build.state_schema_hash && record.rules_hash == build.rules_hash
+        if !same { return false }
+    }
+    true
+}
+
+priv fn open_verifier(c: mp_services.VpsDeploymentConfig, stopped: bool, mut run: ServiceRun) -> mp_services.HeadlessVerifierUdpServer
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { LabError } {
+    let server = mp_services.HeadlessVerifierUdpServer.open(service_bind(c.verifier_bind), mp_services.VerifierUdpOptions {
+        queue_path: c.verifier_queue_path.clone(), ledger_path: c.verifier_ledger_path.clone()
+        trusted_operator_id: c.verifier_trusted_operator_id.clone(), operator_token: c.matchmaker_operator_token.clone()
+    }) catch { e => fail vps_error("verifier", e) }
+    let resumed = try resume_verifier(mut server.service, stopped, mut run)
+    if resumed is .Err(e) {
+        server.close()
+        fail e
+    }
+    server
+}
+
+priv fn resume_verifier(mut s: mp_services.HeadlessVerifierService, stopped: bool, mut run: ServiceRun)
+    needs { std.sys.Fs, std.sys.Clock } fails { LabError } {
+    s.set_worker_running(!stopped) catch { e => fail vps_error("verifier", e) }
+    run.recovered_jobs = s.health().pending_count
+    if stopped || run.recovered_jobs == 0 || !queue_is_pingpong(s.queue_path)? { return }
+    let done = s.process_pending_pingpong(pingpong3d_mp.build_contract(), wall_ticks()) catch { e => fail vps_error("verifier", e) }
+    run.recovered_processed = done.len()
+}
+
+// A datagram that cannot be read or answered belongs to one sender. Count it and
+// keep serving everyone else.
+priv fn ready_batch<E>(limit: u64, serve_once: () -> Result<bool, E>) -> ServiceBatch {
+    let batch = ServiceBatch {}
+    for _ in 0..std.num.min(limit, SERVICE_BATCH) {
+        match serve_once() {
+            .Ok(true) => batch.served += 1
+            .Ok(false) => break
+            .Err(_) => batch.errors += 1
+        }
+    }
+    batch
+}
+
+// `unsaved` survives a failed write, so the next pass tries again.
+priv fn serve_directory_ready(mut s: mp_services.IdentityDirectoryUdpServer, path: str, clock: ServiceClock, limit: u64,
+    mut unsaved: bool, mut run: ServiceRun) -> ServiceBatch needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let batch = ready_batch(limit) { try s.serve_once(clock.wall, 0) }
+    if batch.served > 0 { unsaved = true }
+    if unsaved {
+        s.state.identity.prune(clock.wall)
+        s.state.directory.prune(clock.wall)
+        unsaved = !path.is_empty() && (try s.state.save(path)).is_err()
+        if unsaved { run.failed_saves += 1 }
+    }
+    batch
+}
+
+priv fn serve_matchmaker_ready(mut s: mp_services.MatchmakingUdpServer<mp_services.DefaultRouteSelectionRule>, clock: ServiceClock)
+    -> ServiceBatch needs { std.sys.Net, std.sys.Fs } {
+    match try s.serve_ready(clock.elapsed) {
+        .Ok(served) => ServiceBatch { served }
+        .Err(_) => ServiceBatch { errors: 1 }
+    }
+}
+
+priv fn note_relay_totals(s: mp_services.StandaloneRelayServer, mut run: ServiceRun) {
+    let stats = s.stats()
+    run.relay = .Some(RelayTotals {
+        packets_forwarded: stats.packets_forwarded, bytes_forwarded: stats.bytes_forwarded, packets_dropped: stats.packets_dropped
+        gameplay_loaded: stats.gameplay_loaded, authority_claimed: stats.authority_claimed
+    })
+}
+
+priv fn note_matchmaker_totals(s: mp_services.MatchmakingUdpServer<mp_services.DefaultRouteSelectionRule>, mut run: ServiceRun) {
+    run.failed_saves += s.failed_saves()
+    run.io_errors += s.failed_sends() + s.dropped_malformed()
+}
+
+// Wait for a socket, a signal or the idle deadline, then let `serve` drain what
+// arrived. Returns requests and errors in `run`.
+priv fn service_loop(o: ServicesOptions, queue: std.sync.Shared<std.sync.Mutex<std.sys.Poller>>, watcher: std.sys.SignalWatcher,
+    mut run: ServiceRun, serve: (ServiceClock, u64, mut ServiceRun) -> ServiceBatch)
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { LabError } {
+    let start = std.sys.Clock.now()
+    let active = start
+    loop {
+        let signal = std.sys.Signals.try_recv(watcher) catch { e => fail LabError { detail: "cannot read signals: ${e.kind}" } }
+        let clock = ServiceClock { elapsed: service_ticks(std.sys.Clock.now() - start), wall: wall_ticks() }
+        let batch = serve(clock, o.max_requests - run.requests, mut run)
+        run.requests += batch.served
+        run.io_errors += batch.errors
+        let now = std.sys.Clock.now()
+        if batch.served > 0 { active = now }
+        run.stop_reason = if signal.is_some() { "signal" }
+            else if run.requests >= o.max_requests { "max-requests" }
+            else if o.idle_ns != 0 && now - active >= o.idle_ns { "idle-timeout" }
+            else { "" }
+        if !run.stop_reason.is_empty() { return }
+        let wait = if o.idle_ns == 0 { SERVICE_MAX_WAIT_NS } else { std.num.min(SERVICE_MAX_WAIT_NS, o.idle_ns - (now - active)) }
+        room_wait_until(queue, now + wait)?
+    }
+}
+
+priv fn announce_service(o: ServicesOptions, addr: std.sys.SocketAddr, mut run: ServiceRun)
+    needs { std.sys.Fs, std.sys.Stdio } fails { LabError } {
+    run.endpoint = addr.text()
+    if !lease_loopback(addr) {
+        std.sys.Stdio.eprintln("myaku net serve: ${run.endpoint} is not loopback and UDP carries tokens in plain text. Protect this network")
+    }
+    if run.recovered_jobs > 0 {
+        std.sys.Stdio.eprintln("myaku net serve verifier: recovered ${run.recovered_jobs} pending jobs, processed ${run.recovered_processed}")
+    }
+    if !o.port_file.is_empty() {
+        make_parent(o.port_file)?
+        consensus_write(o.port_file, "${run.endpoint}\n")?
+    }
+    std.sys.Stdio.eprintln("myaku net serve ${o.role}: listening on ${run.endpoint}")
+}
+
+priv fn serve_one(o: ServicesOptions, c: mp_services.VpsDeploymentConfig, queue: std.sync.Shared<std.sync.Mutex<std.sys.Poller>>,
+    watcher: std.sys.SignalWatcher, mut run: ServiceRun)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Signals } fails { LabError } {
+    match o.role {
+        "identity-directory" => {
+            let path = c.identity_directory_state
+            let server = open_directory(c)?
+            defer server.close()
+            announce_service(o, server.local_addr, mut run)?
+            let unsaved = false
+            service_loop(o, queue, watcher, mut run) { clock, limit, mut run =>
+                serve_directory_ready(mut server, path, clock, limit, mut unsaved, mut run)
+            }?
+        }
+        "matchmaker" => {
+            if c.matchmaker_operator_token.is_empty() {
+                std.sys.Stdio.eprintln("myaku net serve matchmaker: no --token, so nobody can register a server")
+            }
+            let server = open_matchmaker(c)?
+            defer server.close()
+            announce_service(o, server.local_addr(), mut run)?
+            service_loop(o, queue, watcher, mut run) { clock, _, mut _run => serve_matchmaker_ready(mut server, clock) }?
+            note_matchmaker_totals(server, mut run)
+        }
+        "relay" => {
+            if !o.token.is_empty() {
+                std.sys.Stdio.eprintln("myaku net serve relay: --token has no effect. Each allocation carries its own token")
+            }
+            let server = open_relay(c)?
+            defer server.close()
+            announce_service(o, server.local_addr(), mut run)?
+            service_loop(o, queue, watcher, mut run) { clock, _, mut _run =>
+                ServiceBatch { served: server.poll_once(clock.elapsed).to_u64() }
+            }?
+            note_relay_totals(server, mut run)
+        }
+        "lease" => {
+            let server = open_leases(c)?
+            defer server.close()
+            announce_service(o, server.local_addr, mut run)?
+            service_loop(o, queue, watcher, mut run) { clock, limit, mut _run =>
+                ready_batch(limit) { try server.serve_once(clock.wall, 0) }
+            }?
+        }
+        _ => {
+            let server = open_verifier(c, o.worker_stopped, mut run)?
+            defer server.close()
+            announce_service(o, server.local_addr, mut run)?
+            service_loop(o, queue, watcher, mut run) { clock, limit, mut _run =>
+                ready_batch(limit) { try server.serve_once(clock.wall, 0) }
+            }?
+            run.verifier = .Some(server.service.health())
+        }
+    }
+}
+
+priv fn serve_all(o: ServicesOptions, c: mp_services.VpsDeploymentConfig, queue: std.sync.Shared<std.sync.Mutex<std.sys.Poller>>,
+    watcher: std.sys.SignalWatcher, mut run: ServiceRun)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Signals } fails { LabError } {
+    let directory = open_directory(c)?
+    defer directory.close()
+    let matchmaker = open_matchmaker(c)?
+    defer matchmaker.close()
+    let relay = open_relay(c)?
+    defer relay.close()
+    let leases = open_leases(c)?
+    defer leases.close()
+    let verifier = open_verifier(c, o.worker_stopped, mut run)?
+    defer verifier.close()
+    let ports = ServicePorts {
+        identity_directory: directory.local_addr.text(), matchmaker: matchmaker.local_addr().text()
+        relay: relay.local_addr().text(), lease: leases.local_addr.text(), verifier: verifier.local_addr.text()
+    }
+    for bind in exposed_binds(c) {
+        std.sys.Stdio.eprintln("myaku net serve: $bind is not loopback and UDP carries tokens in plain text. Protect this network")
+    }
+    if !o.ports.is_empty() {
+        make_parent(o.ports)?
+        consensus_write(o.ports, "${std.json.encode(ports)}\n")?
+    }
+    std.sys.Stdio.eprintln("myaku net serve all: listening on ${std.json.encode(ports)}")
+    let unsaved = false
+    let path = c.identity_directory_state
+    service_loop(o, queue, watcher, mut run) { clock, limit, mut run =>
+        // Forward match traffic first. Verifying a record takes the longest.
+        let batches = [
+            ServiceBatch { served: relay.poll_once(clock.elapsed).to_u64() }
+            serve_matchmaker_ready(mut matchmaker, clock)
+            serve_directory_ready(mut directory, path, clock, limit, mut unsaved, mut run)
+            ready_batch(limit) { try leases.serve_once(clock.wall, 0) }
+            ready_batch(1) { try verifier.serve_once(clock.wall, 0) }
+        ]
+        let total = ServiceBatch {}
+        for b in batches {
+            total.served += b.served
+            total.errors += b.errors
+        }
+        total
+    }?
+    note_matchmaker_totals(matchmaker, mut run)
+    note_relay_totals(relay, mut run)
+    run.verifier = .Some(verifier.service.health())
+}
+
+priv fn role_state(c: mp_services.VpsDeploymentConfig, role: str) -> Vec<str> {
+    let all = [(ROLE_DIRECTORY, c.identity_directory_state.clone()), (ROLE_MATCHMAKER, c.matchmaker_state.clone())
+        (ROLE_LEASE, c.lease_service_state.clone()), (ROLE_VERIFIER, c.verifier_queue_path.clone())
+        (ROLE_VERIFIER, c.verifier_ledger_path.clone())]
+    [path.clone() for (owner, path) in all if !path.is_empty() && (role == "all" || role == owner)]
+}
+
+priv fn serve_services(o: ServicesOptions) -> (str, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Signals } fails { LabError } {
+    let c = service_config(o)?
+    let locks = Vec.new_linear<std.sys.Fs.Lock>()
+    defer locks.drain_with { move lock => lock.release() }
+    for path in role_state(c, o.role) { locks.push_linear(claim_state(path)?) }
+    let watcher = std.sys.Signals.open([.Int, .Term]) catch { e => fail LabError { detail: "cannot watch signals: ${e.kind}" } }
+    defer { let _ = try watcher.close() }
+    let queue = room_queue()?
+    defer queue.release_mutex()
+    defer room_close_queue(queue)
+    if std.sys.Signals.poll_fd(watcher) is .Some(fd) {
+        let added = queue.with_mutex { mut p =>
+            try std.sys.Poll.register_fd(mut p, fd, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))
+        }
+        if added is .Err(e) { fail LabError { detail: "cannot watch signals: ${e.kind}" } }
+    }
+    let run = ServiceRun { role: o.role.clone() }
+    // RoomSockets adds every socket to the queue as it binds.
+    provide { RoomSockets(queue) } {
+        if o.role == "all" { serve_all(o, c, queue, watcher, mut run)? } else { serve_one(o, c, queue, watcher, mut run)? }
+    }
+    let text = if o.json { "${std.json.encode(run)}\n" }
+        else { "[Observed] ${o.role} answered ${run.requests} requests and stopped on ${run.stop_reason}. I/O errors ${run.io_errors}, failed saves ${run.failed_saves}\n" }
+    (text, run.failed_saves == 0)
+}
+
+// ---------------------------------------------------------------------------
+// Health
+
+@derive(Eq, std.Json)
+priv struct ServiceProbe {
+    role: str
+    endpoint: str
+    healthy: bool
+    detail: str
+    /// Datagrams this probe sent anywhere but `endpoint`, plus what the role reports itself.
+    external_service_calls: u64 = 0
+}
+
+@derive(Eq, std.Json)
+priv struct VpsHealthReport {
+    healthy: bool
+    external_service_calls: u64 = 0
+    roles: Vec<ServiceProbe> = []
+}
+
+// The service clients wait for a fixed two seconds. Use the operator's limit.
+priv layer ProbeWait(limit_ns: u64): std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        std.sys.Poll.wait(mut p, mut out, .Some(limit_ns))?
+    }
+    ..
+}
+
+priv fn relay_io(e: std.sys.IoError) -> LabError { LabError { detail: "relay: ${e.kind}" } }
+
+/// Send one frame to a relay in another process and return its answer. The library's relay client
+/// drives a server it owns, so it cannot probe one it does not.
+priv fn ask_relay(addr: std.sys.SocketAddr, frame: mp_services.RelayFrame) -> mp_services.RelayFrame
+    needs { std.sys.Net, std.sys.Poll } fails { LabError } {
+    let local = if addr.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
+    let request = mp_services.RelayWire.encode(frame) catch { e => fail LabError { detail: "relay request: $e" } }
+    let fd = std.sys.bind_udp(local) catch { e => fail relay_io(e) }
+    defer std.sys.Net.close_quiet(move fd)
+    let poller = std.sys.Poll.open() catch { e => fail relay_io(e) }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { e => fail relay_io(e) }
+    let _ = std.sys.Net.send_to(fd, addr, request) catch { e => fail relay_io(e) }
+    let events: Vec<std.sys.PollEvent> = []
+    let ready = std.sys.Poll.wait(mut poller, mut events, .Some(2_000_000_000)) catch { e => fail relay_io(e) }
+    if ready == 0 { fail LabError { detail: "no reply" } }
+    let bytes = std.bytes.Bytes.new()
+    let from = std.sys.Net.recv_from(fd, mut bytes, mp_services.RELAY_MAX_FRAME_BYTES) catch { e => fail relay_io(e) }
+    if from.addr.text() != addr.text() { fail LabError { detail: "reply came from ${from.addr.text()}" } }
+    mp_services.RelayWire.decode(bytes) catch { e => fail LabError { detail: "relay reply: $e" } }
+}
+
+priv fn ask_matchmaker_health(addr: std.sys.SocketAddr, token: str, mut contacted: Vec<str>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { myaku_net.ProviderError } {
+    let client = mp_services.UdpMatchmakingClient.open(addr, token)?
+    defer client.close()
+    let id = client.submit(.Health, 0)?
+    let _ = client.wait_readable(2_000_000_000)?
+    client.pump(0)?
+    contacted = client.contacted_endpoints()
+    let .Some(reply) = client.take_reply(id) else { fail .Unavailable { provider: ROLE_MATCHMAKER, detail: "no reply" } }
+    let .Health { service, persistent, tick, .. } = reply else { fail .InvalidRequest { detail: "unexpected reply" } }
+    "service=$service tick=$tick persistent=$persistent"
+}
+
+// What a healthy role said about itself, and the calls it reports making.
+priv fn probe_role(role: str, addr: std.sys.SocketAddr, token: str, relay_token: u64, mut contacted: Vec<str>) -> (bool, str, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { LabError } {
+    match role {
+        "identity-directory" => {
+            let client = mp_services.UdpDirectoryClient { endpoint: addr }
+            let result = try client.health()
+            contacted = client.contacted_endpoints.clone()
+            let h = try { result? } catch { e => fail LabError { detail: "$e" } }
+            (h.ok, "scope=${h.operator_scope} guests=${h.guests} public_rooms=${h.public_rooms} lobbies=${h.lobbies}", 0)
+        }
+        "matchmaker" => (true, ask_matchmaker_health(addr, token, mut contacted) catch { e => fail LabError { detail: "$e" } }, 0)
+        "relay" => {
+            let provider = mp_services.SelfHostedRelayProvider.new(addr, relay_token)
+            let target = provider.relay_addr()
+            contacted.push(target.text())
+            let .HealthAck { ok, active_allocations, packets_forwarded, bytes_forwarded, packets_dropped } = ask_relay(target, .HealthReq)? else {
+                fail LabError { detail: "unexpected reply" }
+            }
+            (ok, "active_allocations=$active_allocations packets_forwarded=$packets_forwarded bytes_forwarded=$bytes_forwarded packets_dropped=$packets_dropped", 0)
+        }
+        "lease" => {
+            let client = mp_services.UdpLeaseClient { endpoint: addr, operator_token: token.clone() }
+            let result = try client.call(.Health)
+            contacted = client.contacted_endpoints.clone()
+            let reply = try { result? } catch { e => fail LabError { detail: "$e" } }
+            (reply == .Health { ok: true }, "leases ready", 0)
+        }
+        _ => {
+            let client = mp_services.UdpVerifierClient { endpoint: addr, operator_token: token.clone() }
+            let result = try client.call(.Health)
+            contacted = client.contacted_endpoints.clone()
+            let answer = try { result? } catch { e => fail LabError { detail: "$e" } }
+            let .Health(h) = answer else { fail LabError { detail: "unexpected reply" } }
+            // An operator stops the worker on purpose, and it still accepts records.
+            let worker = if h.running { "running" } else { "stopped" }
+            (true, "worker=$worker pending=${h.pending_count} accepted=${h.accepted_count} duplicates=${h.duplicate_suppressed_count}", h.external_service_calls)
+        }
+    }
+}
+
+// A wildcard listener answers on loopback too.
+priv fn probe_target(role: str, text: str) -> (str, std.sys.SocketAddr) fails { LabError } {
+    let addr = service_bind(text)
+    if addr.port() == 0 { fail LabError { detail: "$role has no fixed port in the configuration. Use --ports or name its address" } }
+    (role.clone(), if names_no_host(addr) { std.sys.SocketAddr.localhost(addr.port()) } else { addr })
+}
+
+priv fn health_targets(o: ServicesOptions) -> Vec<(str, std.sys.SocketAddr)> needs { std.sys.Fs } fails { LabError } {
+    let ports: Option<ServicePorts> = if !o.ports.is_empty() {
+        .Some(std.json.decode<ServicePorts>(read_file(o.ports)?) catch { _ => fail LabError { detail: "${o.ports} is not a ports file" } })
+    } else if !o.config.is_empty() {
+        let c = load_vps_config(o.config)?
+        .Some(ServicePorts {
+            identity_directory: c.identity_directory_bind.clone(), matchmaker: c.matchmaker_bind.clone()
+            relay: c.relay_primary_bind.clone(), lease: c.lease_service_bind.clone(), verifier: c.verifier_bind.clone()
+        })
+    } else { .None }
+    let .Some(p) = ports else { return o.targets.clone() }
+    let out: Vec<(str, std.sys.SocketAddr)> = []
+    for (role, text) in [(ROLE_DIRECTORY, p.identity_directory.clone()), (ROLE_MATCHMAKER, p.matchmaker.clone())
+        (ROLE_RELAY, p.relay.clone()), (ROLE_LEASE, p.lease.clone()), (ROLE_VERIFIER, p.verifier.clone())] {
+        let named = o.targets.find { t => t.0 == role }
+        out.push(if named is .Some(t) { t.clone() } else { probe_target(role, text)? })
+    }
+    out
+}
+
+priv fn probe_services(o: ServicesOptions) -> VpsHealthReport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random } fails { LabError } {
+    let report = VpsHealthReport { healthy: true }
+    let relay_token = relay_token_hex(o.relay_token) ?? 0
+    for (role, addr) in health_targets(o)? {
+        let contacted: Vec<str> = []
+        let endpoint = addr.text()
+        let outcome = provide { ProbeWait(o.timeout_ns) } { try probe_role(role, addr, o.token, relay_token, mut contacted) }
+        let (healthy, detail, calls) = match outcome {
+            .Ok(seen) => seen
+            .Err(e) => (false, e.detail.clone(), 0u64)
+        }
+        for name in contacted { if name != endpoint { calls += 1 } }
+        report.healthy = report.healthy && healthy
+        report.external_service_calls += calls
+        report.roles.push(ServiceProbe { role: role.clone(), endpoint, healthy, detail, external_service_calls: calls })
+    }
+    report
+}
+
+priv fn vps_health(o: ServicesOptions) -> (str, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random } fails { LabError } {
+    let report = probe_services(o)?
+    if o.json { return ("${std.json.encode(report)}\n", report.healthy) }
+    let out = ""
+    for p in report.roles {
+        let mark = if p.healthy { "healthy" } else { "UNHEALTHY" }
+        out.push("[Observed] ${p.role} ${p.endpoint} $mark external_service_calls: ${p.external_service_calls} (${p.detail})\n")
+    }
+    (out, report.healthy)
+}
+
+// ---------------------------------------------------------------------------
+// Proof
+
+@derive(Copy, std.Json)
+priv struct StarterRally {
+    hash: u64
+    score_a: u32
+    score_b: u32
+}
+
+@derive(std.Json)
+priv struct StarterCheck {
+    build_contract: myaku_net.ClientBuildContract
+    passed: bool
+    record_written: bool
+    sim_ticks: u64
+    final_state_hash: u64
+    schema_hash: u64
+    practice: StarterRally
+}
+
+@derive(std.Json)
+priv struct StarterProof {
+    passed: bool = false
+    project_dir: str
+    gameplay_unmodified: bool = false
+    schema_hash: u64 = 0
+    final_hash: u64 = 0
+    baseline_hash: u64 = STARTER_BASELINE_HASH
+    ticks: u64 = 0
+    record_bytes: u64 = 0
+    pending_while_stopped: bool = false
+    pending_after_restart: bool = false
+    verifier_accepted: u64 = 0
+    duplicate_suppressed: u64 = 0
+    external_service_calls: u64 = 0
+    build_ms: u64 = 0
+    check_ms: u64 = 0
+    verifier_us: u64 = 0
+}
+
+// Derived from the moved match, the one phase that only plays. A real room sends
+// the same packets spread over its 60 Hz schedule.
+@derive(Copy, std.Json)
+priv struct VpsCapacityEstimate {
+    relay_packets_per_match_second: u64 = 0
+    relay_payload_bytes_per_match_second: u64 = 0
+    measured_relay_packets_per_second: u64 = 0
+    relayed_singles_matches: u64 = 0
+}
+
+@derive(std.Json)
+priv struct VpsProofOutput {
+    passed: bool
+    seed: u64
+    deployment: mp_services.VpsProofReport
+    capacity_estimate: VpsCapacityEstimate
+    starter_proof: Option<StarterProof> = .None
+}
+
+priv fn starter_sources_match(root: str) -> bool needs { std.sys.Fs } fails { LabError } {
+    let manifest = core.GameManifest.parse(read_file(std.path.join(root, "game.json"))?) catch {
+        _ => fail LabError { detail: "$root has no valid game.json" }
+    }
+    if manifest.name != STARTER_BASELINE_NAME {
+        fail LabError { detail: "the v0.4.1 baseline covers a starter named $STARTER_BASELINE_NAME, not ${manifest.name}" }
+    }
+    let files = author.generate_starter_files(author.ScaffoldConfig {
+        name: manifest.name.clone(), template: .Game3D, multiplayer: true, engine_path: "engine"
+    }) catch { _ => fail LabError { detail: "cannot generate the reference starter" } }
+    let compared: u64 = 0
+    for file in files {
+        if !file.path.starts_with("src/") { continue }
+        if read_file(std.path.join(root, file.path))? != file.content { return false }
+        compared += 1
+    }
+    compared == 2
+}
+
+priv fn run_starter(bin: str, root: str, env: [str], args: [str]) -> project_build.ToolRunOutput
+    needs { std.sys.Process } fails { LabError } {
+    let out = project_build.run_tool_bounded(project_build.ToolRunRequest {
+        program: bin.clone(), cwd: root.clone(), env: env.to_vec(), args: args.to_vec(), max_diag_bytes: 1_048_576
+    }) catch { e => fail build_err_lab(e) }
+    if out.timed_out || out.truncated || !(out.status is .Code { code: 0 }) {
+        fail LabError { detail: "starter ${std.text.join(args.to_vec(), " ")} failed (${out.status}): ${bounded_diag("${out.stderr}\n${out.stdout}")}" }
+    }
+    out
+}
+
+priv fn check_starter(bin: str, root: str, env: [str], record_path: str, latency: str)
+    -> (StarterCheck, myaku_net.PortableMatchRecord, u64) needs { std.sys.Process, std.sys.Fs } fails { LabError } {
+    let out = run_starter(bin, root, env, ["--mp-check", "--record-out", record_path.clone(), "--json", "--latency-ticks", latency.clone()])?
+    let check = std.json.decode<StarterCheck>(out.stdout) catch { e => fail LabError { detail: "starter check JSON: $e" } }
+    let text = read_file(record_path)?
+    let record = myaku_net.PortableMatchRecord.parse_json(text) catch { e => fail LabError { detail: "$record_path: $e" } }
+    if !check.passed || !check.record_written { fail LabError { detail: "the starter's own check did not pass" } }
+    (check, record, out.elapsed_ms)
+}
+
+// The evidence comes from a second process of the creator's own game, on a slower
+// simulated link. It simulates again from tick 0, and only counts as a replay of
+// this record if it finalized exactly the same inputs.
+priv fn starter_replay(record: myaku_net.PortableMatchRecord, again: StarterCheck, second: myaku_net.PortableMatchRecord)
+    -> myaku_net.ReplayVerificationResult fails { LabError } {
+    if second.finalized_ticks.len() != record.finalized_ticks.len() || second.initial_state_json != record.initial_state_json {
+        fail LabError { detail: "the second starter run played a different match" }
+    }
+    let hashes: Vec<(u64, u64)> = []
+    for i in 0..record.finalized_ticks.len() {
+        let row = second.finalized_ticks[i]
+        if row.tick != record.finalized_ticks[i].tick || row.entries != record.finalized_ticks[i].entries {
+            fail LabError { detail: "the second starter run finalized other inputs at tick $i" }
+        }
+        let .Some(hash) = row.referee_state_hash else { fail LabError { detail: "the second starter run has no hash at tick $i" } }
+        hashes.push((row.tick, hash))
+    }
+    myaku_net.ReplayVerificationResult {
+        verifier_id: "net14-starter-rerun", build_contract: again.build_contract
+        replayed_final_tick: again.sim_ticks - 1, replayed_final_hash: again.practice.hash
+        replayed_score_a: again.practice.score_a.to_u16(), replayed_score_b: again.practice.score_b.to_u16()
+        replayed_winner_team: if again.practice.score_a > again.practice.score_b { 0 } else { 1 }, per_tick_hashes: hashes
+    }
+}
+
+// This machine just built and ran the game, so it can vouch for the record. The
+// provenance names the operator itself and never copies it from the record.
+priv fn starter_through_verifier(dir: str, record: myaku_net.PortableMatchRecord, replay: myaku_net.ReplayVerificationResult,
+    build: myaku_net.ClientBuildContract, mut p: StarterProof) needs { std.sys.Fs, std.sys.Clock } fails { mp_services.VpsError } {
+    let start = std.sys.Clock.now()
+    let queue = std.path.join(dir, "starter-queue.json")
+    let ledger = std.path.join(dir, "starter-ledger.json")
+    let provenance = myaku_net.TrustedProvenance.trusted_operator("local")
+    {
+        let stopped = mp_services.HeadlessVerifierService.open(queue, ledger, "local")?
+        stopped.set_worker_running(false)?
+        let job = stopped.enqueue_record(record, provenance, 1)?
+        let refused = try stopped.process_pending_with_replay(job.job_id, replay, build, 2)
+        let h = stopped.health()
+        p.pending_while_stopped = job.status == .Pending && refused is .Err(.WorkerStopped) && h.pending_count == 1 && h.accepted_count == 0
+    }
+    let resumed = mp_services.HeadlessVerifierService.open(queue, ledger, "local")?
+    let waiting = resumed.ledger.report_for(record.match_id) is .Some(r) && r.status == .Pending
+    p.pending_after_restart = waiting && resumed.health().pending_count == 1
+    resumed.set_worker_running(true)?
+    let jobs = std.json.decode<Vec<mp_services.QueuedVerificationJob>>(std.sys.Fs.read_text(queue) catch { _ => fail .Storage { path: queue.clone() } }) catch {
+        _ => fail .Storage { path: queue.clone() }
+    }
+    for job in jobs { let _ = resumed.process_pending_with_replay(job.job_id, replay, build, 3)? }
+    let again = resumed.enqueue_record(record, provenance, 4)?
+    let _ = resumed.process_pending_with_replay(again.job_id, replay, build, 5)?
+    let h = resumed.health()
+    p.verifier_accepted = h.accepted_count
+    p.duplicate_suppressed = h.duplicate_suppressed_count
+    p.external_service_calls = h.external_service_calls
+    p.verifier_us = (std.sys.Clock.now() - start) / 1000
+}
+
+priv fn prove_starter(root: str, work: str) -> StarterProof
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { LabError } {
+    let p = StarterProof { project_dir: root.clone() }
+    let unmodified = starter_sources_match(root)?
+    let env = play_clean_env()
+    let scratch = make_private_temp_dir(root, "myaku-net20-starter", mut env)?
+    defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+    let start = std.sys.Clock.now()
+    let bin = compile_project_runner(root, scratch, mut env)?
+    p.build_ms = (std.sys.Clock.now() - start) / 1_000_000
+    let contract = run_starter(bin, root, env, ["--contract-json"])?
+    let build = std.json.decode<myaku_net.ClientBuildContract>(contract.stdout) catch { e => fail LabError { detail: "starter contract: $e" } }
+    let path = std.path.join(work, "starter-match.json")
+    let (check, record, check_ms) = check_starter(bin, root, env, path, "1")?
+    let (again, second, _) = check_starter(bin, root, env, std.path.join(work, "starter-replay.json"), "2")?
+    if check.build_contract != build || again.build_contract != build { fail LabError { detail: "the starter changed its build contract between runs" } }
+    p.check_ms = check_ms
+    p.schema_hash = check.schema_hash
+    p.final_hash = check.final_state_hash
+    p.ticks = record.finalized_ticks.len()
+    p.record_bytes = read_file(path)?.len()
+    p.gameplay_unmodified = unmodified && starter_sources_match(root)? && p.final_hash == STARTER_BASELINE_HASH
+        && record.claimed_final_hash == p.final_hash
+    let replay = starter_replay(record, again, second)?
+    starter_through_verifier(work, record, replay, build, mut p) catch { e => fail vps_error("starter verifier", e) }
+    p.passed = p.gameplay_unmodified && p.pending_while_stopped && p.pending_after_restart && p.verifier_accepted == 1
+        && p.duplicate_suppressed == 1 && p.external_service_calls == 0
+    p
+}
+
+priv fn scaffold_starter(root: str, engine: str) needs { std.sys.Fs, std.sys.Process } fails { LabError } {
+    let args = [STARTER_BASELINE_NAME, "--template", "multiplayer", "--out", root.clone(), "--engine-path", engine.clone()]
+    let options = parse_command(.New, args) catch { UsageError { detail } => fail LabError { detail } }
+    let (report, created) = cmd_new(options, .None, .None, [], true)?
+    if !created { fail LabError { detail: "cannot create the starter: $report" } }
+}
+
+priv fn deployment_passed(r: mp_services.VpsProofReport) -> bool {
+    let audit = r.endpoint_audit
+    let h = r.verifier_health
+    r.all_endpoints_operator_controlled && audit.is_operator_only([], []) && r.external_providers_unavailable
+        && audit.external_discovery_unavailable && audit.external_invite_unavailable
+        && audit.external_matchmaker_unavailable && audit.external_relay_unavailable && r.all_services_healthy
+        && r.private_rooms_hidden && r.singles_matchmade && r.singles_admitted && r.doubles_members == 4
+        && r.doubles_bypassed_queue && r.private_policy_enforced && r.reserved_seat_reconnected && r.host_migrated
+        && r.competing_claim_rejected && r.zero_ghost_authority && r.live_referee && r.pending_while_stopped
+        && r.pending_after_restart && h.accepted_count == 1 && h.duplicate_suppressed_count == 1 && h.external_service_calls == 0
+        && r.invite_provider_replaced && r.dedicated_hash != 0 && r.dedicated_hash == r.player_host_hash
+        && r.moved_hash == r.dedicated_hash && r.relay_1_packets_during_moved == 0 && r.relay_2_packets > 0
+}
+
+priv fn estimate_capacity(r: mp_services.VpsProofReport) -> VpsCapacityEstimate {
+    let cost = r.operating_cost
+    if r.dedicated_ticks == 0 || cost.moved_us == 0 || cost.relay_2_packets == 0 { return VpsCapacityEstimate {} }
+    let per_match = cost.relay_2_packets * 60 / r.dedicated_ticks
+    let measured = cost.relay_2_packets * 1_000_000 / cost.moved_us
+    VpsCapacityEstimate {
+        relay_packets_per_match_second: per_match, measured_relay_packets_per_second: measured
+        relay_payload_bytes_per_match_second: cost.relay_2_bytes * 60 / r.dedicated_ticks
+        relayed_singles_matches: measured / std.num.max(1, per_match)
+    }
+}
+
+priv fn vps_proof(o: ServicesOptions) -> (str, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { LabError } {
+    make_dir(o.work_dir)?
+    let work = std.sys.Fs.resolve(o.work_dir) catch { e => fail LabError { detail: "cannot resolve ${o.work_dir}: ${e.kind}" } }
+    let fresh = std.path.join(work, "starter")
+    if o.with_starter && path_exists(fresh)? {
+        fail LabError { detail: "$fresh already exists. Use an empty --work-dir or --starter-dir $fresh" }
+    }
+    let deployment = mp_services.run_single_vps_deployment_proof(work, o.seed) catch {
+        mp_services.VpsError.ProofFailed { phase } => fail LabError { detail: "deployment proof failed: $phase" }
+        mp_services.VpsError.InvalidConfig { detail } => fail LabError { detail: "deployment proof: $detail" }
+        mp_services.VpsError.Storage { path } => fail LabError { detail: "deployment proof: cannot use $path" }
+        std.sys.IoError { kind, .. } => fail LabError { detail: "deployment proof: $kind" }
+        _ => fail LabError { detail: "deployment proof could not run in $work" }
+    }
+    let starter: Option<StarterProof> = if o.with_starter || !o.starter_dir.is_empty() {
+        let source = if o.with_starter {
+            scaffold_starter(fresh, absolute_path(o.engine_path)?)?
+            fresh
+        } else { o.starter_dir.clone() }
+        let root = std.sys.Fs.resolve(source) catch { e => fail LabError { detail: "cannot resolve $source: ${e.kind}" } }
+        let dir = std.path.parent_in(std.path.host_flavor(), deployment.config_path) catch { _ => fail LabError { detail: "the proof has no directory" } }
+        .Some(prove_starter(root, dir)?)
+    } else { .None }
+    let passed = deployment_passed(deployment) && !(starter is .Some(s) && !s.passed)
+    let out = VpsProofOutput { passed, seed: o.seed, capacity_estimate: estimate_capacity(deployment), deployment, starter_proof: starter }
+    (if o.json { "${std.json.encode(out)}\n" } else { format_vps_proof(out) }, passed)
+}
+
+priv fn format_vps_proof(out: VpsProofOutput) -> str {
+    let d = out.deployment
+    let cost = d.operating_cost
+    let status = if out.passed { "PASS" } else { "FAIL" }
+    let text = "[Observed] vps-proof $status seed=${out.seed} elapsed_us=${cost.total_elapsed_us} state_bytes=${cost.state_bytes_total}\n"
+    text.push("  matches: player_host=${hash_text(d.player_host_hash)} dedicated=${hash_text(d.dedicated_hash)} moved=${hash_text(d.moved_hash)} score=${d.score_a}-${d.score_b}\n")
+    text.push("  relay: primary=${cost.relay_1_packets} packets/${cost.relay_1_bytes} bytes moved=${cost.relay_2_packets} packets/${cost.relay_2_bytes} bytes primary_during_move=${d.relay_1_packets_during_moved}\n")
+    text.push("  verifier: accepted=${d.verifier_health.accepted_count} duplicates=${d.verifier_health.duplicate_suppressed_count} external_service_calls=${d.verifier_health.external_service_calls}\n")
+    text.push("  audit: ${d.endpoint_audit.contacts.len()} contacts, operator_only=${d.all_endpoints_operator_controlled}\n")
+    if out.starter_proof is .Some(s) {
+        let mark = if s.passed { "PASS" } else { "FAIL" }
+        text.push("[Observed] starter $mark unmodified=${s.gameplay_unmodified} schema=${hash_text(s.schema_hash)} final=${hash_text(s.final_hash)} accepted=${s.verifier_accepted} duplicates=${s.duplicate_suppressed} external_service_calls=${s.external_service_calls}\n")
+    }
+    text
+}
