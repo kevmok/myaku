@@ -1,6 +1,6 @@
 # Myaku v0.3.11 Interactive Lake & Surface Water Verification
 
-All Round 1 Metal measurements, acceptance checks, and showcase media below come from base commit `90ba426a` plus the committed reproducible harness in [`pkg/draw/metal_tests/water_bench_tests.blood`](../../pkg/draw/metal_tests/water_bench_tests.blood), executed on `Apple M5 Pro` running `macOS 26.6.2` (`BuildVersion 25G83`), `Blood 0.0.30 (#76630ce8, store vintage #0a10e4f8)`, and pinned `SDL 3.4.22`. The Windows 11 D3D12 hardware verification section preserves prior run data from commit `0234072e` (not re-run on `90ba426a`).
+All Round 1 Metal measurements, acceptance checks, and showcase media below come from the Round 1 fix series (`90ba426a` + R1-F3/R1-F5 integration `9073a007`) including the committed reproducible harness in [`pkg/draw/metal_tests/water_bench_tests.blood`](../../pkg/draw/metal_tests/water_bench_tests.blood), executed on `Apple M5 Pro` running `macOS 26.6.2` (`BuildVersion 25G83`), `Blood 0.0.30 (#76630ce8, store vintage #0a10e4f8)`, and pinned `SDL 3.4.22`. The Windows 11 D3D12 hardware verification section below was re-run on `90ba426a` (identical shader/renderer/unit code to `9073a007`).
 
 ## Opt-in API, Bindings, and Cell Caps
 
@@ -117,22 +117,21 @@ done
 
 ## Acceptance Tests & Cross-Backend Verification (Metal + D3D12)
 
-### macOS Metal (`Apple M5 Pro`, `MTL_DEBUG_LAYER=1`, commit `90ba426a` + harness commit)
+### macOS Metal (`Apple M5 Pro`, `MTL_DEBUG_LAYER=1`, commit `9073a007`)
 
 - **Structural** (`blood check --frozen`): `ok: check`.
-- **Structural** (`blood lint --frozen pkg/draw/metal_tests/water_bench_tests.blood`): `ok: 0 lint findings`.
-- **Observed** (`MTL_DEBUG_LAYER=1 blood test --frozen pkg/draw/metal_tests/water_bench_tests.blood`): `1/1` passed (fast default mode verifying exact draw/vertex counts across all 5 modes: `393,228` baseline, `+1` copy draw / `+3` verts for SSR-only, `153,615` full/half-res lake, `18` calm fast path = `6` grid + `12` splash rings, `0` unexpected gameplay PSO creates).
+- **Structural** (`blood lint --frozen`): `ok: 0 lint findings` across the entire workspace.
+- **Observed** (`MTL_DEBUG_LAYER=1 blood test --frozen pkg/draw/metal_tests/outdoor_metal_tests.blood pkg/draw/metal_tests/water_bench_tests.blood`): `29/29` passed (`28/28` outdoor Metal tests—including the 22-pixel continuous distant-pillar flat-water SSR reflection test, `±0.08 m` adaptive depth-write bracket, multi-timestamp/multi-distance CPU-vs-GPU displacement & detail parity at `80 m` and `140 m`, far-field wavelet temporal RMSE bound + control, and exact `+1` SSR copy draw / `+3` verts telemetry—plus `1/1` default fast smoke check in `water_bench_tests.blood` asserting exact draw/vertex counts across all 5 modes and `0` unexpected gameplay PSO creates).
 - **Observed** (`blood test --frozen pkg/draw/water_surface_tests.blood pkg/core/render_settings_tests.blood pkg/content/outdoor3d_tests.blood pkg/author/outdoor3d_tests.blood`): `57/57` passed.
 - **Observed** (`blood test --frozen pkg/world/living_world_tests.blood`): `4/4` passed.
-- **Observed** (`blood test --frozen apps/lab/lab_app_tests.blood`): `153/153` passed (including `myaku compare --toggle water_reflections` CLI validation, off→on and on→off toggling, non-SSR scene refusal, and live Metal `observe.compare_effect_toggle("water_reflections", ...)`).
-- **Observed** (`MTL_DEBUG_LAYER=1 blood test --frozen pkg/draw/metal_tests/outdoor_metal_tests.blood`): `26/27` passed on `90ba426a`. The sole failure (`outdoor_metal_tests.blood:1244`, `2 != 1`) is a stale assertion expecting `fb.draw_calls == 1` on an SSR-enabled open-sky fallback check after `3b890ac0` accurately began counting the `+1` fullscreen SSR reflection-copy draw (owned by sibling fix track R1-F3).
+- **Observed** (`blood test --frozen apps/lab/lab_app_tests.blood pkg/lab/slice6_demo_tests.blood`): `163/163` passed (including `myaku compare --toggle water_reflections` CLI validation, off→on and on→off toggling with `--effects`, non-SSR scene refusal, Courtyard `ripple_normal_tex` upload & render diff, `CourtyardDemo.state_hash` toggle sensitivity, and live Metal `observe.compare_effect_toggle("water_reflections", ...)`).
 
-### Windows 11 D3D12 (`NVIDIA GeForce RTX 3060 Ti`, driver `621.47`, prior commit `0234072e` — not re-run on `90ba426a`)
+### Windows 11 D3D12 (`NVIDIA GeForce RTX 3060 Ti`, driver `621.47`, commit `90ba426a`)
 
-- **Structural** (`tools/windows/cook_dxil.ps1 -SelfTest`): `DXC 98/98, dxv 98/98, SDL D3D12 reflection 98/98, storage 25/25 in space0`. Confirmed `water3d.fragment` reflects `num_samplers: 6` (`t0..t5`/`s0..s5` in `space2`), `num_uniform_buffers: 3` (`cb0..cb2` in `space3`), `num_storage_buffers: 0`, and `SV_Position` in register `0` (`sha256: c4cdd448dd3ac1282c8430829e0206d580b66f4aac9a14bd3345d103a5eefe30`, `fnv1a: 847558698cefc3da`).
+- **Structural** (`tools/windows/cook_dxil.ps1 -SelfTest`): `DXC 98/98, dxv 98/98, SDL D3D12 reflection 98/98, storage 25/25 in space0`. Confirmed `SV_Position` in register `0`, `base_xz` matched across stages at `TEXCOORD2`, `water3d.fragment` reflects `num_samplers: 6` (`t0..t5`/`s0..s5` in `space2`), `num_uniform_buffers: 3` (`cb0..cb2` in `space3`), and `num_storage_buffers: 0` (`water3d.fragment` SHA-256 `80926ffef1558b801c43cf96962bf51b93c777ea74cc444d5d88bbe609211fef`, FNV-1a `87e126aa1c6e2d11`; `water3d.vertex` SHA-256 `657dc6098ce6c51c0c050e9885151d66ee17b9a38ae1e4dd50813bf3ac7fb612`, FNV-1a `e79a311a0b2fa73b`).
 - **Causal** (`cook_dxil.ps1 -SelfTest`): `3/3` negative controls rejected (corrupt bitcode byte, shifted storage `t0 -> t1`, omitted `SV_Position`).
-- **Observed** (`Blood 0.0.30` Windows x86_64): `47/47` unit tests passed, `1/1` staged DXIL manifest+blob test passed, and `5/5` live D3D12 water rendering checks passed on `RTX 3060 Ti` (`136` prewarmed PSOs, `1,390/0` cache hits/misses, `0` unexpected gameplay pipeline creations).
-- **Causal** (live RTX 3060 Ti D3D12): full-res SSR shifted water pixels by `RMSE = 0.039279`, changing `ssr_tint` to `[0, 0, 0]` produced `RMSE = 0.009557` (exercising the sixth sampler `t5`), half-res SSR rendered cleanly, and repeating the disabled baseline matched bit-for-bit.
+- **Observed** (`Blood 0.0.30` Windows x86_64): `57/57` unit tests passed, `1/1` staged DXIL manifest+blob test passed, `98/98` live D3D12 shader creations passed, and `6/6` DXIL-adapted live water checks passed on `RTX 3060 Ti` (`136` prewarmed PSOs, `28/0` cache hits/misses, `0` unexpected gameplay pipeline creations).
+- **Causal** (live RTX 3060 Ti D3D12): full-res SSR shifted water pixels by `RMSE = 0.028011`, changing `ssr_tint` to `[0, 0, 0]` produced `RMSE = 0.032241` (exercising the sixth sampler `t5`), half-res SSR produced `RMSE = 0.019715`, open-sky fallback RMSE was `0.0` (IBL on and off), and repeating the disabled baseline matched bit-for-bit.
 
 ## Honest caveats / Not proven
 
@@ -142,7 +141,6 @@ done
 - **Deferred platforms and hardware:**
   - WebGPU `water3d` WGSL translation is deferred and untested here.
   - Steam Deck (`1280×800`) hardware performance and visual readability are untested.
-  - Windows D3D12 hardware verification above was collected at prior commit `0234072e` without the D3D12 debug layer enabled and without timed 720p/1080p frame-rate curves; it has not yet been re-run on `90ba426a`.
+  - Windows D3D12 hardware verification on `90ba426a` ran without the D3D12 debug layer enabled and without timed 720p/1080p frame-rate curves.
 - **No GPU timestamp or clock queries:** `draw.Gpu` has no hardware timestamp or GPU clock query API. All benchmark timings are wall-clock synchronized host record + submit + fence wait (with zero RGBA readback), and the Apple Silicon GPU clock-scaling explanation for bimodal `p50` is an unverified hypothesis.
-- **Pending sibling test assertion update:** On `90ba426a`, `outdoor_metal_tests.blood:1244` still asserts `fb.draw_calls == 1` instead of `2` for the SSR-enabled open-sky fallback check (tracked by R1-F3).
 - **Prototype baseline caveat:** The Sleeping Island v2 `416 × 432` cell count (`179,712`) is cited from [`docs/roadmap.md`](../roadmap.md) (`56.4–57.4 ms` offline 4K capture with readback); it was not re-executed on this branch because it lives outside the engine in local ignored files.
