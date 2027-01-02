@@ -74,6 +74,13 @@ pub struct VpsDeploymentConfig {
     pub verifier_trusted_operator_id: str = "selfhost.local"
     pub external_providers_disabled: bool = true
     pub allowed_endpoints: Vec<str> = []
+    /// "secure", "development" or "custom". Development refuses every listener except loopback.
+    pub security_mode: str = "secure"
+    /// Forwarded payload bytes per relay allocation. Zero means no cap.
+    pub relay_max_bytes_per_match: u64 = 16_777_216
+    pub relay_cost_per_gb_cents: u32 = 10
+    /// What one relay process may spend between restarts. Zero means no cap.
+    pub relay_max_cost_cents: u32 = 100
 }
 
 /// A local template. Replace the example credentials before exposing any listener.
@@ -82,8 +89,8 @@ pub fn VpsDeploymentConfig.default_single_vps(data_dir: str) -> VpsDeploymentCon
         data_dir: data_dir.clone()
         identity_directory_state: std.path.join(data_dir, "directory.json")
         matchmaker_state: std.path.join(data_dir, "matchmaker.json")
-        matchmaker_operator_token: "loopback-example"
-        relay_auth_token: "8731"
+        matchmaker_operator_token: EXAMPLE_OPERATOR_TOKEN
+        relay_auth_token: EXAMPLE_RELAY_TOKEN
         lease_service_state: std.path.join(data_dir, "lease.json")
         verifier_queue_path: std.path.join(data_dir, "queue.json")
         verifier_ledger_path: std.path.join(data_dir, "ledger.json")
@@ -104,6 +111,44 @@ priv fn state_paths(c: VpsDeploymentConfig) -> Vec<str> {
         c.verifier_queue_path.clone(), c.verifier_ledger_path.clone(), "${c.verifier_queue_path}.state"]
 }
 
+/// The Net 21 rule for listeners that other machines can reach. `validate` applies it. Call it again
+/// after a flag changes a bind address or a token.
+pub fn VpsDeploymentConfig.check_public_binds(c: VpsDeploymentConfig) fails { VpsError } {
+    if c.security_mode != "secure" && c.security_mode != "development" && c.security_mode != "custom" {
+        fail .InvalidConfig { detail: "security_mode must be secure, development or custom" }
+    }
+    let example = is_example_token(c.matchmaker_operator_token) || is_example_token(c.relay_auth_token)
+    for bind in listener_binds(c) {
+        if is_loopback_bind_addr(vps_bind_addr(bind)?) { continue }
+        if c.security_mode == "development" {
+            fail .InvalidConfig { detail: "development security mode refuses non-loopback listener $bind" }
+        }
+        if example { fail .InvalidConfig { detail: "replace the example tokens before listening on $bind" } }
+    }
+}
+
+/// Total payload bytes that `relay_max_cost_cents` buys at `relay_cost_per_gb_cents`, with 10^9 bytes
+/// in a gigabyte. Zero means no cap. Providers also bill packet headers, so leave a margin.
+pub fn VpsDeploymentConfig.relay_total_byte_budget(c: VpsDeploymentConfig) -> u64 {
+    if c.relay_max_cost_cents == 0 || c.relay_cost_per_gb_cents == 0 { return 0 }
+    // A budget too small for one byte must not round down to "no cap".
+    std.num.max(1, c.relay_max_cost_cents.to_u64() * 1_000_000_000 / c.relay_cost_per_gb_cents.to_u64())
+}
+
+/// What to pass to `StandaloneRelayServer.bind_with_options` for this deployment.
+pub fn VpsDeploymentConfig.relay_policy(c: VpsDeploymentConfig) -> RelayServerPolicy {
+    RelayServerPolicy {
+        development_mode: c.security_mode == "development"
+        default_max_bytes_per_allocation: c.relay_max_bytes_per_match
+        max_total_forwarded_bytes: c.relay_total_byte_budget()
+    }
+}
+
+priv fn listener_binds(c: VpsDeploymentConfig) -> Vec<str> {
+    [c.identity_directory_bind.clone(), c.matchmaker_bind.clone(), c.relay_primary_bind.clone(), c.relay_secondary_bind.clone(),
+        c.lease_service_bind.clone(), c.coordinator_bind.clone(), c.verifier_bind.clone()]
+}
+
 pub fn VpsDeploymentConfig.validate(c: VpsDeploymentConfig) fails { VpsError } {
     if c.schema_version != 1 || c.operator_scope.trim().is_empty() || c.data_dir.trim().is_empty()
         || c.verifier_trusted_operator_id.trim().is_empty() || c.guest_ttl_ticks == 0 || c.relay_allocation_ttl_ticks == 0
@@ -119,14 +164,14 @@ pub fn VpsDeploymentConfig.validate(c: VpsDeploymentConfig) fails { VpsError } {
         paths.push(normalized)
     }
     let ports: Vec<u16> = []
-    for bind in [c.identity_directory_bind.clone(), c.matchmaker_bind.clone(), c.relay_primary_bind.clone(), c.relay_secondary_bind.clone(),
-        c.lease_service_bind.clone(), c.coordinator_bind.clone(), c.verifier_bind.clone()] {
+    for bind in listener_binds(c) {
         let addr = vps_bind_addr(bind)?
         if addr.port() != 0 {
             if ports.contains(addr.port()) { fail .InvalidConfig { detail: "duplicate port in $bind" } }
             ports.push(addr.port())
         }
     }
+    c.check_public_binds()?
     for endpoint in c.allowed_endpoints {
         if endpoint_host(endpoint).is_none() { fail .InvalidConfig { detail: "invalid endpoint $endpoint" } }
     }
@@ -1421,14 +1466,15 @@ priv struct ProofRelay {
     operator_token: str
     room_token: u64
     ttl: u64
+    policy: RelayServerPolicy
 }
 
 // Own one relay on a worker task until the proof asks it to stop. The proof can
 // reach it only through its address, as it would a relay in another process.
-priv fn relay_daemon(bind: std.sys.SocketAddr, operator_token: str, ttl: u64,
+priv fn relay_daemon(bind: std.sys.SocketAddr, operator_token: str, ttl: u64, policy: RelayServerPolicy,
     ready: std.sync.Channel<Option<std.sys.SocketAddr>>, stop: std.tasks.CancelSource) -> RelayStats
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { RelayWireError } {
-    let server = StandaloneRelayServer.bind_with_options(bind, operator_token, ttl) catch {
+    let server = StandaloneRelayServer.bind_with_options(bind, operator_token, ttl, 0, policy) catch {
         e => {
             let _ = ready.try_send(.None)
             fail e
@@ -1860,7 +1906,7 @@ priv fn relay_outage(room: myaku_net.RoomDescriptor, relay: ProofRelay, guests: 
     let localhost = std.sys.SocketAddr.localhost(0)
     let result = scope {
         let daemon = fork {
-            let served = try relay_daemon(localhost, relay.operator_token, relay.ttl, ready, stop)
+            let served = try relay_daemon(localhost, relay.operator_token, relay.ttl, relay.policy, ready, stop)
             let _ = gone.try_send(true)
             served
         }
@@ -2099,14 +2145,15 @@ priv fn run_proof(config: VpsDeploymentConfig, room_token: u64, mut report: VpsP
     let first_bind = vps_bind_addr(config.relay_primary_bind)?
     let second_bind = vps_bind_addr(config.relay_secondary_bind)?
     let ttl = config.relay_allocation_ttl_ticks
+    let policy = config.relay_policy()
     let served = scope {
-        let first = fork { try relay_daemon(first_bind, config.relay_auth_token, ttl, first_ready, stop) }
+        let first = fork { try relay_daemon(first_bind, config.relay_auth_token, ttl, policy, first_ready, stop) }
         errdefer first.cancel()
-        let second = fork { try relay_daemon(second_bind, config.relay_auth_token, ttl, second_ready, stop) }
+        let second = fork { try relay_daemon(second_bind, config.relay_auth_token, ttl, policy, second_ready, stop) }
         errdefer second.cancel()
         let relays = (
-            ProofRelay { addr: relay_ready(first_ready)?, operator_token: config.relay_auth_token.clone(), room_token, ttl },
-            ProofRelay { addr: relay_ready(second_ready)?, operator_token: config.relay_auth_token.clone(), room_token, ttl }
+            ProofRelay { addr: relay_ready(first_ready)?, operator_token: config.relay_auth_token.clone(), room_token, ttl, policy },
+            ProofRelay { addr: relay_ready(second_ready)?, operator_token: config.relay_auth_token.clone(), room_token, ttl, policy }
         )
         play_deployment(config, relays, mut report, start)?
         stop.cancel()
