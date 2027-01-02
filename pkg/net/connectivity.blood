@@ -1,0 +1,763 @@
+// Net 28 — Automatic connectivity. Pure, deterministic route selection across
+// Direct, Relayed, AutoPreferredDirect and Custom policies with relay budgets,
+// privacy redaction and a structured trace. No sockets or clocks live here.
+namespace myaku_net
+
+/// Relay spending limits. A disabled budget denies relay allocation rather than
+/// allowing unbounded spend. `max_estimated_cost_cents == 0` permits only free
+/// routes.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RelayBudgetConfig {
+    pub enabled: bool = false
+    pub max_relay_allocations: u32 = 4
+    pub max_relay_bytes_per_match: u64 = 16_777_216
+    pub cost_per_gb_cents: u32 = 10
+    pub max_estimated_cost_cents: u32 = 100
+}
+
+/// Relay usage already consumed for this match.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RelayBudgetUsage {
+    pub allocations_used: u32 = 0
+    pub bytes_relayed: u64 = 0
+    pub estimated_cost_cents: u32 = 0
+}
+
+pub fn RelayBudgetUsage.new() -> RelayBudgetUsage { RelayBudgetUsage {} }
+
+/// Whole decimal GB (1_000_000_000 bytes), rounded up for any nonzero traffic.
+pub fn estimate_relay_cost_cents(budget: RelayBudgetConfig, bytes: u64) -> u32 {
+    if bytes == 0 || budget.cost_per_gb_cents == 0 { return 0 }
+    let gb: u64 = 1_000_000_000
+    let units = (bytes - 1) / gb + 1
+    let max_u32 = std.u32.MAX.to_u64()
+    let rate = budget.cost_per_gb_cents.to_u64()
+    if units > max_u32 / rate { return std.u32.MAX }
+    (units * rate).to_u32()
+}
+
+/// True when one more relay allocation of `estimated_bytes` fits the budget.
+pub fn can_allocate(
+    budget: RelayBudgetConfig,
+    usage: RelayBudgetUsage,
+    estimated_bytes: u64,
+) -> bool {
+    if !budget.enabled { return false }
+    if usage.allocations_used >= budget.max_relay_allocations { return false }
+    if usage.bytes_relayed > budget.max_relay_bytes_per_match { return false }
+    if estimated_bytes > budget.max_relay_bytes_per_match - usage.bytes_relayed { return false }
+    if usage.estimated_cost_cents > budget.max_estimated_cost_cents { return false }
+    let added = estimate_relay_cost_cents(budget, estimated_bytes).to_u64()
+    let remaining = budget.max_estimated_cost_cents.to_u64() - usage.estimated_cost_cents.to_u64()
+    added <= remaining
+}
+
+pub fn RelayBudgetConfig.can_allocate(
+    budget: RelayBudgetConfig,
+    usage: RelayBudgetUsage,
+    estimated_bytes: u64,
+) -> bool {
+    can_allocate(budget, usage, estimated_bytes)
+}
+
+pub fn RelayBudgetUsage.can_allocate(
+    usage: RelayBudgetUsage,
+    budget: RelayBudgetConfig,
+    estimated_bytes: u64,
+) -> bool {
+    can_allocate(budget, usage, estimated_bytes)
+}
+
+/// Record one allocation and its byte usage. Callers should check `can_allocate`
+/// first; this saturates at the configured limits so counters never wrap.
+pub fn RelayBudgetUsage.record_allocation(
+    usage: RelayBudgetUsage,
+    budget: RelayBudgetConfig,
+    bytes: u64,
+) -> RelayBudgetUsage {
+    let out = usage
+    out.allocations_used = if usage.allocations_used < std.u32.MAX { usage.allocations_used + 1 } else { usage.allocations_used }
+    let added_bytes = if bytes > budget.max_relay_bytes_per_match - std.num.min(usage.bytes_relayed, budget.max_relay_bytes_per_match) {
+        budget.max_relay_bytes_per_match - std.num.min(usage.bytes_relayed, budget.max_relay_bytes_per_match)
+    } else {
+        bytes
+    }
+    out.bytes_relayed = usage.bytes_relayed + added_bytes
+    let added_cost = estimate_relay_cost_cents(budget, added_bytes).to_u64()
+    let total_cost = usage.estimated_cost_cents.to_u64() + added_cost
+    let capped = std.num.min(total_cost, budget.max_estimated_cost_cents.to_u64())
+    out.estimated_cost_cents = capped.to_u32()
+    out
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ConnectivityPolicy {
+    pub routing_mode: RoutingMode = .AutoPreferredDirect
+    pub direct_probe_window_ms: u32 = 1500
+    pub direct_probe_samples: u32 = 5
+    pub recovery_window_ms: u32 = 5000
+    pub hide_peer_addresses: bool = false
+    pub approved_relays: Vec<str> = []
+    pub relay_budget: RelayBudgetConfig = RelayBudgetConfig {}
+}
+
+pub fn ConnectivityPolicy.default_new_project() -> ConnectivityPolicy {
+    ConnectivityPolicy {}
+}
+
+pub fn ConnectivityPolicy.effective_hide_peer_addresses(policy: ConnectivityPolicy) -> bool {
+    policy.hide_peer_addresses || policy.routing_mode == .Relayed
+}
+
+@derive(Eq, Show, std.Json)
+pub enum RoutePathKind {
+    Direct
+    Relay { provider: str, relay_endpoint: str }
+}
+
+pub fn RoutePathKind.is_direct(path: RoutePathKind) -> bool { path is .Direct }
+pub fn RoutePathKind.is_relay(path: RoutePathKind) -> bool { path is .Relay { .. } }
+
+@derive(Eq, Show, std.Json)
+pub struct ConnectivityCandidate {
+    pub route_id: str
+    pub path: RoutePathKind
+    pub reachable: bool = false
+    pub probe: RouteProbeSample = RouteProbeSample {}
+    pub estimated_cost_cents: u32 = 0
+    pub approved: bool = true
+    pub security_caps: SecurityCapabilities
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ConnectivityFailureKind {
+    DirectUnreachable
+    RelayNotConfigured
+    RelayOutage
+    PolicyRefused
+    RelayBudgetExceeded
+    CustomSelectorRejected
+    SecurityRefused
+    LatencyRefused
+}
+
+pub fn ConnectivityFailureKind.label(kind: ConnectivityFailureKind) -> str {
+    match kind {
+        .DirectUnreachable => "direct-unreachable"
+        .RelayNotConfigured => "relay-not-configured"
+        .RelayOutage => "relay-outage"
+        .PolicyRefused => "policy-refused"
+        .RelayBudgetExceeded => "relay-budget-exceeded"
+        .CustomSelectorRejected => "custom-selector-rejected"
+        .SecurityRefused => "security-refused"
+        .LatencyRefused => "latency-refused"
+    }
+}
+
+/// The game's own route selector for `RoutingMode.Custom`. Its choice is still
+/// validated against the room policy before it can be used.
+pub trait ConnectivityRouteSelector {
+    fn selector_name(s: Self) -> str
+    fn choose_path(
+        s: Self,
+        room: RoomDescriptor,
+        candidates: [ConnectivityCandidate],
+        budget: RelayBudgetConfig,
+    ) -> Option<u64>
+}
+
+/// Deterministic default selector: the lowest measured RTT among reachable
+/// candidates, ties to the earlier candidate.
+@derive(Copy, Eq, Show)
+pub struct DefaultConnectivitySelector {}
+
+impl ConnectivityRouteSelector for DefaultConnectivitySelector {
+    fn selector_name(_s: DefaultConnectivitySelector) -> str { "default-lowest-rtt" }
+
+    fn choose_path(
+        _s: DefaultConnectivitySelector,
+        _room: RoomDescriptor,
+        candidates: [ConnectivityCandidate],
+        _budget: RelayBudgetConfig,
+    ) -> Option<u64> {
+        let best: Option<u64> = .None
+        let best_rtt = std.u32.MAX
+        for i in 0..candidates.len() {
+            let c = candidates[i]
+            if !c.reachable { continue }
+            let rtt = if c.probe.known { c.probe.rtt_ms } else { std.u32.MAX }
+            if best.is_none() || rtt < best_rtt {
+                best = .Some(i)
+                best_rtt = rtt
+            }
+        }
+        best
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ConnectivitySwitchRecord {
+    pub at_tick: u64 = 0
+    pub from_route_id: str = ""
+    pub to_route_id: str = ""
+    pub from_path: Option<RoutePathKind> = .None
+    pub to_path: Option<RoutePathKind> = .None
+    pub reason: str = ""
+}
+
+/// Structured, serializable evidence of route selection. Actual routes and
+/// injected faults are reported separately.
+@derive(Eq, Show, std.Json)
+pub struct ConnectivityTrace {
+    pub candidates_considered: Vec<str> = []
+    pub direct_probes_skipped: bool = false
+    pub addresses_redacted: bool = false
+    pub selected_path: Option<RoutePathKind> = .None
+    pub selection_reason: str = ""
+    pub switch_events: Vec<ConnectivitySwitchRecord> = []
+    pub actual_route_summary: str = "none"
+    pub injected_fault_summary: str = "none"
+    pub relay_allocations_used: u32 = 0
+    pub relay_bytes_used: u64 = 0
+    pub relay_usage_after: RelayBudgetUsage = RelayBudgetUsage {}
+    pub failure_kind: Option<ConnectivityFailureKind> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ConnectivityDecision {
+    pub accepted: bool = false
+    pub selected_index: Option<u64> = .None
+    pub selected_route_id: str = ""
+    pub selected_path: Option<RoutePathKind> = .None
+    pub failure: Option<ConnectivityFailureKind> = .None
+    pub failure_kind: Option<ConnectivityFailureKind> = .None
+    pub reason: str = ""
+    pub trace: ConnectivityTrace = ConnectivityTrace {}
+}
+
+pub fn ConnectivityDecision.is_ok(d: ConnectivityDecision) -> bool { d.accepted }
+pub fn ConnectivityDecision.is_failed(d: ConnectivityDecision) -> bool { !d.accepted }
+
+/// Strip the peer's direct endpoint from a relay-only room description before
+/// showing it to peers or storing it in diagnostics/listing output.
+pub fn redact_room_for_relay_privacy(room: RoomDescriptor) -> RoomDescriptor {
+    let out = room.clone()
+    if out.routing == .Relayed {
+        out.endpoint = "redacted://relay-only"
+    }
+    out
+}
+
+pub fn redact_invite_for_relay_privacy(invite: InviteResolution) -> InviteResolution {
+    let out = invite.clone()
+    out.room = redact_room_for_relay_privacy(invite.room)
+    out
+}
+
+// ============================================================================
+// Pure decision engine
+// ============================================================================
+
+priv struct RouteSearchResult {
+    index: Option<u64> = .None
+    failure: Option<ConnectivityFailureKind> = .None
+    reason: str = ""
+}
+
+priv fn sample_passes_admission(policy: LatencyPolicy, sample: RouteProbeSample) -> bool {
+    let t = policy.thresholds
+    let min_samples = std.num.max(t.min_samples, 1)
+    sample.known
+        && sample.sample_count >= min_samples
+        && sample.age_ticks <= t.max_probe_age_ticks
+        && sample.rtt_ms <= t.max_rtt_ms
+        && sample.jitter_ms <= t.max_jitter_ms
+        && sample.loss_ppm <= t.max_loss_ppm
+}
+
+priv fn candidate_security_ok(room: RoomDescriptor, candidate: ConnectivityCandidate) -> bool {
+    let endpoint = match candidate.path {
+        .Direct => room.endpoint.clone()
+        .Relay { relay_endpoint, .. } => {
+            if room.security_mode == .Development && !is_loopback_or_local_endpoint(room.endpoint) {
+                room.endpoint.clone()
+            } else {
+                relay_endpoint
+            }
+        }
+    }
+    let errors = check_security_admission(
+        room.security_mode,
+        room.security_mode,
+        endpoint,
+        candidate.security_caps,
+    )
+    errors.is_empty()
+}
+
+priv fn candidate_latency_ok(room: RoomDescriptor, candidate: ConnectivityCandidate) -> bool {
+    sample_passes_admission(room.latency_policy, candidate.probe)
+}
+
+priv fn relay_path_approved(
+    policy: ConnectivityPolicy,
+    room: RoomDescriptor,
+    candidate: ConnectivityCandidate,
+    provider: str,
+    relay_endpoint: str,
+) -> bool {
+    if !candidate.approved { return false }
+    if policy.approved_relays.is_empty() { return false }
+    let listed = policy.approved_relays.contains(provider)
+        || policy.approved_relays.contains(relay_endpoint)
+    if !listed { return false }
+    if room.relay_endpoint is .Some(advertised) && !advertised.is_empty() {
+        if advertised != relay_endpoint { return false }
+    }
+    true
+}
+
+priv fn relay_budget_ok(
+    policy: ConnectivityPolicy,
+    usage: RelayBudgetUsage,
+    candidate: ConnectivityCandidate,
+) -> bool {
+    if !can_allocate(policy.relay_budget, usage, 0) { return false }
+    let projected_cost = usage.estimated_cost_cents.to_u64() + candidate.estimated_cost_cents.to_u64()
+    if projected_cost > policy.relay_budget.max_estimated_cost_cents.to_u64() { return false }
+    usage.bytes_relayed <= policy.relay_budget.max_relay_bytes_per_match
+}
+
+priv fn hosting_policy_consistent(room: RoomDescriptor) -> bool {
+    if room.host_kind is .Some(kind) {
+        if kind == .PlayerHost
+            && (room.trusted_referee || room.authority == .NeutralConsensus
+                || room.authority == .AuthoritativeConsensus) {
+            return false
+        }
+        if kind == .OfficialServer && room.authority == .PlayerHosted { return false }
+    }
+    true
+}
+
+priv fn search_direct(
+    policy: ConnectivityPolicy,
+    room: RoomDescriptor,
+    candidates: [ConnectivityCandidate],
+) -> RouteSearchResult {
+    let result = RouteSearchResult {}
+    let saw_any = false
+    let saw_policy = false
+    let saw_security = false
+    let saw_latency = false
+    let best_rtt = std.u32.MAX
+    for i in 0..candidates.len() {
+        let c = candidates[i]
+        if !c.path.is_direct() { continue }
+        saw_any = true
+        if !c.approved {
+            saw_policy = true
+            continue
+        }
+        if !c.reachable { continue }
+        if !candidate_security_ok(room, c) {
+            saw_security = true
+            continue
+        }
+        if !candidate_latency_ok(room, c) {
+            saw_latency = true
+            continue
+        }
+        let rtt = c.probe.rtt_ms
+        if result.index.is_none() || rtt < best_rtt {
+            result.index = .Some(i)
+            best_rtt = rtt
+        }
+    }
+    if result.index is .Some(i) {
+        result.reason = "direct route '${candidates[i].route_id}' passed reachability, security and latency admission with the lowest RTT"
+        return result
+    }
+    let _ = policy
+    if !saw_any {
+        result.failure = .Some(.DirectUnreachable)
+        result.reason = "no direct route candidates are available"
+    } else if saw_policy && !saw_security && !saw_latency {
+        result.failure = .Some(.PolicyRefused)
+        result.reason = "all direct routes were refused by policy"
+    } else if saw_security {
+        result.failure = .Some(.SecurityRefused)
+        result.reason = "direct route failed the room's connection security requirements"
+    } else if saw_latency {
+        result.failure = .Some(.LatencyRefused)
+        result.reason = "direct route failed the room's latency admission limits"
+    } else {
+        result.failure = .Some(.DirectUnreachable)
+        result.reason = "no reachable direct route passed admission"
+    }
+    result
+}
+
+priv fn search_relay(
+    policy: ConnectivityPolicy,
+    room: RoomDescriptor,
+    candidates: [ConnectivityCandidate],
+    usage: RelayBudgetUsage,
+) -> RouteSearchResult {
+    let result = RouteSearchResult {}
+    if policy.approved_relays.is_empty() {
+        result.failure = .Some(.RelayNotConfigured)
+        result.reason = "no approved relay providers are configured"
+        return result
+    }
+    let saw_any = false
+    let saw_approved = false
+    let saw_unreachable = false
+    let saw_security = false
+    let saw_latency = false
+    let saw_budget = false
+    let best_rtt = std.u32.MAX
+    let best_cost = std.u32.MAX
+    for i in 0..candidates.len() {
+        let c = candidates[i]
+        let .Relay { provider, relay_endpoint } = c.path else { continue }
+        saw_any = true
+        if !relay_path_approved(policy, room, c, provider, relay_endpoint) { continue }
+        saw_approved = true
+        if !c.reachable {
+            saw_unreachable = true
+            continue
+        }
+        if !candidate_security_ok(room, c) {
+            saw_security = true
+            continue
+        }
+        if !candidate_latency_ok(room, c) {
+            saw_latency = true
+            continue
+        }
+        if !relay_budget_ok(policy, usage, c) {
+            saw_budget = true
+            continue
+        }
+        let rtt = c.probe.rtt_ms
+        let better = result.index.is_none() || rtt < best_rtt
+            || (rtt == best_rtt && c.estimated_cost_cents < best_cost)
+        if better {
+            result.index = .Some(i)
+            best_rtt = rtt
+            best_cost = c.estimated_cost_cents
+        }
+    }
+    if result.index is .Some(i) {
+        result.reason = "approved relay route '${candidates[i].route_id}' passed reachability, security, latency and budget checks with the lowest RTT"
+        return result
+    }
+    if !saw_any {
+        result.failure = .Some(.RelayNotConfigured)
+        result.reason = "no relay route candidates are configured"
+    } else if !saw_approved {
+        result.failure = .Some(.PolicyRefused)
+        result.reason = "all relay candidates are unapproved by the developer's relay list"
+    } else if saw_budget && !saw_unreachable && !saw_security && !saw_latency {
+        result.failure = .Some(.RelayBudgetExceeded)
+        result.reason = "relay budget or spending limit refused the allocation"
+    } else if saw_security && !saw_unreachable && !saw_latency && !saw_budget {
+        result.failure = .Some(.SecurityRefused)
+        result.reason = "relay route failed the room's connection security requirements"
+    } else if saw_latency && !saw_unreachable && !saw_security && !saw_budget {
+        result.failure = .Some(.LatencyRefused)
+        result.reason = "relay route failed the room's latency admission limits"
+    } else if saw_unreachable && !saw_security && !saw_latency && !saw_budget {
+        result.failure = .Some(.RelayOutage)
+        result.reason = "all approved relays are unreachable (relay outage)"
+    } else if saw_budget {
+        result.failure = .Some(.RelayBudgetExceeded)
+        result.reason = "relay fallback exceeded the configured relay budget"
+    } else if saw_security {
+        result.failure = .Some(.SecurityRefused)
+        result.reason = "relay fallback failed connection security requirements"
+    } else if saw_latency {
+        result.failure = .Some(.LatencyRefused)
+        result.reason = "relay fallback failed latency admission limits"
+    } else {
+        result.failure = .Some(.RelayOutage)
+        result.reason = "no approved relay passed connectivity checks"
+    }
+    result
+}
+
+priv fn considered_ids(mode: RoutingMode, candidates: [ConnectivityCandidate]) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in candidates {
+        if mode == .Relayed && c.path.is_direct() { continue }
+        if mode == .Direct && c.path.is_relay() { continue }
+        out.push(c.route_id.clone())
+    }
+    out
+}
+
+priv fn injected_fault_summary(candidates: [ConnectivityCandidate]) -> str {
+    let text = ""
+    for c in candidates {
+        if c.reachable { continue }
+        if !text.is_empty() { text.push(", ") }
+        text.push(c.route_id)
+    }
+    if text.is_empty() { "none" } else { "unreachable candidates: $text" }
+}
+
+priv fn actual_route_summary(
+    index: Option<u64>,
+    candidates: [ConnectivityCandidate],
+) -> str {
+    let .Some(i) = index else { return "none" }
+    if i >= candidates.len() { return "none" }
+    let c = candidates[i]
+    match c.path {
+        .Direct => "direct route ${c.route_id}"
+        .Relay { provider, relay_endpoint } => "relay route ${c.route_id} via $provider at $relay_endpoint"
+    }
+}
+
+priv fn make_success(
+    index: u64,
+    mode: RoutingMode,
+    policy: ConnectivityPolicy,
+    room: RoomDescriptor,
+    candidates: [ConnectivityCandidate],
+    usage: RelayBudgetUsage,
+    reason: str,
+) -> ConnectivityDecision {
+    let c = candidates[index]
+    let is_relay = c.path.is_relay()
+    let trace = ConnectivityTrace {}
+    trace.candidates_considered = considered_ids(mode, candidates)
+    trace.direct_probes_skipped = mode == .Relayed
+    trace.addresses_redacted = policy.effective_hide_peer_addresses() || (mode == .Custom && room.routing == .Relayed)
+    trace.selected_path = .Some(c.path.clone())
+    trace.selection_reason = reason.clone()
+    trace.actual_route_summary = actual_route_summary(.Some(index), candidates)
+    trace.injected_fault_summary = injected_fault_summary(candidates)
+    trace.relay_allocations_used = usage.allocations_used + if is_relay { 1 } else { 0 }
+    trace.relay_bytes_used = usage.bytes_relayed
+    trace.relay_usage_after = usage
+    if is_relay {
+        trace.relay_usage_after = RelayBudgetUsage {
+            allocations_used: usage.allocations_used + 1
+            bytes_relayed: usage.bytes_relayed
+            estimated_cost_cents: usage.estimated_cost_cents + c.estimated_cost_cents
+        }
+    }
+    ConnectivityDecision {
+        accepted: true
+        selected_index: .Some(index)
+        selected_route_id: c.route_id.clone()
+        selected_path: .Some(c.path.clone())
+        failure: .None
+        failure_kind: .None
+        reason: reason.clone()
+        trace
+    }
+}
+
+priv fn make_failure(
+    failure: ConnectivityFailureKind,
+    reason: str,
+    mode: RoutingMode,
+    policy: ConnectivityPolicy,
+    room: RoomDescriptor,
+    candidates: [ConnectivityCandidate],
+    usage: RelayBudgetUsage,
+) -> ConnectivityDecision {
+    let trace = ConnectivityTrace {}
+    trace.candidates_considered = considered_ids(mode, candidates)
+    trace.direct_probes_skipped = mode == .Relayed
+    trace.addresses_redacted = policy.effective_hide_peer_addresses() || (mode == .Custom && room.routing == .Relayed)
+    trace.selection_reason = reason.clone()
+    trace.actual_route_summary = "none"
+    trace.injected_fault_summary = injected_fault_summary(candidates)
+    trace.relay_allocations_used = usage.allocations_used
+    trace.relay_bytes_used = usage.bytes_relayed
+    trace.relay_usage_after = usage
+    trace.failure_kind = .Some(failure)
+    ConnectivityDecision {
+        accepted: false
+        selected_index: .None
+        selected_route_id: ""
+        selected_path: .None
+        failure: .Some(failure)
+        failure_kind: .Some(failure)
+        reason: reason.clone()
+        trace
+    }
+}
+
+/// Evaluate connectivity for the policy's routing mode. Deterministic: the same
+/// inputs always produce the same decision and trace. Custom policies use the
+/// default deterministic selector here; pass an adapter to
+/// `evaluate_connectivity_with_selector` for game-defined routing.
+pub fn evaluate_connectivity(
+    policy: ConnectivityPolicy,
+    room: RoomDescriptor,
+    candidates: [ConnectivityCandidate],
+    usage: RelayBudgetUsage = RelayBudgetUsage {},
+) -> ConnectivityDecision {
+    evaluate_connectivity_with_selector(
+        policy,
+        room,
+        candidates,
+        usage,
+        DefaultConnectivitySelector {},
+    )
+}
+
+pub fn evaluate_connectivity_with_selector<S: ConnectivityRouteSelector>(
+    policy: ConnectivityPolicy,
+    room: RoomDescriptor,
+    candidates: [ConnectivityCandidate],
+    usage: RelayBudgetUsage,
+    selector: S,
+) -> ConnectivityDecision {
+    match policy.routing_mode {
+        .Direct => {
+            let result = search_direct(policy, room, candidates)
+            match result.index {
+                .Some(i) => make_success(i, .Direct, policy, room, candidates, usage, result.reason),
+                .None => make_failure(
+                    result.failure ?? .DirectUnreachable,
+                    result.reason,
+                    .Direct,
+                    policy,
+                    room,
+                    candidates,
+                    usage,
+                )
+            }
+        }
+        .Relayed => {
+            let result = search_relay(policy, room, candidates, usage)
+            match result.index {
+                .Some(i) => make_success(i, .Relayed, policy, room, candidates, usage, result.reason),
+                .None => make_failure(
+                    result.failure ?? .RelayOutage,
+                    result.reason,
+                    .Relayed,
+                    policy,
+                    room,
+                    candidates,
+                    usage,
+                )
+            }
+        }
+        .AutoPreferredDirect => {
+            let direct = search_direct(policy, room, candidates)
+            if direct.index is .Some(i) {
+                return make_success(i, .AutoPreferredDirect, policy, room, candidates, usage, direct.reason)
+            }
+            let relay = search_relay(policy, room, candidates, usage)
+            if relay.index is .Some(j) {
+                let reason = "direct path unavailable (${direct.failure ?? .DirectUnreachable}: ${direct.reason}); fallback: ${relay.reason}"
+                return make_success(j, .AutoPreferredDirect, policy, room, candidates, usage, reason)
+            }
+            let direct_failure = direct.failure ?? .DirectUnreachable
+            let relay_failure = relay.failure ?? .RelayOutage
+            let failure = if direct_failure == .DirectUnreachable {
+                relay_failure
+            } else if relay_failure == .RelayNotConfigured || relay_failure == .RelayOutage {
+                direct_failure
+            } else {
+                relay_failure
+            }
+            let reason = "direct path failed (${direct_failure.label()}: ${direct.reason}); relay fallback failed (${relay_failure.label()}: ${relay.reason})"
+            make_failure(failure, reason, .AutoPreferredDirect, policy, room, candidates, usage)
+        }
+        .Custom => {
+            let name = selector.selector_name()
+            let choice = selector.choose_path(room, candidates, policy.relay_budget)
+            let .Some(index) = choice else {
+                let reason = "custom selector '$name' returned no route"
+                return make_failure(.CustomSelectorRejected, reason, .Custom, policy, room, candidates, usage)
+            }
+            if index >= candidates.len() {
+                let reason = "custom selector '$name' chose invalid candidate index $index"
+                return make_failure(.CustomSelectorRejected, reason, .Custom, policy, room, candidates, usage)
+            }
+            let c = candidates[index]
+            let why = custom_choice_refusal(policy, room, candidates, usage, c, index)
+            let refusal = match why {
+                .None => "",
+                .Some(detail) => detail
+            }
+            if !refusal.is_empty() {
+                let reason = "custom selector '$name' choice rejected: $refusal"
+                return make_failure(.PolicyRefused, reason, .Custom, policy, room, candidates, usage)
+            }
+            let summary = actual_route_summary(.Some(index), candidates)
+            let reason = "custom selector '$name' chose $summary"
+            make_success(index, .Custom, policy, room, candidates, usage, reason)
+        }
+    }
+}
+
+/// Explicitly named custom-selector entry point.
+pub fn evaluate_connectivity_custom<S: ConnectivityRouteSelector>(
+    policy: ConnectivityPolicy,
+    room: RoomDescriptor,
+    candidates: [ConnectivityCandidate],
+    usage: RelayBudgetUsage,
+    selector: S,
+) -> ConnectivityDecision {
+    evaluate_connectivity_with_selector(policy, room, candidates, usage, selector)
+}
+
+priv fn custom_choice_refusal(
+    policy: ConnectivityPolicy,
+    room: RoomDescriptor,
+    candidates: [ConnectivityCandidate],
+    usage: RelayBudgetUsage,
+    c: ConnectivityCandidate,
+    index: u64,
+) -> Option<str> {
+    if !hosting_policy_consistent(room) {
+        return .Some("room hosting policy is inconsistent with its authority model")
+    }
+    match c.path {
+        .Direct => {
+            if policy.hide_peer_addresses || room.routing == .Relayed {
+                return .Some("direct route would expose peer addresses under the room's privacy policy")
+            }
+            if !c.approved {
+                return .Some("direct route '${c.route_id}' is not approved")
+            }
+            if !c.reachable {
+                return .Some("direct route '${c.route_id}' is unreachable")
+            }
+            if !candidate_security_ok(room, c) {
+                return .Some("direct route '${c.route_id}' does not satisfy room security")
+            }
+            if !candidate_latency_ok(room, c) {
+                return .Some("direct route '${c.route_id}' does not satisfy latency admission")
+            }
+            .None
+        }
+        .Relay { provider, relay_endpoint } => {
+            if !relay_path_approved(policy, room, c, provider, relay_endpoint) {
+                return .Some("relay '$provider' at '$relay_endpoint' is not in the approved relay list")
+            }
+            if !c.reachable {
+                return .Some("relay '$provider' at '$relay_endpoint' is unreachable")
+            }
+            if !candidate_security_ok(room, c) {
+                return .Some("relay '$provider' does not satisfy room security")
+            }
+            if !candidate_latency_ok(room, c) {
+                return .Some("relay '$provider' does not satisfy latency admission")
+            }
+            if !relay_budget_ok(policy, usage, c) {
+                return .Some("relay '$provider' is refused by the configured relay budget")
+            }
+            .None
+        }
+    }
+}
