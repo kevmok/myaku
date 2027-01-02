@@ -41,7 +41,7 @@ pub struct SeatRecoveryPolicy {
     pub on_deliberate_leave: DisconnectAction = .OpenReplacement
     pub reserve_seat: bool = true
     pub grace_ticks: u64 = DEFAULT_GRACE_TICKS
-    pub reconnect_timing: ReconnectTiming = .NextSafeBoundary
+    pub reconnect_timing: ReconnectTiming = .ImmediateAfterCatchUp
     pub if_already_replaced: ReplacementReturnPolicy = .RefuseLateReturn
     pub on_grace_expired: GraceExpiryAction = .Forfeit
 }
@@ -89,6 +89,8 @@ pub fn SeatRecoveryPolicy.casual_drop_in(grace_ticks: u64) -> SeatRecoveryPolicy
 }
 
 pub fn SeatRecoveryPolicy.validate(p: SeatRecoveryPolicy) fails { Error } {
+    if (p.on_unexpected_drop == .Pause || p.on_deliberate_leave == .Pause)
+        && (!p.reserve_seat || p.reconnect_timing == .NextSafeBoundary) { fail .InvalidProfile }
     if p.grace_ticks > MAX_LOBBY_WAIT_TICKS { fail .InvalidProfile }
     if p.reserve_seat && p.grace_ticks == 0 { fail .InvalidProfile }
 }
@@ -445,6 +447,9 @@ pub fn SeatRecoveryController.assign_seat(
     if c.outcome != .Running { fail .NotEligible }
     if token == 0 { fail .InvalidProfile }
     if epoch.raw == 0 { fail .StaleEpoch }
+    // Initial assignment cannot bypass the reservation or replacement policy.
+    if c.slots[idx].reservation.is_some() || c.slots[idx].pending_reconnect.is_some()
+        || c.slots[idx].former_peer.is_some() { fail .NotEligible }
     if c.slots[idx].controller != .Empty { fail .InvalidSeat }
     if c.peer_holds_seat(peer) { fail .InvalidPeer }
     if c.last_epochs.lookup(peer) is .Some(last) && epoch.raw <= last.raw { fail .StaleEpoch }
@@ -608,7 +613,8 @@ pub fn SeatRecoveryController.disconnect_peer(
     c.record(now_tick, seat, drop_action_kind(action, deliberate), peer, last_epoch)
 }
 
-/// Reconnect a returning peer after verifying catch-up at `verified_tick`.
+/// Reconnect after catch-up through the authority's last confirmed gameplay tick.
+/// The room clock may advance independently while play is paused.
 /// Checks token before epoch or deadline. On `RefuseLateReturn`, records the
 /// refusal decision and fails with `.NotEligible` while leaving the replacement
 /// as the sole active controller.
@@ -619,11 +625,13 @@ pub fn SeatRecoveryController.reconnect_seat(
     new_epoch: ConnEpoch,
     token: u64,
     verified_tick: u64,
-    now_tick: u64
+    now_tick: u64,
+    required_watermark_tick: u64 = 0
 ) -> ReconnectOutcome fails { Error } {
     c.check_tick(now_tick)?
     let idx = c.check_seat(seat)?
     if c.outcome != .Running { fail .NotEligible }
+    if verified_tick < required_watermark_tick { fail .NotEligible }
     if verified_tick > now_tick { fail .TickRegression }
     let slot = c.slots[idx]
     // Late return after a replacement already owns this seat.
@@ -820,6 +828,94 @@ pub struct ExclusivityAuthorityRecord {
     pub lease_granted: bool
     pub successor_history_tick: u64
     pub partitioned: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+priv struct RoomLease {
+    room_id: u64
+    current_host_epoch: u32
+    active_host: u32
+    is_dedicated_authority: bool
+    last_confirmed_tick: u64
+    last_grant_tick: u64 = 0
+    partitioned_peers: Vec<u32> = []
+}
+
+/// One serialized authority per set of rooms. Keep its state across restarts.
+/// Registering an existing room cannot rewind its epoch, even after a grant.
+@derive(Eq, Show, std.Json)
+pub struct ExclusivityLeaseService {
+    priv rooms: Vec<RoomLease> = []
+}
+
+pub fn ExclusivityLeaseService.new() -> ExclusivityLeaseService {
+    ExclusivityLeaseService {}
+}
+
+priv fn ExclusivityLeaseService.room_index(s: ExclusivityLeaseService, room_id: u64) -> u64 fails { Error } {
+    for i in 0..s.rooms.len() {
+        if s.rooms[i].room_id == room_id { return i }
+    }
+    fail .NotEligible
+}
+
+pub fn ExclusivityLeaseService.register_room(mut s: ExclusivityLeaseService,
+    room_id: u64, current_host_epoch: u32, active_host: PeerId,
+    is_dedicated_authority: bool = false, last_confirmed_tick: u64 = 0) fails { Error } {
+    if current_host_epoch == 0 { fail .StaleEpoch }
+    for room in s.rooms {
+        if room.room_id == room_id { fail .NotEligible }
+    }
+    s.rooms.push(RoomLease {
+        room_id, current_host_epoch, active_host: active_host.raw, is_dedicated_authority, last_confirmed_tick
+    })
+}
+
+pub fn ExclusivityLeaseService.record_confirmed_tick(mut s: ExclusivityLeaseService,
+    room_id: u64, sender: PeerId, epoch: u32, tick: u64) fails { Error } {
+    let i = s.room_index(room_id)?
+    if s.rooms[i].current_host_epoch != epoch { fail .StaleEpoch }
+    if s.rooms[i].active_host != sender.raw { fail .InvalidPeer }
+    if tick < s.rooms[i].last_confirmed_tick { fail .TickRegression }
+    s.rooms[i].last_confirmed_tick = tick
+}
+
+pub fn ExclusivityLeaseService.set_partitioned(mut s: ExclusivityLeaseService,
+    room_id: u64, peer: PeerId, partitioned: bool) fails { Error } {
+    let i = s.room_index(room_id)?
+    if s.rooms[i].partitioned_peers.contains(peer.raw) == partitioned { return }
+    if partitioned {
+        s.rooms[i].partitioned_peers.push(peer.raw)
+    } else {
+        let remaining: Vec<u32> = []
+        for id in s.rooms[i].partitioned_peers {
+            if id != peer.raw { remaining.push(id) }
+        }
+        s.rooms[i].partitioned_peers = remaining
+    }
+}
+
+pub fn ExclusivityLeaseService.grant_migration_lease(mut s: ExclusivityLeaseService,
+    room_id: u64, requesting_peer: PeerId, next_host_epoch: u32, candidate_history_tick: u64,
+    now_tick: u64) -> ExclusivityAuthorityRecord fails { Error } {
+    let i = s.room_index(room_id)?
+    if s.rooms[i].is_dedicated_authority || s.rooms[i].current_host_epoch == std.u32.MAX
+        || next_host_epoch != s.rooms[i].current_host_epoch + 1
+        || requesting_peer.raw == s.rooms[i].active_host
+        || s.rooms[i].partitioned_peers.contains(requesting_peer.raw)
+        || candidate_history_tick < s.rooms[i].last_confirmed_tick { fail .NotEligible }
+    if now_tick < s.rooms[i].last_grant_tick || candidate_history_tick > now_tick { fail .TickRegression }
+    // Commit ownership before returning the grant. Only the next epoch is eligible now.
+    s.rooms[i].current_host_epoch = next_host_epoch
+    s.rooms[i].active_host = requesting_peer.raw
+    s.rooms[i].last_grant_tick = now_tick
+    ExclusivityAuthorityRecord {
+        room_id
+        claimed_host_epoch: next_host_epoch
+        owner: requesting_peer
+        lease_granted: true
+        successor_history_tick: candidate_history_tick
+    }
 }
 
 @derive(Copy, Eq)
@@ -1124,6 +1220,7 @@ pub fn HostMigrationController.select_best_successor(
     h: HostMigrationController,
     eligible_peers: [MigrationCandidate]
 ) -> Option<MigrationCandidate> {
+    if h.policy.is_dedicated_authority { return .None }
     let best: Option<MigrationCandidate> = .None
     for candidate in eligible_peers {
         if !candidate.connected { continue }

@@ -14,6 +14,35 @@ pub enum MatchRecordSource {
     PlayerSupplied
 }
 
+/// Only the caller can attest to provenance. Never derive it from imported data.
+@derive(Eq, Show, std.Json)
+pub struct TrustedProvenance {
+    pub verified_source: MatchRecordSource = .PlayerSupplied
+    pub trusted_operator_id: str = ""
+    pub trusted_referee: bool = false
+}
+
+pub fn TrustedProvenance.untrusted_import() -> TrustedProvenance {
+    TrustedProvenance {}
+}
+
+pub fn TrustedProvenance.trusted_operator(operator_id: str) -> TrustedProvenance {
+    TrustedProvenance { verified_source: .TrustedOperator, trusted_operator_id: operator_id.clone() }
+}
+
+pub fn TrustedProvenance.trusted_referee(operator_id: str) -> TrustedProvenance {
+    TrustedProvenance {
+        verified_source: .TrustedReferee
+        trusted_operator_id: operator_id.clone()
+        trusted_referee: true
+    }
+}
+
+priv fn TrustedProvenance.matches(p: TrustedProvenance, record: PortableMatchRecord) -> bool {
+    p.verified_source != .PlayerSupplied && record.source != .PlayerSupplied
+        && !p.trusted_operator_id.is_empty() && p.trusted_operator_id == record.operator_id
+}
+
 @derive(Copy, Eq, Show, std.Json)
 pub struct PeerHashObservation {
     pub peer_id: u32
@@ -306,16 +335,12 @@ pub fn PortableMatchRecord.validate(r: PortableMatchRecord) fails { Error } {
     }
     if r.verification_profile == .Custom && r.custom_rule_version == 0 { fail .InvalidProfile }
     let _ = std.json.Value.parse(r.initial_state_json) catch { _ => fail .InvalidPacket }
-    let have_prev = false
-    let prev_tick: u64 = 0
-    for decision in r.finalized_ticks {
-        if have_prev {
-            if prev_tick == std.u64.MAX || decision.tick != prev_tick + 1 { fail .TickRegression }
-        }
-        let decision_error = vrf_tick_record_error(decision, r.seat_count)
-        if decision_error is .Some(err) { fail err }
-        have_prev = true
-        prev_tick = decision.tick
+    if r.finalized_ticks.is_empty() || r.claimed_final_tick != r.finalized_ticks.len() - 1 {
+        fail .TickRegression
+    }
+    for tick in 0..r.finalized_ticks.len() {
+        if r.finalized_ticks[tick].tick != tick { fail .TickRegression }
+        if vrf_tick_record_error(r.finalized_ticks[tick], r.seat_count) is .Some(err) { fail err }
     }
 }
 
@@ -363,6 +388,8 @@ pub struct VerificationReport {
     pub profile: VerificationProfile
     pub custom_rule_version: u32
     pub status: VerificationStatus
+    /// Only official verification may submit results (including pending reviews).
+    pub publishable: bool = false
     pub source: MatchRecordSource
     pub agreed_through_tick: u64
     pub first_divergent_tick: Option<u64> = .None
@@ -517,6 +544,16 @@ priv fn vrf_build_mismatch(record: PortableMatchRecord, expected: ClientBuildCon
 priv fn vrf_core_checks(record: PortableMatchRecord, expected_build: ClientBuildContract,
     profile: VerificationProfile) -> VerificationReport {
     let report = vrf_new_report(record, profile)
+    if profile != .Custom && (profile != record.verification_profile || record.custom_rule_version != 0) {
+        let reason = if record.verification_profile == .Competitive && profile == .Casual {
+            "profile mismatch: cannot downgrade Competitive record to Casual"
+        } else {
+            "profile mismatch: expected $profile with custom rule version 0, got ${record.verification_profile} version ${record.custom_rule_version}"
+        }
+        vrf_add_check(mut report, "verification_profile", "myaku_net.match_record", false, reason)
+        report.status = .Rejected
+        return report
+    }
     let record_err = vrf_record_error(record)
     if record_err is .Some(err) {
         let check_name = match err {
@@ -545,16 +582,27 @@ priv fn vrf_core_checks(record: PortableMatchRecord, expected_build: ClientBuild
     report
 }
 
-priv fn vrf_finalize_official(mut report: VerificationReport, record: PortableMatchRecord) {
+priv fn vrf_finalize_official(mut report: VerificationReport, record: PortableMatchRecord,
+    verified_scores: bool = false) {
+    report.publishable = true
     if report.status == .Accepted {
-        report.official_score_a = .Some(record.claimed_score_a)
-        report.official_score_b = .Some(record.claimed_score_b)
+        if verified_scores {
+            report.official_score_a = .Some(record.claimed_score_a)
+            report.official_score_b = .Some(record.claimed_score_b)
+        }
         report.official_final_hash = .Some(record.claimed_final_hash)
-    } else {
-        report.official_score_a = .None
-        report.official_score_b = .None
-        report.official_final_hash = .None
     }
+}
+
+/// Structural inspection, optionally comparing replay without granting publication rights.
+pub fn inspect_match_record(record: PortableMatchRecord, expected_build: ClientBuildContract,
+    replay: Option<ReplayVerificationResult> = .None) -> VerificationReport {
+    let report = vrf_core_checks(record, expected_build, record.verification_profile)
+    if report.status == .Accepted && replay.is_some() {
+        vrf_compare_replay(mut report, record, expected_build, replay, .KeepPendingRetry, "myaku_net.inspect")
+    }
+    report.publishable = false
+    report
 }
 
 // --- Casual ---
@@ -572,6 +620,12 @@ priv fn vrf_apply_consensus(mut report: VerificationReport, record: PortableMatc
     evaluator: str, missing_policy: MissingEvidencePolicy) {
     let seat_count = record.seat_count.to_u64()
     for obs in record.peer_hashes {
+        if obs.tick > record.claimed_final_tick {
+            vrf_add_check(mut report, "peer_hash_observations", evaluator, false,
+                "peer hash observation beyond the final tick")
+            report.status = .Rejected
+            return
+        }
         if obs.seat >= record.seat_count {
             vrf_add_check(mut report, "peer_hash_observations", evaluator, false,
                 "peer hash observation references seat ${obs.seat} outside seat count ${record.seat_count}")
@@ -589,13 +643,12 @@ priv fn vrf_apply_consensus(mut report: VerificationReport, record: PortableMatc
 
     let agreed_through: u64 = 0
     let contiguous_ok = true
-    let missing = record.finalized_ticks.len() == 0
+    let missing = false
     let first_divergent: Option<u64> = .None
-    let compared_ticks: u64 = 0
+    let compared_ticks = record.finalized_ticks.len()
 
     for decision in record.finalized_ticks {
         let tick = decision.tick
-        compared_ticks += 1
         let seat_hashes: Vec<Option<u64>> = []
         let seat_conflict: Vec<bool> = []
         let group_hashes: Vec<u64> = []
@@ -643,6 +696,12 @@ priv fn vrf_apply_consensus(mut report: VerificationReport, record: PortableMatc
         let any_conflict = seat_conflict_any || group_hashes.len() > 1
         if complete && !any_conflict {
             for s in 0..seat_count { agreed_seat[s] = true }
+            if tick == record.claimed_final_tick && group_hashes[0] != record.claimed_final_hash {
+                first_divergent = vrf_earlier(first_divergent, tick)
+                contiguous_ok = false
+                vrf_add_check(mut report, "consensus_final_hash", evaluator, false,
+                    "agreed peer hash at tick $tick differs from the claimed final hash")
+            }
             if contiguous_ok { agreed_through = tick }
             continue
         }
@@ -703,7 +762,7 @@ priv fn vrf_apply_consensus(mut report: VerificationReport, record: PortableMatc
         return
     }
 
-    if missing || compared_ticks == 0 {
+    if missing || agreed_through != record.claimed_final_tick {
         vrf_add_check(mut report, "peer_hash_consensus", evaluator, false,
             vrf_missing_detail(missing_policy))
         report.status = vrf_merge_status(report.status, vrf_missing_status(missing_policy))
@@ -733,27 +792,9 @@ pub fn verify_match_consensus(record: PortableMatchRecord, expected_build: Clien
 
 // --- Verified ---
 
-priv fn vrf_record_referee_hash_at(record: PortableMatchRecord, tick: u64) -> Option<u64> {
-    for decision in record.finalized_ticks {
-        if decision.tick == tick {
-            return decision.referee_state_hash
-        }
-    }
-    .None
-}
-
-priv fn vrf_apply_verified(mut report: VerificationReport, record: PortableMatchRecord,
+priv fn vrf_compare_replay(mut report: VerificationReport, record: PortableMatchRecord,
     expected_build: ClientBuildContract, replay: Option<ReplayVerificationResult>,
     missing_policy: MissingEvidencePolicy, evaluator: str) {
-    if record.source == .PlayerSupplied {
-        vrf_add_check(mut report, "trusted_record_source", evaluator, false,
-            "player-supplied recording cannot satisfy independent trusted verification")
-        report.status = vrf_merge_status(report.status, .Rejected)
-        return
-    }
-    vrf_add_check(mut report, "trusted_record_source", evaluator, true,
-        "record comes from a trusted source and can be independently verified")
-
     if replay is .None {
         vrf_add_check(mut report, "independent_replay", evaluator, false,
             vrf_missing_detail(missing_policy))
@@ -789,44 +830,42 @@ priv fn vrf_apply_verified(mut report: VerificationReport, record: PortableMatch
             divergence = vrf_earlier(divergence, record.claimed_final_tick)
         }
 
+        // Index by tick so duplicates cannot fill a gap and evidence order is irrelevant.
+        let hashes = Vec.filled<Option<u64>>(record.finalized_ticks.len(), .None)
+        let covered: u64 = 0
         for pair in result.per_tick_hashes {
             let tick = pair.0
             let hash = pair.1
-            for obs in record.peer_hashes {
-                if obs.tick == tick && obs.state_hash != hash {
-                    per_tick_ok = false
-                    divergence = vrf_earlier(divergence, tick)
-                }
+            if tick >= hashes.len() {
+                vrf_add_check(mut report, "replay_coverage", evaluator, false, "unexpected replay tick $tick")
+                report.status = .Rejected
+                return
             }
-            match vrf_record_referee_hash_at(record, tick) {
-                .Some(referee_hash) => {
-                    if referee_hash != hash {
-                        per_tick_ok = false
-                        divergence = vrf_earlier(divergence, tick)
-                    }
-                }
-                .None => {}
-            }
-            if tick == record.claimed_final_tick && hash != record.claimed_final_hash {
+            if hashes[tick].is_none() { covered += 1 }
+            let referee = record.finalized_ticks[tick].referee_state_hash
+            if (hashes[tick].is_some() && hashes[tick] != .Some(hash))
+                || (referee.is_some() && referee != .Some(hash))
+                || (tick == record.claimed_final_tick && hash != record.claimed_final_hash) {
                 per_tick_ok = false
                 divergence = vrf_earlier(divergence, tick)
             }
+            hashes[tick] = .Some(hash)
         }
-
         for obs in record.peer_hashes {
-            if obs.tick == record.claimed_final_tick && obs.state_hash != result.replayed_final_hash {
+            if obs.tick >= hashes.len() || obs.seat >= record.seat_count {
+                vrf_add_check(mut report, "peer_hash_observations", evaluator, false, "invalid peer observation")
+                report.status = .Rejected
+                return
+            }
+            if hashes[obs.tick] is .Some(hash) && hash != obs.state_hash {
                 per_tick_ok = false
                 divergence = vrf_earlier(divergence, obs.tick)
             }
         }
-        match vrf_record_referee_hash_at(record, record.claimed_final_tick) {
-            .Some(referee_hash) => {
-                if referee_hash != result.replayed_final_hash {
-                    per_tick_ok = false
-                    divergence = vrf_earlier(divergence, record.claimed_final_tick)
-                }
-            }
-            .None => {}
+        if covered != hashes.len() {
+            vrf_add_check(mut report, "replay_coverage", evaluator, false, vrf_missing_detail(missing_policy))
+            report.status = vrf_merge_status(report.status, vrf_missing_status(missing_policy))
+            return
         }
 
         vrf_add_check(mut report, "replay_final_tick", evaluator, final_tick_ok,
@@ -859,21 +898,38 @@ priv fn vrf_apply_verified(mut report: VerificationReport, record: PortableMatch
     }
 }
 
+priv fn vrf_apply_verified(mut report: VerificationReport, record: PortableMatchRecord,
+    expected_build: ClientBuildContract, replay: Option<ReplayVerificationResult>,
+    missing_policy: MissingEvidencePolicy, provenance: TrustedProvenance) {
+    let trusted = provenance.matches(record)
+    vrf_add_check(mut report, "trusted_record_source", "myaku_net.verified", trusted,
+        if trusted { "operator provenance verified independently" }
+        else { "player-supplied recording or missing or mismatched operator provenance" })
+    if !trusted {
+        report.status = .Rejected
+        return
+    }
+    vrf_compare_replay(mut report, record, expected_build, replay, missing_policy, "myaku_net.verified")
+}
+
 pub fn verify_match_verified(record: PortableMatchRecord, expected_build: ClientBuildContract,
     replay: Option<ReplayVerificationResult>,
-    missing_policy: MissingEvidencePolicy = .KeepPendingRetry) -> VerificationReport {
+    missing_policy: MissingEvidencePolicy = .KeepPendingRetry,
+    provenance: TrustedProvenance = TrustedProvenance.untrusted_import()) -> VerificationReport {
     let report = vrf_core_checks(record, expected_build, .Verified)
     if report.status == .Rejected { return report }
-    vrf_apply_verified(mut report, record, expected_build, replay, missing_policy, "myaku_net.verified")
-    vrf_finalize_official(mut report, record)
+    vrf_apply_verified(mut report, record, expected_build, replay, missing_policy, provenance)
+    vrf_finalize_official(mut report, record, true)
     report
 }
 
 // --- Competitive ---
 
 priv fn vrf_apply_competitive(mut report: VerificationReport, record: PortableMatchRecord,
-    evaluator: str) {
-    if record.source != .TrustedReferee {
+    provenance: TrustedProvenance) {
+    let evaluator = "myaku_net.competitive"
+    if record.source != .TrustedReferee || provenance.verified_source != .TrustedReferee
+        || !provenance.trusted_referee || !provenance.matches(record) {
         vrf_add_check(mut report, "trusted_referee_source", evaluator, false,
             "competitive verification requires a trusted live referee record source")
         report.status = vrf_merge_status(report.status, .Rejected)
@@ -906,13 +962,10 @@ priv fn vrf_apply_competitive(mut report: VerificationReport, record: PortableMa
         let per_point_ok = true
         let divergence: Option<u64> = .None
 
-        if record.finalized_ticks.len() > 0 {
-            let last_tick = record.finalized_ticks[record.finalized_ticks.len() - 1].tick
-            if last_tick != ruling.final_tick {
-                final_tick_ok = false
-                divergence = vrf_earlier(divergence, if last_tick < ruling.final_tick { last_tick } else { ruling.final_tick })
-            }
-        }
+        let terminal = record.finalized_ticks[record.claimed_final_tick]
+        score_ok = score_ok && terminal.referee_score_a == ruling.score_a
+            && terminal.referee_score_b == ruling.score_b
+        final_hash_ok = final_hash_ok && terminal.referee_state_hash == .Some(ruling.final_state_hash)
         if !final_tick_ok {
             let lo = if ruling.final_tick < record.claimed_final_tick { ruling.final_tick } else { record.claimed_final_tick }
             divergence = vrf_earlier(divergence, lo)
@@ -956,28 +1009,18 @@ priv fn vrf_apply_competitive(mut report: VerificationReport, record: PortableMa
                 divergence = vrf_earlier(divergence, obs.tick)
             }
         }
-        match vrf_record_referee_hash_at(record, record.claimed_final_tick) {
-            .Some(ref_hash) => {
-                if ref_hash != ruling.final_state_hash {
-                    final_hash_ok = false
-                    divergence = vrf_earlier(divergence, record.claimed_final_tick)
-                }
-            }
-            .None => {}
-        }
-
         vrf_add_check(mut report, "referee_final_tick", evaluator, final_tick_ok,
             if final_tick_ok { "referee ruled on the claimed final tick ${ruling.final_tick}" }
                 else { "referee final tick ${ruling.final_tick} differs from claimed tick ${record.claimed_final_tick}" })
         vrf_add_check(mut report, "referee_score", evaluator, score_ok,
             if score_ok { "referee score matches the claimed score" }
-                else { "referee score ${ruling.score_a}-${ruling.score_b} differs from claimed score ${record.claimed_score_a}-${record.claimed_score_b}" })
+                else { "referee score differs from the claim or terminal decision" })
         vrf_add_check(mut report, "referee_winner", evaluator, winner_ok,
             if winner_ok { "referee winner matches the claimed winner" }
                 else { "referee winner ${ruling.winner_team} differs from claimed winner ${record.claimed_winner_team}" })
         vrf_add_check(mut report, "referee_final_hash", evaluator, final_hash_ok,
             if final_hash_ok { "referee final state hash matches the claimed final hash" }
-                else { "referee final state hash ${ruling.final_state_hash} differs from claimed hash ${record.claimed_final_hash}" })
+                else { "referee final state hash is missing or differs from the claim, terminal decision or peer observations" })
         vrf_add_check(mut report, "referee_per_point_hashes", evaluator, per_point_ok,
             if per_point_ok { "referee per-point hashes match finalized history" }
                 else { "referee per-point hashes disagree with finalized history" })
@@ -992,11 +1035,12 @@ priv fn vrf_apply_competitive(mut report: VerificationReport, record: PortableMa
 }
 
 pub fn verify_match_competitive(record: PortableMatchRecord,
-    expected_build: ClientBuildContract) -> VerificationReport {
+    expected_build: ClientBuildContract,
+    provenance: TrustedProvenance = TrustedProvenance.untrusted_import()) -> VerificationReport {
     let report = vrf_core_checks(record, expected_build, .Competitive)
     if report.status == .Rejected { return report }
-    vrf_apply_competitive(mut report, record, "myaku_net.competitive")
-    vrf_finalize_official(mut report, record)
+    vrf_apply_competitive(mut report, record, provenance)
+    vrf_finalize_official(mut report, record, true)
     report
 }
 
@@ -1005,7 +1049,8 @@ pub fn verify_match_competitive(record: PortableMatchRecord,
 pub fn verify_match_custom<R: CustomVerificationRule>(record: PortableMatchRecord,
     expected_build: ClientBuildContract, spec: CustomProfileSpec,
     replay: Option<ReplayVerificationResult>, rule: R,
-    missing_policy: MissingEvidencePolicy = .KeepPendingRetry) -> VerificationReport {
+    missing_policy: MissingEvidencePolicy = .KeepPendingRetry,
+    provenance: TrustedProvenance = TrustedProvenance.untrusted_import()) -> VerificationReport {
     let report = vrf_core_checks(record, expected_build, .Custom)
     if report.status == .Rejected { return report }
 
@@ -1033,7 +1078,7 @@ pub fn verify_match_custom<R: CustomVerificationRule>(record: PortableMatchRecor
     }
 
     if spec.require_trusted_source {
-        if record.source == .PlayerSupplied {
+        if !provenance.matches(record) {
             vrf_add_check(mut report, "custom_require_trusted_source", "myaku_net.custom.source", false,
                 "custom profile requires a trusted record source; player-supplied recording refused")
             report.status = vrf_merge_status(report.status, .Rejected)
@@ -1048,12 +1093,11 @@ pub fn verify_match_custom<R: CustomVerificationRule>(record: PortableMatchRecor
     }
 
     if spec.require_independent_replay {
-        vrf_apply_verified(mut report, record, expected_build, replay, missing_policy,
-            "myaku_net.verified")
+        vrf_apply_verified(mut report, record, expected_build, replay, missing_policy, provenance)
     }
 
     if spec.require_live_referee {
-        vrf_apply_competitive(mut report, record, "myaku_net.competitive")
+        vrf_apply_competitive(mut report, record, provenance)
     }
 
     let rule_check = rule.evaluate(record, replay)
@@ -1075,13 +1119,14 @@ pub fn verify_match_custom<R: CustomVerificationRule>(record: PortableMatchRecor
         report.status = vrf_merge_status(report.status, .Rejected)
     }
 
-    vrf_finalize_official(mut report, record)
+    vrf_finalize_official(mut report, record, spec.require_independent_replay || spec.require_live_referee)
     report
 }
 
 // --- Idempotent result ledger ---
 
 @derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct VerificationLedgerEntry {
     pub match_id: str
     pub report: VerificationReport
@@ -1097,6 +1142,7 @@ pub enum ResultPublishOutcome {
 }
 
 @derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
 pub struct VerificationResultLedger {
     pub entries: Vec<VerificationLedgerEntry> = []
 }
@@ -1129,6 +1175,7 @@ pub fn VerificationResultLedger.is_accepted(l: VerificationResultLedger, match_i
 
 pub fn VerificationResultLedger.submit_report(mut l: VerificationResultLedger,
     report: VerificationReport) -> ResultPublishOutcome {
+    if !report.publishable || report.match_id.is_empty() { return .ConflictDisputed }
     let found = l.find_index(report.match_id)
     match report.status {
         .Pending => {
@@ -1209,7 +1256,17 @@ pub fn VerificationResultLedger.encode_json(l: VerificationResultLedger) -> str 
 }
 
 pub fn VerificationResultLedger.parse_json(text: str) -> VerificationResultLedger fails { Error } {
-    let ledger = std.json.decode<VerificationResultLedger>(text) catch { _ => fail .DecodeError }
+    let ledger = std.json.decode<VerificationResultLedger>(text) catch { _ => fail .InvalidPacket }
+    let seen = Set.new<str>()
+    for entry in ledger.entries {
+        if entry.match_id.is_empty() || seen.contains(entry.match_id)
+            || entry.match_id != entry.report.match_id
+            || entry.accepted != (entry.report.status == .Accepted)
+            || (entry.accepted && !entry.report.publishable) {
+            fail .InvalidPacket
+        }
+        seen.insert(entry.match_id.clone())
+    }
     ledger
 }
 
